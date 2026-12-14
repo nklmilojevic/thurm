@@ -5814,6 +5814,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                     ..Default::default()
                 },
                 command: None,
+                direct_launcher: false,
                 shell: None,
                 hold: false,
                 osc_cwd: None,
@@ -5930,6 +5931,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 shell_title: None,
                 last_broadcast_shell_title: None,
                 command: None,
+                direct_launcher: false,
                 shell: None,
                 pending_osc52_read: None,
                 hold: false,
@@ -6428,6 +6430,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             shell_title: None,
             last_broadcast_shell_title: None,
             command: None,
+            direct_launcher: false,
             shell: None,
             pending_osc52_read: None,
             hold: false,
@@ -7505,6 +7508,9 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
         argv0: None,
         cwd: None,
         env: Vec::new(),
+        native_path: None,
+        strict_cwd: false,
+        strict_direct_exec: false,
         size,
     })
     .unwrap();
@@ -7526,6 +7532,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                     ..Default::default()
                 },
                 command: Some(vec!["/opt/homebrew/bin/fish".into()]),
+                direct_launcher: false,
                 shell: Some("/opt/homebrew/bin/fish".into()),
                 hold: false,
                 osc_cwd: None,

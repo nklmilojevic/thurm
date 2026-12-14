@@ -223,7 +223,7 @@ impl Daemon {
                 id: pane.id,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
-                command: st.command.clone(),
+                command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
                 agent: st.agent.state().map(|a| a.kind.clone()),
                 agent_session: st
                     .agent
@@ -669,6 +669,7 @@ impl Daemon {
                 resume_state: Some(st.resume.handoff()),
                 typed: st.typed,
                 osc_7577_discard: st.term.osc_7577_discard(),
+                direct_launcher: st.direct_launcher,
             });
         }
         let (layout, layout_rev) = {
@@ -767,6 +768,7 @@ impl Daemon {
                     pty,
                     info,
                     command: p.command,
+                    direct_launcher: p.direct_launcher,
                     shell: None,
                     hold: p.hold,
                     osc_cwd: p.osc_cwd,

@@ -15,6 +15,7 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "managed_codex_full_access"
                     | "launcher_allow_full_access"
                     | "launcher_allow_remote_full_access"
+                    | "launcher_models"
             )
         })
 }
@@ -600,6 +601,7 @@ impl Daemon {
                         capabilities: thurm_proto::CAPABILITIES
                             .iter()
                             .copied()
+                            .filter(|&c| c != thurm_proto::CAP_AGENT_LAUNCHER)
                             .chain([
                                 thurm_proto::CAP_PENDING_PROMPT,
                                 thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -1052,15 +1054,14 @@ impl Daemon {
                         self.acknowledge_programs(pane, st);
                         if !data.is_empty() {
                             self.pane_read(pane);
+                            p.write_user_input(data);
                         }
-                        p.write(data);
                     })?;
                     return Ok(Response::Ok);
                 }
                 let meta = PendingInputMeta::from_bytes(client.id, active_size, &data);
                 if meta.non_empty {
-                    p.typed_flag.store(true, Ordering::Release);
-                    p.write(data);
+                    p.write_user_input(data);
                     self.pane_read(pane);
                     self.state_notify.notify();
                 }
@@ -1135,7 +1136,7 @@ impl Daemon {
                         st.agent.user_answer(&bytes);
                         self.acknowledge_programs(pane, st);
                         self.pane_read(pane);
-                        p.write(bytes);
+                        p.write_user_input(bytes);
                         self.state_notify.notify();
                     }
                 })?;

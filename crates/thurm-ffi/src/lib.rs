@@ -15190,6 +15190,97 @@ command_glob = "sudo *"
             assert!(RequestCaps::from_client(&client).agent_launcher);
             drop(client);
             server.join().unwrap();
+
+            // Old protocol-18 daemon without CAP_AGENT_LAUNCHER: exported `thurm_request` must
+            // fail locally with an unsupported error and keep both launcher requests off the wire,
+            // so the first request the peer sees after Hello is Ping.
+            let (c_old, mut s_old) = UnixStream::pair().unwrap();
+            let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Request>();
+            let old_server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_old) {
+                    match env.request {
+                        Request::Hello { .. } => {
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Hello {
+                                        version: thurm_proto::PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "old".into(),
+                                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                                    }),
+                                },
+                            );
+                        }
+                        Request::Ping => {
+                            let _ = seen_tx.send(Request::Ping);
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                },
+                            );
+                            break;
+                        }
+                        other => {
+                            let _ = seen_tx.send(other);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let old_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(
+                    c_old,
+                    "ffi-launcher-old-daemon",
+                    false,
+                    &[],
+                    on_ev,
+                    on_disc,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            assert!(!unsafe { thurm_has_capability(old_client, c"agent-launcher".as_ptr()) });
+
+            let valid_list = CString::new(r#""ListAgentLaunchOptions""#).unwrap();
+            let valid_launch = CString::new(
+                r#"{"LaunchAgentPane":{"preset":"claude","cwd":"/tmp/work","inherit_cwd_from":7,"size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16},"model":"sonnet","mode":"plan","initial_prompt":"Hello\r\nworld","idempotency_key":"k-launch-1"}}"#,
+            )
+            .unwrap();
+            for req_c in [&valid_list, &valid_launch] {
+                let ptr = unsafe { thurm_request(old_client, req_c.as_ptr()) };
+                assert!(!ptr.is_null());
+                let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { thurm_string_free(ptr) };
+                let v: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+                let err_msg = v["error"].as_str().unwrap_or("");
+                assert!(
+                    err_msg.contains("agent-launcher"),
+                    "expected unsupported error, got {resp_str}"
+                );
+            }
+
+            let ping_c = CString::new(r#""Ping""#).unwrap();
+            let ptr = unsafe { thurm_request(old_client, ping_c.as_ptr()) };
+            assert!(!ptr.is_null());
+            let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            assert_eq!(resp_str, r#""Ok""#);
+
+            let first_after_hello = seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(first_after_hello, Request::Ping),
+                "expected Ping as first request after Hello, got {first_after_hello:?}"
+            );
+
+            unsafe { thurm_disconnect(old_client) };
+            old_server.join().unwrap();
         }
     }
 }

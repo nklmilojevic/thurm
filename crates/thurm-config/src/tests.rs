@@ -2926,27 +2926,73 @@ fn agent_launcher_full_access_settings_default_false_and_cannot_be_enabled_in_ov
         .is_err()
     );
 
+    // Direct overlay::write must also reject host-only launcher keys without creating settings.toml.
     let overlay_path = dir.join("settings.toml");
-    std::fs::write(
-        &overlay_path,
-        "[agents]\nlauncher_allow_full_access = true\nlauncher_allow_remote_full_access = true\n",
-    )
-    .unwrap();
+    for (key, literal) in [
+        ("agents.launcher_allow_full_access", "true"),
+        ("agents.launcher_allow_remote_full_access", "true"),
+        ("agents.launcher_models.claude", "[\"sonnet\"]"),
+    ] {
+        let err = overlay::write(&cfg_path, key, Some(literal)).unwrap_err();
+        assert!(
+            err.contains("host-only"),
+            "expected host-only error for {key}, got {err}"
+        );
+        assert!(
+            !overlay_path.exists(),
+            "settings.toml must not exist after rejected write for {key}"
+        );
+    }
+
+    // Manual settings.toml with only rejected launcher keys leaves applied empty and preserves host config.
+    let base_with_models = format!(
+        "{DEFAULT_CONFIG_TOML}\n[agents.launcher_models]\nclaude = [\"sonnet\"]\n"
+    );
+    std::fs::write(&cfg_path, &base_with_models).unwrap();
+    let rejected_only_overlay = "[agents]\nlauncher_allow_full_access = true\nlauncher_allow_remote_full_access = true\n[agents.launcher_models]\nclaude = [\"injected\"]\n";
+    let merged = overlay::merge(&base_with_models, rejected_only_overlay).unwrap();
+    assert!(
+        merged.applied.is_empty(),
+        "emptied agents table must not be reported as applied: {:?}",
+        merged.applied
+    );
+    assert!(merged.rejected.contains(&"agents.launcher_allow_full_access".to_owned()));
+    assert!(merged.rejected.contains(&"agents.launcher_allow_remote_full_access".to_owned()));
+    assert!(merged.rejected.contains(&"agents.launcher_models".to_owned()));
+
+    std::fs::write(&overlay_path, rejected_only_overlay).unwrap();
     let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
     assert!(!loaded.agents.launcher_allow_full_access);
     assert!(!loaded.agents.launcher_allow_remote_full_access);
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("agents.launcher_allow_full_access")),
-        "expected overlay rejection warning, got {warnings:?}"
+    assert_eq!(
+        loaded.agents.launcher_models.get("claude").unwrap(),
+        &vec!["sonnet".to_owned()]
     );
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("agents.launcher_allow_remote_full_access")),
-        "expected overlay rejection warning, got {warnings:?}"
+    for key in [
+        "agents.launcher_allow_full_access",
+        "agents.launcher_allow_remote_full_access",
+        "agents.launcher_models",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w.contains(key)),
+            "expected overlay rejection warning for {key}, got {warnings:?}"
+        );
+    }
+
+    // Positional TOML array for `agents` (which Serde could otherwise deserialize by field order)
+    // must be rejected while preserving unrelated valid overlay settings.
+    let positional_overlay = concat!(
+        "agents = [true, 1500, true, \"terminal\", [], [], true, { default = \"ask\", audit_enabled = true, audit_max_entries = 1000, rules = [] }, true, true, {}]\n",
+        "[font]\nsize = 17.0\n",
     );
+    let pos_merged = overlay::merge(&base_with_models, positional_overlay).unwrap();
+    assert!(pos_merged.rejected.contains(&"agents".to_owned()));
+    assert!(pos_merged.applied.contains(&"font.size".to_owned()));
+    assert!(pos_merged.warnings.iter().any(|w| w.contains("agents must be a table")));
+    let pos_cfg = Config::parse(&pos_merged.text).unwrap();
+    assert!(!pos_cfg.agents.launcher_allow_full_access);
+    assert!(!pos_cfg.agents.launcher_allow_remote_full_access);
+    assert_eq!(pos_cfg.font.size, 17.0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

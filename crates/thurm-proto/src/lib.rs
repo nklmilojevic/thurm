@@ -304,11 +304,11 @@ pub fn sanitize_agent_initial_prompt(prompt: &str) -> Result<Option<String>, &'s
     {
         return Err("initial_prompt must not contain control characters other than newline or tab");
     }
-    if normalized.trim().is_empty() {
-        return Ok(None);
-    }
     if normalized.len() > AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES {
         return Err("initial_prompt exceeds 64 KiB limit");
+    }
+    if normalized.trim().is_empty() {
+        return Ok(None);
     }
     Ok(Some(normalized))
 }
@@ -1595,8 +1595,9 @@ pub enum Request {
     /// Answers [`Response::AgentLaunchOptions`]. Requires [`CAP_AGENT_LAUNCHER`].
     ListAgentLaunchOptions,
     /// Launch a coding agent in a new PTY pane using server-resolved presets, allowlisted flags,
-    /// and optional background initial prompt dispatch.
-    /// Answers [`Response::PaneCreated`]. Requires [`CAP_AGENT_LAUNCHER`].
+    /// and optional best-effort background dispatch of `initial_prompt`.
+    /// Answers [`Response::PaneCreated`]; the pane creation response does not confirm that the
+    /// prompt was delivered. Requires [`CAP_AGENT_LAUNCHER`].
     LaunchAgentPane {
         preset: String,
         #[serde(default)]
@@ -1638,7 +1639,7 @@ pub struct AgentLaunchOption {
     pub preset: String,
     /// Whether the executable was discovered in trusted host tool directories.
     pub available: bool,
-    /// Optional default model ID for this provider (`None` uses the CLI's default).
+    /// Model ID reported by discovery, if known; `None` does not imply the CLI's default.
     #[serde(default)]
     pub default_model: Option<String>,
     /// Curated or host-configured safe model IDs for this provider.
@@ -6074,5 +6075,20 @@ mod tests {
         assert!(sanitize_agent_initial_prompt("hi\x1b[31mred").is_err());
         let oversized = "x".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
         assert!(sanitize_agent_initial_prompt(&oversized).is_err());
+        let oversized_blank = " ".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
+        assert!(sanitize_agent_initial_prompt(&oversized_blank).is_err());
+        let exact_crlf_blank = "\r\n".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES);
+        assert_eq!(sanitize_agent_initial_prompt(&exact_crlf_blank), Ok(None));
+        let exact_crlf_text = format!(
+            "{}\r\n",
+            "a".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES - 1)
+        );
+        assert_eq!(
+            sanitize_agent_initial_prompt(&exact_crlf_text)
+                .unwrap()
+                .unwrap()
+                .len(),
+            AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES
+        );
     }
 }

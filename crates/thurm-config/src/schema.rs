@@ -760,8 +760,9 @@ pub struct AgentsConfig {
     /// protected key.
     #[serde(default)]
     pub launcher_allow_remote_full_access: bool,
-    /// Optional per-provider allowlisted model IDs advertised by the in-chat agent launcher
-    /// (`[agents.launcher_models]`, keyed by provider `kind`, e.g. `claude`, `codex`, `agy`).
+    /// Optional per-provider model IDs to suggest in launcher discovery. This list does not
+    /// restrict the model IDs accepted on launch. With no nonempty list for a provider, discovery
+    /// uses the built-in suggestions for that provider.
     #[serde(default)]
     pub launcher_models: std::collections::BTreeMap<String, Vec<String>>,
 }

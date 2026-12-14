@@ -3226,6 +3226,9 @@ pub(super) struct PtyOutboxInner {
     pub(super) queued_bytes: usize,
     pub(super) writer_busy: bool,
     pub(super) closed: bool,
+    /// Latched under `mu` whenever a client submits raw or locked user input, serializing user
+    /// writes with guarded launcher initial-prompt admission (`Pane::try_write_if_untyped`).
+    pub(super) user_typed: bool,
 }
 
 #[derive(Default)]
@@ -3328,6 +3331,21 @@ impl Pane {
         let _ = self.try_write(data);
     }
 
+    /// Marks user input atomically under `pty_outbox.mu` before writing/enqueueing `data` so
+    /// background launcher prompt admission (`try_write_if_untyped`) cannot slip past user input.
+    pub(super) fn write_user_input(&self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let _ = self.try_write_inner_guarded(data, true, false, |_| {}, |_, _| {});
+    }
+
+    /// Atomically checks that no user input has occurred under `pty_outbox.mu` before
+    /// writing/enqueueing `data`. Returns `Err(())` if user input already occurred.
+    pub(super) fn try_write_if_untyped(&self, data: Vec<u8>) -> Result<bool, ()> {
+        self.try_write_inner_guarded(data, false, true, |_| {}, |_, _| {})
+    }
+
     pub(super) fn try_write(&self, data: Vec<u8>) -> bool {
         self.try_write_inner(data, |_| {}, |_, _| {})
     }
@@ -3338,13 +3356,32 @@ impl Pane {
         before_requeue: impl FnOnce(usize),
         after_requeue: impl FnOnce(&PtyOutboxInner, usize),
     ) -> bool {
+        self.try_write_inner_guarded(data, false, false, before_requeue, after_requeue)
+            .unwrap_or(false)
+    }
+
+    fn try_write_inner_guarded(
+        &self,
+        data: Vec<u8>,
+        mark_user_typed: bool,
+        require_untyped: bool,
+        before_requeue: impl FnOnce(usize),
+        after_requeue: impl FnOnce(&PtyOutboxInner, usize),
+    ) -> Result<bool, ()> {
         if data.is_empty() {
-            return true;
+            return Ok(true);
         }
         {
             let mut ob = self.pty_outbox.mu.lock();
+            if mark_user_typed {
+                ob.user_typed = true;
+                self.typed_flag.store(true, Ordering::Release);
+            }
+            if require_untyped && (ob.user_typed || self.typed_flag.load(Ordering::Acquire)) {
+                return Err(());
+            }
             if ob.closed {
-                return false;
+                return Ok(false);
             }
             if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
                 ob.writer_busy = true;
@@ -3352,12 +3389,12 @@ impl Pane {
                 if !ob.queue.is_empty()
                     && ob.queued_bytes.saturating_add(data.len()) > MAX_PTY_OUTBOX_BYTES
                 {
-                    return false;
+                    return Ok(false);
                 }
                 ob.queued_bytes = ob.queued_bytes.saturating_add(data.len());
                 ob.queue.push_back((data, 0));
                 self.pty_outbox.cv.notify_one();
-                return true;
+                return Ok(true);
             }
         }
 
@@ -3386,7 +3423,7 @@ impl Pane {
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return true;
+            return Ok(true);
         }
         if err {
             let mut ob = self.pty_outbox.mu.lock();
@@ -3395,14 +3432,14 @@ impl Pane {
             ob.queue.clear();
             ob.queued_bytes = 0;
             self.pty_outbox.cv.notify_all();
-            return false;
+            return Ok(false);
         }
         before_requeue(offset);
         let mut ob = self.pty_outbox.mu.lock();
         if ob.closed {
             ob.writer_busy = false;
             self.pty_outbox.cv.notify_all();
-            return false;
+            return Ok(false);
         }
         let rem = data.len() - offset;
         if offset == 0
@@ -3413,14 +3450,14 @@ impl Pane {
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return false;
+            return Ok(false);
         }
         ob.queued_bytes = ob.queued_bytes.saturating_add(rem);
         ob.queue.push_front((data, offset));
         after_requeue(&ob, offset);
         ob.writer_busy = false;
         self.pty_outbox.cv.notify_one();
-        true
+        Ok(true)
     }
 
     pub(super) fn merge_pending_meta(&self, meta: PendingInputMeta) {
@@ -3721,6 +3758,8 @@ pub struct PaneState {
     /// Last `shell_title` broadcast to `CAP_PANE_TITLES` clients (for spinner coalescing).
     pub(super) last_broadcast_shell_title: Option<String>,
     pub command: Option<Vec<String>>,
+    /// Started via `Request::LaunchAgentPane` direct exec: never persisted as `PaneSnapshot.command`.
+    pub(super) direct_launcher: bool,
     pub(super) shell: Option<String>,
     pub(super) pending_osc52_read: Option<u64>,
     pub hold: bool,
@@ -3949,6 +3988,7 @@ pub(super) struct InstallPane {
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
     pub(super) command: Option<Vec<String>>,
+    pub(super) direct_launcher: bool,
     pub(super) shell: Option<String>,
     pub(super) hold: bool,
     pub(super) osc_cwd: Option<String>,
@@ -4119,6 +4159,8 @@ pub struct Daemon {
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
     test_ssh_peer_pids: Mutex<HashSet<u32>>,
+    #[cfg(test)]
+    pub(super) fail_next_launcher_prompt_submit: AtomicBool,
     /// Shared count of connected Unix, WireGuard, and Iroh clients against `MAX_ACTIVE_CLIENTS`.
     pub active_clients: Arc<AtomicUsize>,
     /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
@@ -4637,6 +4679,8 @@ impl Daemon {
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            fail_next_launcher_prompt_submit: AtomicBool::new(false),
             active_clients,
             wireguard,
             iroh,

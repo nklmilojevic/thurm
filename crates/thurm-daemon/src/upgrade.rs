@@ -138,6 +138,9 @@ pub struct PaneHandoff {
     /// `StreamFilter::osc_7577_discard`): its start is not in `pending`, the rest still comes.
     #[serde(default)]
     pub osc_7577_discard: u8,
+    /// Started by `Request::LaunchAgentPane` direct exec; never saved as `PaneSnapshot.command`.
+    #[serde(default)]
+    pub direct_launcher: bool,
 }
 
 impl PaneHandoff {
