@@ -2,9 +2,9 @@ use super::*;
 use std::io::Read;
 
 pub(super) fn command(id: &str) -> Result<Command, String> {
-    let root = PathBuf::from(
-        env::var_os("THURM_MANAGED_NODE_MODULES").ok_or("configure host SDK directory")?,
-    );
+    let root = env::var_os("THURM_MANAGED_NODE_MODULES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| thurm_config::config_dir().join("managed/node_modules"));
     let (package, version, entry) = match id {
         "claude" => ("@anthropic-ai/claude-agent-sdk", "0.3.346", "sdk.mjs"),
         _ => ("@opencode-ai/sdk", "1.19.6", "dist/v2/index.js"),

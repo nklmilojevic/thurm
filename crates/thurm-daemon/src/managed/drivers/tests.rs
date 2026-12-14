@@ -1106,3 +1106,64 @@ fn nested_launch_rejects_programs_and_sdks_in_any_root() {
         assert!(restrict_paths(&mut cmd, &cwd, &roots).is_err());
     }
 }
+
+#[test]
+fn minimal_daemon_path_finds_profile_providers_and_their_interpreters() {
+    if let Some(home) = env::var_os("THURM_PATH_FIXTURE") {
+        let home = PathBuf::from(home);
+        let cwd = home.join("project");
+        let bin = home.join(".nix-profile/bin");
+        let mut cmd = command("codex").unwrap();
+        assert_eq!(
+            program("thurm-fixture-tool").unwrap(),
+            bin.join("thurm-fixture-tool")
+        );
+        restrict_paths(&mut cmd, &cwd, std::slice::from_ref(&cwd)).unwrap();
+        let (_, path) = cmd.get_envs().find(|(k, _)| *k == "PATH").unwrap();
+        let dirs: Vec<_> = env::split_paths(path.unwrap()).collect();
+        assert!(dirs.contains(&bin));
+        assert!(
+            dirs.iter()
+                .all(|dir| dir.is_absolute() && !dir.starts_with(&cwd))
+        );
+        let sdk = command("claude").unwrap();
+        assert!(Path::new(sdk.get_program()).ends_with("node"));
+        let module =
+            home.join(".config/thurm/managed/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs");
+        assert!(
+            sdk.get_envs()
+                .any(|(k, v)| k == "THURM_SDK_MODULE" && v == Some(module.as_os_str()))
+        );
+        return;
+    }
+    let root = Scratch::new();
+    let bin = root.0.join(".nix-profile/bin");
+    let sdk = root
+        .0
+        .join(".config/thurm/managed/node_modules/@anthropic-ai/claude-agent-sdk");
+    for dir in [&bin, &sdk, &root.0.join("project")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for name in ["node", "codex", "claude", "thurm-fixture-tool"] {
+        std::os::unix::fs::symlink("/bin/sh", bin.join(name)).unwrap();
+    }
+    std::fs::write(sdk.join("sdk.mjs"), "").unwrap();
+    std::fs::write(
+        sdk.join("package.json"),
+        r#"{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.346"}"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("THURM_PATH_FIXTURE", &root.0)
+        .env("HOME", &root.0)
+        .env("PATH", ".:/usr/bin:/bin:/usr/sbin:/sbin")
+        .args(["--exact", "managed::drivers::tests::minimal_daemon_path_finds_profile_providers_and_their_interpreters"]);
+    assert!(
+        crate::pty::spawn_locked(&mut cmd)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success()
+    );
+}
