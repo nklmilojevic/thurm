@@ -29,6 +29,9 @@ const MAX_ANCESTOR_WALK: usize = 4;
 /// Maximum depth walked downward when locating the newest subdirectory chain inside a discovery root.
 const MAX_DISCOVERY_DEPTH: usize = 3;
 
+/// Maximum bounded reattach passes when a discovery date chain changes during setup.
+const MAX_DISCOVERY_ATTACH_RETRIES: usize = 3;
+
 /// Maximum time `watch_sync` waits for the watcher thread to finish registering a command.
 const SYNC_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -147,6 +150,10 @@ pub struct WatchToken {
 }
 
 impl WatchToken {
+    fn same_epoch(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lifecycle, &other.lifecycle) && self.rev == other.rev
+    }
+
     fn is_valid_watch(&self) -> bool {
         self.rev != WatchLifecycle::RETIRED
             && (self.rev & 1) == 1
@@ -524,8 +531,15 @@ enum PendingOp {
 #[derive(Clone)]
 struct DesiredEntry {
     spec: WatchSpec,
+    token: WatchToken,
     generation: u64,
     seq: u64,
+}
+
+#[derive(Clone)]
+struct EvictedEntry {
+    spec: WatchSpec,
+    token: WatchToken,
 }
 
 struct SharedInner {
@@ -533,7 +547,7 @@ struct SharedInner {
     desired: HashMap<PaneId, DesiredEntry>,
     /// Panes evicted due to the descriptor cap; kept here so periodic same-path `watch_refresh`
     /// polls stay on the 500 ms fallback instead of thrashing already-admitted watches.
-    evicted: HashMap<PaneId, WatchSpec>,
+    evicted: HashMap<PaneId, EvictedEntry>,
     /// Coalesced per-pane pending operations paired with their enqueue sequence for ordered apply.
     pending: HashMap<PaneId, (u64, PendingOp)>,
     next_gen: u64,
@@ -557,6 +571,8 @@ struct Shared {
     fail_next_add_watch: AtomicBool,
     #[cfg(test)]
     before_dir_register_hook: Mutex<Option<InstallHook>>,
+    #[cfg(test)]
+    after_discovery_scan_hook: Mutex<Option<InstallHook>>,
 }
 
 impl Shared {
@@ -567,9 +583,15 @@ impl Shared {
             .desired
             .get(&pane)
             .is_some_and(|e| e.generation == generation)
+            && let Some(entry) = inner.desired.remove(&pane)
         {
-            inner.desired.remove(&pane);
-            inner.evicted.insert(pane, spec);
+            inner.evicted.insert(
+                pane,
+                EvictedEntry {
+                    spec,
+                    token: entry.token,
+                },
+            );
         }
     }
 
@@ -632,6 +654,14 @@ impl Shared {
             h(pane);
         }
     }
+
+    #[cfg(test)]
+    fn fire_after_discovery_scan_hook(&self, pane: PaneId) {
+        let hook = self.after_discovery_scan_hook.lock().clone();
+        if let Some(h) = hook {
+            h(pane);
+        }
+    }
 }
 
 /// Manages OS-native filesystem watches for panes with active `agent_subscribers`.
@@ -668,6 +698,8 @@ impl TranscriptWatcher {
                 fail_next_add_watch: AtomicBool::new(false),
                 #[cfg(test)]
                 before_dir_register_hook: Mutex::new(None),
+                #[cfg(test)]
+                after_discovery_scan_hook: Mutex::new(None),
             }),
             thread: Mutex::new(None),
         }
@@ -714,16 +746,20 @@ impl TranscriptWatcher {
             }
             if let Some(existing) = inner.desired.get(&pane)
                 && existing.spec == spec
+                && existing.token.same_epoch(token)
+                && existing.token.is_valid_watch()
             {
-                // Return the existing registration sequence so `watch_sync` still waits if an
-                // asynchronous registration for this exact target is currently in flight.
+                // Return the existing registration sequence only within the exact same active
+                // lifecycle epoch so a new subscription epoch always replaces an older backend
+                // watch token (even for the same transcript path).
                 return Some(existing.seq);
             }
             if !allow_evict
-                && inner
-                    .evicted
-                    .get(&pane)
-                    .is_some_and(|evicted_spec| evicted_spec == &spec)
+                && inner.evicted.get(&pane).is_some_and(|evicted| {
+                    evicted.spec == spec
+                        && evicted.token.same_epoch(token)
+                        && evicted.token.is_valid_watch()
+                })
             {
                 return None;
             }
@@ -736,6 +772,7 @@ impl TranscriptWatcher {
                 pane,
                 DesiredEntry {
                     spec: spec.clone(),
+                    token: token.clone(),
                     generation,
                     seq,
                 },
@@ -837,18 +874,26 @@ impl TranscriptWatcher {
         self.shared.running.load(Ordering::Acquire)
     }
 
-    /// Wait until all pending watch/unwatch operations submitted so far have been processed.
+    /// Wait until all pending watch/unwatch operations AND any OS events queued prior to this
+    /// call have finished reconciling and firing their callbacks on the watcher thread.
     #[cfg(test)]
     pub fn flush(&self) {
-        let seq = {
-            let inner = self.shared.inner.lock();
-            if inner.shutdown || inner.wake_w.is_none() {
-                return;
-            }
-            write_wake(inner.wake_w.as_ref());
-            inner.next_seq
-        };
-        self.wait_for_seq(seq);
+        // Two wake round-trips guarantee that any OS event queued before `flush()` is read in
+        // round 1, its reconciliation and `on_event` callbacks complete before round 2's wake
+        // can be dequeued, and all pending commands submitted before `flush()` have been applied.
+        for _ in 0..2 {
+            let seq = {
+                let mut inner = self.shared.inner.lock();
+                if inner.shutdown || inner.wake_w.is_none() {
+                    return;
+                }
+                inner.next_seq = inner.next_seq.wrapping_add(1);
+                let seq = inner.next_seq;
+                write_wake(inner.wake_w.as_ref());
+                seq
+            };
+            self.wait_for_seq(seq);
+        }
     }
 
     /// Total map entries currently retained across `desired`, `evicted`, and `pending`.
@@ -876,6 +921,13 @@ impl TranscriptWatcher {
     #[cfg(test)]
     pub fn set_before_dir_register_hook(&self, hook: Option<InstallHook>) {
         *self.shared.before_dir_register_hook.lock() = hook;
+    }
+
+    /// Install a test hook invoked right after scanning `newest_discovery_chain` and before
+    /// registering its directory watches.
+    #[cfg(test)]
+    pub fn set_after_discovery_scan_hook(&self, hook: Option<InstallHook>) {
+        *self.shared.after_discovery_scan_hook.lock() = hook;
     }
 
     fn wait_for_seq(&self, seq: u64) {
@@ -1396,35 +1448,45 @@ mod backend {
             root: &Path,
             allow_evict: bool,
         ) -> bool {
-            if let Some(entry) = self.panes.get_mut(&pane) {
-                for old_fd in entry.discovery_dir_fds.drain(..) {
-                    self.fd_index.remove(&old_fd.as_raw_fd());
-                    drop(old_fd);
-                }
-            }
-            let chain = newest_discovery_chain(root);
-            if chain.is_empty() {
-                return false;
-            }
-            // Attach deepest-to-shallowest so tight watch caps prioritize the active leaf day
-            // directory while normal caps watch every intermediate year/month/day directory.
-            for dir_path in chain.iter().rev() {
-                if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
-                    break;
-                }
-                let Ok((dfd, _)) = open_dir_nofollow(dir_path) else {
-                    continue;
-                };
-                let raw = dfd.as_raw_fd();
-                if self.register_vnode(shared, raw, DIR_VNODE_FFLAGS).is_ok() {
-                    self.fd_index.insert(raw, (pane, WatchRole::DiscoveryDir));
-                    if let Some(entry) = self.panes.get_mut(&pane) {
-                        entry.discovery_dir_fds.push(dfd);
+            let mut changed = false;
+            for _ in 0..MAX_DISCOVERY_ATTACH_RETRIES {
+                if let Some(entry) = self.panes.get_mut(&pane) {
+                    for old_fd in entry.discovery_dir_fds.drain(..) {
+                        self.fd_index.remove(&old_fd.as_raw_fd());
+                        drop(old_fd);
                     }
                 }
+                let chain = newest_discovery_chain(root);
+                if chain.is_empty() {
+                    return changed;
+                }
+                #[cfg(test)]
+                shared.fire_after_discovery_scan_hook(pane);
+                // Attach deepest-to-shallowest so tight watch caps prioritize the active leaf day
+                // directory while normal caps watch every intermediate year/month/day directory.
+                for dir_path in chain.iter().rev() {
+                    if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
+                        break;
+                    }
+                    let Ok((dfd, _)) = open_dir_nofollow(dir_path) else {
+                        continue;
+                    };
+                    let raw = dfd.as_raw_fd();
+                    if self.register_vnode(shared, raw, DIR_VNODE_FFLAGS).is_ok() {
+                        self.fd_index.insert(raw, (pane, WatchRole::DiscoveryDir));
+                        if let Some(entry) = self.panes.get_mut(&pane) {
+                            entry.discovery_dir_fds.push(dfd);
+                        }
+                    }
+                }
+                // Recheck whether a newer sibling directory appeared while attaching the chain;
+                // if so, immediately reattach onto the new chain within our bounded retry budget.
+                if newest_discovery_chain(root) == chain {
+                    return changed;
+                }
+                changed = true;
             }
-            // Recheck whether a newer sibling directory appeared while attaching the chain.
-            newest_discovery_chain(root) != chain
+            true
         }
 
         /// Re-open directory/file FDs after creation, deletion, rotation, directory move, or
@@ -2154,38 +2216,47 @@ mod backend {
             root: &Path,
             allow_evict: bool,
         ) -> bool {
-            let old_wds: Vec<i32> = self
-                .panes
-                .get_mut(&pane)
-                .map(|entry| entry.discovery_dir_wds.drain(..).collect())
-                .unwrap_or_default();
-            for old_wd in old_wds {
-                self.detach_wd(old_wd, pane);
-            }
-            let chain = newest_discovery_chain(root);
-            if chain.is_empty() {
-                return false;
-            }
-            for dir_path in chain.iter().rev() {
-                let Ok((dfd, dir_id)) = open_dir_nofollow(dir_path) else {
-                    continue;
-                };
-                if let AttachWdResult::Attached(wd) = self.attach_or_add_fd(
-                    shared,
-                    dfd.as_raw_fd(),
-                    dir_id,
-                    DIR_INOTIFY_MASK,
-                    true,
-                    pane,
-                    allow_evict,
-                ) && let Some(entry) = self.panes.get_mut(&pane)
-                    && entry.dir_wd != Some(wd)
-                    && !entry.discovery_dir_wds.contains(&wd)
-                {
-                    entry.discovery_dir_wds.push(wd);
+            let mut changed = false;
+            for _ in 0..MAX_DISCOVERY_ATTACH_RETRIES {
+                let old_wds: Vec<i32> = self
+                    .panes
+                    .get_mut(&pane)
+                    .map(|entry| entry.discovery_dir_wds.drain(..).collect())
+                    .unwrap_or_default();
+                for old_wd in old_wds {
+                    self.detach_wd(old_wd, pane);
                 }
+                let chain = newest_discovery_chain(root);
+                if chain.is_empty() {
+                    return changed;
+                }
+                #[cfg(test)]
+                shared.fire_after_discovery_scan_hook(pane);
+                for dir_path in chain.iter().rev() {
+                    let Ok((dfd, dir_id)) = open_dir_nofollow(dir_path) else {
+                        continue;
+                    };
+                    if let AttachWdResult::Attached(wd) = self.attach_or_add_fd(
+                        shared,
+                        dfd.as_raw_fd(),
+                        dir_id,
+                        DIR_INOTIFY_MASK,
+                        true,
+                        pane,
+                        allow_evict,
+                    ) && let Some(entry) = self.panes.get_mut(&pane)
+                        && entry.dir_wd != Some(wd)
+                        && !entry.discovery_dir_wds.contains(&wd)
+                    {
+                        entry.discovery_dir_wds.push(wd);
+                    }
+                }
+                if newest_discovery_chain(root) == chain {
+                    return changed;
+                }
+                changed = true;
             }
-            newest_discovery_chain(root) != chain
+            true
         }
 
         fn reconcile_pane(
@@ -2678,8 +2749,8 @@ mod tests {
     }
 
     #[test]
-    fn watches_appends_creation_and_rotation() {
-        let dir = temp_dir("lifecycle");
+    fn watches_creation_of_missing_file() {
+        let dir = temp_dir("lifecycle-create");
         let file_path = dir.join("session.jsonl");
         let cb_path = file_path.clone();
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -2690,67 +2761,23 @@ mod tests {
                 let _ = tx.send((pane_id, contents));
             }),
         );
-        let settle = |watcher: &TranscriptWatcher,
-                      rx: &crossbeam_channel::Receiver<(PaneId, String)>| {
-            watcher.flush();
-            while rx.recv_timeout(Duration::from_millis(25)).is_ok() {}
-        };
-        let wait_for = |rx: &crossbeam_channel::Receiver<(PaneId, String)>, needle: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let (pid, body) = rx
-                    .recv_timeout(rem)
-                    .unwrap_or_else(|e| panic!("timed out waiting for {needle}: {e}"));
-                assert_eq!(pid, 1);
-                if body.contains(needle) {
-                    return;
-                }
-            }
-        };
 
         let lc = Arc::new(WatchLifecycle::new());
-        let tok1 = lc.activate();
-        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok1);
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok);
         assert_eq!(watcher.watched_pane_count(), 1);
         assert_eq!(watcher.active_watch_count(), 1);
 
-        // Phase 1: initial file creation.
         std::fs::write(&file_path, "{\"line\":1}\n").unwrap();
-        wait_for(&rx, "\"line\":1");
-        settle(&watcher, &rx);
+        let (pid, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(pid, 1);
+        assert!(body.contains("\"line\":1"));
+
+        watcher.flush();
         assert_eq!(watcher.active_watch_count(), 2);
 
-        // Phase 2: in-place append on the newly created file.
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file_path)
-                .unwrap();
-            writeln!(f, "{{\"line\":2}}").unwrap();
-        }
-        wait_for(&rx, "\"line\":2");
-        settle(&watcher, &rx);
-
-        // Phase 3: atomic rotation via rename(tmp, file_path).
-        let tmp_path = dir.join("session.jsonl.tmp");
-        std::fs::write(&tmp_path, "{\"line\":3}\n").unwrap();
-        std::fs::rename(&tmp_path, &file_path).unwrap();
-        wait_for(&rx, "\"line\":3");
-        settle(&watcher, &rx);
-
-        // Phase 4: append after rotation must still be watched on the new inode.
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file_path)
-                .unwrap();
-            writeln!(f, "{{\"line\":4}}").unwrap();
-        }
-        wait_for(&rx, "\"line\":4");
-
-        let tok2 = lc.deactivate();
-        watcher.unwatch(1, &tok2);
+        let off = lc.deactivate();
+        watcher.unwatch(1, &off);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
@@ -2758,6 +2785,202 @@ mod tests {
 
         watcher.shutdown();
         assert!(!watcher.is_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watches_in_place_append() {
+        let dir = temp_dir("lifecycle-append");
+        let file_path = dir.join("session.jsonl");
+        std::fs::write(&file_path, "{\"line\":1}\n").unwrap();
+
+        let cb_path = file_path.clone();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let contents = std::fs::read_to_string(&cb_path).unwrap_or_default();
+                let _ = tx.send((pane_id, contents));
+            }),
+        );
+
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok);
+        assert_eq!(watcher.active_watch_count(), 2);
+
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            writeln!(f, "{{\"line\":2}}").unwrap();
+        }
+        let (pid, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(pid, 1);
+        assert!(body.contains("\"line\":2"));
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watches_atomic_rotation_and_post_rotation_append() {
+        let dir = temp_dir("lifecycle-rotate");
+        let file_path = dir.join("session.jsonl");
+        let tmp_path = dir.join("session.jsonl.tmp");
+        std::fs::write(&file_path, "{\"line\":1}\n").unwrap();
+        std::fs::write(&tmp_path, "{\"line\":3}\n").unwrap();
+
+        let cb_path = file_path.clone();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let contents = std::fs::read_to_string(&cb_path).unwrap_or_default();
+                let _ = tx.send((pane_id, contents));
+            }),
+        );
+
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok);
+        assert_eq!(watcher.active_watch_count(), 2);
+
+        // Atomic rotation via rename(tmp, file_path) with zero prior writes on this watcher.
+        std::fs::rename(&tmp_path, &file_path).unwrap();
+        let (pid, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(pid, 1);
+        assert!(body.contains("\"line\":3"));
+
+        // `flush()` performs two wake round-trips, guaranteeing every kernel event, inode
+        // reconciliation, and callback from the rotation has completed before returning.
+        watcher.flush();
+        while rx.try_recv().is_ok() {}
+        assert!(rx.try_recv().is_err());
+
+        // Append on the rotated replacement inode must produce a fresh native callback.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            writeln!(f, "{{\"line\":4}}").unwrap();
+        }
+        let (pid, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(pid, 1);
+        assert!(body.contains("\"line\":4"));
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reinstalls_same_path_watch_when_lifecycle_advances_before_unwatch() {
+        let dir = temp_dir("epoch-resub");
+        let file_path = dir.join("session.jsonl");
+        std::fs::write(&file_path, "init\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+
+        // Epoch 1: install initial watch on `file_path`.
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok1 = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok1);
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        // Departing subscriber deactivates the lifecycle, and a new subscriber activates a fresh
+        // epoch and calls `watch_sync` for the EXACT same path BEFORE the old `unwatch` arrives.
+        let tok_off = lc.deactivate();
+        let tok2 = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok2);
+
+        // Delayed stale `unwatch` from the departing subscriber must be ignored.
+        watcher.unwatch(1, &tok_off);
+        watcher.flush();
+        while rx.try_recv().is_ok() {}
+
+        // Append must fire a native callback under epoch 2 (not be suppressed by stale epoch 1).
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            writeln!(f, "epoch-2-write").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // Same invariant holds for `watch_refresh`: advancing to epoch 3 without unwatch must
+        // replace the backend token rather than deduplicating on path alone.
+        let tok_off2 = lc.deactivate();
+        let tok3 = lc.activate();
+        watcher.watch_refresh(1, WatchSpec::File(file_path.clone()), &tok3);
+        watcher.unwatch(1, &tok_off2);
+        watcher.flush();
+        while rx.try_recv().is_ok() {}
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            writeln!(f, "epoch-3-write").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reattaches_discovery_chain_when_sibling_day_appears_during_setup() {
+        let dir = temp_dir("discovery-setup-race");
+        let sessions = dir.join("sessions");
+        let yesterday = sessions.join("2026").join("04").join("09");
+        let today = sessions.join("2026").join("04").join("10");
+        std::fs::create_dir_all(&yesterday).unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+
+        // Inject sibling day directory creation RIGHT AFTER the initial `newest_discovery_chain`
+        // scan and BEFORE `2026/04` is registered on kqueue/inotify.
+        let today_for_hook = today.clone();
+        let created_once = Arc::new(AtomicBool::new(false));
+        watcher.set_after_discovery_scan_hook(Some(Arc::new(move |_| {
+            if !created_once.swap(true, Ordering::AcqRel) {
+                std::fs::create_dir_all(&today_for_hook).unwrap();
+            }
+        })));
+
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::DiscoveryDir(sessions.clone()), &tok);
+        watcher.set_after_discovery_scan_hook(None);
+
+        // Setup must detect the chain change, fire the initial callback, AND reattach its watches
+        // onto `2026/04/10`.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        watcher.flush();
+        while rx.try_recv().is_ok() {}
+
+        // Without calling `watch_refresh` or touching the watcher, create a rollout file inside
+        // the already-existing `2026/04/10` directory: native watch must fire immediately.
+        let rollout = today.join("rollout-late.jsonl");
+        std::fs::write(&rollout, "{\"ok\":true}\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

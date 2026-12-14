@@ -4102,6 +4102,132 @@ fn submit_agent_prompt_rejects_when_inner_foreground_behind_proxy_changes() {
 }
 
 #[test]
+fn subscribe_agent_v2_reinstalls_same_path_watch_across_epoch_before_stale_unwatch() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-resub-epoch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("resub-epoch.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"line 1\"}]}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+
+    let (client1, _rx1) = daemon.add_client();
+    client1.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &client1,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-resub-epoch".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &client1,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+
+    // Simulate client1 removing itself and deactivating `watch_lifecycle` under `pane.state`,
+    // then pausing BEFORE calling `transcript_watcher.unwatch(pane_id, &stale_off)`.
+    let stale_off = {
+        let mut st = pane.state.lock();
+        st.agent_subscribers.remove(&client1.id);
+        pane.watch_lifecycle.deactivate()
+    };
+
+    // Client2 subscribes to the exact same transcript path before client1's delayed `unwatch`.
+    let (client2, rx2) = daemon.add_client();
+    client2.agent_stream.store(true, Ordering::Relaxed);
+    let _ = daemon
+        .dispatch(
+            &client2,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+
+    // Now deliver client1's delayed `unwatch` and drain any initial catch-up events.
+    daemon.transcript_watcher.unwatch(pane_id, &stale_off);
+    daemon.transcript_watcher.flush();
+    while rx2.try_recv().is_ok() {}
+
+    // Appending a new line must deliver `Event::AgentStreamV2` to client2 via the OS watcher
+    // without any PTY wake or monitor tick.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"line 2"}}]}}}}"#
+        )
+        .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_line2 = false;
+    while !saw_line2 && Instant::now() < deadline {
+        match rx2.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 2) =>
+            {
+                saw_line2 = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_line2,
+        "resubscribing to the same path after deactivation before delayed unwatch must still stream native updates"
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn refresh_pane_agent_now_discards_stale_foreground_probe() {
     let dir = std::env::temp_dir().join(format!(
         "thurm-stale-fg-{}-{}",
