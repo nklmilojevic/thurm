@@ -27,6 +27,7 @@ use crate::git_safety::{
     clone_regular_file_nofollow, ensure_dirs_nofollow_within, ensure_repo_safe,
     entry_exists_nofollow, hardened_git, open_dir_nofollow_within, read_private_file_nofollow,
     remove_dir_all_nofollow, run_cmd_bounded, run_cmd_bounded_with_input, run_git_checked,
+    run_git_path_checked,
     supports_clonefile, symlinkat_file, write_private_file_atomic,
 };
 use crate::handoff::{self, CleanupOutcome, Host};
@@ -456,7 +457,7 @@ struct RepoLocation {
 fn resolve_repo_location(path: &Path) -> Result<RepoLocation, String> {
     let canon = std::fs::canonicalize(path)
         .map_err(|e| format!("cannot resolve path {}: {e}", path.display()))?;
-    if let Ok(top) = run_git_checked(&canon, &["rev-parse", "--show-toplevel"])
+    if let Ok(top) = run_git_path_checked(&canon, &["rev-parse", "--show-toplevel"])
         && !top.is_empty()
     {
         let root = std::fs::canonicalize(Path::new(&top))

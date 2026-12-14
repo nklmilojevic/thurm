@@ -386,6 +386,32 @@ pub fn run_git_checked(repo: &Path, args: &[&str]) -> Result<String, String> {
     run_git_cmd_checked(cmd, GIT_OP_TIMEOUT, MAX_GIT_META_BYTES)
 }
 
+/// Runs a hardened git command whose stdout is a single filesystem path (such as
+/// `rev-parse --show-toplevel`), stripping only the trailing line terminator(s) so
+/// leading/trailing spaces in directory names are preserved verbatim.
+pub fn run_git_path_checked(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hardened_git(repo);
+    cmd.args(args);
+    let out = run_cmd_bounded(cmd, GIT_OP_TIMEOUT, MAX_GIT_META_BYTES, MAX_GIT_META_BYTES)?;
+    if out.timed_out {
+        return Err("git command timed out".into());
+    }
+    if out.stdout_capped || out.stderr_capped {
+        return Err("git command output exceeded size limit".into());
+    }
+    if out.code == Some(0) {
+        Ok(out.stdout_lossy().trim_end_matches(['\r', '\n']).to_owned())
+    } else {
+        let err = out.stderr_lossy();
+        let trimmed = err.trim();
+        if trimmed.is_empty() {
+            Err(format!("git exited with status {:?}", out.code))
+        } else {
+            Err(trimmed.to_owned())
+        }
+    }
+}
+
 /// Runs a pre-built git `Command` with bounded output and returns trimmed stdout on success.
 pub fn run_git_cmd_checked(
     cmd: Command,

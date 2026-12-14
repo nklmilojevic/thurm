@@ -1117,9 +1117,9 @@ final class AgentChatRedesignTests: XCTestCase {
         let service = AgentLauncherService(transport: transport, preferences: AgentLauncherPreferences(defaults: defaults))
         let opt = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, defaultModel: "sonnet", models: ["sonnet"], modes: [.standard, .plan])
 
-        // 1. Resolves worktree from exact unmodified PaneInfo.cwd (not trimmed git.root) and forwards noSetup.
-        let outcome = try await service.launch(
-            sourcePane: PaneKey(testHost, 10),
+        // 1a. Local host resolves worktree from exact unmodified PaneInfo.cwd (not trimmed git.root) and forwards noSetup.
+        let localOutcome = try await service.launch(
+            sourcePane: PaneKey(localHost, 10),
             option: opt,
             model: "sonnet",
             mode: .plan,
@@ -1127,9 +1127,28 @@ final class AgentChatRedesignTests: XCTestCase {
             initialPrompt: "Build feature",
             skipProjectHooks: true
         )
-        XCTAssertEqual(outcome.pane, PaneKey(testHost, 88))
+        XCTAssertEqual(localOutcome.pane, PaneKey(localHost, 88))
         XCTAssertEqual(state.capturedRepoPaths, ["/tmp/my-repo /subdir"])
         XCTAssertEqual(state.capturedNoSetupFlags, [true])
+
+        // 1b. Remote SSH host passes git.root as local checkout candidate rather than a remote-only subdirectory cwd.
+        state.capturedRepoPaths.removeAll()
+        state.cwdForPane = "/Users/dev/my-repo/remote-only-subdir"
+        state.gitRootForPane = "/Users/dev/my-repo"
+        let remoteOutcome = try await service.launch(
+            sourcePane: PaneKey(testHost, 10),
+            option: opt,
+            model: "sonnet",
+            mode: .standard,
+            workspace: .newWorktree,
+            initialPrompt: "Remote task"
+        )
+        XCTAssertEqual(remoteOutcome.pane, PaneKey(testHost, 88))
+        XCTAssertEqual(
+            state.capturedRepoPaths,
+            ["/Users/dev/my-repo"],
+            "Remote SSH worktree launch must pass git.root, not a remote-only subdirectory cwd"
+        )
 
         // 2. Ambiguous RPC timeouts & transport failures (including live FFI envelopes) NEVER delete prepared worktree.
         for mode in ["ambiguousTimeout", "liveDaemonTimeout", "liveDirectHostTimeout", "liveConnectionLost", "liveUnreadable"] {
@@ -1672,18 +1691,38 @@ final class AgentChatRedesignTests: XCTestCase {
         await task1.value
         XCTAssertEqual(vm.composerDraft.draftText, "First prompt for parked/closed tab")
         XCTAssertNotNil(vm.composerDraft.composerBannerError)
-        XCTAssertNil(vm.composerDraft.unconfirmedPromptRecovery)
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
 
-        // 2. Unconfirmed delivery when destination is gone -> keeps draft empty (not send-ready) and offers explicit recovery.
+        // 2. Two consecutive unconfirmed deliveries when destination tabs are gone -> BOTH remain recoverable!
         state.nextOutcome = .unconfirmedDelivery("thurmd did not answer in time")
         vm.composerDraft.composerBannerError = nil
-        vm.composerDraft.draftText = "May already have been sent"
+        vm.composerDraft.draftText = "First timed-out launch prompt"
         let task2 = try XCTUnwrap(vm.launchAgentFromDraft(service: service))
         await task2.value
         XCTAssertEqual(vm.composerDraft.draftText, "", "Unconfirmed delivery must not prefill a send-ready draft")
-        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecovery, UnconfirmedPromptRecovery(
-            prompt: "May already have been sent",
-            reason: "thurmd did not answer in time"
-        ))
+
+        state.nextOutcome = .unconfirmedDelivery("the host did not answer in time")
+        vm.composerDraft.draftText = "Second timed-out launch prompt"
+        let task3 = try XCTUnwrap(vm.launchAgentFromDraft(service: service))
+        await task3.value
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 2)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[0].prompt, "First timed-out launch prompt")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[0].reason, "thurmd did not answer in time")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[1].prompt, "Second timed-out launch prompt")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[1].reason, "the host did not answer in time")
+
+        // Loading the first recovery entry removes only that entry, preserving the second.
+        let firstID = vm.composerDraft.unconfirmedPromptRecoveries[0].id
+        let secondID = vm.composerDraft.unconfirmedPromptRecoveries[1].id
+        vm.composerDraft.loadUnconfirmedPromptRecovery(id: firstID)
+        XCTAssertEqual(vm.composerDraft.draftText, "First timed-out launch prompt")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.map(\.id), [secondID])
+
+        // Dismissing the second entry leaves loaded draft text untouched.
+        vm.composerDraft.removeUnconfirmedPromptRecovery(id: secondID)
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+        XCTAssertEqual(vm.composerDraft.draftText, "First timed-out launch prompt")
     }
 }

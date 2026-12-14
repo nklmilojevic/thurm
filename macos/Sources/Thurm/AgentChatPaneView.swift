@@ -287,9 +287,16 @@ struct AgentLightboxGallery: Identifiable, Equatable, Sendable {
 
 /// Non-send-ready recovery state for an initial prompt whose RPC reply timed out or dropped,
 /// so the user can check the transcript before deciding whether to copy or resend it.
-struct UnconfirmedPromptRecovery: Equatable, Sendable {
+struct UnconfirmedPromptRecovery: Identifiable, Equatable, Sendable {
+    let id: UUID
     let prompt: String
     let reason: String
+
+    init(id: UUID = UUID(), prompt: String, reason: String) {
+        self.id = id
+        self.prompt = prompt
+        self.reason = reason
+    }
 }
 
 /// Shared eligibility predicate for starting a new agent from a shell pane's unified composer
@@ -317,7 +324,7 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
-    var unconfirmedPromptRecovery: UnconfirmedPromptRecovery? = nil
+    var unconfirmedPromptRecoveries: [UnconfirmedPromptRecovery] = []
     /// Monotonic generation bumped on send, clear, or replace so late async attachment decodes
     /// never bleed into a newer draft.
     @ObservationIgnored private(set) var generation: UInt64 = 0
@@ -327,6 +334,25 @@ final class ComposerDraftState {
         draftText = ""
         attachments = []
         composerBannerError = nil
+    }
+
+    func appendUnconfirmedPromptRecovery(prompt: String, reason: String) {
+        unconfirmedPromptRecoveries.append(UnconfirmedPromptRecovery(prompt: prompt, reason: reason))
+    }
+
+    func removeUnconfirmedPromptRecovery(id: UUID) {
+        unconfirmedPromptRecoveries.removeAll { $0.id == id }
+    }
+
+    func loadUnconfirmedPromptRecovery(id: UUID) {
+        guard let idx = unconfirmedPromptRecoveries.firstIndex(where: { $0.id == id }) else { return }
+        let recovery = unconfirmedPromptRecoveries.remove(at: idx)
+        AgentChatDraftRestorePolicy.restore(
+            failedText: recovery.prompt,
+            failedAttachments: [],
+            intoDraft: &draftText,
+            attachments: &attachments
+        )
     }
 
     func clearDraft() {
@@ -668,7 +694,7 @@ final class AgentChatPaneViewModel: ObservableObject {
                             attachments: &self.composerDraft.attachments
                         )
                     case .unconfirmedDelivery(let msg):
-                        self.composerDraft.unconfirmedPromptRecovery = UnconfirmedPromptRecovery(
+                        self.composerDraft.appendUnconfirmedPromptRecovery(
                             prompt: undeliveredPrompt,
                             reason: msg
                         )
@@ -1989,19 +2015,19 @@ private struct AgentMacComposerBannerErrorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let recovery = draftState.unconfirmedPromptRecovery {
+            ForEach(draftState.unconfirmedPromptRecoveries) { recovery in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: "questionmark.circle.fill")
                             .font(.system(size: typography.metadata))
                             .foregroundStyle(Color(nsColor: chrome.warning))
-                        Text("Delivery of your initial prompt was not confirmed (\(recovery.reason)). Check the transcript before resending.")
+                        Text("Delivery of \"\(recovery.prompt.prefix(48))\" was not confirmed (\(recovery.reason)). Check the transcript before resending.")
                             .font(.system(size: typography.caption))
                             .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                             .lineLimit(3)
                         Spacer()
                         Button {
-                            draftState.unconfirmedPromptRecovery = nil
+                            draftState.removeUnconfirmedPromptRecovery(id: recovery.id)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: typography.scaled(10), weight: .medium))
@@ -2021,13 +2047,7 @@ private struct AgentMacComposerBannerErrorView: View {
                         .buttonStyle(.plain)
 
                         Button("Load into composer") {
-                            AgentChatDraftRestorePolicy.restore(
-                                failedText: recovery.prompt,
-                                failedAttachments: [],
-                                intoDraft: &draftState.draftText,
-                                attachments: &draftState.attachments
-                            )
-                            draftState.unconfirmedPromptRecovery = nil
+                            draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
                         }
                         .font(.system(size: typography.caption, weight: .medium))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))

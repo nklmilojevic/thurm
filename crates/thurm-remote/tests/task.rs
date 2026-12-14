@@ -1420,3 +1420,73 @@ fn run_cmd_bounded_kills_grandchild_ignoring_sigterm_within_budget() {
         "expected SIGKILL fallback well under 1s, took {elapsed:?}"
     );
 }
+
+#[test]
+fn resolve_worktree_preserves_trailing_space_with_unspaced_sibling_repo() {
+    let f = TaskFixture::new("trailing-space-sibling");
+    // Fixture already created unspaced sibling `f.dir/repo` containing README.md ("hello\n").
+    // Now create sibling `f.dir/repo ` (trailing space) with its own distinct commit & subdirectory.
+    let spaced_repo = f.dir.join("repo ");
+    let spaced_subdir = spaced_repo.join("nested");
+    std::fs::create_dir_all(&spaced_subdir).unwrap();
+    git(&spaced_repo, &["init", "-q", "-b", "main"]);
+    git(&spaced_repo, &["config", "user.name", "Tester"]);
+    git(&spaced_repo, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(spaced_repo.join("SPACED_ONLY.txt"), "from spaced repo\n").unwrap();
+    git(&spaced_repo, &["add", "."]);
+    git(&spaced_repo, &["commit", "-q", "-m", "spaced commit"]);
+
+    let canon_spaced = std::fs::canonicalize(&spaced_repo).unwrap();
+    let canon_unspaced = std::fs::canonicalize(&f.repo).unwrap();
+    assert_ne!(canon_spaced, canon_unspaced);
+
+    // handoff::toplevel preserves the trailing space too.
+    assert_eq!(
+        handoff::toplevel(&spaced_subdir).unwrap(),
+        canon_spaced,
+        "handoff::toplevel must resolve the trailing-space repository, not its unspaced sibling"
+    );
+
+    let record = create_task(
+        &CreateTaskOptions {
+            path: spaced_subdir.clone(),
+            host: None,
+            branch: Some("agent/spaced".into()),
+            base: None,
+            backend: TaskBackend::GitWorktree,
+            preset: Some("claude".into()),
+            prompt: None,
+            compare_group: None,
+            trust: false,
+            no_setup: true,
+        },
+        None,
+        &f.stores,
+    )
+    .expect("create_task for trailing-space repo");
+
+    assert_eq!(
+        PathBuf::from(&record.repo),
+        canon_spaced,
+        "create_task must resolve repo to the trailing-space repository"
+    );
+    assert!(
+        Path::new(&record.worktree).join("SPACED_ONLY.txt").is_file(),
+        "prepared worktree must check out the trailing-space repo, not the unspaced sibling"
+    );
+    assert!(
+        !Path::new(&record.worktree).join("README.md").exists(),
+        "prepared worktree must not check out files from the unspaced sibling repo"
+    );
+
+    let _ = cleanup_task(
+        &record.id,
+        &CleanupTaskOptions {
+            force: true,
+            run_teardown: false,
+            defer_on_offline: false,
+        },
+        None,
+        &f.stores,
+    );
+}

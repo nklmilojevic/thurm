@@ -536,7 +536,7 @@ final class AgentLauncherService {
                     )
                     draft.composerBannerError = "Agent started, but initial prompt was not delivered: \(errorMessage)"
                 case .unconfirmedDelivery(let errorMessage):
-                    draft.unconfirmedPromptRecovery = UnconfirmedPromptRecovery(
+                    draft.appendUnconfirmedPromptRecovery(
                         prompt: prompt,
                         reason: errorMessage
                     )
@@ -733,10 +733,14 @@ final class AgentLauncherService {
                   !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AgentLauncherError.missingRepositoryPath
             }
-            // Prefer the unmodified pane `cwd` over `git.root` (which `git::probe` may have trimmed)
-            // so TasksStore resolves the worktree from the exact source directory.
+            // For local panes, pass the unmodified pane `cwd` so TasksStore resolves the exact
+            // repository directory (even if `PaneInfo.git.root` had trailing whitespace trimmed).
+            // For remote panes, `TasksStore.prepare` canonicalizes the path on the Mac before
+            // branching to RemoteHandoff, so pass `git.root` as the local checkout candidate
+            // rather than a remote-only subdirectory.
             let sourceDirectory: String
-            if let rawCwd = info?.cwd,
+            if host == localHost,
+               let rawCwd = info?.cwd,
                !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sourceDirectory = rawCwd
             } else {

@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::git_safety::{
     GIT_OP_TIMEOUT, GIT_PROBE_TIMEOUT, MAX_GIT_DIFF_BYTES, MAX_GIT_META_BYTES, SafeFileLock,
     ensure_repo_safe, hardened_git, read_private_file_nofollow, run_cmd_bounded,
-    run_cmd_bounded_with_input, run_git_checked, run_git_cmd_checked, write_private_file_atomic,
+    run_cmd_bounded_with_input, run_git_checked, run_git_cmd_checked, run_git_path_checked,
+    write_private_file_atomic,
 };
 use crate::ssh::Ssh;
 
@@ -200,7 +201,7 @@ fn git_out(repo: &Path, args: &[&str]) -> Result<String, String> {
 
 /// The top level of the repository containing `path`.
 pub fn toplevel(path: &Path) -> Result<PathBuf, String> {
-    let root = git_out(path, &["rev-parse", "--show-toplevel"])
+    let root = run_git_path_checked(path, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .map_err(|e| format!("{} is not in a git repository: {e}", path.display()))?;
     ensure_repo_safe(&root)?;
