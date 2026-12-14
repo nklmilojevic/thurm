@@ -27,6 +27,7 @@ pub(crate) const SERVER_NOT_INITIALIZED: i64 = -32002;
 /// Per-session MCP lifecycle state (one per stdio connection or HTTP `Mcp-Session-Id`).
 #[derive(Debug, Clone)]
 pub(crate) struct McpSessionState {
+    tasks: super::delegation::SessionTasks,
     pub(crate) initialized: bool,
     pub(crate) protocol_version: String,
 }
@@ -34,6 +35,7 @@ pub(crate) struct McpSessionState {
 impl Default for McpSessionState {
     fn default() -> Self {
         Self {
+            tasks: Default::default(),
             initialized: false,
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_owned(),
         }
@@ -251,10 +253,12 @@ pub(crate) fn handle_jsonrpc_message(
                     "Invalid params: expected object",
                 ));
             }
-            Some(jsonrpc_ok(
-                reply_id,
-                json!({ "tools": tools::tool_definitions() }),
-            ))
+            let tools = if scope.delegation.is_some() {
+                super::delegation::definitions()
+            } else {
+                tools::tool_definitions()
+            };
+            Some(jsonrpc_ok(reply_id, json!({ "tools": tools })))
         }
         "tools/call" => {
             if !session.initialized {
@@ -364,7 +368,13 @@ fn handle_tools_call(
         }
     };
 
-    match tools::call_tool(client, scope, tool_name, arguments) {
+    let result = match &scope.delegation {
+        Some(grant) => session
+            .tasks
+            .call(client, scope, grant, tool_name, arguments),
+        None => tools::call_tool(client, scope, tool_name, arguments),
+    };
+    match result {
         Ok(val) => {
             let text = match serde_json::to_string(&val) {
                 Ok(s) => s,
@@ -538,6 +548,37 @@ mod tests {
                         .ok_or_else(|| format!("no pane {pane}")),
                     Request::FocusHistory => Ok(Response::FocusHistory(Vec::new())),
                     Request::GetLayout => Ok(Response::Layout(Some(layout_json.clone()))),
+                    Request::ManagedChat { payload } => {
+                        let v: Value = serde_json::from_str(&payload).unwrap();
+                        let child = json!({"parent_id":"parent","task_id":"task","id":"child",
+                            "provider":"codex","pane":1,"status":"running","cwd":"private"});
+                        let body = match v["op"].as_str().unwrap() {
+                            "list" => json!({"threads":[{"id":"parent","pane":1,"seq":5},
+                                {"id":"other","pane":2,"seq":6}]}),
+                            "preview" => {
+                                assert_eq!(v["thread_id"], "parent");
+                                assert_eq!(v["seq"], 5);
+                                assert_eq!(v["provider"], "codex");
+                                assert_eq!(v["mode"], "delegate");
+                                assert_eq!(v["isolation"], "worktree");
+                                assert!(v["operation_id"].is_string());
+                                json!({"preview_id":"p","content":"review","mode":"delegate",
+                                    "provider":"codex","isolation":"worktree","seq":5})
+                            }
+                            "commit" => {
+                                assert_eq!(v["preview_id"], "p");
+                                json!({"thread":child})
+                            }
+                            "tasks" => json!({"tasks":[child]}),
+                            "result" => json!({"thread_id":"child","text":"done","status":"completed"}),
+                            "cancel" => {
+                                assert_eq!(v["task_id"], "task");
+                                json!({})
+                            }
+                            _ => panic!("{v}"),
+                        };
+                        Ok(Response::ManagedChat { payload: body.to_string() })
+                    }
                     other => Err(format!("unexpected request: {other:?}")),
                 };
                 if codec::write_message(
@@ -567,6 +608,57 @@ mod tests {
             .unwrap(),
         );
         (client, scope, handle)
+    }
+
+    #[test]
+    fn delegation_requires_a_matching_parent_and_owns_only_session_tasks() {
+        let (client, mut scope, server) = test_client_and_scope();
+        let scope = Arc::get_mut(&mut scope).unwrap();
+        let mut session = McpSessionState {
+            initialized: true,
+            protocol_version: "2025-06-18".into(),
+            ..Default::default()
+        };
+        let call = |scope: &AuthorizedScope, session: &McpSessionState, name: &str, args: Value| {
+            let params = json!({"name":name,"arguments":args});
+            handle_tools_call(json!(1), Some(&params), session, &client, scope)
+        };
+        let task = json!({"task_id":"task"});
+        let input = json!({"text":"review"});
+        assert_eq!(call(scope, &session, "task_delegate", input.clone())["error"]["code"], INVALID_PARAMS);
+        scope.delegation = Some(super::super::delegation::Grant {
+            parent: "other".into(),
+            provider: "codex".into(),
+        });
+        assert_eq!(call(scope, &session, "task_delegate", input.clone())["result"]["isError"], true);
+        scope.delegation.as_mut().unwrap().parent = "parent".into();
+        let tools = handle_jsonrpc_message(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &mut session, &client, scope,
+        ).unwrap();
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(call(scope, &session, "pane_send", json!({}))["error"]["code"], INVALID_PARAMS);
+        for extra in ["pane", "thread_id", "isolation", "provider", "command", "preview_id"] {
+            let args = json!({"text":"review",(extra):"override"});
+            assert_eq!(call(scope, &session, "task_delegate", args)["error"]["code"], INVALID_PARAMS);
+        }
+        let changed = call(scope, &session, "task_delegate", json!({"text":"different input"}));
+        assert_eq!(changed["result"]["isError"], true);
+        let sibling = McpSessionState::default();
+        let http_clone = session.clone();
+        let created = call(scope, &session, "task_delegate", input);
+        assert_eq!(created["result"]["structuredContent"], json!({"task_id":"task","status":"running"}));
+        for name in ["task_status", "task_result", "task_cancel"] {
+            assert_eq!(call(scope, &sibling, name, task.clone())["result"]["isError"], true);
+            let reply = call(scope, &http_clone, name, task.clone());
+            assert_eq!(reply["result"]["isError"], false);
+            assert!(!reply.to_string().contains("private"));
+            if name == "task_result" {
+                assert_eq!(reply["result"]["structuredContent"]["text"], "done");
+            }
+        }
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

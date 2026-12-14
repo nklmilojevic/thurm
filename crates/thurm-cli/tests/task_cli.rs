@@ -552,11 +552,26 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             }),
             ..Default::default()
         })),
-        Request::AgentStreamPage { pane: 5, .. } => Ok(Response::AgentStream(AgentStreamSnapshot {
+        Request::AgentStreamPage { pane: 5, before_seq: None, .. } => {
+            Ok(Response::AgentStream(AgentStreamSnapshot {
+                pane: 5,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("same".into()),
+                items: (3..=42).map(|seq| AgentItem {
+                    seq,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Assistant { text: format!("update {seq}") },
+                }).collect(),
+                has_more: true,
+                total_items: 42,
+            }))
+        }
+        Request::AgentStreamPage { pane: 5, before_seq: Some(3), .. } => Ok(Response::AgentStream(AgentStreamSnapshot {
             pane: 5,
             supported: true,
             agent_kind: Some("claude".into()),
-            session_id: None,
+            session_id: Some("same".into()),
             items: vec![
                 AgentItem {
                     seq: 1,
@@ -574,7 +589,7 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
                 },
             ],
             has_more: false,
-            total_items: 2,
+            total_items: 42,
         })),
         Request::TodoGet {
             list: TodoListKey::Pane(5),
@@ -682,6 +697,8 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
     assert!(prompt_text.contains("Please review the following changes"));
     assert!(prompt_text.contains("Focus on edge cases"));
     assert!(prompt_text.contains("Implement auth"));
+    assert!(prompt_text.contains("update 42"));
+    assert!(!prompt_text.contains("Original request unavailable"));
     assert!(prompt_text.contains("Write unit tests"));
     assert!(prompt_text.contains("wip auth"));
     assert!(prompt_text.contains("src/lib.rs"));
@@ -833,4 +850,85 @@ fn task_new_supports_stdin_prompt_wait_exit_code_and_rejects_bad_base_before_con
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["prompt_outcome"], "NeedsInput");
     let _ = srv.join().unwrap();
+}
+
+#[test]
+fn managed_chat_gates_legacy_daemons_and_preserves_retry_identity() {
+    let legacy = TempFixture::new("chat-legacy");
+    let server = spawn_single_conn_daemon(&legacy.socket, vec![CAP_ACTIVE_SIZE.to_owned()], |req, _| {
+        panic!("sent unsupported request {req:?}")
+    });
+    let out = legacy.thurm().args(["chat", "list"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("managed-chat-v1"), "{out:?}");
+    assert!(server.join().unwrap().is_empty());
+
+    let f = TempFixture::new("chat-start");
+    let server = spawn_single_conn_daemon(&f.socket, all_caps(), |req, _| {
+        let Request::ManagedChat { payload } = req else { panic!("{req:?}") };
+        let body: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(body, serde_json::json!({
+            "op":"start","pane":5,"provider":"codex","text":"Review 🦀",
+            "options":{"plan":true,"effort":"high"},
+            "operation_id":"01234567-1234-4123-8123-0123456789ab","issued_at_ms":123
+        }));
+        Ok(Response::ManagedChat { payload: r#"{"thread":{"id":"new"}}"#.into() })
+    });
+    let out = f.thurm().args([
+        "chat", "start", "--json", "--pane", "5", "--provider", "codex",
+        "--plan", "--effort", "high", "Review 🦀",
+        "--retry", "01234567-1234-4123-8123-0123456789ab@123",
+    ]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, b"{\"thread\":{\"id\":\"new\"}}\n");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn managed_follow_resets_the_cursor_and_unsubscribes_on_interrupt() {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    let f = TempFixture::new("chat-follow");
+    let (ready, rx) = std::sync::mpsc::channel();
+    let server = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, log| {
+        let Request::ManagedChat { payload } = req else { panic!("{req:?}") };
+        let body: Value = serde_json::from_str(payload).unwrap();
+        assert!(body.get("operation_id").is_none());
+        let id = body["subscription_id"].as_str().unwrap();
+        assert_eq!(id.len(), 36);
+        if let Some(Request::ManagedChat { payload }) = log.first() {
+            let first: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(id, first["subscription_id"]);
+        }
+        let reply = if body["op"] == "unsubscribe" {
+            json!({})
+        } else {
+            assert_eq!(body["op"], "page");
+            match log.len() {
+                0 => {
+                    assert_eq!(body["after"], 99);
+                    json!({"thread":{"id":"t"},"reset":true,"events":[{"seq":3}],"more":true})
+                }
+                1 => {
+                    assert_eq!(body["after"], 3);
+                    ready.send(()).unwrap();
+                    json!({"thread":{"id":"t"},"reset":false,"events":[{"seq":4}],"more":false})
+                }
+                _ => return Err("expected unsubscribe".into()),
+            }
+        };
+        Ok(Response::ManagedChat { payload: reply.to_string() })
+    });
+    let child = f.thurm().args(["chat", "page", "t", "--after", "99", "--follow", "--json"])
+        .stdout(Stdio::piped()).spawn().unwrap();
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The child is ours and has not been reaped.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 2);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    let Request::ManagedChat { payload } = &requests[2] else { unreachable!() };
+    assert_eq!(serde_json::from_str::<Value>(payload).unwrap()["op"], "unsubscribe");
 }

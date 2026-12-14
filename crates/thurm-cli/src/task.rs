@@ -973,6 +973,55 @@ fn run_cleanup(args: CleanupArgs, json: bool, stores: &TaskStores) -> crate::R {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Read contiguous pages from one transcript. A retained suffix alone cannot
+/// establish which prompt started the conversation.
+fn handoff_history(
+    pane: PaneId,
+    mut page: impl FnMut(Option<u64>, Duration) -> Option<thurm_proto::AgentStreamSnapshot>,
+) -> (Option<String>, Vec<thurm_proto::AgentItem>, bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut remaining = 2 * 1024 * 1024usize;
+    let mut before = None;
+    let mut session = None;
+    let mut agent = None;
+    let mut items = Vec::new();
+    let mut complete = false;
+    'pages: for _ in 0..16 {
+        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else { break };
+        let Some(snap) = page(before, timeout) else { break };
+        if !snap.supported || snap.pane != pane || snap.items.is_empty() {
+            break;
+        }
+        if before.is_none() {
+            session = snap.session_id;
+            agent = snap.agent_kind;
+        } else if session != snap.session_id || agent != snap.agent_kind {
+            break;
+        }
+        let mut expected = before.map_or(snap.total_items, |seq| seq - 1);
+        for item in snap.items.into_iter().rev() {
+            if item.seq == 0 || item.seq != expected || Instant::now() >= deadline {
+                break 'pages;
+            }
+            let Ok(bytes) = serde_json::to_vec(&item) else { break 'pages };
+            let Some(left) = remaining.checked_sub(bytes.len()) else { break 'pages };
+            remaining = left;
+            before = Some(item.seq);
+            expected -= 1;
+            items.push(item);
+        }
+        if !snap.has_more || expected == 0 {
+            complete = !snap.has_more && expected == 0;
+            break;
+        }
+        if session.as_deref().is_none_or(str::is_empty) {
+            break;
+        }
+    }
+    items.reverse();
+    (agent, items, complete)
+}
+
 fn run_handoff(
     args: HandoffArgs,
     json: bool,
@@ -996,20 +1045,25 @@ fn run_handoff(
         .as_ref()
         .and_then(|p| p.agent.as_ref())
         .map(|a| a.kind.clone());
+    let mut pane_title = pane_info.as_ref().map(|p| p.title.clone());
     let transcript_items = if client.has_capability(CAP_AGENT_STREAM) {
-        match client.request(Request::AgentStreamPage {
-            pane: from_pane,
-            before_seq: None,
-            limit: Some(40),
-        }) {
-            Ok(Response::AgentStream(snap)) => {
-                if source_agent.is_none() {
-                    source_agent = snap.agent_kind;
-                }
-                snap.items
+        let (agent, items, complete) = handoff_history(from_pane, |before_seq, timeout| {
+            match client.request_timeout(
+                Request::AgentStreamPage { pane: from_pane, before_seq, limit: Some(40) },
+                Some(timeout),
+            ) {
+                Ok(Response::AgentStream(snap)) => Some(snap),
+                _ => None,
             }
-            _ => Vec::new(),
+        });
+        source_agent = source_agent.or(agent);
+        if !complete {
+            pane_title = Some(format!(
+                "[Original request unavailable, transcript incomplete] {}",
+                pane_title.unwrap_or_default()
+            ));
         }
+        items
     } else {
         Vec::new()
     };
@@ -1105,7 +1159,7 @@ fn run_handoff(
         mode: args.mode.into(),
         source_agent,
         target_agent: args.to.clone(),
-        pane_title: pane_info.as_ref().map(|p| p.title.clone()),
+        pane_title,
         cwd: target_cwd.clone(),
         branch,
         instruction: args.instruction,
@@ -1185,6 +1239,32 @@ fn run_handoff(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn handoff_rejects_cross_session_pages_and_unverified_starts() {
+        use thurm_proto::{AgentItem, AgentItemKind, AgentStreamSnapshot};
+        for switched in [false, true] {
+            let (_, items, complete) = handoff_history(5, |before, _| {
+                let older = before.is_some();
+                Some(AgentStreamSnapshot {
+                    pane: 5,
+                    supported: true,
+                    agent_kind: Some("codex".into()),
+                    session_id: Some(if older { "other" } else { "initial" }.into()),
+                    items: vec![AgentItem {
+                        seq: if older { 1 } else { 2 },
+                        timestamp_ms: None,
+                        kind: AgentItemKind::User { text: "recent".into() },
+                    }],
+                    has_more: switched && !older,
+                    total_items: 2,
+                })
+            });
+            assert!(!complete);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].seq, 2);
+        }
+    }
 
     #[test]
     fn cli_parses_task_subcommands_and_flags() {

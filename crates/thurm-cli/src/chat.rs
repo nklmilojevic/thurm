@@ -1,0 +1,442 @@
+//! Managed chat requests share a single capability check and mutation envelope with MCP.
+use std::io::{Read, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use thurm_client::{Client, ClientError};
+use thurm_proto::{PaneId, Request, Response};
+
+#[derive(clap::Args)]
+#[command(
+    after_help = "Use - for TEXT or ANSWER to read stdin. Use --json for compact JSON.\nPreview a handoff first, then pass its preview_id to commit."
+)]
+pub struct Args {
+    /// Repeat the identical mutation after a transport error using its UUID@MILLIS.
+    #[arg(long, global = true, value_name = "UUID@MILLIS")]
+    retry: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Args)]
+struct Options {
+    /// Provider-specific reasoning effort.
+    #[arg(long)]
+    effort: Option<String>,
+    /// Request plan mode.
+    #[arg(long)]
+    plan: bool,
+    /// Attach a local PNG, JPEG or WebP file. Up to four images per turn.
+    #[arg(long, value_name = "FILE")]
+    image: Vec<std::path::PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List threads, providers, capabilities and persistence.
+    List,
+    /// Start a thread in the pane's working directory.
+    Start {
+        #[arg(long)]
+        pane: Option<PaneId>,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[command(flatten)]
+        options: Options,
+        text: String,
+    },
+    /// Read events after a sequence number.
+    Page {
+        thread_id: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u64).range(1..=100))]
+        limit: u64,
+        /// Poll with one subscription until Ctrl-C. Emits a page on each change.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Submit a turn to an existing conversation.
+    Submit {
+        thread_id: String,
+        #[command(flatten)]
+        options: Options,
+        text: String,
+    },
+    /// Stop the current turn.
+    Interrupt { thread_id: String },
+    /// Send guidance during a turn.
+    Steer { thread_id: String, text: String },
+    /// Answer a pending question or approval using IDs from page.
+    Respond {
+        thread_id: String,
+        turn_id: String,
+        decision_id: String,
+        answer: String,
+    },
+    /// Remove a managed thread.
+    Delete { thread_id: String },
+    /// Inspect outgoing content and checkout before committing a handoff.
+    Preview {
+        thread_id: String,
+        #[arg(long,value_parser=["continue","review","fork","delegate"])]
+        mode: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: Option<String>,
+        /// Source event cursor from page. For forks, select the branch point.
+        #[arg(long)]
+        seq: u64,
+        /// Shared lets the target edit the current checkout. Worktrees require a local daemon.
+        #[arg(long,value_parser=["shared","worktree"])]
+        isolation: String,
+        text: String,
+    },
+    /// Accept a reviewed preview and launch the target.
+    Commit { preview_id: String },
+    /// List delegated tasks and their status for a parent thread.
+    #[command(visible_alias = "status")]
+    Tasks { thread_id: String },
+    /// Cancel a delegated task.
+    Cancel { task_id: String },
+    /// Read the status and result of a delegated task.
+    Result { task_id: String },
+}
+
+fn uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| e.to_string())?;
+    b[6] = b[6] & 15 | 64;
+    b[8] = b[8] & 63 | 128;
+    let n = u128::from_be_bytes(b);
+    Ok(format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        n >> 96,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        n & 0xffffffffffff
+    ))
+}
+
+fn envelope(payload: &mut Value, retry: Option<&str>) -> Result<(), String> {
+    if matches!(
+        payload["op"].as_str(),
+        Some("list" | "page" | "tasks" | "result" | "unsubscribe")
+    ) {
+        if retry.is_some() {
+            return Err("--retry requires a mutation".into());
+        }
+        return Ok(());
+    }
+    let (id, time) = if let Some(token) = retry {
+        let invalid = "expected --retry UUID@MILLIS";
+        let (id, t) = token.split_once('@').ok_or(invalid)?;
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(invalid.into());
+        }
+        (id.to_owned(), t.parse::<u64>().map_err(|_| invalid)?)
+    } else {
+        (
+            uuid()?,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_millis() as u64,
+        )
+    };
+    payload["operation_id"] = json!(id);
+    payload["issued_at_ms"] = json!(time);
+    Ok(())
+}
+
+pub(crate) fn request(
+    client: &Client,
+    mut payload: Value,
+    retry: Option<&str>,
+) -> Result<Value, String> {
+    if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
+        return Err("managed chat is unavailable on this daemon (requires managed-chat-v1)".into());
+    }
+    envelope(&mut payload, retry)?;
+    let wire = payload.to_string();
+    if wire.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+        return Err("managed chat request exceeds 4 MiB after encoding".into());
+    }
+    match client.request_timeout(
+        Request::ManagedChat { payload: wire },
+        Some(Duration::from_secs(30)),
+    ) {
+        Ok(Response::ManagedChat { payload }) => serde_json::from_str::<Value>(&payload)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| "invalid managed chat reply".into()),
+        Ok(_) => Err("unexpected managed chat reply".into()),
+        Err(ClientError::Daemon(e)) => Err(crate::escape_resume_display(&e)),
+        Err(e) => match payload["operation_id"].as_str() {
+            Some(id) => Err(format!(
+                "{e}. To retry this exact operation use --retry {id}@{}",
+                payload["issued_at_ms"]
+            )),
+            None => Err(e.to_string()),
+        },
+    }
+}
+
+fn input(text: String) -> Result<String, String> {
+    let mut s = text;
+    if s == "-" {
+        s.clear();
+        std::io::stdin()
+            .take(32_769)
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
+    }
+    if s.len() > 32_768 || s.trim().is_empty() {
+        return Err("expected nonempty text up to 32 KiB".into());
+    }
+    Ok(s)
+}
+
+impl Options {
+    fn apply(self, payload: &mut Value) -> Result<(), String> {
+        if let Some(e) = self.effort {
+            payload["options"]["effort"] = json!(e)
+        }
+        if self.plan {
+            payload["options"]["plan"] = json!(true)
+        }
+        let mut remaining = 4 * 1024 * 1024;
+        let mut images = vec![];
+        if self.image.len() > 4 {
+            return Err("at most four images per turn".into());
+        }
+        for path in self.image {
+            let mut data = vec![];
+            std::fs::File::open(&path)
+                .and_then(|f| f.take(remaining + 1).read_to_end(&mut data))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            remaining = remaining
+                .checked_sub(data.len() as u64)
+                .ok_or("images exceed 4 MiB")?;
+            let kind = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "png"
+            } else if data.starts_with(b"\xff\xd8\xff") {
+                "jpeg"
+            } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+                "webp"
+            } else {
+                return Err("expected a PNG, JPEG or WebP image".into());
+            };
+            images.push(format!(
+                "data:image/{kind};base64,{}",
+                STANDARD.encode(data)
+            ));
+        }
+        if !images.is_empty() {
+            payload["options"]["images"] = json!(images)
+        }
+        Ok(())
+    }
+}
+
+impl Command {
+    fn payload(self) -> Result<Value, String> {
+        let mut v = match self {
+            Self::List => json!({"op":"list"}),
+            Self::Start {
+                pane,
+                provider,
+                model,
+                options,
+                text,
+            } => {
+                let mut v = json!({"op":"start","pane":crate::current_pane(pane)?,"provider":provider,"model":model,"text":input(text)?});
+                options.apply(&mut v)?;
+                v
+            }
+            Self::Submit {
+                thread_id,
+                text,
+                options,
+            } => {
+                let mut v = json!({"op":"submit","thread_id":thread_id,"text":input(text)?});
+                options.apply(&mut v)?;
+                v
+            }
+            Self::Page {
+                thread_id,
+                after,
+                limit,
+                ..
+            } => json!({"op":"page","thread_id":thread_id,"after":after,"limit":limit}),
+            Self::Steer { thread_id, text } => {
+                json!({"op":"steer","thread_id":thread_id,"text":input(text)?})
+            }
+            Self::Interrupt { thread_id } => json!({"op":"interrupt","thread_id":thread_id}),
+            Self::Respond {
+                thread_id,
+                turn_id,
+                decision_id,
+                answer,
+            } => {
+                json!({"op":"respond","thread_id":thread_id,"turn_id":turn_id,"decision_id":decision_id,"answer":input(answer)?})
+            }
+            Self::Delete { thread_id } => json!({"op":"delete","thread_id":thread_id}),
+            Self::Preview {
+                thread_id,
+                mode,
+                seq,
+                provider,
+                model,
+                isolation,
+                text,
+            } => {
+                json!({"op":"preview","thread_id":thread_id,"mode":mode,"seq":seq,"provider":provider,"model":model,"isolation":isolation,"text":input(text)?})
+            }
+            Self::Commit { preview_id } => json!({"op":"commit","preview_id":preview_id}),
+            Self::Tasks { thread_id } => json!({"op":"tasks","thread_id":thread_id}),
+            Self::Result { task_id } => json!({"op":"result","task_id":task_id}),
+            Self::Cancel { task_id } => json!({"op":"cancel","task_id":task_id}),
+        };
+        v.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        Ok(v)
+    }
+}
+
+fn print_reply(reply: &Value, compact: bool) -> std::io::Result<()> {
+    let text = if compact {
+        reply.to_string()
+    } else {
+        format!("{reply:#}")
+    };
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", crate::escape_resume_json(&text))?;
+    out.flush()
+}
+
+pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
+    let follow = matches!(args.command, Command::Page { follow: true, .. });
+    let mut payload = args.command.payload()?;
+    if !follow {
+        print_reply(&request(client, payload, args.retry.as_deref())?, compact)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    let id = uuid()?;
+    payload["subscription_id"] = json!(id);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(libc::SIGINT, stop.clone())?;
+    let mut previous = Value::Null;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let reply = request(client, payload.clone(), args.retry.as_deref())?;
+        let events = reply["events"].as_array().ok_or("missing events")?;
+        if previous != reply["thread"] || !events.is_empty() || reply["reset"] == true {
+            print_reply(&reply, compact)?;
+            previous = reply["thread"].clone();
+        }
+        if reply["reset"] == true {
+            payload["after"] = json!(0)
+        }
+        if let Some(event) = events.last() {
+            let next = event["seq"].as_u64().ok_or("missing event sequence")?;
+            if next <= payload["after"].as_u64().unwrap() {
+                return Err("event cursor did not advance".into());
+            }
+            payload["after"] = json!(next);
+        }
+        if reply["more"] != true || events.is_empty() {
+            std::thread::sleep(Duration::from_millis(500))
+        }
+    }
+    request(
+        client,
+        json!({"op":"unsubscribe","subscription_id":id}),
+        None,
+    )?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<Value, String> {
+        let cli =
+            crate::Cli::try_parse_from(["thurm", "chat"].into_iter().chain(args.iter().copied()))
+                .map_err(|e| e.to_string())?;
+        let crate::Cmd::Chat(chat) = cli.cmd else {
+            unreachable!()
+        };
+        let mut body = chat.command.payload()?;
+        envelope(&mut body, chat.retry.as_deref())?;
+        Ok(body)
+    }
+
+    #[test]
+    fn mutation_ids_and_scoped_requests() {
+        for args in [
+            &["start", "--pane", "4", "--provider", "codex", "test"][..],
+            &["submit", "t", "test"],
+            &["interrupt", "t"],
+            &["steer", "t", "test"],
+            &["respond", "t", "turn", "decision", "approve"],
+            &["delete", "t"],
+            &[
+                "preview",
+                "t",
+                "--mode",
+                "fork",
+                "--seq",
+                "3",
+                "--isolation",
+                "worktree",
+                "--provider",
+                "codex",
+                "test",
+            ],
+            &["commit", "p"],
+            &["cancel", "task"],
+        ] {
+            let body = parse(args).unwrap();
+            assert_eq!(body["op"], args[0]);
+            assert!(body["issued_at_ms"].is_u64());
+            let id = body["operation_id"].as_str().unwrap();
+            assert_eq!(id.len(), 36);
+            assert_eq!(&id[14..15], "4");
+            assert_ne!(body["operation_id"], parse(args).unwrap()["operation_id"]);
+            assert!(!body.as_object().unwrap().values().any(Value::is_null));
+        }
+        assert_eq!(parse(&["list"]).unwrap(), json!({"op":"list"}));
+        assert_eq!(
+            parse(&["page", "t", "--after", "8"]).unwrap(),
+            json!({"op":"page","after":8,"limit":100,"thread_id":"t"})
+        );
+        assert_eq!(
+            parse(&["tasks", "t"]).unwrap(),
+            json!({"op":"tasks","thread_id":"t"})
+        );
+        assert_eq!(
+            parse(&["result", "x"]).unwrap(),
+            json!({"op":"result","task_id":"x"})
+        );
+        assert!(parse(&["page", "t", "--limit", "101"]).is_err());
+        assert!(parse(&["submit", "t", "test", "--retry", "invalid"]).is_err());
+        assert!(parse(&["list", "--retry", "invalid"]).is_err());
+    }
+}

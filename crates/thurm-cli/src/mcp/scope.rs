@@ -60,6 +60,7 @@ impl std::error::Error for ScopeError {}
 
 /// Holds the immutable session scope alongside the bounded set of panes spawned in this session.
 pub(crate) struct AuthorizedScope {
+    pub(super) delegation: Option<super::delegation::Grant>,
     pub(crate) mode: ScopeMode,
     /// Only `Some` when explicit `--pane` was passed, or implicit local `$THURM_PANE_ID` was used.
     /// `None` for `--workspace`, `--allow-all-workspaces`, and `--remote` without `--pane`.
@@ -108,6 +109,7 @@ impl AuthorizedScope {
                 mode: ScopeMode::AllWorkspaces,
                 anchor_pane: None,
                 allowed_todo_lists,
+                delegation: None,
                 session_panes: Mutex::new(HashSet::new()),
             });
         }
@@ -205,6 +207,7 @@ impl AuthorizedScope {
                 mode: ScopeMode::AllWorkspaces,
                 anchor_pane: None,
                 allowed_todo_lists,
+                delegation: None,
                 session_panes: Mutex::new(HashSet::new()),
             });
         }
@@ -233,6 +236,7 @@ impl AuthorizedScope {
                     },
                     anchor_pane: Some(pane),
                     allowed_todo_lists,
+                    delegation: None,
                     session_panes: Mutex::new(HashSet::new()),
                 })
             }
@@ -251,6 +255,7 @@ impl AuthorizedScope {
                     // Explicitly None when `--workspace` is passed without `--pane`.
                     anchor_pane: None,
                     allowed_todo_lists,
+                    delegation: None,
                     session_panes: Mutex::new(HashSet::new()),
                 })
             }
@@ -266,6 +271,7 @@ impl AuthorizedScope {
                     },
                     anchor_pane: Some(pane),
                     allowed_todo_lists,
+                    delegation: None,
                     session_panes: Mutex::new(HashSet::new()),
                 })
             }
@@ -293,6 +299,7 @@ impl AuthorizedScope {
                         },
                         anchor_pane: Some(pane),
                         allowed_todo_lists,
+                        delegation: None,
                         session_panes: Mutex::new(HashSet::new()),
                     })
                 } else {
@@ -305,6 +312,7 @@ impl AuthorizedScope {
                         },
                         anchor_pane: Some(pane),
                         allowed_todo_lists,
+                        delegation: None,
                         session_panes: Mutex::new(HashSet::new()),
                     })
                 }
@@ -1609,6 +1617,8 @@ mod tests {
             todo_list: vec!["team".into()],
             http: None,
             token_file: None,
+            delegate_from: None,
+            delegate_provider: None,
         };
         let scope = AuthorizedScope::resolve(&client, &args, false, Some("1")).unwrap();
         assert_eq!(
