@@ -257,7 +257,7 @@ final class ManagedChat {
         self.pane = pane
         self.transport = transport ?? { request in
             let core = Core.shared
-            guard core.isConnected(pane.host), core.hasCapability(pane.host, "managed-chat-v1") else {
+            guard core.isConnected(pane.host), core.hasCapability(pane.host, "managed-chat-v2") else {
                 throw ManagedFailure("Managed chat unavailable. Waiting for this host…")
             }
             let epoch = core.connectionEpoch(for: pane.host)
