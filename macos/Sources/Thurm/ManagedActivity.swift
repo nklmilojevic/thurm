@@ -103,11 +103,17 @@ struct ManagedActivity {
         for line in lines {
             if line.hasPrefix("@@") { break }
             if line.hasPrefix("--- a/") || line.hasPrefix("+++ b/") {
-                path = line.dropFirst(6).prefix { $0 != "\t" }
+                path = line.dropFirst(6)
             } else if line.hasPrefix("rename to ") || line.hasPrefix("copy to ") {
                 path = line.dropFirst(line.hasPrefix("rename") ? 10 : 8)
-            } else if line.hasPrefix("diff --git a/"), let separator = line.range(of: " b/") {
-                path = line[separator.upperBound...]
+            } else if line.hasPrefix("diff --git a/") {
+                // Codex writes raw paths. A filename itself can contain " b/".
+                let pair = line.dropFirst("diff --git a/".count)
+                let width = (pair.utf8.count - 3) / 2
+                if width > 0, pair.utf8.count == 2 * width + 3, pair.utf8.prefix(width).elementsEqual(pair.utf8.suffix(width)),
+                   pair.utf8.dropFirst(width).starts(with: " b/".utf8) {
+                    path = Substring(String(decoding: pair.utf8.prefix(width), as: UTF8.self))
+                }
             }
         }
         let key: Data

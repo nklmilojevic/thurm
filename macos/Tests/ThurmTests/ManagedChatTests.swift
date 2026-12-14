@@ -1019,11 +1019,14 @@ extension ManagedChatTests {
         let sections = ["diff --git a/c b/c\nold mode 100644\nnew mode 100755",
                         "diff --git a/d b/d\nold mode 100755\nnew mode 100644",
                         "diff --git a/e b/f\nsimilarity index 100%\nrename from e\nrename to f",
+                        "diff --git a/one b/file b/one b/file\nnew file mode 100644",
+                        "diff --git a/a\tone b/a\tone\n+++ b/a\tone\n@@\n+one",
+                        "diff --git a/a\ttwo b/a\ttwo\n+++ b/a\ttwo\n@@\n+two",
                         "diff --git unknown1", "diff --git unknown2"]
         patch.text = sections.joined(separator: "\n")
         let files = ManagedActivity([patch]).files
         XCTAssertEqual(Set(files.values), Set(sections))
-        for (index, name) in ["c", "d", "f"].enumerated() {
+        for (index, name) in ["c", "d", "f", "one b/file", "a\tone", "a\ttwo"].enumerated() {
             XCTAssertEqual(files[Data(name.utf8)], sections[index])
         }
     }
