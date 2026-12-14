@@ -347,12 +347,32 @@ final class ManagedChat {
         catalog?.providers.first { $0.id == (thread?.provider ?? providerId) }
     }
 
-    init(pane: PaneKey, transport: Transport? = nil) {
+    private let defaults: UserDefaults
+    private var providerKey: String { "chat.provider.\(pane.host)" }
+
+    func chooseProvider(_ id: String) {
+        guard thread == nil, !busy, !canRetry,
+              catalog?.providers.contains(where: { $0.id == id && $0.available }) == true else { return }
+        providerId = id
+        defaults.set(id, forKey: providerKey)
+    }
+
+    // A temporary fallback must never overwrite a deliberate choice.
+    func restoreProvider() {
+        guard let catalog, !busy, !canRetry, imageImport == nil,
+              providerId.isEmpty || (thread == nil && draft == ManagedDraft() && model.isEmpty) else { return }
+        let preferred = defaults.string(forKey: providerKey)
+        providerId = catalog.providers.first { $0.available && $0.id == preferred }?.id
+            ?? catalog.providers.first(where: \.available)?.id ?? ""
+    }
+
+    init(pane: PaneKey, defaults: UserDefaults = .standard, transport: Transport? = nil) {
         self.pane = pane
+        self.defaults = defaults
         self.transport = transport ?? { request in
             let core = Core.shared
             guard core.isConnected(pane.host), core.hasCapability(pane.host, "managed-chat-v2") else {
-                throw ManagedFailure("Managed chat unavailable. Waiting for this host…")
+                throw ManagedFailure("Chat unavailable. Waiting for this host…")
             }
             let epoch = core.connectionEpoch(for: pane.host)
             return try await withCheckedThrowingContinuation { continuation in
@@ -363,6 +383,11 @@ final class ManagedChat {
                 }
             }
         }
+    }
+
+    func newChat() {
+        select(nil)
+        restoreProvider()
     }
 
     func select(_ next: ManagedThread?) {
@@ -391,6 +416,7 @@ final class ManagedChat {
         }
         imageImport = nil
         thread = next
+        if next == nil && providerId.isEmpty { restoreProvider() }
         preview = nil
         result = nil
         discardError()
@@ -451,6 +477,7 @@ final class ManagedChat {
         guard visible else { return }
         let subscription = UUID().uuidString
         var registered = false
+        var firstCatalog = true
         var untilRefresh = 0
         let token = refresh
         while !Task.isCancelled && token == refresh {
@@ -464,7 +491,8 @@ final class ManagedChat {
                     catalog = list
                     if !supports("queue") { serverQueue = nil }
                     if supports("queue") && queued != nil { restoreQueued() }
-                    if providerId.isEmpty { providerId = list.providers.first(where: \.available)?.id ?? "" }
+                    if firstCatalog || providerId.isEmpty { restoreProvider() }
+                    firstCatalog = false
                     if let thread {
                         if !list.threads.contains(where: { $0.id == thread.id }), !busy, !canRetry {
                             recoverMissingThread()

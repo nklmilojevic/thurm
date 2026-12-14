@@ -219,7 +219,7 @@ final class AgentChatPaneTests: XCTestCase {
         }
 
         let chatItem = viewMenu.items[todoIdx + 1]
-        XCTAssertEqual(chatItem.title, "Show Agent Chat")
+        XCTAssertEqual(chatItem.title, "Show Chat")
         XCTAssertEqual(chatItem.identifier, chatId)
         XCTAssertEqual(chatItem.action, #selector(TerminalWindowController.togglePaneChat(_:)))
         XCTAssertEqual(chatItem.keyEquivalent, "m")
@@ -253,7 +253,7 @@ final class AgentChatPaneTests: XCTestCase {
 
         XCTAssertFalse(header1.isChatToggleVisibleForTesting, "Plain shell pane must hide Chat toggle")
         XCTAssertTrue(header2.isChatToggleVisibleForTesting, "Claude + CAP_AGENT_STREAM must show Chat toggle")
-        XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Agent Chat (⇧⌘M)")
+        XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
 
         for kind in ["claude", "codex", "pi", "agy", "opencode"] {
             SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: kind)
@@ -385,7 +385,7 @@ final class AgentChatPaneTests: XCTestCase {
         manager.managedChatCapabilityChecker = { _ in true }
         defer { manager.managedChatCapabilityChecker = original }
         manager.agentStreamCapabilityChecker = { _ in true }
-        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex")
+        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex", permission: 77)
         manager.panes[other] = try makePaneInfo(id: 9002, agentKind: nil)
         let tab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane), second: .leaf(other)),
                           focused: other, zoomed: nil)
@@ -393,12 +393,12 @@ final class AgentChatPaneTests: XCTestCase {
         let content = tab.content
         defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
         content.layoutPanes()
-        XCTAssertEqual(content.headerForTesting(other)?.chatToggleToolTipForTesting, "Show Managed Chat (⇧⌘M)")
+        XCTAssertEqual(content.headerForTesting(other)?.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
         XCTAssertEqual(content.headerForTesting(pane)?.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
         content.setChatActive(true, for: pane, userInitiated: true)
         let controller = try XCTUnwrap(content.chatController(for: pane))
         let model = controller.viewModel
-        XCTAssertTrue(content.terminalChatPanes.contains(pane))
+        XCTAssertFalse(content.terminalChatPanes.contains(pane))
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
@@ -409,7 +409,8 @@ final class AgentChatPaneTests: XCTestCase {
         func selectSource(_ index: Int) async throws {
             await Task.yield()
             let picker = try XCTUnwrap(renderedControls().compactMap { $0 as? NSSegmentedControl }
-                .first { $0.segmentCount == 2 && $0.label(forSegment: 1) == "Managed chat" })
+                .first { $0.segmentCount == 2 && $0.label(forSegment: 0) == "Chat" })
+            XCTAssertEqual(picker.label(forSegment: 1), model.showManaged ? "Review terminal request" : "Terminal agent")
             picker.selectedSegment = index
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             await Task.yield()
@@ -422,20 +423,18 @@ final class AgentChatPaneTests: XCTestCase {
             if managed { XCTAssertEqual(composer?.stringValue, model.managed.draft.text) }
         }
         await Task.yield()
-        assertManaged(false)
-        try await selectSource(1)
         assertManaged(true)
         model.managed.draft.text = "Unsent"
         XCTAssertFalse(content.terminalChatPanes.contains(pane))
         controller.onFocusPane()
         XCTAssertEqual(content.focusedPane, pane)
-        try await selectSource(0)
+        try await selectSource(1)
         assertManaged(false)
         XCTAssertTrue(content.terminalChatPanes.contains(pane))
-        try await selectSource(1)
+        try await selectSource(0)
         assertManaged(true)
         XCTAssertEqual(model.managed.draft.text, "Unsent")
-        try await selectSource(0)
+        try await selectSource(1)
         manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: nil)
         content.syncAgentChatMode(for: pane, info: manager.panes[pane])
         controller.view.layoutSubtreeIfNeeded()
@@ -539,12 +538,12 @@ final class AgentChatPaneTests: XCTestCase {
         defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
 
         let chatMenuItem = NSMenuItem(
-            title: "Show Agent Chat",
+            title: "Show Chat",
             action: #selector(TerminalWindowController.togglePaneChat(_:)),
             keyEquivalent: "m"
         )
         XCTAssertTrue(wc.validateMenuItem(chatMenuItem))
-        XCTAssertEqual(chatMenuItem.title, "Show Agent Chat")
+        XCTAssertEqual(chatMenuItem.title, "Show Chat")
 
         wc.togglePaneChat(nil)
         XCTAssertTrue(tab.content.isChatActive(p1))

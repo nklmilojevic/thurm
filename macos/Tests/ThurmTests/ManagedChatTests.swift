@@ -313,6 +313,60 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertEqual(truncated?.hasMore, true)
     }
 
+    func testNewChatRemembersOnlyExplicitAvailableProviderForHost() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func load(_ pane: PaneKey, agy: Bool = true) async throws -> ManagedChat {
+            var available = agy
+            let chat = ManagedChat(pane: pane, defaults: defaults) { _ in
+                defer { available = true }
+                return """
+                {"threads":[],"providers":[
+                    {"id":"codex","name":"Codex","models":[],"capabilities":[],"available":true},
+                    {"id":"agy","name":"Antigravity","models":[],"capabilities":[],"available":\(available)}
+                ],"persistent":true}
+                """
+            }
+            let loader = Task { await chat.poll() }
+            for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+            loader.cancel()
+            await loader.value
+            XCTAssertNotNil(chat.catalog)
+            return chat
+        }
+        let first = try await load(.local(1))
+        XCTAssertEqual(first.providerId, "codex")
+        first.chooseProvider("agy")
+        let second = try await load(.local(2))
+        XCTAssertEqual(second.providerId, "agy")
+        let remote = try await load(PaneKey("other", 1))
+        XCTAssertEqual(remote.providerId, "codex")
+        let offline = try await load(.local(3), agy: false)
+        XCTAssertEqual(offline.providerId, "codex")
+        offline.chooseProvider("agy")
+        XCTAssertEqual(offline.providerId, "codex")
+        let reopened = Task { await offline.poll() }
+        for _ in 0..<100 where offline.providerId != "agy" { try await Task.sleep(for: .milliseconds(5)) }
+        reopened.cancel()
+        await reopened.value
+        XCTAssertEqual(offline.providerId, "agy")
+        let restored = try await load(.local(4))
+        XCTAssertEqual(restored.providerId, "agy")
+        first.draft.text = "Unsent"
+        first.select(thread())
+        second.chooseProvider("codex")
+        restored.restoreProvider()
+        XCTAssertEqual(restored.providerId, "codex")
+        first.newChat()
+        first.restoreProvider()
+        XCTAssertEqual(first.providerId, "agy")
+        XCTAssertEqual(first.draft.text, "Unsent")
+        first.draft.text = ""
+        first.newChat()
+        XCTAssertEqual(first.providerId, "codex")
+    }
+
     func testStartAndRespondUseManagedWireWithOriginatingPane() async throws {
         var requests: [[String: Any]] = []
         let pane = PaneKey.local(77)

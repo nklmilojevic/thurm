@@ -434,7 +434,6 @@ final class AgentChatPaneViewModel: ObservableObject {
         self.pane = pane
         self.managed = AgentStreamStore.shared.managedChat(for: pane)
         self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
-            && !SessionManager.shared.supportsAgentChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
         hostRemoval = AgentStreamStore.shared.managedHostRemoved.sink { [weak self] host in
             guard let self, pane.host == host else { return }
@@ -831,8 +830,9 @@ struct AgentChatPaneView: View {
         VStack(spacing: 0) {
             if terminalAvailable && (managedAvailable || viewModel.showManaged) {
                 Picker("Chat source", selection: $viewModel.showManaged) {
-                    Text("Terminal agent").tag(false)
-                    Text("Managed chat").tag(true)
+                    Text("Chat").tag(true)
+                    Text(viewModel.showManaged && viewModel.permissionState.prompt != nil
+                         ? "Review terminal request" : "Terminal agent").tag(false)
                 }
                 .labelsHidden().pickerStyle(.segmented).padding(8)
             }
@@ -847,6 +847,11 @@ struct AgentChatPaneView: View {
             .merge(with: Core.shared.connectionDidChange.filter { $0 == pane.host }.map { _ in () })) { _ in
             terminalAvailable = SessionManager.shared.supportsAgentChat(for: pane)
             managedAvailable = SessionManager.shared.supportsManagedChat(for: pane)
+        }
+        .onChange(of: paneState.paneInfoRevision) { _, _ in
+            if viewModel.showManaged {
+                viewModel.permissionState.refresh(info: SessionManager.shared.panes[pane])
+            }
         }
         .onChange(of: viewModel.showManaged) { _, managed in
             if managed { store.unsubscribe(pane) }

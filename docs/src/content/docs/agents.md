@@ -139,12 +139,14 @@ Managed chat is opt-in. Terminal chat works without that setup.
 For daemon-hosted conversations, see the [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
 It covers supported providers, remote access, handoffs and delegated tasks.
 
-**View › Show Agent Chat** (⌘⇧M) shows or hides a native view of the structured
-transcript, for panes that run a supported coding agent. To open agent panes in
+**View › Show Chat** (⌘⇧M) opens the native conversation on hosts with managed
+chat enabled. Choose **Terminal agent** to see a running agent’s transcript.
+On hosts without managed chat, the shortcut opens the transcript directly.
+Press ⌘⇧M again to return to Terminal. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
 `"terminal"`.
 
-Agent chat shows the structured turn history as it arrives. Its composer has
+The terminal transcript shows the structured turn history as it arrives. Its composer has
 autocomplete, and images show as inline previews. You can open referenced files
 with Quick Look, in a Neovim split or tab, or in Leaf. The
 [Web Cockpit](/remote/#in-a-browser) also shows the transcript.
