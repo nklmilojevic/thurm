@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use thurm_proto::{CreatePane, PaneId, Principal, PrincipalKind};
+use thurm_proto::{AgentLaunchMode, CreatePane, PaneId, Principal, PrincipalKind};
 
 use super::Client;
 
@@ -149,6 +149,50 @@ impl CreatePaneFingerprint {
     }
 }
 
+/// Canonical semantic fingerprint of a `LaunchAgentPane` request (excluding `size` so viewport
+/// rotation/resizing across retries still deduplicates, while differing preset/cwd/model/mode/
+/// initial_prompt are rejected).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LaunchAgentFingerprint {
+    pub(super) preset: String,
+    pub(super) cwd: Option<String>,
+    pub(super) inherit_cwd_from: Option<PaneId>,
+    pub(super) model: Option<String>,
+    pub(super) mode: AgentLaunchMode,
+    pub(super) initial_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RequestFingerprint {
+    CreatePane(CreatePaneFingerprint),
+    LaunchAgentPane(LaunchAgentFingerprint),
+}
+
+impl RequestFingerprint {
+    fn mismatch_error(&self) -> &'static str {
+        match self {
+            Self::CreatePane(_) => {
+                "idempotency_key was already used with different CreatePane parameters"
+            }
+            Self::LaunchAgentPane(_) => {
+                "idempotency_key was already used with different LaunchAgentPane parameters"
+            }
+        }
+    }
+}
+
+impl From<CreatePaneFingerprint> for RequestFingerprint {
+    fn from(fp: CreatePaneFingerprint) -> Self {
+        Self::CreatePane(fp)
+    }
+}
+
+impl From<LaunchAgentFingerprint> for RequestFingerprint {
+    fn from(fp: LaunchAgentFingerprint) -> Self {
+        Self::LaunchAgentPane(fp)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct IdempotencyCacheKey {
     pub(super) scope: IdempotencyScope,
@@ -203,11 +247,11 @@ impl InFlightSlot {
 enum CacheEntry {
     InFlight {
         slot: Arc<InFlightSlot>,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: RequestFingerprint,
     },
     Completed {
         pane: PaneId,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: RequestFingerprint,
         expires_at: Instant,
         last_used_seq: u64,
     },
@@ -283,7 +327,7 @@ enum AcquireOutcome {
 struct InFlightGuard<'a> {
     cache: &'a IdempotencyCache,
     key: IdempotencyCacheKey,
-    fingerprint: CreatePaneFingerprint,
+    fingerprint: RequestFingerprint,
     slot: Arc<InFlightSlot>,
     armed: bool,
 }
@@ -341,7 +385,7 @@ impl IdempotencyCache {
     pub(super) fn execute<F>(
         &self,
         key: IdempotencyCacheKey,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: impl Into<RequestFingerprint>,
         create: F,
     ) -> Result<PaneId, String>
     where
@@ -358,7 +402,7 @@ impl IdempotencyCache {
     pub(super) fn execute_live<F, L>(
         &self,
         key: IdempotencyCacheKey,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: impl Into<RequestFingerprint>,
         is_live: L,
         create: F,
     ) -> Result<PaneId, String>
@@ -366,14 +410,14 @@ impl IdempotencyCache {
         L: Fn(PaneId) -> bool,
         F: FnOnce() -> Result<PaneId, String>,
     {
-        self.execute_live_at(key, fingerprint, Instant::now, is_live, create)
+        self.execute_live_at(key, fingerprint.into(), Instant::now, is_live, create)
     }
 
     #[cfg(test)]
     pub(super) fn execute_at<C, F>(
         &self,
         key: IdempotencyCacheKey,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: impl Into<RequestFingerprint>,
         now_fn: C,
         create: F,
     ) -> Result<PaneId, String>
@@ -381,13 +425,13 @@ impl IdempotencyCache {
         C: Fn() -> Instant,
         F: FnOnce() -> Result<PaneId, String>,
     {
-        self.execute_live_at(key, fingerprint, now_fn, |_| true, create)
+        self.execute_live_at(key, fingerprint.into(), now_fn, |_| true, create)
     }
 
     pub(super) fn execute_live_at<C, F, L>(
         &self,
         key: IdempotencyCacheKey,
-        fingerprint: CreatePaneFingerprint,
+        fingerprint: RequestFingerprint,
         now_fn: C,
         is_live: L,
         create: F,
@@ -444,7 +488,7 @@ impl IdempotencyCache {
     fn acquire_at(
         &self,
         key: &IdempotencyCacheKey,
-        fingerprint: &CreatePaneFingerprint,
+        fingerprint: &RequestFingerprint,
         now: Instant,
     ) -> Result<AcquireOutcome, String> {
         let mut inner = self.inner.lock();
@@ -459,10 +503,7 @@ impl IdempotencyCache {
                     ..
                 } => {
                     if existing_fp != fingerprint {
-                        return Err(
-                            "idempotency_key was already used with different CreatePane parameters"
-                                .into(),
-                        );
+                        return Err(existing_fp.mismatch_error().into());
                     }
                     *last_used_seq = hit_seq;
                     Ok(AcquireOutcome::Cached(*pane))
@@ -472,10 +513,7 @@ impl IdempotencyCache {
                     fingerprint: existing_fp,
                 } => {
                     if existing_fp != fingerprint {
-                        return Err(
-                            "idempotency_key was already used with different CreatePane parameters"
-                                .into(),
-                        );
+                        return Err(existing_fp.mismatch_error().into());
                     }
                     Ok(AcquireOutcome::Waiter(Arc::clone(slot)))
                 }
@@ -509,7 +547,7 @@ impl IdempotencyCache {
         &self,
         key: &IdempotencyCacheKey,
         slot: &Arc<InFlightSlot>,
-        fingerprint: &CreatePaneFingerprint,
+        fingerprint: &RequestFingerprint,
         pane: PaneId,
         now: Instant,
     ) {
@@ -846,7 +884,7 @@ mod tests {
 
         // Synchronously acquire the InFlight waiter slot before releasing leader.
         let AcquireOutcome::Waiter(slot) = cache
-            .acquire_at(&k_panic, &fp(None), Instant::now())
+            .acquire_at(&k_panic, &fp(None).into(), Instant::now())
             .expect("waiter outcome")
         else {
             panic!("expected Waiter");

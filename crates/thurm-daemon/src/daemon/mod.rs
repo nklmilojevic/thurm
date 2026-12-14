@@ -85,6 +85,7 @@ mod dispatch;
 pub mod ext;
 mod focus;
 mod idempotency;
+mod launcher;
 mod layouts;
 mod monitor;
 mod panes;
@@ -2933,6 +2934,20 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 }
                 Response::RetiredManagedChat { payload } => payload.len().saturating_add(128),
                 Response::RetiredAgentHistory { .. } => 256,
+                Response::AgentLaunchOptions(options) => options
+                    .iter()
+                    .map(|o| {
+                        let models: usize = o.models.iter().map(|m| 16usize.saturating_add(m.len())).sum();
+                        96usize
+                            .saturating_add(o.kind.len())
+                            .saturating_add(o.name.len())
+                            .saturating_add(o.preset.len())
+                            .saturating_add(o.default_model.as_ref().map_or(0, String::len))
+                            .saturating_add(models)
+                            .saturating_add(o.modes.len().saturating_mul(16))
+                    })
+                    .sum::<usize>()
+                    .max(256),
             };
             (false, w)
         }
@@ -3905,6 +3920,11 @@ pub(super) enum RestoreLaunch<'a> {
         /// configured shell's program and arguments.
         shell: &'a [String],
     },
+    /// Safe server-side agent launch: executes `req.command` directly via `exec` without running a
+    /// login shell, using `title` as the initial pane title.
+    DirectCommand {
+        title: String,
+    },
 }
 
 /// How many seconds a pending resume line waits, past its due time, for a slow shell to come
@@ -4082,6 +4102,7 @@ pub struct Daemon {
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
+    pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
     /// Opt-in cross-reboot AES-256-GCM store for persisted scrollback (`<state_dir>/scrollback-sealed`).
@@ -4199,6 +4220,7 @@ impl Drop for Daemon {
         self.save_pool.shutdown();
         self.suspend_pool.shutdown();
         self.push_pool.shutdown();
+        self.launcher_prompt_pool.shutdown();
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
         }
@@ -4600,6 +4622,12 @@ impl Daemon {
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            launcher_prompt_pool: WorkerPool::with_idle_timeout(
+                "agent-launch-prompt",
+                16,
+                16,
+                Some(Duration::from_secs(5)),
+            ),
             seal_store,
             persistent_seal: Mutex::new(persistent_seal),
             persist_scrollback_epoch: AtomicU64::new(0),

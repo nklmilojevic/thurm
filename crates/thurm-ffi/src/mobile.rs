@@ -2687,11 +2687,12 @@ mod tests {
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_UI));
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
 
-        // CAP_AGENT_MEDIA, CAP_AGENT_STREAM, and CAP_AGENT_POLICY come from
+        // CAP_AGENT_MEDIA, CAP_AGENT_STREAM, CAP_AGENT_POLICY, and CAP_AGENT_LAUNCHER come from
         // thurm_proto::CAPABILITIES and must NOT be duplicated in mobile extra-capability slices.
         assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_STREAM));
         assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_MEDIA));
         assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_POLICY));
+        assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_LAUNCHER));
         for caps in [
             APP_CAPABILITIES,
             REMOTE_CAPABILITIES,
@@ -2700,6 +2701,7 @@ mod tests {
             assert!(!caps.contains(&thurm_proto::CAP_AGENT_STREAM));
             assert!(!caps.contains(&thurm_proto::CAP_AGENT_MEDIA));
             assert!(!caps.contains(&thurm_proto::CAP_AGENT_POLICY));
+            assert!(!caps.contains(&thurm_proto::CAP_AGENT_LAUNCHER));
         }
     }
 
@@ -2772,6 +2774,12 @@ mod tests {
             assert_eq!(
                 sent.iter()
                     .filter(|c| c.as_str() == thurm_proto::CAP_PENDING_PROMPT)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_LAUNCHER)
                     .count(),
                 1
             );

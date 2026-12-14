@@ -2883,3 +2883,70 @@ fn sidebar_defaults_parse_validate_and_roundtrip() {
     assert!(on_cfg.window.sidebar_compact);
     assert!(on_cfg.window.sidebar_host.is_empty());
 }
+
+#[test]
+fn agent_launcher_full_access_settings_default_false_and_cannot_be_enabled_in_overlay() {
+    let def = Config::default();
+    assert!(!def.agents.launcher_allow_full_access);
+    assert!(!def.agents.launcher_allow_remote_full_access);
+    assert!(def.agents.launcher_models.is_empty());
+
+    let parsed = Config::parse(
+        "[agents]\nlauncher_allow_full_access = true\nlauncher_allow_remote_full_access = true\n[agents.launcher_models]\nclaude = [\"sonnet\", \"opus\"]\n",
+    )
+    .unwrap();
+    assert!(parsed.agents.launcher_allow_full_access);
+    assert!(parsed.agents.launcher_allow_remote_full_access);
+    assert_eq!(
+        parsed.agents.launcher_models.get("claude").unwrap(),
+        &vec!["sonnet".to_owned(), "opus".to_owned()]
+    );
+
+    // Overlay (`settings.toml`) and `settings::set_at` must NEVER enable host-only full_access keys.
+    let dir = std::env::temp_dir().join(format!("thurm-launcher-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "agents.launcher_allow_full_access",
+            &serde_json::json!(true),
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "agents.launcher_allow_remote_full_access",
+            &serde_json::json!(true),
+        )
+        .is_err()
+    );
+
+    let overlay_path = dir.join("settings.toml");
+    std::fs::write(
+        &overlay_path,
+        "[agents]\nlauncher_allow_full_access = true\nlauncher_allow_remote_full_access = true\n",
+    )
+    .unwrap();
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(!loaded.agents.launcher_allow_full_access);
+    assert!(!loaded.agents.launcher_allow_remote_full_access);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("agents.launcher_allow_full_access")),
+        "expected overlay rejection warning, got {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("agents.launcher_allow_remote_full_access")),
+        "expected overlay rejection warning, got {warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

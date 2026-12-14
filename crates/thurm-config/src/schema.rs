@@ -750,6 +750,20 @@ pub struct AgentsConfig {
     /// Declarative permission policy for coding agents (`[agents.policy]`).
     #[serde(default)]
     pub policy: AgentPolicyConfig,
+    /// Allow launching agents in `full_access` mode (bypassing approval prompts / sandboxes)
+    /// via the in-chat agent launcher. Disabled by default (fail closed); host-only protected key.
+    #[serde(default)]
+    pub launcher_allow_full_access: bool,
+    /// Allow remote callers (Tailscale, WireGuard, Iroh, mobile/passive UI) to request
+    /// `full_access` mode via the in-chat agent launcher (also requires
+    /// `launcher_allow_full_access = true`). Disabled by default (fail closed); host-only
+    /// protected key.
+    #[serde(default)]
+    pub launcher_allow_remote_full_access: bool,
+    /// Optional per-provider allowlisted model IDs advertised by the in-chat agent launcher
+    /// (`[agents.launcher_models]`, keyed by provider `kind`, e.g. `claude`, `codex`, `agy`).
+    #[serde(default)]
+    pub launcher_models: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AgentsConfig {
@@ -763,6 +777,9 @@ impl Default for AgentsConfig {
             presets: Vec::new(),
             install_hooks: true,
             policy: AgentPolicyConfig::default(),
+            launcher_allow_full_access: false,
+            launcher_allow_remote_full_access: false,
+            launcher_models: std::collections::BTreeMap::new(),
         }
     }
 }

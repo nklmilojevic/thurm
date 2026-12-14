@@ -238,8 +238,24 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
             });
         }
     };
+    let mut pre_rejected = Vec::new();
     if overlay_table.remove("config_version").is_some() {
         warnings.push("settings.toml: config_version is not a setting, ignored".to_owned());
+        pre_rejected.push("config_version".to_owned());
+    }
+    if let Some(agents) = overlay_table.get_mut("agents").and_then(Value::as_table_mut) {
+        for key in [
+            "launcher_allow_full_access",
+            "launcher_allow_remote_full_access",
+        ] {
+            if agents.remove(key).is_some() {
+                let full = format!("agents.{key}");
+                warnings.push(format!(
+                    "settings.toml: {full} is host-only and cannot be set via settings.toml, ignored"
+                ));
+                pre_rejected.push(full);
+            }
+        }
     }
     let settings = leaves(&overlay_table);
     if settings.is_empty() {
@@ -247,7 +263,7 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
             text: base.to_owned(),
             warnings,
             applied: vec![],
-            rejected: vec![],
+            rejected: pre_rejected,
         });
     }
     let default_relaxed = overlay_relaxes_policy_default(&overlay_table, base_policy.default);
@@ -276,13 +292,13 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
             text: whole,
             warnings,
             applied,
-            rejected: vec![],
+            rejected: pre_rejected,
         });
     }
     // Something in the overlay is wrong: keep every setting that works, one at a time.
     let mut current = base_table;
     let mut applied = Vec::new();
-    let mut rejected = Vec::new();
+    let mut rejected = pre_rejected;
     for (path, value) in settings {
         let key = path.join(".");
         if path.len() == 3

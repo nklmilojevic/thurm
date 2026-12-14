@@ -479,13 +479,70 @@ pub fn spawn_options(l: PaneLaunch<'_>) -> SpawnOptions {
     spawn_options_with(l, shims, |k| std::env::var(k).ok())
 }
 
-/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
-/// environment (`inherited`) given.
-fn spawn_options_with(
+/// Builds [`SpawnOptions`] that directly executes `program` with `args` without running a login
+/// shell or evaluating shell startup files. Used by the safe server-side agent launcher.
+pub fn direct_spawn_options(l: PaneLaunch<'_>, program: String, args: Vec<String>) -> SpawnOptions {
+    let shims = clip_shims(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    );
+    let host_path = join_host_tool_dirs_utf8(&thurm_config::host_tool_dirs());
+    direct_spawn_options_with(
+        l,
+        program,
+        args,
+        shims,
+        host_path.as_deref(),
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn join_host_tool_dirs_utf8(dirs: &[PathBuf]) -> Option<String> {
+    let utf8_dirs: Vec<&Path> = dirs
+        .iter()
+        .filter_map(|p| p.to_str().map(Path::new))
+        .collect();
+    if utf8_dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(utf8_dirs)
+        .ok()
+        .and_then(|os| os.into_string().ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn direct_spawn_options_with(
     l: PaneLaunch<'_>,
+    program: String,
+    args: Vec<String>,
     shims: Option<PathBuf>,
+    host_path: Option<&str>,
     inherited: impl Fn(&str) -> Option<String>,
 ) -> SpawnOptions {
+    let (mut env, cwd, _) = build_pane_env_and_cwd(&l, shims, host_path, inherited);
+    // Keep PATH set to trusted host_tool_dirs (with clip shims prepended if any) so agent CLIs
+    // using `#!/usr/bin/env ...` resolve helper binaries cleanly under launchd.
+    if let Some(hp) = host_path
+        && !env.iter().any(|(k, _)| k == "PATH")
+    {
+        env.push(("PATH".into(), hp.to_owned()));
+    }
+    SpawnOptions {
+        program,
+        args,
+        argv0: None,
+        cwd,
+        env,
+        size: l.size,
+    }
+}
+
+fn build_pane_env_and_cwd(
+    l: &PaneLaunch<'_>,
+    shims: Option<PathBuf>,
+    seed_path: Option<&str>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> (Vec<(String, String)>, Option<PathBuf>, bool) {
     let cfg = l.config;
     let mut env: Vec<(String, String)> = vec![
         ("TERM".into(), cfg.terminal.term.clone()),
@@ -512,10 +569,13 @@ fn spawn_options_with(
     if let Some(dir) = cli_dir() {
         env.push(("THURM_BIN_DIR".into(), dir.display().to_string()));
     }
+    if let Some(hp) = seed_path {
+        env.push(("PATH".into(), hp.to_owned()));
+    }
     for (k, v) in &cfg.terminal.env {
         env.push((k.clone(), v.clone()));
     }
-    env.extend(l.extra_env);
+    env.extend(l.extra_env.iter().cloned());
     // OSC 7577 token is set after `[terminal.env]` and client `extra_env` so config/clients
     // can never override or share a pane's per-terminal secret token.
     env.retain(|(k, _)| k != ENV_OSC7577_TOKEN);
@@ -551,9 +611,27 @@ fn spawn_options_with(
 
     let cwd = l
         .cwd
-        .map(|c| thurm_config::expand_home(&c))
+        .as_deref()
+        .map(thurm_config::expand_home)
         .filter(|p| p.is_dir())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    (env, cwd, shims)
+}
+
+/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
+/// environment (`inherited`) given.
+fn spawn_options_with(
+    l: PaneLaunch<'_>,
+    shims: Option<PathBuf>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> SpawnOptions {
+    let cfg = l.config;
+    let resume_hook = l
+        .resume_hook
+        .filter(|_| cfg.terminal.shell_integration && l.integration_dir.is_some())
+        .filter(|(_, ticket)| is_resume_ticket(ticket));
+    let fish_hook = resume_hook.is_some() && interactive_shell_name(cfg) == "fish";
+    let (mut env, cwd, shims) = build_pane_env_and_cwd(&l, shims, None, inherited);
 
     // Explicit command: run it directly (through the user's shell so PATH from their
     // profile applies and quoting works like in an interactive shell).

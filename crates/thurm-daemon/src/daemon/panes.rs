@@ -170,9 +170,9 @@ impl Daemon {
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
-        let (spawn_command, resume_hook, title_override) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None),
-            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None),
+        let (spawn_command, resume_hook, title_override, direct_exec) = match resume_launch {
+            RestoreLaunch::Normal => (command.clone(), None, None, false),
+            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None, false),
             RestoreLaunch::FirstProcess {
                 exec,
                 ticket,
@@ -192,11 +192,13 @@ impl Daemon {
                 ),
                 None,
                 Some(title),
+                false,
             ),
+            RestoreLaunch::DirectCommand { title } => (command.clone(), None, Some(title), true),
         };
-        let opts = shell::spawn_options(shell::PaneLaunch {
+        let pane_launch = shell::PaneLaunch {
             id,
-            command: spawn_command,
+            command: spawn_command.clone(),
             cwd: cwd.clone(),
             extra_env: req.env.clone(),
             size,
@@ -206,7 +208,15 @@ impl Daemon {
             token: &token,
             resume_token: resume_token.as_deref(),
             resume_hook,
-        });
+        };
+        let opts = if direct_exec {
+            let cmd = spawn_command
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
+            shell::direct_spawn_options(pane_launch, cmd[0].clone(), cmd[1..].to_vec())
+        } else {
+            shell::spawn_options(pane_launch)
+        };
         let mut term = Terminal::new(size, self.engine.read().clone());
         term.set_shell_token(Some(token));
         let restored = restore.is_some();

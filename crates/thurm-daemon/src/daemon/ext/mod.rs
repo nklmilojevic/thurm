@@ -340,6 +340,10 @@ impl Daemon {
                         | Request::ExportReplay { .. }
                         | Request::RetiredManagedChat { .. }
                         | Request::RetiredAgentHistory { .. }
+                        | Request::LaunchAgentPane {
+                            mode: thurm_proto::AgentLaunchMode::FullAccess,
+                            ..
+                        }
                 ) {
                     return Err("not through `request`".into());
                 }

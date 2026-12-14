@@ -13,6 +13,8 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "managed_remote"
                     | "managed_persist"
                     | "managed_codex_full_access"
+                    | "launcher_allow_full_access"
+                    | "launcher_allow_remote_full_access"
             )
         })
 }
@@ -1620,6 +1622,33 @@ impl Daemon {
             Request::RetiredAgentHistory { .. } => {
                 Err("agent history has been removed; use AgentStreamPage instead".into())
             }
+            Request::ListAgentLaunchOptions => {
+                Ok(Response::AgentLaunchOptions(self.list_agent_launch_options(client)))
+            }
+            Request::LaunchAgentPane {
+                preset,
+                cwd,
+                inherit_cwd_from,
+                size,
+                model,
+                mode,
+                initial_prompt,
+                idempotency_key,
+            } => self
+                .launch_agent_pane(
+                    client,
+                    launcher::LaunchAgentPaneParams {
+                        preset,
+                        cwd,
+                        inherit_cwd_from,
+                        size,
+                        model,
+                        mode,
+                        initial_prompt,
+                        idempotency_key,
+                    },
+                )
+                .map(|pane| Response::PaneCreated { pane }),
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),
             )),
