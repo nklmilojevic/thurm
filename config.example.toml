@@ -259,6 +259,14 @@ idle_after_ms = 1500
 session_titles = true
 # Default view for panes running a supported coding agent: "terminal" or "chat".
 default_view = "terminal"
+# Managed chat is off until you list trusted absolute project directories.
+# Reserved for daemons with managed-chat-v1. Remote access includes history and control.
+# managed_roots = ["/path/to/trusted/project"]
+managed_roots = []
+# Let authenticated remote peers use managed chat on this host.
+managed_remote = false
+# Store managed chat history encrypted across restarts.
+managed_persist = false
 # Install the agent hooks (see `thurm hooks install`) when an agent launches without them.
 install_hooks = true
 # Empty presets use the installed built-in agents.

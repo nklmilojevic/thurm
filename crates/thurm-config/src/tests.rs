@@ -2883,3 +2883,43 @@ fn sidebar_defaults_parse_validate_and_roundtrip() {
     assert!(on_cfg.window.sidebar_compact);
     assert!(on_cfg.window.sidebar_host.is_empty());
 }
+
+#[test]
+fn managed_chat_requires_explicit_project_roots() {
+    for cfg in [Config::default(), Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap()] {
+        assert!(cfg.agents.managed_roots.is_empty());
+        assert!(!cfg.agents.managed_remote);
+        assert!(!cfg.agents.managed_persist);
+    }
+    let cfg = Config::parse_strict(r#"
+[agents]
+managed_roots = ["/project"]
+managed_remote = true
+managed_persist = true
+"#).unwrap();
+    assert_eq!(cfg.agents.managed_roots, [std::path::PathBuf::from("/project")]);
+    assert!(cfg.agents.managed_remote && cfg.agents.managed_persist);
+}
+
+#[test]
+fn managed_roots_reject_relative_paths_and_disable_on_lost_overlay() {
+    for root in ["", "relative", "/"] {
+        let text = format!("[agents]\nmanaged_roots = [{root:?}]");
+        assert!(Config::parse_strict(&text).unwrap_err().contains("managed_roots"));
+    }
+    let dir = std::env::temp_dir().join(format!("managed-overlay-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, r#"[agents]
+managed_roots = ["/trusted"]
+managed_remote = true
+managed_persist = true
+"#).unwrap();
+    for text in ["[agents", "[agents]\nmanaged_remote = 7", "[agents]\nmanaged_roots = [42]"] {
+        std::fs::write(overlay::path_beside(&path), text).unwrap();
+        let agents = Config::load_with_warnings_from(&path).unwrap().0.agents;
+        assert!(agents.managed_roots.is_empty());
+        assert!(!agents.managed_remote && !agents.managed_persist);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
