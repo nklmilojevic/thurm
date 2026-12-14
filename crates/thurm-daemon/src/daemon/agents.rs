@@ -12,10 +12,35 @@ pub(super) fn push_notice_kind(state: NoticeState) -> Option<crate::push::Notice
     }
 }
 
+/// Updates a pane's recorded `cwd`, clearing stale `git` metadata and probe state whenever the
+/// directory actually changes so `PaneInfo.git` can never pair repo A's root with repo B's `cwd`.
+pub(super) fn update_pane_cwd(st: &mut PaneState, next: String) -> bool {
+    if st.info.cwd.as_deref() == Some(next.as_str()) {
+        return false;
+    }
+    st.info.cwd = Some(next);
+    st.info.git = None;
+    st.git_probe = None;
+    true
+}
+
 impl Daemon {
     /// Runs the git probes requested by the monitor, one at a time.
     pub fn git_worker(self: Arc<Self>) {
-        while let Ok((id, cwd)) = self.git_rx.recv() {
+        loop {
+            if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            let (id, cwd) = crossbeam_channel::select! {
+                recv(self.git_shutdown_rx) -> _ => break,
+                recv(self.git_rx) -> msg => match msg {
+                    Ok(item) => item,
+                    Err(_) => break,
+                },
+            };
+            if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
             let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
             let mut st = pane.state.lock();
@@ -23,6 +48,16 @@ impl Daemon {
                 continue;
             }
             st.git_pending = false;
+            if st.info.cwd.as_deref() != Some(cwd.as_str()) {
+                st.git_probe = None;
+                if let Some(current_cwd) = st.info.cwd.clone()
+                    && self.git_tx.try_send((id, current_cwd.clone())).is_ok()
+                {
+                    st.git_pending = true;
+                    st.git_probe = Some((Instant::now(), current_cwd));
+                }
+                continue;
+            }
             if st.info.git != info {
                 st.info.git = info;
                 self.broadcast_pane_info(&mut st, false);
@@ -721,11 +756,13 @@ impl Daemon {
                     None
                 } else {
                     self.flush_pending_meta(pane, &mut st);
-                    if let Some(c) = probed_cwd
+                    let cwd_changed = if let Some(c) = probed_cwd
                         && (st.osc_cwd.is_none() || !st.shell_integration_seen)
                     {
-                        st.info.cwd = Some(c);
-                    }
+                        update_pane_cwd(&mut st, c)
+                    } else {
+                        false
+                    };
                     let before_agent = st.info.agent.clone();
                     let before_fg = st.info.foreground.clone();
                     let invalidated = report_live.is_some_and(|(pid, birth, live_birth, live_grp)| {
@@ -779,16 +816,15 @@ impl Daemon {
                     };
                     st.info.foreground = fg;
                     let fg_changed = st.info.foreground != before_fg;
-                    if (invalidated || agent_changed || fg_changed)
-                        && !st.agent.is_policy_pending()
-                    {
+                    let any_changed = invalidated || agent_changed || fg_changed || cwd_changed;
+                    if any_changed && !st.agent.is_policy_pending() {
                         st.info.title = pane_title(&st, st.info.foreground.as_ref());
                         self.broadcast_pane_info(&mut st, false);
                         for ev in events {
                             self.broadcast_outgoing(ev, true);
                         }
                     }
-                    Some((transcript_poll, invalidated || agent_changed || fg_changed))
+                    Some((transcript_poll, any_changed))
                 }
             };
             if let Some((transcript_poll, should_notify)) = outcome {

@@ -1420,3 +1420,191 @@ fn run_cmd_bounded_kills_grandchild_ignoring_sigterm_within_budget() {
         "expected SIGKILL fallback well under 1s, took {elapsed:?}"
     );
 }
+
+#[test]
+fn resolve_worktree_preserves_trailing_space_with_unspaced_sibling_repo() {
+    let f = TaskFixture::new("trailing-space-sibling");
+    // Fixture already created unspaced sibling `f.dir/repo` containing README.md ("hello\n").
+    // Now create sibling `f.dir/repo ` (trailing space) with its own distinct commit & subdirectory.
+    let spaced_repo = f.dir.join("repo ");
+    let spaced_subdir = spaced_repo.join("nested");
+    std::fs::create_dir_all(&spaced_subdir).unwrap();
+    git(&spaced_repo, &["init", "-q", "-b", "main"]);
+    git(&spaced_repo, &["config", "user.name", "Tester"]);
+    git(&spaced_repo, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(spaced_repo.join("SPACED_ONLY.txt"), "from spaced repo\n").unwrap();
+    git(&spaced_repo, &["add", "."]);
+    git(&spaced_repo, &["commit", "-q", "-m", "spaced commit"]);
+
+    let canon_spaced = std::fs::canonicalize(&spaced_repo).unwrap();
+    let canon_unspaced = std::fs::canonicalize(&f.repo).unwrap();
+    assert_ne!(canon_spaced, canon_unspaced);
+
+    // handoff::toplevel preserves the trailing space too.
+    assert_eq!(
+        handoff::toplevel(&spaced_subdir).unwrap(),
+        canon_spaced,
+        "handoff::toplevel must resolve the trailing-space repository, not its unspaced sibling"
+    );
+
+    let record = create_task(
+        &CreateTaskOptions {
+            path: spaced_subdir.clone(),
+            host: None,
+            branch: Some("agent/spaced".into()),
+            base: None,
+            backend: TaskBackend::GitWorktree,
+            preset: Some("claude".into()),
+            prompt: None,
+            compare_group: None,
+            trust: false,
+            no_setup: true,
+        },
+        None,
+        &f.stores,
+    )
+    .expect("create_task for trailing-space repo");
+
+    assert_eq!(
+        PathBuf::from(&record.repo),
+        canon_spaced,
+        "create_task must resolve repo to the trailing-space repository"
+    );
+    assert!(
+        Path::new(&record.worktree).join("SPACED_ONLY.txt").is_file(),
+        "prepared worktree must check out the trailing-space repo, not the unspaced sibling"
+    );
+    assert!(
+        !Path::new(&record.worktree).join("README.md").exists(),
+        "prepared worktree must not check out files from the unspaced sibling repo"
+    );
+
+    let _ = cleanup_task(
+        &record.id,
+        &CleanupTaskOptions {
+            force: true,
+            run_teardown: false,
+            defer_on_offline: false,
+        },
+        None,
+        &f.stores,
+    );
+}
+
+#[test]
+fn handoff_snapshot_preserves_trailing_space_in_separate_git_dir() {
+    let f = TaskFixture::new("separate-gitdir-space");
+    let work_tree = f.dir.join("worktree-repo");
+    let separate_git_dir = f.dir.join("custom-gitdir ");
+    std::fs::create_dir_all(&work_tree).unwrap();
+
+    let out = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg("-b")
+        .arg("main")
+        .arg("--separate-git-dir")
+        .arg(&separate_git_dir)
+        .arg(&work_tree)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git init --separate-git-dir");
+    assert!(
+        out.status.success(),
+        "git init --separate-git-dir failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(&work_tree, &["config", "user.name", "Tester"]);
+    git(&work_tree, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(work_tree.join("base.txt"), "v1\n").unwrap();
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "-q", "-m", "init"]);
+
+    // Add a dirty modification + untracked file so snapshot creates a temp index inside `git_dir`.
+    std::fs::write(work_tree.join("base.txt"), "v2\n").unwrap();
+    std::fs::write(work_tree.join("new.txt"), "untracked\n").unwrap();
+
+    // Ensure the unspaced sibling path does not exist, so trimming `--absolute-git-dir` would fail.
+    let unspaced = f.dir.join("custom-gitdir");
+    assert!(!unspaced.exists());
+
+    let snap = handoff::snapshot(&work_tree)
+        .expect("handoff::snapshot must preserve trailing space in --separate-git-dir");
+    assert!(snap.wip, "expected WIP snapshot for dirty working tree");
+    let files = git(
+        &work_tree,
+        &["ls-tree", "-r", "--name-only", &snap.commit],
+    );
+    assert!(files.contains("base.txt"));
+    assert!(files.contains("new.txt"));
+    assert!(!unspaced.exists(), "must not touch unspaced sibling path");
+}
+
+#[test]
+fn resolve_worktree_preserves_trailing_newline_with_undelimited_sibling_repo() {
+    let f = TaskFixture::new("trailing-newline-sibling");
+    // Fixture already created sibling `f.dir/repo` containing README.md ("hello\n").
+    // Now create sibling `f.dir/repo\n` whose directory name literally ends in a line feed.
+    let lf_repo = f.dir.join("repo\n");
+    let lf_subdir = lf_repo.join("nested");
+    std::fs::create_dir_all(&lf_subdir).unwrap();
+    git(&lf_repo, &["init", "-q", "-b", "main"]);
+    git(&lf_repo, &["config", "user.name", "Tester"]);
+    git(&lf_repo, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(lf_repo.join("NEWLINE_ONLY.txt"), "from lf repo\n").unwrap();
+    git(&lf_repo, &["add", "."]);
+    git(&lf_repo, &["commit", "-q", "-m", "lf commit"]);
+
+    let canon_lf = std::fs::canonicalize(&lf_repo).unwrap();
+    let canon_plain = std::fs::canonicalize(&f.repo).unwrap();
+    assert_ne!(canon_lf, canon_plain);
+
+    assert_eq!(
+        handoff::toplevel(&lf_subdir).unwrap(),
+        canon_lf,
+        "handoff::toplevel must strip only Git's single trailing newline"
+    );
+
+    let record = create_task(
+        &CreateTaskOptions {
+            path: lf_subdir.clone(),
+            host: None,
+            branch: Some("agent/lf-repo".into()),
+            base: None,
+            backend: TaskBackend::GitWorktree,
+            preset: Some("claude".into()),
+            prompt: None,
+            compare_group: None,
+            trust: false,
+            no_setup: true,
+        },
+        None,
+        &f.stores,
+    )
+    .expect("create_task for trailing-newline repo");
+
+    assert_eq!(
+        PathBuf::from(&record.repo),
+        canon_lf,
+        "create_task must resolve repo to the trailing-newline directory, not its sibling"
+    );
+    assert!(
+        Path::new(&record.worktree).join("NEWLINE_ONLY.txt").is_file(),
+        "prepared worktree must check out the trailing-newline repo"
+    );
+    assert!(
+        !Path::new(&record.worktree).join("README.md").exists(),
+        "prepared worktree must not check out files from the sibling repo"
+    );
+
+    let _ = cleanup_task(
+        &record.id,
+        &CleanupTaskOptions {
+            force: true,
+            run_teardown: false,
+            defer_on_offline: false,
+        },
+        None,
+        &f.stores,
+    );
+}

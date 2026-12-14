@@ -74,8 +74,8 @@
 //!   `ready`/`room` condvars) are leaf I/O synchronization locks; `quiesce_readers` checks
 //!   `pane.state` and `pane.pipe.state` sequentially (never nested).
 //! - `StateNotify::epoch` (`Daemon::state_notify`), `Daemon::shutdown_wake`,
-//!   `WorkerPool::state` (`crate::worker_pool`), and `Pane::clip_spool` are **strictly leaf locks**:
-//!   no other lock may ever be acquired while holding any of them.
+//!   `Daemon::git_shutdown_tx`, `WorkerPool::state` (`crate::worker_pool`), and `Pane::clip_spool`
+//!   are **strictly leaf locks**: no other lock may ever be acquired while holding any of them.
 
 mod active_size;
 mod agent_prompt;
@@ -4194,6 +4194,8 @@ pub struct Daemon {
     pending_layouts: Mutex<HashMap<u64, layouts::PendingLayout>>,
     pub(super) git_tx: crossbeam_channel::Sender<(PaneId, String)>,
     pub(super) git_rx: crossbeam_channel::Receiver<(PaneId, String)>,
+    pub(super) git_shutdown_tx: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    pub(super) git_shutdown_rx: crossbeam_channel::Receiver<()>,
     pub(super) ai: ai::Model,
     pub(super) ai_tx: Sender<AiJob>,
     pub(super) request_pool: WorkerPool,
@@ -4608,6 +4610,7 @@ impl Daemon {
             .persist
             .then(|| Store::new(state_dir.clone()));
         let git_channel = crossbeam_channel::bounded(256);
+        let git_shutdown = crossbeam_channel::bounded(0);
         let ai_channel = crossbeam_channel::bounded(64);
         let push = Arc::new(crate::push::Pusher::new(
             &state_dir,
@@ -4714,6 +4717,8 @@ impl Daemon {
             pending_layouts: Mutex::new(HashMap::new()),
             git_tx: git_channel.0,
             git_rx: git_channel.1,
+            git_shutdown_tx: Mutex::new(Some(git_shutdown.0)),
+            git_shutdown_rx: git_shutdown.1,
             ai,
             ai_tx: ai_channel.0,
             request_pool: WorkerPool::new("request", 32, 96),
@@ -4959,9 +4964,13 @@ impl Daemon {
     }
 
     pub(super) fn wake_shutdown_waiters(&self) {
-        let mut stop = self.shutdown_wake.0.lock();
-        *stop = true;
-        self.shutdown_wake.1.notify_all();
+        {
+            let mut stop = self.shutdown_wake.0.lock();
+            *stop = true;
+            self.shutdown_wake.1.notify_all();
+        }
+        let git_shutdown = self.git_shutdown_tx.lock().take();
+        drop(git_shutdown);
     }
 
     /// Sends `event` to every client (`ui_only`: the apps; the iOS app too, except for UI

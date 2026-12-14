@@ -898,6 +898,7 @@ private struct DiffBannersSection: View {
     let chrome: ChromePalette
 
     @State private var queueState: AgentPromptQueue.PaneQueueState = .init()
+    @State private var isHostConnected: Bool = true
 
     var body: some View {
         let pane = state.focusedPane
@@ -1028,9 +1029,16 @@ private struct DiffBannersSection: View {
         }
         .onAppear {
             queueState = AgentPromptQueue.shared.state(for: state.focusedPane)
+            isHostConnected = Core.shared.isConnected(state.focusedPane.host)
         }
         .onChange(of: state.focusedPane) { _, newPane in
             queueState = AgentPromptQueue.shared.state(for: newPane)
+            isHostConnected = Core.shared.isConnected(newPane.host)
+        }
+        .onReceive(Core.shared.connectionDidChange) { host in
+            if host == state.focusedPane.host {
+                isHostConnected = Core.shared.isConnected(host)
+            }
         }
         .onReceive(AgentPromptQueue.shared.$queues) { queues in
             let next = queues[state.focusedPane] ?? .init()
@@ -1107,21 +1115,38 @@ private struct DiffBannersSection: View {
                     Text("Sending review to \(queueState.lastAgentName ?? "agent")…")
                         .font(.system(size: 11, weight: .medium))
                 } else {
-                    Image(systemName: "clock")
+                    Image(systemName: queueState.isPaused ? "pause.circle.fill" : "clock")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Color(nsColor: chrome.info))
-                    Text("\(queueState.queued.count) queued review\(queueState.queued.count == 1 ? "" : "s")")
+                        .foregroundStyle(Color(nsColor: queueState.isPaused ? chrome.warning : chrome.info))
+                    Text("\(queueState.queued.count) queued review\(queueState.queued.count == 1 ? "" : "s")\(queueState.isPaused ? " · Paused" : "")")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 Spacer()
                 if !queueState.queued.isEmpty {
+                    let resumeDisabled = queueState.isPaused && !isHostConnected
+                    Button(queueState.isPaused ? "Resume" : "Pause") {
+                        if queueState.isPaused {
+                            guard Core.shared.isConnected(pane.host) else { return }
+                            AgentPromptQueue.shared.resumeQueue(for: pane)
+                        } else {
+                            AgentPromptQueue.shared.pauseQueue(for: pane)
+                        }
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: resumeDisabled
+                        ? chrome.contentDisabled
+                        : (queueState.isPaused ? chrome.accent : chrome.contentSecondary)))
+                    .disabled(resumeDisabled)
+
                     Button("Send Now") {
+                        guard Core.shared.isConnected(pane.host) else { return }
                         AgentPromptQueue.shared.sendNextNow(for: pane)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color(nsColor: queueState.isSending ? chrome.contentDisabled : chrome.accent))
-                    .disabled(queueState.isSending)
+                    .foregroundStyle(Color(nsColor: (queueState.isSending || !isHostConnected) ? chrome.contentDisabled : chrome.accent))
+                    .disabled(queueState.isSending || !isHostConnected)
 
                     Button("Clear") {
                         AgentPromptQueue.shared.clearQueue(for: pane)

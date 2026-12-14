@@ -139,7 +139,7 @@ impl Daemon {
                     {
                         // The shell's cwd (login(1) on macOS execs into the shell, same pid).
                         if let Some(c) = procinfo::cwd(pid) {
-                            st.info.cwd = Some(c);
+                            agents::update_pane_cwd(&mut st, c);
                         }
                     }
                     let idle = st.term.last_output.elapsed();

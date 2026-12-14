@@ -579,7 +579,16 @@ final class Remotes {
         Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_sync()
         let names = Set(SessionManager.shared.config.remoteNames)
-        for host in statuses.keys where !names.contains(host) {
+        reconcileRemovedHosts(remainingNames: names, configLoadError: SessionManager.shared.config.loadError)
+        syncCountdown()
+        syncSleepCheckTimer()
+        RemoteHosts.shared.handleLocalConfigChanged()
+        RemoteHosts.shared.reload()
+        Notices.shared.refresh()
+    }
+
+    func reconcileRemovedHosts(remainingNames: Set<HostId>, configLoadError: String?) {
+        for host in statuses.keys where !remainingNames.contains(host) {
             statuses.removeValue(forKey: host)
             // A host added again under this name starts afresh (its pending retry does nothing).
             connectRetries[host] = nil
@@ -588,14 +597,18 @@ final class Remotes {
             Core.shared.setDirectHost(host, isDirect: false)
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
+            if configLoadError == nil {
+                AgentMediaLoader.shared.purgeHost(host)
+                AgentStreamStore.shared.discardTerminalDrafts(for: host)
+                AgentPromptQueue.shared.clearHost(host)
+            }
             HandoffCoordinator.shared.refreshFromSession()
             Core.shared.clearRetained(host: host)
         }
-        syncCountdown()
-        syncSleepCheckTimer()
-        RemoteHosts.shared.handleLocalConfigChanged()
-        RemoteHosts.shared.reload()
-        Notices.shared.refresh()
+    }
+
+    func setStatusForTesting(_ status: RemoteStatus?, for host: HostId) {
+        statuses[host] = status
     }
 
     func phaseLabel(_ host: HostId) -> String {
@@ -1482,6 +1495,7 @@ extension SessionManager {
             if panes[info.key] == nil { panes[info.key] = info }
             paneInfoUpdated(info)
         }
+        AgentStreamStore.shared.noteHostResynced(host)
         PendingPermissionStore.shared.syncFromPanes(infos, hostFilter: host)
         if let remoteLayout {
             reconcileRemoteLayout(remoteLayout.layout, revision: remoteLayout.rev, host: host, livePanes: listed)
@@ -2838,6 +2852,7 @@ final class RemoteHosts: ObservableObject {
             if error == nil {
                 AgentMediaLoader.shared.purgeHost(host)
                 AgentStreamStore.shared.discardTerminalDrafts(for: host)
+                AgentPromptQueue.shared.clearHost(host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }

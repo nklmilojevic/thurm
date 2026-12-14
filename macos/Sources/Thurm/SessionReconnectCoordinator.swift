@@ -369,6 +369,7 @@ extension SessionManager {
             ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
         }
         reconcileLocalPaneInfosAfterResync(infos)
+        AgentStreamStore.shared.noteHostResynced(localHost)
         if liveControllers.isEmpty {
             return false
         }
