@@ -42,28 +42,31 @@ def test(root):
     bins = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
     subprocess.run(["cargo", "build", "--locked", "-p", "thurm-cli",
                     "--example", "managed_chat_pane"], check=True)
+    # Keep the disposable daemon state and sibling worktrees outside Git.
+    project = root / "project"
+    project.mkdir()
     (root / "config").mkdir()
     (root / "config/config.toml").write_text(f'[agents]\nmanaged_roots = [{json.dumps(str(root))}]\n')
     socket = str(root / "sock")
-    env = dict(PATH=os.environ["PATH"], HOME=str(root), SHELL="/bin/sh", THURM_SOCKET=socket,
+    env = dict(PATH=os.environ["PATH"], HOME=str(project), SHELL="/bin/sh", THURM_SOCKET=socket,
                THURM_CONFIG_DIR=str(root / "config"), THURM_STATE_DIR=str(root / "state"),
                THURM_MANAGED_ACP_EPHEMERAL="1", THURM_ACP_COMMAND=json.dumps([sys.executable, str(Path(__file__).resolve()), "agent"]))
 
     def cli(*args):
         return json.loads(subprocess.check_output([bins / "thurm", "--json", *args],
-                                                  env=env, cwd=root, timeout=10))
+                                                  env=env, cwd=project, timeout=10))
 
     def git(*args):
         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                         "-c", "user.name=Demo", "-c", "user.email=demo@example.org", *args],
-                       cwd=root, env=env, timeout=10, check=True)
+                       cwd=project, env=env, timeout=10, check=True)
 
     git("init", "-q")
-    (root / "fixture").write_text("committed")
+    (project / "fixture").write_text("committed")
     git("add", "--", "fixture")
     git("commit", "-qm", "base")
-    (root / "fixture").write_text("parent only")
-    daemon = subprocess.Popen([bins / "thurmd", "--foreground", "--socket", socket], env=env, cwd=root)
+    (project / "fixture").write_text("parent only")
+    daemon = subprocess.Popen([bins / "thurmd", "--foreground", "--socket", socket], env=env, cwd=project)
     try:
         for _ in range(100):
             if Path(socket).is_socket():
@@ -72,7 +75,7 @@ def test(root):
             time.sleep(0.05)
         assert Path(socket).is_socket()
         pane = subprocess.check_output([bins / "examples/managed_chat_pane", root],
-                                       env=env, cwd=root, timeout=10, text=True).strip()
+                                       env=env, cwd=project, timeout=10, text=True).strip()
         assert cli("chat", "list")["threads"] == []
         thread = cli("chat", "start", "--pane", pane, "--provider", "acp", "first")["thread"]["id"]
 
@@ -100,8 +103,8 @@ def test(root):
             completed(child["id"])
             if isolated:
                 assert preview["content"] == instruction
-                assert Path(child["cwd"]) != root
-                assert (root / "fixture").read_text() == "parent only"
+                assert Path(child["cwd"]) != project
+                assert (project / "fixture").read_text() == "parent only"
                 assert cli("chat", "result", child["task_id"])["text"] == "hello"
         print("Managed chat smoke passed")
     finally:
