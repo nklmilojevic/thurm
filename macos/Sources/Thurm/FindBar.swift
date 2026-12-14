@@ -14,6 +14,8 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     private var lastQuery = ""
     /// Test hook for observing VoiceOver announcements posted on search results.
     var announcementHandlerForTesting: ((String) -> Void)?
+    /// Test hook for observing search directions dispatched by FindBar.
+    var searchDirectionObserverForTesting: ((String) -> Void)?
 
     var searchFieldForTesting: NSSearchField { field }
     var previousButtonForTesting: NSButton { previousButton }
@@ -146,6 +148,10 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         let query = field.stringValue
         guard !query.isEmpty, let pane = content?.focusedPane else { return }
         lastQuery = query
+        if let observer = searchDirectionObserverForTesting {
+            observer(direction)
+            return
+        }
         let resp = Core.shared.request(object: [
             "Search": ["pane": pane.number, "query": query, "direction": direction],
         ], host: pane.host)

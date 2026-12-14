@@ -197,6 +197,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private static var daemonFocusSuppressionDepth = 0
     var focusSenderForTesting: ((PaneKey, Bool) -> Void)?
     var focusReportEnvOverrideForTesting: (() -> Bool)?
+    var resizeSenderForTesting: ((PaneKey, Int, Int) -> Void)?
+    var assumeVisibleForTesting = false
 
     static func withoutDaemonFocusReporting<T>(_ body: () -> T) -> T {
         daemonFocusSuppressionDepth += 1
@@ -840,8 +842,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             waitingForResizeFrame = true
             scheduleResizeFrameTimeout()
         }
-        Core.shared.resize(pane, cols: size.cols, rows: size.rows,
-                           cellWidth: size.cellWidth, cellHeight: size.cellHeight)
+        if let sender = resizeSenderForTesting {
+            sender(pane, size.cols, size.rows)
+        } else {
+            Core.shared.resize(pane, cols: size.cols, rows: size.rows,
+                               cellWidth: size.cellWidth, cellHeight: size.cellHeight)
+        }
     }
 
     /// A resize the daemon never answers (busy, or gone) must not leave the old frame on
@@ -867,7 +873,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private func updateSubscription() {
         var visible = false
         if let window = window, !isHiddenOrHasHiddenAncestor {
-            visible = window.occlusionState.contains(.visible) || Perf.ignoreOcclusion
+            visible = assumeVisibleForTesting || window.occlusionState.contains(.visible) || Perf.ignoreOcclusion
         }
         if visible && !subscribed {
             subscribed = true

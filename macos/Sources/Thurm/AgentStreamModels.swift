@@ -2340,18 +2340,21 @@ final class PaneAgentStream: ObservableObject {
         }
     }
 
-    func applySnapshot(_ snap: AgentStreamSnapshot, prepend: Bool) {
+    func applySnapshot(_ snap: AgentStreamSnapshot, prepend: Bool, preserveHistory: Bool = false) {
         if isLoading { isLoading = false }
         if isLoadingOlder { isLoadingOlder = false }
         if error != nil { error = nil }
 
         let previousSessionId = sessionId
+        let previousAgentKind = agentKind
+        let previousHasMore = hasMore
         setSupportState(snap.supported ? .supported : .unsupported)
         if agentKind != snap.agentKind { agentKind = snap.agentKind }
         if sessionId != snap.sessionId { sessionId = snap.sessionId }
 
         var nextHasMore = snap.hasMore
         var nextItems: [AgentItem]
+        var keptEarlierHistory = false
 
         if prepend {
             var bySeq: [UInt64: AgentItem] = Dictionary(
@@ -2368,18 +2371,42 @@ final class PaneAgentStream: ObservableObject {
         } else {
             if snap.supported {
                 let sameSession = previousSessionId == nil || snap.sessionId == nil || previousSessionId == snap.sessionId
+                let sameAgent = previousAgentKind == nil || snap.agentKind == nil || previousAgentKind == snap.agentKind
                 let sortedSnap = Self.dedupSorted(snap.items)
-                if sameSession && !items.isEmpty {
+                if sameSession && sameAgent && !items.isEmpty {
+                    let prevLastSeq = items.last?.seq ?? 0
+                    let snapFirstSeq = sortedSnap.first?.seq
                     let snapLastSeq = sortedSnap.last?.seq ?? 0
-                    let trailingLive = items.filter { $0.seq > snapLastSeq }
-                    nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                    let isReset = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
+                    let isContiguous = snapFirstSeq.map { $0 <= prevLastSeq + 1 } ?? false
+                    if isReset {
+                        nextItems = sortedSnap
+                    } else if preserveHistory && isContiguous, let snapFirstSeq {
+                        var bySeq: [UInt64: AgentItem] = Dictionary(
+                            items.map { ($0.seq, $0) },
+                            uniquingKeysWith: { _, new in new }
+                        )
+                        for item in sortedSnap { bySeq[item.seq] = item }
+                        nextItems = bySeq.values.sorted { $0.seq < $1.seq }
+                        let historyCeiling = maxItems * 3
+                        if nextItems.count > historyCeiling {
+                            nextItems.removeFirst(nextItems.count - historyCeiling)
+                            nextHasMore = true
+                        } else if let mergedFirst = nextItems.first?.seq, mergedFirst < snapFirstSeq {
+                            nextHasMore = previousHasMore
+                        }
+                        keptEarlierHistory = true
+                    } else {
+                        let trailingLive = items.filter { $0.seq > snapLastSeq }
+                        nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                    }
                 } else {
                     nextItems = sortedSnap
                 }
             } else {
                 nextItems = Self.dedupSorted(snap.items)
             }
-            if nextItems.count > maxItems {
+            if !keptEarlierHistory && nextItems.count > maxItems {
                 nextItems.removeFirst(nextItems.count - maxItems)
                 nextHasMore = true
             }

@@ -469,6 +469,8 @@ final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
     let composerDraft: ComposerDraftState
     let permissionState: AgentPanePermissionState
+    @Published private(set) var stream: PaneAgentStream
+    @Published private(set) var paneState: AgentPaneLiveState
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
     @Published var isFindVisible = false
@@ -489,8 +491,66 @@ final class AgentChatPaneViewModel: ObservableObject {
     ) {
         self.pane = pane
         self.composerDraft = composerDraft ?? store.terminalComposerDraft(for: pane)
+        self.stream = store.stream(for: pane)
+        self.paneState = store.paneState(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
         store.registerMountedDraftOwner(self, for: pane)
+    }
+
+    func bindStream(_ nextStream: PaneAgentStream) {
+        if stream !== nextStream {
+            stream = nextStream
+        }
+    }
+
+    func bindPaneState(_ nextState: AgentPaneLiveState) {
+        if paneState !== nextState {
+            paneState = nextState
+        }
+    }
+
+    func rebindLiveState(from store: AgentStreamStore = .shared) {
+        bindStream(store.stream(for: pane))
+        bindPaneState(store.paneState(for: pane))
+        permissionState.refresh(info: SessionManager.shared.panes[pane])
+    }
+
+    @discardableResult
+    func submitDraftIfAllowed(
+        store: AgentStreamStore = .shared,
+        onScrollToBottom: @MainActor () -> Void = {}
+    ) -> Bool {
+        guard paneState.hasAgent else { return false }
+        let text = composerDraft.draftText
+        let attachments = composerDraft.attachments
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+
+        composerDraft.composerBannerError = nil
+        if paneState.isWorking {
+            store.queuePrompt(pane: pane, text: text, attachments: attachments)
+            composerDraft.draftText = ""
+            composerDraft.attachments = []
+            onScrollToBottom()
+            return true
+        }
+
+        composerDraft.draftText = ""
+        composerDraft.attachments = []
+        onScrollToBottom()
+        let draftState = composerDraft
+        let generation = draftState.generation
+        store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
+            if case .failure(let err) = result {
+                draftState.restoreFailedSend(
+                    text: text,
+                    attachments: attachments,
+                    errorMessage: err.message,
+                    expectedGeneration: generation
+                )
+            }
+        }
+        return true
     }
 
     var activeFindMatchID: String? {
@@ -534,18 +594,32 @@ final class AgentChatHostView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    static func enclosingHost(for view: NSView?) -> AgentChatHostView? {
+        var cursor = view
+        while let current = cursor {
+            if let host = current as? AgentChatHostView {
+                return host
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    func claimFocusIfNeeded(in window: NSWindow) {
+        let currentResponder = window.firstResponder as? NSView
+        let alreadyInsideChat = currentResponder?.isDescendant(of: self) ?? false
+        guard !alreadyInsideChat else { return }
+        controller?.onFocusPane()
+        if let preferred = controller?.preferredFirstResponder,
+           !preferred.isHiddenOrHasHiddenAncestor,
+           window.firstResponder !== preferred {
+            window.makeFirstResponder(preferred)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         if let window {
-            let currentResponder = window.firstResponder as? NSView
-            let alreadyInsideChat = currentResponder?.isDescendant(of: self) ?? false
-            if !alreadyInsideChat {
-                controller?.onFocusPane()
-                if let preferred = controller?.preferredFirstResponder,
-                   !preferred.isHiddenOrHasHiddenAncestor,
-                   window.firstResponder !== preferred {
-                    window.makeFirstResponder(preferred)
-                }
-            }
+            claimFocusIfNeeded(in: window)
         }
         super.mouseDown(with: event)
     }
@@ -626,10 +700,15 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         self.onFocusPane = onFocusPane
         self.onOpenFileDiff = onOpenFileDiff
         super.init(nibName: nil, bundle: nil)
+        AgentStreamStore.shared.registerStreamObserver(viewModel, for: pane)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    func rebindLiveStream() {
+        viewModel.rebindLiveState(from: AgentStreamStore.shared)
     }
 
     override func loadView() {
@@ -641,7 +720,6 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         let rootView = AgentChatPaneView(
             pane: pane,
             store: AgentStreamStore.shared,
-            stream: AgentStreamStore.shared.stream(for: pane),
             viewModel: viewModel,
             onSwitchToTerminal: onSwitchToTerminal,
             onFocusPane: onFocusPane,
@@ -819,6 +897,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
     func teardown() {
         isTornDown = true
         AgentStreamStore.shared.unregisterMountedDraftOwner(viewModel, for: pane)
+        AgentStreamStore.shared.unregisterStreamObserver(viewModel, for: pane)
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),
            panel.currentController as AnyObject? === hostView {
@@ -853,7 +932,6 @@ private func resolvedChatChromeColors() -> ChromeColors {
 struct AgentChatPaneView: View {
     let pane: PaneKey
     let store: AgentStreamStore
-    let stream: PaneAgentStream
     @ObservedObject var viewModel: AgentChatPaneViewModel
     let onSwitchToTerminal: @MainActor () -> Void
     let onFocusPane: @MainActor () -> Void
@@ -866,7 +944,8 @@ struct AgentChatPaneView: View {
     @State private var isDragTargeted = false
 
     private var themeState: AgentChatThemeState { store.themeState }
-    private var paneState: AgentPaneLiveState { store.paneState(for: pane) }
+    private var stream: PaneAgentStream { viewModel.stream }
+    private var paneState: AgentPaneLiveState { viewModel.paneState }
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -925,6 +1004,7 @@ struct AgentChatPaneView: View {
                 AgentChatBottomStackView(
                     pane: pane,
                     store: store,
+                    viewModel: viewModel,
                     themeState: themeState,
                     paneState: paneState,
                     permissionState: viewModel.permissionState,
@@ -1118,6 +1198,13 @@ private struct AgentChatTimelineView: View {
             cwd: cwd
         )
         let activeActivityID = lastActivityGroupID
+        let liveToolState = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq,
+            gitRoot: gitRoot,
+            cwd: cwd
+        )
 
         ZStack(alignment: .bottom) {
             ScrollViewReader { proxy in
@@ -1178,7 +1265,7 @@ private struct AgentChatTimelineView: View {
                                     store: store,
                                     turnSummary: summaries[item.id],
                                     isSearchActiveMatch: activeFindMatchID == item.id,
-                                    isWorking: paneState.isWorking,
+                                    isLiveWorking: liveToolState.isLiveWorking,
                                     isLastActivityGroup: activeActivityID == item.id,
                                     cwd: cwd,
                                     gitRoot: gitRoot,
@@ -1200,10 +1287,9 @@ private struct AgentChatTimelineView: View {
                             }
                         }
 
-                        let activeTool = stream.activeToolLabel(gitRoot: gitRoot, cwd: cwd)
-                        if paneState.isWorking || activeTool != nil {
+                        if liveToolState.isLiveWorking {
                             AgentMacLiveWorkingRow(
-                                activeToolLabel: activeTool,
+                                activeToolLabel: liveToolState.activeToolLabel,
                                 paneState: paneState,
                                 chrome: currentChrome,
                                 typography: currentTypography
@@ -1377,7 +1463,7 @@ private struct AgentMacTimelineRowView: View {
     let store: AgentStreamStore
     let turnSummary: AgentTurnSummary?
     let isSearchActiveMatch: Bool
-    let isWorking: Bool
+    let isLiveWorking: Bool
     let isLastActivityGroup: Bool
     let cwd: String?
     let gitRoot: String?
@@ -1434,7 +1520,7 @@ private struct AgentMacTimelineRowView: View {
                 AgentMacActivityRailView(
                     pane: pane,
                     group: group,
-                    isLive: (isWorking || group.hasInFlightTool) && isLastActivityGroup,
+                    isLive: isLiveWorking && isLastActivityGroup,
                     isExpanded: expandedActivityGroups.contains(group.id),
                     expandedThinking: $expandedThinking,
                     expandedTools: $expandedTools,
@@ -1507,6 +1593,7 @@ private struct AgentMacTimelineRowView: View {
 private struct AgentChatBottomStackView: View {
     let pane: PaneKey
     let store: AgentStreamStore
+    let viewModel: AgentChatPaneViewModel
     let themeState: AgentChatThemeState
     let paneState: AgentPaneLiveState
     let permissionState: AgentPanePermissionState
@@ -1629,6 +1716,7 @@ private struct AgentChatBottomStackView: View {
             AgentMacComposerView(
                 pane: pane,
                 agentName: paneState.agentName,
+                isAgentAvailable: paneState.hasAgent,
                 isWorking: paneState.isWorking,
                 isSending: paneState.isSending,
                 chrome: currentChrome,
@@ -1686,34 +1774,7 @@ private struct AgentChatBottomStackView: View {
     }
 
     private func handleSendOrQueue() {
-        let text = draftState.draftText
-        let attachments = draftState.attachments
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-
-        draftState.composerBannerError = nil
-        if paneState.isWorking {
-            store.queuePrompt(pane: pane, text: text, attachments: attachments)
-            draftState.draftText = ""
-            draftState.attachments = []
-            onScrollToBottom()
-            return
-        }
-
-        draftState.draftText = ""
-        draftState.attachments = []
-        onScrollToBottom()
-        let generation = draftState.generation
-        store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
-            if case .failure(let err) = result {
-                draftState.restoreFailedSend(
-                    text: text,
-                    attachments: attachments,
-                    errorMessage: err.message,
-                    expectedGeneration: generation
-                )
-            }
-        }
+        viewModel.submitDraftIfAllowed(store: store, onScrollToBottom: onScrollToBottom)
     }
 }
 
@@ -4067,6 +4128,7 @@ struct AgentChatHandoffMenu: View {
 private struct AgentMacComposerView: View {
     let pane: PaneKey
     let agentName: String
+    let isAgentAvailable: Bool
     let isWorking: Bool
     let isSending: Bool
     let chrome: ChromePalette
@@ -4121,7 +4183,14 @@ private struct AgentMacComposerView: View {
     }
 
     private var canSend: Bool {
-        !isSending && (!draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftState.attachments.isEmpty)
+        isAgentAvailable && !isSending && (!draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftState.attachments.isEmpty)
+    }
+
+    private var placeholderText: String {
+        if !isAgentAvailable {
+            return "Start an agent in Terminal to send prompts…"
+        }
+        return isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)…"
     }
 
     var body: some View {
@@ -4149,18 +4218,19 @@ private struct AgentMacComposerView: View {
                     } label: {
                         Image(systemName: "paperclip")
                             .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                            .foregroundStyle(Color(nsColor: isAgentAvailable ? chrome.contentSecondary : chrome.contentDisabled))
                             .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Attach image")
+                    .disabled(!isAgentAvailable)
+                    .help(isAgentAvailable ? "Attach image" : "Start an agent to attach images")
 
                     AgentChatHandoffMenu(pane: pane)
 
                     ZStack(alignment: .topLeading) {
                         if draftState.draftText.isEmpty {
-                            Text(isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)…")
+                            Text(placeholderText)
                                 .font(.system(size: typography.composer))
                                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                                 .padding(.top, 2)

@@ -79,6 +79,7 @@ final class TabContentView: NSView {
     var resizing: (surface: SurfaceKey, edges: FloatingEdges, start: CGRect, from: NSPoint)?
 
     private(set) var findBar: FindBar?
+    private(set) var findBarOwnerPane: PaneKey?
     private var noticeBadges: [NoticeBadge] = []
     private(set) var pinnedOutputCards: [PinnedOutputCardModel] = []
     private var pinnedOutputViews: [UUID: PinnedOutputCardView] = [:]
@@ -617,15 +618,20 @@ final class TabContentView: NSView {
            !visible.contains(hovered) || isFloatingSurface(hovered) || !allowsHoverHeaders {
             hoveredHeaderSurface = nil
         }
+        var newlyVisibleTerminals: [TerminalView] = []
         for (id, view) in views {
             let surface = SurfaceKey.pane(id)
             let isVisible = visible.contains(surface)
             let inChat = chatPanes.contains(id)
             let drawerOpen = inChat && chatDrawerOpenPanes.contains(id)
             let shouldHideTerminal = !isVisible || (inChat && !drawerOpen)
-            if view.isHidden != shouldHideTerminal {
-                view.isHidden = shouldHideTerminal
-                view.visibilityChanged()
+            if shouldHideTerminal {
+                if !view.isHidden {
+                    view.isHidden = true
+                    view.visibilityChanged()
+                }
+            } else if view.isHidden {
+                newlyVisibleTerminals.append(view)
             }
             headers[surface]?.isHidden = !isVisible
             if let chat = chatControllers[id] {
@@ -756,6 +762,9 @@ final class TabContentView: NSView {
             }
         }
         updateFocusRing(frames: tiled, cards: cards)
+        for view in newlyVisibleTerminals {
+            view.isHidden = false
+        }
         for view in views.values {
             view.visibilityChanged()
             if view.isInCopyMode {
@@ -1556,20 +1565,33 @@ final class TabContentView: NSView {
         guard isChatActive(pane), let terminalView = views[pane] else { return }
         let wasOpen = chatDrawerOpenPanes.contains(pane)
         guard wasOpen != open else { return }
+        let wasFocused = focusedSurface == .pane(pane)
+        let terminalHadFocus = window?.firstResponder === terminalView
         if open {
             chatDrawerOpenPanes.insert(pane)
         } else {
+            if terminalHadFocus,
+               let responder = chatControllers[pane]?.preferredFirstResponder,
+               !responder.isHiddenOrHasHiddenAncestor {
+                window?.makeFirstResponder(responder)
+            }
             chatDrawerOpenPanes.remove(pane)
             if draggingChatDrawerPane == pane {
                 draggingChatDrawerPane = nil
             }
+            if findBarOwnerPane == pane {
+                hideFindBar()
+            }
         }
         layoutPanes()
         window?.invalidateCursorRects(for: self)
-        if pane == focusedPane {
+        if wasFocused {
+            if focusedSurface != .pane(pane) {
+                setFocusedSurface(.pane(pane))
+            }
             if open {
                 window?.makeFirstResponder(terminalView)
-            } else if window?.firstResponder === terminalView,
+            } else if terminalHadFocus,
                       let responder = chatControllers[pane]?.preferredFirstResponder,
                       !responder.isHiddenOrHasHiddenAncestor {
                 window?.makeFirstResponder(responder)
@@ -1604,6 +1626,7 @@ final class TabContentView: NSView {
 
     func setChatActive(_ active: Bool, for pane: PaneKey, userInitiated: Bool) {
         guard let terminalView = views[pane] else { return }
+        let wasFocused = focusedSurface == .pane(pane)
         if active {
             if userInitiated {
                 explicitTerminalPanes.remove(pane)
@@ -1611,9 +1634,13 @@ final class TabContentView: NSView {
             }
             let alreadyActive = chatPanes.contains(pane)
             chatPanes.insert(pane)
+            let reusedController: Bool
             if let existing = chatControllers[pane] {
+                reusedController = true
+                existing.rebindLiveStream()
                 existing.view.isHidden = false
             } else {
+                reusedController = false
                 let ctrl = AgentChatPaneController(
                     pane: pane,
                     composerDraft: AgentStreamStore.shared.terminalComposerDraft(for: pane),
@@ -1628,17 +1655,25 @@ final class TabContentView: NSView {
                 addSubview(ctrl.view, positioned: .below, relativeTo: chrome)
                 restack()
             }
+            if wasFocused, let responder = activeResponder(for: pane), !responder.isHiddenOrHasHiddenAncestor {
+                window?.makeFirstResponder(responder)
+            }
             if !alreadyActive {
                 SessionManager.shared.paneDidReceiveUserInteraction(pane)
-                AgentStreamStore.shared.subscribe(pane)
+                AgentStreamStore.shared.subscribe(pane, preserveHistory: reusedController)
                 layoutPanes()
                 refreshHeaders()
                 window?.invalidateCursorRects(for: self)
             } else if userInitiated {
                 SessionManager.shared.paneDidReceiveUserInteraction(pane)
             }
-            if pane == focusedPane, let responder = activeResponder(for: pane) {
-                window?.makeFirstResponder(responder)
+            if wasFocused {
+                if focusedSurface != .pane(pane) {
+                    setFocusedSurface(.pane(pane))
+                }
+                if let responder = activeResponder(for: pane), !responder.isHiddenOrHasHiddenAncestor {
+                    window?.makeFirstResponder(responder)
+                }
             }
         } else {
             if userInitiated {
@@ -1657,7 +1692,10 @@ final class TabContentView: NSView {
                 refreshHeaders()
                 window?.invalidateCursorRects(for: self)
             }
-            if pane == focusedPane {
+            if wasFocused {
+                if focusedSurface != .pane(pane) {
+                    setFocusedSurface(.pane(pane))
+                }
                 window?.makeFirstResponder(terminalView)
             }
         }
@@ -1715,6 +1753,9 @@ final class TabContentView: NSView {
         chatDrawerRatios.removeValue(forKey: pane)
         if draggingChatDrawerPane == pane {
             draggingChatDrawerPane = nil
+        }
+        if findBarOwnerPane == pane {
+            findBarOwnerPane = nil
         }
         if let divider = chatDrawerDividers.removeValue(forKey: pane) {
             divider.removeFromSuperview()
@@ -2008,6 +2049,15 @@ final class TabContentView: NSView {
 
     // MARK: Find bar
 
+    func isTerminalFindBarFocused(for pane: PaneKey) -> Bool {
+        guard let bar = findBar, !bar.isHidden,
+              findBarOwnerPane == pane,
+              let responder = window?.firstResponder as? NSView else {
+            return false
+        }
+        return responder.isDescendant(of: bar)
+    }
+
     func showFindBar() {
         if findBar == nil {
             let bar = FindBar()
@@ -2016,6 +2066,7 @@ final class TabContentView: NSView {
             findBar = bar
         }
         guard let bar = findBar else { return }
+        findBarOwnerPane = focusedPane
         bar.isHidden = false
         layoutPanes()
         views.values.forEach { $0.layoutOverlays() }
@@ -2024,9 +2075,14 @@ final class TabContentView: NSView {
 
     func hideFindBar() {
         guard let bar = findBar, !bar.isHidden else { return }
+        let owner = findBarOwnerPane
+        findBarOwnerPane = nil
         bar.isHidden = true
         views.values.forEach { $0.layoutOverlays() }
-        if let responder = activeResponder(for: focusedSurface), !responder.isHiddenOrHasHiddenAncestor {
+        if let owner, owner == focusedPane, isChatDrawerOpen(owner),
+           let tv = views[owner], !tv.isHiddenOrHasHiddenAncestor {
+            window?.makeFirstResponder(tv)
+        } else if let responder = activeResponder(for: focusedSurface), !responder.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(responder)
         }
     }

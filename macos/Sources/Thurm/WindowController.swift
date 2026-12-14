@@ -1696,6 +1696,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return window?.firstResponder === tv
     }
 
+    private func shouldRouteFindToTerminal(for pane: PaneKey) -> Bool {
+        guard content.isChatActive(pane) else { return true }
+        return isTerminalDrawerResponderActive(for: pane)
+            || (content.isChatDrawerOpen(pane) && content.isTerminalFindBarFocused(for: pane))
+    }
+
     @objc func enterCopyMode(_ sender: Any?) {
         let pane = content.focusedPane
         guard (!content.isChatActive(pane) || isTerminalDrawerResponderActive(for: pane)),
@@ -1708,8 +1714,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func showFind(_ sender: Any?) {
         let pane = content.focusedPane
-        if content.isChatActive(pane),
-           !isTerminalDrawerResponderActive(for: pane),
+        if !shouldRouteFindToTerminal(for: pane),
            let chat = content.chatController(for: pane) {
             chat.showFind()
             return
@@ -1723,8 +1728,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func findNext(_ sender: Any?) {
         let pane = content.focusedPane
-        if content.isChatActive(pane),
-           !isTerminalDrawerResponderActive(for: pane),
+        if !shouldRouteFindToTerminal(for: pane),
            let chat = content.chatController(for: pane) {
             chat.findNext()
             return
@@ -1739,8 +1743,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func findPrevious(_ sender: Any?) {
         let pane = content.focusedPane
-        if content.isChatActive(pane),
-           !isTerminalDrawerResponderActive(for: pane),
+        if !shouldRouteFindToTerminal(for: pane),
            let chat = content.chatController(for: pane) {
             chat.findPrevious()
             return

@@ -172,6 +172,36 @@ final class AgentChatThemeState {
     }
 }
 
+/// Shared live-tool liveness derivation used by both `AgentMacLiveWorkingRow` and
+/// `AgentMacActivityRailView`. Allows a newly arrived in-flight `ToolCall` to surface immediately
+/// before `PaneInfo.agent.status` flips to `.working`, while clearing inferred liveness when a
+/// newer pane status reports a settled or blocked state even without a matching `ToolResult`.
+struct AgentLiveToolState: Equatable, Sendable {
+    let isLiveWorking: Bool
+    let activeToolLabel: String?
+
+    static func resolve(
+        agentStatus: AgentStatus?,
+        activeToolRun: AgentToolRun?,
+        suppressedThroughToolSeq: UInt64,
+        gitRoot: String? = nil,
+        cwd: String? = nil
+    ) -> AgentLiveToolState {
+        let unsuppressedRun: AgentToolRun? = {
+            guard let run = activeToolRun, !run.completed, run.seq > suppressedThroughToolSeq else {
+                return nil
+            }
+            return run
+        }()
+        let isWorking = agentStatus == .working
+        let isLive = isWorking || unsuppressedRun != nil
+        let label = unsuppressedRun.map {
+            AgentChatActivityGroup.actionLabel(for: $0, active: true, gitRoot: gitRoot, cwd: cwd)
+        }
+        return AgentLiveToolState(isLiveWorking: isLive, activeToolLabel: label)
+    }
+}
+
 /// Scoped per-pane live metadata carrier observed by one `AgentChatPaneView` so background
 /// updates on other panes never invalidate this pane's SwiftUI view tree.
 @MainActor
@@ -189,6 +219,7 @@ final class AgentPaneLiveState {
     private(set) var cwd: String? = nil
     private(set) var queuedPrompt: AgentQueuedPrompt? = nil
     private(set) var isSending: Bool = false
+    private(set) var suppressedThroughToolSeq: UInt64 = 0
 
     init(
         pane: PaneKey,
@@ -241,6 +272,19 @@ final class AgentPaneLiveState {
     func setIsSending(_ sending: Bool) {
         if isSending != sending {
             isSending = sending
+        }
+    }
+
+    func suppressInFlightTools(throughSeq seq: UInt64) {
+        let next = max(suppressedThroughToolSeq, seq)
+        if suppressedThroughToolSeq != next {
+            suppressedThroughToolSeq = next
+        }
+    }
+
+    func resetSuppressedToolSeq() {
+        if suppressedThroughToolSeq != 0 {
+            suppressedThroughToolSeq = 0
         }
     }
 }
@@ -431,6 +475,11 @@ final class AgentStreamStore: ObservableObject {
     let themeState = AgentChatThemeState()
     private var paneStates: [PaneKey: AgentPaneLiveState] = [:]
     private var turnSummaryCaches: [PaneKey: AgentTurnSummaryCache] = [:]
+    private final class WeakViewModelBox {
+        weak var value: AgentChatPaneViewModel?
+        init(_ value: AgentChatPaneViewModel) { self.value = value }
+    }
+    private var streamObservers: [PaneKey: [WeakViewModelBox]] = [:]
     private var subscribedPanes: Set<PaneKey> = []
     private var pendingDeltas: [PaneKey: AgentStreamDelta] = [:]
     private var deltaFlushTasks: [PaneKey: DispatchWorkItem] = [:]
@@ -476,12 +525,55 @@ final class AgentStreamStore: ObservableObject {
 
     // MARK: Streams & Subscriptions
 
+    func registerStreamObserver(_ viewModel: AgentChatPaneViewModel, for pane: PaneKey) {
+        var list = streamObservers[pane, default: []].filter { $0.value != nil && $0.value !== viewModel }
+        list.append(WeakViewModelBox(viewModel))
+        streamObservers[pane] = list
+    }
+
+    func unregisterStreamObserver(_ viewModel: AgentChatPaneViewModel, for pane: PaneKey) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil || $0.value === viewModel }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
+    private func notifyStreamObservers(for pane: PaneKey, stream: PaneAgentStream) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil }
+        for box in list {
+            box.value?.bindStream(stream)
+        }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
+    private func notifyPaneStateObservers(for pane: PaneKey, state: AgentPaneLiveState) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil }
+        for box in list {
+            box.value?.bindPaneState(state)
+        }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
     func stream(for pane: PaneKey) -> PaneAgentStream {
         if let existing = streams[pane] {
             return existing
         }
         let created = PaneAgentStream()
         streams[pane] = created
+        notifyStreamObservers(for: pane, stream: created)
         return created
     }
 
@@ -500,6 +592,7 @@ final class AgentStreamStore: ObservableObject {
             isSending: sendingPanes.contains(pane)
         )
         paneStates[pane] = created
+        notifyPaneStateObservers(for: pane, state: created)
         return created
     }
 
@@ -534,7 +627,13 @@ final class AgentStreamStore: ObservableObject {
         let key = info.key
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
-        paneStates[key]?.sync(info: info, bumpRevision: true)
+        if let state = paneStates[key] {
+            state.sync(info: info, bumpRevision: true)
+            if info.agent?.status != .working,
+               let activeSeq = streams[key]?.activeToolRun?.seq {
+                state.suppressInFlightTools(throughSeq: activeSeq)
+            }
+        }
         if let permId = info.agent?.permission {
             if pendingPrompts[key]?.promptId != permId {
                 pendingPrompts.removeValue(forKey: key)
@@ -549,7 +648,7 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    func subscribe(_ pane: PaneKey, limit: UInt32 = 200) {
+    func subscribe(_ pane: PaneKey, limit: UInt32 = 200, preserveHistory: Bool = false) {
         let s = stream(for: pane)
         guard isConnected(pane.host) else {
             s.markTransientError(message: "\(pane.host) is not connected")
@@ -576,7 +675,15 @@ final class AgentStreamStore: ObservableObject {
                 return
             }
             if let snap = AgentStreamSnapshot(json: resp) {
-                s.applySnapshot(snap, prepend: false)
+                let prevSessionId = s.sessionId
+                let prevLastSeq = s.items.last?.seq ?? 0
+                s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
+                let didReset = (prevSessionId != nil && snap.sessionId != nil && prevSessionId != snap.sessionId)
+                    || (snap.items.isEmpty && prevLastSeq > 0)
+                    || snap.totalItems < prevLastSeq
+                if didReset {
+                    self.paneStates[pane]?.resetSuppressedToolSeq()
+                }
                 if self.pendingDeltas[pane] != nil {
                     self.flushPendingDeltas(for: pane)
                 }
@@ -646,7 +753,7 @@ final class AgentStreamStore: ObservableObject {
             sessionId: incoming.sessionId ?? existing.sessionId,
             reset: existing.reset,
             items: existing.items + incoming.items,
-            hasMore: incoming.hasMore,
+            hasMore: existing.hasMore,
             totalItems: max(existing.totalItems, incoming.totalItems)
         )
     }
@@ -689,6 +796,9 @@ final class AgentStreamStore: ObservableObject {
         guard let pending = pendingDeltas.removeValue(forKey: pane) else { return }
         guard let s = streams[pane] ?? (subscribedPanes.contains(pane) ? stream(for: pane) : nil) else { return }
         lastDeltaFlushTime[pane] = nowProvider()
+        if pending.reset {
+            paneStates[pane]?.resetSuppressedToolSeq()
+        }
         s.applyDelta(pending)
     }
 

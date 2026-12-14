@@ -206,6 +206,7 @@ final class ChatTerminalDrawerDividerView: NSView {
     private let gripLayer = CALayer()
     private var isHovering = false
     private var isDragging = false
+    private var dragGrabOffsetY: CGFloat = 0
 
     init(pane: PaneKey) {
         self.pane = pane
@@ -253,20 +254,24 @@ final class ChatTerminalDrawerDividerView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let centerInWindow = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
+        dragGrabOffsetY = event.locationInWindow.y - centerInWindow.y
         isDragging = true
         updateLayers()
         onDragBegin?()
-        onDragChanged?(event.locationInWindow)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard isDragging else { return }
-        onDragChanged?(event.locationInWindow)
+        var adjusted = event.locationInWindow
+        adjusted.y -= dragGrabOffsetY
+        onDragChanged?(adjusted)
     }
 
     override func mouseUp(with event: NSEvent) {
         guard isDragging else { return }
         isDragging = false
+        dragGrabOffsetY = 0
         updateLayers()
         onDragEnd?()
     }

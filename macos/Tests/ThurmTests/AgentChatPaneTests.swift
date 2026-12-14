@@ -240,7 +240,7 @@ final class AgentChatPaneTests: XCTestCase {
 
     // MARK: 3. PaneHeader Toggle Visibility & State
 
-    func testPaneHeaderChatToggleVisibleOnlyForSupportedAgentWithCapability() throws {
+    func testPaneHeaderChatToggleShowsForShellAndSupportedAgentsWithCapability() throws {
         try requireMetal()
         let p1 = PaneKey.local(9001)
         let p2 = PaneKey.local(9002)
@@ -1871,6 +1871,26 @@ final class AgentChatPaneTests: XCTestCase {
         let p1 = PaneKey.local(9001)
         let p2 = PaneKey.local(9002)
 
+        func snapshotPayload(items: [(UInt64, String)], hasMore: Bool, totalItems: UInt64, sessionId: String = "sess-1") -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items.map { seq, text in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": text]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
         var subscribes = 0
         var unsubscribes = 0
         SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
@@ -1881,6 +1901,28 @@ final class AgentChatPaneTests: XCTestCase {
         AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
             if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
                 subscribes += 1
+                if subscribes == 1 {
+                    completion(snapshotPayload(
+                        items: [(101, "tail-101"), (102, "tail-102"), (103, "tail-103")],
+                        hasMore: true,
+                        totalItems: 103
+                    ))
+                } else {
+                    completion(snapshotPayload(
+                        items: [(101, "tail-101-updated"), (102, "tail-102"), (103, "tail-103"), (104, "tail-104")],
+                        hasMore: true,
+                        totalItems: 104
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                completion(snapshotPayload(
+                    items: [(50, "older-50"), (51, "older-51")],
+                    hasMore: false,
+                    totalItems: 103
+                ))
+                return
             }
             completion(nil)
         }
@@ -1902,13 +1944,20 @@ final class AgentChatPaneTests: XCTestCase {
         content.layoutPanes()
         defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
 
-        // First ⇧⌘M: enters Chat, creates controller, subscribes.
+        // First ⇧⌘M: enters Chat, creates controller, subscribes to recent tail.
         content.togglePaneChat(p1)
         let ctrl = try XCTUnwrap(content.chatController(for: p1))
         XCTAssertTrue(content.isChatActive(p1))
         XCTAssertFalse(ctrl.view.isHidden)
         XCTAssertEqual(subscribes, 1)
         XCTAssertEqual(unsubscribes, 0)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [101, 102, 103])
+        XCTAssertTrue(ctrl.viewModel.stream.hasMore)
+
+        // Load earlier history page before switching back to Terminal.
+        AgentStreamStore.shared.loadOlder(p1)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [50, 51, 101, 102, 103])
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore)
 
         // Mutate unsent composer draft and find bar state.
         ctrl.viewModel.composerDraft.draftText = "unsent follow-up draft"
@@ -1922,12 +1971,15 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertTrue(ctrl.view.isHidden)
         XCTAssertEqual(unsubscribes, 1)
 
-        // Third ⇧⌘M: returns to Chat, unhides exact same controller, resubscribes, preserves state.
+        // Third ⇧⌘M: returns to Chat, unhides exact same controller, resubscribes, preserves loaded history + state.
         content.togglePaneChat(p1)
         XCTAssertTrue(content.isChatActive(p1))
         XCTAssertIdentical(content.chatController(for: p1), ctrl)
         XCTAssertFalse(ctrl.view.isHidden)
         XCTAssertEqual(subscribes, 2)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [50, 51, 101, 102, 103, 104])
+        XCTAssertEqual(ctrl.viewModel.stream.items[2].kind, .assistant(text: "tail-101-updated"))
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore, "Resuming same transcript must retain earlier page pagination state")
         XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "unsent follow-up draft")
         XCTAssertTrue(ctrl.viewModel.isFindVisible)
         XCTAssertEqual(ctrl.viewModel.findQuery, "allocator")
@@ -1937,6 +1989,107 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertNil(content.chatController(for: p1))
         XCTAssertNil(ctrl.view.superview)
         XCTAssertEqual(unsubscribes, 2)
+    }
+
+    func testResumeSnapshotReplacesHistoryOnTranscriptReset() {
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-1",
+                items: [
+                    AgentItem(seq: 10, kind: .assistant(text: "old-10")),
+                    AgentItem(seq: 11, kind: .assistant(text: "old-11")),
+                ],
+                hasMore: false,
+                totalItems: 11
+            ),
+            prepend: false
+        )
+
+        // Transcript reset to lower totalItems (or different session) must replace rather than merge.
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-1",
+                items: [
+                    AgentItem(seq: 1, kind: .assistant(text: "fresh-1")),
+                    AgentItem(seq: 2, kind: .assistant(text: "fresh-2")),
+                ],
+                hasMore: false,
+                totalItems: 2
+            ),
+            prepend: false,
+            preserveHistory: true
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+        XCTAssertEqual(stream.items.first?.kind, .assistant(text: "fresh-1"))
+    }
+
+    func testPreservedChatControllerRebindsLiveStreamAfterClearHostAndReconnect() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        var snapshotCount = 0
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                snapshotCount += 1
+                let label = snapshotCount == 1 ? "before-disconnect" : "after-reconnect"
+                completion([
+                    "AgentStreamV2": [
+                        "pane": p1.id,
+                        "supported": true,
+                        "agent_kind": "claude",
+                        "session_id": "sess-\(snapshotCount)",
+                        "has_more": false,
+                        "total_items": 1,
+                        "items": [[
+                            "seq": 1,
+                            "timestamp_ms": 1001,
+                            "kind": ["Assistant": ["text": label]],
+                        ]],
+                    ]
+                ])
+                return
+            }
+            completion(nil)
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        // Open Chat -> receives initial stream + preserves draft.
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        let originalStream = ctrl.viewModel.stream
+        XCTAssertEqual(originalStream.items.first?.kind, .assistant(text: "before-disconnect"))
+        ctrl.viewModel.composerDraft.draftText = "keep across reconnect"
+
+        // Switch to Terminal -> simulate host disconnect (`clearHost`).
+        content.togglePaneChat(p1)
+        AgentStreamStore.shared.clearHost(p1.host)
+        XCTAssertNil(AgentStreamStore.shared.existingStream(for: p1))
+
+        // Reopen Chat -> preserved controller must rebind to the new live stream and receive updates.
+        content.togglePaneChat(p1)
+        XCTAssertIdentical(content.chatController(for: p1), ctrl)
+        let reboundStream = AgentStreamStore.shared.stream(for: p1)
+        XCTAssertFalse(reboundStream === originalStream)
+        XCTAssertIdentical(ctrl.viewModel.stream, reboundStream)
+        XCTAssertEqual(ctrl.viewModel.stream.items.first?.kind, .assistant(text: "after-reconnect"))
+        XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "keep across reconnect")
     }
 
     func testPlainShellPaneCanEnterChatAndSurvivesSyncAgentChatMode() throws {
@@ -1971,12 +2124,76 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(content.explicitChatPanes.contains(p1))
     }
 
+    func testShellOnlyChatPaneDisablesSubmissionAndPreservesDraftWithoutMaterializingAttachments() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        var requestsSent = 0
+        var tempWrites = 0
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["AgentPrompt"] != nil {
+                requestsSent += 1
+            }
+            completion(nil)
+        }
+        let savedWriteTemp = AgentStreamStore.shared.writeTempFileAsync
+        defer { AgentStreamStore.shared.writeTempFileAsync = savedWriteTemp }
+        AgentStreamStore.shared.writeTempFileAsync = { _, _, _, completion in
+            tempWrites += 1
+            completion((path: nil, error: "should not be called"))
+        }
+
+        let shellInfo = try makePaneInfo(id: 9001, agentKind: nil)
+        SessionManager.shared.panes[p1] = shellInfo
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        let attachment = AgentPendingAttachment(
+            filename: "shot.png",
+            mimeType: "image/png",
+            imageData: Data([0x89, 0x50, 0x4E, 0x47]),
+            byteCount: 4
+        )
+        ctrl.viewModel.composerDraft.draftText = "keep this draft"
+        ctrl.viewModel.composerDraft.attachments = [attachment]
+
+        XCTAssertFalse(ctrl.viewModel.submitDraftIfAllowed(store: AgentStreamStore.shared))
+        XCTAssertEqual(requestsSent, 0)
+        XCTAssertEqual(tempWrites, 0)
+        XCTAssertNil(AgentStreamStore.shared.queuedPrompts[p1])
+        XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "keep this draft")
+        XCTAssertEqual(ctrl.viewModel.composerDraft.attachments, [attachment])
+    }
+
     func testMainMenuIncludesCmdJTerminalDrawerShortcutAndWindowValidation() throws {
         try requireMetal()
         let menu = MainMenu.build()
+        defer { MainMenu.applyKeys([:], commands: [], in: menu) }
         let drawerItem = try XCTUnwrap(MainMenu.keyedItem("j", [.command], in: menu))
         XCTAssertEqual(drawerItem.title, "Show Terminal Drawer")
+        XCTAssertEqual(drawerItem.identifier, MainMenu.actionIdentifier("toggle_chat_terminal_drawer"))
         XCTAssertEqual(drawerItem.action, #selector(TerminalWindowController.toggleChatTerminalDrawer(_:)))
+        XCTAssertTrue(
+            MainMenu.defaultBindings(in: menu).contains(where: { $0.action == "toggle_chat_terminal_drawer" && $0.spec == "cmd+j" }),
+            "Terminal drawer action must appear in Keyboard Shortcuts defaultBindings"
+        )
+
+        // Verify rebinding the named action moves its shortcut cleanly.
+        let warnings = MainMenu.applyKeys(["cmd+shift+j": "toggle_chat_terminal_drawer"], commands: [], in: menu)
+        XCTAssertEqual(warnings, [])
+        XCTAssertEqual(
+            MainMenu.keyedItem("j", [.command, .shift], in: menu)?.identifier,
+            MainMenu.actionIdentifier("toggle_chat_terminal_drawer")
+        )
+        MainMenu.applyKeys([:], commands: [], in: menu)
 
         let p1 = PaneKey.local(9001)
         SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
@@ -2050,6 +2267,14 @@ final class AgentChatPaneTests: XCTestCase {
         SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
         SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
 
+        let savedFontSettings = FontShaper.settings
+        FontShaper.settings = { (SessionManager.shared.config, 14) }
+        FontShaper.invalidateAll()
+        defer {
+            FontShaper.settings = savedFontSettings
+            FontShaper.invalidateAll()
+        }
+
         let cfg = AppConfig()
         cfg.paneHeaders = .always
         SessionManager.shared.config = cfg
@@ -2060,7 +2285,11 @@ final class AgentChatPaneTests: XCTestCase {
             zoomed: nil
         )
         let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 640))
+        let win = try XCTUnwrap(wc.window)
+        win.orderFront(nil)
+        win.layoutIfNeeded()
         let content = tab.content
+        content.focus(p1)
         content.layoutPanes()
         defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
 
@@ -2079,7 +2308,16 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(chatCtrl.view.frame, fullBodyFrame)
         XCTAssertTrue(tv1.isHidden)
 
-        // Open bottom Metal Terminal drawer via ⌘J: 65% Chat top / 35% Terminal bottom + visible divider.
+        // Open bottom Metal Terminal drawer via ⌘J: applies drawer frame BEFORE subscribing so PTY
+        // receives only the drawer grid size (never a premature full-height resize first).
+        tv1.assumeVisibleForTesting = true
+        defer { tv1.assumeVisibleForTesting = false }
+        var resizeCalls: [(cols: Int, rows: Int)] = []
+        tv1.resizeSenderForTesting = { _, cols, rows in
+            resizeCalls.append((cols, rows))
+        }
+        defer { tv1.resizeSenderForTesting = nil }
+
         wc.toggleChatTerminalDrawer(nil)
         XCTAssertTrue(content.isChatDrawerOpen(p1))
         XCTAssertFalse(tv1.isHidden)
@@ -2090,6 +2328,9 @@ final class AgentChatPaneTests: XCTestCase {
         )
         XCTAssertEqual(chatCtrl.view.frame, expectedDefault.chat)
         XCTAssertEqual(tv1.frame, expectedDefault.terminal)
+        XCTAssertEqual(resizeCalls.count, 1, "Opening drawer must report only the drawer grid size once")
+        XCTAssertEqual(resizeCalls.first?.rows, tv1.rows)
+        XCTAssertEqual(resizeCalls.first?.cols, tv1.cols)
         let divider = try XCTUnwrap(content.chatDrawerDividerForTesting(p1))
         XCTAssertFalse(divider.isHidden)
         XCTAssertEqual(divider.frame.midY, expectedDefault.divider.midY, accuracy: 0.5)
@@ -2117,63 +2358,73 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertTrue(divider.isHidden)
         XCTAssertEqual(tv1.frame, fullBodyFrame)
 
-        // Re-entering Chat preserves drawer ratio/state; ⌘J closes drawer back to 100% Chat.
+        // Re-entering Chat preserves drawer ratio/state.
         content.togglePaneChat(p1)
         XCTAssertTrue(content.isChatDrawerOpen(p1))
         XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.50)
 
-        // Interactive divider drag updates isInteractivelyResizing, clamps ratio, and settles cleanly.
+        // Off-center click on divider without motion must NOT move the divider or resize PTY.
         let body = try XCTUnwrap(content.paneBodyFrame(for: p1))
-        let dragMidPoint = content.convert(NSPoint(x: body.midX, y: body.minY + body.height * 0.40), to: nil)
-        let downEvent = try XCTUnwrap(NSEvent.mouseEvent(
+        let dividerMidInContent = NSPoint(x: divider.frame.midX, y: divider.frame.midY)
+        let dividerMidInSuperview = content.convert(dividerMidInContent, to: content.superview)
+        XCTAssertIdentical(content.hitTest(dividerMidInSuperview), divider, "Divider midpoint must hit-test to divider")
+
+        let offCenterPoint = content.convert(NSPoint(x: divider.frame.midX, y: divider.frame.midY + 3), to: nil)
+        let offCenterDown = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown,
-            location: dragMidPoint,
+            location: offCenterPoint,
             modifierFlags: [],
             timestamp: 0,
-            windowNumber: wc.window?.windowNumber ?? 0,
+            windowNumber: win.windowNumber,
             context: nil,
             eventNumber: 1,
             clickCount: 1,
             pressure: 1
         ))
-        divider.mouseDown(with: downEvent)
+        let ratioBeforeClick = content.chatDrawerRatio(for: p1)
+        let frameBeforeClick = tv1.frame
+        let resizesBeforeClick = resizeCalls.count
+        divider.mouseDown(with: offCenterDown)
         XCTAssertTrue(content.isInteractivelyResizing)
-        let dragTarget = content.convert(NSPoint(x: body.midX, y: body.minY + body.height * 0.30), to: nil)
-        let dragEvent = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDragged,
-            location: dragTarget,
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ratioBeforeClick)
+        XCTAssertEqual(tv1.frame, frameBeforeClick)
+        XCTAssertEqual(resizeCalls.count, resizesBeforeClick)
+        let offCenterUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: offCenterPoint,
             modifierFlags: [],
             timestamp: 0.01,
-            windowNumber: wc.window?.windowNumber ?? 0,
+            windowNumber: win.windowNumber,
             context: nil,
             eventNumber: 2,
             clickCount: 1,
-            pressure: 1
+            pressure: 0
         ))
-        divider.mouseDragged(with: dragEvent)
-        XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.30, accuracy: 0.02)
-        let upEvent = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseUp,
-            location: dragTarget,
+        divider.mouseUp(with: offCenterUp)
+        XCTAssertFalse(content.isInteractivelyResizing)
+
+        // Interactive divider drag from midpoint: clamps past both limits and updates Terminal grid rows.
+        let rowsBeforeDrag = tv1.rows
+        let colsBeforeDrag = tv1.cols
+        let dividerMidInWindow = content.convert(dividerMidInContent, to: nil)
+        let downEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: dividerMidInWindow,
             modifierFlags: [],
             timestamp: 0.02,
-            windowNumber: wc.window?.windowNumber ?? 0,
+            windowNumber: win.windowNumber,
             context: nil,
             eventNumber: 3,
             clickCount: 1,
-            pressure: 0
+            pressure: 1
         ))
-        divider.mouseUp(with: upEvent)
-        XCTAssertFalse(content.isInteractivelyResizing)
+        divider.mouseDown(with: downEvent)
+        XCTAssertTrue(content.isInteractivelyResizing)
 
-        // Clicking live TerminalView takes focus; clicking AgentChatHostView returns focus to Chat.
-        let win = try XCTUnwrap(wc.window)
-        win.makeFirstResponder(tv1)
-        XCTAssertTrue(win.firstResponder === tv1)
-        let chatHost = try XCTUnwrap(chatCtrl.view as? AgentChatHostView)
-        let chatClick = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDown,
-            location: content.convert(NSPoint(x: chatHost.frame.midX, y: chatHost.frame.midY), to: nil),
+        let aboveTop = content.convert(NSPoint(x: body.midX, y: body.minY - 50), to: nil)
+        let dragTopEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: aboveTop,
             modifierFlags: [],
             timestamp: 0.03,
             windowNumber: win.windowNumber,
@@ -2182,14 +2433,268 @@ final class AgentChatPaneTests: XCTestCase {
             clickCount: 1,
             pressure: 1
         ))
-        chatHost.mouseDown(with: chatClick)
+        divider.mouseDragged(with: dragTopEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.minChatRatio)
+
+        let belowBottom = content.convert(NSPoint(x: body.midX, y: body.maxY + 50), to: nil)
+        let dragBottomEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: belowBottom,
+            modifierFlags: [],
+            timestamp: 0.04,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 5,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDragged(with: dragBottomEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.maxChatRatio)
+
+        let growDrawerTarget = content.convert(NSPoint(x: body.midX, y: body.minY + body.height * 0.25), to: nil)
+        let dragGrowEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: growDrawerTarget,
+            modifierFlags: [],
+            timestamp: 0.05,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 6,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDragged(with: dragGrowEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.25, accuracy: 0.02)
+
+        let upEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: growDrawerTarget,
+            modifierFlags: [],
+            timestamp: 0.06,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 7,
+            clickCount: 1,
+            pressure: 0
+        ))
+        divider.mouseUp(with: upEvent)
+        XCTAssertFalse(content.isInteractivelyResizing)
+        XCTAssertGreaterThan(tv1.rows, rowsBeforeDrag, "Growing the drawer must increase terminal grid rows")
+        XCTAssertEqual(tv1.cols, colsBeforeDrag, "Vertical drawer resize must preserve terminal grid columns")
+
+        // Real click on TerminalView moves focus from Chat -> Terminal; real window-dispatched click
+        // on a hosted control inside Chat hands focus back to Chat without swallowing the click.
+        win.makeFirstResponder(chatCtrl.preferredFirstResponder)
         XCTAssertTrue(win.firstResponder === chatCtrl.preferredFirstResponder)
+
+        let terminalClickLoc = content.convert(NSPoint(x: tv1.frame.midX, y: tv1.frame.midY), to: nil)
+        let terminalClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: terminalClickLoc,
+            modifierFlags: [],
+            timestamp: 0.07,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 8,
+            clickCount: 1,
+            pressure: 1
+        ))
+        tv1.mouseDown(with: terminalClick)
+        XCTAssertTrue(win.firstResponder === tv1, "Clicking inside drawer TerminalView must transfer first responder")
+
+        final class ConsumingChatControl: NSView {
+            var mouseDownCount = 0
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+            override func mouseDown(with event: NSEvent) {
+                mouseDownCount += 1
+            }
+        }
+        let chatHost = try XCTUnwrap(chatCtrl.view as? AgentChatHostView)
+        let transcriptControl = ConsumingChatControl(frame: NSRect(x: 20, y: 20, width: 120, height: 32))
+        chatHost.addSubview(transcriptControl)
+        defer { transcriptControl.removeFromSuperview() }
+        win.layoutIfNeeded()
+
+        let controlCenterInWindow = transcriptControl.convert(
+            NSPoint(x: transcriptControl.bounds.midX, y: transcriptControl.bounds.midY),
+            to: nil
+        )
+        XCTAssertIdentical(
+            win.contentView?.superview?.hitTest(controlCenterInWindow),
+            transcriptControl,
+            "Synthetic click must hit the consuming Chat transcript control"
+        )
+        let chatControlClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: controlCenterInWindow,
+            modifierFlags: [],
+            timestamp: 0.08,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 9,
+            clickCount: 1,
+            pressure: 1
+        ))
+        win.sendEvent(chatControlClick)
+        XCTAssertEqual(transcriptControl.mouseDownCount, 1, "Pre-dispatch focus handoff must preserve original click delivery")
+        XCTAssertTrue(
+            win.firstResponder === chatCtrl.preferredFirstResponder,
+            "Window-dispatched click on a consuming Chat control must hand focus back from Terminal drawer"
+        )
 
         wc.toggleChatTerminalDrawer(nil)
         XCTAssertFalse(content.isChatDrawerOpen(p1))
         XCTAssertTrue(tv1.isHidden)
         XCTAssertTrue(divider.isHidden)
         XCTAssertEqual(chatCtrl.view.frame, fullBodyFrame)
+    }
+
+    func testDrawerTerminalFindBarRoutesFindNextAndFindPreviousWhileKeepingCopyModeGated() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 960, height: 640))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let win = try XCTUnwrap(wc.window)
+        let tv1 = try XCTUnwrap(content.views[p1])
+
+        // Enter Chat, open ⌘J drawer, and focus TerminalView.
+        wc.togglePaneChat(nil)
+        wc.toggleChatTerminalDrawer(nil)
+        let chatCtrl = try XCTUnwrap(content.chatController(for: p1))
+        win.makeFirstResponder(tv1)
+        XCTAssertTrue(win.firstResponder === tv1)
+
+        // ⌘F opens Terminal FindBar and moves first responder to its search field editor.
+        wc.showFind(nil)
+        let bar = try XCTUnwrap(content.findBar)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertFalse(chatCtrl.viewModel.isFindVisible)
+        XCTAssertTrue(content.isTerminalFindBarFocused(for: p1))
+
+        var directions: [String] = []
+        bar.searchDirectionObserverForTesting = { directions.append($0) }
+        bar.searchFieldForTesting.stringValue = "needle"
+
+        // ⌘G and ⇧⌘G must continue routing to Terminal FindBar while its search field has focus.
+        wc.findNext(nil)
+        wc.findPrevious(nil)
+        XCTAssertEqual(directions, ["Forward", "Backward"])
+        XCTAssertFalse(chatCtrl.viewModel.isFindVisible)
+
+        // Copy mode remains disabled while the FindBar search field (not TerminalView) has focus.
+        let copyItem = NSMenuItem(
+            title: "Enter Copy Mode",
+            action: #selector(TerminalWindowController.enterCopyMode(_:)),
+            keyEquivalent: ""
+        )
+        XCTAssertFalse(wc.validateMenuItem(copyItem))
+    }
+
+    func testInferredToolLivenessClearsWhenAgentReportsSettledOrBlockedStatusWithoutResult() throws {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        let paneState = store.paneState(for: p1)
+        var fakeNow: CFTimeInterval = 200.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.04
+
+        // Pane starts Idle; tool call arrives over AgentStreamV2 before PaneInfo flips to Working.
+        let idleInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle")
+        SessionManager.shared.panes[p1] = idleInfo
+        store.notePaneInfoUpdated(idleInfo)
+
+        let toolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-live",
+            "reset": false,
+            "has_more": false,
+            "total_items": 7,
+            "items": [[
+                "seq": 7,
+                "timestamp_ms": 2007,
+                "kind": ["ToolCall": [
+                    "call_id": "call-unmatched",
+                    "name": "Bash",
+                    "summary": "cargo test",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: toolStart, host: p1.host)
+        let beforeSettled = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(beforeSettled.isLiveWorking, "New tool start must surface live before PaneInfo reports Working")
+        XCTAssertEqual(beforeSettled.activeToolLabel, "Running cargo test")
+
+        // Agent settles to Done without emitting a ToolResult -> inferred liveness must clear.
+        let doneInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Done")
+        SessionManager.shared.panes[p1] = doneInfo
+        store.notePaneInfoUpdated(doneInfo)
+
+        let afterDone = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertFalse(afterDone.isLiveWorking)
+        XCTAssertNil(afterDone.activeToolLabel)
+
+        // Same for Error and NeedsInput on a subsequent tool call without result.
+        fakeNow += 0.1
+        let secondToolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-live",
+            "reset": false,
+            "has_more": false,
+            "total_items": 8,
+            "items": [[
+                "seq": 8,
+                "timestamp_ms": 2008,
+                "kind": ["ToolCall": [
+                    "call_id": "call-err",
+                    "name": "Read",
+                    "summary": "src/main.rs",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: secondToolStart, host: p1.host)
+        XCTAssertTrue(
+            AgentLiveToolState.resolve(
+                agentStatus: paneState.agentStatus,
+                activeToolRun: stream.activeToolRun,
+                suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+            ).isLiveWorking
+        )
+
+        let errorInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Error")
+        SessionManager.shared.panes[p1] = errorInfo
+        store.notePaneInfoUpdated(errorInfo)
+        XCTAssertFalse(
+            AgentLiveToolState.resolve(
+                agentStatus: paneState.agentStatus,
+                activeToolRun: stream.activeToolRun,
+                suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+            ).isLiveWorking
+        )
     }
 
     func testAgentStreamV2BurstCoalescingMergesRapidEventsAndSurfacesToolStartImmediately() {
@@ -2200,9 +2705,13 @@ final class AgentChatPaneTests: XCTestCase {
         store.nowProvider = { fakeNow }
         store.deltaCoalesceInterval = 0.04
 
+        let firstFlushExp = expectation(description: "coalesced frame flush")
         var revisionChanges = 0
         let cancellable = stream.$liveUpdateRevision.dropFirst().sink { _ in
             revisionChanges += 1
+            if revisionChanges == 1 {
+                firstFlushExp.fulfill()
+            }
         }
         defer { cancellable.cancel() }
 
@@ -2231,12 +2740,8 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(revisionChanges, 0)
         XCTAssertTrue(stream.items.isEmpty)
 
-        // Flushing on the frame boundary delivers all 6 items in a single update.
-        let flushExp = expectation(description: "coalesced frame flush")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            flushExp.fulfill()
-        }
-        wait(for: [flushExp], timeout: 1.0)
+        // Waiting directly on the first stream revision confirms all 6 items arrive in one flush.
+        wait(for: [firstFlushExp], timeout: 1.0)
 
         XCTAssertFalse(store.hasPendingDeltas(for: p1))
         XCTAssertEqual(revisionChanges, 1, "All 6 rapid deltas must coalesce into one live update")
@@ -2297,6 +2802,82 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(stream.items.count, 8)
     }
 
+    func testQueuedBurstWithTranscriptResetDiscardsPreResetItemsAndPreservesResetHasMore() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        store.nowProvider = { 300.0 }
+        store.deltaCoalesceInterval = 0.2
+
+        var revisionChanges = 0
+        let cancellable = stream.$liveUpdateRevision.dropFirst().sink { _ in
+            revisionChanges += 1
+        }
+        defer { cancellable.cancel() }
+
+        // 1. Old-session append queued first.
+        let oldAppend: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-old",
+            "reset": false,
+            "has_more": false,
+            "total_items": 5,
+            "items": [[
+                "seq": 5,
+                "timestamp_ms": 1005,
+                "kind": ["Assistant": ["text": "stale-old-turn"]],
+            ]],
+        ]
+        // 2. Reset to a new session with earlier history available (`has_more: true`).
+        let resetToNew: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-new",
+            "reset": true,
+            "has_more": true,
+            "total_items": 1,
+            "items": [[
+                "seq": 1,
+                "timestamp_ms": 2001,
+                "kind": ["Assistant": ["text": "fresh-reset-1"]],
+            ]],
+        ]
+        // 3. New-session append (`has_more: false` as non-reset deltas always carry false).
+        let newAppend: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-new",
+            "reset": false,
+            "has_more": false,
+            "total_items": 2,
+            "items": [[
+                "seq": 2,
+                "timestamp_ms": 2002,
+                "kind": ["Assistant": ["text": "fresh-append-2"]],
+            ]],
+        ]
+
+        store.applyEvent(name: "AgentStreamV2", payload: oldAppend, host: p1.host)
+        store.applyEvent(name: "AgentStreamV2", payload: resetToNew, host: p1.host)
+        store.applyEvent(name: "AgentStreamV2", payload: newAppend, host: p1.host)
+        XCTAssertTrue(store.hasPendingDeltas(for: p1))
+        XCTAssertEqual(revisionChanges, 0)
+
+        store.flushPendingDeltas(for: p1)
+        XCTAssertEqual(revisionChanges, 1)
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertTrue(stream.hasMore, "Merging a non-reset append onto a pending reset must keep the reset's hasMore flag")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+        XCTAssertEqual(stream.items.map(\.kind), [
+            .assistant(text: "fresh-reset-1"),
+            .assistant(text: "fresh-append-2"),
+        ])
+    }
+
     func testScrollPinPolicyPreservesPinWhenAtBottomAndNeverJumpsWhenScrolledUp() {
         var policy = AgentChatScrollPinPolicy()
         XCTAssertTrue(policy.isPinnedToBottom)
@@ -2322,5 +2903,60 @@ final class AgentChatPaneTests: XCTestCase {
 
         policy.bottomAnchorAppeared()
         XCTAssertTrue(policy.isPinnedToBottom)
+    }
+
+    func testOlderPagePrependDoesNotIncrementLiveUpdateRevisionWhileLiveDeltaDoes() {
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                items: [
+                    AgentItem(seq: 10, kind: .user(text: "recent-user")),
+                    AgentItem(seq: 11, kind: .assistant(text: "recent-reply")),
+                ],
+                hasMore: true,
+                totalItems: 11
+            ),
+            prepend: false
+        )
+        let revAfterInitial = stream.liveUpdateRevision
+
+        // Prepending older history must insert the earlier turns without bumping liveUpdateRevision.
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                items: [
+                    AgentItem(seq: 1, kind: .user(text: "older-user")),
+                    AgentItem(seq: 2, kind: .assistant(text: "older-reply")),
+                ],
+                hasMore: false,
+                totalItems: 11
+            ),
+            prepend: true
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 10, 11])
+        XCTAssertEqual(stream.liveUpdateRevision, revAfterInitial)
+
+        // A subsequent live delta must increment liveUpdateRevision.
+        stream.applyDelta(
+            AgentStreamDelta(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                reset: false,
+                items: [AgentItem(seq: 12, kind: .assistant(text: "live-chunk"))],
+                hasMore: false,
+                totalItems: 12
+            )
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 10, 11, 12])
+        XCTAssertEqual(stream.liveUpdateRevision, revAfterInitial + 1)
     }
 }
