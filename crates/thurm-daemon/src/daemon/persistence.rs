@@ -186,6 +186,7 @@ impl Daemon {
         } else {
             None
         };
+        let agent_defs = self.agent_defs.read().clone();
         let now_secs = persist::now_secs();
         let mut superseded_files: Vec<String> = Vec::new();
 
@@ -219,18 +220,36 @@ impl Daemon {
                 &resume_rules,
                 detect_foreground,
             );
+            let agent_kind = st.agent.state().map(|a| a.kind.clone());
+            let agent_session = st
+                .agent
+                .state()
+                .and(st.agent.session_id())
+                .map(str::to_owned);
+            let has_exact_session_resume = agent_kind.as_deref().is_some_and(|kind| {
+                agent_session.is_some()
+                    && agent_defs
+                        .iter()
+                        .find(|d| d.kind == kind)
+                        .is_some_and(|d| d.resume_session.is_some())
+            });
+            // For direct-launcher panes without an exact session resume, omit legacy `agent` /
+            // `agent_session` so an older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot
+            // fall back to guessing `d.resume` ("last conversation in directory") on cold restore.
+            let (snap_agent, snap_agent_session) =
+                if st.direct_launcher && !has_exact_session_resume {
+                    (None, None)
+                } else {
+                    (agent_kind, agent_session)
+                };
             panes.push(PaneSnapshot {
                 id: pane.id,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
                 direct_launcher: st.direct_launcher,
-                agent: st.agent.state().map(|a| a.kind.clone()),
-                agent_session: st
-                    .agent
-                    .state()
-                    .and(st.agent.session_id())
-                    .map(str::to_owned),
+                agent: snap_agent,
+                agent_session: snap_agent_session,
                 agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
                 program_resume,
                 sealed_scrollback,
@@ -614,6 +633,14 @@ impl Daemon {
         if !on {
             self.handover_ended.notify_all();
         }
+    }
+
+    /// Whether any non-hidden pane was started via `Request::LaunchAgentPane` direct exec.
+    pub fn has_direct_launcher_panes(&self) -> bool {
+        self.all_panes().into_iter().any(|pane| {
+            let st = pane.state.lock();
+            !st.is_hidden() && st.direct_launcher
+        })
     }
 
     /// What the next image takes over. Resumes still pending are left out, and stay pending

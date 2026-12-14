@@ -1265,6 +1265,9 @@ pub struct Client {
     pub ext: AtomicBool,
     /// Shows what plugins ask the user ([`thurm_proto::CAP_EXT_UI`]).
     pub ext_ui: AtomicBool,
+    /// True only when the peer executable was positively verified against this daemon's app
+    /// bundle (`ext::peer_is_verified_bundle_app`), never via `THURM_TRUST_UI_CLIENTS=1`.
+    pub verified_local_app: AtomicBool,
     /// Opens forwards for plugins and reports its own ([`thurm_proto::CAP_EXT_FORWARDS`]).
     pub ext_forwards: AtomicBool,
     /// Trusted remote desktop UI opted into remote extension actions and UI prompts
@@ -1409,6 +1412,7 @@ impl Client {
             floating_minimize: AtomicBool::new(false),
             ext: AtomicBool::new(false),
             ext_ui: AtomicBool::new(false),
+            verified_local_app: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
             remote_ext_ui: AtomicBool::new(false),
             widget_actions: AtomicBool::new(false),
@@ -1881,6 +1885,14 @@ impl Client {
             && !self.mobile.load(Ordering::Relaxed)
             && !self.passive_ui.load(Ordering::Relaxed)
             && self.ext_ui.load(Ordering::Relaxed)
+    }
+
+    /// Like [`Client::is_local_desktop_app`], additionally requiring actual bundle-executable
+    /// verification (`verified_local_app`, never `THURM_TRUST_UI_CLIENTS=1`).
+    pub fn is_verified_local_desktop_app(&self) -> bool {
+        !self.is_share_or_pending()
+            && self.is_local_desktop_app()
+            && self.verified_local_app.load(Ordering::Relaxed)
     }
 
     /// Strict fail-closed authorization for reading or syncing the shared Host Book:

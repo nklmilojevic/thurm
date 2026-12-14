@@ -757,14 +757,19 @@ impl Daemon {
                     let desktop = ui
                         && !client.mobile.load(Ordering::Relaxed)
                         && !client.passive_ui.load(Ordering::Relaxed);
-                    let app = client
-                        .socket
-                        .lock()
-                        .as_ref()
-                        .is_some_and(ext::peer_is_our_app);
+                    let (app, verified_app) =
+                        client.socket.lock().as_ref().map_or((false, false), |s| {
+                            let verified = ext::peer_is_verified_bundle_app(s);
+                            let allowed = verified
+                                || (!ext::verifies_its_app() && ext::unverified_ui_allowed());
+                            (allowed, verified)
+                        });
                     client
                         .ext_ui
                         .store(local && desktop && app, Ordering::Relaxed);
+                    client
+                        .verified_local_app
+                        .store(local && desktop && verified_app, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_EXT_FORWARDS) {
                     let trusted = client.ext_ui.load(Ordering::Relaxed);
@@ -1061,6 +1066,7 @@ impl Daemon {
                 }
                 let meta = PendingInputMeta::from_bytes(client.id, active_size, &data);
                 if meta.non_empty {
+                    p.typed_flag.store(true, Ordering::Release);
                     p.write_user_input(data);
                     self.pane_read(pane);
                     self.state_notify.notify();

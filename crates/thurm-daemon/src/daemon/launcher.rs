@@ -450,9 +450,10 @@ impl Daemon {
     ///
     /// - Always `false` unless `[agents] launcher_allow_full_access = true` in `config.toml`.
     /// - Always `false` for share sessions and extensions/plugins.
-    /// - Local-only Full Access requires positive local identity: a verified local desktop app
-    ///   (`is_local_desktop_app()`) or verified local `thurm` CLI (`is_verified_local_peer() &&
-    ///   is_local_cli()`), never an SSH-forwarded peer or an unverified Unix peer.
+    /// - Local-only Full Access requires actual positive local identity: a bundle-verified local
+    ///   desktop app (`is_verified_local_desktop_app()`, never `THURM_TRUST_UI_CLIENTS=1`) or a
+    ///   verified local `thurm` CLI (`is_verified_local_peer() && is_local_cli()`), never an
+    ///   SSH-forwarded peer or an unverified Unix peer.
     /// - All other callers (Tailscale, WireGuard, Iroh, SSH-forwarded peers regardless of
     ///   advertised capabilities or `sshd` path, mobile, passive UI, or unverified local peers)
     ///   additionally require `[agents] launcher_allow_remote_full_access = true`.
@@ -464,7 +465,7 @@ impl Daemon {
             return false;
         }
         let is_local_owner = !self.is_trusted_ssh_peer(client)
-            && (client.is_local_desktop_app()
+            && (client.is_verified_local_desktop_app()
                 || (client.is_verified_local_peer()
                     && client.is_local_cli()
                     && !client.mobile.load(Ordering::Relaxed)
@@ -786,6 +787,7 @@ mod tests {
         *client.peer_pid.lock() = Some(std::process::id());
         client.ui.store(true, Ordering::Relaxed);
         client.ext_ui.store(true, Ordering::Relaxed);
+        client.verified_local_app.store(true, Ordering::Relaxed);
         client
     }
 
@@ -1123,6 +1125,20 @@ mod tests {
 
         let local_app = add_local_desktop_app_client(&daemon);
 
+        // A same-user UI client granted `ext_ui = true` solely via `THURM_TRUST_UI_CLIENTS=1`
+        // (without actual bundle verification, so `verified_local_app == false`) must NOT satisfy
+        // local-only Full Access.
+        let unverified_trust_env_ui = add_local_client(&daemon);
+        *unverified_trust_env_ui.peer_pid.lock() = Some(std::process::id());
+        unverified_trust_env_ui.ui.store(true, Ordering::Relaxed);
+        unverified_trust_env_ui.ext_ui.store(true, Ordering::Relaxed);
+        assert!(unverified_trust_env_ui.is_local_desktop_app());
+        assert!(!unverified_trust_env_ui.is_verified_local_desktop_app());
+        // Outside an app bundle, `peer_is_verified_bundle_app` is always false on a real Unix
+        // socket pair even if `THURM_TRUST_UI_CLIENTS=1` would admit `ext_ui`.
+        let (sock_a, _sock_b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!crate::daemon::ext::peer_is_verified_bundle_app(&sock_a));
+
         // Same-user Unix peer with NO peer_pid and no ext_ui (unverified identity) must NOT
         // satisfy positive local identity under local-only Full Access.
         let unverified_no_pid = add_local_client(&daemon);
@@ -1165,6 +1181,7 @@ mod tests {
         // Default config: everyone denied.
         let mut cfg = Config::default();
         assert!(!daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_trust_env_ui));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
@@ -1173,10 +1190,12 @@ mod tests {
         assert!(!daemon.full_access_allowed_for_client(&cfg, &passive_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &plugin_client));
 
-        // Local opt-in only: ONLY verified local desktop app allowed; unverified same-user peers,
-        // custom forwarders, SSH, tailnet, mobile, passive, and plugins all denied.
+        // Local opt-in only: ONLY bundle-verified local desktop app allowed; `THURM_TRUST_UI_CLIENTS`
+        // UI, unverified same-user peers, custom forwarders, SSH, tailnet, mobile, passive, and
+        // plugins all denied.
         cfg.agents.launcher_allow_full_access = true;
         assert!(daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_trust_env_ui));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
@@ -1189,6 +1208,7 @@ mod tests {
         cfg.agents.launcher_allow_full_access = false;
         cfg.agents.launcher_allow_remote_full_access = true;
         assert!(!daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_trust_env_ui));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
@@ -1197,6 +1217,7 @@ mod tests {
         // Both enabled: local, unverified/custom-forwarded, SSH, and remote allowed; plugin denied.
         cfg.agents.launcher_allow_full_access = true;
         assert!(daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &unverified_trust_env_ui));
         assert!(daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
         assert!(daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(daemon.full_access_allowed_for_client(&cfg, &ssh_client));
@@ -2549,49 +2570,109 @@ mod tests {
             assert!(st.agent.session_id().is_none());
         }
 
+        // In-place handoff to an older v3 daemon MUST be refused while a live direct-launcher pane
+        // exists, and permitted once targeting v4 or when no launcher panes exist.
+        assert!(daemon.has_direct_launcher_panes());
+        assert!(
+            crate::upgrade::validate_handoff_target(
+                Path::new("/old/thurmd"),
+                3,
+                daemon.has_direct_launcher_panes(),
+            )
+            .is_err(),
+            "older v3 handoff target must be refused while launcher panes exist"
+        );
+        assert_eq!(
+            crate::upgrade::validate_handoff_target(
+                Path::new("/new/thurmd"),
+                crate::upgrade::HANDOFF_VERSION,
+                daemon.has_direct_launcher_panes(),
+            )
+            .unwrap(),
+            crate::upgrade::HANDOFF_VERSION
+        );
+
         daemon.save_session().unwrap();
         let store = crate::persist::Store::new(state_dir.clone());
         let snap = store.load().expect("snapshot saved");
         assert_eq!(snap.panes.len(), 1);
         assert!(snap.panes[0].direct_launcher);
         assert!(snap.panes[0].command.is_none());
-        assert_eq!(snap.panes[0].agent.as_deref(), Some("codex"));
+        // Legacy `agent` / `agent_session` are omitted when there is no exact session resume so
+        // even an older daemon (v0.40.0 ignoring `direct_launcher`) cannot guess `d.resume`.
+        assert!(snap.panes[0].agent.is_none());
         assert!(snap.panes[0].agent_session.is_none());
 
+        // 1b. With an exact session ID attached to the live launcher pane, save_session DOES
+        // preserve `agent` + `agent_session` for exact-session resume.
+        {
+            let fg_pgrp = daemon
+                .pane(pane_id)
+                .and_then(|p| p.state.lock().pty.foreground_pgrp());
+            daemon
+                .dispatch(
+                    &local,
+                    thurm_proto::Request::AgentHook {
+                        pane: pane_id,
+                        agent: "codex".into(),
+                        event: "session-start".into(),
+                        session_id: Some("exact-codex-sess-42".into()),
+                        message: None,
+                        transcript_path: None,
+                        pgrp: fg_pgrp,
+                    },
+                )
+                .unwrap();
+        }
+        daemon.save_session().unwrap();
+        let snap_exact_saved = store.load().expect("exact snapshot saved");
+        assert!(snap_exact_saved.panes[0].direct_launcher);
+        assert_eq!(snap_exact_saved.panes[0].agent.as_deref(), Some("codex"));
+        assert_eq!(
+            snap_exact_saved.panes[0].agent_session.as_deref(),
+            Some("exact-codex-sess-42")
+        );
+
         let _ = daemon.close_pane(pane_id);
+        assert!(!daemon.has_direct_launcher_panes());
+        assert_eq!(
+            crate::upgrade::validate_handoff_target(Path::new("/old/thurmd"), 3, false).unwrap(),
+            3
+        );
         drop(daemon);
 
-        // 1. Restore with `resume_agents = true` and NO session_id: must NOT schedule `d.resume`
-        // ("last conversation in directory").
-        let daemon2 = Daemon::new(
-            cfg.clone(),
-            dir.join("s2.sock"),
-            state_dir.clone(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-        daemon2.restore_session();
-        let restored_panes = daemon2.all_panes();
-        assert_eq!(restored_panes.len(), 1);
-        assert!(
-            restored_panes[0].state.lock().pending_input.is_none(),
-            "launcher pane without exact session_id must not guess d.resume: {:?}",
-            restored_panes[0]
-                .state
-                .lock()
-                .pending_input
-                .as_ref()
-                .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
-        );
-        for p in restored_panes {
-            let _ = daemon2.close_pane(p.id);
+        // 1. Restore the NO-session snapshot both directly AND as an older v0.40.0 reader (with
+        // `direct_launcher` dropped to `false`): neither guesses `d.resume`.
+        let mut snap_old_reader = snap.clone();
+        snap_old_reader.panes[0].direct_launcher = false;
+        for test_snap in [&snap, &snap_old_reader] {
+            store.save(test_snap).unwrap();
+            let daemon2 = Daemon::new(
+                cfg.clone(),
+                dir.join("s2.sock"),
+                state_dir.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            daemon2.restore_session();
+            let restored_panes = daemon2.all_panes();
+            assert_eq!(restored_panes.len(), 1);
+            assert!(
+                restored_panes[0].state.lock().pending_input.is_none(),
+                "launcher pane without exact session_id must not guess d.resume: {:?}",
+                restored_panes[0]
+                    .state
+                    .lock()
+                    .pending_input
+                    .as_ref()
+                    .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            );
+            for p in restored_panes {
+                let _ = daemon2.close_pane(p.id);
+            }
         }
-        drop(daemon2);
 
-        // 2. Positive control: with an exact `agent_session` ID on a `direct_launcher: true`
-        // snapshot, exact-session resume is still permitted.
-        let mut snap_exact = snap;
-        snap_exact.panes[0].agent_session = Some("exact-codex-sess-42".into());
-        store.save(&snap_exact).unwrap();
+        // 2. Positive control: exact-session snapshot restores with exact session resume.
+        store.save(&snap_exact_saved).unwrap();
         let daemon3 = Daemon::new(
             cfg,
             dir.join("s3.sock"),
@@ -2617,6 +2698,89 @@ mod tests {
             let _ = daemon3.close_pane(p.id);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_input_fast_path_latches_typed_flag_before_direct_write_completes() {
+        use thurm_proto::{Request, Response};
+
+        let dir = temp_bin_dir("raw-input-latch");
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let pane_id = match daemon
+            .dispatch(
+                &local,
+                Request::CreatePane(thurm_proto::CreatePane {
+                    cwd: Some(dir.display().to_string()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+                    size: PaneSize::default(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        let pane = daemon.pane(pane_id).unwrap();
+        {
+            let mut st = pane.state.lock();
+            st.typed = false;
+            st.pending_input = Some((
+                Instant::now() - Duration::from_secs(1),
+                b"echo should-not-resume\r".to_vec(),
+            ));
+        }
+        pane.typed_flag.store(false, Ordering::Release);
+
+        // Hold `pty_outbox.mu` so the fast-path `Request::Input` blocks inside `write_user_input`
+        // (simulating an in-flight direct write before `write_user_input` returns).
+        let outbox_guard = pane.pty_outbox.mu.lock();
+        let d_bg = Arc::clone(&daemon);
+        let c_bg = Arc::clone(&local);
+        let input_thread = std::thread::spawn(move || {
+            d_bg.dispatch(
+                &c_bg,
+                Request::Input {
+                    pane: pane_id,
+                    data: b"x".to_vec(),
+                },
+            )
+        });
+
+        let wait_flag = Instant::now() + Duration::from_secs(2);
+        while !pane.typed_flag.load(Ordering::Acquire) && Instant::now() < wait_flag {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pane.typed_flag.load(Ordering::Acquire),
+            "Request::Input fast path must set typed_flag before write_user_input completes"
+        );
+
+        // While the raw write is still blocked/in progress, automatic resume (`type_pending_input`)
+        // MUST see `typed_flag` and drop `pending_input` instead of queueing behind user input.
+        {
+            let mut st = pane.state.lock();
+            daemon.type_pending_input(&pane, &mut st);
+            assert!(
+                st.pending_input.is_none(),
+                "automatic resume must be canceled while raw input write is in progress"
+            );
+        }
+
+        drop(outbox_guard);
+        assert!(matches!(input_thread.join().unwrap(), Ok(Response::Ok)));
+
+        let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

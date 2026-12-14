@@ -2463,18 +2463,14 @@ impl Daemon {
     }
 }
 
-/// Whether the peer on `stream` is the app this daemon belongs to. A daemon that runs from an
-/// app bundle (`Thurm.app/Contents/Helpers/Thurm Daemon.app/Contents/MacOS/thurmd`) takes only
-/// that bundle's own executable,
-/// by the peer's pid: another program of the same user cannot pose as the app to read what
-/// plugins ask. A daemon outside a bundle (a development build, Linux) cannot tell the app
-/// apart, and takes none (see [`unverified_ui_allowed`]).
-pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
+/// Whether the peer on `stream` is positively verified as this daemon's own app bundle
+/// executable via `LOCAL_PEERPID` + `proc_pidpath`. Never falls back to `THURM_TRUST_UI_CLIENTS=1`.
+pub fn peer_is_verified_bundle_app(stream: &std::os::unix::net::UnixStream) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
         let Some(app) = bundle_app() else {
-            return unverified_ui_allowed();
+            return false;
         };
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
@@ -2501,8 +2497,21 @@ pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = stream;
-        unverified_ui_allowed()
+        false
     }
+}
+
+/// Whether the peer on `stream` is the app this daemon belongs to. A daemon that runs from an
+/// app bundle (`Thurm.app/Contents/Helpers/Thurm Daemon.app/Contents/MacOS/thurmd`) takes only
+/// that bundle's own executable,
+/// by the peer's pid: another program of the same user cannot pose as the app to read what
+/// plugins ask. A daemon outside a bundle (a development build, Linux) cannot tell the app
+/// apart, and takes none (see [`unverified_ui_allowed`]).
+pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
+    if peer_is_verified_bundle_app(stream) {
+        return true;
+    }
+    !verifies_its_app() && unverified_ui_allowed()
 }
 
 /// Whether `peer` and `app` canonicalize to the same existing filesystem entry (never
