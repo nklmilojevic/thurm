@@ -5,6 +5,8 @@ struct ManagedProvider: Decodable, Identifiable, Equatable {
     let id, name: String
     let models, capabilities: [String]
     let available: Bool
+    var fullAccessAvailable: Bool?
+    var canRunFullAccess: Bool { id == "codex" && (fullAccessAvailable ?? available) }
     func supports(_ control: String) -> Bool { capabilities.contains(control) }
 }
 
@@ -193,6 +195,9 @@ struct ManagedDraft: Equatable {
     var effort = ""
     var images: [ManagedImage] = []
 
+    var fullAccess = false
+    var hasContent: Bool { !text.isEmpty || !images.isEmpty }
+
     var mention: String? {
         let token = text.reversed().prefix { !$0.isWhitespace }.reversed()
         guard token.first == "@", token.count < 256 else { return nil }
@@ -291,7 +296,19 @@ final class ManagedChat {
         return try ManagedRequest.decode(await transport(ManagedRequest("changes", ["thread_id": id])), as: ManagedChanges.self)
     }
 
-    var draft = ManagedDraft()
+    private var currentDraft = ManagedDraft()
+    var draft: ManagedDraft {
+        get { currentDraft }
+        set {
+            var edited = newValue
+            if !edited.hasContent {
+                edited.fullAccess = false
+            } else if !currentDraft.hasContent && thread == nil {
+                edited.fullAccess = codexFullAccess
+            }
+            currentDraft = edited
+        }
+    }
     private(set) var imageImport: UUID?
 
     func cancelImageImport() { imageImport = nil }
@@ -341,7 +358,7 @@ final class ManagedChat {
     var unsupportedPlan: Bool { draft.plan && provider?.supports("plan") != true }
 
     var canAttachImages: Bool {
-        guard provider?.available == true, provider?.supports("images") == true else { return false }
+        guard providerAvailable, provider?.supports("images") == true else { return false }
         guard let thread else { return true }
         return !needsHandoff && thread.observedTurn != nil && !(thread.active && supports("queue"))
     }
@@ -369,22 +386,32 @@ final class ManagedChat {
         thread == nil && provider?.id == "codex" && supports("codex_access")
     }
 
-    var allowsFullAccess: Bool { showsAccessPicker && supports("codex_full_access") }
+    var hostAllowsFullAccess: Bool { supports("codex_access") && supports("codex_full_access") }
+    var allowsFullAccess: Bool { thread == nil && hostAllowsFullAccess && provider?.canRunFullAccess == true }
+
+    func canSelect(_ item: ManagedProvider) -> Bool {
+        item.available || (hostAllowsFullAccess && item.canRunFullAccess)
+    }
+
+    var providerAvailable: Bool {
+        codexFullAccess ? provider?.canRunFullAccess == true : provider?.available == true
+    }
 
     var codexFullAccess: Bool {
         if let thread { return thread.provider == "codex" && thread.codexFullAccess == true }
-        return allowsFullAccess && prefersFullAccess
+        return allowsFullAccess && (draft.hasContent ? draft.fullAccess : prefersFullAccess)
     }
 
     func chooseFullAccess(_ full: Bool) {
         guard allowsFullAccess, !busy, !canRetry, !needsOutcomeCheck else { return }
+        if draft.hasContent { draft.fullAccess = full }
         prefersFullAccess = full
         defaults.set(full, forKey: accessKey)
     }
 
     func chooseProvider(_ id: String) {
         guard thread == nil, !busy, !canRetry,
-              catalog?.providers.contains(where: { $0.id == id && $0.available }) == true else { return }
+              catalog?.providers.contains(where: { $0.id == id && canSelect($0) }) == true else { return }
         providerId = id
         defaults.set(id, forKey: providerKey)
     }
@@ -395,8 +422,8 @@ final class ManagedChat {
               providerId.isEmpty || (thread == nil && draft == ManagedDraft() && model.isEmpty) else { return }
         prefersFullAccess = defaults.object(forKey: accessKey) as? Bool ?? true
         let preferred = defaults.string(forKey: providerKey)
-        providerId = catalog.providers.first { $0.available && $0.id == preferred }?.id
-            ?? catalog.providers.first(where: \.available)?.id ?? ""
+        providerId = catalog.providers.first { canSelect($0) && $0.id == preferred }?.id
+            ?? catalog.providers.first(where: { canSelect($0) })?.id ?? ""
     }
 
     init(pane: PaneKey, defaults: UserDefaults = .standard, transport: Transport? = nil) {
@@ -519,7 +546,7 @@ final class ManagedChat {
                 drafts[key] = draft
                 draftOrder.append(key)
             }
-            draft = drafts.removeValue(forKey: destination) ?? ManagedDraft()
+            currentDraft = drafts.removeValue(forKey: destination) ?? ManagedDraft()
         }
         imageImport = nil
         thread = next
@@ -560,7 +587,7 @@ final class ManagedChat {
         if draft != ManagedDraft() {
             recoveredDrafts.append(Recovery(title: "Previous draft", draft: draft))
         }
-        draft = selected.draft
+        currentDraft = selected.draft
     }
 
     private func returnToLibrary() {
@@ -570,7 +597,7 @@ final class ManagedChat {
         draft = ManagedDraft()
         select(nil)
         if draft.text.isEmpty && draft.images.isEmpty {
-            if unsent != ManagedDraft() { draft = unsent }
+            if unsent != ManagedDraft() { currentDraft = unsent }
         } else if unsent != ManagedDraft() {
             recoveredDrafts.append(Recovery(title: title, draft: unsent))
         }
@@ -637,7 +664,7 @@ final class ManagedChat {
                     if let prior = followUp?.turn, !page.thread.active, !busy {
                         restoreQueued()
                         if page.thread.status == "completed", history.cursor == page.thread.seq,
-                           !canRetry, provider?.available == true, !needsHandoff {
+                           !canRetry, providerAvailable, !needsHandoff {
                             send(after: prior)
                         }
                     }
@@ -710,7 +737,7 @@ final class ManagedChat {
             guard let self else { return }
             defer { busy = false }
             do {
-                if request.requestsFullAccess && !allowsFullAccess {
+                if !request.isReceiptLookup && request.requestsFullAccess && !allowsFullAccess {
                     throw ManagedFailure("Full Access is no longer available on this host. Check conversation history.")
                 }
                 let response = try ManagedRequest.decode(await transport(request), as: type)
@@ -771,7 +798,7 @@ final class ManagedChat {
             draft = ManagedDraft()
             return
         }
-        guard let provider, provider.available else { return }
+        guard let provider, providerAvailable else { return }
         guard draft.images.count <= 4, draft.images.isEmpty || provider.supports("images") else {
             failure = "Remove unsupported images before sending."
             return

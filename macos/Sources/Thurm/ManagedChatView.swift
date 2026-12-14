@@ -6,12 +6,13 @@ struct ManagedDestination: View {
     @Binding var provider: String
     @Binding var model: String
     var metadata: ManagedDiscovery?
+    var canSelect: (ManagedProvider) -> Bool = { $0.available }
 
     var body: some View {
         Picker("Provider", selection: $provider) {
             if provider.isEmpty { Text("Select provider").tag("") }
             ForEach(providers) { item in
-                Text(item.available ? item.name : "\(item.name) (unavailable)").tag(item.id).disabled(!item.available)
+                Text(canSelect(item) ? item.name : "\(item.name) (unavailable)").tag(item.id).disabled(!canSelect(item))
             }
         }.onChange(of: provider) { model = "" }
         if let entry = providers.first(where: { $0.id == provider }) {
@@ -193,7 +194,7 @@ struct ManagedChatView: View {
     private var destination: some View {
         ManagedDestination(providers: chat.catalog?.providers ?? [],
                            provider: Binding(get: { chat.providerId }, set: { chat.chooseProvider($0) }),
-                           model: $chat.model, metadata: chat.metadata)
+                           model: $chat.model, metadata: chat.metadata, canSelect: { chat.canSelect($0) })
     }
 
     private var library: some View {
@@ -294,7 +295,7 @@ struct ManagedChatView: View {
                     }.labelStyle(.iconOnly).help("Refresh host details")
                 }
             }
-            if chat.showsAccessPicker && !chat.allowsFullAccess {
+            if chat.showsAccessPicker && !chat.hostAllowsFullAccess {
                 Text("To enable Full Access, set agents.managed_codex_full_access = true on the host.")
                     .font(.caption).textSelection(.enabled)
             }
@@ -308,8 +309,8 @@ struct ManagedChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if chat.catalog != nil && chat.provider?.available != true {
-                Text("Check provider installation and login on the host.").font(.callout)
+            if chat.catalog != nil && !chat.providerAvailable {
+                Text(chat.allowsFullAccess ? "Standard access is unavailable on this host." : "Check provider installation and login on the host.").font(.callout)
                 Button("Refresh providers") { chat.refresh = UUID() }
             }
             if chat.draft.plan || !chat.draft.effort.isEmpty {
@@ -443,7 +444,7 @@ struct ManagedChatView: View {
     }
 
     private var ready: Bool {
-        !chat.entering && !chat.unsupportedPlan && chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !chat.entering && !chat.unsupportedPlan && chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.providerAvailable && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (chat.draft.images.isEmpty || chat.provider?.supports("images") == true)
     }
 
