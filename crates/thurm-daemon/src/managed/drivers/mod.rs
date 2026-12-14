@@ -136,12 +136,13 @@ const PROVIDERS: &[(&str, &str, &[&str])] = &[
         "Claude",
         &["effort", "usage", "tools", "approval"],
     ),
-    ("agy", "Antigravity", &["approval", "tools"]),
     ("acp", "ACP", &["approval", "tools"]),
     // Codex still exposes model tools without a shell or execution environment.
     // Only Pi disables all tools, including extensions and MCP.
     ("pi", "Pi", &["steer", "effort", "usage", "scoped_delegate"]),
     ("opencode", "OpenCode", &["usage"]),
+    // Clients select the first available provider for an empty draft.
+    ("agy", "Antigravity", &["approval", "tools"]),
 ];
 
 struct StoragePolicy {

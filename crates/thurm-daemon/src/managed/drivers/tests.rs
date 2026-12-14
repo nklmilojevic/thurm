@@ -1253,3 +1253,15 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
             .success()
     );
 }
+
+#[test]
+fn discovering_antigravity_preserves_existing_composer_defaults() {
+    let list = providers();
+    for existing in ["codex", "claude", "acp", "pi", "opencode"] {
+        let first = list
+            .iter()
+            .find(|p| p["id"] == existing || p["id"] == "agy")
+            .unwrap();
+        assert_eq!(first["id"], existing);
+    }
+}
