@@ -239,6 +239,12 @@ async fn allowlist_file_revocation_disconnects_active_peer_without_new_handshake
 
 #[tokio::test]
 async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
+    assert_eq!(
+        default_provider().kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "iroh-relay default TLS provider must prefer X25519MLKEM768"
+    );
+
     let dir = std::env::temp_dir().join(format!("thurm-relay-tls-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -278,8 +284,9 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
     let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
 
     // Verify built-in HTTPS listener returns 404 for /generate_204, 200 for /ping, and 101 with
-    // a negotiated `iroh-relay-v*` WebSocket subprotocol on /relay.
-    let (gen204_status, ping_status, ws_status, ws_proto) = tokio::task::spawn_blocking(move || {
+    // a negotiated `iroh-relay-v*` WebSocket subprotocol and post-quantum key exchange on /relay.
+    let (gen204_status, ping_status, ws_status, ws_proto, negotiated_kx) =
+        tokio::task::spawn_blocking(move || {
         let ureq_cert = ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned();
         let agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -362,11 +369,17 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
         assert_eq!(ws_frame[0], 0x82, "expected FIN binary WS frame");
         assert_eq!(ws_frame[1], 0x11, "expected unmasked 17-byte ServerChallenge payload");
         assert_eq!(ws_frame[2], 0x00, "expected FrameType::ServerChallenge tag");
+        let negotiated_kx = reader
+            .get_ref()
+            .conn
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
         (
             r204.status().as_u16(),
             rping.status().as_u16(),
             status,
             proto,
+            negotiated_kx,
         )
     })
     .await
@@ -378,6 +391,11 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
     assert!(
         matches!(ws_proto.as_deref(), Some("iroh-relay-v3" | "iroh-relay-v2" | "iroh-relay-v1")),
         "expected negotiated iroh-relay-v* subprotocol, got {ws_proto:?}"
+    );
+    assert_eq!(
+        negotiated_kx,
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "built-in HTTPS relay listener must negotiate X25519MLKEM768"
     );
 
     relay.shutdown().await.expect("shutdown TLS relay");

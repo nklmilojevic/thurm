@@ -809,3 +809,135 @@ fn old_stream_opener_after_detach_cannot_repopulate_slot_for_new_relay_target() 
     client.shutdown();
     server.shutdown();
 }
+
+fn single_kx_provider(
+    kx: &'static dyn rustls::crypto::SupportedKxGroup,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKxGroup) {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("kx-client".into()),
+        source: PeerSource::Paired,
+    }]);
+    let server_addr = server.addr();
+
+    let srv_thread = thread::spawn(move || {
+        let mut stream = accept
+            .accept_timeout(Duration::from_secs(5))
+            .expect("server accepts stream with restricted client kx");
+        assert_eq!(stream.peer_id(), client_id);
+        let mut buf = [0u8; 8];
+        stream.read_exact(&mut buf).expect("server read");
+        assert_eq!(&buf, b"kx-hello");
+        stream.write_all(b"kx-reply").expect("server write");
+        stream.flush().expect("server flush");
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+    rt.block_on(async move {
+        let raw_client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(client_key)
+            .crypto_provider(single_kx_provider(kx))
+            .bind()
+            .await
+            .expect("bind raw client endpoint");
+
+        let conn = raw_client
+            .connect(server_addr, thurm_iroh::ALPN)
+            .await
+            .expect("raw client connects to IrohServerHandle");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+        send.write_all(b"kx-hello").await.expect("client write");
+        send.finish().expect("client finish");
+        let mut reply = [0u8; 8];
+        recv.read_exact(&mut reply).await.expect("client read");
+        assert_eq!(&reply, b"kx-reply");
+        raw_client.close().await;
+    });
+
+    srv_thread.join().expect("server thread");
+    server.shutdown();
+}
+
+fn assert_client_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKxGroup) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+
+    let (raw_server, server_addr) = rt.block_on(async move {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(generate_secret_key())
+            .alpns(vec![thurm_iroh::ALPN.to_vec()])
+            .crypto_provider(single_kx_provider(kx))
+            .bind()
+            .await
+            .expect("bind raw server endpoint");
+        let addr = ep.addr();
+        (ep, addr)
+    });
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_ep = raw_server.clone();
+    let srv_task = rt.spawn(async move {
+        let incoming = srv_ep.accept().await.expect("incoming connection");
+        let conn = incoming.await.expect("complete handshake with IrohClient");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+        let mut buf = [0u8; 8];
+        recv.read_exact(&mut buf).await.expect("raw server read");
+        assert_eq!(&buf, b"kx-hello");
+        send.write_all(b"kx-reply").await.expect("raw server write");
+        send.finish().expect("raw server finish");
+        let _ = done_rx.await;
+    });
+
+    let client = loopback_client(generate_secret_key());
+    let target = IrohTarget::from_endpoint_addr(&server_addr).expect("target from raw server");
+    let mut cli_stream = client
+        .open_stream(&target, Duration::from_secs(5))
+        .expect("IrohClient connects to restricted server");
+    cli_stream.write_all(b"kx-hello").expect("client write");
+    cli_stream.flush().expect("client flush");
+    let mut reply = [0u8; 8];
+    cli_stream.read_exact(&mut reply).expect("client read");
+    assert_eq!(&reply, b"kx-reply");
+    drop(cli_stream);
+
+    let _ = done_tx.send(());
+    client.shutdown();
+    rt.block_on(async move {
+        srv_task.await.expect("raw server task");
+        raw_server.close().await;
+    });
+}
+
+#[test]
+fn post_quantum_x25519_mlkem768_preferred_and_interop_with_classical_x25519() {
+    assert_eq!(
+        iroh::tls::default_provider()
+            .kx_groups
+            .first()
+            .map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "iroh default TLS provider must prefer X25519MLKEM768"
+    );
+
+    assert_server_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    assert_client_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    assert_server_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519);
+    assert_client_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519);
+}

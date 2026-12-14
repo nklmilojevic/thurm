@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
-iroh-relay = { version = "1.7.0", default-features = false, features = ["server"] }
+iroh-relay = { version = "1.7.0", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 libc.workspace = true
 log.workspace = true
 env_logger.workspace = true
