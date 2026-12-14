@@ -1,6 +1,31 @@
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    ReadOnly,
+    WorkspaceWrite,
+    Full,
+}
+
+impl Access {
+    pub(super) fn standard(write: bool) -> Self {
+        if write {
+            Self::WorkspaceWrite
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    pub(super) fn for_run(input: &Value) -> Self {
+        if input["codex_full_access"] == true {
+            Self::Full
+        } else {
+            Self::standard(write_enabled())
+        }
+    }
+}
+
 pub(super) fn write_enabled() -> bool {
     env::var("THURM_MANAGED_CODEX_WRITE").as_deref() == Ok("1")
 }
@@ -69,6 +94,10 @@ pub(super) fn configure(cmd: &mut Command, cwd: &Path, write_home: Option<PathBu
             cmd.args(["--disable", feature]);
         }
     }
+    restrict_project(cmd, cwd)
+}
+
+pub(super) fn restrict_project(cmd: &mut Command, cwd: &Path) -> Outcome {
     // A single TOML inline table keeps dots in paths out of CLI dotted keys.
     let path = cwd
         .to_str()
@@ -182,16 +211,20 @@ pub(super) fn discover(
 pub(super) fn open(
     p: &mut Process,
     input: &Value,
-    write: bool,
+    access: Access,
     early: &mut Steering,
 ) -> Result<Value, String> {
-    let config = initialize(p, input, write, early)?;
+    let config = initialize(p, input, access == Access::WorkspaceWrite, early)?;
     let ephemeral = input["persistent"] != true;
-    let policy = if write { "on-request" } else { "untrusted" };
-    let mut params = json!({"cwd":input["cwd"],"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":if write{"workspace-write"}else{"read-only"}});
-    if write {
+    let (policy, sandbox) = match access {
+        Access::ReadOnly => ("untrusted", "read-only"),
+        Access::WorkspaceWrite => ("on-request", "workspace-write"),
+        Access::Full => ("never", "danger-full-access"),
+    };
+    let mut params = json!({"cwd":input["cwd"],"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":sandbox});
+    if access == Access::WorkspaceWrite {
         params["config"] = json!({"sandbox_workspace_write":{"network_access":false,"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"writable_roots":[]}});
-    } else {
+    } else if access == Access::ReadOnly {
         params["environments"] = json!([])
     }
     // Empty TOML tables merge with host settings. Disable every entry
@@ -233,17 +266,23 @@ pub(super) fn open(
                 && a[0]["cwd"] == input["cwd"]
                 && a[0]["runtimeWorkspaceRoots"] == roots
         });
-    let restricted = if write {
-        sandbox["type"] == "workspaceWrite"
-            && sandbox["excludeTmpdirEnvVar"] == true
-            && sandbox["excludeSlashTmp"] == true
-            && sandbox["writableRoots"] == json!([])
-            && local
-    } else {
-        // Resume can restore the local environment. Disable it explicitly
-        // on turn/start as well as disabling both shell features at launch.
-        sandbox["type"] == "readOnly"
-            && (environments == &json!([]) || (method == "thread/resume" && local))
+    let confirmed = match access {
+        Access::Full => local && sandbox == &json!({"type":"dangerFullAccess"}),
+        Access::WorkspaceWrite => {
+            sandbox["type"] == "workspaceWrite"
+                && sandbox["excludeTmpdirEnvVar"] == true
+                && sandbox["excludeSlashTmp"] == true
+                && sandbox["writableRoots"] == json!([])
+                && local
+                && sandbox["networkAccess"] == false
+        }
+        Access::ReadOnly => {
+            // Resume can restore the local environment. Disable it explicitly
+            // on turn/start as well as disabling both shell features at launch.
+            sandbox["type"] == "readOnly"
+                && sandbox["networkAccess"] == false
+                && (environments == &json!([]) || (method == "thread/resume" && local))
+        }
     };
     if (ephemeral && (result["thread"]["ephemeral"] != true || !result["thread"]["path"].is_null()))
         || !identifier(thread)
@@ -251,8 +290,7 @@ pub(super) fn open(
         || result["cwd"] != input["cwd"]
         || result["approvalPolicy"] != policy
         || result["approvalsReviewer"] != "user"
-        || !restricted
-        || sandbox["networkAccess"] != false
+        || !confirmed
     {
         return Err("Codex did not confirm managed session restrictions".into());
     }
@@ -485,9 +523,9 @@ impl Turn {
     }
 }
 
-pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -> Outcome {
+pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, access: Access) -> Outcome {
     let mut early = Steering::default();
-    let session = open(p, input, write, &mut early)?;
+    let session = open(p, input, access, &mut early)?;
     let thread = field(&session["thread"], "id")?;
     if input["persistent"] == true {
         event(emit, "native_id", thread);
@@ -498,7 +536,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
         items.push(json!({"type":"image","url":image}))
     }
     let mut params = json!({"threadId":thread,"input":items,"effort":options["effort"]});
-    if !write {
+    if access == Access::ReadOnly {
         params["environments"] = json!([])
     }
     params["collaborationMode"] = json!({"mode":if options["plan"]==true{"plan"}else{"default"},"settings":{"model":field(&session,"model")?,"reasoning_effort":options["effort"],"developer_instructions":null}});
@@ -604,8 +642,8 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
                 p.send(json!({"id":v["id"],"result":{"permissions":{},"scope":"turn"}}))?;
                 continue;
             }
-            if !write && method != "item/tool/requestUserInput" {
-                return Err("tool consent disabled for read-only Codex".into());
+            if access != Access::WorkspaceWrite && method != "item/tool/requestUserInput" {
+                return Err("tool consent disabled for this Codex mode".into());
             }
             state.decide(&v, emit)?
         } else if state.update(method, params, emit)? {

@@ -7,6 +7,10 @@ pub(super) mod drivers {
     pub(super) static DELIVERIES: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    pub fn providers_with_full_access() -> Vec<Value> {
+        providers()
+    }
+
     pub fn providers() -> Vec<Value> {
         vec![
             json!({"id":"fake","available":true,"models":[],"capabilities":["approval","questions","interrupt_turn","steer","handoff","resume_session","images","scoped_delegate"]}),
@@ -1330,4 +1334,99 @@ fn detached_history_and_then_receipts_keep_memory_engine_active() {
     .unwrap();
     assert!(!e.can_upgrade());
     assert!(e.active());
+}
+
+#[test]
+fn codex_access_requires_host_and_explicit_new_session() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let mut start = local_request(
+        json!({"op":"start","provider":"codex","pane":1,"text":"work","codex_full_access":true}),
+    );
+    start.pane = Some((1, dir.0.clone()));
+    assert!(actor.begin(&start, "start").is_err());
+    assert!(actor.journal.chats.is_empty());
+
+    let policy = Arc::new(crate::managed::Policy::default());
+    actor.journal.admission = Some(queue::Admission {
+        policy: policy.clone(),
+        marker: dir.0.join("pause"),
+    });
+    let list = local_request(json!({"op":"list"}));
+    let features = |actor: &mut Actor| actor.request(&list).unwrap().unwrap()["features"].clone();
+    assert!(
+        !features(&mut actor)
+            .as_array()
+            .unwrap()
+            .contains(&json!("codex_full_access"))
+    );
+    policy.codex_full_access.store(true, Ordering::Release);
+    assert!(
+        features(&mut actor)
+            .as_array()
+            .unwrap()
+            .contains(&json!("codex_full_access"))
+    );
+    let mut regular =
+        local_request(json!({"op":"start","provider":"codex","pane":1,"text":"safe"}));
+    regular.pane = start.pane.clone();
+    let restricted = actor.begin(&regular, "start").unwrap();
+    assert_ne!(restricted.input["codex_full_access"], true);
+    let mut old = serde_json::to_value(&actor.journal.chats[&restricted.id].session).unwrap();
+    old.as_object_mut().unwrap().remove("codex_full_access");
+    assert!(
+        !serde_json::from_value::<Session>(old)
+            .unwrap()
+            .codex_full_access
+    );
+    regular.req["codex_full_access"] = json!("yes");
+    assert!(actor.begin(&regular, "start").is_err());
+    regular.req["provider"] = json!("fake");
+    regular.req["codex_full_access"] = json!(true);
+    assert!(actor.begin(&regular, "start").is_err());
+
+    let job = actor.begin(&start, "start").unwrap();
+    assert_eq!(job.input["codex_full_access"], true);
+    let stored = serde_json::to_vec(&actor.journal.chats[&job.id].session).unwrap();
+    assert!(
+        serde_json::from_slice::<Session>(&stored)
+            .unwrap()
+            .codex_full_access
+    );
+    assert_eq!(
+        actor.journal.chats[&job.id].summary()["codex_full_access"],
+        true
+    );
+    let submit = local_request(
+        json!({"op":"submit","thread_id":restricted.id,"codex_full_access":true,"text":"upgrade"}),
+    );
+    assert!(
+        actor
+            .request(&submit)
+            .unwrap()
+            .unwrap_err()
+            .contains("permissions")
+    );
+    policy.codex_full_access.store(false, Ordering::Release);
+    let next = local_request(json!({"op":"submit","thread_id":job.id,"text":"next"}));
+    for op in ["submit", "queue"] {
+        assert!(actor.begin(&next, op).err().unwrap().contains("disabled"));
+    }
+}
+
+#[test]
+fn full_access_preserves_standard_codex_availability_and_approval_controls() {
+    for available in [true, false] {
+        let mut list = vec![json!({"id":"codex","available":true,"capabilities":["commands"]})];
+        include_standard_codex(
+            &mut list,
+            vec![json!({
+                "id":"codex","available":available,"capabilities":["approval"]
+            })],
+        );
+        assert_eq!(list[0]["available"], available);
+        assert_eq!(list[0]["full_access_available"], true);
+        assert!(capability(&list[0], "approval").is_ok());
+        assert!(capability(&list[0], "commands").is_ok());
+    }
 }

@@ -6082,6 +6082,7 @@ mod policy_tests {
             ("agents.policy.default", "deny"),
             ("agents.managed_roots", r#"["/project"]"#),
             ("agents.managed_remote", "true"),
+            ("agents.managed_codex_full_access", "true"),
             ("agents.managed_persist", "true"),
         ] {
             let request = Request::SetSetting { key: key.into(), value: value.into() };

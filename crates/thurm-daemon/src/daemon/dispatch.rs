@@ -9,6 +9,7 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
             matches!(
                 part,
                 "" | "policy" | "managed_roots" | "managed_remote" | "managed_persist"
+                    | "managed_codex_full_access"
             )
         })
 }

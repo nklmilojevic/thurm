@@ -1,4 +1,5 @@
 use super::*;
+use codex::Access;
 use std::sync::mpsc;
 
 // Run explicitly with THURM_SMOKE pointing at a disposable absolute directory.
@@ -55,7 +56,13 @@ fn smoke(id: &str, write: bool) {
     let input = json!({"provider":id,"cwd":cwd});
     match id {
         "codex" => {
-            codex::open(&mut p, &input, write, &mut Default::default()).unwrap();
+            codex::open(
+                &mut p,
+                &input,
+                Access::standard(write),
+                &mut Default::default(),
+            )
+            .unwrap();
         }
         "pi" => {
             let state = pi::state(&mut p, &mut Steering::default()).unwrap();
@@ -122,6 +129,79 @@ read -r turn
 echo '{"id":4,"result":{"turn":{"id":"t"}}}'
 "#;
 
+fn full_access_result(method: &str, cwd: &Path) -> Value {
+    json!({
+        "thread":{"id":"s","ephemeral":method=="thread/start","environments":[
+            {"environmentId":"local","cwd":cwd,"runtimeWorkspaceRoots":[cwd]}
+        ]},
+        "runtimeWorkspaceRoots":[cwd],"model":"m","cwd":cwd,
+        "approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}
+    })
+}
+
+fn full_access_script(method: &str, result: &Value) -> String {
+    let init = OPEN.split_once("read -r start").unwrap().0;
+    format!(
+        r#"{init}
+read -r start
+case "$start" in *{method}*) ;; *) exit 1;; esac
+case "$start" in *'"approvalPolicy":"never"'*) ;; *) exit 1;; esac
+case "$start" in *'"sandbox":"danger-full-access"'*) ;; *) exit 1;; esac
+case "$start" in *environments*|*sandbox_workspace_write*) exit 1;; esac
+echo '{{"id":3,"result":{result}}}'
+read -r turn
+case "$turn" in *environments*) exit 1;; esac
+echo '{{"id":4,"result":{{"turn":{{"id":"t"}}}}}}'
+"#
+    )
+}
+
+#[test]
+fn codex_full_access_checks_start_and_resume_before_turn() {
+    for method in ["thread/start", "thread/resume"] {
+        let mut request = input();
+        if method == "thread/start" {
+            request["native_id"] = Value::Null;
+            request["persistent"] = json!(false);
+        }
+        let result = full_access_result(method, Path::new("/work"));
+        let script = full_access_script(method, &result);
+        for (field, changed) in [
+            ("/approvalPolicy", json!("on-request")),
+            ("/sandbox", json!({"type":"workspaceWrite"})),
+            (
+                "/sandbox",
+                json!({"type":"dangerFullAccess","networkAccess":false}),
+            ),
+            ("/thread/environments/0/environmentId", json!("remote")),
+            ("/approvalsReviewer", Value::Null),
+        ] {
+            let mut drift = result.clone();
+            *drift.pointer_mut(field).unwrap() = changed;
+            let (_tx, mut p) = fixture(&full_access_script(method, &drift));
+            assert!(
+                codex::open(&mut p, &request, Access::Full, &mut Default::default())
+                    .unwrap_err()
+                    .contains("restrictions")
+            );
+        }
+        let (_tx, mut p) = fixture(&format!(
+            "{script}{}",
+            r#"
+echo '{"method":"item/commandExecution/requestApproval","id":17,"params":{"threadId":"s","turnId":"t","command":"echo test","cwd":"/work"}}'
+"#
+        ));
+        let err = codex::run(
+            &mut p,
+            &request,
+            &mut |v| assert_eq!(v["kind"], "native_id"),
+            Access::Full,
+        )
+        .unwrap_err();
+        assert!(err.contains("consent disabled"));
+    }
+}
+
 fn input() -> Value {
     json!({"persistent":true,"native_id":"s","cwd":"/work","text":"synthetic"})
 }
@@ -174,7 +254,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
         }
         events.push(v)
     };
-    codex::run(&mut p, &input(), &mut emit, true).unwrap();
+    codex::run(&mut p, &input(), &mut emit, Access::WorkspaceWrite).unwrap();
     let kinds: Vec<_> = events.iter().map(|v| v["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
@@ -197,15 +277,20 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 fn codex_rejects_policy_drift_and_redacts_expired_login() {
     let (_tx, mut p) = fixture(&OPEN.replace("\"networkAccess\":false", "\"networkAccess\":true"));
     assert!(
-        codex::open(&mut p, &input(), true, &mut Default::default())
-            .unwrap_err()
-            .contains("restrictions")
+        codex::open(
+            &mut p,
+            &input(),
+            Access::WorkspaceWrite,
+            &mut Default::default()
+        )
+        .unwrap_err()
+        .contains("restrictions")
     );
     let (_tx, mut p) = fixture(&format!(
         "{OPEN}{}",
         r#"echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"failed","error":{"message":"expired login SECRET"}}}}'"#
     ));
-    let error = codex::run(&mut p, &input(), &mut |_| {}, true).unwrap_err();
+    let error = codex::run(&mut p, &input(), &mut |_| {}, Access::WorkspaceWrite).unwrap_err();
     assert!(error.contains("login") && !error.contains("SECRET"));
 }
 
@@ -227,7 +312,7 @@ printf '%s\n' "$interrupt"
                 tx.send(json!({"op":"interrupt"})).unwrap()
             }
         },
-        true,
+        Access::WorkspaceWrite,
     );
     assert_eq!(result.unwrap_err(), "interrupted");
     let Message::Provider(rpc) = p.next().unwrap() else {
@@ -333,7 +418,7 @@ fn rejects_malformed_frames_and_oversize() {
             let (_tx, mut p) = fixture(script);
             let mut emit = |_| panic!("unexpected provider output");
             let result = match provider {
-                "codex" => codex::run(&mut p, &input(), &mut emit, false),
+                "codex" => codex::run(&mut p, &input(), &mut emit, Access::ReadOnly),
                 "pi" => pi::run(&mut p, &input(), &mut emit),
                 "acp" => acp::run(&mut p, &input(), &mut emit),
                 _ => sdk::run(&mut p, &input(), &mut emit),
@@ -361,7 +446,7 @@ case "$turn" in *'"environments":[]'*) ;; *) exit 1;; esac"#,
 echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
 "#
     ));
-    codex::run(&mut p, &input(), &mut |_| {}, false).unwrap();
+    codex::run(&mut p, &input(), &mut |_| {}, Access::ReadOnly).unwrap();
 }
 
 #[test]
@@ -513,7 +598,7 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
             }
         };
         let result = match id {
-            "codex" => codex::run(&mut p, &request, &mut emit, true),
+            "codex" => codex::run(&mut p, &request, &mut emit, Access::WorkspaceWrite),
             "pi" => pi::run(&mut p, &request, &mut emit),
             "acp" => acp::run(&mut p, &request, &mut emit),
             _ => sdk::run(&mut p, &request, &mut emit),
@@ -548,7 +633,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
                     tx.send(json!({"op":"steer","text":"second"})).unwrap()
                 }
             },
-            true,
+            Access::WorkspaceWrite,
         )
         .unwrap();
     }
@@ -557,7 +642,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
         &mut p,
         &input(),
         &mut |_| tx.send(json!({"op":"interrupt"})).unwrap(),
-        true,
+        Access::WorkspaceWrite,
     )
     .expect_err("interrupt before start");
 }
@@ -605,9 +690,14 @@ fn interactive_allow_rules_are_isolated_and_active_rules_block_writes() {
     let layers = json!([{"name":{"type":"system","file":managed.join("config.toml")}}]);
     let (_tx, mut p) = fixture(&OPEN.replace("\"layers\":[]", &format!("\"layers\":{layers}")));
     assert!(
-        codex::open(&mut p, &input(), true, &mut Default::default())
-            .unwrap_err()
-            .contains("rules")
+        codex::open(
+            &mut p,
+            &input(),
+            Access::WorkspaceWrite,
+            &mut Default::default()
+        )
+        .unwrap_err()
+        .contains("rules")
     );
 }
 
@@ -634,11 +724,17 @@ fn codex_memory_turn_requires_ephemeral_confirmation() {
 echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
 "#
         ));
-        codex::run(&mut p, &request, &mut |_| panic!("no durable id"), true).unwrap();
+        codex::run(
+            &mut p,
+            &request,
+            &mut |_| panic!("no durable id"),
+            Access::WorkspaceWrite,
+        )
+        .unwrap();
         let (_tx, mut p) =
             fixture(&script.replace("\"ephemeral\":true,\"id\"", "\"ephemeral\":false,\"id\""));
         assert!(
-            codex::run(&mut p, &request, &mut |_| {}, true)
+            codex::run(&mut p, &request, &mut |_| {}, Access::WorkspaceWrite)
                 .unwrap_err()
                 .contains("restrictions")
         );
@@ -680,7 +776,7 @@ echo '{"type":"agent_settled","aborted":false}'
 #[test]
 fn scoped_delegation_requires_tool_free_pi() {
     for write in [false, true] {
-        for provider in catalog(write) {
+        for provider in catalog(Access::standard(write)) {
             let caps = provider["capabilities"].as_array().unwrap();
             assert_eq!(
                 caps.contains(&json!("scoped_delegate")),
@@ -727,7 +823,7 @@ fn storage_policy_controls_resume_and_sdk_session_ids() {
                     provider_history,
                     acp_ephemeral,
                 };
-                let mut list = catalog(false);
+                let mut list = catalog(Access::ReadOnly);
                 for p in &mut list {
                     p["available"] = json!(true);
                 }
@@ -878,7 +974,7 @@ echo '{{"method":"turn/completed","params":{{"threadId":"s","turn":{{"id":"t","s
                     tx.send(json!({"op":"respond","decision_id":v["data"]["decision_id"],"answer":"custom"})).unwrap();
                 }
             },
-            true,
+            Access::WorkspaceWrite,
         );
         assert_eq!(shown, !oversized);
         if oversized {
@@ -904,7 +1000,13 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
     ));
     tx.send(json!({"op":"steer","text":"next"})).unwrap();
     let mut events = vec![];
-    codex::run(&mut p, &input(), &mut |v| events.push(v), true).unwrap();
+    codex::run(
+        &mut p,
+        &input(),
+        &mut |v| events.push(v),
+        Access::WorkspaceWrite,
+    )
+    .unwrap();
     assert_eq!(events[1]["kind"], "notice");
     assert!(
         events[1]["text"]
@@ -914,7 +1016,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
     );
     let (_tx, mut p) = fixture(&OPEN.replace(r#""result":{"turn":{"id":"t"}}"#, r#""error":{}"#));
     assert!(
-        codex::run(&mut p, &input(), &mut |_| {}, true)
+        codex::run(&mut p, &input(), &mut |_| {}, Access::WorkspaceWrite)
             .unwrap_err()
             .contains("rejected request")
     );
@@ -959,7 +1061,34 @@ fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
                 .unwrap()["available"]
                 == true
         };
-        assert!(!available());
+        assert_eq!(available(), !write_enabled());
+        let codex = providers_with_full_access()
+            .into_iter()
+            .find(|p| p["id"] == "codex")
+            .unwrap();
+        assert_eq!(codex["available"], true);
+        let caps = codex["capabilities"].as_array().unwrap();
+        for cap in ["tools", "commands", "diffs"] {
+            assert!(caps.contains(&json!(cap)));
+        }
+        assert!(!caps.contains(&json!("approval")));
+        let mut request = json!({"provider":"codex","cwd":root.join("project"),"text":"test","options":{"codex_full_access":true}});
+        for flag in [Value::Null, json!(false), json!("true"), json!(1)] {
+            request["codex_full_access"] = flag;
+            assert_eq!(Access::for_run(&request), Access::standard(write_enabled()));
+        }
+        request["codex_full_access"] = json!(true);
+        let (_tx, rx) = mpsc::channel();
+        run_in_roots(
+            request,
+            rx,
+            |_| panic!("unexpected event"),
+            &[root.join("project")],
+        )
+        .unwrap();
+        if !write_enabled() {
+            return;
+        }
         std::fs::create_dir_all(profile.join("rules")).unwrap();
         assert!(available());
         std::fs::write(profile.join("rules/default.rules"), "allow").unwrap();
@@ -979,30 +1108,43 @@ fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
     }
     let root = Scratch::new();
     std::fs::create_dir(root.0.join("project")).unwrap();
-    std::os::unix::fs::symlink("/bin/sh", root.0.join("codex")).unwrap();
+    let cli = root.0.join("codex");
+    let result = full_access_result("thread/start", &root.0.join("project"));
+    let script = full_access_script("thread/start", &result);
+    std::fs::write(&cli,format!(r#"#!/bin/sh
+set -e
+test "$CODEX_HOME" = "$HOME/ordinary"
+case "$*" in *shell_tool*|*unified_exec*) exit 1;; esac
+{script}
+echo '{{"method":"turn/completed","params":{{"threadId":"s","turn":{{"id":"t","status":"completed"}}}}}}'
+"#)).unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink("/bin/sh", root.0.join("pi")).unwrap();
     let mut cmd = Command::new(env::current_exe().unwrap());
     cmd.env_clear()
         .env("THURM_DRIVER_FIXTURE", &root.0)
+        .env("CODEX_HOME", root.0.join("ordinary"))
         .env("HOME", &root.0)
         .env("PATH", &root.0)
         .env(
             "THURM_ACP_COMMAND",
             json!(["/bin/sh", "-c", "read -r line; echo received > ../received"]).to_string(),
         )
-        .env("THURM_MANAGED_CODEX_WRITE", "1")
         .env("THURM_MANAGED_CODEX_HOME", root.0.join("managed"))
         .args([
             "--exact",
             "managed::drivers::tests::host_catalog_and_launch_obey_storage_and_write_prerequisites",
         ]);
-    assert!(
-        crate::pty::spawn_locked(&mut cmd)
-            .unwrap()
-            .wait()
-            .unwrap()
-            .success()
-    );
+    for write in ["0", "1"] {
+        cmd.env("THURM_MANAGED_CODEX_WRITE", write);
+        assert!(
+            crate::pty::spawn_locked(&mut cmd)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .success()
+        );
+    }
     assert!(root.0.join("managed/rules/default.rules").exists());
 }
 

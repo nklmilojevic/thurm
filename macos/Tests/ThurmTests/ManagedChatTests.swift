@@ -464,6 +464,165 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertEqual(first.providerId, "codex")
     }
 
+    private func loadAccessChat(_ pane: PaneKey, defaults: UserDefaults, features: @autoclosure @escaping () -> [String],
+                                availability: String = #""available":true"#,
+                                transport: @escaping ManagedChat.Transport) async throws -> ManagedChat {
+        let chat = ManagedChat(pane: pane, defaults: defaults) { request in
+            let body = try XCTUnwrap(JSON.decode(request.payload) as? [String: Any])
+            if body["op"] as? String != "list" { return try await transport(request) }
+            return """
+            {"threads":[],"features":\(JSON.encode(features())),"providers":[
+                {"id":"codex","name":"Codex","models":[],"capabilities":["resume_session","images"],\(availability)},
+                {"id":"other","name":"Other","models":[],"capabilities":[],"available":true}
+            ],"persistent":true}
+            """
+        }
+        let loader = Task { await chat.poll() }
+        for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+        loader.cancel()
+        await loader.value
+        XCTAssertNotNil(chat.catalog)
+        return chat
+    }
+
+    private func refreshAccess(_ chat: ManagedChat, features: [String]) async throws {
+        let loader = Task { await chat.poll() }
+        defer { loader.cancel() }
+        for _ in 0..<100 where chat.catalog?.features != features { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(chat.catalog?.features, features)
+    }
+
+    func testFullOnlyProviderAllowsSelectionButBlocksStandardStart() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var starts: [ManagedRequest] = []
+        let chat = try await loadAccessChat(.local(7), defaults: defaults, features: ["codex_access", "codex_full_access"],
+                                            availability: #""available":false,"full_access_available":true"#) { request in
+            starts.append(request)
+            throw ManagedFailure("Rejected")
+        }
+        XCTAssertEqual(chat.providerId, "codex")
+        chat.chooseProvider("other")
+        chat.chooseProvider("codex")
+        XCTAssertEqual(chat.providerId, "codex")
+        chat.draft.text = "first"
+        chat.chooseFullAccess(false)
+        chat.send()
+        try await waitForMutation(chat)
+        XCTAssertTrue(starts.isEmpty)
+        chat.chooseFullAccess(true)
+        XCTAssertTrue(chat.canAttachImages)
+        chat.send()
+        try await waitForMutation(chat)
+        XCTAssertEqual(starts.map(\.requestsFullAccess), [true])
+    }
+
+    func testCatalogOptInDoesNotElevateExistingDrafts() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for imageOnly in [false, true] {
+            var features = ["codex_access"]
+            var starts: [ManagedRequest] = []
+            let chat = try await loadAccessChat(.local(7), defaults: defaults, features: features) { request in
+                starts.append(request)
+                throw ManagedFailure("Rejected")
+            }
+            if imageOnly { chat.draft.images = [.init(name: "test", data: "image")] }
+            else { chat.draft.text = "draft" }
+            features.append("codex_full_access")
+            try await refreshAccess(chat, features: features)
+            chat.draft.text += " message"
+            XCTAssertFalse(chat.codexFullAccess)
+            chat.send()
+            try await waitForMutation(chat)
+            chat.chooseFullAccess(true)
+            chat.send()
+            try await waitForMutation(chat)
+            XCTAssertEqual(starts.map(\.requestsFullAccess), [false, true])
+        }
+    }
+
+    func testCodexAccessRequiresBothFeaturesAndRemembersStandardPerHost() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let allowed = ["codex_access", "codex_full_access"]
+        var starts: [[String: Any]] = []
+        let record: ManagedChat.Transport = { request in
+            starts.append(try XCTUnwrap(JSON.decode(request.payload) as? [String: Any]))
+            throw ManagedFailure("Rejected")
+        }
+        for features in [[], ["codex_access"], ["codex_full_access"], allowed] {
+            let chat = try await loadAccessChat(.local(1), defaults: defaults, features: features, transport: record)
+            XCTAssertEqual(chat.showsAccessPicker, features.contains("codex_access"))
+            XCTAssertEqual(chat.codexFullAccess, features == allowed)
+            chat.draft.text = "draft"
+            chat.chooseFullAccess(false)
+            chat.send()
+            try await waitForMutation(chat)
+            XCTAssertEqual(starts.last?["op"] as? String, "start")
+            XCTAssertNil(starts.last?["codex_full_access"])
+            XCTAssertEqual(chat.draft.text, "draft")
+        }
+        let restored = try await loadAccessChat(.local(2), defaults: defaults, features: allowed, transport: record)
+        XCTAssertFalse(restored.codexFullAccess)
+        let remote = try await loadAccessChat(PaneKey("remote", 1), defaults: defaults, features: allowed, transport: record)
+        XCTAssertTrue(remote.codexFullAccess)
+        remote.chooseProvider("other")
+        XCTAssertFalse(remote.showsAccessPicker)
+        remote.draft.text = "hello"
+        remote.send()
+        try await waitForMutation(remote)
+        XCTAssertEqual(starts.last?["provider"] as? String, "other")
+        XCTAssertNil(starts.last?["codex_full_access"])
+    }
+
+    func testFullAccessStartPreservesReceiptAndUsesImmutableThreadPermission() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var attempts: [String] = []
+        var features = ["codex_access", "codex_full_access"]
+        let chat = try await loadAccessChat(.local(7), defaults: defaults, features: features) { request in
+            attempts.append(request.payload)
+            if attempts.count == 1 { return try ManagedRequest.unwrap(nil) }
+            if !request.isReceiptLookup { return "{}" }
+            return #"{"thread":{"id":"root","title":"Test","provider":"codex","status":"completed","cwd":"/tmp","seq":1,"pane":7,"turn_id":"one","codex_full_access":true}}"#
+        }
+        chat.draft.text = "first"
+        chat.send()
+        try await waitForMutation(chat)
+        chat.chooseFullAccess(false)
+        XCTAssertTrue(chat.codexFullAccess)
+        features = ["codex_access"]
+        try await refreshAccess(chat, features: features)
+        XCTAssertFalse(chat.allowsFullAccess)
+        chat.retry()
+        try await waitForMutation(chat)
+        try assertReceiptLookups(attempts)
+        let start = try XCTUnwrap(JSON.decode(attempts[0]) as? [String: Any])
+        XCTAssertEqual(start["codex_full_access"] as? Bool, true)
+        XCTAssertNil((start["options"] as? [String: Any])?["codex_full_access"])
+        let full = try XCTUnwrap(chat.thread)
+        XCTAssertFalse(chat.showsAccessPicker)
+        chat.chooseFullAccess(false)
+        XCTAssertTrue(chat.codexFullAccess)
+        chat.draft.text = "next"
+        chat.send()
+        try await waitForMutation(chat)
+        let submit = try XCTUnwrap(JSON.decode(try XCTUnwrap(attempts.last)) as? [String: Any])
+        XCTAssertEqual(submit["op"] as? String, "submit")
+        XCTAssertNil(submit["codex_full_access"])
+        chat.select(thread("legacy"))
+        XCTAssertFalse(chat.codexFullAccess)
+        chat.newChat()
+        chat.chooseFullAccess(false)
+        chat.select(full)
+        XCTAssertTrue(chat.codexFullAccess)
+    }
+
     func testStartAndRespondUseManagedWireWithOriginatingPane() async throws {
         var requests: [[String: Any]] = []
         let pane = PaneKey.local(77)

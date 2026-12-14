@@ -41,6 +41,8 @@ pub(crate) struct ManagedChat {
 #[derive(Default)]
 struct Policy {
     blocked: AtomicBool,
+    codex_full_access: AtomicBool,
+    codex_revoked: AtomicBool,
     remote: AtomicBool,
     retained: Mutex<Option<Vec<PathBuf>>>,
 }
@@ -64,6 +66,7 @@ impl ManagedChat {
             discovery: Mutex::new(()),
             policy: Arc::new(Policy {
                 remote: AtomicBool::new(config.managed_remote),
+                codex_full_access: AtomicBool::new(config.managed_codex_full_access),
                 ..Policy::default()
             }),
             engine: OnceLock::new(),
@@ -92,10 +95,17 @@ impl ManagedChat {
             changed || self.persistent != config.managed_persist,
             Ordering::Release,
         );
+        let mut retained = self.policy.retained.lock();
+        if self
+            .policy
+            .codex_full_access
+            .swap(config.managed_codex_full_access, Ordering::AcqRel)
+            && !config.managed_codex_full_access
+        {
+            self.policy.codex_revoked.store(true, Ordering::Release);
+        }
         if changed {
-            self.policy
-                .retained
-                .lock()
+            retained
                 .get_or_insert_with(|| self.roots.clone())
                 .retain(|root| current.binary_search(root).is_ok());
         }

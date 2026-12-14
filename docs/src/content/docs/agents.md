@@ -134,6 +134,13 @@ thurm agent audit --clear
 
 To run agents through the daemon, switch providers or delegate a task, see the
 [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
+For new managed Codex chats, the host owner can enable **Full Access** with
+`thurm set agents.managed_codex_full_access true` on the host. This lets all
+authorized managed clients run commands outside the project and use the
+network without approval. Supported apps default to Full Access on that host
+until you choose standard access in the new chat composer. Each device
+remembers its selection per host. Set the option to `false` to revoke it.
+
 Managed chat is opt-in. Terminal chat works without that setup.
 
 **View › Show Chat** (⌘⇧M) opens the running agent’s transcript in a pane

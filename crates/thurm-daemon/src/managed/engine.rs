@@ -98,6 +98,8 @@ struct Session {
     model: String,
     cwd: String,
     native_id: Option<String>,
+    #[serde(default)]
+    codex_full_access: bool,
     isolation: String,
 }
 
@@ -133,7 +135,7 @@ impl Chat {
     fn summary(&self) -> Value {
         json!({"id":self.id,"turn_id":self.turn,"title":self.title,"pane":self.pane,"provider":self.session.provider,
             "pin":self.pin,"archived":self.archived,"unread":self.unread,"queue_count":self.queue.items.len(),
-            "resumable":self.session.native_id.is_some(),
+            "resumable":self.session.native_id.is_some(),"codex_full_access":self.session.codex_full_access,
             "model":self.session.model,"cwd":self.session.cwd,"status":self.status,"seq":self.seq,
             "parent_id":self.parent_id,"task_id":self.task_id,"source_seq":self.source_seq,"isolation":self.session.isolation})
     }
@@ -257,6 +259,12 @@ struct Journal {
 }
 
 impl Journal {
+    fn permits_full_access(&self) -> bool {
+        self.admission
+            .as_ref()
+            .is_some_and(|a| a.policy.codex_full_access.load(Ordering::Acquire))
+    }
+
     fn open(bytes: Option<Vec<u8>>, roots: &[PathBuf]) -> Result<Self, String> {
         let trusted_roots = roots.iter().cloned().collect();
         let Some(bytes) = bytes else {
@@ -654,6 +662,13 @@ impl Actor {
             let paused = queued_remote.is_some() && self.journal.launch_paused();
             // Publish readiness under the same short lock as revocation.
             let mut retained = policy.retained.lock();
+            if policy.codex_revoked.swap(false, Ordering::AcqRel) {
+                for (id, live) in &mut self.live {
+                    if self.journal.chats[id].session.codex_full_access {
+                        live.stop();
+                    }
+                }
+            }
             if let Some(roots) = retained.take() {
                 for (id, live) in &mut self.live {
                     let cwd = std::path::Path::new(&self.journal.chats[id].session.cwd);
@@ -664,6 +679,9 @@ impl Actor {
             }
             let ready = if let Ok(Message::Ready(id, ack)) = &message {
                 let allowed = self.live.get(id).is_some_and(|live| !live.cancelled)
+                    && self.journal.chats.get(id).is_some_and(|chat| {
+                        !chat.session.codex_full_access || self.journal.permits_full_access()
+                    })
                     && match queued_remote {
                         Some(remote) => !paused && self.journal.allowed(remote),
                         None => true,
@@ -817,23 +835,37 @@ impl Actor {
     fn handle(&mut self, r: &Request, owner: Weak<()>) -> Option<Reply> {
         let req = &r.req;
         let op = req["op"].as_str().unwrap_or_default();
+        if req.get("codex_full_access").is_some() && op != "start" {
+            return Some(Err("Codex permissions are set when starting a chat".into()));
+        }
         match op {
             "list" => {
+                let full = self.journal.permits_full_access();
+                let mut features = vec!["queue", "library", "catalog", "changes", "codex_access"];
+                if full {
+                    features.push("codex_full_access");
+                }
+                let mut available = providers(full);
+                if full {
+                    include_standard_codex(&mut available, drivers::providers());
+                }
                 let mut chats: Vec<_> = self.journal.chats.values().collect();
                 chats.sort_by_key(|chat| (chat.archived, !chat.pin));
                 return Some(Ok(json!({
-                    "features":["queue","library","catalog","changes"],
+                    "features":features,
                     "threads":chats.into_iter().map(Chat::summary).collect::<Vec<_>>(),
-                    "providers":super::drivers::for_storage(drivers::providers(),self.storage.persistent()),"persistent":self.storage.persistent()
+                    "providers":super::drivers::for_storage(available,self.storage.persistent()),"persistent":self.storage.persistent()
                 })));
             }
             "terminal" => {
-                return Some(field(req, "thread_id")
-                    .and_then(|id| self.journal.chat(id))
-                    .and_then(|chat| {
-                        checkout::verify(&chat.session.cwd, &self.roots)?;
-                        Ok(json!({"thread_id":chat.id,"cwd":chat.session.cwd}))
-                    }));
+                return Some(
+                    field(req, "thread_id")
+                        .and_then(|id| self.journal.chat(id))
+                        .and_then(|chat| {
+                            checkout::verify(&chat.session.cwd, &self.roots)?;
+                            Ok(json!({"thread_id":chat.id,"cwd":chat.session.cwd}))
+                        }),
+                );
             }
             "catalog" => return Some(self.catalog_scope(r)),
             "changes" | "page" | "unsubscribe" | "tasks" | "result" => {
@@ -1064,7 +1096,10 @@ impl Actor {
                 if live.pending.is_some() {
                     return Err("answer the pending decision first".into());
                 }
-                capability(&provider(&chat.session.provider)?, "steer")?;
+                capability(
+                    &provider_with_access(&chat.session.provider, chat.session.codex_full_access)?,
+                    "steer",
+                )?;
                 let text = prompt(req)?;
                 if size(&json!(text)) > MAX_PROMPT {
                     return Err("steering message too large".into());
@@ -1126,7 +1161,7 @@ impl Actor {
     fn catalog_scope(&self, r: &Request) -> Reply {
         let req = &r.req;
         let provider = field(req, "provider")?;
-        self.launch_provider(provider)?;
+        self.launch_provider(provider, false)?;
         let cwd = match (req.get("pane"), req.get("thread_id")) {
             (Some(id), None) => {
                 let (pane, path) = r.pane.as_ref().ok_or("missing verified pane")?;
@@ -1145,8 +1180,11 @@ impl Actor {
         Ok(json!({"provider":provider,"cwd":cwd}))
     }
 
-    fn launch_provider(&self, name: &str) -> Reply {
-        let p = provider(name)?;
+    fn launch_provider(&self, name: &str, full: bool) -> Reply {
+        if full && (name != "codex" || !self.journal.permits_full_access()) {
+            return Err("Codex Full Access has been disabled on this host".into());
+        }
+        let p = provider_with_access(name, full)?;
         #[cfg(test)]
         if name == "fake" {
             return Ok(p);
@@ -1169,7 +1207,16 @@ impl Actor {
                     return Err("pane mismatch".into());
                 }
                 let cwd = checkout::trusted(path, &self.roots)?;
-                let session = Session::new(req, cwd)?;
+                let full = match req.get("codex_full_access") {
+                    None | Some(Value::Bool(false)) => false,
+                    Some(Value::Bool(true))
+                        if req["provider"] == "codex" && self.journal.permits_full_access() =>
+                    {
+                        true
+                    }
+                    _ => return Err("Codex Full Access is not permitted on this host".into()),
+                };
+                let session = Session::with_access(req, cwd, full)?;
                 let text = prompt(req)?;
                 (session, *pane, text.to_owned(), text)
             }
@@ -1210,7 +1257,7 @@ impl Actor {
         if checkout.is_none() {
             checkout::verify(&session.cwd, &self.roots)?;
         }
-        let p = self.launch_provider(&session.provider)?;
+        let p = self.launch_provider(&session.provider, session.codex_full_access)?;
         if matches!(op, "submit" | "queue")
             && (session.native_id.is_none() || capability(&p, "resume_session").is_err())
         {
@@ -1223,6 +1270,9 @@ impl Actor {
         };
         let turn = id()?;
         let mut input = json!({"persistent":self.storage.persistent(),"provider":session.provider,"model":session.model,"cwd":session.cwd,"text":text,"options":options});
+        if session.codex_full_access {
+            input["codex_full_access"] = json!(true);
+        }
         if let Some(native) = &session.native_id {
             input["native_id"] = json!(native);
         }
@@ -1424,15 +1474,16 @@ impl Actor {
             } else {
                 "questions"
             };
-            let valid = provider(&chat.session.provider)
-                .and_then(|p| capability(&p, feature))
-                .is_ok()
-                && field(data, "decision_id").is_ok()
-                && data["choices"].as_array().is_some_and(|a| {
-                    a.len() <= 64
-                        && (kind != "approval" || !a.is_empty())
-                        && a.iter().all(|choice| answer(choice).is_ok())
-                });
+            let valid =
+                provider_with_access(&chat.session.provider, chat.session.codex_full_access)
+                    .and_then(|p| capability(&p, feature))
+                    .is_ok()
+                    && field(data, "decision_id").is_ok()
+                    && data["choices"].as_array().is_some_and(|a| {
+                        a.len() <= 64
+                            && (kind != "approval" || !a.is_empty())
+                            && a.iter().all(|choice| answer(choice).is_ok())
+                    });
             if live.sent >= MAX_CONTROLS
                 || !valid
                 || live.pending.is_some()
@@ -1523,8 +1574,37 @@ enum Effect {
     Control(String, Value),
 }
 
+// Legacy clients use available for standard sessions. Workspace write can
+// require a separate Codex home even when full access is available.
+fn include_standard_codex(list: &mut [Value], standard: Vec<Value>) {
+    let Some(codex) = list.iter_mut().find(|p| p["id"] == "codex") else {
+        return;
+    };
+    let standard = standard.into_iter().find(|p| p["id"] == "codex");
+    codex["full_access_available"] = json!(codex["available"] == true);
+    codex["available"] = json!(standard.as_ref().is_some_and(|p| p["available"] == true));
+    if standard.is_some_and(|p| capability(&p, "approval").is_ok())
+        && let Some(caps) = codex["capabilities"].as_array_mut()
+        && !caps.iter().any(|c| c == "approval")
+    {
+        caps.push(json!("approval"));
+    }
+}
+
+fn providers(full: bool) -> Vec<Value> {
+    if full {
+        drivers::providers_with_full_access()
+    } else {
+        drivers::providers()
+    }
+}
+
 fn provider(id: &str) -> Reply {
-    drivers::providers()
+    provider_with_access(id, false)
+}
+
+fn provider_with_access(id: &str, full: bool) -> Reply {
+    providers(full)
         .into_iter()
         .find(|p| p["id"] == id && p["available"] == true)
         .ok_or_else(|| {
@@ -1545,8 +1625,12 @@ fn capability(provider: &Value, name: &str) -> Result<(), String> {
 
 impl Session {
     fn new(req: &Value, cwd: String) -> Result<Self, String> {
+        Self::with_access(req, cwd, false)
+    }
+
+    fn with_access(req: &Value, cwd: String, codex_full_access: bool) -> Result<Self, String> {
         let name = field(req, "provider")?;
-        let p = provider(name)?;
+        let p = provider_with_access(name, codex_full_access)?;
         let model = req
             .get("model")
             .filter(|v| !v.is_null())
@@ -1574,6 +1658,7 @@ impl Session {
             model: model.into(),
             cwd,
             native_id: None,
+            codex_full_access,
             isolation: "shared".into(),
         })
     }

@@ -35,14 +35,22 @@ Set environment variables on the daemon before launch. Use trusted executables o
 
 | Provider | Host requirements and behavior |
 | --- | --- |
-| Codex | App Server, tested with CLI 0.177.4. Starts read-only. For sandboxed workspace edits and commands set `THURM_MANAGED_CODEX_WRITE=1` and configure a dedicated Codex home as described below. In-sandbox actions can run without individual prompts. Review escalation requests carefully. Supports steering, plan mode, effort, images and questions. |
+| Codex | App Server, tested with CLI 0.177.4. Standard access starts read-only. See the Full Access option below. For sandboxed workspace edits and commands set `THURM_MANAGED_CODEX_WRITE=1` and configure a dedicated Codex home as described below. In-sandbox actions can run without individual prompts. Review escalation requests carefully. Supports steering, plan mode, effort, images and questions. |
 | Claude | Node 22 or later, Claude CLI 2.1.346 and `@anthropic-ai/claude-agent-sdk@0.3.346`. Requests approval for Read, Edit and Write. |
 | OpenCode | Node 22 or later, CLI 1.19.6 and `@opencode-ai/sdk@1.19.6`. Chat only over an authenticated loopback server. Set the provider API key in the daemon environment. This profile does not load interactive logins, project configuration or plugins. Tools and language servers are disabled. Avoid checkout paths with percent escapes. Model IDs use `provider/model`. Displays the final response. |
 | Pi | RPC, tested with 1.10.0. Chat and steering with tools and extensions disabled. |
 | Antigravity | Install and sign in to `agy` on the host. Enable `managed_persist` because Antigravity stores native sessions. Thurm discovers `agy` automatically and runs `agy acp` with sandboxing enabled and default customizations disabled. Antigravity controls which tools require approval. Select an effort-specific model from `agy models` or use the default. Supports resume and handoff. Tested with 1.5.30. |
 | ACP | Set `THURM_ACP_COMMAND` to a JSON array such as `["/opt/bin/agent","acp"]`. Use an agent configured to request permission before tools and disable automatic project hooks. The agent enforces its own policy. Resume requires session/resume or loadSession support. With persistence off, set `THURM_MANAGED_ACP_EPHEMERAL=1` only when you have verified the agent keeps no local transcripts. |
 
-For Codex writing, point `THURM_MANAGED_CODEX_HOME` to a private, separately authenticated absolute Codex home outside all workspaces. Keep it separate from interactive configuration. Reusable allow rules could bypass individual decisions, so keep the rules directories empty in that home and in system and managed profiles. Keep policy unchanged during turns.
+For sandboxed Codex writing, point `THURM_MANAGED_CODEX_HOME` to a private, separately authenticated absolute Codex home outside all workspaces. Keep it separate from interactive configuration. Reusable allow rules could bypass individual decisions, so keep the rules directories empty in that home and in system and managed profiles. Keep policy unchanged during turns.
+
+### Codex Full Access
+
+Run `thurm set agents.managed_codex_full_access true` locally on a host you control. This allows **all authorized managed clients**, including remote clients when `managed_remote` is enabled, to run Codex with your host account’s filesystem and network access without approval prompts. Trusted roots still control the starting directory. They do not limit where commands can read or write.
+
+New Codex chats on supported Mac and iOS clients default to **Full Access · Never ask** on an opted-in host. Choose standard access in the composer to use the host’s read-only or workspace-write policy. Each device remembers the choice for that host. The CLI requires an explicit `thurm chat start --provider codex --full-access '…'`. Existing sessions retain their original permissions. New handoff sessions use standard permissions.
+
+Run `thurm set agents.managed_codex_full_access false` locally to stop active Full Access turns and prevent further launches under that policy. Work already performed by commands remains on the host.
 
 When the daemon starts with only system directories on its search path, it also checks common installation locations including Homebrew, Nix profiles and `~/.local/bin`. It does not run shell startup files to discover providers.
 

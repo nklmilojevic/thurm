@@ -206,25 +206,32 @@ pub(super) fn for_storage(providers: Vec<Value>, persistent: bool) -> Vec<Value>
 }
 
 pub(crate) fn providers() -> Vec<Value> {
-    catalog(codex::write_enabled())
+    catalog(codex::Access::standard(codex::write_enabled()))
+}
+
+pub(super) fn providers_with_full_access() -> Vec<Value> {
+    catalog(codex::Access::Full)
 }
 
 pub(super) fn write_enabled() -> bool {
     codex::write_enabled()
 }
 
-fn catalog(write: bool) -> Vec<Value> {
+fn catalog(access: codex::Access) -> Vec<Value> {
     PROVIDERS
         .iter()
         .map(|(id, name, features)| {
             let mut capabilities = vec!["interrupt_turn", "handoff", "resume_session"];
             capabilities.extend_from_slice(features);
-            if *id == "codex" && write {
-                capabilities.extend(["approval", "tools", "commands", "diffs"]);
+            if *id == "codex" && access != codex::Access::ReadOnly {
+                if access == codex::Access::WorkspaceWrite {
+                    capabilities.push("approval");
+                }
+                capabilities.extend(["tools", "commands", "diffs"]);
             }
             json!({
                 "id":id, "name":name, "models":[], "capabilities":capabilities,
-                "available":command(id).is_ok() && (*id != "codex" || !write || codex::managed_home().is_ok())
+                "available":command(id).is_ok() && (*id != "codex" || access != codex::Access::WorkspaceWrite || codex::managed_home().is_ok())
             })
         })
         .collect()
@@ -462,9 +469,15 @@ pub(crate) fn run_in_roots(
     let mut cmd = command(id)?;
     restrict_paths(&mut cmd, cwd, roots)?;
     native_directory(&mut cmd, id, cwd);
-    let write = codex::write_enabled();
+    let access = codex::Access::for_run(&input);
     if id == "codex" {
-        codex::configure(&mut cmd, cwd, write.then(codex::managed_home).transpose()?)?;
+        match access {
+            codex::Access::Full => codex::restrict_project(&mut cmd, cwd)?,
+            codex::Access::ReadOnly => codex::configure(&mut cmd, cwd, None)?,
+            codex::Access::WorkspaceWrite => {
+                codex::configure(&mut cmd, cwd, Some(codex::managed_home()?))?
+            }
+        }
     } else if id == "pi" {
         pi::configure(&mut cmd, &input);
     }
@@ -473,7 +486,7 @@ pub(crate) fn run_in_roots(
         .transpose()?;
     let mut process = Process::start(&mut cmd, controls)?;
     match id {
-        "codex" => codex::run(&mut process, &input, &mut emit, write),
+        "codex" => codex::run(&mut process, &input, &mut emit, access),
         "acp" | "agy" => acp::run(&mut process, &input, &mut emit),
         "pi" => pi::run(&mut process, &input, &mut emit),
         _ => sdk::run(&mut process, &input, &mut emit),
