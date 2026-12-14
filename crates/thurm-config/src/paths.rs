@@ -630,9 +630,22 @@ fn inherited_path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
 /// Host tools under launchd need common installation directories, without
 /// evaluating login shell startup files on behalf of remote clients.
 pub fn host_tool_dirs() -> Vec<PathBuf> {
-    let mut dirs = inherited_path_dirs(std::env::var_os("PATH").as_deref());
+    host_tool_dirs_from(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        extra_path_dirs,
+    )
+}
+
+fn host_tool_dirs_from(path: &OsStr, extras: impl FnOnce() -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect();
     if is_minimal_gui_path(&dirs) {
-        dirs.extend(extra_path_dirs());
+        dirs.extend(
+            extras()
+                .into_iter()
+                .filter(|p| std::env::join_paths([p]).is_ok()),
+        );
     }
     dirs
 }
@@ -842,6 +855,20 @@ mod tests {
         ] {
             assert!(parse_login_shell_path_output(bad).is_empty(), "for {bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tools_keep_native_paths_and_skip_unrepresentable_fallbacks() {
+        use std::os::unix::ffi::OsStrExt;
+        let native = OsStr::from_bytes(b"/opt/tools-\xff/bin:/usr/bin");
+        let paths = host_tool_dirs_from(native, || panic!("explicit path should win"));
+        assert_eq!(std::env::join_paths(paths).unwrap(), native);
+
+        let dirs = host_tool_dirs_from(OsStr::new(".:/bin"), || {
+            vec![PathBuf::from("/home/a:b/bin"), PathBuf::from("/opt/bin")]
+        });
+        assert_eq!(std::env::join_paths(dirs).unwrap(), "/bin:/opt/bin");
     }
 
     #[test]
