@@ -463,7 +463,6 @@ mod tests {
     #[test]
     fn pasted_newlines_and_oversize_lines_never_submit_fragments() {
         let mut input = Input::default();
-        let mut parked: Option<Vec<u8>> = None;
         for &b in b"\x1b[200~hello\n/stop\x1b[201~" {
             assert!(input.push(b).is_none());
         }
