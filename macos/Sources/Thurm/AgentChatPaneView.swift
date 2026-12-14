@@ -460,6 +460,7 @@ final class AgentChatPaneViewModel: ObservableObject {
         self.pane = pane
         self.composerDraft = composerDraft ?? store.terminalComposerDraft(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
+        store.registerMountedDraftOwner(self, for: pane)
     }
 
     var activeFindMatchID: String? {
@@ -757,6 +758,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     func teardown() {
         isTornDown = true
+        AgentStreamStore.shared.unregisterMountedDraftOwner(viewModel, for: pane)
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),
            panel.currentController as AnyObject? === hostView {
@@ -983,65 +985,12 @@ struct AgentChatPaneView: View {
     }
 
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                accepted = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL? = {
-                        if let data = item as? Data {
-                            return URL(dataRepresentation: data, relativeTo: nil)
-                        }
-                        if let u = item as? URL { return u }
-                        if let s = item as? String { return URL(string: s) }
-                        return nil
-                    }()
-                    guard let url, url.isFileURL else { return }
-                    Task { @MainActor in
-                        appendAttachment(fromFileURL: url)
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                accepted = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
-                    guard let data, !data.isEmpty else { return }
-                    Task { @MainActor in
-                        appendAttachment(fromPNGData: data, filename: "dropped-\(UUID().uuidString.prefix(6)).png")
-                    }
-                }
-            }
-        }
-        return accepted
-    }
-
-    private func appendAttachment(fromFileURL url: URL) {
         let draft = viewModel.composerDraft
-        Task.detached(priority: .userInitiated) {
-            let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
-            await MainActor.run {
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    draft.composerBannerError = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func appendAttachment(fromPNGData data: Data, filename: String) {
-        let draft = viewModel.composerDraft
-        Task.detached(priority: .userInitiated) {
-            let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
-            await MainActor.run {
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    draft.composerBannerError = error.localizedDescription
-                }
-            }
-        }
+        return ComposerDraftState.handleDropProviders(
+            providers,
+            for: draft,
+            onError: ComposerDraftState.makeErrorReporter(for: draft)
+        )
     }
 }
 
@@ -4410,26 +4359,113 @@ extension ComposerDraftState {
     static func presentImageFilePicker(
         for draft: ComposerDraftState,
         using filePanelService: FilePanelService = .shared,
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
         onError: @escaping @MainActor (String) -> Void
     ) {
         let generation = draft.generation
         filePanelService.open(options: imageAttachmentOpenOptions) { [weak draft] urls in
             guard let draft, draft.generation == generation, let urls, !urls.isEmpty else { return }
-            attach(dataList: [], urls: urls, to: draft, onError: onError)
+            attach(
+                dataList: [],
+                urls: urls,
+                to: draft,
+                expectedGeneration: generation,
+                fileLoader: fileLoader,
+                onError: onError
+            )
         }
     }
 
+    @discardableResult
+    static func handleDropProviders(
+        _ providers: [NSItemProvider],
+        for draft: ComposerDraftState,
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
+        memoryLoader: @escaping @Sendable (Data, String) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadMemoryAttachment(data: $0, filename: $1)
+        },
+        onError: @escaping @MainActor (String) -> Void,
+        onProviderFinished: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        let generation = draft.generation
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak draft] item, _ in
+                    let url: URL? = {
+                        if let data = item as? Data {
+                            return URL(dataRepresentation: data, relativeTo: nil)
+                        }
+                        if let u = item as? URL { return u }
+                        if let s = item as? String { return URL(string: s) }
+                        return nil
+                    }()
+                    Task { @MainActor in
+                        defer { onProviderFinished?() }
+                        guard let draft, draft.generation == generation, let url, url.isFileURL else { return }
+                        let tasks = attach(
+                            dataList: [],
+                            urls: [url],
+                            to: draft,
+                            expectedGeneration: generation,
+                            fileLoader: fileLoader,
+                            memoryLoader: memoryLoader,
+                            onError: onError
+                        )
+                        for task in tasks { await task.value }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { [weak draft] data, _ in
+                    Task { @MainActor in
+                        defer { onProviderFinished?() }
+                        guard let draft, draft.generation == generation, let data, !data.isEmpty else { return }
+                        let tasks = attach(
+                            dataList: [data],
+                            urls: [],
+                            to: draft,
+                            expectedGeneration: generation,
+                            filenamePrefix: "dropped",
+                            fileLoader: fileLoader,
+                            memoryLoader: memoryLoader,
+                            onError: onError
+                        )
+                        for task in tasks { await task.value }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
+    @discardableResult
     static func attach(
         dataList: [Data],
         urls: [URL],
         to draft: ComposerDraftState,
+        expectedGeneration: UInt64? = nil,
+        filenamePrefix: String = "paste",
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
+        memoryLoader: @escaping @Sendable (Data, String) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadMemoryAttachment(data: $0, filename: $1)
+        },
         onError: @escaping @MainActor (String) -> Void
-    ) {
-        let generation = draft.generation
+    ) -> [Task<Void, Never>] {
+        let generation = expectedGeneration ?? draft.generation
+        guard draft.generation == generation else { return [] }
+        var tasks: [Task<Void, Never>] = []
         for url in urls where url.isFileURL {
-            Task { @MainActor [weak draft] in
+            tasks.append(Task { @MainActor [weak draft] in
                 let outcome = await Task.detached(priority: .userInitiated) {
-                    AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+                    fileLoader(url)
                 }.value
                 guard let draft, draft.generation == generation else { return }
                 switch outcome {
@@ -4438,13 +4474,13 @@ extension ComposerDraftState {
                 case .failure(let error):
                     onError(error.localizedDescription)
                 }
-            }
+            })
         }
         for data in dataList {
-            Task { @MainActor [weak draft] in
-                let filename = "paste-\(UUID().uuidString.prefix(6)).png"
+            tasks.append(Task { @MainActor [weak draft] in
+                let filename = "\(filenamePrefix)-\(UUID().uuidString.prefix(6)).png"
                 let outcome = await Task.detached(priority: .userInitiated) {
-                    AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
+                    memoryLoader(data, filename)
                 }.value
                 guard let draft, draft.generation == generation else { return }
                 switch outcome {
@@ -4453,8 +4489,9 @@ extension ComposerDraftState {
                 case .failure(let error):
                     onError(error.localizedDescription)
                 }
-            }
+            })
         }
+        return tasks
     }
 }
 

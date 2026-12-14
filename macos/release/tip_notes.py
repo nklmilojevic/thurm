@@ -15,7 +15,9 @@ import sys
 
 MAX_ENTRIES = 50
 MERGE_PR = re.compile(r"^Merge pull request #(\d+) from ")
-MANAGED_CHAT_REMOVAL_MARKER = "remove parallel managed chat stack"
+# Keep this notice on rolling Tip builds throughout the managed-chat removal migration window so
+# users who skip the first post-removal Tip still see export instructions before replacing the app.
+INCLUDE_MANAGED_CHAT_UPGRADE_WARNING = True
 MANAGED_CHAT_UPGRADE_WARNING = (
     "> **Upgrading from a managed-chat build:** Parallel managed chat (`thurm chat`, "
     "`managed-chat/state.seal`) has been removed in favor of terminal-native agent chat. "
@@ -55,21 +57,9 @@ def entry(repo, h, subject, body):
     return f"- {subject} ([`{h[:7]}`](https://github.com/{repo}/commit/{h}))"
 
 
-def includes_managed_chat_removal(items):
-    """True only for Tip ranges that include the managed-chat removal transition."""
-    for _, subject, body in items:
-        if MANAGED_CHAT_REMOVAL_MARKER in subject.lower():
-            return True
-        if MERGE_PR.match(subject):
-            title = next((line.strip() for line in body.splitlines() if line.strip()), "")
-            if MANAGED_CHAT_REMOVAL_MARKER in title.lower():
-                return True
-    return False
-
-
 def render(repo, sha, since, items):
     lines = [f"**Tip build** of [`{sha[:7]}`](https://github.com/{repo}/commit/{sha})", ""]
-    if includes_managed_chat_removal(items):
+    if INCLUDE_MANAGED_CHAT_UPGRADE_WARNING:
         lines.append(MANAGED_CHAT_UPGRADE_WARNING)
         lines.append("")
     entries = [entry(repo, *c) for c in items]

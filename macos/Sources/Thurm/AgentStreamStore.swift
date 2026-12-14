@@ -1253,7 +1253,41 @@ final class AgentStreamStore: ObservableObject {
         var sessionId: String?
     }
 
+    private struct WeakDraftOwner {
+        weak var value: AnyObject?
+    }
+
     private var terminalDrafts: [PaneKey: TerminalDraftEntry] = [:]
+    private var mountedDraftOwners: [PaneKey: [WeakDraftOwner]] = [:]
+
+    func registerMountedDraftOwner(_ owner: AnyObject, for pane: PaneKey) {
+        var owners = (mountedDraftOwners[pane] ?? []).filter { $0.value != nil }
+        if !owners.contains(where: { $0.value === owner }) {
+            owners.append(WeakDraftOwner(value: owner))
+        }
+        mountedDraftOwners[pane] = owners
+    }
+
+    func unregisterMountedDraftOwner(_ owner: AnyObject, for pane: PaneKey) {
+        guard var owners = mountedDraftOwners[pane] else { return }
+        owners.removeAll { $0.value == nil || $0.value === owner }
+        if owners.isEmpty {
+            mountedDraftOwners.removeValue(forKey: pane)
+        } else {
+            mountedDraftOwners[pane] = owners
+        }
+    }
+
+    private func hasMountedDraftOwner(for pane: PaneKey) -> Bool {
+        guard var owners = mountedDraftOwners[pane] else { return false }
+        owners.removeAll { $0.value == nil }
+        if owners.isEmpty {
+            mountedDraftOwners.removeValue(forKey: pane)
+            return false
+        }
+        mountedDraftOwners[pane] = owners
+        return true
+    }
 
     private static func normalizedSessionId(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1311,6 +1345,7 @@ final class AgentStreamStore: ObservableObject {
         unsubscribe(pane)
         streams.removeValue(forKey: pane)
         terminalDrafts.removeValue(forKey: pane)?.draft.clear()
+        mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         sendingPanes.remove(pane)
@@ -1328,7 +1363,17 @@ final class AgentStreamStore: ObservableObject {
     func discardTerminalDrafts(for host: HostId) {
         let keys = terminalDrafts.keys.filter { $0.host == host }
         for key in keys {
-            terminalDrafts.removeValue(forKey: key)?.draft.clear()
+            if hasMountedDraftOwner(for: key), var entry = terminalDrafts[key] {
+                // Keep mounted/cached composers registered so re-adding the host name and
+                // reconciling this pane still tracks and invalidates future session changes.
+                entry.draft.clear()
+                entry.agentKind = nil
+                entry.sessionId = nil
+                terminalDrafts[key] = entry
+            } else {
+                terminalDrafts.removeValue(forKey: key)?.draft.clear()
+                mountedDraftOwners.removeValue(forKey: key)
+            }
         }
     }
 

@@ -1428,4 +1428,37 @@ extension TaskAndHandoffTests {
         } catch TaskPromptDispatcher.DispatchError.fatal {}
         XCTAssertEqual(state.attempts, 1)
     }
+
+    @MainActor
+    func testCrossAgentHandoffMarksUnavailableTranscriptWhenFetchReturnsNil() async throws {
+        var capturedInput: HandoffBundleInput?
+        var reviewedPrompt: String?
+        let transport = CrossAgentHandoffCoordinator.Transport(
+            paneInfo: { _ in nil },
+            hasCapability: { _, name in name == "agent-stream" },
+            fetchAgentStreamPage: { _, _ in nil },
+            fetchTodo: { _ in nil },
+            fetchGitDiffScoped: { _, _ in nil },
+            fetchGitDiff: { _ in nil },
+            fetchGitCommits: { _, _ in [] },
+            buildBundle: { input in
+                capturedInput = input
+                return try await TasksStore().buildHandoffBundle(input)
+            },
+            prepareTask: { _, _ in throw CancellationError() },
+            setTaskPane: { _, _ in },
+            openTargetPane: { _, _, _, _, _ in .local(12) },
+            submitPrompt: { _, _, _, done in done(.success(())) }
+        )
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _, prompt in
+            reviewedPrompt = prompt
+            return true
+        }
+        _ = try await coordinator.performHandoff(
+            CrossAgentHandoffRequest(sourcePane: .local(10), mode: .review, targetPreset: "codex")
+        )
+        XCTAssertEqual(capturedInput?.transcriptItems.count, 1)
+        XCTAssertEqual(capturedInput?.transcriptItems.first?.seq, 0)
+        XCTAssertTrue(reviewedPrompt?.contains("Original request unavailable") == true)
+    }
 }

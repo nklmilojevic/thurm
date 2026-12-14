@@ -337,20 +337,32 @@ final class CrossAgentHandoffCoordinator {
 
         var transcriptItems: [WireAgentItem] = []
         if transport.hasCapability(pane.host, "agent-stream") {
+            let incompleteSentinel = WireAgentItem(
+                seq: 0,
+                kind: .user(text: "[Original request unavailable, transcript incomplete]")
+            )
             if let snapshot = await transport.fetchAgentStreamPage(pane, 40) {
                 if (sourceAgent == nil || sourceAgent?.isEmpty == true), let kind = snapshot.agentKind {
                     sourceAgent = kind
                 }
-                if snapshot.hasMore || (!snapshot.items.isEmpty && snapshot.items.first?.seq != 1) {
-                    // The shared formatter reserves its first user slot for the original request.
-                    transcriptItems.append(
-                        WireAgentItem(
-                            seq: 0,
-                            kind: .user(text: "[Original request unavailable, transcript incomplete]")
-                        )
-                    )
+                if !snapshot.supported {
+                    if sourceAgent != nil {
+                        transcriptItems.append(incompleteSentinel)
+                    }
+                } else {
+                    if snapshot.hasMore
+                        || (!snapshot.items.isEmpty && snapshot.items.first?.seq != 1)
+                        || (snapshot.items.isEmpty && snapshot.totalItems > 0)
+                    {
+                        // The shared formatter reserves its first user slot for the original request.
+                        transcriptItems.append(incompleteSentinel)
+                    }
+                    transcriptItems.append(contentsOf: snapshot.items.map(WireAgentItem.init(from:)))
                 }
-                transcriptItems.append(contentsOf: snapshot.items.map(WireAgentItem.init(from:)))
+            } else {
+                // Transcript page request failed or timed out; mark it unavailable instead of
+                // silently omitting the transcript from the reviewed prompt.
+                transcriptItems.append(incompleteSentinel)
             }
         }
 

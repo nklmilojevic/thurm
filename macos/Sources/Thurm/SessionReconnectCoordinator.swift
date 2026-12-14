@@ -331,13 +331,21 @@ extension SessionManager {
         TerminalView.withoutDaemonFocusReporting {
             for t in liveTabs {
                 for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
+                    AgentStreamStore.shared.clearPane(id)
                     removePaneFromUI(id)
                 }
             }
         }
         for ws in workspaces where !isShown(ws) {
+            let vanishedLocal = ws.hiddenTabs
+                .flatMap { $0.panes }
+                .filter { !$0.isRemote && panes[$0] == nil }
+            for id in vanishedLocal {
+                AgentStreamStore.shared.clearPane(id)
+            }
             ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
         }
+        reconcileLocalPaneInfosAfterResync(infos)
         let live = liveControllers
         if live.isEmpty {
             sessionReady = false
@@ -371,6 +379,23 @@ extension SessionManager {
         syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
+    }
+
+    /// Reconciles local draft identity and agent chat mode with fresh post-reconnect `ListPanes`
+    /// snapshots before resubscribing chat panes.
+    func reconcileLocalPaneInfosAfterResync(_ infos: [PaneInfo]) {
+        for info in infos where !info.key.isRemote {
+            AgentStreamStore.shared.notePaneInfoUpdated(info)
+            if let tab = tab(for: info.key) {
+                tab.content.syncAgentChatMode(for: info.key, info: info)
+            } else {
+                for ws in workspaces where !isShown(ws) {
+                    for tab in ws.cachedTabs ?? [] where tab.content.views[info.key] != nil {
+                        tab.content.syncAgentChatMode(for: info.key, info: info)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Termination
