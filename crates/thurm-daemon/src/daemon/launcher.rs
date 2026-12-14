@@ -621,6 +621,7 @@ impl Daemon {
                 fork_from: None,
             };
 
+            let expected_kind = resolved.kind.clone();
             let pane_id = self
                 .create_pane_with_resume(
                     create_req,
@@ -649,7 +650,12 @@ impl Daemon {
                     );
                 }
                 if let Err(e) = self.launcher_prompt_pool.submit_with_permit(permit, move || {
-                    daemon.dispatch_initial_launcher_prompt(pane_id, prompt, deadline);
+                    daemon.dispatch_initial_launcher_prompt(
+                        pane_id,
+                        prompt,
+                        expected_kind,
+                        deadline,
+                    );
                 }) {
                     let _ = self.close_pane(pane_id);
                     return Err(format!(
@@ -689,6 +695,7 @@ impl Daemon {
         self: &Arc<Self>,
         pane: PaneId,
         prompt: String,
+        expected_kind: String,
         deadline: Instant,
     ) {
         let _waiter = self.state_notify.register();
@@ -727,6 +734,7 @@ impl Daemon {
                 match self.submit_launcher_initial_prompt(
                     pane,
                     &prompt,
+                    &expected_kind,
                     deadline,
                     INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
                 ) {
@@ -1693,12 +1701,18 @@ mod tests {
 
         // 1. Expired queued job deadline sends nothing.
         let expired = Instant::now() - Duration::from_millis(1);
-        daemon.dispatch_initial_launcher_prompt(pane, "expired-prompt".into(), expired);
+        daemon.dispatch_initial_launcher_prompt(
+            pane,
+            "expired-prompt".into(),
+            "claude".into(),
+            expired,
+        );
         assert_eq!(
             daemon
                 .submit_launcher_initial_prompt(
                     pane,
                     "expired-prompt",
+                    "claude",
                     expired,
                     INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
                 )
@@ -1722,6 +1736,7 @@ mod tests {
                 .submit_launcher_initial_prompt(
                     pane,
                     "late-launcher-prompt",
+                    "claude",
                     Instant::now() + Duration::from_secs(10),
                     INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
                 )
@@ -2203,6 +2218,7 @@ mod tests {
             .submit_launcher_initial_prompt(
                 pane_id,
                 "startup prompt",
+                "claude",
                 Instant::now() + Duration::from_secs(5),
                 INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
             )
@@ -2317,6 +2333,7 @@ mod tests {
             d_bg.submit_launcher_initial_prompt(
                 pane_id,
                 "should-expire-under-lock",
+                "claude",
                 deadline,
                 INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
             )
@@ -2338,6 +2355,7 @@ mod tests {
                 .submit_launcher_initial_prompt(
                     pane_id,
                     "fresh-prompt",
+                    "claude",
                     Instant::now() + Duration::from_secs(5),
                     INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
                 )
@@ -2502,6 +2520,7 @@ mod tests {
                 .submit_launcher_initial_prompt(
                     pane_id,
                     "stale-startup-prompt",
+                    "claude",
                     Instant::now() + Duration::from_secs(5),
                     INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
                 )
@@ -3848,6 +3867,153 @@ mod tests {
 
         let _ = daemon2.close_pane(fa_rules_pane);
         let _ = daemon2.close_pane(std_detected_pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_startup_prompt_rejects_mismatched_agent_kind() {
+        use thurm_proto::Request;
+
+        let dir = temp_bin_dir("expected-kind");
+        let bin_dir = dir.join("bin");
+        let ready_file = dir.join("ready");
+        let prompt_file = dir.join("prompt.txt");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexec head -n 1 > '{}'\n",
+                ready_file.display(),
+                prompt_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        let wait = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait {
+            if ready_file.exists()
+                && let Some(p) = daemon.pane(pane_id)
+                && let Some(fg) = p.state.lock().pty.foreground_pgrp()
+                && let Some(proc_info) = crate::procinfo::process_info(fg)
+                && !crate::procinfo::is_shell(&proc_info.name)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let fg_pgrp = daemon
+            .pane(pane_id)
+            .and_then(|p| p.state.lock().pty.foreground_pgrp());
+
+        // Report a DIFFERENT agent kind (`codex`) in the pane launched for `claude`.
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "codex".into(),
+                    event: "session-start".into(),
+                    session_id: Some("wrong-kind-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+
+        let err = daemon
+            .submit_launcher_initial_prompt(
+                pane_id,
+                "wrong-target-prompt",
+                "claude",
+                Instant::now() + Duration::from_secs(5),
+                INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("claude") && err.contains("codex"),
+            "expected mismatch error mentioning expected and detected kinds, got: {err}"
+        );
+        assert!(
+            std::fs::read_to_string(&prompt_file)
+                .unwrap_or_default()
+                .is_empty(),
+            "mismatched agent kind must receive zero prompt bytes"
+        );
+
+        // Once the expected `claude` kind is reported, submission succeeds.
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "session-start".into(),
+                    session_id: Some("right-kind-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            daemon
+                .submit_launcher_initial_prompt(
+                    pane_id,
+                    "right-target-prompt",
+                    "claude",
+                    Instant::now() + Duration::from_secs(5),
+                    INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+                )
+                .unwrap(),
+            LauncherPromptOutcome::Submitted
+        );
+
+        let wait_out = Instant::now() + Duration::from_secs(3);
+        let mut recorded = String::new();
+        while Instant::now() < wait_out {
+            if let Ok(s) = std::fs::read_to_string(&prompt_file)
+                && !s.is_empty()
+            {
+                recorded = s;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(recorded.contains("right-target-prompt"));
+        assert!(!recorded.contains("wrong-target-prompt"));
+
+        let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

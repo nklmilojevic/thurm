@@ -40,16 +40,23 @@ impl Daemon {
     /// Guarded prompt submission for background launcher initial prompts.
     ///
     /// Atomically checks flushed input metadata, `typed_flag`, `pty_outbox.mu`'s `user_typed`
-    /// latch, and `deadline` before enqueueing bytes to the PTY so user input (including raw
-    /// `Request::Input`) cannot be raced by the startup prompt.
+    /// latch, `deadline`, and that the detected foreground agent matches `expected_kind` before
+    /// enqueueing bytes to the PTY so user input (including raw `Request::Input`) or an
+    /// unexpected agent process cannot receive the startup prompt.
     pub(super) fn submit_launcher_initial_prompt(
         self: &Arc<Self>,
         pane: PaneId,
         text: &str,
+        expected_kind: &str,
         deadline: Instant,
         timeout_ms: u64,
     ) -> Result<LauncherPromptOutcome, String> {
-        match self.submit_agent_prompt_inner(pane, text, timeout_ms, Some(deadline))? {
+        match self.submit_agent_prompt_inner(
+            pane,
+            text,
+            timeout_ms,
+            Some((expected_kind, deadline)),
+        )? {
             InnerSubmitOutcome::Submitted(_) => Ok(LauncherPromptOutcome::Submitted),
             InnerSubmitOutcome::UserTyped => Ok(LauncherPromptOutcome::UserTyped),
             InnerSubmitOutcome::Expired => Ok(LauncherPromptOutcome::Expired),
@@ -61,8 +68,9 @@ impl Daemon {
         pane: PaneId,
         text: &str,
         timeout_ms: u64,
-        launcher_deadline: Option<Instant>,
+        launcher_guard: Option<(&str, Instant)>,
     ) -> Result<InnerSubmitOutcome, String> {
+        let launcher_deadline = launcher_guard.map(|(_, deadline)| deadline);
         if !(1..=86_400_000).contains(&timeout_ms) {
             return Err("prompt timeout must be between 1 ms and 24 hours".into());
         }
@@ -209,6 +217,14 @@ impl Daemon {
                         self.broadcast_pane_info(st, false);
                     }
                     let agent = st.agent.state().ok_or("no agent is running in this pane")?;
+                    if let Some((expected_kind, _)) = launcher_guard
+                        && agent.kind != expected_kind
+                    {
+                        return Err(format!(
+                            "waiting for expected agent {expected_kind:?}, saw {:?}",
+                            agent.kind
+                        ));
+                    }
                     let status = agent.status;
                     if agent.permission.is_some() || st.pty.password_mode() {
                         return Err("the pane has an input request; answer it first".into());
