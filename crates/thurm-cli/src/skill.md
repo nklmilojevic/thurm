@@ -178,7 +178,7 @@ managed_remote = false
 ```
 
 Use `thurm chat list` to check that the host has enabled managed chat and to see available
-providers, models, capabilities, threads and persistence. The daemon uses the pane's working
+providers, capabilities, threads and persistence. The daemon uses the pane's working
 directory. With `--remote NAME`, pass a pane ID from that host to `start`.
 
 ```sh

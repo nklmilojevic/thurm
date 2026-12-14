@@ -174,6 +174,9 @@ impl ManagedChat {
         {
             match state_dir.join("managed-chat.paused").symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ if request["op"] == "delegate" => {
+                    return Err("Delegation rejected: New turns are paused by the host".into());
+                }
                 _ => return Err("New turns are paused by the host".into()),
             }
         }

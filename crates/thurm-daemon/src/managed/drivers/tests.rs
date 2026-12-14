@@ -33,7 +33,7 @@ fn smoke(id: &str, write: bool) {
         .env("PI_CODING_AGENT_DIR", home.join("pi"))
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
         .env("OPENCODE_DISABLE_MODELS_FETCH", "1");
-    restrict_launch(&mut cmd, &cwd).unwrap();
+    restrict_paths(&mut cmd, &cwd, &[]).unwrap();
     native_directory(&mut cmd, id, &cwd);
     if id == "pi" {
         pi::configure(&mut cmd, &json!({}));
@@ -58,7 +58,7 @@ fn smoke(id: &str, write: bool) {
             codex::open(&mut p, &input, write, &mut Default::default()).unwrap();
         }
         "pi" => {
-            let state = pi::state(&mut p).unwrap();
+            let state = pi::state(&mut p, &mut Steering::default()).unwrap();
             assert!(state["sessionId"].is_string());
             assert!(state["sessionFile"].is_null());
         }
@@ -368,7 +368,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
 fn project_binaries_are_rejected_and_long_replies_preserved() {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     let dir = std::env::current_exe().unwrap();
-    assert!(restrict_launch(&mut cmd, dir.parent().unwrap()).is_err());
+    assert!(restrict_paths(&mut cmd, dir.parent().unwrap(), &[]).is_err());
     let text = "é".repeat(18000);
     let mut received = String::new();
     event(
@@ -935,6 +935,16 @@ fn split_output_preserves_item_identity() {
 fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
     if let Some(root) = env::var_os("THURM_DRIVER_FIXTURE") {
         let root = PathBuf::from(root);
+        let (_tx, rx) = mpsc::channel();
+        let cwd = root.join("project");
+        let error = run_in_roots(
+            json!({"provider":"pi","cwd":cwd,"text":"synthetic"}),
+            rx,
+            |_| panic!("project Pi must never run"),
+            &[cwd, root.clone()],
+        )
+        .unwrap_err();
+        assert!(error.contains("outside the project"));
         let profile = root.join("managed");
         let available = || {
             providers()
@@ -964,6 +974,7 @@ fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
     let root = Scratch::new();
     std::fs::create_dir(root.0.join("project")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", root.0.join("codex")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", root.0.join("pi")).unwrap();
     let mut cmd = Command::new(env::current_exe().unwrap());
     cmd.env_clear()
         .env("THURM_DRIVER_FIXTURE", &root.0)
@@ -987,4 +998,89 @@ fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
             .success()
     );
     assert!(root.0.join("managed/rules/default.rules").exists());
+}
+
+const PI_PROMPT: &str = r#"
+read -r state
+echo '{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}'
+read -r turn
+case "$turn" in *'"type":"prompt"'*) ;; *) exit 1;; esac
+echo '{"type":"response","id":"turn","success":true,"command":"prompt"}'
+"#;
+
+#[test]
+fn pi_queues_steering_until_prompt_accepted() {
+    let (tx, mut p) = fixture(&format!(
+        "{PI_PROMPT}{}",
+        r#"
+for word in first second; do
+    read -r steer
+    case "$steer" in *'"type":"steer"'*) ;; *) exit 1;; esac
+    case "$steer" in *"$word"*) ;; *) exit 1;; esac
+done
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#
+    ));
+    tx.send(json!({"op":"steer","text":"first"})).unwrap();
+    pi::run(&mut p, &input(), &mut |event| {
+        if event["kind"] == "native_id" {
+            tx.send(json!({"op":"steer","text":"second"})).unwrap();
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn pi_clears_steering_before_abort() {
+    for success in [true, false] {
+        let (tx, mut p) = fixture(&format!(
+            "{PI_PROMPT}{}",
+            r#"
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"started"}}'
+read -r steer
+case "$steer" in *'"type":"steer"'*) ;; *) exit 1;; esac
+echo '{"type":"response","command":"steer","success":true}'
+read -r clear
+case "$clear" in *'"type":"clear_queue"'*) ;; *) exit 1;; esac
+echo '{"type":"response","id":"other","success":true}'
+echo '{"type":"response","id":"clear","command":"clear_queue","success":SUCCESS}'
+read -r abort
+printf '%s\n' "$abort"
+"#
+            .replace("SUCCESS", &success.to_string())
+        ));
+        let result = pi::run(&mut p, &input(), &mut |v| {
+            if v["kind"] == "delta" {
+                tx.send(json!({"op":"steer","text":"next"})).unwrap();
+                tx.send(json!({"op":"interrupt"})).unwrap();
+            }
+        });
+        if success {
+            assert_eq!(result.unwrap_err(), "interrupted");
+            let Message::Provider(rpc) = p.next().unwrap() else {
+                panic!()
+            };
+            assert_eq!(rpc["type"], "abort");
+        } else {
+            assert_eq!(result.unwrap_err(), "Pi failed to clear queue");
+        }
+    }
+}
+
+#[test]
+fn nested_launch_rejects_programs_and_sdks_in_any_root() {
+    let project = Scratch::new();
+    let cwd = project.0.join("src");
+    std::fs::create_dir(&cwd).unwrap();
+    let bin = project.0.join("node_modules/.bin/codex");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, "").unwrap();
+    let roots = [cwd.clone(), project.0.clone()];
+    assert!(restrict_paths(&mut Command::new(&bin), &cwd, &roots).is_err());
+    for key in ["THURM_SDK_MODULE", "THURM_SDK_CLI"] {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env(key, &bin);
+        assert!(restrict_paths(&mut cmd, &cwd, &roots).is_err());
+    }
 }

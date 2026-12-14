@@ -10,7 +10,7 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -393,8 +393,7 @@ struct Request {
 }
 
 enum Message {
-    Request(Request),
-    Disconnect(u64),
+    Request(Request, Weak<()>),
     Shutdown,
     Upgrade(Sender<bool>),
     Ready(String, Sender<bool>),
@@ -405,6 +404,7 @@ enum Message {
 pub(super) struct Engine {
     tx: Sender<Message>,
     lifecycle: Sender<Message>,
+    owners: parking_lot::Mutex<HashMap<u64, Arc<()>>>,
     active: Arc<AtomicBool>,
     actor: parking_lot::Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -448,7 +448,7 @@ impl Engine {
         marker: PathBuf,
     ) -> Result<Self, String> {
         let (tx, rx) = bounded(32);
-        let (lifecycle, control) = bounded(MAX_VIEWS + 1);
+        let (lifecycle, control) = bounded(1);
         let active = Arc::new(AtomicBool::new(false));
         let busy = active.clone();
         let mut journal = Journal::open(storage.load()?, &roots)?;
@@ -474,6 +474,7 @@ impl Engine {
         Ok(Self {
             tx,
             lifecycle,
+            owners: Default::default(),
             active,
             actor: parking_lot::Mutex::new(Some(handle)),
         })
@@ -501,21 +502,30 @@ impl Engine {
             return Err("chat request too large".into());
         }
         let (reply, rx) = bounded(1);
-        self.tx
-            .try_send(Message::Request(Request {
-                req,
-                pane,
-                client,
-                local,
-                reply,
-            }))
-            .map_err(|_| "managed chat busy or unavailable")?;
+        let request = Request {
+            req,
+            pane,
+            client,
+            local,
+            reply,
+        };
+        if request.req["op"] == "page" && request.req.get("subscription_id").is_some() {
+            // Only queued pages and admitted views retain weak references. Serialize
+            // registration with disconnect, never with the wait for a reply.
+            let mut owners = self.owners.lock();
+            owners.retain(|_, owner| Arc::weak_count(owner) != 0);
+            let owner = Arc::downgrade(owners.entry(client).or_default());
+            self.tx.try_send(Message::Request(request, owner))
+        } else {
+            self.tx.try_send(Message::Request(request, Weak::new()))
+        }
+        .map_err(|_| "managed chat busy or unavailable")?;
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| "chat unavailable. Retry with the same operation ID.".to_owned())?
     }
 
     pub(super) fn disconnect(&self, client: u64) {
-        let _ = self.lifecycle.try_send(Message::Disconnect(client));
+        self.owners.lock().remove(&client);
     }
     pub(super) fn shutdown(&self) {
         let mut actor = self.actor.lock();
@@ -533,12 +543,18 @@ impl Drop for Engine {
     }
 }
 
+struct View {
+    thread: String,
+    seen: Instant,
+    owner: Weak<()>,
+}
+
 struct Actor {
     roots: Vec<PathBuf>,
     journal: Journal,
     storage: Storage,
     live: HashMap<String, Live>,
-    views: HashMap<(u64, String), (String, Instant)>,
+    views: HashMap<(u64, String), View>,
     tx: Sender<Message>,
 }
 
@@ -629,20 +645,29 @@ impl Actor {
                     }
                 }
             }
-            if let Ok(Message::Ready(id, ack)) = &message {
+            let ready = if let Ok(Message::Ready(id, ack)) = &message {
                 let allowed = self.live.get(id).is_some_and(|live| !live.cancelled)
                     && match &pending {
                         Some(item) => !paused && self.journal.allowed(item.remote),
                         None => true,
                     };
-                if (ack.try_send(allowed).is_err() || !allowed)
-                    && let Some(item) = pending
-                {
-                    self.journal.chats.get_mut(id).unwrap().queue.pending = Some(item);
-                    dirty = true;
-                }
-            }
+                Some((id, ack.try_send(allowed).is_ok() && allowed))
+            } else {
+                None
+            };
             drop(retained);
+            if let (Some((id, granted)), Some(item)) = (ready, pending) {
+                let chat = self.journal.chats.get_mut(id).unwrap();
+                if granted {
+                    chat.event("user", item.text(), Value::Null);
+                } else {
+                    chat.queue.pending = Some(item);
+                }
+                if self.save().is_err() {
+                    return;
+                }
+                dirty = false;
+            }
             if matches!(message, Ok(Message::Shutdown)) {
                 if dirty || !self.live.is_empty() {
                     self.settle(rx);
@@ -650,7 +675,7 @@ impl Actor {
                 return;
             }
             if last.elapsed() >= Duration::from_millis(100)
-                || matches!(message, Ok(Message::Request(_)))
+                || matches!(message, Ok(Message::Request(..)))
             {
                 if dirty && self.save().is_err() {
                     return;
@@ -665,7 +690,7 @@ impl Actor {
                 }
             }
             match message {
-                Ok(Message::Request(r)) => {
+                Ok(Message::Request(r, owner)) => {
                     if policy.blocked.load(Ordering::Acquire)
                         || (!r.local && !policy.remote.load(Ordering::Acquire))
                     {
@@ -673,7 +698,7 @@ impl Actor {
                         continue;
                     }
                     active.store(true, Ordering::Release);
-                    let result = self.request(&r);
+                    let result = self.handle(&r, owner);
                     let fatal = result.is_none();
                     let _ = r
                         .reply
@@ -681,9 +706,6 @@ impl Actor {
                     if fatal {
                         return;
                     }
-                }
-                Ok(Message::Disconnect(client)) => {
-                    self.views.retain(|(owner, _), _| *owner != client)
                 }
                 Ok(Message::Shutdown) => unreachable!(),
                 Ok(Message::Upgrade(ack)) => {
@@ -758,16 +780,21 @@ impl Actor {
             Message::Ready(_, reply) => {
                 let _ = reply.send(false);
             }
-            Message::Request(r) => {
+            Message::Request(r, _) => {
                 let _ = r.reply.send(Err("managed chat shutting down".into()));
             }
             _ => {}
         }
     }
 
+    #[cfg(test)]
+    fn request(&mut self, r: &Request) -> Option<Reply> {
+        self.handle(r, Weak::new())
+    }
+
     // None is a failed durable write. Drop all control channels before another
     // request can observe or act on the uncommitted state.
-    fn request(&mut self, r: &Request) -> Option<Reply> {
+    fn handle(&mut self, r: &Request, owner: Weak<()>) -> Option<Reply> {
         let req = &r.req;
         let op = req["op"].as_str().unwrap_or_default();
         match op {
@@ -782,7 +809,7 @@ impl Actor {
             }
             "catalog" => return Some(self.catalog_scope(r)),
             "changes" | "page" | "unsubscribe" | "tasks" | "result" => {
-                return Some(self.read(req, r.client, op));
+                return Some(self.read(req, r.client, op, owner));
             }
             "start" | "submit" | "steer" | "respond" | "interrupt" | "delete" | "preview"
             | "commit" | "delegate" | "cancel" | "queue" | "organize" => {}
@@ -817,6 +844,9 @@ impl Actor {
             });
         }
         let reply = receipt.reply.clone();
+        if op == "respond" && reply.is_ok() {
+            receipt.reply = Err("Response delivery uncertain.".into());
+        }
         self.journal.receipts.insert(key.clone(), receipt);
         self.save().ok()?;
         match effect {
@@ -846,12 +876,24 @@ impl Actor {
                     return Some(failed);
                 }
                 live.cancelled = matches!(op, "interrupt" | "cancel");
+                if op == "respond" {
+                    live.pending = None;
+                    let chat = self.journal.chats.get_mut(&id)?;
+                    chat.event(
+                        "notice",
+                        "Response accepted",
+                        json!({"decision_id":req["decision_id"]}),
+                    );
+                    chat.status("running");
+                    self.journal.receipts.get_mut(&key)?.reply = reply.clone();
+                    self.save().ok()?;
+                }
             }
         }
         Some(reply)
     }
 
-    fn read(&mut self, req: &Value, client: u64, op: &str) -> Reply {
+    fn read(&mut self, req: &Value, client: u64, op: &str, owner: Weak<()>) -> Reply {
         match op {
             "unsubscribe" => {
                 self.views
@@ -886,12 +928,23 @@ impl Actor {
                     .unwrap_or_default();
                 if req.get("subscription_id").is_some() {
                     let key = (client, uuid(req, "subscription_id")?.to_owned());
-                    self.views
-                        .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(300));
+                    self.views.retain(|_, view| {
+                        view.owner.strong_count() != 0
+                            && view.seen.elapsed() < Duration::from_secs(300)
+                    });
                     if self.views.len() >= MAX_VIEWS && !self.views.contains_key(&key) {
                         return Err("too many managed views".into());
                     }
-                    self.views.insert(key, (chat.id.clone(), Instant::now()));
+                    if owner.strong_count() != 0 {
+                        self.views.insert(
+                            key,
+                            View {
+                                thread: chat.id.clone(),
+                                seen: Instant::now(),
+                                owner,
+                            },
+                        );
+                    }
                 }
                 Ok(page)
             }
@@ -954,7 +1007,7 @@ impl Actor {
                 return Err("delete linked threads first".into());
             }
             self.journal.chats.remove(&id);
-            self.views.retain(|_, (thread, _)| thread != &id);
+            self.views.retain(|_, view| view.thread != id);
             for receipt in self.journal.receipts.values_mut().filter(|r| r.scope == id) {
                 receipt.preview = None;
                 receipt.reply = Err("thread deleted".into());
@@ -1007,15 +1060,7 @@ impl Actor {
                 {
                     return Err("invalid decision choice".into());
                 }
-                let driver_id = pending.driver_id.clone();
-                live.pending = None;
-                chat.event(
-                    "notice",
-                    "Response accepted",
-                    json!({"decision_id":decision}),
-                );
-                chat.status("running");
-                json!({"op":"respond","thread_id":id,"turn_id":chat.turn,"decision_id":driver_id,"answer":answer})
+                json!({"op":"respond","thread_id":id,"turn_id":chat.turn,"decision_id":pending.driver_id,"answer":answer})
             }
             _ => unreachable!(),
         };
@@ -1138,7 +1183,7 @@ impl Actor {
             checkout::verify(&session.cwd, &self.roots)?;
         }
         let p = self.launch_provider(&session.provider)?;
-        if op == "submit"
+        if matches!(op, "submit" | "queue")
             && (session.native_id.is_none() || capability(&p, "resume_session").is_err())
         {
             return Err("No resumable session. Use Continue to preview a new session.".into());
@@ -1219,7 +1264,9 @@ impl Actor {
                 unread: false,
             })
         };
-        chat.event("user", &text, Value::Null);
+        if op != "queue" {
+            chat.event("user", &text, Value::Null);
+        }
         chat.status("running");
         Ok(Job {
             id: chat.id.clone(),
@@ -1273,9 +1320,14 @@ impl Actor {
                             None => err,
                         });
                     }
-                    drivers::run(job.input, rx, |event| {
-                        let _ = tx.send(Message::Output(job.id.clone(), event));
-                    })
+                    drivers::run_in_roots(
+                        job.input,
+                        rx,
+                        |event| {
+                            let _ = tx.send(Message::Output(job.id.clone(), event));
+                        },
+                        &roots,
+                    )
                 }))
                 .unwrap_or_else(|_| Err("managed worker stopped unexpectedly".into()));
                 let _ = tx.send(Message::Done(job.id, result));

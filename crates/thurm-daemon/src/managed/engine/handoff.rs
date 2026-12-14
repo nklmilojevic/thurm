@@ -68,7 +68,8 @@ impl Actor {
         checkout::verify(cwd, &self.roots)?;
         let mut session = Session::new(req, cwd.clone())?;
         capability(&provider(&session.provider)?, "handoff")?;
-        let (head, state, mut notes) = checkout::inspect(cwd, isolated, &self.roots)?;
+        let (head, state, mut notes) =
+            checkout::inspect(cwd, isolated, &self.roots, &self.journal)?;
         let checkout = if isolated {
             let plan = checkout::Plan::new(cwd, &self.roots, head.clone())?;
             session.cwd = plan.dest.clone();
@@ -127,8 +128,12 @@ impl Actor {
         }
         capability(&provider(&preview.session.provider)?, "handoff")?;
         checkout::verify(&chat.session.cwd, &self.roots)?;
-        let (head, state, _) =
-            checkout::inspect(&chat.session.cwd, preview.checkout.is_some(), &self.roots)?;
+        let (head, state, _) = checkout::inspect(
+            &chat.session.cwd,
+            preview.checkout.is_some(),
+            &self.roots,
+            &self.journal,
+        )?;
         if preview.head != head || preview.state != state {
             return Err("checkout changed. Preview again.".into());
         }
@@ -186,7 +191,8 @@ fn content(
         match kind {
             "user" | "assistant" | "plan" => messages.push((seq, kind.into(), text.into())),
             "delta" => {
-                if previous == Some(stream)
+                if stream.2.as_str().is_some_and(|id| !id.is_empty())
+                    && previous == Some(stream)
                     && let Some((_, _, body)) = messages.last_mut()
                 {
                     body.push_str(text);

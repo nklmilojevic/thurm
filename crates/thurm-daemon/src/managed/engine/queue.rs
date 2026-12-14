@@ -14,6 +14,12 @@ pub(super) struct PendingLaunch {
     pub(super) remote: bool,
 }
 
+impl PendingLaunch {
+    pub(super) fn text(&self) -> &str {
+        &self.item.text
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Queue {
     pub(super) items: VecDeque<Item>,
@@ -307,6 +313,40 @@ mod checks {
     }
 
     #[test]
+    fn missing_admission_denies_local_and_remote_queue_launch() {
+        let journal = Journal::default();
+        assert!(!journal.allowed(false));
+        assert!(!journal.allowed(true));
+    }
+
+    #[test]
+    fn missing_native_id_or_capability_keeps_followup_paused_on_completion_and_resume() {
+        let dir = Project::new();
+        let e = Engine::new_with_roots(Storage::memory(), vec![dir.0.clone()]);
+        for (provider, text) in [("fake", "ephemeral"), ("codex", "ask")] {
+            let req = mutation(json!({"op":"start","pane":1,"provider":provider,"text":text}));
+            let key =
+                e.request(req, Some((1, dir.0.clone())), 1, true).unwrap()["thread"]["id"].clone();
+            let page = wait(&e, &key, "waiting");
+            assert_eq!(page["thread"]["resumable"], provider == "codex");
+            send(&e, add(&page, 0, "apply that plan"));
+            approve(&e, &page);
+            let done = wait(&e, &key, "completed");
+            assert_eq!(done["queue_paused"], true);
+            assert_eq!(done["queue"][0]["text"], "apply that plan");
+            assert_eq!(done["thread"]["turn_id"], page["thread"]["turn_id"]);
+            let resume = mutation(json!({"op":"queue","action":"resume","thread_id":key,
+            "queue_revision":done["queue_revision"],"expected_turn_id":page["thread"]["turn_id"]}));
+            assert!(
+                e.request(resume, None, 1, true)
+                    .unwrap_err()
+                    .contains("No resumable session")
+            );
+            assert_eq!(wait(&e, &key, "completed"), done);
+        }
+    }
+
+    #[test]
     fn second_device_edits_and_removes_with_receipts() {
         let dir = Project::new();
         let e = Engine::new(Storage::memory());
@@ -561,7 +601,7 @@ mod checks {
         let chat = actor.journal.chats.get_mut(&key).unwrap();
         chat.session.native_id = Some("private-native-id".into());
         chat.finish("completed");
-        for text in ["first", "next"] {
+        for text in ["unsent-private-prompt", "next"] {
             chat.queue.items.push_back(Item {
                 id: id().unwrap(),
                 text: text.to_owned(),
@@ -580,8 +620,26 @@ mod checks {
         for journal in [&recovered, &actor.journal] {
             let page = journal.chats[&key].page(&json!({})).unwrap();
             assert_eq!(page["queue_paused"], true);
-            assert_eq!(page["queue"][0]["text"], "first");
+            assert_eq!(page["queue"][0]["text"], "unsent-private-prompt");
             assert_eq!(page["queue"][1]["text"], "next");
         }
+
+        let chat = &actor.journal.chats[&key];
+        let remove = Request {
+            req: mutation(json!({"op":"queue","action":"remove","thread_id":key,
+                "queue_revision":chat.queue.revision,"id":chat.queue.items[0].id})),
+            ..start
+        };
+        actor.request(&remove).unwrap().unwrap();
+        let chat = &actor.journal.chats[&key];
+        let preview = Request {
+            req: json!({"op":"preview","mode":"continue","provider":"fake","thread_id":key,
+                "seq":chat.seq,"isolation":"shared","text":"continue"}),
+            ..remove
+        };
+        let (_, reply) = actor.preview(&preview, chat).unwrap();
+        let content = reply["content"].as_str().unwrap();
+        assert!(content.contains("initial"));
+        assert!(!content.contains("unsent-private-prompt"));
     }
 }

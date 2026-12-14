@@ -56,10 +56,11 @@ fn model_options(provider: &str, response: &Value) -> Vec<Value> {
             }
             if model["reasoning"] == true {
                 for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
-                    if model["thinkingLevelMap"][effort]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                    {
+                    let supported = match model["thinkingLevelMap"].get(effort) {
+                        None => !matches!(effort, "xhigh" | "max"),
+                        Some(mapping) => mapping.is_string(),
+                    };
+                    if supported {
                         efforts.push(effort);
                     }
                 }
@@ -149,13 +150,15 @@ mod tests {
         let pi = json!({"data":{"models":[
             {"provider":"demo","id":"one","reasoning":true,"headers":{"secret":"excluded"},
              "thinkingLevelMap":{"low":"low","high":null,"off":"none","max":"max"}},
-            {"provider":"demo","id":"two","reasoning":false,"thinkingLevelMap":{"low":"low"}}
+            {"provider":"demo","id":"two","reasoning":false,"thinkingLevelMap":{"low":"low"}},
+            {"provider":"demo","id":"three","reasoning":true}
         ]}});
         assert_eq!(
             model_options("pi", &pi),
             vec![
-                json!({"id":"demo/one","efforts":["low","max"]}),
-                json!({"id":"demo/two","efforts":[]})
+                json!({"id":"demo/one","efforts":["minimal","low","medium","max"]}),
+                json!({"id":"demo/two","efforts":[]}),
+                json!({"id":"demo/three","efforts":["minimal","low","medium","high"]})
             ]
         );
         let many: Vec<_> = (0..=LIMIT)

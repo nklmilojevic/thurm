@@ -85,19 +85,6 @@ fn request(p: &mut Process, id: u64, method: &str, params: Value) -> Outcome {
     p.send(json!({"id":id,"method":method,"params":params}))
 }
 
-#[derive(Default)]
-pub(super) struct Steering(VecDeque<Value>);
-
-impl Steering {
-    fn queue(&mut self, control: Value) -> Outcome {
-        if self.0.len() >= 64 || field(&control, "text")?.len() > 32 * 1024 {
-            return Err("too much pending Codex steering".into());
-        }
-        self.0.push_back(control);
-        Ok(())
-    }
-}
-
 fn response(p: &mut Process, id: u64, early: &mut Steering) -> Result<Value, String> {
     loop {
         let v = match p.next()? {

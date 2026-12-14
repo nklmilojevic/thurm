@@ -22,6 +22,19 @@ pub(super) const MAX_EVENT: usize = 16 * 1024;
 type Emit<'a> = &'a mut dyn FnMut(Value);
 type Outcome = Result<(), String>;
 
+#[derive(Default)]
+pub(super) struct Steering(std::collections::VecDeque<Value>);
+
+impl Steering {
+    fn queue(&mut self, control: Value) -> Outcome {
+        if self.0.len() >= 64 || field(&control, "text")?.len() > 32 * 1024 {
+            return Err("too much pending steering".into());
+        }
+        self.0.push_back(control);
+        Ok(())
+    }
+}
+
 fn executable(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -283,15 +296,13 @@ pub(super) fn identifier(s: &str) -> bool {
 
 // Resolve host paths before changing directory. In particular, a daemon
 // launched by a package manager can inherit a project-local node_modules/.bin.
-fn restrict_launch(cmd: &mut Command, cwd: &Path) -> Outcome {
-    restrict_paths(cmd, &[cwd.to_owned()])
-}
-
-fn restrict_paths(cmd: &mut Command, roots: &[PathBuf]) -> Outcome {
+fn restrict_paths(cmd: &mut Command, cwd: &Path, roots: &[PathBuf]) -> Outcome {
     let external = |path: &Path| {
         path.canonicalize().is_ok_and(|p| {
             roots
                 .iter()
+                .map(PathBuf::as_path)
+                .chain([cwd])
                 .all(|root| !p.starts_with(root) && !path.starts_with(root))
         })
     };
@@ -336,7 +347,7 @@ pub(super) fn discover(input: &Value, roots: &[PathBuf]) -> Result<(Value, Value
     let cwd = Path::new(field(input, "cwd")?);
     let mut cmd = command(id)?;
     // A nested pane must not make a project-local executable look external.
-    restrict_paths(&mut cmd, roots)?;
+    restrict_paths(&mut cmd, cwd, roots)?;
     let write = codex::write_enabled();
     if id == "codex" {
         codex::configure(&mut cmd, cwd, write.then(codex::managed_home).transpose()?)?;
@@ -362,10 +373,20 @@ pub(super) fn discover(input: &Value, roots: &[PathBuf]) -> Result<(Value, Value
     Err("Pi model discovery unavailable".into())
 }
 
+#[cfg(test)]
 pub(crate) fn run(
+    input: Value,
+    controls: Receiver<Value>,
+    emit: impl FnMut(Value) + Send,
+) -> Outcome {
+    run_in_roots(input, controls, emit, &[])
+}
+
+pub(crate) fn run_in_roots(
     mut input: Value,
     controls: Receiver<Value>,
     mut emit: impl FnMut(Value) + Send,
+    roots: &[PathBuf],
 ) -> Outcome {
     let &(id, _, features) = PROVIDERS
         .iter()
@@ -416,7 +437,7 @@ pub(crate) fn run(
         return Err("unsupported image".into());
     }
     let mut cmd = command(id)?;
-    restrict_launch(&mut cmd, cwd)?;
+    restrict_paths(&mut cmd, cwd, roots)?;
     native_directory(&mut cmd, id, cwd);
     let write = codex::write_enabled();
     if id == "codex" {

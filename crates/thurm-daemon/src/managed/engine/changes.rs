@@ -68,19 +68,28 @@ pub(super) fn snapshot(cwd: &str, roots: &[PathBuf]) -> Result<Snapshot, String>
     let mut patches = bytes[end + 2..].split_inclusive(|b| *b == b'\n').peekable();
     while let Some(meta) = records.next() {
         let path = records.next().ok_or(invalid)?;
-        let header = patches.next().ok_or(invalid)?;
-        if !meta.starts_with(b":") || !header.starts_with(b"diff --git ") {
+        if !meta.starts_with(b":") {
             return Err(invalid.into());
         }
-        let mut patch = header.to_vec();
-        while let Some(line) = patches.next_if(|line| !line.starts_with(b"diff --git ")) {
-            patch.extend_from_slice(line);
+        // A type change has one raw record but separate delete and add patches.
+        let sections = if meta.ends_with(b" T") { 2 } else { 1 };
+        let mut patch = Vec::new();
+        for _ in 0..sections {
+            let header = patches
+                .next()
+                .filter(|line| line.starts_with(b"diff --git "))
+                .ok_or(invalid)?;
+            patch.extend_from_slice(header);
+            while let Some(line) = patches.next_if(|line| !line.starts_with(b"diff --git ")) {
+                patch.extend_from_slice(line);
+            }
         }
         let (Ok(path), Ok(patch)) = (std::str::from_utf8(path), String::from_utf8(patch)) else {
             result.truncated = true;
             continue;
         };
         if result.files.len() >= 128
+            || thurm_config::project::is_secret_path(path)
             || path.chars().any(char::is_control)
             || patch
                 .chars()

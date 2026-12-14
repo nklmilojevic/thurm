@@ -101,6 +101,7 @@ fn shutdown_waits_for_reap_and_drains_blocked_sender() {
     let engine = Engine {
         tx,
         lifecycle,
+        owners: Default::default(),
         active: Arc::default(),
         actor: parking_lot::Mutex::new(Some(handle)),
     };
@@ -241,13 +242,16 @@ fn queued_remote_request_rechecks_current_policy() {
         let (reply, result) = bounded(1);
         actor
             .tx
-            .send(Message::Request(Request {
-                req: json!({"op":"list"}),
-                pane: None,
-                client: 1,
-                local,
-                reply,
-            }))
+            .send(Message::Request(
+                Request {
+                    req: json!({"op":"list"}),
+                    pane: None,
+                    client: 1,
+                    local,
+                    reply,
+                },
+                Weak::new(),
+            ))
             .unwrap();
         result
     };
@@ -302,6 +306,7 @@ fn idle_receipts_expire_for_upgrade_and_idle_exit_without_a_mutation() {
     let engine = Engine {
         tx,
         lifecycle,
+        owners: Default::default(),
         active,
         actor: parking_lot::Mutex::new(Some(handle)),
     };

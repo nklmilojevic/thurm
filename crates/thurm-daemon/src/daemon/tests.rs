@@ -15801,6 +15801,14 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     assert!(capabilities.iter().any(|cap| cap == "managed-chat-v2"));
     assert!(client.mobile.load(Ordering::Acquire));
     assert!(hello(None), "a version probe must preserve negotiated access");
+    for (size, expected) in [(32, Lane::High), (128 * 1024, Lane::Bulk)] {
+        let reply = ServerMessage::Response {
+            id: 10,
+            result: Ok(Response::ManagedChat { payload: "x".repeat(size) }),
+        };
+        let (output, weight) = message_weights(&reply);
+        assert_eq!(classify_outbound(&client, &reply, output, weight), expected);
+    }
     let start = serde_json::json!({"op":"start","pane":98765,"provider":"codex",
         "text":"hello","operation_id":"11111111-1111-4111-8111-111111111111",
         "issued_at_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()});

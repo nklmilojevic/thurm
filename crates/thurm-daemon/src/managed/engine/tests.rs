@@ -15,12 +15,15 @@ pub(super) mod drivers {
             json!({"id":"claude","available":true,"models":[],"capabilities":["effort"]}),
         ]
     }
-    pub fn run(
+    pub fn run_in_roots(
         input: Value,
         controls: mpsc::Receiver<Value>,
         mut emit: impl FnMut(Value) + Send,
+        _roots: &[PathBuf],
     ) -> Result<(), String> {
-        emit(json!({"kind":"native_id","text":"private-native-id"}));
+        if input["text"] != "ephemeral" {
+            emit(json!({"kind":"native_id","text":"private-native-id"}));
+        }
         if input["text"] == "resume" && input["native_id"] != "private-native-id" {
             return Err("missing resume".into());
         }
@@ -46,12 +49,15 @@ pub(super) mod drivers {
                     ("tool", "excluded"),
                     ("delta", "two"),
                 ] {
-                    emit(json!({"kind":kind,"text":text}));
+                    emit(json!({"kind":kind,"text":text,"data":{"item_id":"a"}}));
                 }
             }
             _ => {}
         }
-        if input["text"] == "ask" || input["text"] == "restart fixture" {
+        if matches!(
+            input["text"].as_str(),
+            Some("ask" | "restart fixture" | "ephemeral")
+        ) {
             emit(
                 json!({"kind":"approval","text":"approve?","data":{"decision_id":"d","choices":["yes","no"]}}),
             );
@@ -418,14 +424,14 @@ fn recovery_never_resends_and_paging_resets() {
 #[test]
 fn views_release_independently_and_delete_tombstones_retries() {
     let dir = Project::new();
-    let e = Engine::new(Storage::memory());
+    let mut e = Engine::new(Storage::memory());
     let req = mutation(json!({"op":"start","provider":"fake","pane":1,"text":"view"}));
     let reply = e
         .request(req.clone(), Some((1, dir.0.clone())), 1, true)
         .unwrap();
     let id = &reply["thread"]["id"];
     wait(&e, id, "completed");
-    let page = |n, client| {
+    let page = |e: &Engine, n, client| {
         e.request(
             json!({"op":"page","thread_id":id,
         "subscription_id":format!("00000000-0000-4000-8000-{n:012x}")}),
@@ -435,9 +441,9 @@ fn views_release_independently_and_delete_tombstones_retries() {
         )
     };
     for n in 0..MAX_VIEWS {
-        page(n, 1).unwrap();
+        page(&e, n, 1).unwrap();
     }
-    assert!(page(MAX_VIEWS, 2).is_err());
+    assert!(page(&e, MAX_VIEWS, 2).is_err());
     for _ in 0..2 {
         e.request(
             json!({"op":"unsubscribe","subscription_id":"00000000-0000-4000-8000-000000000000"}),
@@ -447,10 +453,18 @@ fn views_release_independently_and_delete_tombstones_retries() {
         )
         .unwrap();
     }
-    page(0, 2).unwrap();
-    assert!(page(1, 2).is_err());
+    page(&e, 0, 2).unwrap();
+    assert!(page(&e, 1, 2).is_err());
+    // Keep the actor running while its lifecycle sender has no spare capacity.
+    let (full, _control) = bounded(1);
+    full.send(Message::Shutdown).unwrap();
+    let lifecycle = std::mem::replace(&mut e.lifecycle, full);
+    for client in 3..300 {
+        e.disconnect(client);
+    }
     e.disconnect(1);
-    page(1, 2).unwrap();
+    e.lifecycle = lifecycle;
+    page(&e, 1, 2).unwrap();
     e.request(
         mutation(json!({"op":"delete","thread_id":id})),
         None,
@@ -1067,11 +1081,9 @@ fn live_pause_preserves_history_receipts_and_stop() {
     let marker = dir.0.join("managed-chat.paused");
     std::fs::create_dir(&marker).unwrap();
     for op in ["start", "submit", "commit", "delegate"] {
-        assert!(
-            call(mutation(json!({"op":op})))
-                .unwrap_err()
-                .contains("paused")
-        );
+        let error = call(mutation(json!({"op":op}))).unwrap_err();
+        assert!(error.contains("paused"));
+        assert_eq!(error.starts_with("Delegation rejected: "), op == "delegate");
     }
     start["receipt_only"] = json!(true);
     assert_eq!(call(start).unwrap(), original);
@@ -1104,7 +1116,7 @@ fn pending_survives_eviction_and_clears_on_answer_and_completion() {
         actor.output(id, json!({"kind":"tool","text":"a".repeat(10000)}));
     }
     let page = json!({"thread_id":id,"after":1});
-    let result = actor.read(&page, 2, "page").unwrap();
+    let result = actor.read(&page, 2, "page", Weak::new()).unwrap();
     assert_eq!(result["reset"], true);
     assert!(
         result["events"]
@@ -1125,10 +1137,10 @@ fn pending_survives_eviction_and_clears_on_answer_and_completion() {
     assert!(actor.request(&respond("maybe")).unwrap().is_err());
     actor.request(&respond("yes")).unwrap().unwrap();
     assert_eq!(rx.try_recv().unwrap()["decision_id"], "private");
-    assert!(actor.read(&page, 3, "page").unwrap()["pending"].is_null());
+    assert!(actor.read(&page, 3, "page", Weak::new()).unwrap()["pending"].is_null());
     actor.output(id, approval);
     actor.done(id, Ok(()));
-    assert!(actor.read(&page, 3, "page").unwrap()["pending"].is_null());
+    assert!(actor.read(&page, 3, "page", Weak::new()).unwrap()["pending"].is_null());
 }
 
 #[test]
@@ -1152,7 +1164,9 @@ fn codex_custom_answers_and_offered_choices_share_limits() {
             assert_eq!(rx.try_recv().unwrap()["op"], "interrupt");
             continue;
         }
-        let page = actor.read(&json!({"thread_id":id}), 2, "page").unwrap();
+        let page = actor
+            .read(&json!({"thread_id":id}), 2, "page", Weak::new())
+            .unwrap();
         let data = &page["pending"]["data"];
         assert_eq!(data["free_text"], true);
         let respond = |text: &str| {
@@ -1192,8 +1206,27 @@ fn closed_controls_fail_durably_without_overriding_done() {
         assert!(
             matches!(saved.replay(&req.req,true,now()),Ok(Attempt::Replay(Err(e))) if e==failure)
         );
+        if op == "respond" {
+            for journal in [&actor.journal, &saved] {
+                assert!(
+                    !journal.chats[id]
+                        .events
+                        .iter()
+                        .any(|e| e["text"] == "Response accepted")
+                );
+                assert_eq!(journal.chats[id].status, "waiting");
+            }
+            assert!(actor.live[id].pending.is_some());
+        }
         actor.done(id, Ok(()));
-        assert_eq!(actor.journal.chats[id].status, "completed");
+        assert_eq!(
+            actor.journal.chats[id].status,
+            if op == "respond" {
+                "failed"
+            } else {
+                "completed"
+            }
+        );
     }
 }
 
