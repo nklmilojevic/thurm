@@ -6,6 +6,7 @@
 //! exec drops the guard. Shutdown closes admission permanently and waits for
 //! the journal thread, including provider teardown. Disconnect only drops views.
 
+mod catalog;
 mod drivers;
 mod engine;
 mod storage;
@@ -28,6 +29,7 @@ pub(crate) struct ManagedChat {
     closed: AtomicBool,
     admission: RwLock<()>,
     initializing: Mutex<()>,
+    discovery: Mutex<()>,
     policy: Arc<Policy>,
     engine: OnceLock<Engine>,
 }
@@ -57,6 +59,7 @@ impl ManagedChat {
             closed: AtomicBool::new(false),
             admission: RwLock::new(()),
             initializing: Mutex::new(()),
+            discovery: Mutex::new(()),
             policy: Arc::new(Policy {
                 remote: AtomicBool::new(config.managed_remote),
                 ..Policy::default()
@@ -144,7 +147,12 @@ impl ManagedChat {
         } else {
             Storage::memory()
         };
-        Engine::open(storage, roots, self.policy.clone())
+        Engine::open_at(
+            storage,
+            roots,
+            self.policy.clone(),
+            state_dir.join("managed-chat.paused"),
+        )
     }
 
     pub(crate) fn request(
@@ -169,7 +177,27 @@ impl ManagedChat {
                 _ => return Err("New turns are paused by the host".into()),
             }
         }
-        let reply = engine.request(request, pane, client, local)?;
+        let reply = if request["op"] == "catalog" {
+            // The actor resolves the scope. Only this request worker waits on
+            // the provider, and simultaneous clients cannot pile up processes.
+            let _slot = self.discovery.try_lock().ok_or("catalog busy")?;
+            let scope = engine.request(request, pane, client, local)?;
+            let check_policy = || {
+                if self.closed.load(Ordering::Acquire)
+                    || self.policy.blocked.load(Ordering::Acquire)
+                    || (!local && !self.policy.remote.load(Ordering::Acquire))
+                {
+                    return Err("managed chat policy changed");
+                }
+                Ok(())
+            };
+            check_policy()?;
+            let reply = catalog::lookup(&scope, &self.roots)?;
+            check_policy()?;
+            reply
+        } else {
+            engine.request(request, pane, client, local)?
+        };
         let payload = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
         if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
             return Err("managed chat response too large, request a smaller page".into());
@@ -189,6 +217,8 @@ impl ManagedChat {
         if let Some(engine) = self.engine.get() {
             engine.shutdown();
         }
+        // Discovery owns its own process group outside the actor.
+        drop(self.discovery.lock());
     }
 }
 

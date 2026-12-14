@@ -20,10 +20,12 @@ use std::{
 #[cfg(test)]
 use tests::drivers;
 
+mod changes;
 mod checkout;
 mod handoff;
 #[cfg(test)]
 mod lifecycle;
+mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -117,11 +119,20 @@ struct Chat {
     task_id: Option<String>,
     task_result: Option<Value>,
     source_seq: Option<u64>,
+    #[serde(default)]
+    queue: queue::Queue,
+    #[serde(default)]
+    pin: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    unread: bool,
 }
 
 impl Chat {
     fn summary(&self) -> Value {
         json!({"id":self.id,"turn_id":self.turn,"title":self.title,"pane":self.pane,"provider":self.session.provider,
+            "pin":self.pin,"archived":self.archived,"unread":self.unread,"queue_count":self.queue.items.len(),
             "resumable":self.session.native_id.is_some(),
             "model":self.session.model,"cwd":self.session.cwd,"status":self.status,"seq":self.seq,
             "parent_id":self.parent_id,"task_id":self.task_id,"source_seq":self.source_seq,"isolation":self.session.isolation})
@@ -154,8 +165,13 @@ impl Chat {
 
     fn finish(&mut self, status: &str) {
         self.status(status);
+        self.queue.restore_pending();
+        if status != "completed" {
+            self.queue.pause();
+        }
         if self.task_id.is_some() && self.task_result.is_none() {
             self.task_result = Some(self.turn_result());
+            self.unread = true;
         }
         if let Some(old) = self.fallback.take()
             && status != "completed"
@@ -213,7 +229,8 @@ impl Chat {
             .filter(|e| reset || e["seq"].as_u64().unwrap() > after);
         let page: Vec<_> = events.by_ref().take(limit as usize).collect();
         Ok(
-            json!({"thread":self.summary(),"reset":reset,"more":events.next().is_some(),"events":page}),
+            json!({"thread":self.summary(),"queue":self.queue.items,"queue_revision":self.queue.revision,
+                "queue_paused":self.queue.paused,"reset":reset,"more":events.next().is_some(),"events":page}),
         )
     }
 }
@@ -229,6 +246,8 @@ struct Receipt {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Journal {
+    #[serde(skip)]
+    admission: Option<queue::Admission>,
     trusted_roots: BTreeSet<PathBuf>,
     clock: u64,
     chats: HashMap<String, Chat>,
@@ -255,6 +274,7 @@ impl Journal {
     fn recover(&mut self) -> bool {
         let mut changed = false;
         for chat in self.chats.values_mut() {
+            changed |= chat.queue.pause();
             if matches!(chat.status.as_str(), "running" | "waiting") {
                 chat.event(
                     "notice",
@@ -407,16 +427,35 @@ impl Engine {
         .unwrap()
     }
 
+    #[cfg(test)]
     pub(super) fn open(
         storage: Storage,
         roots: Vec<PathBuf>,
         policy: Arc<super::Policy>,
     ) -> Result<Self, String> {
+        Self::open_at(
+            storage,
+            roots,
+            policy,
+            thurm_config::state_dir().join("managed-chat.paused"),
+        )
+    }
+
+    pub(super) fn open_at(
+        storage: Storage,
+        roots: Vec<PathBuf>,
+        policy: Arc<super::Policy>,
+        marker: PathBuf,
+    ) -> Result<Self, String> {
         let (tx, rx) = bounded(32);
         let (lifecycle, control) = bounded(MAX_VIEWS + 1);
         let active = Arc::new(AtomicBool::new(false));
         let busy = active.clone();
-        let journal = Journal::open(storage.load()?, &roots)?;
+        let mut journal = Journal::open(storage.load()?, &roots)?;
+        journal.admission = Some(queue::Admission {
+            policy: policy.clone(),
+            marker,
+        });
         let mut actor = Actor {
             roots,
             journal,
@@ -567,6 +606,19 @@ impl Actor {
                 recv(rx) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
                 default(Duration::from_millis(100))=>Err(crossbeam_channel::RecvTimeoutError::Timeout)
             };
+            // Commit removal before the worker can deliver a queued prompt.
+            let pending = if let Ok(Message::Ready(id, _)) = &message {
+                self.journal
+                    .chats
+                    .get_mut(id)
+                    .and_then(|chat| chat.queue.pending.take())
+            } else {
+                None
+            };
+            if pending.is_some() && self.save().is_err() {
+                return;
+            }
+            let paused = pending.is_some() && self.journal.launch_paused();
             // Publish readiness under the same short lock as revocation.
             let mut retained = policy.retained.lock();
             if let Some(roots) = retained.take() {
@@ -578,7 +630,17 @@ impl Actor {
                 }
             }
             if let Ok(Message::Ready(id, ack)) = &message {
-                let _ = ack.try_send(self.live.get(id).is_some_and(|live| !live.cancelled));
+                let allowed = self.live.get(id).is_some_and(|live| !live.cancelled)
+                    && match &pending {
+                        Some(item) => !paused && self.journal.allowed(item.remote),
+                        None => true,
+                    };
+                if (ack.try_send(allowed).is_err() || !allowed)
+                    && let Some(item) = pending
+                {
+                    self.journal.chats.get_mut(id).unwrap().queue.pending = Some(item);
+                    dirty = true;
+                }
             }
             drop(retained);
             if matches!(message, Ok(Message::Shutdown)) {
@@ -640,8 +702,17 @@ impl Actor {
                 }
                 Ok(Message::Done(id, result)) => {
                     self.done(&id, result);
+                    let next = self.advance_queue(&id);
                     if self.save().is_err() {
                         return;
+                    }
+                    if let Some(job) = next
+                        && !self.launch(job)
+                    {
+                        self.done(&id, Err("cannot start worker".into()));
+                        if self.save().is_err() {
+                            return;
+                        }
                     }
                     dirty = false;
                 }
@@ -701,16 +772,20 @@ impl Actor {
         let op = req["op"].as_str().unwrap_or_default();
         match op {
             "list" => {
+                let mut chats: Vec<_> = self.journal.chats.values().collect();
+                chats.sort_by_key(|chat| (chat.archived, !chat.pin));
                 return Some(Ok(json!({
-                    "threads":self.journal.chats.values().map(Chat::summary).collect::<Vec<_>>(),
+                    "features":["queue","library","catalog","changes"],
+                    "threads":chats.into_iter().map(Chat::summary).collect::<Vec<_>>(),
                     "providers":super::drivers::for_storage(drivers::providers(),self.storage.persistent()),"persistent":self.storage.persistent()
                 })));
             }
-            "page" | "unsubscribe" | "tasks" | "result" => {
+            "catalog" => return Some(self.catalog_scope(r)),
+            "changes" | "page" | "unsubscribe" | "tasks" | "result" => {
                 return Some(self.read(req, r.client, op));
             }
             "start" | "submit" | "steer" | "respond" | "interrupt" | "delete" | "preview"
-            | "commit" | "delegate" | "cancel" => {}
+            | "commit" | "delegate" | "cancel" | "queue" | "organize" => {}
             _ => return Some(Err("unknown managed operation".into())),
         }
         let (key, digest, issued) = match self.journal.replay(req, r.local, now()) {
@@ -790,6 +865,10 @@ impl Actor {
                     .clone()
                     .unwrap_or_else(|| chat.turn_result()))
             }
+            "changes" => {
+                let chat = self.journal.chat(field(req, "thread_id")?)?;
+                Ok(json!(changes::snapshot(&chat.session.cwd, &self.roots)?))
+            }
             "tasks" => {
                 let parent = self.journal.chat(field(req, "thread_id")?)?;
                 Ok(json!({"tasks":self.journal.chats.values()
@@ -847,6 +926,15 @@ impl Actor {
         };
         let id = chat.id.clone();
         out.scope = id.clone();
+        if matches!(op, "queue" | "organize") {
+            if op == "organize" {
+                self.journal.chats.get_mut(&id).unwrap().organize(req)?;
+            } else {
+                self.update_queue(r, &id, effect)?;
+            }
+            out.reply = Ok(json!({"thread":self.journal.chats[&id].summary()}));
+            return Ok(());
+        }
         if op == "preview" {
             let (preview, reply) = self.preview(r, chat)?;
             out.preview = Some(preview);
@@ -887,6 +975,7 @@ impl Actor {
         let chat = self.journal.chats.get_mut(&id).unwrap();
         let msg = match op {
             "interrupt" | "cancel" => {
+                chat.queue.pause();
                 chat.event("notice", "Stop requested", Value::Null);
                 json!({"op":"interrupt"})
             }
@@ -961,6 +1050,28 @@ impl Actor {
         Ok((preview, text.into()))
     }
 
+    fn catalog_scope(&self, r: &Request) -> Reply {
+        let req = &r.req;
+        let provider = field(req, "provider")?;
+        self.launch_provider(provider)?;
+        let cwd = match (req.get("pane"), req.get("thread_id")) {
+            (Some(id), None) => {
+                let (pane, path) = r.pane.as_ref().ok_or("missing verified pane")?;
+                if id.as_u64() != Some(*pane) {
+                    return Err("pane mismatch".into());
+                }
+                checkout::trusted(path, &self.roots)?
+            }
+            (None, Some(_)) => {
+                let chat = self.journal.chat(field(req, "thread_id")?)?;
+                checkout::verify(&chat.session.cwd, &self.roots)?;
+                chat.session.cwd.clone()
+            }
+            _ => return Err("catalog requires one pane or thread".into()),
+        };
+        Ok(json!({"provider":provider,"cwd":cwd}))
+    }
+
     fn launch_provider(&self, name: &str) -> Reply {
         let p = provider(name)?;
         #[cfg(test)]
@@ -989,7 +1100,7 @@ impl Actor {
                 let text = prompt(req)?;
                 (session, *pane, text.to_owned(), text)
             }
-            "submit" => {
+            "submit" | "queue" => {
                 let chat = self.journal.chat(field(req, "thread_id")?)?;
                 if req.get("expected_turn_id").is_some()
                     && field(req, "expected_turn_id")? != chat.turn
@@ -1048,6 +1159,9 @@ impl Actor {
             if chat.task_id.is_some() && chat.task_result.is_none() {
                 chat.task_result = Some(chat.turn_result());
             }
+            if op != "queue" {
+                chat.queue.pause();
+            }
             if op == "commit" {
                 chat.fallback = Some(std::mem::replace(&mut chat.session, session));
             }
@@ -1099,6 +1213,10 @@ impl Actor {
                 task_id,
                 task_result: None,
                 source_seq: source.as_ref().map(|s| s.1),
+                queue: queue::Queue::default(),
+                pin: false,
+                archived: false,
+                unread: false,
             })
         };
         chat.event("user", &text, Value::Null);
@@ -1183,6 +1301,14 @@ impl Actor {
         };
         if kind == "native_id" {
             if !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control) {
+                if chat
+                    .session
+                    .native_id
+                    .as_deref()
+                    .is_some_and(|old| old != text)
+                {
+                    chat.queue.pause();
+                }
                 chat.session.native_id = Some(text.into());
             }
             return;

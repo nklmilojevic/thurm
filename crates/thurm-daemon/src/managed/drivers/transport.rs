@@ -66,6 +66,10 @@ impl Process {
         Ok(process)
     }
 
+    pub(super) fn limit_discovery(&mut self) {
+        self.deadline = Instant::now() + Duration::from_secs(3);
+    }
+
     pub(super) fn ready(&mut self) {
         self.deadline = Instant::now() + Duration::from_secs(3600);
     }

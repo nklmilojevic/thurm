@@ -207,7 +207,7 @@ impl Prepared {
     }
 }
 
-fn safe_config(cwd: &str) -> Result<(), String> {
+pub(super) fn safe_config(cwd: &str) -> Result<(), String> {
     let result = command(
         cwd,
         &[
@@ -225,7 +225,7 @@ fn safe_config(cwd: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn head(cwd: &str) -> Result<String, String> {
+pub(super) fn head(cwd: &str) -> Result<String, String> {
     let bytes = git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let hash = std::str::from_utf8(&bytes)
         .map_err(|_| "invalid Git revision")?
@@ -236,7 +236,7 @@ fn head(cwd: &str) -> Result<String, String> {
     Ok(hash.into())
 }
 
-fn repository(cwd: &str, roots: &[PathBuf]) -> Result<String, String> {
+pub(super) fn repository(cwd: &str, roots: &[PathBuf]) -> Result<String, String> {
     let bytes = git(
         cwd,
         &[
@@ -440,7 +440,7 @@ pub(super) fn inspect(
     Ok((head, state, notes))
 }
 
-fn git(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn git(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let (code, bytes) = command(cwd, args)?;
     if code != 0 {
         return Err("Git operation failed".into());
@@ -484,6 +484,8 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     .stderr(Stdio::null());
     let limit = if args.first() == Some(&"ls-files") {
         8 * 1024 * 1024
+    } else if args.first() == Some(&"diff") {
+        512 * 1024
     } else {
         64 * 1024
     };
@@ -705,6 +707,121 @@ mod tests {
             },
         );
         request
+    }
+
+    #[test]
+    fn review_delivers_only_selected_messages_and_patches() {
+        let repo = Repo::new();
+        fs::write(repo.0.join("tracked"), "chosen edit").unwrap();
+        fs::write(repo.0.join("other file"), "other edit").unwrap();
+        repo.git(&["add", "other file"]);
+        fs::write(repo.0.join("untracked"), "private").unwrap();
+        let (mut actor, mut request, key) = fixture(&repo);
+        let chat = actor.journal.chats.get_mut(&key).unwrap();
+        chat.event("user", "excluded message", Value::Null);
+        chat.event("delta", "include", json!({"item_id":"one"}));
+        let seq = chat.seq;
+        chat.event("delta", " this", json!({"item_id":"one"}));
+        chat.event("delta", "excluded item", json!({"item_id":"two"}));
+        request.req["seq"] = json!(chat.seq);
+        request.req["op"] = json!("changes");
+        let changes = actor.request(&request).unwrap().unwrap();
+        assert_eq!(changes["truncated"], false);
+        let files = changes["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "other file");
+        assert_eq!(files[1]["path"], "tracked");
+        request.req["op"] = json!("preview");
+        request.req["mode"] = json!("review");
+        request.req["selected_seqs"] = json!([seq]);
+        request.req["change_revision"] = changes["revision"].clone();
+        request.req["change_paths"] = json!(["tracked"]);
+        let commit = preview_commit(&mut actor, request);
+        let reply = actor
+            .journal
+            .receipts
+            .values()
+            .next()
+            .unwrap()
+            .reply
+            .as_ref()
+            .unwrap();
+        let text = reply["content"].as_str().unwrap().to_owned();
+        assert!(text.contains("include this") && text.contains("+chosen edit"));
+        for absent in ["other edit", "other file", "private", "excluded", "start"] {
+            assert!(!text.contains(absent), "{text}");
+        }
+        assert_eq!(actor.begin(&commit, "commit").unwrap().input["text"], text);
+    }
+
+    #[test]
+    fn detached_review_rejects_stale_or_unknown_selection() {
+        let repo = Repo::new();
+        let (mut actor, mut request, key) = fixture(&repo);
+        let path = repo.0.join("tracked");
+        fs::write(&path, "first").unwrap();
+        let changes = changes::snapshot(repo.cwd(), repo.roots()).unwrap();
+        request.req["isolation"] = json!("worktree");
+        request.req["selected_seqs"] = json!([]);
+        request.req["change_revision"] = json!(changes.revision);
+        request.req["change_paths"] = json!(["tracked"]);
+        let preview = |r: &Request| actor.preview(r, actor.journal.chat(&key).unwrap());
+        assert!(preview(&request).is_err());
+        request.req["mode"] = json!("review");
+        assert!(
+            !preview(&request).unwrap().1["content"]
+                .as_str()
+                .unwrap()
+                .contains("start")
+        );
+        request.req["selected_seqs"] = json!([999]);
+        assert!(preview(&request).is_err());
+        request.req["selected_seqs"] = json!([]);
+        request.req["change_paths"] = json!(["missing"]);
+        assert!(preview(&request).is_err());
+        request.req["change_paths"] = json!(["tracked"]);
+        fs::write(&path, "other").unwrap();
+        assert!(preview(&request).is_err());
+        fs::write(&path, "first").unwrap();
+        let commit = preview_commit(&mut actor, request);
+        assert!(actor.commit(&commit).is_ok());
+        fs::write(&path, "other").unwrap();
+        assert!(actor.commit(&commit).is_err());
+    }
+
+    #[test]
+    fn fork_selection_respects_cursor_and_empty_lists() {
+        let repo = Repo::new();
+        let (mut actor, mut request, key) = fixture(&repo);
+        let chat = actor.journal.chats.get_mut(&key).unwrap();
+        chat.event("user", "earlier", Value::Null);
+        let cursor = chat.seq;
+        chat.event("assistant", "later", Value::Null);
+        request.req["mode"] = json!("fork");
+        request.req["seq"] = json!(cursor);
+        let preview = |r: &Request| {
+            actor
+                .preview(r, actor.journal.chat(&key).unwrap())
+                .map(|(_, reply)| reply["content"].as_str().unwrap().to_owned())
+        };
+        request.req["change_paths"] = json!([]);
+        assert!(!preview(&request).unwrap().contains("earlier"));
+        request.req["selected_seqs"] = json!([cursor + 1]);
+        assert!(preview(&request).is_err());
+        request.req["selected_seqs"] = json!([cursor]);
+        let text = preview(&request).unwrap();
+        assert!(text.contains("earlier") && !text.contains("later"));
+    }
+
+    #[test]
+    fn changes_bound_output_and_refuse_filter_drivers() {
+        let repo = Repo::new();
+        let snapshot = || changes::snapshot(repo.cwd(), repo.roots());
+        let path = repo.0.join("tracked");
+        fs::write(&path, "a".repeat(600 * 1024)).unwrap();
+        assert_eq!(json!(snapshot().unwrap())["truncated"], true);
+        repo.git(&["config", "filter.custom.clean", "false"]);
+        assert!(snapshot().is_err());
     }
 
     #[test]

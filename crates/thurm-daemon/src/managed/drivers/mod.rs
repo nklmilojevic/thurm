@@ -178,6 +178,10 @@ pub(crate) fn providers() -> Vec<Value> {
     catalog(codex::write_enabled())
 }
 
+pub(super) fn write_enabled() -> bool {
+    codex::write_enabled()
+}
+
 fn catalog(write: bool) -> Vec<Value> {
     PROVIDERS
         .iter()
@@ -269,7 +273,7 @@ fn valid_model(id: &str, m: &str) -> bool {
         }
 }
 
-fn identifier(s: &str) -> bool {
+pub(super) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -280,8 +284,16 @@ fn identifier(s: &str) -> bool {
 // Resolve host paths before changing directory. In particular, a daemon
 // launched by a package manager can inherit a project-local node_modules/.bin.
 fn restrict_launch(cmd: &mut Command, cwd: &Path) -> Outcome {
+    restrict_paths(cmd, &[cwd.to_owned()])
+}
+
+fn restrict_paths(cmd: &mut Command, roots: &[PathBuf]) -> Outcome {
     let external = |path: &Path| {
-        path.canonicalize().is_ok_and(|p| !p.starts_with(cwd)) && !path.starts_with(cwd)
+        path.canonicalize().is_ok_and(|p| {
+            roots
+                .iter()
+                .all(|root| !p.starts_with(root) && !path.starts_with(root))
+        })
     };
     if !external(Path::new(cmd.get_program()))
         || cmd.get_envs().any(|(key, value)| {
@@ -314,6 +326,40 @@ fn native_directory(cmd: &mut Command, id: &str, cwd: &Path) {
     if matches!(id, "acp" | "pi") {
         cmd.current_dir(cwd).env("PWD", cwd);
     }
+}
+
+pub(super) fn discover(input: &Value, roots: &[PathBuf]) -> Result<(Value, Value), String> {
+    let id = field(input, "provider")?;
+    if !matches!(id, "codex" | "pi") {
+        return Err("provider discovery unavailable".into());
+    }
+    let cwd = Path::new(field(input, "cwd")?);
+    let mut cmd = command(id)?;
+    // A nested pane must not make a project-local executable look external.
+    restrict_paths(&mut cmd, roots)?;
+    let write = codex::write_enabled();
+    if id == "codex" {
+        codex::configure(&mut cmd, cwd, write.then(codex::managed_home).transpose()?)?;
+    } else {
+        cmd.arg("--no-session");
+    }
+    let (_tx, controls) = std::sync::mpsc::channel();
+    let mut p = Process::start(&mut cmd, controls)?;
+    p.limit_discovery();
+    if id == "codex" {
+        return codex::discover(&mut p, input, write);
+    }
+    p.send(json!({"type":"get_available_models","id":"models"}))?;
+    while let Message::Provider(v) = p.next()? {
+        if v["type"] == "session_start" {
+            continue;
+        }
+        if v["type"] == "response" && v["id"] == "models" && v["success"] == true {
+            return Ok((v, Value::Null));
+        }
+        break;
+    }
+    Err("Pi model discovery unavailable".into())
 }
 
 pub(crate) fn run(
