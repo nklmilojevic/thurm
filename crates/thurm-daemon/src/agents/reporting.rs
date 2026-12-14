@@ -83,6 +83,33 @@ impl AgentTracker {
         self.check_report_identity(birth, group)
     }
 
+    /// Snapshot the active report owner's `(pid, birth)` so callers can probe its liveness
+    /// outside `pane.state` before applying via [`Self::apply_report_owner_probe`].
+    pub fn active_report_owner_probe(&self) -> Option<(u32, u64)> {
+        self.report_owner
+            .as_ref()
+            .filter(|o| !o.released)
+            .map(|o| (o.pid, o.birth))
+    }
+
+    /// Apply an off-lock report owner liveness probe when the same owner is still installed.
+    pub fn apply_report_owner_probe(
+        &mut self,
+        probed_pid: u32,
+        probed_birth: u64,
+        live_birth: Option<u64>,
+        live_group: Option<u32>,
+    ) -> bool {
+        let matches = self
+            .report_owner
+            .as_ref()
+            .is_some_and(|o| !o.released && o.pid == probed_pid && o.birth == probed_birth);
+        if !matches {
+            return false;
+        }
+        self.check_report_identity(live_birth, live_group)
+    }
+
     fn check_report_identity(&mut self, birth: Option<u64>, group: Option<u32>) -> bool {
         let Some(owner) = self.report_owner.as_mut() else {
             return false;

@@ -30,6 +30,7 @@ mod shell;
 mod streams;
 mod tailnet;
 mod transcript;
+mod transcript_watch;
 mod transfer;
 mod upgrade;
 mod user_exec;

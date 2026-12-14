@@ -11,7 +11,7 @@ pub(super) struct PromptTicket {
 
 impl Daemon {
     pub(super) fn submit_agent_prompt(
-        &self,
+        self: &Arc<Self>,
         pane: PaneId,
         text: &str,
         timeout_ms: u64,
@@ -37,7 +37,10 @@ impl Daemon {
                 Duration::from_millis(cfg.agents.idle_after_ms),
             )
         };
-        let polled_transcript = if detect {
+
+        // Run the slower title-transcript poll BEFORE probing the foreground target so an exec
+        // during the transcript read cannot slip past process identity validation.
+        let mut polled_transcript = if detect {
             let snap = self
                 .pane(pane)
                 .and_then(|p| p.state.lock().agent.snapshot_transcript_for_poll());
@@ -48,68 +51,148 @@ impl Daemon {
         } else {
             None
         };
-        self.with_awake_pane(pane, |p, st| {
-            if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some() {
-                return Err("pane is not ready for an agent prompt".into());
-            }
-            let process = st
-                .pty
-                .foreground_pgrp()
-                .and_then(procinfo::process_info)
+
+        let mut retries = 0u8;
+        let ticket = loop {
+            let (raw_pgrp, report_owner) = {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let st = p.state.lock();
+                if st.is_hidden() {
+                    return Err(format!("no such pane: {pane}"));
+                }
+                if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some()
+                {
+                    return Err("pane is not ready for an agent prompt".into());
+                }
+                (
+                    st.pty.terminal_pgrp(),
+                    st.agent.active_report_owner_probe(),
+                )
+            };
+            let raw_pgrp = raw_pgrp.ok_or("cannot identify the foreground process")?;
+
+            // Probe proxy traversal, process identity, and report owner strictly outside
+            // `pane.state` with fresh metadata on every attempt (never reuse across retries).
+            let fg_pgrp = procinfo::behind_proxy(raw_pgrp);
+            let process = procinfo::process_info(fg_pgrp)
                 .ok_or("cannot identify the foreground process")?;
             if procinfo::is_shell(&process.name) {
                 return Err("the foreground process is a shell, not an agent".into());
             }
             let birth = procinfo::process_birth(process.pid)
                 .ok_or("cannot identify the foreground process start time")?;
-            if let Some((generation, reader)) = polled_transcript {
-                st.agent.apply_polled_transcript(generation, reader, false);
-            }
-            let tail = crate::agents::tail(&st.term.screen_text(), 20);
-            let idle = st.term.last_output.elapsed();
-            st.agent.saw_title(st.term.title());
-            let invalidated = st.agent.invalidate_dead_report_owner();
-            let changed = if detect {
-                st.agent.update_without_transcript_io(
-                    &defs,
-                    Some(&process),
-                    &tail,
-                    idle,
-                    idle_after,
+            let report_live = report_owner.map(|(pid, owner_birth)| {
+                let group = unsafe { libc::getpgid(pid as i32) };
+                (
+                    pid,
+                    owner_birth,
+                    procinfo::process_birth(pid),
+                    (group > 0).then_some(group as u32),
                 )
-            } else {
-                st.agent.update_report_foreground(Some(&process))
+            });
+
+            #[cfg(test)]
+            {
+                let hook = self.test_before_prompt_write_hook.lock().clone();
+                if let Some(h) = hook {
+                    h(pane);
+                }
             }
-            .is_some();
-            if invalidated || changed {
-                st.info.agent = st.agent.state().cloned();
-                st.info.title = pane_title(st, Some(&process));
-                self.broadcast_pane_info(st, false);
+
+            let polled = polled_transcript.take();
+            let attempt = self.with_awake_pane(pane, |p, st| -> Result<Option<PromptTicket>, String> {
+                if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some()
+                {
+                    return Err("pane is not ready for an agent prompt".into());
+                }
+                if st.pty.terminal_pgrp() != Some(raw_pgrp) {
+                    return Ok(None);
+                }
+                if let Some((generation, reader)) = polled {
+                    st.agent.apply_polled_transcript(generation, reader, false);
+                }
+                let tail = crate::agents::tail(&st.term.screen_text(), 20);
+                let idle = st.term.last_output.elapsed();
+                st.agent.saw_title(st.term.title());
+                let invalidated = report_live.is_some_and(|(pid, owner_birth, live_birth, live_grp)| {
+                    st.agent
+                        .apply_report_owner_probe(pid, owner_birth, live_birth, live_grp)
+                });
+                let changed = if detect {
+                    st.agent.update_without_transcript_io(
+                        &defs,
+                        Some(&process),
+                        &tail,
+                        idle,
+                        idle_after,
+                    )
+                } else {
+                    st.agent.update_report_foreground(Some(&process))
+                }
+                .is_some();
+                st.info.foreground = Some(process.clone());
+                if invalidated || changed {
+                    st.info.agent = st.agent.state().cloned();
+                    st.info.title = pane_title(st, Some(&process));
+                    self.broadcast_pane_info(st, false);
+                }
+                let agent = st.agent.state().ok_or("no agent is running in this pane")?;
+                let status = agent.status;
+                if agent.permission.is_some() || st.pty.password_mode() {
+                    return Err("the pane has an input request; answer it first".into());
+                }
+                let mut bytes = st.term.paste(text);
+                if text.contains('\n') && !bytes.starts_with(b"\x1b[200~") {
+                    return Err(
+                        "the agent must enable bracketed paste for a multiline prompt".into(),
+                    );
+                }
+                bytes.push(b'\r');
+
+                // Intentional short revalidation inside the write critical section: verify both
+                // the outer PTY foreground group (`terminal_pgrp`) and the resolved inner job
+                // behind any PTY proxy (`foreground_pgrp`), plus live `(pid, name, argv, birth)`,
+                // immediately before reserving and writing.
+                let live_matches = st.pty.terminal_pgrp() == Some(raw_pgrp)
+                    && st.pty.foreground_pgrp() == Some(fg_pgrp)
+                    && procinfo::process_info(fg_pgrp).as_ref() == Some(&process)
+                    && procinfo::process_birth(process.pid) == Some(birth);
+                if !live_matches {
+                    return Ok(None);
+                }
+
+                let token = st.agent.prompt.reserve(status)?;
+                st.agent.user_input();
+                if !p.try_write(bytes) {
+                    st.agent.prompt.reset();
+                    return Err("the pane input channel is closed".into());
+                }
+                self.state_notify.notify();
+                Ok(Some(PromptTicket {
+                    token,
+                    process,
+                    birth,
+                    deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                }))
+            })??;
+
+            if let Some(ticket) = attempt {
+                break ticket;
             }
-            let agent = st.agent.state().ok_or("no agent is running in this pane")?;
-            let status = agent.status;
-            if agent.permission.is_some() || st.pty.password_mode() {
-                return Err("the pane has an input request; answer it first".into());
+            retries += 1;
+            if retries >= 3 {
+                return Err("the foreground process changed during prompt submission".into());
             }
-            let mut bytes = st.term.paste(text);
-            if text.contains('\n') && !bytes.starts_with(b"\x1b[200~") {
-                return Err("the agent must enable bracketed paste for a multiline prompt".into());
-            }
-            bytes.push(b'\r');
-            let token = st.agent.prompt.reserve(status)?;
-            st.agent.user_input();
-            if !p.try_write(bytes) {
-                st.agent.prompt.reset();
-                return Err("the pane input channel is closed".into());
-            }
-            self.state_notify.notify();
-            Ok(PromptTicket {
-                token,
-                process,
-                birth,
-                deadline: Instant::now() + Duration::from_millis(timeout_ms),
-            })
-        })?
+        };
+
+        // Queue transcript resolution and watch sync asynchronously on `agent_stream_pool` so
+        // `PromptTicket` returns immediately without spending its wait deadline on directory walks.
+        if let Some(p) = self.pane(pane) {
+            self.schedule_prompt_transcript_discovery(&p);
+        }
+        Ok(ticket)
     }
 
     pub(super) fn wait_agent_prompt(

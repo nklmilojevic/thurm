@@ -285,6 +285,10 @@ impl Daemon {
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
+            agent_stream_dirty: AtomicBool::new(false),
+            agent_stream_deferred: AtomicBool::new(false),
+            last_agent_stream_wake_ms: AtomicU64::new(0),
+            watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -312,6 +316,7 @@ impl Daemon {
                 quarantine_gen: 0,
                 subscribers: HashMap::new(),
                 agent_subscribers: HashMap::new(),
+                pending_agent_subscribes: 0,
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
@@ -578,7 +583,7 @@ impl Daemon {
     /// [`Daemon::parse_output`], surviving a panic in the terminal code: the pane goes on with
     /// the next output instead of freezing with a dead parser thread.
     pub(super) fn parse_guarded(
-        &self,
+        self: &Arc<Self>,
         pane: &Arc<Pane>,
         bytes: &[u8],
         groups: &[(usize, Option<u32>)],
@@ -597,10 +602,81 @@ impl Daemon {
         }
     }
 
+    /// Minimum interval between PTY-output-triggered agent stream delta wakes for one pane.
+    pub(super) const AGENT_STREAM_PTY_WAKE_MS: u64 = 40;
+
+    /// Pure 40 ms coalescing decision for a PTY chunk arriving at `now_ms` after `prev_ms`.
+    pub(super) fn pty_wake_decision(prev_ms: u64, now_ms: u64) -> PtyWakeDecision {
+        if prev_ms == 0 {
+            return PtyWakeDecision::Immediate;
+        }
+        let elapsed = now_ms.saturating_sub(prev_ms);
+        if elapsed >= Self::AGENT_STREAM_PTY_WAKE_MS {
+            PtyWakeDecision::Immediate
+        } else {
+            PtyWakeDecision::DeferMs(Self::AGENT_STREAM_PTY_WAKE_MS - elapsed)
+        }
+    }
+
+    /// Coalesced PTY-output wake: fires immediately when at least 40 ms elapsed since the last
+    /// wake, or schedules one trailing wake at the end of the 40 ms window so the tail of a PTY
+    /// burst is never delayed until the 500 ms monitor tick.
+    pub(super) fn maybe_wake_agent_stream_from_pty(self: &Arc<Self>, pane: &Arc<Pane>) -> bool {
+        let now_ms = self.monotonic_ms_nonzero();
+        let mut prev = pane.last_agent_stream_wake_ms.load(Ordering::Relaxed);
+        loop {
+            match Self::pty_wake_decision(prev, now_ms) {
+                PtyWakeDecision::DeferMs(wait_ms) => {
+                    if let Some(fire_at) =
+                        Instant::now().checked_add(Duration::from_millis(wait_ms))
+                    {
+                        self.pty_wake_scheduler.schedule_trailing(pane.id, fire_at);
+                    }
+                    return false;
+                }
+                PtyWakeDecision::Immediate => {
+                    match pane.last_agent_stream_wake_ms.compare_exchange_weak(
+                        prev,
+                        now_ms,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            self.pty_wake_scheduler.cancel(pane.id);
+                            self.schedule_agent_stream_delta(pane);
+                            return true;
+                        }
+                        Err(actual) => prev = actual,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invoked by [`PtyWakeScheduler`] at the end of a coalesced 40 ms window for `pane_id`.
+    pub(super) fn on_trailing_pty_wake(self: &Arc<Self>, pane_id: PaneId) {
+        if self.shutting_down.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let has_subs = {
+            let st = pane.state.lock();
+            !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty()
+        };
+        if !has_subs {
+            return;
+        }
+        pane.last_agent_stream_wake_ms
+            .store(self.monotonic_ms_nonzero(), Ordering::Release);
+        self.schedule_agent_stream_delta(&pane);
+    }
+
     /// Feeds PTY output to the pane's terminal and forwards it to subscribers, a slice per
     /// lock so that requests for the pane are not held up by a long batch.
     /// `group` is the foreground process group when `bytes` were read.
-    pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
+    pub(super) fn parse_output(self: &Arc<Self>, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
             if pane.suspended_flag.load(Ordering::Acquire) {
                 let wake_kitty = {
@@ -612,7 +688,15 @@ impl Daemon {
                     self.wake_pane(pane);
                 }
             }
-            let (events, pending_attach, quiet, stale_seal, stale_persist, wake_kitty_after) = {
+            let (
+                events,
+                pending_attach,
+                quiet,
+                has_agent_subs,
+                stale_seal,
+                stale_persist,
+                wake_kitty_after,
+            ) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
                     st.note_activity();
@@ -637,12 +721,14 @@ impl Daemon {
                 } else {
                     None
                 };
+                let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
                 (
                     st.term.drain_events(),
                     pending_attach,
                     quiet,
+                    has_agent_subs,
                     stale_seal,
                     stale_persist,
                     wake_kitty_after,
@@ -662,6 +748,9 @@ impl Daemon {
                 pending.commit();
             }
             pane.pipe.finish_slice(slice.len());
+            if has_agent_subs {
+                self.maybe_wake_agent_stream_from_pty(pane);
+            }
             if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
@@ -1170,11 +1259,13 @@ impl Daemon {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
-        let (hold, info, closed, quarantined, restoring) = {
+        let (hold, info, closed, quarantined, restoring, unwatch_token) = {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
             st.nvim_owner = None;
+            self.pty_wake_scheduler.cancel(pane.id);
+            let unwatch_token = pane.watch_lifecycle.retire();
             let quiet = st.is_hidden();
             // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
             // pane back to clients that already dropped it or race with restore finalization.
@@ -1212,8 +1303,16 @@ impl Daemon {
                     self.broadcast_pane_info(&mut st, false);
                 }
             }
-            (st.hold, info, st.closed, st.quarantined, st.restoring)
+            (
+                st.hold,
+                info,
+                st.closed,
+                st.quarantined,
+                st.restoring,
+                unwatch_token,
+            )
         };
+        self.transcript_watcher.unwatch(pane.id, &unwatch_token);
         if quarantined {
             if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
                 self.finalize_quarantined_pane(p);
@@ -1633,5 +1732,166 @@ pub(super) fn ensure_hooks(command: Option<&[String]>) {
         Ok(true) => log::info!("installed {} hooks in {}", agent.name, path.display()),
         Ok(false) => {}
         Err(e) => log::warn!("{} hooks: {e}", agent.name),
+    }
+}
+
+/// Pure outcome of the 40 ms PTY-output coalescing window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PtyWakeDecision {
+    Immediate,
+    DeferMs(u64),
+}
+
+struct PtyWakeInner {
+    pending: HashMap<PaneId, Instant>,
+    shutdown: bool,
+}
+
+/// Bounded single-thread trailing timer for PTY bursts suppressed within the 40 ms window.
+/// Spawns lazily on the first suppressed chunk and exits cleanly on daemon shutdown.
+pub(super) struct PtyWakeScheduler {
+    inner: Mutex<PtyWakeInner>,
+    cv: parking_lot::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    on_wake: Arc<dyn Fn(PaneId) + Send + Sync>,
+}
+
+impl PtyWakeScheduler {
+    const MAX_PENDING_PANES: usize = 512;
+
+    pub(super) fn new(on_wake: Arc<dyn Fn(PaneId) + Send + Sync>) -> Self {
+        Self {
+            inner: Mutex::new(PtyWakeInner {
+                pending: HashMap::new(),
+                shutdown: false,
+            }),
+            cv: parking_lot::Condvar::new(),
+            thread: Mutex::new(None),
+            on_wake,
+        }
+    }
+
+    pub(super) fn schedule_trailing(self: &Arc<Self>, pane: PaneId, fire_at: Instant) {
+        let should_spawn = {
+            let mut inner = self.inner.lock();
+            if inner.shutdown {
+                return;
+            }
+            if let Some(existing) = inner.pending.get_mut(&pane) {
+                if fire_at < *existing {
+                    *existing = fire_at;
+                    self.cv.notify_one();
+                }
+                false
+            } else {
+                if inner.pending.len() >= Self::MAX_PENDING_PANES {
+                    return;
+                }
+                inner.pending.insert(pane, fire_at);
+                self.cv.notify_one();
+                true
+            }
+        };
+        if should_spawn {
+            self.ensure_started();
+        }
+    }
+
+    pub(super) fn cancel(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        if inner.pending.remove(&pane).is_some() {
+            self.cv.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self, pane: PaneId) -> bool {
+        self.inner.lock().pending.contains_key(&pane)
+    }
+
+    pub(super) fn shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.shutdown = true;
+            inner.pending.clear();
+            self.cv.notify_all();
+        }
+        let handle = self.thread.lock().take();
+        if let Some(h) = handle
+            && h.thread().id() != std::thread::current().id()
+        {
+            let _ = h.join();
+        }
+    }
+
+    fn ensure_started(self: &Arc<Self>) {
+        let mut guard = self.thread.lock();
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        if let Some(dead) = guard.take()
+            && dead.thread().id() != std::thread::current().id()
+        {
+            let _ = dead.join();
+        }
+        if self.inner.lock().shutdown {
+            return;
+        }
+        let sched = Arc::clone(self);
+        match std::thread::Builder::new()
+            .name("pty-wake-timer".into())
+            .spawn(move || sched.run())
+        {
+            Ok(handle) => *guard = Some(handle),
+            Err(e) => {
+                log::warn!("pty wake timer: failed to spawn thread: {e}");
+                self.inner.lock().pending.clear();
+            }
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let due: Vec<PaneId> = {
+                let mut inner = self.inner.lock();
+                loop {
+                    if inner.shutdown {
+                        return;
+                    }
+                    let next = inner.pending.values().copied().min();
+                    match next {
+                        None => {
+                            self.cv.wait(&mut inner);
+                        }
+                        Some(at) => {
+                            let now = Instant::now();
+                            if at > now {
+                                self.cv.wait_until(&mut inner, at);
+                                continue;
+                            }
+                            let mut ready = Vec::new();
+                            inner.pending.retain(|&pid, &mut deadline| {
+                                if deadline <= now {
+                                    ready.push(pid);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            break ready;
+                        }
+                    }
+                }
+            };
+            for pid in due {
+                (self.on_wake)(pid);
+            }
+        }
+    }
+}
+
+impl Drop for PtyWakeScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

@@ -3277,6 +3277,16 @@ pub struct Pane {
     pub(super) transcript_poll_queued: AtomicBool,
     /// Deduplicates background `push_agent_stream_delta` offload tasks per pane on `agent_stream_pool`.
     pub(super) agent_stream_queued: AtomicBool,
+    /// Marks that a new transcript wake arrived while a delta worker was already in flight.
+    pub(super) agent_stream_dirty: AtomicBool,
+    /// Marks that a background delta worker saw `agent_stream` locked (e.g. snapshot parse) and
+    /// handed catch-up back to the lock holder on unlock.
+    pub(super) agent_stream_deferred: AtomicBool,
+    /// Monotonic ms timestamp (1-based relative to `Daemon::started_at`, `0` = never) of the last
+    /// PTY-output agent stream wake, used for 40 ms coalescing.
+    pub(super) last_agent_stream_wake_ms: AtomicU64,
+    /// Shared per-pane coordinator for OS transcript watch revisions and permanent retirement.
+    pub(super) watch_lifecycle: Arc<crate::transcript_watch::WatchLifecycle>,
     pub(super) pty_writer: File,
     pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,
@@ -3711,6 +3721,9 @@ pub struct PaneState {
     pub subscribers: HashMap<u64, Subscriber>,
     /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent` / `Request::SubscribeAgentV2`).
     pub agent_subscribers: HashMap<u64, AgentStreamVersion>,
+    /// Number of `SubscribeAgent*` calls currently constructing a snapshot before inserting into
+    /// `agent_subscribers`, so watcher callbacks do not tear down the reserved watch mid-subscribe.
+    pub(super) pending_agent_subscribes: usize,
     pub terminal_attachment: Option<(u64, PaneSize)>,
     pub(super) attachment_owner_atomic: Arc<AtomicU64>,
     /// Per client, the size it shows the pane at (see `active_size`).
@@ -4048,6 +4061,24 @@ pub struct Daemon {
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
     pub(super) agent_stream_pool: WorkerPool,
+    /// OS-native filesystem watcher (`kqueue` / `inotify`) for active subscribed transcripts.
+    pub(super) transcript_watcher: Arc<crate::transcript_watch::TranscriptWatcher>,
+    /// Single lazily-spawned trailing timer for suppressed 40 ms PTY-output wakes.
+    pty_wake_scheduler: Arc<PtyWakeScheduler>,
+    /// Daemon start instant for lock-free monotonic millisecond timestamps.
+    pub(super) started_at: Instant,
+    #[cfg(test)]
+    pub(super) test_after_delta_sync_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_before_busy_handoff_release_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_before_agent_refresh_apply_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_prompt_discovery_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_before_prompt_write_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_home_override: Mutex<Option<PathBuf>>,
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
@@ -4148,6 +4179,13 @@ pub struct Daemon {
     /// Bounded per-pane live peer presence (`CAP_PRESENCE`).
     presence: Mutex<share::PresenceRegistry>,
 }
+
+#[cfg(test)]
+type TestPaneHook = Mutex<Option<Arc<dyn Fn(PaneId) + Send + Sync>>>;
+
+#[cfg(test)]
+use panes::PtyWakeDecision;
+use panes::PtyWakeScheduler;
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -4477,6 +4515,23 @@ impl Daemon {
         let policy_audit_max = config.agents.policy.audit_max_entries;
         let ai = ai::Model::new();
         ai.configure(config.ai.clone());
+        let watcher_daemon: Arc<std::sync::OnceLock<std::sync::Weak<Daemon>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let watcher_ref = Arc::clone(&watcher_daemon);
+        let transcript_watcher = Arc::new(crate::transcript_watch::TranscriptWatcher::new(
+            crate::transcript_watch::DEFAULT_MAX_WATCH_FDS,
+            Arc::new(move |pane_id| {
+                if let Some(d) = watcher_ref.get().and_then(std::sync::Weak::upgrade) {
+                    d.on_transcript_watch_event(pane_id);
+                }
+            }),
+        ));
+        let pty_wake_ref = Arc::clone(&watcher_daemon);
+        let pty_wake_scheduler = Arc::new(PtyWakeScheduler::new(Arc::new(move |pane_id| {
+            if let Some(d) = pty_wake_ref.get().and_then(std::sync::Weak::upgrade) {
+                d.on_trailing_pty_wake(pane_id);
+            }
+        })));
         let daemon = Arc::new(Daemon {
             engine: RwLock::new(EngineConfig::from_config(&config, true)),
             dark: AtomicBool::new(true),
@@ -4527,6 +4582,21 @@ impl Daemon {
             ),
             hook_pool: WorkerPool::new("hook", 16, 48),
             agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
+            transcript_watcher,
+            pty_wake_scheduler,
+            started_at: Instant::now(),
+            #[cfg(test)]
+            test_after_delta_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_busy_handoff_release_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_agent_refresh_apply_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_prompt_discovery_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_prompt_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_home_override: Mutex::new(None),
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
@@ -4589,10 +4659,16 @@ impl Daemon {
             shares: share::ShareRegistry::default(),
             presence: Mutex::new(share::PresenceRegistry::default()),
         });
+        let _ = watcher_daemon.set(Arc::downgrade(&daemon));
         daemon.wireguard.bind_daemon(&daemon);
         daemon.iroh.bind_daemon(&daemon);
         daemon.ext_config_applied();
         daemon
+    }
+
+    pub(super) fn monotonic_ms_nonzero(&self) -> u64 {
+        let elapsed = self.started_at.elapsed().as_millis().min((u64::MAX - 1) as u128) as u64;
+        elapsed + 1
     }
 
     pub fn pane(&self, id: PaneId) -> Option<Arc<Pane>> {
@@ -4608,6 +4684,8 @@ impl Daemon {
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.pty_wake_scheduler.shutdown();
+        self.transcript_watcher.shutdown();
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
@@ -5400,11 +5478,18 @@ impl Daemon {
         self.streams.client_gone(id);
         self.evict_undo_for_connection(id);
         self.remove_share_client_state(id);
+        let mut unwatch_panes: Vec<(PaneId, crate::transcript_watch::WatchToken)> = Vec::new();
         for p in self.all_panes() {
             let mut st = p.state.lock();
             self.flush_pending_meta(&p, &mut st);
             st.subscribers.remove(&id);
-            st.agent_subscribers.remove(&id);
+            if st.agent_subscribers.remove(&id).is_some()
+                && st.agent_subscribers.is_empty()
+                && st.pending_agent_subscribes == 0
+            {
+                self.pty_wake_scheduler.cancel(p.id);
+                unwatch_panes.push((p.id, p.watch_lifecycle.deactivate()));
+            }
             if st.pending_osc52_read == Some(id) {
                 st.pending_osc52_read = None;
                 st.term.clear_clipboard_load();
@@ -5414,6 +5499,9 @@ impl Daemon {
             }
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);
+        }
+        for (pane_id, token) in unwatch_panes {
+            self.transcript_watcher.unwatch(pane_id, &token);
         }
         *self.last_activity.lock() = Instant::now();
         self.state_notify.notify();
