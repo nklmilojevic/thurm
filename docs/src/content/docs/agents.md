@@ -132,6 +132,9 @@ thurm agent audit --clear
 
 ## Agent chat
 
+For daemon-hosted conversations, see the [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
+It covers supported providers, remote access, handoffs and delegated tasks.
+
 **View › Show Agent Chat** (⌘⇧M) shows or hides a native view of the structured
 transcript, for panes that run a supported coding agent. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
