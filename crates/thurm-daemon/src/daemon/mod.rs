@@ -1246,6 +1246,7 @@ pub struct Client {
     /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
     /// ([`thurm_proto::CAP_AGENT_STREAM`]).
     pub agent_stream: AtomicBool,
+    managed_chat: AtomicBool,
     /// Accepts sequence-numbered delta attach replays ([`thurm_proto::CAP_DELTA_ATTACH`]).
     pub delta_attach: AtomicBool,
     /// A UI that carries out the newer UI commands ([`thurm_proto::CAP_UI_LAYOUT`]).
@@ -1399,6 +1400,7 @@ impl Client {
             pending_prompt: AtomicBool::new(false),
             agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
+            managed_chat: AtomicBool::new(false),
             delta_attach: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
             agent_wall: AtomicBool::new(false),
@@ -2491,6 +2493,7 @@ fn classify_outbound(
                     resp,
                     Response::GitDiff(_)
                         | Response::GitCommits(_)
+                        | Response::AgentHistory { .. }
                         | Response::AgentStream(_)
                         | Response::AgentStreamV2(_)
                         | Response::ResumeRecords(_)
@@ -2862,7 +2865,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     })
                     .sum::<usize>()
                     .max(256),
-                Response::AgentStream(s) => agent_items_weight(&s.items),
+                Response::AgentHistory { snapshot: s, .. } | Response::AgentStream(s) => agent_items_weight(&s.items),
                 Response::AgentStreamV2(s) => agent_items_v2_weight(&s.items),
                 Response::AgentMediaChunk(c) => 64usize
                     .saturating_add(c.mime.len())
@@ -2921,6 +2924,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::ShareSession(s) => 96usize
                     .saturating_add(s.share_id.as_ref().map_or(0, String::len))
                     .max(256),
+                Response::ManagedChat { payload } => payload.len().saturating_add(128),
                 Response::IrohStatus(s) => iroh_status_weight(s),
                 Response::IrohRevokeOutcome(o) => {
                     let ids: usize = o
@@ -4042,6 +4046,7 @@ pub struct Daemon {
     pub(super) ai: ai::Model,
     pub(super) ai_tx: Sender<AiJob>,
     pub(super) request_pool: WorkerPool,
+    managed_pool: WorkerPool,
     pub(super) wait_pool: WorkerPool,
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
@@ -4080,6 +4085,7 @@ pub struct Daemon {
     pub(super) readers: ReaderGate,
     pub socket: PathBuf,
     pub(super) state_dir: PathBuf,
+    managed_chat: crate::managed::ManagedChat,
     pub(super) integration_dir: Option<PathBuf>,
     pub(super) session_dirty: AtomicBool,
     /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
@@ -4151,6 +4157,7 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.notify_shutdown();
         self.plugins.notify_stop();
+        self.managed_pool.shutdown();
         self.request_pool.shutdown();
         self.wait_pool.shutdown();
         self.clipboard_pool.shutdown();
@@ -4480,6 +4487,7 @@ impl Daemon {
             dark: AtomicBool::new(true),
             agent_defs: RwLock::new(config.agent_defs()),
             program_defs: RwLock::new(config.program_defs()),
+            managed_chat: crate::managed::ManagedChat::new(&config.agents),
             config: RwLock::new(config),
             panes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
@@ -4516,6 +4524,7 @@ impl Daemon {
             ai,
             ai_tx: ai_channel.0,
             request_pool: WorkerPool::new("request", 32, 96),
+            managed_pool: WorkerPool::new("managed-chat", 1, 8),
             wait_pool: WorkerPool::with_idle_timeout("wait", 64, 0, Some(Duration::from_secs(5))),
             clipboard_pool: WorkerPool::with_idle_timeout(
                 "clipboard",
@@ -4603,9 +4612,14 @@ impl Daemon {
         v
     }
 
+    pub(crate) fn managed_chat_for_upgrade(&self) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+        self.managed_chat.for_upgrade()
+    }
+
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.managed_chat.shutdown();
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
@@ -5392,6 +5406,7 @@ impl Daemon {
         self.focus.lock().client_gone(id);
         self.cancel_pending_layouts_for(id);
         self.cancel_pending_clips_for(id);
+        self.managed_chat.disconnect(id);
         self.transfers.client_gone(id);
         self.ext_client_gone(id);
         self.plugins_owner_gone(id);
@@ -5589,7 +5604,11 @@ impl Daemon {
         let iroh_cfg = cfg.iroh_listen.clone();
         {
             let _guard = self.listener_config_lock.lock();
-            *self.config.write() = cfg;
+            {
+                let mut config = self.config.write();
+                self.managed_chat.apply_config(&cfg.agents);
+                *config = cfg;
+            }
             if self.handing_over.load(Ordering::SeqCst) {
                 self.listener_reload_deferred.store(true, Ordering::SeqCst);
                 // Re-check after publishing `self.config` and `listener_reload_deferred` so an

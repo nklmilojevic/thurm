@@ -1,0 +1,67 @@
+# Managed chat
+
+Use managed chat when you want to follow a conversation on another device, answer an agent's question there or hand the next turn to a different agent. The daemon runs the provider on the host. Terminal agents keep their existing transcript and input controls.
+
+## Enable a host
+
+Choose a project you trust, including its subdirectories and agent configuration. Install the provider on the daemon host, sign in there and edit the existing `[agents]` section in `config.toml`. Use the project's absolute physical path from `pwd -P`.
+
+```toml
+[agents]
+managed_roots = ["/path/to/project"]
+managed_remote = false
+managed_persist = false
+```
+
+**Save your work before a full restart.** Restarting stops running pane processes. See [daemon controls](https://docs.thurm.rs/sessions/#daemon-controls). Restart the daemon and run `thurm chat list`. An empty root list disables the feature. The first managed request checks every root. If a directory is missing, restore it and try again. If you change the configured paths, restart after saving your work. Availability checks local installation. Login, SDK compatibility and model access can still fail at launch.
+
+Set `managed_remote = true` only if you trust the authorized devices with **all managed conversations, project access and provider decisions** on this daemon. This includes previous history. A pane share doesn't grant access. An older daemon or client can still use terminal chat. The managed protocol uses the existing connection and has no separate push channel.
+
+On Mac, use the pane's chat button or Shift-Command-M. This release provides Mac and CLI controls. Mobile access requires a separate app build supporting `managed-chat-v2` and remote access enabled on the host. Pick a provider and optionally enter a model ID. A blank model uses the provider default. The daemon checks the source pane's directory when starting a thread. A follow-up uses the thread's directory even if the shell has moved.
+
+## Provider setup
+
+Set environment variables on the daemon before launch. Use trusted executables outside the project. Each provider runs under the host account. Project roots limit the initial directory. Provider permissions and sandboxing determine access to files and tools. The terminal permission rules under `[agents.policy]` do not govern managed approvals. Review each request in managed chat.
+
+| Provider | Host requirements and behavior |
+| --- | --- |
+| Codex | App Server, tested with CLI 0.177.4. Starts read-only. For sandboxed workspace edits and commands set `THURM_MANAGED_CODEX_WRITE=1` and configure a dedicated Codex home as described below. In-sandbox actions can run without individual prompts. Review escalation requests carefully. Supports steering, plan mode, effort, images and questions. |
+| Claude | Node 22 or later, Claude CLI 2.1.346 and `@anthropic-ai/claude-agent-sdk@0.3.346`. Requests approval for Read, Edit and Write. |
+| OpenCode | Node 22 or later, CLI 1.19.6 and `@opencode-ai/sdk@1.19.6`. Chat only over an authenticated loopback server. Set the provider API key in the daemon environment. This profile does not load interactive logins, project configuration or plugins. Tools and language servers are disabled. Avoid checkout paths with percent escapes. Model IDs use `provider/model`. Displays the final response. |
+| Pi | RPC, tested with 1.10.0. Chat and steering with tools and extensions disabled. |
+| ACP | Set `THURM_ACP_COMMAND` to a JSON array such as `["/opt/bin/agent","acp"]`. Use an agent configured to request permission before tools and disable automatic project hooks. The agent enforces its own policy. Resume requires loadSession support. With persistence off, set `THURM_MANAGED_ACP_EPHEMERAL=1` only when you have verified the agent keeps no local transcripts. |
+
+For Codex writing, point `THURM_MANAGED_CODEX_HOME` to a private, separately authenticated absolute Codex home outside all workspaces. Keep it separate from interactive configuration. Reusable allow rules could bypass individual decisions, so keep the rules directories empty in that home and in system and managed profiles. Keep policy unchanged during turns.
+
+For Claude and OpenCode install the SDK separately and set `THURM_MANAGED_NODE_MODULES` to the absolute host node_modules directory. Model names, skill references and slash commands depend on provider support. A reference in a prompt does not upload a file. Only attach images to a provider offering that control.
+
+## Transfer a turn or delegate work
+
+Choose **Continue** to switch sessions in the current thread, **Review** for a separate review, **Fork** to branch at a selected event or **Delegate** to send only the task instructions. Read the outgoing text and omissions before committing. Filters can miss credentials in prose. Historical messages may contain misleading instructions. A transfer starts a fresh session and excludes raw tool state and attachments.
+
+A shared checkout exposes local changes and untracked files. Avoid simultaneous edits. New worktree and `--isolation worktree` require a local client. Remote clients can only choose Shared. A detached worktree starts at the source checkout’s current `HEAD` shown in the preview and excludes uncommitted files. Forking at an earlier event changes only the transferred history. It does not rewind files. Keep the checkout path from the preview. Review changes there before integrating them. Cancellation and thread deletion preserve populated worktrees.
+
+```sh
+thurm chat start --pane 42 --provider codex 'Review the parser'
+thurm chat page THREAD
+thurm chat preview THREAD --seq 12 --mode delegate --provider codex --isolation worktree 'Check boundary cases'
+thurm chat commit PREVIEW_ID
+thurm chat tasks THREAD
+thurm chat result TASK_ID
+```
+
+Substitute the actual pane, thread, latest sequence and returned IDs. Use `-` to read sensitive instructions or answers from stdin. For scoped delegation use `thurm mcp --pane 42 --delegate-from THREAD --delegate-provider pi`. Only Pi with tools disabled currently offers `scoped_delegate`. Other providers may expose tools beyond the task's checkout. Use an explicit managed preview for those. Each MCP session can access only the tasks it created. Supply a unique `request_id` and approved `text` to `task_delegate`. Reuse both unchanged in the same session to recover a lost reply. Supply the original `turn_id` as well as `task_id` to cancel. See `thurm skill show` for retries and cancellation.
+
+## Recovery and rollback
+
+Closing a view stops polling. Use Stop to interrupt work. The first accepted decision wins. After a connection loss, inspect the transcript before retrying. If the daemon still holds the receipt, choose **Check receipt** on Mac or repeat the identical CLI command and input with the `--retry UUID@MILLIS` token printed on transport failure. Retry only looks up a saved result. It never starts a new turn. The window is 15 minutes from the original request. Restarting without persistence loses receipts. Check the provider and checkout for prior effects before sending anything again after a restart. Thurm does not automatically resend interrupted turns.
+
+By default daemon history is in memory. In this mode Codex, Claude, Pi and OpenCode cannot resume a native session. Use Continue to review and send context to a fresh session. ACP retention and resume depend on the configured agent.
+
+Set `managed_persist = true` to enable the encrypted Thurm journal **and provider-native histories that may be plaintext**. For Codex and Pi you must also set `THURM_MANAGED_PROVIDER_HISTORY=1` to permit native session storage and resume. OpenCode uses separate data under `$XDG_DATA_HOME/thurm/managed/opencode` (by default `~/.local/share/thurm/managed/opencode`). Protect provider data and backups separately. Provider-side retention, logs and caches are independent of this switch. The Thurm journal expires on load after 30 days without a save. Missing keys or invalid ciphertext block access. The set of trusted roots is bound to the journal. Before changing it, stop the daemon and archive the managed-chat directory in its state directory or restore the original settings. Restoring this encrypted archive requires the original keyring key, daemon state path and same set of project roots. Provider-native histories have separate retention. Deleting a thread does not delete those histories.
+
+The daemon retains up to 24 threads with up to 1,024 events or 128 KiB per thread. It permits eight active turns and stops turns after an hour. Delete linked children first when making room. To pause new turns without restarting, create an empty directory named `managed-chat.paused` inside the daemon’s [state directory](https://docs.thurm.rs/sessions/#saved-state). Previously admitted turns can still run. History, receipt checks and Stop remain available. Remove the empty directory to resume admission.
+
+To start paused after a restart, save your work and restart the daemon with `THURM_MANAGED_PAUSED=1`. Only persisted history survives that restart. Clear the root list and restart to disable managed chat entirely. An in-place upgrade can defer while turns are active or in-memory history would be lost.
+
+For an offline integration check, build the debug binaries with `cargo build --locked -p thurm-cli -p thurm-daemon` and run `python3 scripts/test-managed-chat.py`. The script uses a disposable daemon and scripted ACP peer.

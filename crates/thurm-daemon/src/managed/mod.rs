@@ -1,0 +1,202 @@
+//! One host-owned journal, shared by the authenticated clients of this daemon.
+//!
+//! Admission is shared for requests. An upgrade takes exclusive admission and
+//! asks the actor to flush, deferring if a worker still owns a checkout or
+//! provider, or an in-memory journal would be lost. Returning from an aborted
+//! exec drops the guard. Shutdown closes admission permanently and waits for
+//! the journal thread, including provider teardown. Disconnect only drops views.
+
+mod drivers;
+mod engine;
+mod storage;
+
+use engine::Engine;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use storage::Storage;
+use thurm_config::AgentsConfig;
+
+pub(crate) struct ManagedChat {
+    roots: Vec<PathBuf>,
+    persistent: bool,
+    remote: bool,
+    closed: AtomicBool,
+    admission: RwLock<()>,
+    initializing: Mutex<()>,
+    policy: Arc<Policy>,
+    engine: OnceLock<Engine>,
+}
+
+// A short revoke/restore between actor polls must still cancel existing
+// turns. Retain only roots continuously trusted since the last poll.
+#[derive(Default)]
+struct Policy {
+    blocked: AtomicBool,
+    remote: AtomicBool,
+    retained: Mutex<Option<Vec<PathBuf>>>,
+}
+
+fn roots(config: &AgentsConfig) -> Vec<PathBuf> {
+    let mut roots = config.managed_roots.clone();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+impl ManagedChat {
+    pub(crate) fn new(config: &AgentsConfig) -> Self {
+        Self {
+            roots: roots(config),
+            persistent: config.managed_persist,
+            remote: config.managed_remote,
+            closed: AtomicBool::new(false),
+            admission: RwLock::new(()),
+            initializing: Mutex::new(()),
+            policy: Arc::new(Policy {
+                remote: AtomicBool::new(config.managed_remote),
+                ..Policy::default()
+            }),
+            engine: OnceLock::new(),
+        }
+    }
+
+    // Fail closed on revocation. Granting access or changing the storage policy
+    // takes a daemon restart so a live journal never silently changes its scope.
+    pub(crate) fn enabled(&self, config: &AgentsConfig, local: bool) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && !self.roots.is_empty()
+            && self.roots == roots(config)
+            && self.persistent == config.managed_persist
+            && (local || (self.remote && config.managed_remote))
+    }
+
+    // Called under the config publication lock. Never wait on storage or
+    // provider I/O here. The actor checks revocations before granting Ready.
+    pub(crate) fn apply_config(&self, config: &AgentsConfig) {
+        self.policy
+            .remote
+            .store(self.remote && config.managed_remote, Ordering::Release);
+        let current = roots(config);
+        let changed = self.roots != current;
+        self.policy.blocked.store(
+            changed || self.persistent != config.managed_persist,
+            Ordering::Release,
+        );
+        if changed {
+            self.policy
+                .retained
+                .lock()
+                .get_or_insert_with(|| self.roots.clone())
+                .retain(|root| current.binary_search(root).is_ok());
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.admission.is_locked() || self.engine.get().is_some_and(Engine::active)
+    }
+
+    pub(crate) fn for_upgrade(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        let guard = self.admission.try_write()?;
+        if self.closed.load(Ordering::Acquire)
+            || self.engine.get().is_some_and(|e| !e.can_upgrade())
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn engine(&self, open: impl FnOnce() -> Result<Engine, String>) -> Result<&Engine, String> {
+        let _guard = self.initializing.lock();
+        if self.closed.load(Ordering::Acquire) || self.policy.blocked.load(Ordering::Acquire) {
+            return Err("managed chat unavailable".into());
+        }
+        if let Some(engine) = self.engine.get() {
+            return Ok(engine);
+        }
+        let engine = open()?;
+        Ok(self.engine.get_or_init(|| engine))
+    }
+
+    fn initialize(&self, state_dir: &Path) -> Result<Engine, String> {
+        let roots = self
+            .roots
+            .iter()
+            .map(|path| {
+                if !path.is_absolute() {
+                    return Err("managed chat roots must be absolute".to_owned());
+                }
+                let root = path
+                    .canonicalize()
+                    .map_err(|_| "managed chat root unavailable")?;
+                if root.parent().is_none() || root != *path || !root.is_dir() {
+                    return Err("use a canonical project directory for managed chat".into());
+                }
+                Ok(root)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let storage = if self.persistent {
+            Storage::open(state_dir)?
+        } else {
+            Storage::memory()
+        };
+        Engine::open(storage, roots, self.policy.clone())
+    }
+
+    pub(crate) fn request(
+        &self,
+        state_dir: &Path,
+        request: serde_json::Value,
+        pane: Option<(u64, PathBuf)>,
+        client: u64,
+        local: bool,
+    ) -> Result<String, String> {
+        let _guard = self.admission.try_read().ok_or("managed chat upgrading")?;
+        let engine = self.engine(|| self.initialize(state_dir))?;
+        // A local operator can stop admitting new work without restarting
+        // the daemon and losing an in-memory journal or interrupting turns.
+        if matches!(
+            request["op"].as_str(),
+            Some("start" | "submit" | "commit" | "delegate")
+        ) && request["receipt_only"] != true
+        {
+            match state_dir.join("managed-chat.paused").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("New turns are paused by the host".into()),
+            }
+        }
+        let reply = engine.request(request, pane, client, local)?;
+        let payload = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
+        if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+            return Err("managed chat response too large, request a smaller page".into());
+        }
+        Ok(payload)
+    }
+
+    pub(crate) fn disconnect(&self, client: u64) {
+        if let Some(engine) = self.engine.get() {
+            engine.disconnect(client);
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _guard = self.initializing.lock();
+        if let Some(engine) = self.engine.get() {
+            engine.shutdown();
+        }
+    }
+}
+
+#[test]
+fn real_drivers_reject_unknown_provider_before_launch() {
+    let providers = drivers::providers();
+    assert!(providers.iter().any(|p| p["id"] == "codex"));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let input = serde_json::json!({"provider":"unknown", "cwd":"/", "text":"hello"});
+    assert!(drivers::run(input, rx, |_| panic!("unexpected provider event")).is_err());
+}

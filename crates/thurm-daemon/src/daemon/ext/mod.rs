@@ -335,6 +335,7 @@ impl Daemon {
                     req,
                     Request::Hello { .. }
                         | Request::Ext { .. }
+                        | Request::ManagedChat { .. }
                         | Request::GetPolicyAudit(_)
                         | Request::ClearPolicyAudit
                         | Request::ExportReplay { .. }

@@ -140,6 +140,7 @@ fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
         Request::WriteTempFile { .. }
         | Request::GitDiff { .. }
         | Request::GitDiffScoped { .. }
+        | Request::AgentHistory { .. }
         | Request::AgentStreamPage { .. }
         | Request::AgentStreamPageV2 { .. }
         | Request::ReadAgentMedia { .. }
@@ -161,6 +162,7 @@ fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
         | Request::GitDiffScoped { .. }
         | Request::SubscribeAgent { .. }
         | Request::SubscribeAgentV2 { .. }
+        | Request::AgentHistory { .. }
         | Request::AgentStreamPage { .. }
         | Request::AgentStreamPageV2 { .. }
         | Request::ReadAgentMedia { .. }

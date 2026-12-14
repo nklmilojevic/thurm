@@ -51,6 +51,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_envelopes_keep_json_payloads_in_postcard_strings() {
+        let payload = r#"{"op":"list"}"#.to_owned();
+        let json = serde_json::json!({"ManagedChat":{"payload":payload}});
+        let req = crate::Request::ManagedChat { payload: payload.clone() };
+        let res = crate::Response::ManagedChat { payload };
+        let request = postcard::to_allocvec(&req).unwrap();
+        let response = postcard::to_allocvec(&res).unwrap();
+        assert!(request.starts_with(&postcard::to_allocvec(&137u32).unwrap()));
+        assert!(response.starts_with(&postcard::to_allocvec(&56u32).unwrap()));
+        let request: crate::Request = postcard::from_bytes(&request).unwrap();
+        let response: crate::Response = postcard::from_bytes(&response).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), json);
+        assert_eq!(serde_json::to_value(response).unwrap(), json);
+    }
+
+    #[test]
     fn chat_identity_and_cursor_round_trip() {
         let state = (
             ThreadId("thread".into()),

@@ -313,6 +313,12 @@ pub fn perform(
             return;
         }
     };
+    // A successful exec skips destructors and cannot transfer a provider
+    // process or a memory-only journal. Hold admission closed until exec or abort.
+    let Some(_managed) = daemon.managed_chat_for_upgrade() else {
+        log::warn!("upgrade deferred by managed chat");
+        return;
+    };
     // Stop reading the PTYs and parse what was read: the terminals are then serialized with
     // nothing lost, and the output that follows stays in the kernel for the new image. Readers
     // resume and any listener reload deferred during handoff is replayed if we return (the
