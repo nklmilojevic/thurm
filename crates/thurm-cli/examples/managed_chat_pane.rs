@@ -14,7 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |_| {},
         || {},
     )?;
-    assert!(client.has_capability("managed-chat-v2"));
+    // Advertising mobile capabilities alone must not authorize this fixture.
+    // The subsequent requests come from the trusted CLI binary.
+    assert!(!client.has_capability("managed-chat-v2"));
     let Response::PaneCreated { pane } = client.request(Request::CreatePane(CreatePane {
         cwd: Some(
             std::path::Path::new(&root)
