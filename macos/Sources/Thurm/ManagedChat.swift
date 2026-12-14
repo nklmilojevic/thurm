@@ -358,9 +358,9 @@ final class ManagedChat {
     }
 
     // A temporary fallback must never overwrite a deliberate choice.
-    private func restoreProvider() {
-        guard thread == nil, let catalog, !busy, !canRetry, imageImport == nil,
-              providerId.isEmpty || (draft == ManagedDraft() && model.isEmpty) else { return }
+    func restoreProvider() {
+        guard let catalog, !busy, !canRetry, imageImport == nil,
+              providerId.isEmpty || (thread == nil && draft == ManagedDraft() && model.isEmpty) else { return }
         let preferred = defaults.string(forKey: providerKey)
         providerId = catalog.providers.first { $0.available && $0.id == preferred }?.id
             ?? catalog.providers.first(where: \.available)?.id ?? ""
@@ -416,6 +416,7 @@ final class ManagedChat {
         }
         imageImport = nil
         thread = next
+        if next == nil && providerId.isEmpty { restoreProvider() }
         preview = nil
         result = nil
         discardError()

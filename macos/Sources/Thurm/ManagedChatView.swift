@@ -86,7 +86,10 @@ struct ManagedChatView: View {
         .padding(12)
         .background(.background)
         .task(id: chat.visible ? chat.refresh : nil) { await chat.poll() }
-        .onAppear { composing = viewModel.pane == SessionManager.shared.tab(for: chat.pane)?.content.focusedPane }
+        .onAppear {
+            chat.restoreProvider()
+            composing = viewModel.pane == SessionManager.shared.tab(for: chat.pane)?.content.focusedPane
+        }
         .onChange(of: composing) { if composing { onFocusPane() } }
         .onChange(of: searching) { if searching { onFocusPane() } }
         .onDisappear { chat.restoreQueued() }
@@ -170,15 +173,19 @@ struct ManagedChatView: View {
         handoff = ManagedTransfer(source: thread, mode: mode, seq: seq)
     }
 
+    private var destination: some View {
+        ManagedDestination(providers: chat.catalog?.providers ?? [],
+                           provider: Binding(get: { chat.providerId }, set: { chat.chooseProvider($0) }),
+                           model: $chat.model, metadata: chat.metadata)
+    }
+
     private var library: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 Text("New conversation").font(.title2.bold())
                 Text(SessionManager.shared.panes[chat.pane]?.cwd ?? "Current pane directory")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                ManagedDestination(providers: chat.catalog?.providers ?? [],
-                                   provider: Binding(get: { chat.providerId }, set: { chat.chooseProvider($0) }),
-                                   model: $chat.model, metadata: chat.metadata)
+                destination
                 ManagedLibrary(chat: chat)
             }.padding(6).disabled(chat.busy || chat.canRetry || chat.queued != nil)
         }
@@ -315,8 +322,7 @@ struct ManagedChatView: View {
                 .lineLimit(2...7).textFieldStyle(.plain).focused($composing).disabled(chat.queued != nil)
                 .popover(isPresented: $choosingModel) {
                     VStack {
-                        ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId,
-                                           model: $chat.model, metadata: chat.metadata)
+                        destination
                         Button("Done") { choosingModel = false }
                     }.padding().frame(width: 320)
                 }

@@ -348,7 +348,10 @@ final class ManagedChatTests: XCTestCase {
         first.draft.text = "Unsent"
         first.select(thread())
         second.chooseProvider("codex")
+        restored.restoreProvider()
+        XCTAssertEqual(restored.providerId, "codex")
         first.newChat()
+        first.restoreProvider()
         XCTAssertEqual(first.providerId, "agy")
         XCTAssertEqual(first.draft.text, "Unsent")
         first.draft.text = ""
