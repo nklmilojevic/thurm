@@ -27,7 +27,9 @@ toml.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
+iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
 iroh-dns = "1.7.0"
 n0-future = "0.3"
+noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
 rcgen = "0.14"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

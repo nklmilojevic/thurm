@@ -66,7 +66,7 @@ jobs:
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'
           area go '^(tailnet/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$)'
-          area web '^(web/|crates/thurm-(web|web-iroh|term|proto|config)/|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(build-web\.sh|flaky-tests\.py)$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)'
+          area web '^(web/|crates/thurm-(web|web-iroh|term|proto|config)/|crates/thurm-iroh-relay/tests/wasm_pq_handshake\.rs$|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(build-web\.sh|flaky-tests\.py)$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)'
           cat "$GITHUB_OUTPUT"
 
   rust:
@@ -310,6 +310,10 @@ jobs:
         run: |
           bunx tsc --noEmit
           bun test src
+      - name: Browser WASM post-quantum handshake
+        env:
+          THURM_REQUIRE_WEB_IROH_WASM: "1"
+        run: cargo nextest run -p thurm-iroh-relay --test wasm_pq_handshake --locked --profile ci
       - name: Serving the bundle
         working-directory: tailnet
         run: go test ./internal/web/ ./internal/gateway/
