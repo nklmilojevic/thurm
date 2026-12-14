@@ -132,6 +132,10 @@ thurm agent audit --clear
 
 ## Agent chat
 
+To run agents through the daemon, switch providers or delegate a task, see the
+[managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
+Managed chat is opt-in. Terminal chat works without that setup.
+
 For daemon-hosted conversations, see the [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
 It covers supported providers, remote access, handoffs and delegated tasks.
 

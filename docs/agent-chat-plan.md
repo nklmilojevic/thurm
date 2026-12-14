@@ -107,7 +107,8 @@ Exit when a provider switch survives a disconnect during commit, and failed laun
 - [ ] Deny pane-scoped guests all managed operations, including discovery and history. Keep existing shared pane access under its read and control permissions. Test that a guessed thread ID and a revoked share grant no access. Keep local-only operations local. Remote clients cannot supply arbitrary launch commands, change provider configuration or bypass project trust. Test denied actions over every transport.
 - [ ] Test old app with new daemon and new app with old daemon. Verify notifications, read acknowledgments and Live Activities against existing relay contracts. Keep the relay unchanged unless a versioned contract is necessary.
 - [ ] Run workspace nextest, doctests and Clippy, mobile and WASM Clippy, Swift package tests and iOS simulator tests as applicable. Rebuild mobile core for FFI changes. Run web type checks and tests for web changes and Go race tests for affected Go services.
-- [x] Roll out behind an opt-in managed chat setting. Start with Codex, then enable each verified adapter. Rollback disables new managed launches while retaining history access, cancellation and terminal workflows.
+- [x] Roll out behind an opt-in managed chat setting. Start with Codex, then enable each verified adapter.
+- [x] Verify a [live pause](managed-chat.md#recovery-and-rollback) blocks new turns while retaining in-memory history, receipt lookups and cancellation. Restarting with persistence off loses history. Disabling managed chat also disables access to managed history and controls.
 
 ## Integration policy
 
