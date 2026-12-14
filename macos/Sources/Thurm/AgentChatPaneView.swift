@@ -334,6 +334,7 @@ final class ComposerDraftState {
         draftText = ""
         attachments = []
         composerBannerError = nil
+        unconfirmedPromptRecoveries = []
     }
 
     func appendUnconfirmedPromptRecovery(prompt: String, reason: String) {
@@ -661,6 +662,7 @@ final class AgentChatPaneViewModel: ObservableObject {
 
         // Consume the submitted snapshot before awaiting so text typed during launch is never cleared.
         composerDraft.clearDraft()
+        let launchGeneration = composerDraft.generation
         launcherState.isLaunching = true
         launcherState.errorMessage = nil
         composerDraft.composerBannerError = nil
@@ -679,6 +681,9 @@ final class AgentChatPaneViewModel: ObservableObject {
                     skipProjectHooks: skipProjectHooks
                 )
                 self.launcherState.isLaunching = false
+                guard self.composerDraft.generation == launchGeneration, !self.paneState.hasAgent else {
+                    return
+                }
                 if !outcome.preservedInDestination, let undeliveredPrompt = outcome.initialPrompt {
                     switch outcome.initialPromptOutcome {
                     case .notRequested, .delivered:
@@ -702,6 +707,9 @@ final class AgentChatPaneViewModel: ObservableObject {
                 }
             } catch {
                 self.launcherState.isLaunching = false
+                guard self.composerDraft.generation == launchGeneration, !self.paneState.hasAgent else {
+                    return
+                }
                 let message = error.localizedDescription
                 self.launcherState.errorMessage = message
                 self.composerDraft.composerBannerError = message
@@ -1328,6 +1336,7 @@ private struct AgentChatTimelineView: View {
     let onRefreshLauncherOptions: () -> Void
 
     @State private var expandedActivityGroups: Set<String> = []
+    @State private var launcherConnectionRevision: UInt64 = 0
     @State private var expandedThinking: Set<UInt64> = []
     @State private var expandedTools: Set<String> = []
     @State private var scrollPin = AgentChatScrollPinPolicy()
@@ -1460,7 +1469,7 @@ private struct AgentChatTimelineView: View {
                         if paneState.hasAgent {
                             AgentMacInlinePlanSection(
                                 pane: pane,
-                                streamItems: stream.items,
+                                cachedTranscriptPlan: stream.cachedTranscriptPlan,
                                 chrome: currentChrome,
                                 typography: currentTypography
                             )
@@ -1514,8 +1523,14 @@ private struct AgentChatTimelineView: View {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
-                .task(id: "\(pane.host)/\(paneState.hasAgent)") {
-                    if !paneState.hasAgent && !launcherState.hasLoadedOnce {
+                .onReceive(Core.shared.connectionDidChange) { changedHost in
+                    if changedHost == pane.host, store.isConnected(pane.host) {
+                        launcherConnectionRevision &+= 1
+                    }
+                }
+                .task(id: "\(pane.host)/\(paneState.hasAgent)/\(launcherConnectionRevision)") {
+                    guard !paneState.hasAgent else { return }
+                    if !launcherState.hasLoadedOnce || launcherConnectionRevision > 0 {
                         await launcherState.loadOptions(for: pane.host)
                     }
                 }
@@ -2054,11 +2069,6 @@ private struct AgentMacComposerBannerErrorView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color(nsColor: chrome.warning).opacity(0.45), lineWidth: 0.75)
                 }
-                .onChange(of: draftState.unconfirmedPromptRecoveries.isEmpty) { _, isEmpty in
-                    if isEmpty {
-                        showsRecoveryPopover = false
-                    }
-                }
             }
 
             if let err = draftState.composerBannerError {
@@ -2092,6 +2102,11 @@ private struct AgentMacComposerBannerErrorView: View {
                 }
             }
         }
+        .onChange(of: draftState.unconfirmedPromptRecoveries.isEmpty) { _, isEmpty in
+            if isEmpty {
+                showsRecoveryPopover = false
+            }
+        }
     }
 
     private var recoveryPopoverContent: some View {
@@ -2121,6 +2136,9 @@ private struct AgentMacComposerBannerErrorView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button {
                                     draftState.removeUnconfirmedPromptRecovery(id: recovery.id)
+                                    if draftState.unconfirmedPromptRecoveries.isEmpty {
+                                        showsRecoveryPopover = false
+                                    }
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: typography.scaled(10), weight: .medium))
@@ -2145,6 +2163,9 @@ private struct AgentMacComposerBannerErrorView: View {
 
                                 Button("Load into composer") {
                                     draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
+                                    if draftState.unconfirmedPromptRecoveries.isEmpty {
+                                        showsRecoveryPopover = false
+                                    }
                                 }
                                 .font(.system(size: typography.caption, weight: .medium))
                                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
@@ -4481,8 +4502,10 @@ enum AgentSkillAutocompleteMatcher: Sendable {
 }
 
 enum AgentChatComposerStyle: Sendable {
-    nonisolated static func rgba(from color: NSColor) -> ChromeRGBA {
-        let srgb = color.usingColorSpace(.sRGB) ?? color
+    nonisolated static func rgba(from color: NSColor, fallback: ChromeRGBA = ChromeRGBA(0x007AFF)) -> ChromeRGBA {
+        guard let srgb = color.usingColorSpace(.sRGB) ?? color.usingColorSpace(.deviceRGB) else {
+            return fallback
+        }
         return ChromeRGBA(
             red: Double(srgb.redComponent),
             green: Double(srgb.greenComponent),
@@ -4509,8 +4532,9 @@ enum AgentChatComposerStyle: Sendable {
         chromeColors: ChromeColors,
         increasedContrast: Bool? = nil
     ) -> Color {
-        Color(chrome: sendButtonForegroundRGBA(
-            accent: rgba(from: accent),
+        let accentRGBA = chromeColors.accent ?? rgba(from: accent)
+        return Color(chrome: sendButtonForegroundRGBA(
+            accent: accentRGBA,
             chromeColors: chromeColors,
             increasedContrast: increasedContrast
         ))
@@ -5588,6 +5612,43 @@ extension ComposerDraftState {
         return accepted
     }
 
+    @MainActor
+    private final class OrderedAttachCoordinator {
+        private weak var draft: ComposerDraftState?
+        private let generation: UInt64
+        private let onError: @MainActor (String) -> Void
+        private var pending: [Result<AgentPendingAttachment, AgentChatAttachmentError>?]
+        private var nextIndex = 0
+
+        init(
+            draft: ComposerDraftState,
+            generation: UInt64,
+            totalCount: Int,
+            onError: @escaping @MainActor (String) -> Void
+        ) {
+            self.draft = draft
+            self.generation = generation
+            self.onError = onError
+            self.pending = Array(repeating: nil, count: totalCount)
+        }
+
+        func complete(index: Int, outcome: Result<AgentPendingAttachment, AgentChatAttachmentError>) {
+            guard index >= 0, index < pending.count else { return }
+            pending[index] = outcome
+            while nextIndex < pending.count, let next = pending[nextIndex] {
+                pending[nextIndex] = nil
+                nextIndex += 1
+                guard let draft, draft.generation == generation else { return }
+                switch next {
+                case .success(let item):
+                    draft.attachments.append(item)
+                case .failure(let error):
+                    onError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     @discardableResult
     static func attach(
         dataList: [Data],
@@ -5605,33 +5666,33 @@ extension ComposerDraftState {
     ) -> [Task<Void, Never>] {
         let generation = expectedGeneration ?? draft.generation
         guard draft.generation == generation else { return [] }
+        let fileURLs = urls.filter(\.isFileURL)
+        let total = fileURLs.count + dataList.count
+        guard total > 0 else { return [] }
+        let coordinator = OrderedAttachCoordinator(
+            draft: draft,
+            generation: generation,
+            totalCount: total,
+            onError: onError
+        )
         var tasks: [Task<Void, Never>] = []
-        for url in urls where url.isFileURL {
-            tasks.append(Task { @MainActor [weak draft] in
-                let outcome = await Task.detached(priority: .userInitiated) {
-                    fileLoader(url)
-                }.value
-                guard let draft, draft.generation == generation else { return }
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    onError(error.localizedDescription)
+        tasks.reserveCapacity(total)
+        for (index, url) in fileURLs.enumerated() {
+            tasks.append(Task.detached(priority: .userInitiated) {
+                let outcome = fileLoader(url)
+                await MainActor.run {
+                    coordinator.complete(index: index, outcome: outcome)
                 }
             })
         }
-        for data in dataList {
-            tasks.append(Task { @MainActor [weak draft] in
-                let filename = "\(filenamePrefix)-\(UUID().uuidString.prefix(6)).png"
-                let outcome = await Task.detached(priority: .userInitiated) {
-                    memoryLoader(data, filename)
-                }.value
-                guard let draft, draft.generation == generation else { return }
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    onError(error.localizedDescription)
+        let offset = fileURLs.count
+        for (index, data) in dataList.enumerated() {
+            let filename = "\(filenamePrefix)-\(UUID().uuidString.prefix(6)).png"
+            let slot = offset + index
+            tasks.append(Task.detached(priority: .userInitiated) {
+                let outcome = memoryLoader(data, filename)
+                await MainActor.run {
+                    coordinator.complete(index: slot, outcome: outcome)
                 }
             })
         }

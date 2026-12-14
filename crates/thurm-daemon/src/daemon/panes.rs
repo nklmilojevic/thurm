@@ -1099,7 +1099,7 @@ impl Daemon {
                         st.shell_integration_seen = true;
                         if st.osc_cwd.as_deref() != Some(&d) {
                             st.osc_cwd = Some(d.clone());
-                            st.info.cwd = Some(d);
+                            agents::update_pane_cwd(st, d);
                             info_changed = true;
                         }
                     }

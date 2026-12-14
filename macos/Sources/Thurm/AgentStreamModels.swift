@@ -2341,6 +2341,7 @@ final class PaneAgentStream: ObservableObject {
     @Published private(set) var items: [AgentItem] = []
     @Published private(set) var timeline: [AgentTimelineEntry] = []
     @Published private(set) var displayItems: [AgentChatDisplayItem] = []
+    @Published private(set) var cachedTranscriptPlan: [AgentPlanStep]? = nil
     @Published private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
     @Published private(set) var hasMore = false
     @Published private(set) var totalItems: UInt64 = 0
@@ -2402,6 +2403,10 @@ final class PaneAgentStream: ObservableObject {
         let built = AgentTimelineEntry.build(from: nextItems)
         timeline = built
         displayItems = AgentChatDisplayItem.group(from: built)
+        let nextPlan = AgentPlanCardModel.parseLatestTranscriptPlan(in: nextItems)
+        if cachedTranscriptPlan != nextPlan {
+            cachedTranscriptPlan = nextPlan
+        }
     }
 
     private func setSupportState(_ newState: SupportState) {

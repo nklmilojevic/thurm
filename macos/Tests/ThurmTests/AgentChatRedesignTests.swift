@@ -43,11 +43,12 @@ final class AgentChatRedesignTests: XCTestCase {
         AgentPromptQueue.shared.submitPrompt = savedQueueSubmitPrompt
         AgentPromptQueue.shared.isConnected = savedQueueIsConnected
         SessionManager.shared.panes = savedPanes
-        for id: UInt64 in [9401, 9402, 9403, 9404, 9405, 9406, 9407, 9408] {
+        for id: UInt64 in [9401, 9402, 9403, 9404, 9405, 9406, 9407, 9408, 9409, 9410, 9411] {
             AgentStreamStore.shared.clearPane(PaneKey(testHost, id))
             AgentStreamStore.shared.clearPane(.local(id))
             AgentPromptQueue.shared.clearPane(PaneKey(testHost, id))
         }
+        AgentStreamStore.shared.resetHostFreshnessForTesting(testHost)
         TodoStore.shared.clearHost(testHost)
         try await super.tearDown()
     }
@@ -300,16 +301,37 @@ final class AgentChatRedesignTests: XCTestCase {
         store.queuePrompt(pane: pane, text: "Original text", attachments: [])
         let itemID = try XCTUnwrap(store.promptQueue(for: pane).items.first?.id)
 
-        // Start inline editing, then agent becomes Idle before Save.
+        // 1. Start inline editing on an unpaused queue, then agent becomes Idle before Save.
         store.setEditingQueuedPrompt(true, for: pane)
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused)
+        XCTAssertNil(store.promptQueue(for: pane).pauseReason)
         store.notePaneInfoUpdated(try makePaneInfo(id: 9406, status: "Idle"))
         XCTAssertTrue(submitted.isEmpty, "Queue must not auto-send while an item is being edited")
         XCTAssertEqual(store.promptQueue(for: pane).items.count, 1)
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused)
+        XCTAssertNil(store.promptQueue(for: pane).pauseReason)
 
         // Save edited text and release edit hold -> dispatches edited text!
         XCTAssertTrue(store.updateQueuedPrompt(id: itemID, text: "Updated text", for: pane))
         store.setEditingQueuedPrompt(false, for: pane)
         XCTAssertEqual(submitted, ["Updated text"])
+
+        // 2. Inline editing on an already paused queue (.turnError) preserves pauseReason and does NOT dispatch on finish.
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9406, status: "Working"))
+        store.queuePrompt(pane: pane, text: "Paused item", attachments: [])
+        let pausedID = try XCTUnwrap(store.promptQueue(for: pane).items.first?.id)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9406, status: "Error"))
+        XCTAssertTrue(store.promptQueue(for: pane).isPaused)
+        XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .turnError)
+
+        store.setEditingQueuedPrompt(true, for: pane)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9406, status: "Idle"))
+        XCTAssertTrue(store.updateQueuedPrompt(id: pausedID, text: "Paused item edited", for: pane))
+        store.setEditingQueuedPrompt(false, for: pane)
+        XCTAssertEqual(submitted, ["Updated text"], "Ending inline edit on a paused queue must not auto-dispatch")
+        XCTAssertTrue(store.promptQueue(for: pane).isPaused)
+        XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .turnError)
+        XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["Paused item edited"])
     }
 
     func testPauseDuringInFlightSendDoesNotDiscardDefinitivelyRejectedPrompt() throws {
@@ -375,15 +397,21 @@ final class AgentChatRedesignTests: XCTestCase {
     func testSessionSwitchDuringAttachmentMaterializationCancelsInFlightLastQueuedItem() async throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9408)
-        var requestCount = 0
-        var heldUploadCompletion: (@MainActor @Sendable ((path: String?, error: String?)) -> Void)?
+        @MainActor final class UploadGateState {
+            var requestCount = 0
+            var heldUploadCompletion: (@MainActor @Sendable ((path: String?, error: String?)) -> Void)?
+            var uploadStartedCont: CheckedContinuation<Void, Never>?
+        }
+        let state = UploadGateState()
 
         store.isConnected = { _ in true }
         store.writeTempFileAsync = { _, _, _, completion in
-            heldUploadCompletion = completion
+            state.heldUploadCompletion = completion
+            state.uploadStartedCont?.resume()
+            state.uploadStartedCont = nil
         }
         store.requestAsync = { _, _, _, completion in
-            requestCount += 1
+            state.requestCount += 1
             completion(["AgentPrompt": "Submitted"])
         }
 
@@ -394,21 +422,20 @@ final class AgentChatRedesignTests: XCTestCase {
         store.notePaneInfoUpdated(try makePaneInfo(id: 9408, agentKind: "claude", status: "Working", sessionId: "sess-old"))
         XCTAssertTrue(store.queuePrompt(pane: pane, text: "For old session", attachments: [att]))
 
-        // Idle pops the last queued item and starts remote attachment upload.
-        store.notePaneInfoUpdated(try makePaneInfo(id: 9408, agentKind: "claude", status: "Idle", sessionId: "sess-old"))
-
-        // Wait briefly for detached task to reach writeTempFileAsync on MainActor.
-        for _ in 0..<40 where heldUploadCompletion == nil {
-            try await Task.sleep(for: .milliseconds(5))
+        // Idle pops the last queued item and starts remote attachment upload; wait deterministically via continuation.
+        let idleInfo = try makePaneInfo(id: 9408, agentKind: "claude", status: "Idle", sessionId: "sess-old")
+        await withCheckedContinuation { cont in
+            state.uploadStartedCont = cont
+            store.notePaneInfoUpdated(idleInfo)
         }
-        XCTAssertNotNil(heldUploadCompletion)
+        let finishUpload = try XCTUnwrap(state.heldUploadCompletion)
 
         // Confirmed session switch happens while attachment upload is still in flight!
         store.notePaneInfoUpdated(try makePaneInfo(id: 9408, agentKind: "claude", status: "Idle", sessionId: "sess-new"))
 
         // Upload finishes -> preflight validity check aborts BEFORE hitting daemon requestAsync!
-        heldUploadCompletion?((path: "/tmp/remote-shot.png", error: nil))
-        XCTAssertEqual(requestCount, 0, "Prompt bound to old session must never be transmitted to new session")
+        finishUpload((path: "/tmp/remote-shot.png", error: nil))
+        XCTAssertEqual(state.requestCount, 0, "Prompt bound to old session must never be transmitted to new session")
         XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
     }
 
@@ -1056,7 +1083,10 @@ final class AgentChatRedesignTests: XCTestCase {
             var openedTabs = 0
             var dispatchedPrompts = 0
             var epoch = 1
+            var hasExactGitRoot = true
             var replyMode: String = "ok"
+            var supersedeDuringPrepareWorktree = false
+            var supersedeDuringExplicitError = false
             var supersedeDuringSetTaskPane = false
             var cwdForPane: String = "/tmp/my-repo /subdir"
             var gitRootForPane: String? = "/tmp/my-repo"
@@ -1064,7 +1094,9 @@ final class AgentChatRedesignTests: XCTestCase {
         let state = WorktreeState()
 
         let transport = AgentLauncherService.Transport(
-            hasCapability: { _, cap in cap == "agent-launcher" },
+            hasCapability: { _, cap in
+                cap == "agent-launcher" || (cap == "exact-git-root" && state.hasExactGitRoot)
+            },
             isConnected: { _ in true },
             connectionEpoch: { _ in state.epoch },
             requestAsync: { _, _, _, completion in
@@ -1072,6 +1104,9 @@ final class AgentChatRedesignTests: XCTestCase {
                 case "ok":
                     completion(["PaneCreated": ["pane": NSNumber(value: UInt64(88))]])
                 case "explicitError":
+                    if state.supersedeDuringExplicitError {
+                        state.epoch += 1
+                    }
                     completion(["error": "spawn failed"])
                 case "ambiguousTimeout":
                     completion(nil)
@@ -1098,6 +1133,9 @@ final class AgentChatRedesignTests: XCTestCase {
             prepareWorktree: { _, repoPath, _, noSetup in
                 state.capturedRepoPaths.append(repoPath)
                 state.capturedNoSetupFlags.append(noSetup)
+                if state.supersedeDuringPrepareWorktree {
+                    state.epoch += 1
+                }
                 return self.sampleTaskRecord()
             },
             cleanupWorktreeTask: { id in state.cleanedUpTasks.append(id) },
@@ -1142,25 +1180,44 @@ final class AgentChatRedesignTests: XCTestCase {
         )
         XCTAssertEqual(exactRemoteRoot, "/Users/dev/my-repo ")
 
-        // 1c. Remote SSH host on a legacy daemon whose git.root trimmed the trailing space rejects the unverified root
-        // so an unspaced sibling checkout on the Mac is never silently snapshotted.
-        XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
-            host: testHost,
-            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/Users/dev/my-repo /remote-only-subdir", gitRoot: "/Users/dev/my-repo"),
-            hasExactGitRoot: false
-        )) { err in
-            XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
-        }
-        // Symlinked/unmatched cwd on a legacy daemon also requires explicit local checkout selection.
-        XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
-            host: testHost,
-            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/symlink/subdir", gitRoot: "/Users/dev/my-repo"),
-            hasExactGitRoot: false
-        )) { err in
-            XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+        // 1c. Remote SSH host on a legacy daemon without "exact-git-root" fails closed UNCONDITIONALLY
+        // (even when cwd shares a prefix, since legacy daemons trim trailing spaces and may cache stale git.root).
+        for (cwd, root) in [
+            ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo"),
+            ("/symlink/subdir", "/Users/dev/my-repo"),
+            ("/Users/dev/my-repo/remote-only-subdir", "/Users/dev/my-repo"),
+        ] {
+            XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+                host: testHost,
+                info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: cwd, gitRoot: root),
+                hasExactGitRoot: false
+            )) { err in
+                XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+            }
         }
 
-        // 1d. Remote SSH host with verified matching prefix (no trimmed whitespace) passes git.root, not remote-only subdir.
+        // 1d. Remote SSH host on an updated daemon ("exact-git-root") rejects stale cross-repo git.root
+        // (e.g. pane cd'd into repo B while git.root still reports repo A) without preparing a worktree for A.
+        state.capturedRepoPaths.removeAll()
+        state.hasExactGitRoot = true
+        state.cwdForPane = "/Users/dev/repo-b/subdir"
+        state.gitRootForPane = "/Users/dev/repo-a"
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: "sonnet",
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: "Cross-repo check"
+            )
+            XCTFail("Expected unverifiedRemoteRepositoryRoot when cwd moved to another repository")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .unverifiedRemoteRepositoryRoot)
+        }
+        XCTAssertTrue(state.capturedRepoPaths.isEmpty, "Must never prepare worktree from stale cross-repo git.root")
+
+        // 1e. Remote SSH host on an updated daemon ("exact-git-root") with matching cwd passes git.root, not subdir.
         state.cwdForPane = "/Users/dev/my-repo/remote-only-subdir"
         state.gitRootForPane = "/Users/dev/my-repo"
         let remoteOutcome = try await service.launch(
@@ -1253,6 +1310,46 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.openedTabs, tabsBefore)
         XCTAssertEqual(state.dispatchedPrompts, promptsBefore)
 
+        // 4c. Epoch changing during prepareWorktree cleans up the prepared worktree before throwing connectionSuperseded.
+        state.cleanedUpTasks.removeAll()
+        state.replyMode = "ok"
+        state.supersedeDuringPrepareWorktree = true
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: nil,
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: nil
+            )
+            XCTFail("Expected connectionSuperseded after prepareWorktree")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .connectionSuperseded(testHost))
+        }
+        state.supersedeDuringPrepareWorktree = false
+        XCTAssertEqual(state.cleanedUpTasks, ["task-wt-1"], "Worktree prepared on superseded epoch must be cleaned up")
+
+        // 4d. Definite daemon rejection coinciding with epoch change still cleans up the prepared worktree.
+        state.cleanedUpTasks.removeAll()
+        state.replyMode = "explicitError"
+        state.supersedeDuringExplicitError = true
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: nil,
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: nil
+            )
+            XCTFail("Expected connectionSuperseded on superseded definite rejection")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .connectionSuperseded(testHost))
+        }
+        state.supersedeDuringExplicitError = false
+        XCTAssertEqual(state.cleanedUpTasks, ["task-wt-1"], "Definite rejection on superseded epoch must still clean up worktree")
+
         // 5. Non-repository shell directory (gitRoot == nil) rejects .newWorktree.
         state.gitRootForPane = nil
         state.replyMode = "ok"
@@ -1283,6 +1380,7 @@ final class AgentChatRedesignTests: XCTestCase {
 
         @MainActor final class DelayedLaunchState {
             var releaseLaunch: (@MainActor () -> Void)?
+            var requestStartedCont: CheckedContinuation<Void, Never>?
             var shouldFail = false
         }
         let state = DelayedLaunchState()
@@ -1299,6 +1397,8 @@ final class AgentChatRedesignTests: XCTestCase {
                         completion(["PaneCreated": ["pane": NSNumber(value: UInt64(55))]])
                     }
                 }
+                state.requestStartedCont?.resume()
+                state.requestStartedCont = nil
             },
             cachedPresets: { _ in [] },
             paneInfo: { _ in nil },
@@ -1314,29 +1414,35 @@ final class AgentChatRedesignTests: XCTestCase {
 
         // 1. On success, text typed while launching is preserved untouched.
         vm.composerDraft.draftText = "First prompt"
-        let launchTask = try XCTUnwrap(vm.launchAgentFromDraft(service: service))
+        var launchTask: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            state.requestStartedCont = cont
+            launchTask = vm.launchAgentFromDraft(service: service)
+        }
+        let awaitedLaunchTask = try XCTUnwrap(launchTask)
         XCTAssertEqual(vm.composerDraft.draftText, "", "Submitted snapshot should be consumed before awaiting")
         vm.composerDraft.draftText = "Typed while launching"
 
-        for _ in 0..<40 where state.releaseLaunch == nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        state.releaseLaunch?()
-        await launchTask.value
+        let releaseSuccess = try XCTUnwrap(state.releaseLaunch)
+        releaseSuccess()
+        await awaitedLaunchTask.value
         XCTAssertEqual(vm.composerDraft.draftText, "Typed while launching", "Successful launch must not clear text typed mid-launch")
 
         // 2. On failure, original prompt is restored ahead of newer text without overwriting it.
         state.releaseLaunch = nil
         state.shouldFail = true
         vm.composerDraft.draftText = "Failing prompt"
-        let failTask = try XCTUnwrap(vm.launchAgentFromDraft(service: service))
+        var failTask: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            state.requestStartedCont = cont
+            failTask = vm.launchAgentFromDraft(service: service)
+        }
+        let awaitedFailTask = try XCTUnwrap(failTask)
         vm.composerDraft.draftText = "Newer note"
 
-        for _ in 0..<40 where state.releaseLaunch == nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        state.releaseLaunch?()
-        await failTask.value
+        let releaseFailure = try XCTUnwrap(state.releaseLaunch)
+        releaseFailure()
+        await awaitedFailTask.value
         XCTAssertEqual(vm.composerDraft.draftText, "Failing prompt\n\nNewer note")
     }
 
@@ -1475,6 +1581,9 @@ final class AgentChatRedesignTests: XCTestCase {
     func testEditAndResendPrefillsComposerBumpsGenerationAndFocusesComposer() {
         let pane = PaneKey(testHost, 9401)
         let vm = AgentChatPaneViewModel(pane: pane, store: .shared)
+        vm.composerDraft.attachments = [
+            AgentPendingAttachment(filename: "stale.png", mimeType: "image/png", byteCount: 16),
+        ]
         vm.composerDraft.composerBannerError = "Old error"
         let genBefore = vm.composerDraft.generation
         let focusBefore = vm.composerFocusToken
@@ -1752,5 +1861,360 @@ final class AgentChatRedesignTests: XCTestCase {
         vm.composerDraft.removeUnconfirmedPromptRecovery(id: secondID)
         XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
         XCTAssertEqual(vm.composerDraft.draftText, "First timed-out launch prompt")
+    }
+
+    // MARK: - 4. Round-5 GitHub & Local Kritika Regression Tests
+
+    func testComposerDraftAttachPreservesInputOrderAcrossOutOfOrderConcurrentDecodes() async throws {
+        final class OrderGate: @unchecked Sendable {
+            private let sem = DispatchSemaphore(value: 0)
+            func waitForSecond() { _ = sem.wait(timeout: .now() + 2) }
+            func signalSecondFinished() { sem.signal() }
+        }
+        let gate = OrderGate()
+        let draft = ComposerDraftState()
+        let firstURL = URL(fileURLWithPath: "/tmp/first.png")
+        let secondURL = URL(fileURLWithPath: "/tmp/second.png")
+
+        let tasks = ComposerDraftState.attach(
+            dataList: [Data([0x01])],
+            urls: [firstURL, secondURL],
+            to: draft,
+            fileLoader: { url in
+                if url == firstURL {
+                    gate.waitForSecond()
+                    return .success(AgentPendingAttachment(filename: "first.png", mimeType: "image/png", localURL: url, byteCount: 10))
+                } else {
+                    let result = Result<AgentPendingAttachment, AgentChatAttachmentError>.success(
+                        AgentPendingAttachment(filename: "second.png", mimeType: "image/png", localURL: url, byteCount: 20)
+                    )
+                    gate.signalSecondFinished()
+                    return result
+                }
+            },
+            memoryLoader: { _, _ in
+                .success(AgentPendingAttachment(filename: "third-memory.png", mimeType: "image/png", byteCount: 30))
+            },
+            onError: { _ in }
+        )
+        for task in tasks { await task.value }
+        XCTAssertEqual(
+            draft.attachments.map(\.filename),
+            ["first.png", "second.png", "third-memory.png"],
+            "Concurrent attachment decodes finishing out of order must preserve input order"
+        )
+    }
+
+    func testComposerDraftClearWipesRecoveriesWhileClearDraftPreservesThemAndStaleLaunchIgnored() async throws {
+        let suiteName = "thurm.test.launcher.clear.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pane = PaneKey(testHost, 9409)
+        let store = AgentStreamStore.shared
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        let opt = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, modes: [.standard])
+        vm.launcherState.applyOptions([opt], host: testHost, preferences: AgentLauncherPreferences(defaults: defaults))
+
+        // 1. clearDraft preserves unconfirmedPromptRecoveries, while clear() wipes them.
+        vm.composerDraft.appendUnconfirmedPromptRecovery(prompt: "Timed-out prompt", reason: "timeout")
+        vm.composerDraft.draftText = "Current text"
+        vm.composerDraft.clearDraft()
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        vm.composerDraft.clear()
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+
+        // 2. Stale post-await launch failure after composerDraft.clear() or paneState.hasAgent becoming true
+        //    must NOT mutate draft/recoveries/errorMessage, while still resetting isLaunching = false.
+        @MainActor final class StaleLaunchGate {
+            var release: (@MainActor () -> Void)?
+            var startedCont: CheckedContinuation<Void, Never>?
+        }
+        let gate = StaleLaunchGate()
+        let transport = AgentLauncherService.Transport(
+            hasCapability: { _, _ in true },
+            isConnected: { _ in true },
+            connectionEpoch: { _ in 1 },
+            requestAsync: { _, _, _, completion in
+                gate.release = { completion(["error": "stale failure"]) }
+                gate.startedCont?.resume()
+                gate.startedCont = nil
+            },
+            cachedPresets: { _ in [] },
+            paneInfo: { _ in nil },
+            gridMetrics: { _ in (120, 36, 8, 16) },
+            prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
+            cleanupWorktreeTask: { _ in },
+            setTaskPane: { _, _ in },
+            openLaunchedPaneInChat: { _, _ in },
+            surfacePromptOutcomeInDestination: { _, _, _ in false },
+            dispatchInitialPrompt: { _, _, _ in .delivered }
+        )
+        let service = AgentLauncherService(transport: transport, preferences: AgentLauncherPreferences(defaults: defaults))
+
+        vm.composerDraft.draftText = "Old session launch prompt"
+        var task: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            gate.startedCont = cont
+            task = vm.launchAgentFromDraft(service: service)
+        }
+        let awaited = try XCTUnwrap(task)
+        XCTAssertTrue(vm.launcherState.isLaunching)
+
+        // Session resets / pane acquires a live agent while launch is in flight.
+        vm.composerDraft.clear()
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: "claude", status: "Idle", sessionId: "sess-live"))
+        XCTAssertTrue(vm.paneState.hasAgent)
+
+        let release = try XCTUnwrap(gate.release)
+        release()
+        await awaited.value
+
+        XCTAssertFalse(vm.launcherState.isLaunching, "isLaunching must always reset even when launch result is stale")
+        XCTAssertEqual(vm.composerDraft.draftText, "", "Stale launch failure must not restore prompt into new session")
+        XCTAssertNil(vm.launcherState.errorMessage, "Stale launch failure must not overwrite launcher error")
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+    }
+
+    func testValidateInitialPromptPreservesFormatCharactersAndAllowsControlOnlyPrompt() {
+        // ZWJ family emoji and Persian ZWNJ (Unicode Cf) must be preserved intact.
+        let emojiWithZWJ = "Fix \u{1F469}\u{200D}\u{1F4BB} and \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}"
+        XCTAssertEqual(AgentLaunchRequest.validateInitialPrompt(emojiWithZWJ), .success(emojiWithZWJ))
+
+        // Control-only string strips Cc controls to empty and returns .success(nil), NOT .promptTooLarge.
+        XCTAssertEqual(AgentLaunchRequest.validateInitialPrompt("\u{0007}\u{0008}\u{001B}"), .success(nil))
+
+        // Preserves \n and \t while stripping Cc controls.
+        XCTAssertEqual(AgentLaunchRequest.validateInitialPrompt("Line 1\r\n\tLine\u{0007} 2"), .success("Line 1\n\tLine 2"))
+
+        // Rejects over-limit prompts explicitly with .promptTooLarge.
+        let oversized = String(repeating: "a", count: AgentLaunchRequest.maxInitialPromptBytes + 1)
+        XCTAssertEqual(AgentLaunchRequest.validateInitialPrompt(oversized), .failure(.promptTooLarge))
+    }
+
+    func testAgentPromptQueueRepeatedErrorDoesNotRePauseAndFailedSendNowClearsStalePause() throws {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey(testHost, 9410)
+        var status: AgentStatus = .working
+        var shouldFail = false
+        var sent: [String] = []
+
+        queue.isConnected = { _ in true }
+        queue.agentForPane = { _ in
+            AgentState(name: "Claude", kind: "claude", status: status)
+        }
+        queue.submitPrompt = { _, text, _, completion in
+            if shouldFail {
+                completion(.failure(NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "pane not ready for an agent prompt"])))
+            } else {
+                sent.append(text)
+                completion(.success(()))
+            }
+        }
+
+        // 1. Repeated .error status ticks after manual Resume must NOT re-pause the queue.
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "First", singleLineFallback: "First")
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "Second", singleLineFallback: "Second")
+        status = .error
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Error"))
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+
+        queue.resumeQueue(for: pane)
+        XCTAssertEqual(sent, ["First"])
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+
+        // Repeated .error tick while already in .error must NOT re-pause "Second".
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Error"))
+        XCTAssertFalse(queue.state(for: pane).isPaused, "Repeated .error ticks must not re-pause after explicit Resume")
+
+        // 2. Paused 1-item queue drained via sendNextNow that fails with non-busy error clears stale isPaused.
+        queue.pauseQueue(for: pane)
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+        shouldFail = true
+        queue.sendNextNow(for: pane)
+        XCTAssertNotNil(queue.state(for: pane).failedPrompt)
+        XCTAssertTrue(queue.state(for: pane).queued.isEmpty)
+        XCTAssertFalse(queue.state(for: pane).isPaused, "Failed sendNextNow leaving queued empty must clear stale isPaused")
+
+        queue.discardFailedPrompt(for: pane)
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+        shouldFail = false
+        status = .working
+        queue.enqueueOrSend(pane: pane, locationLabel: "b.swift:L9", promptText: "Third", singleLineFallback: "Third")
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Working"))
+        status = .idle
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["First", "Third"])
+    }
+
+    func testAgentStreamStoreInitialSessionMetadataErrorResumeSessionCleanupStaleSendTokensAndMountedObserver() throws {
+        let store = AgentStreamStore.shared
+        let freshHost = HostId("initial-session-host-\(UUID().uuidString)")
+        let pane = PaneKey(freshHost, 9411)
+        defer {
+            store.clearPane(pane)
+            store.resetHostFreshnessForTesting(freshHost)
+            SessionManager.shared.panes.removeValue(forKey: pane)
+        }
+
+        var connected = true
+        var epoch = 1
+        var submitted: [String] = []
+        var heldCompletions: [(@MainActor @Sendable (Any?) -> Void)] = []
+        var holdNextRequest = false
+
+        store.isConnected = { _ in connected }
+        store.connectionEpoch = { _ in epoch }
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any],
+               let text = payload["text"] as? String {
+                submitted.append(text)
+                if holdNextRequest {
+                    heldCompletions.append(completion)
+                } else {
+                    completion(["AgentPrompt": "Submitted"])
+                }
+                return
+            }
+            completion(nil)
+        }
+
+        // 1. Initial session before first PaneActivity: SessionManager.shared.panes metadata unlocks Resume & Send Now.
+        SessionManager.shared.panes[pane] = try makePaneInfo(host: freshHost, id: 9411, status: "Idle", sessionId: "sess-init")
+        store.queuePrompt(pane: pane, text: "Initial follow-up", attachments: [])
+        store.pauseQueue(for: pane, reason: .user)
+        XCTAssertTrue(store.canResumeQueue(for: pane))
+        XCTAssertTrue(store.canSendQueuedPromptNow(for: pane))
+        store.resumeQueue(for: pane)
+        XCTAssertEqual(submitted, ["Initial follow-up"])
+
+        // 2. Repeated .error ticks do not re-pause after explicit resumeQueue, and resumeQueue dispatches on .error.
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Working", sessionId: "sess-init"))
+        store.queuePrompt(pane: pane, text: "Err 1", attachments: [])
+        store.queuePrompt(pane: pane, text: "Err 2", attachments: [])
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Error", sessionId: "sess-init"))
+        XCTAssertTrue(store.promptQueue(for: pane).isPaused)
+        XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .turnError)
+
+        store.resumeQueue(for: pane)
+        XCTAssertEqual(submitted, ["Initial follow-up", "Err 1"], "resumeQueue must dispatch immediately while status is .error")
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused)
+
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Error", sessionId: "sess-init"))
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused, "Repeated .error ticks must not re-pause")
+
+        // 3. Mounted AgentChatPaneViewModel rebinds live paneState on post-reconnect notePaneInfoUpdated even
+        //    without subscribe, and .requestIssued disconnect surfaces unconfirmedDeliveryMessage on an empty queue.
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        store.registerStreamObserver(vm, for: pane)
+        defer { store.unregisterStreamObserver(vm, for: pane) }
+        holdNextRequest = true
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Idle", sessionId: "sess-init"))
+        XCTAssertEqual(submitted, ["Initial follow-up", "Err 1", "Err 2"])
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+        XCTAssertEqual(heldCompletions.count, 1)
+
+        connected = false
+        epoch += 1
+        store.clearHost(freshHost)
+        XCTAssertNotNil(vm.paneState.promptQueue.unconfirmedDeliveryMessage, "Mounted view must see unconfirmed delivery notice immediately on disconnect")
+        XCTAssertNotNil(store.promptQueue(for: pane).unconfirmedDeliveryMessage, "Disconnect during .requestIssued must surface unconfirmed delivery notice")
+        XCTAssertTrue(store.promptQueue(for: pane).items.isEmpty)
+
+        // 4. Stale pre-disconnect send completion must NOT clear a newer post-reconnect send's isSending / drainInFlight.
+        let staleCompletion = heldCompletions.removeFirst()
+        connected = true
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Working", sessionId: "sess-init"))
+        XCTAssertIdentical(vm.paneState, store.paneState(for: pane), "Mounted observer must rebind to live paneState on notePaneInfoUpdated after clearHost")
+        store.queuePrompt(pane: pane, text: "Post-reconnect send", attachments: [])
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Idle", sessionId: "sess-init"))
+        XCTAssertTrue(store.sendingPanes.contains(pane))
+        XCTAssertTrue(store.drainInFlight.contains(pane))
+        XCTAssertTrue(vm.paneState.isSending)
+
+        // Fire stale pre-disconnect completion while newer send is still in flight!
+        staleCompletion(["error": "connection lost"])
+        XCTAssertTrue(store.sendingPanes.contains(pane), "Stale completion must not clear newer send's sendingPanes")
+        XCTAssertTrue(store.drainInFlight.contains(pane), "Stale completion must not clear newer send's drainInFlight")
+        XCTAssertTrue(vm.paneState.isSending, "Stale completion must not clear newer send's isSending")
+
+        // Finish newer send cleanly.
+        heldCompletions.removeFirst()(["AgentPrompt": "Submitted"])
+        XCTAssertFalse(store.sendingPanes.contains(pane))
+        XCTAssertFalse(store.drainInFlight.contains(pane))
+        XCTAssertFalse(vm.paneState.isSending)
+
+        // 5. Empty retained entry with unconfirmedDeliveryMessage clears on confirmed session change.
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Working", sessionId: "sess-init"))
+        store.queuePrompt(pane: pane, text: "Will time out", attachments: [])
+        holdNextRequest = false
+        store.requestAsync = { _, _, _, completion in completion(nil) }
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Idle", sessionId: "sess-init"))
+        XCTAssertTrue(store.promptQueue(for: pane).items.isEmpty)
+        XCTAssertNotNil(store.promptQueue(for: pane).unconfirmedDeliveryMessage)
+
+        store.notePaneInfoUpdated(try makePaneInfo(host: freshHost, id: 9411, status: "Idle", sessionId: "sess-brand-new"))
+        XCTAssertNil(store.promptQueue(for: pane).unconfirmedDeliveryMessage, "Session change must clear retained empty unconfirmed delivery notice")
+        XCTAssertEqual(store.promptQueue(for: pane), .empty)
+    }
+
+    func testLauncherStatePreservesModelChoiceAcrossRefreshAndSamePresetSelection() throws {
+        let suiteName = "thurm.test.launcher.model.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AgentLauncherPreferences(defaults: defaults)
+        let options = [
+            AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, defaultModel: "sonnet", models: ["sonnet", "opus"], modes: [.standard]),
+            AgentLaunchOption(kind: "codex", name: "Codex", preset: "codex", available: true, defaultModel: "gpt-5.4", models: ["gpt-5.4"], modes: [.standard]),
+        ]
+
+        let state = AgentLauncherState()
+        state.applyOptions(options, host: "host-m", preferences: prefs)
+        XCTAssertEqual(state.selectedModel, "sonnet")
+
+        // User chooses explicit Default (nil) -> preserved across refresh and re-selecting same preset.
+        state.selectModel(nil)
+        XCTAssertNil(state.selectedModel)
+        state.applyOptions(options, host: "host-m", preferences: prefs)
+        XCTAssertNil(state.selectedModel, "Refreshing options must preserve explicit Default (nil) model choice")
+        state.selectPreset("claude", host: "host-m", preferences: prefs)
+        XCTAssertNil(state.selectedModel, "Re-selecting active preset must preserve explicit Default (nil) model choice")
+
+        // User chooses non-default model ("opus") -> preserved across refresh and same-preset selection.
+        state.selectModel("opus")
+        state.applyOptions(options, host: "host-m", preferences: prefs)
+        XCTAssertEqual(state.selectedModel, "opus")
+
+        // Switching to a different preset adopts that preset's default model.
+        state.selectPreset("codex", host: "host-m", preferences: prefs)
+        XCTAssertEqual(state.selectedModel, "gpt-5.4")
+    }
+
+    func testInlinePlanCardParsesWriteTodosDescriptionCRLFAndCachesOnPaneAgentStream() throws {
+        // 1. write_todos JSON with "description" key.
+        let writeTodosJSON = """
+        {"todos":[
+          {"description":"Inspect crash logs","status":"completed"},
+          {"description":"Patch race condition","status":"in_progress"}
+        ]}
+        """
+        let jsonItem = AgentItem(seq: 1, kind: .toolCall(callId: "t1", name: "write_todos", summary: "Update todos", detail: writeTodosJSON, isDiff: false))
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(pane: 1, supported: true, agentKind: "claude", sessionId: "s1", items: [jsonItem], hasMore: false, totalItems: 1),
+            prepend: false
+        )
+        let cachedModel = try XCTUnwrap(AgentPlanCardModel.resolve(todoList: nil, cachedTranscriptPlan: stream.cachedTranscriptPlan))
+        XCTAssertEqual(cachedModel.steps.map(\.text), ["Inspect crash logs", "Patch race condition"])
+        XCTAssertEqual(cachedModel.steps.map(\.status), [.done, .active])
+
+        // 2. CRLF markdown checklist + `* [/] ` active marker.
+        let crlfMarkdown = "- [x] Done step\r\n* [/] Active star step\r\n* [ ] Pending step\r\n"
+        let mdSteps = try XCTUnwrap(AgentPlanCardModel.parseSteps(from: crlfMarkdown))
+        XCTAssertEqual(mdSteps.map(\.text), ["Done step", "Active star step", "Pending step"])
+        XCTAssertEqual(mdSteps.map(\.status), [.done, .active, .pending])
     }
 }

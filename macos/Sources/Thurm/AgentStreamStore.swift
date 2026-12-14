@@ -543,6 +543,8 @@ final class AgentStreamStore: ObservableObject {
     private var turnSummaryCaches: [PaneKey: AgentTurnSummaryCache] = [:]
     private var lastKnownPaneInfo: [PaneKey: PaneInfo] = [:]
     private var paneInfoEpoch: [PaneKey: Int] = [:]
+    private var hostsRequiringFreshPaneInfo: Set<HostId> = []
+    private var activeSendTokens: [PaneKey: UUID] = [:]
     private var queueDrainGeneration: [PaneKey: UInt64] = [:]
     private var editingQueuePanes: Set<PaneKey> = []
 
@@ -677,6 +679,52 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    private func hasLiveStreamObserver(for pane: PaneKey) -> Bool {
+        guard var list = streamObservers[pane] else { return false }
+        list.removeAll { $0.value == nil }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+            return false
+        }
+        streamObservers[pane] = list
+        return true
+    }
+
+    func resetHostFreshnessForTesting(_ host: HostId) {
+        hostsRequiringFreshPaneInfo.remove(host)
+    }
+
+    private func resolvedPaneInfo(for pane: PaneKey) -> PaneInfo? {
+        if let info = lastKnownPaneInfo[pane] {
+            return paneInfoEpoch[pane] == connectionEpoch(pane.host) ? info : nil
+        }
+        guard !hostsRequiringFreshPaneInfo.contains(pane.host) else {
+            return nil
+        }
+        return SessionManager.shared.panes[pane]
+    }
+
+    private func activeReservedInFlightCount(for pane: PaneKey) -> Int {
+        inFlightQueuedSends[pane]?.invalidated == false ? 1 : 0
+    }
+
+    private func livePaneState(for pane: PaneKey) -> AgentPaneLiveState? {
+        if let existing = paneStates[pane] {
+            return existing
+        }
+        guard hasLiveStreamObserver(for: pane) else {
+            return nil
+        }
+        return paneState(for: pane)
+    }
+
+    private func finishSendIfCurrent(pane: PaneKey, token: UUID) {
+        guard activeSendTokens[pane] == token else { return }
+        activeSendTokens.removeValue(forKey: pane)
+        sendingPanes.remove(pane)
+        livePaneState(for: pane)?.setIsSending(false)
+    }
+
     func stream(for pane: PaneKey) -> PaneAgentStream {
         if let existing = streams[pane] {
             return existing
@@ -759,6 +807,7 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
+        let previousStatus = lastKnownPaneInfo[key]?.agent?.status
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {
@@ -768,7 +817,7 @@ final class AgentStreamStore: ObservableObject {
         if info.agent?.status != .working, pendingDeltas[key] != nil {
             flushPendingDeltas(for: key)
         }
-        if let state = paneStates[key] {
+        if let state = livePaneState(for: key) {
             state.sync(info: info, bumpRevision: true)
             if info.agent?.status != .working {
                 let streamActiveSeq = streams[key]?.activeToolRun?.seq
@@ -795,7 +844,9 @@ final class AgentStreamStore: ObservableObject {
         if let agent = info.agent {
             reconcileQueueSession(for: key, agentKind: agent.kind, sessionId: agent.sessionId)
             if agent.status == .error {
-                pauseQueue(for: key, reason: .turnError)
+                if previousStatus != .error {
+                    pauseQueue(for: key, reason: .turnError)
+                }
             } else if agent.permission == nil,
                       agent.status == .idle || agent.status == .done,
                       let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused,
@@ -1437,17 +1488,17 @@ final class AgentStreamStore: ObservableObject {
 
     func promptQueue(for pane: PaneKey) -> AgentPanePromptQueue {
         var queue = promptQueues[pane] ?? .empty
-        queue.reservedInFlightCount = inFlightQueuedSends[pane] != nil ? 1 : 0
+        queue.reservedInFlightCount = activeReservedInFlightCount(for: pane)
         return queue
     }
 
     private func setPromptQueue(_ queue: AgentPanePromptQueue, for pane: PaneKey) {
         var normalized = queue
-        normalized.reservedInFlightCount = inFlightQueuedSends[pane] != nil ? 1 : 0
+        normalized.reservedInFlightCount = activeReservedInFlightCount(for: pane)
         if normalized.isEmpty && normalized.unconfirmedDeliveryMessage == nil && normalized.reservedInFlightCount == 0 {
             promptQueues.removeValue(forKey: pane)
             queuedPrompts.removeValue(forKey: pane)
-            paneStates[pane]?.setPromptQueue(.empty)
+            livePaneState(for: pane)?.setPromptQueue(.empty)
         } else {
             promptQueues[pane] = normalized
             if let first = normalized.first {
@@ -1455,7 +1506,7 @@ final class AgentStreamStore: ObservableObject {
             } else {
                 queuedPrompts.removeValue(forKey: pane)
             }
-            paneStates[pane]?.setPromptQueue(normalized)
+            livePaneState(for: pane)?.setPromptQueue(normalized)
         }
     }
 
@@ -1467,7 +1518,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     private func currentConfirmedIdentity(for pane: PaneKey) -> (kind: String?, sessionId: String?) {
-        let info = lastKnownPaneInfo[pane] ?? SessionManager.shared.panes[pane]
+        let info = resolvedPaneInfo(for: pane)
         let stream = streams[pane]
         let kind = Self.normalizedIdentity(info?.agent?.kind) ?? Self.normalizedIdentity(stream?.agentKind)
         let session = Self.normalizedIdentity(info?.agent?.sessionId) ?? Self.normalizedIdentity(stream?.sessionId)
@@ -1515,7 +1566,7 @@ final class AgentStreamStore: ObservableObject {
             }
         }
 
-        guard var queue = promptQueues[pane], !queue.isEmpty else { return }
+        guard var queue = promptQueues[pane] else { return }
         if Self.identitiesConflict(
             boundKind: queue.boundAgentKind,
             boundSession: queue.boundSessionId,
@@ -1552,14 +1603,13 @@ final class AgentStreamStore: ObservableObject {
     func setEditingQueuedPrompt(_ isEditing: Bool, for pane: PaneKey) {
         if isEditing {
             editingQueuePanes.insert(pane)
-            paneStates[pane]?.setIsEditingQueuedPrompt(true)
+            livePaneState(for: pane)?.setIsEditingQueuedPrompt(true)
         } else {
             let wasEditing = editingQueuePanes.remove(pane) != nil
-            paneStates[pane]?.setIsEditingQueuedPrompt(false)
+            livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
             guard wasEditing else { return }
             guard isConnected(pane.host),
-                  let freshInfo = lastKnownPaneInfo[pane],
-                  paneInfoEpoch[pane] == connectionEpoch(pane.host),
+                  let freshInfo = resolvedPaneInfo(for: pane),
                   let agent = freshInfo.agent,
                   agent.permission == nil,
                   agent.status == .idle || agent.status == .done,
@@ -1575,8 +1625,7 @@ final class AgentStreamStore: ObservableObject {
               let queue = promptQueues[pane],
               !queue.isEmpty,
               queue.isPaused,
-              lastKnownPaneInfo[pane] != nil,
-              paneInfoEpoch[pane] == connectionEpoch(pane.host) else {
+              resolvedPaneInfo(for: pane) != nil else {
             return false
         }
         return true
@@ -1590,8 +1639,7 @@ final class AgentStreamStore: ObservableObject {
               inFlightQueuedSends[pane] == nil,
               let queue = promptQueues[pane],
               !queue.isEmpty,
-              let freshInfo = lastKnownPaneInfo[pane],
-              paneInfoEpoch[pane] == connectionEpoch(pane.host),
+              let freshInfo = resolvedPaneInfo(for: pane),
               let agent = freshInfo.agent,
               agent.permission == nil,
               agent.status == .idle || agent.status == .done || agent.status == .error else {
@@ -1619,7 +1667,7 @@ final class AgentStreamStore: ObservableObject {
         let trimmed = Self.normalizePromptText(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         var queue = promptQueues[pane] ?? .empty
-        queue.reservedInFlightCount = inFlightQueuedSends[pane] != nil ? 1 : 0
+        queue.reservedInFlightCount = activeReservedInFlightCount(for: pane)
         guard !queue.isFull else { return false }
         if queue.boundSessionId == nil || queue.boundAgentKind == nil {
             let identity = currentConfirmedIdentity(for: pane)
@@ -1701,8 +1749,7 @@ final class AgentStreamStore: ObservableObject {
 
     func resumeQueue(for pane: PaneKey) {
         guard isConnected(pane.host) else { return }
-        guard let freshInfo = lastKnownPaneInfo[pane],
-              paneInfoEpoch[pane] == connectionEpoch(pane.host) else { return }
+        guard let freshInfo = resolvedPaneInfo(for: pane) else { return }
 
         if let agent = freshInfo.agent {
             reconcileQueueSession(for: pane, agentKind: agent.kind, sessionId: agent.sessionId)
@@ -1716,7 +1763,7 @@ final class AgentStreamStore: ObservableObject {
         guard !editingQueuePanes.contains(pane) else { return }
         if let agent = freshInfo.agent,
            agent.permission == nil,
-           agent.status == .idle || agent.status == .done {
+           agent.status == .idle || agent.status == .done || agent.status == .error {
             drainQueuedPromptIfReady(for: pane)
         }
     }
@@ -1808,8 +1855,7 @@ final class AgentStreamStore: ObservableObject {
             completion?(.failure(AgentStoreError(message: "\(pane.host) is not connected")))
             return
         }
-        guard let freshInfo = lastKnownPaneInfo[pane],
-              paneInfoEpoch[pane] == connectionEpoch(pane.host) else {
+        guard let freshInfo = resolvedPaneInfo(for: pane) else {
             completion?(.failure(AgentStoreError(message: "Waiting for pane metadata after reconnect")))
             return
         }
@@ -1955,7 +2001,9 @@ final class AgentStreamStore: ObservableObject {
             }
         ) { [weak self] result in
             guard let self else { return }
-            self.drainInFlight.remove(pane)
+            if self.inFlightQueuedSends[pane]?.token == token {
+                self.drainInFlight.remove(pane)
+            }
             self.handleQueuedSendCompletion(
                 pane: pane,
                 record: record,
@@ -2008,8 +2056,10 @@ final class AgentStreamStore: ObservableObject {
             return
         }
 
+        let sendToken = UUID()
+        activeSendTokens[pane] = sendToken
         sendingPanes.insert(pane)
-        paneStates[pane]?.setIsSending(true)
+        livePaneState(for: pane)?.setIsSending(true)
         let epoch = connectionEpoch(pane.host)
 
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
@@ -2018,21 +2068,18 @@ final class AgentStreamStore: ObservableObject {
                 return
             }
             guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
-                self.sendingPanes.remove(pane)
-                self.paneStates[pane]?.setIsSending(false)
+                self.finishSendIfCurrent(pane: pane, token: sendToken)
                 completion(.failure(AgentStoreError(message: "\(pane.host) disconnected")))
                 return
             }
             if let preflightError = beforeSendCheck?() {
-                self.sendingPanes.remove(pane)
-                self.paneStates[pane]?.setIsSending(false)
+                self.finishSendIfCurrent(pane: pane, token: sendToken)
                 completion(.failure(preflightError))
                 return
             }
             switch resolvedResult {
             case .failure(let err):
-                self.sendingPanes.remove(pane)
-                self.paneStates[pane]?.setIsSending(false)
+                self.finishSendIfCurrent(pane: pane, token: sendToken)
                 completion(.failure(err))
             case .success(let paths):
                 let composedText = Self.composePromptText(text: trimmed, attachmentPaths: paths)
@@ -2046,8 +2093,7 @@ final class AgentStreamStore: ObservableObject {
                         completion(.failure(AgentStoreError(message: "Cancelled", disposition: .uncertainDelivery)))
                         return
                     }
-                    self.sendingPanes.remove(pane)
-                    self.paneStates[pane]?.setIsSending(false)
+                    self.finishSendIfCurrent(pane: pane, token: sendToken)
                     if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                         let disposition: AgentStoreError.DeliveryDisposition =
                             Self.isAmbiguousTransportErrorMessage(err) ? .uncertainDelivery : .definiteRejection
@@ -2564,6 +2610,7 @@ final class AgentStreamStore: ObservableObject {
         pendingPrompts.removeValue(forKey: pane)
         promptQueues.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
+        activeSendTokens.removeValue(forKey: pane)
         sendingPanes.remove(pane)
         drainInFlight.remove(pane)
         paneInfoRevision.removeValue(forKey: pane)
@@ -2595,6 +2642,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     func clearHost(_ host: HostId) {
+        hostsRequiringFreshPaneInfo.insert(host)
         let keys = Set(streams.keys)
             .union(subscribedPanes)
             .union(bridgingPanes)
@@ -2610,6 +2658,7 @@ final class AgentStreamStore: ObservableObject {
             .union(pendingPrompts.keys)
             .union(promptQueues.keys)
             .union(queuedPrompts.keys)
+            .union(activeSendTokens.keys)
             .union(sendingPanes)
             .union(qlTempFilesByPane.keys)
             .union(paneInfoRevision.keys)
@@ -2621,15 +2670,21 @@ final class AgentStreamStore: ObservableObject {
             resumeBridgeGeneration.removeValue(forKey: key)
             queueDrainGeneration[key, default: 0] &+= 1
             if let inFlight = inFlightQueuedSends.removeValue(forKey: key),
-               !inFlight.invalidated,
-               inFlight.phase == .preparingAttachments {
-                // Disconnect occurred before `AgentPrompt` was issued: restore to FIFO so it is not lost.
+               !inFlight.invalidated {
                 var restored = promptQueues[key] ?? .empty
                 if restored.boundSessionId == nil { restored.boundSessionId = inFlight.boundSessionId }
                 if restored.boundAgentKind == nil { restored.boundAgentKind = inFlight.boundAgentKind }
-                let insertIdx = Self.restorationIndex(for: inFlight, in: restored.items)
-                if restored.items.count < AgentPanePromptQueue.maxItems {
-                    restored.items.insert(inFlight.item, at: insertIdx)
+                switch inFlight.phase {
+                case .preparingAttachments:
+                    // Disconnect occurred before `AgentPrompt` was issued: restore to FIFO so it is not lost.
+                    let insertIdx = Self.restorationIndex(for: inFlight, in: restored.items)
+                    if restored.items.count < AgentPanePromptQueue.maxItems {
+                        restored.items.insert(inFlight.item, at: insertIdx)
+                    }
+                case .requestIssued:
+                    // Disconnect occurred after `AgentPrompt` was sent: never auto-requeue, surface notice.
+                    restored.unconfirmedDeliveryMessage =
+                        "Delivery of \"\(inFlight.item.text.prefix(48))\" was not confirmed (connection lost)."
                 }
                 promptQueues[key] = restored
             }
@@ -2640,17 +2695,26 @@ final class AgentStreamStore: ObservableObject {
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
-            if var remainingQueue = promptQueues[key], !remainingQueue.isEmpty {
-                remainingQueue.isPaused = true
-                remainingQueue.pauseReason = .disconnected
+            if var remainingQueue = promptQueues[key],
+               !remainingQueue.isEmpty || remainingQueue.unconfirmedDeliveryMessage != nil {
+                if !remainingQueue.isEmpty {
+                    remainingQueue.isPaused = true
+                    remainingQueue.pauseReason = .disconnected
+                    queuedPrompts[key] = remainingQueue.first
+                } else {
+                    remainingQueue.isPaused = false
+                    remainingQueue.pauseReason = nil
+                    editingQueuePanes.remove(key)
+                    queuedPrompts.removeValue(forKey: key)
+                }
                 remainingQueue.reservedInFlightCount = 0
                 promptQueues[key] = remainingQueue
-                queuedPrompts[key] = remainingQueue.first
             } else {
                 editingQueuePanes.remove(key)
                 promptQueues.removeValue(forKey: key)
                 queuedPrompts.removeValue(forKey: key)
             }
+            activeSendTokens.removeValue(forKey: key)
             sendingPanes.remove(key)
             drainInFlight.remove(key)
             paneInfoRevision.removeValue(forKey: key)

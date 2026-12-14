@@ -18063,4 +18063,83 @@ mod ai_and_replay_tests {
         iroh_srv.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn exact_git_root_hello_capability_and_cwd_clears_stale_git_info() {
+        let dir = test_dir("exact-git-root-hello");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, _rx) = daemon.add_client();
+        let resp = daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    client: "exact-git-root-test".into(),
+                    ui: true,
+                    capabilities: Vec::new(),
+                },
+            )
+            .expect("Hello");
+        match resp {
+            Response::Hello { capabilities, .. } => {
+                assert!(
+                    capabilities
+                        .iter()
+                        .any(|c| c == thurm_proto::CAP_EXACT_GIT_ROOT),
+                    "daemon Hello must advertise CAP_EXACT_GIT_ROOT"
+                );
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+
+        // Changing a pane's cwd clears stale GitInfo + probe record so repo A is never paired with repo B.
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+                    cwd: Some("/tmp/repo-a".into()),
+                    env: Vec::new(),
+                    hold: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("create_pane");
+        let pane = daemon.pane(pane_id).expect("pane");
+        {
+            let mut st = pane.state.lock();
+            st.info.cwd = Some("/tmp/repo-a".into());
+            st.info.git = Some(thurm_proto::GitInfo {
+                root: "/tmp/repo-a".into(),
+                branch: "main".into(),
+                added: 0,
+                removed: 0,
+            });
+            st.git_probe = Some((Instant::now(), "/tmp/repo-a".into()));
+
+            // Same cwd is a no-op and keeps cached git info.
+            assert!(!agents::update_pane_cwd(&mut st, "/tmp/repo-a".into()));
+            assert!(st.info.git.is_some());
+
+            // Moving to repo B clears stale repo A git info and probe state immediately.
+            assert!(agents::update_pane_cwd(&mut st, "/tmp/repo-b".into()));
+            assert_eq!(st.info.cwd.as_deref(), Some("/tmp/repo-b"));
+            assert!(st.info.git.is_none());
+            assert!(st.git_probe.is_none());
+        }
+
+        daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -287,7 +287,9 @@ final class AgentPromptQueue: ObservableObject {
         }
 
         if newStatus == .error {
-            pauseQueue(for: key)
+            if oldStatus != .error {
+                pauseQueue(for: key)
+            }
             return
         }
 
@@ -315,6 +317,9 @@ final class AgentPromptQueue: ObservableObject {
             var changed = false
             if !state.queued.isEmpty {
                 state.isPaused = true
+                changed = true
+            } else if state.isPaused {
+                state.isPaused = false
                 changed = true
             }
             if state.isSending || inFlight != nil {
@@ -413,6 +418,9 @@ final class AgentPromptQueue: ObservableObject {
                             errorMessage: "Review queue is full",
                             kind: .other
                         )
+                        if state.queued.isEmpty {
+                            state.isPaused = false
+                        }
                         self.queues[pane] = state
                         completion?(.rejected("Review queue is full"))
                         return
@@ -430,6 +438,9 @@ final class AgentPromptQueue: ObservableObject {
                         errorMessage: message,
                         kind: classification.kind
                     )
+                    if state.queued.isEmpty {
+                        state.isPaused = false
+                    }
                     self.queues[pane] = state
                     completion?(.rejected(message))
                 }
@@ -447,10 +458,14 @@ final class AgentPromptQueue: ObservableObject {
     }
 
     private func storeOrPrune(_ state: PaneQueueState, for pane: PaneKey) {
-        if state.queued.isEmpty && !state.isSending && state.failedPrompt == nil && state.lastSuccessAt == nil {
+        var normalized = state
+        if normalized.queued.isEmpty && !normalized.isSending {
+            normalized.isPaused = false
+        }
+        if normalized.queued.isEmpty && !normalized.isSending && normalized.failedPrompt == nil && normalized.lastSuccessAt == nil {
             queues.removeValue(forKey: pane)
         } else {
-            queues[pane] = state
+            queues[pane] = normalized
         }
     }
 

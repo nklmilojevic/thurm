@@ -622,6 +622,7 @@ pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
 
 /// The daemon's Git probe queries `rev-parse --show-toplevel` separately and strips only Git's
 /// single trailing `\n` output delimiter so `GitInfo.root` preserves path whitespace verbatim.
+/// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
 pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
 
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
@@ -6093,6 +6094,15 @@ mod tests {
                 .unwrap()
                 .len(),
             AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn cap_exact_git_root_wire_contract() {
+        assert_eq!(CAP_EXACT_GIT_ROOT, "exact-git-root");
+        assert!(
+            !CAPABILITIES.contains(&CAP_EXACT_GIT_ROOT),
+            "CAP_EXACT_GIT_ROOT is daemon-advertised and intentionally omitted from shared CAPABILITIES"
         );
     }
 }

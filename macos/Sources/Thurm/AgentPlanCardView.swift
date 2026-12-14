@@ -92,45 +92,15 @@ struct AgentPlanCardModel: Equatable, Sendable {
     }
 
     /// Resolves the active plan for a pane, preferring live `TodoStore` checklists and falling
-    /// back to structured plan steps parsed from the latest agent plan tool call in the stream.
+    /// back to pre-parsed transcript plan steps cached on `PaneAgentStream`.
     nonisolated static func resolve(
         todoList: TodoList?,
-        streamItems: [AgentItem]
+        cachedTranscriptPlan: [AgentPlanStep]?
     ) -> AgentPlanCardModel? {
-        if let todoList, !todoList.isEmpty {
-            var groups: [AgentPlanGroup] = []
-            for (groupIndex, group) in todoList.groups.enumerated() {
-                let rawTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let normalizedTitle = rawTitle.isEmpty ? nil : rawTitle
-                let steps = group.items.map { item in
-                    AgentPlanStep(
-                        id: "todo-\(item.id)",
-                        text: item.text,
-                        status: item.status,
-                        groupTitle: normalizedTitle,
-                        todoItemID: item.id
-                    )
-                }
-                if !steps.isEmpty {
-                    groups.append(AgentPlanGroup(
-                        id: "todo-group-\(groupIndex)",
-                        title: normalizedTitle,
-                        steps: steps
-                    ))
-                }
-            }
-            if !groups.isEmpty {
-                let singleTitle = groups.count == 1 ? (groups[0].title ?? "") : ""
-                let title = singleTitle.isEmpty ? "Plan" : singleTitle
-                // Avoid duplicating the heading when a single group's title is already the card title.
-                let normalizedGroups: [AgentPlanGroup] = groups.count == 1 && !singleTitle.isEmpty
-                    ? [AgentPlanGroup(id: groups[0].id, title: nil, steps: groups[0].steps)]
-                    : groups
-                return AgentPlanCardModel(title: title, groups: normalizedGroups, source: .todoStore)
-            }
+        if let fromTodos = resolveTodoList(todoList) {
+            return fromTodos
         }
-
-        if let parsed = parseLatestTranscriptPlan(in: streamItems), !parsed.isEmpty {
+        if let parsed = cachedTranscriptPlan, !parsed.isEmpty {
             return AgentPlanCardModel(
                 title: "Plan",
                 groups: [AgentPlanGroup(id: "transcript-0", title: nil, steps: parsed)],
@@ -140,8 +110,53 @@ struct AgentPlanCardModel: Equatable, Sendable {
         return nil
     }
 
+    /// Resolves the active plan for a pane, preferring live `TodoStore` checklists and falling
+    /// back to structured plan steps parsed from the latest agent plan tool call in the stream.
+    nonisolated static func resolve(
+        todoList: TodoList?,
+        streamItems: [AgentItem]
+    ) -> AgentPlanCardModel? {
+        if let fromTodos = resolveTodoList(todoList) {
+            return fromTodos
+        }
+        return resolve(todoList: nil, cachedTranscriptPlan: parseLatestTranscriptPlan(in: streamItems))
+    }
+
+    nonisolated private static func resolveTodoList(_ todoList: TodoList?) -> AgentPlanCardModel? {
+        guard let todoList, !todoList.isEmpty else { return nil }
+        var groups: [AgentPlanGroup] = []
+        for (groupIndex, group) in todoList.groups.enumerated() {
+            let rawTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedTitle = rawTitle.isEmpty ? nil : rawTitle
+            let steps = group.items.map { item in
+                AgentPlanStep(
+                    id: "todo-\(item.id)",
+                    text: item.text,
+                    status: item.status,
+                    groupTitle: normalizedTitle,
+                    todoItemID: item.id
+                )
+            }
+            if !steps.isEmpty {
+                groups.append(AgentPlanGroup(
+                    id: "todo-group-\(groupIndex)",
+                    title: normalizedTitle,
+                    steps: steps
+                ))
+            }
+        }
+        guard !groups.isEmpty else { return nil }
+        let singleTitle = groups.count == 1 ? (groups[0].title ?? "") : ""
+        let title = singleTitle.isEmpty ? "Plan" : singleTitle
+        // Avoid duplicating the heading when a single group's title is already the card title.
+        let normalizedGroups: [AgentPlanGroup] = groups.count == 1 && !singleTitle.isEmpty
+            ? [AgentPlanGroup(id: groups[0].id, title: nil, steps: groups[0].steps)]
+            : groups
+        return AgentPlanCardModel(title: title, groups: normalizedGroups, source: .todoStore)
+    }
+
     /// Scans backward for the most recent plan/todo tool call (`TodoWrite`, `update_plan`,
-    /// `write_todos`, `TaskUpdate`, etc.) and extracts checkbox or JSON plan steps.
+    /// `update_steps`, `write_todos`, etc.) and extracts checkbox or JSON plan steps.
     /// Returns `[]` (stopping scan) when the latest plan tool explicitly cleared its array.
     nonisolated static func parseLatestTranscriptPlan(in items: [AgentItem]) -> [AgentPlanStep]? {
         for item in items.reversed() {
@@ -189,6 +204,7 @@ struct AgentPlanCardModel: Equatable, Sendable {
                 var out: [AgentPlanStep] = []
                 for (idx, entry) in entries.enumerated() {
                     let text = (jsonString(entry["content"])
+                        ?? jsonString(entry["description"])
                         ?? jsonString(entry["title"])
                         ?? jsonString(entry["step"])
                         ?? jsonString(entry["text"])
@@ -211,9 +227,9 @@ struct AgentPlanCardModel: Equatable, Sendable {
             }
         }
 
-        // 2. Fallback: Markdown checklist lines (`- [x]`, `- [~]`, `- [ ]`).
+        // 2. Fallback: Markdown checklist lines (`- [x]`, `- [~]`, `- [/]`, `- [ ]`).
         var out: [AgentPlanStep] = []
-        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: true)
+        let lines = trimmed.split(whereSeparator: \.isNewline)
         for (idx, rawLine) in lines.enumerated() {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             let status: TodoStatus
@@ -221,7 +237,7 @@ struct AgentPlanCardModel: Equatable, Sendable {
             if line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ") || line.hasPrefix("* [x] ") || line.hasPrefix("* [X] ") {
                 status = .done
                 body = line.dropFirst(6)
-            } else if line.hasPrefix("- [~] ") || line.hasPrefix("* [~] ") || line.hasPrefix("- [/] ") {
+            } else if line.hasPrefix("- [~] ") || line.hasPrefix("* [~] ") || line.hasPrefix("- [/] ") || line.hasPrefix("* [/] ") {
                 status = .active
                 body = line.dropFirst(6)
             } else if line.hasPrefix("- [ ] ") || line.hasPrefix("* [ ] ") {
@@ -242,13 +258,13 @@ struct AgentPlanCardModel: Equatable, Sendable {
 /// re-render ONLY the Plan Card without invalidating `AgentChatTimelineView` or thrashing scroll.
 struct AgentMacInlinePlanSection: View {
     let pane: PaneKey
-    let streamItems: [AgentItem]
+    let cachedTranscriptPlan: [AgentPlanStep]?
     let chrome: ChromePalette
     let typography: AgentChatTypography
 
     var body: some View {
         let todoList = TodoStore.shared.list(host: pane.host, key: .pane(pane.id))
-        if let model = AgentPlanCardModel.resolve(todoList: todoList, streamItems: streamItems) {
+        if let model = AgentPlanCardModel.resolve(todoList: todoList, cachedTranscriptPlan: cachedTranscriptPlan) {
             AgentMacInlinePlanCardView(
                 model: model,
                 chrome: chrome,

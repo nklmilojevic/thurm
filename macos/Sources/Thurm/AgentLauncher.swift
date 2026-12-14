@@ -222,20 +222,29 @@ struct AgentLaunchRequest: Equatable, Sendable {
         return trimmed
     }
 
-    nonisolated static func sanitizeInitialPrompt(_ raw: String?) -> String? {
-        guard let raw else { return nil }
+    /// Validates and sanitizes an initial launch prompt, stripping only Unicode `Cc` control
+    /// scalars (while preserving `\n`, `\t`, and Unicode `Cf` format scalars like ZWJ/ZWNJ).
+    /// Returns `.success(nil)` for empty or stripped-empty prompts, and `.failure(.promptTooLarge)`
+    /// only when the cleaned prompt exceeds `maxInitialPromptBytes`.
+    nonisolated static func validateInitialPrompt(_ raw: String?) -> Result<String?, AgentLauncherError> {
+        guard let raw else { return .success(nil) }
         let normalized = AgentStreamStore.normalizePromptText(raw)
         let filteredScalars = normalized.unicodeScalars.filter { scalar in
             if scalar == "\n" || scalar == "\t" { return true }
-            return !CharacterSet.controlCharacters.contains(scalar)
+            return scalar.properties.generalCategory != .control
         }
         let cleaned = String(String.UnicodeScalarView(filteredScalars))
         guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+            return .success(nil)
         }
         guard cleaned.utf8.count <= maxInitialPromptBytes else {
-            return nil
+            return .failure(.promptTooLarge)
         }
+        return .success(cleaned)
+    }
+
+    nonisolated static func sanitizeInitialPrompt(_ raw: String?) -> String? {
+        guard case .success(let cleaned) = validateInitialPrompt(raw) else { return nil }
         return cleaned
     }
 
@@ -498,7 +507,7 @@ final class AgentLauncherService {
                     id: id,
                     force: false,
                     runTeardown: true,
-                    deferOnOffline: false
+                    deferOnOffline: true
                 )
             },
             setTaskPane: { taskId, paneId in
@@ -510,6 +519,9 @@ final class AgentLauncherService {
                 if let sourceTab = sm.tab(for: sourcePane) {
                     sourceTab.content.setChatActive(false, for: sourcePane, userInitiated: false)
                 }
+                if newPane.isRemote {
+                    sm.pendingCreatedRemotePanes[newPane.host, default: []].insert(newPane)
+                }
                 _ = sm.newTab(from: ctrl, pane: newPane, reveal: true)
                 if let newTab = sm.tab(for: newPane) {
                     newTab.content.setChatActive(true, for: newPane, userInitiated: true)
@@ -517,8 +529,8 @@ final class AgentLauncherService {
             },
             surfacePromptOutcomeInDestination: { pane, prompt, outcome in
                 let sm = SessionManager.shared
-                var targetController = sm.tab(for: pane)?.content.chatController(for: pane)
-                let isLiveTab = targetController != nil
+                let liveTab = sm.tab(for: pane)
+                var targetController = liveTab?.content.chatController(for: pane)
                 if targetController == nil,
                    let (ws, idx) = sm.hiddenTabLocation(for: pane),
                    let cached = ws.cachedTabs,
@@ -546,7 +558,12 @@ final class AgentLauncherService {
                 case .connectionSuperseded:
                     return false
                 }
-                if isLiveTab {
+                if let liveTab,
+                   liveTab.isSelected,
+                   liveTab.content.isChatActive(pane),
+                   liveTab.content.focusedPane == pane,
+                   !liveTab.content.isChatDrawerOpen(pane),
+                   !chatCtrl.view.isHiddenOrHasHiddenAncestor {
                     chatCtrl.focusComposer()
                 }
                 return true
@@ -697,10 +714,11 @@ final class AgentLauncherService {
 
     /// Resolves the source directory passed to `TasksStore.prepare` for a `.newWorktree` launch.
     /// - Local panes pass unmodified `PaneInfo.cwd` (falling back to `git.root`).
-    /// - Remote panes on daemons advertising `"exact-git-root"` pass the exact lossless `git.root`.
-    /// - Remote panes on legacy daemons (whose `git::probe` trims `git.root`) require `PaneInfo.cwd`
-    ///   to verify the exact root boundary (`cwd == root` or `cwd` inside `root + "/"`), failing
-    ///   closed when the mapping cannot be verified so an unspaced sibling checkout is never chosen.
+    /// - Remote panes on legacy daemons without `"exact-git-root"` fail closed unconditionally
+    ///   (never validating a trimmed root against a logical `cwd` that could traverse a symlink).
+    /// - Remote panes on modern `"exact-git-root"` daemons verify that `git.root` is consistent
+    ///   with `PaneInfo.cwd` so a stale cached root from repo A is never snapshotted when `cwd`
+    ///   has already moved to repo B.
     nonisolated static func resolveWorktreeSourceDirectory(
         host: HostId,
         info: PaneInfo?,
@@ -717,8 +735,8 @@ final class AgentLauncherService {
             }
             return rawGitRoot
         }
-        if hasExactGitRoot {
-            return rawGitRoot
+        guard hasExactGitRoot else {
+            throw AgentLauncherError.unverifiedRemoteRepositoryRoot
         }
         guard let rawCwd = info?.cwd,
               !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -749,11 +767,7 @@ final class AgentLauncherService {
         guard option.available else {
             throw AgentLauncherError.unavailablePreset(option.name)
         }
-        let rawTrimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let sanitizedPrompt = AgentLaunchRequest.sanitizeInitialPrompt(initialPrompt)
-        if !rawTrimmed.isEmpty && sanitizedPrompt == nil {
-            throw AgentLauncherError.promptTooLarge
-        }
+        let sanitizedPrompt = try AgentLaunchRequest.validateInitialPrompt(initialPrompt).get()
 
         let launchEpoch = transport.connectionEpoch(host)
         preferences.setLastPreset(option.preset, for: host)
@@ -775,6 +789,7 @@ final class AgentLauncherService {
             )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
+                await transport.cleanupWorktreeTask(record.id)
                 throw AgentLauncherError.connectionSuperseded(host)
             }
             createdTask = record
@@ -826,6 +841,10 @@ final class AgentLauncherService {
             }
         }
 
+        if case .definiteRejection = createResult, let taskId = createdTask?.id {
+            await transport.cleanupWorktreeTask(taskId)
+        }
+
         guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
             throw AgentLauncherError.connectionSuperseded(host)
         }
@@ -835,9 +854,6 @@ final class AgentLauncherService {
         case .created(let id):
             paneId = id
         case .definiteRejection(let message):
-            if let taskId = createdTask?.id {
-                await transport.cleanupWorktreeTask(taskId)
-            }
             throw AgentLauncherError.daemon(message)
         case .ambiguous(let detail):
             // Never delete a prepared worktree on an ambiguous RPC outcome: the daemon may have
@@ -933,6 +949,7 @@ final class AgentLauncherState {
     }
 
     func applyOptions(_ loaded: [AgentLaunchOption], host: HostId, preferences: AgentLauncherPreferences = .shared) {
+        let wasLoaded = hasLoadedOnce
         let previousPreset = selectedPreset
         options = loaded
         hasLoadedOnce = true
@@ -950,15 +967,16 @@ final class AgentLauncherState {
         selectedPreset = desiredPreset
 
         if let opt = selectedOption {
-            if desiredPreset != previousPreset {
+            let presetChanged = desiredPreset != previousPreset
+            if presetChanged {
                 selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
             } else {
                 selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
             }
             let models = opt.selectableModels
-            if let cur = selectedModel, !models.contains(cur) {
+            if !wasLoaded || presetChanged {
                 selectedModel = opt.defaultModel
-            } else if selectedModel == nil {
+            } else if let cur = selectedModel, !models.contains(cur) {
                 selectedModel = opt.defaultModel
             }
         } else {
@@ -972,8 +990,8 @@ final class AgentLauncherState {
         let changed = selectedPreset != opt.preset
         selectedPreset = opt.preset
         preferences.setLastPreset(opt.preset, for: host)
-        selectedModel = opt.defaultModel
         if changed {
+            selectedModel = opt.defaultModel
             selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
         } else {
             selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
