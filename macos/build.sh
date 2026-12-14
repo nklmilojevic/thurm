@@ -142,6 +142,7 @@ SWIFT_BUILD_FLAGS=(--build-system "$SWIFT_BUILD_SYSTEM")
 SWIFT_SCRATCH="$HERE/.build"
 if [[ "$INSTALL" == 1 && "$DISTRIBUTION" == 0 ]]; then
     # A concurrent SwiftPM clean can remove the build database during installation.
+    unset SWIFTPM_BUILD_DIR
     SWIFT_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/thurm-install.XXXXXXXX")"
     trap 'rm -rf "$SWIFT_SCRATCH"' EXIT
     SWIFT_BUILD_FLAGS+=(--scratch-path "$SWIFT_SCRATCH")

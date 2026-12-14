@@ -68,7 +68,7 @@ class BuildEnvironmentTests(unittest.TestCase):
         result = subprocess.run(
             ["/bin/bash", "-c", HARNESS, "build", *args], cwd=self.root,
             env={"HOME": str(self.root), "TMPDIR": str(self.root), "THURM_VERSION": "1",
-                 "PATH": "/fake/bin:/usr/bin:/bin", "SDKROOT": "/fake/sdk",
+                 "SWIFTPM_BUILD_DIR": ".build", "PATH": "/fake/bin:/usr/bin:/bin", "SDKROOT": "/fake/sdk",
                  "CC": "fake-cc", "CXX": "fake-cxx", LINKER: "fake-linker"},
             capture_output=True, text=True,
         )
@@ -83,6 +83,8 @@ class BuildEnvironmentTests(unittest.TestCase):
             lines = (self.root / f"{stage}.env").read_text().splitlines()
             env = dict(line.split("=", 1) for line in lines)
             with self.subTest(stage=stage):
+                if stage == "swift":
+                    self.assertNotIn("SWIFTPM_BUILD_DIR", env)
                 self.assertEqual(env["SDKROOT"], str(self.root / "Xcode.sdk"))
                 self.assertEqual(env["CC"], "/usr/bin/clang")
                 self.assertEqual(env["CXX"], "/usr/bin/clang++")
