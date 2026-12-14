@@ -28,14 +28,19 @@ impl Daemon {
     /// Runs the git probes requested by the monitor, one at a time.
     pub fn git_worker(self: Arc<Self>) {
         loop {
-            if self.shutdown.load(Ordering::Acquire) {
+            if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            let (id, cwd) = match self.git_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(item) => item,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            let (id, cwd) = crossbeam_channel::select! {
+                recv(self.git_shutdown_rx) -> _ => break,
+                recv(self.git_rx) -> msg => match msg {
+                    Ok(item) => item,
+                    Err(_) => break,
+                },
             };
+            if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
             let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
             let mut st = pane.state.lock();

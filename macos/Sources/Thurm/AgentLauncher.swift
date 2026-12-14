@@ -612,6 +612,7 @@ final class AgentLauncherService {
         guard transport.isConnected(host) else {
             return transport.cachedPresets(host).map(AgentLaunchOption.fromLegacyPreset)
         }
+        let startEpoch = transport.connectionEpoch(host)
         if transport.hasCapability(host, "agent-launcher") {
             let decoded: [AgentLaunchOption]? = await withCheckedContinuation { cont in
                 transport.requestAsync("ListAgentLaunchOptions", host, Core.mainThreadTimeout) { resp in
@@ -620,6 +621,9 @@ final class AgentLauncherService {
             }
             if let decoded {
                 return decoded
+            }
+            guard transport.isConnected(host), transport.connectionEpoch(host) == startEpoch else {
+                return transport.cachedPresets(host).map(AgentLaunchOption.fromLegacyPreset)
             }
         }
         let fallback: [AgentLaunchOption]? = await withCheckedContinuation { cont in
@@ -1037,6 +1041,13 @@ final class AgentLauncherState {
         isLoadingOptions = true
         let loaded = await service.fetchOptions(for: host)
         guard optionsLoadToken == token else { return }
+        let currentEpoch: Int? = service.transport.isConnected(host)
+            ? service.transport.connectionEpoch(host)
+            : nil
+        guard currentEpoch == targetEpoch else {
+            isLoadingOptions = false
+            return
+        }
         loadedConnectionEpoch = targetEpoch
         applyOptions(loaded, host: host, preferences: service.preferences)
     }

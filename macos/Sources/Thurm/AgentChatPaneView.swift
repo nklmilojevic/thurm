@@ -1412,6 +1412,7 @@ private struct AgentChatTimelineView: View {
         let currentTypography = typography
         let gitRoot = paneState.gitRoot
         let cwd = paneState.cwd
+        let taskEpoch = launcherConnectedEpoch
         let summaries = store.turnSummaries(
             for: pane,
             stream: stream,
@@ -1577,11 +1578,14 @@ private struct AgentChatTimelineView: View {
                         }
                     }
                 }
-                .task(id: "\(pane.host)/\(paneState.hasAgent)/\(launcherConnectedEpoch.map(String.init) ?? "offline")") {
+                .task(id: "\(pane.host)/\(paneState.hasAgent)/\(taskEpoch.map(String.init) ?? "offline")") {
                     guard !paneState.hasAgent else { return }
                     let currentEpoch: Int? = store.isConnected(pane.host) ? store.connectionEpoch(pane.host) : nil
-                    if launcherConnectedEpoch != currentEpoch {
-                        launcherConnectedEpoch = currentEpoch
+                    if taskEpoch != currentEpoch {
+                        if launcherConnectedEpoch != currentEpoch {
+                            launcherConnectedEpoch = currentEpoch
+                        }
+                        return
                     }
                     if !launcherState.hasLoadedOnce || launcherState.loadedConnectionEpoch != currentEpoch {
                         await launcherState.loadOptions(for: pane.host)

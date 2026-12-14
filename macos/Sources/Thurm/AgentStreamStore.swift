@@ -1764,6 +1764,10 @@ final class AgentStreamStore: ObservableObject {
     func resumeQueue(for pane: PaneKey) {
         guard isConnected(pane.host) else { return }
         guard let freshInfo = resolvedPaneInfo(for: pane) else { return }
+        if lastKnownPaneInfo[pane] == nil {
+            lastKnownPaneInfo[pane] = freshInfo
+            paneInfoEpoch[pane] = connectionEpoch(pane.host)
+        }
 
         if let agent = freshInfo.agent {
             reconcileQueueSession(for: pane, agentKind: agent.kind, sessionId: agent.sessionId)

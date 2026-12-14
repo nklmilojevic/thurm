@@ -2145,6 +2145,28 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
         vm.composerDraft.clear()
 
+        // 2b-ii. Catch branch: draft superseded by replaceDraft (without clear) while hasAgent == false ->
+        //        leaves draftText, composerBannerError, and launcherState.errorMessage untouched and records
+        //        a copy-only recovery.
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
+        XCTAssertFalse(vm.paneState.hasAgent)
+        gate.replyPayload = ["error": "stale failure"]
+        let catchReplaceTask = try await startLaunch("Catch replace prompt")
+        let clearGenBeforeReplace = vm.composerDraft.clearGeneration
+        vm.composerDraft.replaceDraft(text: "Fresh error-path draft")
+        XCTAssertEqual(vm.composerDraft.clearGeneration, clearGenBeforeReplace)
+        XCTAssertFalse(vm.paneState.hasAgent)
+        try XCTUnwrap(gate.release)()
+        await catchReplaceTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "Fresh error-path draft")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
+        XCTAssertNil(vm.launcherState.errorMessage)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[0].prompt, "Catch replace prompt")
+        XCTAssertFalse(vm.composerDraft.unconfirmedPromptRecoveries[0].allowLoadIntoDraft)
+        vm.composerDraft.clear()
+
         // 2c. Do branch (.unconfirmedDelivery, !preservedInDestination): draft superseded by replaceDraft (without clear)
         //     leaves draftText/composerBannerError untouched and preserves copy-only recovery.
         store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
@@ -2443,7 +2465,9 @@ final class AgentChatRedesignTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         @MainActor final class LoadGate {
+            var connected = true
             var epoch = 1
+            var requestedMethods: [String] = []
             var heldCompletions: [(@MainActor @Sendable (Any?) -> Void)] = []
             var startedCont: CheckedContinuation<Void, Never>?
         }
@@ -2451,9 +2475,12 @@ final class AgentChatRedesignTests: XCTestCase {
 
         let transport = AgentLauncherService.Transport(
             hasCapability: { _, cap in cap == "agent-launcher" },
-            isConnected: { _ in true },
+            isConnected: { _ in gate.connected },
             connectionEpoch: { _ in gate.epoch },
-            requestAsync: { _, _, _, completion in
+            requestAsync: { obj, _, _, completion in
+                if let method = obj as? String {
+                    gate.requestedMethods.append(method)
+                }
                 gate.heldCompletions.append(completion)
                 gate.startedCont?.resume()
                 gate.startedCont = nil
@@ -2471,11 +2498,24 @@ final class AgentChatRedesignTests: XCTestCase {
         let service = AgentLauncherService(transport: transport, preferences: AgentLauncherPreferences(defaults: defaults))
         let state = AgentLauncherState()
 
-        // Start epoch-1 load (held in flight).
         var task1: Task<Void, Never>?
+        var task2: Task<Void, Never>?
+        defer {
+            let remaining = gate.heldCompletions
+            gate.heldCompletions.removeAll()
+            for complete in remaining {
+                complete(nil)
+            }
+        }
+
+        // Start epoch-1 load (held in flight).
         await withCheckedContinuation { cont in
             gate.startedCont = cont
             task1 = Task { @MainActor in
+                defer {
+                    gate.startedCont?.resume()
+                    gate.startedCont = nil
+                }
                 await state.loadOptions(for: testHost, service: service)
             }
         }
@@ -2484,18 +2524,29 @@ final class AgentChatRedesignTests: XCTestCase {
 
         // Reconnect bumps epoch to 2 while epoch-1 load is still in flight -> must NOT exit early!
         gate.epoch = 2
-        var task2: Task<Void, Never>?
         await withCheckedContinuation { cont in
             gate.startedCont = cont
             task2 = Task { @MainActor in
+                defer {
+                    gate.startedCont?.resume()
+                    gate.startedCont = nil
+                }
                 await state.loadOptions(for: testHost, service: service)
             }
         }
-        XCTAssertEqual(gate.heldCompletions.count, 2, "Reconnect loadOptions must supersede in-flight load instead of exiting early")
+        guard gate.heldCompletions.count == 2 else {
+            XCTFail("Reconnect loadOptions must supersede in-flight load instead of exiting early (got \(gate.heldCompletions.count) requests)")
+            let remaining = gate.heldCompletions
+            gate.heldCompletions.removeAll()
+            for complete in remaining { complete(nil) }
+            await task1?.value
+            await task2?.value
+            return
+        }
 
         // Epoch-2 reply lands first -> applies fresh options and epoch 2.
-        let complete1 = gate.heldCompletions[0]
-        let complete2 = gate.heldCompletions[1]
+        let complete1 = gate.heldCompletions.removeFirst()
+        let complete2 = gate.heldCompletions.removeFirst()
         complete2([
             "AgentLaunchOptions": [[
                 "kind": "codex",
@@ -2527,6 +2578,35 @@ final class AgentChatRedesignTests: XCTestCase {
         await task1?.value
         XCTAssertEqual(state.options.map(\.preset), ["codex"], "Stale loadOptions reply must not overwrite newer reconnect options")
         XCTAssertEqual(state.loadedConnectionEpoch, 2)
+
+        // Disconnect while a new epoch-3 load is in flight: failed ListAgentLaunchOptions must NOT send
+        // ListAgentPresets fallback AND must NOT stamp loadedConnectionEpoch=3 or overwrite existing options.
+        gate.epoch = 3
+        gate.requestedMethods.removeAll()
+        var task3: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            gate.startedCont = cont
+            task3 = Task { @MainActor in
+                defer {
+                    gate.startedCont?.resume()
+                    gate.startedCont = nil
+                }
+                await state.loadOptions(for: testHost, service: service)
+            }
+        }
+        guard gate.heldCompletions.count == 1 else {
+            XCTFail("Expected in-flight epoch-3 request")
+            await task3?.value
+            return
+        }
+        gate.connected = false
+        let complete3 = gate.heldCompletions.removeFirst()
+        complete3(nil)
+        await task3?.value
+        XCTAssertEqual(gate.requestedMethods, ["ListAgentLaunchOptions"], "Disconnected fetchOptions must bail before ListAgentPresets fallback")
+        XCTAssertFalse(state.isLoadingOptions)
+        XCTAssertEqual(state.loadedConnectionEpoch, 2, "Stale epoch-3 load after disconnect must not stamp loadedConnectionEpoch")
+        XCTAssertEqual(state.options.map(\.preset), ["codex"], "Stale epoch-3 load after disconnect must not overwrite options")
     }
 
     func testAgentPromptQueuePostDisconnectResumeSeedsStatusAndSendNextNowClearsPauseImmediately() throws {
@@ -2601,8 +2681,34 @@ final class AgentChatRedesignTests: XCTestCase {
         queue.sendNextNow(for: pane)
         XCTAssertFalse(queue.state(for: pane).isPaused)
         heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        heldCompletion = nil
         XCTAssertTrue(queue.state(for: pane).isPaused, "Busy-race re-insert from paused sendNextNow must restore wasPaused")
         XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Concurrent follow-up"])
+
+        // 5. Explicit user Resume while a paused multi-item sendNextNow is in flight clears in-flight wasPaused so
+        //    a subsequent busy failure does NOT undo Resume.
+        queue.enqueueOrSend(pane: pane, locationLabel: "b.swift:L3", promptText: "Second paused item", singleLineFallback: "Second paused item")
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+        queue.sendNextNow(for: pane)
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+        queue.resumeQueue(for: pane)
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+        heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        heldCompletion = nil
+        XCTAssertFalse(queue.state(for: pane).isPaused, "Busy recovery must not undo an explicit Resume issued while sendNextNow was in flight")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Concurrent follow-up", "Second paused item"])
+
+        // 6. Enqueue while agent is busy with unseeded lastObservedStatus (cold restore / post-disconnect) seeds status
+        //    so subsequent .idle transition drains cleanly.
+        queue.clearPane(pane)
+        holdSubmit = false
+        sent.removeAll()
+        status = .working
+        queue.enqueueOrSend(pane: pane, locationLabel: "c.swift:L1", promptText: "Seeded on enqueue", singleLineFallback: "Seeded on enqueue")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Seeded on enqueue"])
+        status = .idle
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Seeded on enqueue"], "enqueueOrSend must seed lastObservedStatus when unseeded so .working -> .idle drains")
     }
 
     func testAgentStreamStoreHostResyncDeferredErrorResumeAndOverlappingSendTokens() throws {
@@ -2688,5 +2794,30 @@ final class AgentChatRedesignTests: XCTestCase {
         completeFirst(["AgentPrompt": "Submitted"])
         XCTAssertFalse(store.sendingPanes.contains(paneB))
         XCTAssertFalse(paneBState.isSending)
+
+        // 4. Post-resync .error resume via SessionManager.shared.panes (when lastKnownPaneInfo is nil) seeds
+        //    lastKnownPaneInfo so a subsequent repeated .error notePaneInfoUpdated does NOT spuriously re-pause.
+        holdNext = false
+        let paneC = PaneKey(host, 9503)
+        defer {
+            store.clearPane(paneC)
+            SessionManager.shared.panes.removeValue(forKey: paneC)
+        }
+        store.clearHost(host)
+        SessionManager.shared.panes[paneC] = try makePaneInfo(host: host, id: 9503, status: "Error", sessionId: "sess-c")
+        store.noteHostResynced(host)
+        store.queuePrompt(pane: paneC, text: "Post-resync err 1", attachments: [])
+        store.queuePrompt(pane: paneC, text: "Post-resync err 2", attachments: [])
+        store.pauseQueue(for: paneC, reason: .turnError)
+
+        store.resumeQueue(for: paneC)
+        XCTAssertTrue(submitted.contains("Post-resync err 1"))
+        XCTAssertFalse(store.promptQueue(for: paneC).isPaused)
+
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9503, status: "Error", sessionId: "sess-c"))
+        XCTAssertFalse(
+            store.promptQueue(for: paneC).isPaused,
+            "resumeQueue must seed lastKnownPaneInfo so repeated .error tick after resync does not re-pause remaining items"
+        )
     }
 }

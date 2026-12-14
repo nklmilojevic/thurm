@@ -18209,21 +18209,25 @@ mod ai_and_replay_tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_repo_a_broadcast = false;
+        let mut saw_repo_b_broadcast = false;
         let mut converged_to_b = false;
-        while Instant::now() < deadline {
+        let drain_broadcasts = |saw_a: &mut bool, saw_b: &mut bool| {
             while let Ok(msg) = rx.try_recv() {
                 if let ServerMessage::Event(Event::PaneInfo(info)) = msg
                     && info.id == pane_id
                     && let Some(git) = info.git
                 {
                     if git.root == expected_a.root {
-                        saw_repo_a_broadcast = true;
+                        *saw_a = true;
                     }
                     if git.root == expected_b.root {
-                        converged_to_b = true;
+                        *saw_b = true;
                     }
                 }
             }
+        };
+        while Instant::now() < deadline {
+            drain_broadcasts(&mut saw_repo_a_broadcast, &mut saw_repo_b_broadcast);
             {
                 let st = pane.state.lock();
                 if let Some(git) = st.info.git.as_ref() {
@@ -18240,8 +18244,10 @@ mod ai_and_replay_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        daemon.shutdown.store(true, Ordering::Release);
+        daemon.notify_shutdown();
         worker.join().unwrap();
+        // Drain any PaneInfo events queued between the last poll and worker exit.
+        drain_broadcasts(&mut saw_repo_a_broadcast, &mut saw_repo_b_broadcast);
 
         assert!(
             !saw_repo_a_broadcast,
@@ -18251,6 +18257,10 @@ mod ai_and_replay_tests {
             converged_to_b,
             "git_worker must re-enqueue current cwd and converge st.info.git to repo_b"
         );
+        assert!(
+            saw_repo_b_broadcast,
+            "git_worker must broadcast PaneInfo once st.info.git converges to repo_b"
+        );
         {
             let st = pane.state.lock();
             assert_eq!(
@@ -18258,6 +18268,104 @@ mod ai_and_replay_tests {
                 Some(expected_b.root.as_str())
             );
             assert!(!st.git_pending);
+        }
+
+        daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_pane_agent_now_broadcasts_cwd_only_change_and_clears_stale_git() {
+        let dir = test_dir("refresh-cwd-only-broadcast");
+        let live_dir = dir.join("live-dir");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_dir_canon = std::fs::canonicalize(&live_dir).unwrap();
+        let live_dir_str = live_dir_canon.to_string_lossy().into_owned();
+
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+        client.ui.store(true, Ordering::Relaxed);
+
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    command: Some(vec!["/bin/cat".into()]),
+                    cwd: Some(live_dir_str.clone()),
+                    env: Vec::new(),
+                    hold: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("create_pane");
+        let pane = daemon.pane(pane_id).expect("pane");
+
+        // Wait briefly for the child process to settle into live_dir and establish foreground.
+        let settle_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle_deadline {
+            daemon.refresh_pane_agent_now(&pane);
+            let st = pane.state.lock();
+            if st.info.cwd.as_deref() == Some(live_dir_str.as_str()) && st.info.foreground.is_some()
+            {
+                break;
+            }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let st = pane.state.lock();
+            assert_eq!(st.info.cwd.as_deref(), Some(live_dir_str.as_str()));
+            assert!(st.info.foreground.is_some());
+        }
+
+        // Inject stale cwd + stale GitInfo without OSC shell integration while keeping foreground unchanged.
+        {
+            let mut st = pane.state.lock();
+            st.osc_cwd = None;
+            st.shell_integration_seen = false;
+            st.info.cwd = Some("/tmp/stale-repo-a".into());
+            st.info.git = Some(thurm_proto::GitInfo {
+                root: "/tmp/stale-repo-a".into(),
+                branch: "main".into(),
+                added: 1,
+                removed: 0,
+            });
+            st.git_probe = Some((Instant::now(), "/tmp/stale-repo-a".into()));
+        }
+        while rx.try_recv().is_ok() {}
+
+        daemon.refresh_pane_agent_now(&pane);
+
+        let mut broadcast_match: Option<thurm_proto::PaneInfo> = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Event(Event::PaneInfo(info)) = msg
+                && info.id == pane_id
+            {
+                broadcast_match = Some(info);
+            }
+        }
+        let info = broadcast_match.expect("cwd-only change in refresh_pane_agent_now must broadcast PaneInfo");
+        assert_eq!(info.cwd.as_deref(), Some(live_dir_str.as_str()));
+        assert!(
+            info.git.is_none(),
+            "cwd-only broadcast must clear stale GitInfo to None"
+        );
+        {
+            let st = pane.state.lock();
+            assert_eq!(st.info.cwd.as_deref(), Some(live_dir_str.as_str()));
+            assert!(st.info.git.is_none());
+            assert!(st.git_probe.is_none());
         }
 
         daemon.close_pane(pane_id);

@@ -61,7 +61,7 @@ final class AgentPromptQueue: ObservableObject {
 
     private struct InFlightDispatch {
         let item: QueuedReviewPrompt
-        let wasPaused: Bool
+        var wasPaused: Bool
         let completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
     }
 
@@ -151,6 +151,10 @@ final class AgentPromptQueue: ObservableObject {
                 completion?(.rejected("Review queue is full (max \(Self.maxQueuedPerPane) items)."))
                 return
             }
+            if isAgentBusy, lastObservedStatus[pane] == nil {
+                lastObservedStatus[pane] = agent.status
+                lastObservedPermission[pane] = agent.permission
+            }
             current.queued.append(item)
             queues[pane] = current
             completion?(.queued(position: current.queued.count))
@@ -203,6 +207,7 @@ final class AgentPromptQueue: ObservableObject {
         guard var current = queues[pane], !current.queued.isEmpty else { return }
         current.isPaused = false
         queues[pane] = current
+        inFlightDispatches[pane]?.wasPaused = false
         if let agent = agentForPane(pane) {
             lastObservedStatus[pane] = agent.status
             lastObservedPermission[pane] = agent.permission
@@ -437,8 +442,14 @@ final class AgentPromptQueue: ObservableObject {
                         return
                     }
                     self.queues[pane] = state
-                    let knownStatus = self.agentForPane(pane)?.status
-                    if knownStatus != .working && knownStatus != .needsInput {
+                    let knownAgent = self.agentForPane(pane)
+                    let knownStatus = knownAgent?.status
+                    if knownStatus == .working || knownStatus == .needsInput {
+                        if let knownAgent, self.lastObservedStatus[pane] == nil {
+                            self.lastObservedStatus[pane] = knownAgent.status
+                            self.lastObservedPermission[pane] = knownAgent.permission
+                        }
+                    } else {
                         self.schedulePaneInfoRefresh(for: pane)
                     }
                     let pos = state.queued.firstIndex(where: { $0.id == item.id }).map { $0 + 1 } ?? state.queued.count
