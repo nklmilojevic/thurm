@@ -222,6 +222,15 @@ final class SessionManager: NSObject, CoreDelegate {
         hasChatSource(for: pane) && agentStreamCapabilityChecker(pane.host)
     }
 
+    func canOpenChat(for pane: PaneKey) -> Bool {
+        guard let info = panes[pane], info.alive else { return false }
+        guard agentStreamCapabilityChecker(pane.host) else { return false }
+        if let agent = info.agent {
+            return PaneAgentStream.isTranscriptCapable(agentKind: agent.kind)
+        }
+        return true
+    }
+
     private func hasChatSource(for pane: PaneKey) -> Bool {
         guard let info = panes[pane], info.alive, let agent = info.agent else { return false }
         return PaneAgentStream.isTranscriptCapable(agentKind: agent.kind)

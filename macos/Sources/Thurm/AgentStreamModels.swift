@@ -2266,6 +2266,7 @@ final class PaneAgentStream: ObservableObject {
     @Published private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
     @Published private(set) var hasMore = false
     @Published private(set) var totalItems: UInt64 = 0
+    @Published private(set) var liveUpdateRevision: UInt64 = 0
     @Published var isLoading = false
     @Published var isLoadingOlder = false
     @Published var error: String? = nil
@@ -2280,15 +2281,28 @@ final class PaneAgentStream: ObservableObject {
         attachmentsBySeq[seq] ?? []
     }
 
-    /// The latest in-flight tool call (if any), for the live working indicator.
-    var activeToolLabel: String? {
+    /// The latest in-flight tool call (if any) in the active turn.
+    var activeToolRun: AgentToolRun? {
         for entry in timeline.reversed() {
             if case .tool(let run) = entry, !run.completed {
-                return run.summary.isEmpty ? run.name : "\(run.name) · \(run.summary)"
+                return run
             }
             if case .user = entry { break }
         }
         return nil
+    }
+
+    /// The latest in-flight tool call label (if any), for the live working indicator.
+    var activeToolLabel: String? {
+        guard let run = activeToolRun else { return nil }
+        return run.summary.isEmpty ? run.name : "\(run.name) · \(run.summary)"
+    }
+
+    /// Formatted action label for the active in-flight tool call, with paths shortened relative to
+    /// `gitRoot`/`cwd`.
+    func activeToolLabel(gitRoot: String? = nil, cwd: String? = nil) -> String? {
+        guard let run = activeToolRun else { return nil }
+        return AgentChatActivityGroup.actionLabel(for: run, active: true, gitRoot: gitRoot, cwd: cwd)
     }
 
     private static func dedupSorted(_ list: [AgentItem]) -> [AgentItem] {
@@ -2379,6 +2393,9 @@ final class PaneAgentStream: ObservableObject {
         if items != nextItems {
             items = nextItems
             rebuildDerivedViews(from: nextItems)
+            if !prepend {
+                liveUpdateRevision &+= 1
+            }
         }
     }
 
@@ -2425,6 +2442,7 @@ final class PaneAgentStream: ObservableObject {
         if totalItems != nextTotal { totalItems = nextTotal }
         if itemsChanged {
             rebuildDerivedViews(from: items)
+            liveUpdateRevision &+= 1
         }
     }
 

@@ -179,6 +179,7 @@ final class AgentChatThemeState {
 final class AgentPaneLiveState {
     let pane: PaneKey
     private(set) var paneInfoRevision: UInt64 = 0
+    private(set) var hasAgent: Bool = false
     private(set) var agentStatus: AgentStatus? = nil
     private(set) var isWorking: Bool = false
     private(set) var isNeedsUnstructuredInput: Bool = false
@@ -202,6 +203,9 @@ final class AgentPaneLiveState {
     }
 
     func sync(info: PaneInfo?, bumpRevision: Bool) {
+        let nextHasAgent = info?.agent != nil
+        if hasAgent != nextHasAgent { hasAgent = nextHasAgent }
+
         let nextStatus = info?.agent?.status
         if agentStatus != nextStatus { agentStatus = nextStatus }
 
@@ -428,8 +432,16 @@ final class AgentStreamStore: ObservableObject {
     private var paneStates: [PaneKey: AgentPaneLiveState] = [:]
     private var turnSummaryCaches: [PaneKey: AgentTurnSummaryCache] = [:]
     private var subscribedPanes: Set<PaneKey> = []
+    private var pendingDeltas: [PaneKey: AgentStreamDelta] = [:]
+    private var deltaFlushTasks: [PaneKey: DispatchWorkItem] = [:]
+    private var lastDeltaFlushTime: [PaneKey: CFTimeInterval] = [:]
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
     private(set) var drainInFlight: Set<PaneKey> = []
+
+    /// Frame-boundary coalescing interval (~60 Hz / 16.7 ms) for rapid `Event::AgentStreamV2` bursts.
+    nonisolated static let defaultDeltaCoalesceInterval: TimeInterval = 1.0 / 60.0
+    var deltaCoalesceInterval: TimeInterval = AgentStreamStore.defaultDeltaCoalesceInterval
+    var nowProvider: @MainActor () -> CFTimeInterval = { CACurrentMediaTime() }
 
     // MARK: Transport Hooks (overridable in tests)
 
@@ -565,6 +577,9 @@ final class AgentStreamStore: ObservableObject {
             }
             if let snap = AgentStreamSnapshot(json: resp) {
                 s.applySnapshot(snap, prepend: false)
+                if self.pendingDeltas[pane] != nil {
+                    self.flushPendingDeltas(for: pane)
+                }
                 if !snap.supported, s.items.isEmpty,
                    let info = SessionManager.shared.panes[pane],
                    PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
@@ -580,6 +595,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     func unsubscribe(_ pane: PaneKey) {
+        cancelPendingDeltas(for: pane)
         let wasSubscribed = subscribedPanes.remove(pane) != nil
         guard wasSubscribed, isConnected(pane.host) else { return }
         sendOneWay(["UnsubscribeAgent": ["pane": pane.number]], pane.host)
@@ -616,12 +632,105 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    nonisolated static func mergeDeltas(
+        _ existing: AgentStreamDelta,
+        _ incoming: AgentStreamDelta
+    ) -> AgentStreamDelta {
+        if incoming.reset {
+            return incoming
+        }
+        return AgentStreamDelta(
+            pane: incoming.pane,
+            supported: incoming.supported,
+            agentKind: incoming.agentKind ?? existing.agentKind,
+            sessionId: incoming.sessionId ?? existing.sessionId,
+            reset: existing.reset,
+            items: existing.items + incoming.items,
+            hasMore: incoming.hasMore,
+            totalItems: max(existing.totalItems, incoming.totalItems)
+        )
+    }
+
+    nonisolated static func containsUnresolvedToolStart(_ delta: AgentStreamDelta) -> Bool {
+        var openCallIDs: Set<String> = []
+        var openAnonymousCalls = 0
+        for item in delta.items {
+            switch item.kind {
+            case .toolCall(let callId, _, _, _, _):
+                if callId.isEmpty {
+                    openAnonymousCalls += 1
+                } else {
+                    openCallIDs.insert(callId)
+                }
+            case .toolResult(let callId, _, _, _, _):
+                if callId.isEmpty {
+                    if openAnonymousCalls > 0 { openAnonymousCalls -= 1 }
+                } else {
+                    openCallIDs.remove(callId)
+                }
+            case .user:
+                openCallIDs.removeAll(keepingCapacity: true)
+                openAnonymousCalls = 0
+            case .assistant, .thinking, .notice, .other:
+                break
+            }
+        }
+        return !openCallIDs.isEmpty || openAnonymousCalls > 0
+    }
+
+    func hasPendingDeltas(for pane: PaneKey) -> Bool {
+        pendingDeltas[pane] != nil
+    }
+
+    func flushPendingDeltas(for pane: PaneKey) {
+        if let work = deltaFlushTasks.removeValue(forKey: pane) {
+            work.cancel()
+        }
+        guard let pending = pendingDeltas.removeValue(forKey: pane) else { return }
+        guard let s = streams[pane] ?? (subscribedPanes.contains(pane) ? stream(for: pane) : nil) else { return }
+        lastDeltaFlushTime[pane] = nowProvider()
+        s.applyDelta(pending)
+    }
+
+    func cancelPendingDeltas(for pane: PaneKey) {
+        if let work = deltaFlushTasks.removeValue(forKey: pane) {
+            work.cancel()
+        }
+        pendingDeltas.removeValue(forKey: pane)
+    }
+
     func applyEvent(name: String, payload: Any?, host: HostId) {
         guard name == "AgentStream" || name == "AgentStreamV2" else { return }
         guard let delta = AgentStreamDelta(json: payload) else { return }
         let key = PaneKey(host, delta.pane)
-        guard let s = streams[key] ?? (subscribedPanes.contains(key) ? stream(for: key) : nil) else { return }
-        s.applyDelta(delta)
+        guard streams[key] != nil || subscribedPanes.contains(key) else { return }
+
+        if let existing = pendingDeltas[key] {
+            pendingDeltas[key] = Self.mergeDeltas(existing, delta)
+        } else {
+            pendingDeltas[key] = delta
+        }
+
+        let interval = max(0, deltaCoalesceInterval)
+        let now = nowProvider()
+        let lastFlush = lastDeltaFlushTime[key] ?? -.infinity
+        let immediateToolStart = Self.containsUnresolvedToolStart(delta)
+            && deltaFlushTasks[key] == nil
+            && (now - lastFlush) >= interval
+
+        if interval == 0 || immediateToolStart {
+            flushPendingDeltas(for: key)
+            return
+        }
+
+        guard deltaFlushTasks[key] == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPendingDeltas(for: key)
+            }
+        }
+        deltaFlushTasks[key] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     // MARK: Permission Prompts & NeedsInput
@@ -1343,6 +1452,7 @@ final class AgentStreamStore: ObservableObject {
 
     func clearPane(_ pane: PaneKey) {
         unsubscribe(pane)
+        lastDeltaFlushTime.removeValue(forKey: pane)
         streams.removeValue(forKey: pane)
         terminalDrafts.removeValue(forKey: pane)?.draft.clear()
         mountedDraftOwners.removeValue(forKey: pane)
@@ -1380,6 +1490,9 @@ final class AgentStreamStore: ObservableObject {
     func clearHost(_ host: HostId) {
         let keys = Set(streams.keys)
             .union(subscribedPanes)
+            .union(pendingDeltas.keys)
+            .union(deltaFlushTasks.keys)
+            .union(lastDeltaFlushTime.keys)
             .union(pendingPrompts.keys)
             .union(queuedPrompts.keys)
             .union(sendingPanes)
@@ -1389,6 +1502,8 @@ final class AgentStreamStore: ObservableObject {
             .union(paneStates.keys)
             .union(turnSummaryCaches.keys)
         for key in keys where key.host == host {
+            cancelPendingDeltas(for: key)
+            lastDeltaFlushTime.removeValue(forKey: key)
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)

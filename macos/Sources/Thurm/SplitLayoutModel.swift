@@ -831,3 +831,59 @@ enum CardPath {
         return p
     }
 }
+
+/// Pure vertical split geometry for a pane's Chat surface (top) and collapsible Metal Terminal
+/// drawer (bottom) separated by a draggable horizontal divider.
+enum ChatTerminalDrawerGeometry {
+    static let defaultChatRatio: CGFloat = 0.65
+    static let minChatRatio: CGFloat = 0.20
+    static let maxChatRatio: CGFloat = 0.80
+    static let dividerThickness: CGFloat = 1
+    static let dividerHitHeight: CGFloat = 9
+
+    struct Frames: Equatable {
+        let chat: CGRect
+        let divider: CGRect
+        let terminal: CGRect
+    }
+
+    static func clampedRatio(_ ratio: CGFloat) -> CGFloat {
+        guard ratio.isFinite else { return defaultChatRatio }
+        return min(max(ratio, minChatRatio), maxChatRatio)
+    }
+
+    static func frames(in bodyFrame: CGRect, chatRatio: CGFloat) -> Frames {
+        let ratio = clampedRatio(chatRatio)
+        let gap = min(dividerThickness, max(0, bodyFrame.height))
+        let available = max(0, bodyFrame.height - gap)
+        let chatHeight = min(max(0, (available * ratio).rounded()), available)
+        let terminalHeight = max(0, available - chatHeight)
+
+        let chatRect = CGRect(
+            x: bodyFrame.minX,
+            y: bodyFrame.minY,
+            width: bodyFrame.width,
+            height: chatHeight
+        )
+        let dividerRect = CGRect(
+            x: bodyFrame.minX,
+            y: chatRect.maxY,
+            width: bodyFrame.width,
+            height: gap
+        )
+        let terminalRect = CGRect(
+            x: bodyFrame.minX,
+            y: dividerRect.maxY,
+            width: bodyFrame.width,
+            height: terminalHeight
+        )
+        return Frames(chat: chatRect, divider: dividerRect, terminal: terminalRect)
+    }
+
+    static func ratio(forPointerY y: CGFloat, in bodyFrame: CGRect) -> CGFloat {
+        let available = bodyFrame.height - dividerThickness
+        guard available > 0 else { return defaultChatRatio }
+        let raw = (y - bodyFrame.minY - dividerThickness * 0.5) / available
+        return clampedRatio(raw)
+    }
+}

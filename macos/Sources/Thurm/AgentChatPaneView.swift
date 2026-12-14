@@ -246,6 +246,36 @@ enum AgentChatSearchMatcher: Sendable {
     }
 }
 
+/// Pure scroll-pin state machine for `AgentChatTimelineView`: preserves bottom auto-scroll only
+/// while already pinned to the bottom, and never jumps when scrolled up or loading earlier turns.
+struct AgentChatScrollPinPolicy: Equatable, Sendable {
+    private(set) var isPinnedToBottom: Bool = true
+
+    mutating func bottomAnchorAppeared() {
+        isPinnedToBottom = true
+    }
+
+    mutating func bottomAnchorDisappeared() {
+        isPinnedToBottom = false
+    }
+
+    mutating func userRequestedScrollToBottom() {
+        isPinnedToBottom = true
+    }
+
+    mutating func userScrolledToSearchMatch() {
+        isPinnedToBottom = false
+    }
+
+    func shouldAutoScrollOnStreamUpdate(isPrepend: Bool) -> Bool {
+        !isPrepend && isPinnedToBottom
+    }
+
+    func shouldScrollToBottomOnAppear() -> Bool {
+        isPinnedToBottom
+    }
+}
+
 // MARK: - View Model & AppKit Controller
 
 /// Identifiable payload for `.sheet(item:)` media lightbox presentation.
@@ -501,6 +531,24 @@ final class AgentChatHostView: NSView {
     var pinchZoom = PinchZoomAccumulator()
 
     override var isFlipped: Bool { true }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if let window {
+            let currentResponder = window.firstResponder as? NSView
+            let alreadyInsideChat = currentResponder?.isDescendant(of: self) ?? false
+            if !alreadyInsideChat {
+                controller?.onFocusPane()
+                if let preferred = controller?.preferredFirstResponder,
+                   !preferred.isHiddenOrHasHiddenAncestor,
+                   window.firstResponder !== preferred {
+                    window.makeFirstResponder(preferred)
+                }
+            }
+        }
+        super.mouseDown(with: event)
+    }
 
     override func magnify(with event: NSEvent) {
         handleMagnify(
@@ -1032,7 +1080,7 @@ private struct AgentChatTimelineView: View {
     @State private var expandedActivityGroups: Set<String> = []
     @State private var expandedThinking: Set<UInt64> = []
     @State private var expandedTools: Set<String> = []
-    @State private var isPinnedToBottom = true
+    @State private var scrollPin = AgentChatScrollPinPolicy()
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -1152,9 +1200,10 @@ private struct AgentChatTimelineView: View {
                             }
                         }
 
-                        if paneState.isWorking {
+                        let activeTool = stream.activeToolLabel(gitRoot: gitRoot, cwd: cwd)
+                        if paneState.isWorking || activeTool != nil {
                             AgentMacLiveWorkingRow(
-                                activeToolLabel: stream.activeToolLabel,
+                                activeToolLabel: activeTool,
                                 paneState: paneState,
                                 chrome: currentChrome,
                                 typography: currentTypography
@@ -1164,8 +1213,8 @@ private struct AgentChatTimelineView: View {
                         Color.clear
                             .frame(height: 4)
                             .id("bottom-anchor")
-                            .onAppear { isPinnedToBottom = true }
-                            .onDisappear { isPinnedToBottom = false }
+                            .onAppear { scrollPin.bottomAnchorAppeared() }
+                            .onDisappear { scrollPin.bottomAnchorDisappeared() }
                     }
                     .frame(maxWidth: 740, alignment: .leading)
                     .padding(.horizontal, horizontalPad)
@@ -1173,8 +1222,8 @@ private struct AgentChatTimelineView: View {
                     .padding(.bottom, 16)
                     .frame(maxWidth: .infinity)
                 }
-                .onChange(of: stream.items.last?.seq) { _, _ in
-                    if isPinnedToBottom {
+                .onChange(of: stream.liveUpdateRevision) { _, _ in
+                    if scrollPin.shouldAutoScrollOnStreamUpdate(isPrepend: false) {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
@@ -1182,24 +1231,28 @@ private struct AgentChatTimelineView: View {
                     onStreamItemsCountChanged()
                 }
                 .onChange(of: scrollToBottomToken) { _, _ in
+                    scrollPin.userRequestedScrollToBottom()
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
                 .onChange(of: scrollToItemRequest?.token) { _, _ in
                     if let req = scrollToItemRequest {
+                        scrollPin.userScrolledToSearchMatch()
                         withAnimation(.easeInOut(duration: 0.2)) {
                             proxy.scrollTo(req.id, anchor: .center)
                         }
                     }
                 }
                 .onAppear {
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    if scrollPin.shouldScrollToBottomOnAppear() {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
                 }
 
-                if !isPinnedToBottom && !stream.displayItems.isEmpty {
+                if !scrollPin.isPinnedToBottom && !stream.displayItems.isEmpty {
                     Button {
-                        isPinnedToBottom = true
+                        scrollPin.userRequestedScrollToBottom()
                         onScrollToBottom()
                     } label: {
                         HStack(spacing: 5) {
@@ -1235,7 +1288,38 @@ private struct AgentChatTimelineView: View {
 
     private func emptyTranscriptState(chrome: ChromePalette, typography: AgentChatTypography) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let err = stream.error {
+            if !paneState.hasAgent {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: typography.emptyTitle, weight: .medium))
+                            .foregroundStyle(Color(nsColor: chrome.accent))
+                        Text("Shell Pane")
+                            .font(.system(size: typography.emptyTitle, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    }
+                    if let cwd = paneState.cwd, !cwd.isEmpty {
+                        Text(cwd)
+                            .font(.system(size: typography.caption, design: .monospaced))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Text("No agent is running in this pane yet. Press ⌘J to open the terminal drawer below, or ⇧⌘M to return to Terminal.")
+                        .font(.system(size: typography.emptySubtitle))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(nsColor: chrome.surface))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                }
+            } else if let err = stream.error {
                 Text(err)
                     .font(.system(size: typography.notice))
                     .foregroundStyle(Color(nsColor: chrome.danger))
@@ -1350,7 +1434,7 @@ private struct AgentMacTimelineRowView: View {
                 AgentMacActivityRailView(
                     pane: pane,
                     group: group,
-                    isLive: isWorking && isLastActivityGroup,
+                    isLive: (isWorking || group.hasInFlightTool) && isLastActivityGroup,
                     isExpanded: expandedActivityGroups.contains(group.id),
                     expandedThinking: $expandedThinking,
                     expandedTools: $expandedTools,
@@ -1505,8 +1589,7 @@ private struct AgentChatBottomStackView: View {
                     onSelectOption: { key in
                         submittingOptionKey = key
                         store.sendOptionKey(pane: pane, key: key)
-                    },
-                    onSwitchToTerminal: onSwitchToTerminal
+                    }
                 )
             }
 
@@ -3801,7 +3884,6 @@ private struct AgentMacNeedsInputCard: View {
     let chrome: ChromePalette
     let typography: AgentChatTypography
     let onSelectOption: (String) -> Void
-    let onSwitchToTerminal: () -> Void
 
     private var parsedPrompt: TUIApprovalPrompt? {
         guard let tailLines, !tailLines.isEmpty else { return nil }
@@ -3818,10 +3900,6 @@ private struct AgentMacNeedsInputCard: View {
                     .font(.system(size: typography.notice, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Spacer()
-                Button("Terminal", action: onSwitchToTerminal)
-                    .font(.system(size: typography.caption, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.accent))
-                    .buttonStyle(.plain)
             }
 
             if let parsed = parsedPrompt {

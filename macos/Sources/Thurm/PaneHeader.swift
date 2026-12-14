@@ -629,7 +629,7 @@ final class PaneHeader: NSView {
         updateDragHandle(fg: fg)
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         let chatActive = content?.isChatActive(pane) ?? false
-        let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
+        let showChatToggle = chatActive || (content?.canShowChat(pane) ?? SessionManager.shared.canOpenChat(for: pane))
         for case let b as HeaderButton in buttons.arrangedSubviews {
             if b === moreButton, b.isHidden {
                 b.isHidden = false

@@ -1667,6 +1667,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.togglePaneChat(content.focusedPane)
     }
 
+    @objc func toggleChatTerminalDrawer(_ sender: Any?) {
+        guard !isQuick, !content.focusedSurface.isBrowser else { return }
+        content.toggleChatTerminalDrawer(content.focusedPane)
+    }
+
     @objc func equalizeSplits(_ sender: Any?) {
         content.equalize()
     }
@@ -1686,8 +1691,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func movePaneUp(_ sender: Any?) { content.movePane(.up) }
     @objc func movePaneDown(_ sender: Any?) { content.movePane(.down) }
 
+    private func isTerminalDrawerResponderActive(for pane: PaneKey) -> Bool {
+        guard content.isChatDrawerOpen(pane), let tv = content.views[pane] else { return false }
+        return window?.firstResponder === tv
+    }
+
     @objc func enterCopyMode(_ sender: Any?) {
-        guard !content.isChatActive(content.focusedPane),
+        let pane = content.focusedPane
+        guard (!content.isChatActive(pane) || isTerminalDrawerResponderActive(for: pane)),
               let tv = content.focusedView, !tv.isDetached, !tv.isOffline else { return }
         if window?.firstResponder !== tv {
             window?.makeFirstResponder(tv)
@@ -1696,8 +1707,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func showFind(_ sender: Any?) {
-        if content.isChatActive(content.focusedPane),
-           let chat = content.chatController(for: content.focusedPane) {
+        let pane = content.focusedPane
+        if content.isChatActive(pane),
+           !isTerminalDrawerResponderActive(for: pane),
+           let chat = content.chatController(for: pane) {
             chat.showFind()
             return
         }
@@ -1709,8 +1722,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func findNext(_ sender: Any?) {
-        if content.isChatActive(content.focusedPane),
-           let chat = content.chatController(for: content.focusedPane) {
+        let pane = content.focusedPane
+        if content.isChatActive(pane),
+           !isTerminalDrawerResponderActive(for: pane),
+           let chat = content.chatController(for: pane) {
             chat.findNext()
             return
         }
@@ -1723,8 +1738,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func findPrevious(_ sender: Any?) {
-        if content.isChatActive(content.focusedPane),
-           let chat = content.chatController(for: content.focusedPane) {
+        let pane = content.focusedPane
+        if content.isChatActive(pane),
+           !isTerminalDrawerResponderActive(for: pane),
+           let chat = content.chatController(for: pane) {
             chat.findPrevious()
             return
         }
@@ -1840,23 +1857,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 extension TerminalWindowController: NSMenuItemValidation {
     private func canMoveFocus(_ direction: FocusDirection) -> Bool {
         guard content.zoomedSurface == nil else { return false }
-        func view(for surface: SurfaceKey) -> NSView? {
-            switch surface {
-            case .pane(let key): return content.views[key]
-            case .browser(let id): return content.browserControllers[id]?.view
-            }
-        }
         let focused = content.focusedSurface
-        guard let current = view(for: focused) else { return false }
+        guard let currentFrame = content.surfaceLayoutFrame(for: focused) else { return false }
         let candidates = content.surfaceIds.compactMap { surface -> (SurfaceKey, CGRect)? in
             guard surface != focused,
                   content.root.containsSurface(surface) || !content.isCardHiddenSurface(surface),
-                  let frame = view(for: surface)?.frame else {
+                  let frame = content.surfaceLayoutFrame(for: surface) else {
                 return nil
             }
             return (surface, frame)
         }
-        return SplitLayoutGeometry.neighbor(of: current.frame, among: candidates, direction) != nil
+        return SplitLayoutGeometry.neighbor(of: currentFrame, among: candidates, direction) != nil
     }
 
     /// Float Pane reads Dock Pane while the focused pane floats, and Show Floating Panes reads
@@ -1864,7 +1875,8 @@ extension TerminalWindowController: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(enterCopyMode(_:)):
-            guard !content.isChatActive(content.focusedPane),
+            let pane = content.focusedPane
+            guard (!content.isChatActive(pane) || isTerminalDrawerResponderActive(for: pane)),
                   let tv = content.focusedView else {
                 menuItem.title = "Enter Copy Mode"
                 return false
@@ -1879,6 +1891,18 @@ extension TerminalWindowController: NSMenuItemValidation {
             let pane = content.focusedPane
             menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
             return !isQuick && content.canToggleChat(pane)
+        case #selector(toggleChatTerminalDrawer(_:)):
+            guard !isQuick, !content.focusedSurface.isBrowser else {
+                menuItem.title = "Show Terminal Drawer"
+                return false
+            }
+            let pane = content.focusedPane
+            guard content.isChatActive(pane) else {
+                menuItem.title = "Show Terminal Drawer"
+                return false
+            }
+            menuItem.title = content.isChatDrawerOpen(pane) ? "Hide Terminal Drawer" : "Show Terminal Drawer"
+            return true
         case #selector(toggleFloat(_:)):
             let floats = content.isFloatingSurface(content.focusedSurface)
             menuItem.title = floats ? "Dock Pane" : "Float Pane"

@@ -191,3 +191,114 @@ final class CardChrome: NSView {
                                           windowRadius: windowRadius, windowCorners: windowCorners)
     }
 }
+
+/// Draggable horizontal divider between the Chat surface (top) and collapsible Metal Terminal
+/// drawer (bottom). Exposes a generous hit strip while drawing a crisp 1pt hairline that
+/// highlights on hover or active drag.
+@MainActor
+final class ChatTerminalDrawerDividerView: NSView {
+    let pane: PaneKey
+    var onDragBegin: (() -> Void)?
+    var onDragChanged: ((NSPoint) -> Void)?
+    var onDragEnd: (() -> Void)?
+
+    private let lineLayer = CALayer()
+    private let gripLayer = CALayer()
+    private var isHovering = false
+    private var isDragging = false
+
+    init(pane: PaneKey) {
+        self.pane = pane
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.addSublayer(lineLayer)
+        gripLayer.cornerRadius = 1.5
+        layer?.addSublayer(gripLayer)
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        updateLayers()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeUpDown)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovering = true
+        updateLayers()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovering = false
+        updateLayers()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        updateLayers()
+        onDragBegin?()
+        onDragChanged?(event.locationInWindow)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        onDragChanged?(event.locationInWindow)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        updateLayers()
+        onDragEnd?()
+    }
+
+    func applyTheme() {
+        updateLayers()
+    }
+
+    private func updateLayers() {
+        let chrome = SessionManager.shared.config.chrome
+        let active = isDragging || isHovering
+        let lineHeight: CGFloat = active ? 2 : ChatTerminalDrawerGeometry.dividerThickness
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        lineLayer.frame = CGRect(
+            x: 0,
+            y: (bounds.height - lineHeight) * 0.5,
+            width: bounds.width,
+            height: lineHeight
+        )
+        lineLayer.backgroundColor = (active ? chrome.accent : chrome.strokeStrong).cgColor
+
+        let gripWidth = min(32, max(0, bounds.width - 24))
+        let gripHeight: CGFloat = 3
+        gripLayer.isHidden = gripWidth < 12
+        gripLayer.frame = CGRect(
+            x: (bounds.width - gripWidth) * 0.5,
+            y: (bounds.height - gripHeight) * 0.5,
+            width: gripWidth,
+            height: gripHeight
+        )
+        gripLayer.backgroundColor = (active ? chrome.accent : chrome.contentTertiary.withAlphaComponent(0.45)).cgColor
+    }
+}
