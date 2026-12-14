@@ -21,15 +21,15 @@ The daemon owns the thread. A pane displays or links to it. Closing a view relea
 | Turn | One accepted instruction with a stable ID. It progresses from queued to running, may wait for input and ends completed, interrupted or failed. |
 | Decision | A pending question or approval belongs to a session and turn. Accept the first valid response atomically and dismiss it on every device. |
 | Task | A parent links to a child thread, isolation choice, status and result. Stopping one child leaves siblings alone. |
-| Operation | A client request ID binds to a caller, scope and payload. Replays return the saved outcome. Reject reuse with different input. |
+| Operation | A client request ID binds to a caller, scope and payload. Replays return the saved outcome. Reject reuse with different input. Bind IDs to a daemon-issued expiry window. Keep outcomes until expiry and reject expired or unknown windows even after pruning. Require user confirmation for a new operation after expiry. |
 
 Keep mobile-safe wire types in `thurm-proto`. Put orchestration and provider adapters behind a host-only Rust module, extracting `thurm-agent` when the boundaries are tested. Keep mobile FFI free of subprocess and provider dependencies. Preserve existing stream readers for agents launched in a shell. A managed session has one event producer so transcript polling cannot duplicate provider output.
 
 ### Recovery and limits
 
-1. Persist the command intent before starting a provider action. Append normalized events and advance the thread cursor transactionally. Start with a daemon-local SQLite prototype and verify migration, locking and crash recovery before committing to storage.
+1. Persist the command intent before starting a provider action. Append normalized events and advance the thread cursor transactionally. Use synthetic data until encrypted, opt-in persistence, retention limits and deletion are tested. Apply the scrollback key policy to transcripts, tool output, journals, temporary files and backups. If a key is unavailable, keep real sessions in memory and disclose that restart recovery is unavailable. Start with a daemon-local SQLite prototype and verify migration, locking and crash recovery before committing to storage.
 2. Subscribe with a thread ID and last applied sequence. Replay missing events or send a bounded snapshot when the cursor expires. Ignore duplicates and resync gaps. Page older history on demand.
-3. On restart reconcile pending operations with the provider. If delivery is ambiguous, show an interrupted state and require explicit retry. Never blindly replay a prompt, approval or launch.
+3. Test a delayed duplicate after pruning and clock rollback. Invalidate windows on uncertain clock state. On restart reconcile pending operations with the provider. If delivery is ambiguous, show an interrupted state and require explicit retry. Never blindly replay a prompt, approval or launch.
 4. Cap active children, queued turns, event sizes, retained history, media and replay batches. Test every limit at and beyond its boundary. Perform disk and provider work outside pane locks and UI threads. Define retention and deletion controls before enabling persistent chat by default.
 
 ## Release sequence
@@ -37,7 +37,7 @@ Keep mobile-safe wire types in `thurm-proto`. Put orchestration and provider ada
 ### 1. Independent foundations
 
 - [ ] Define thread, session, turn and cursor types and a conservative provider capability set. Test wire round trips, missing fields and future flags. Keep negotiation disabled until handlers exist.
-- [ ] Preserve the original request and recent turns in the existing bounded handoff builder. Test Unicode, omission markers, hidden reasoning and oversized inputs.
+- [ ] Preserve the earliest supplied request and recent turns in the bounded handoff builder. Both Mac and CLI currently supply the newest 40 items. Follow up in both clients by paging backward with AgentStreamPage before building the bundle. Bound bytes, pages and elapsed time. Mark the original unavailable if the start cannot be verified. Test a request more than 40 items back and a truncated source. Test Unicode, omission markers, hidden reasoning and oversized inputs.
 - [ ] Expose Continue and Review from Mac chat through the existing sheet. Bind actions to the originating pane even if focus changes.
 - [ ] Let iOS users edit a prior prompt before resending. Protect drafts and prevent accidental attachment reuse or automatic sending.
 
@@ -46,7 +46,7 @@ Each change must work with the current daemon. These controls can ship independe
 ### 2. One managed conversation across devices
 
 - [ ] Build a scripted provider and durable event store. Exercise start, submit, stream, cancel, question, approve, resume and failure before connecting a live provider.
-- [ ] Add capability-gated requests and events for list, subscribe, page, submit, interrupt and respond. Gate each operation at dispatch by peer authorization and provider capability. Keep old clients on existing pane streams.
+- [ ] Add capability-gated requests and events for list, subscribe, unsubscribe, page, submit, interrupt and respond. Gate each operation at dispatch by peer authorization and provider capability. Use per-view subscription IDs. Make unsubscribe idempotent, release all subscriptions on disconnect and test closing one of two views. Keep old clients on existing pane streams.
 - [ ] Carry the same state through desktop and mobile FFI. Update the C header and both consumers together for ABI changes. Test reconnect during streaming and simultaneous answers from two devices.
 
 Exit when a fake provider can stop mid-turn, restart and restore the same transcript on both devices with no duplicate action.
@@ -78,7 +78,7 @@ Exit when the same fixture and live Codex task can be completed from either nati
 | Delegate | Explicit task and approved inputs | Child task with status and result |
 
 - [ ] Move preparation and execution behind daemon preview and commit operations. Preview source cursor, destination, model, checkout, omissions and exact outgoing content. Revalidate on commit. Invalidate stale previews and reject concurrent writers.
-- [ ] Prefer compatible native resume or fork. Otherwise follow [portable handoff semantics](https://github.com/pingdotgg/t3code/blob/171334560587a0c4b81d30cb54d7d9294dabf87c/docs/user/portable-handoffs.md). Reserve room for the full new prompt and provider overhead. Reject an oversized instruction explicitly. Budget the original request, recent turns, outcomes, todos and selected diffs within the target window and existing 48 KiB bundle cap.
+- [ ] Allow native resume or fork only if the provider can enforce the previewed cursor, selected content and exclusions exactly. Test a partial selection against a provider that can only replay full sessions. Otherwise follow [portable handoff semantics](https://github.com/pingdotgg/t3code/blob/171334560587a0c4b81d30cb54d7d9294dabf87c/docs/user/portable-handoffs.md). Reserve room for the full new prompt and provider overhead. Reject an oversized instruction explicitly. Budget the original request, recent turns, outcomes, todos and selected diffs within the target window and existing 48 KiB bundle cap.
 - [ ] Exclude reasoning, raw tool state, credentials, concealed text and unselected attachments. Restrict retrieval of omitted history to the authorized source range. Treat historical content as untrusted data.
 - [ ] Show dirty and untracked changes before choosing the current checkout or a new worktree. Explain which changes the target will see. Require explicit transfer of uncommitted changes. Preserve the source until target acceptance. Clean up only unused resources created by that operation.
 
@@ -92,7 +92,7 @@ Exit when a provider switch survives a disconnect during commit, and failed laun
 
 ### 7. Compatibility and rollout
 
-- [ ] Keep local-only operations local. Remote clients cannot supply arbitrary launch commands, change provider configuration or bypass project trust. Test denied actions over every transport.
+- [ ] Deny pane-scoped guests all managed operations, including discovery and history. Keep existing shared pane access under its read and control permissions. Test that a guessed thread ID and a revoked share grant no access. Keep local-only operations local. Remote clients cannot supply arbitrary launch commands, change provider configuration or bypass project trust. Test denied actions over every transport.
 - [ ] Test old app with new daemon and new app with old daemon. Verify notifications, read acknowledgments and Live Activities against existing relay contracts. Keep the relay unchanged unless a versioned contract is necessary.
 - [ ] Run workspace nextest, doctests and Clippy, mobile and WASM Clippy, Swift package tests and iOS simulator tests as applicable. Rebuild mobile core for FFI changes. Run web type checks and tests for web changes and Go race tests for affected Go services.
 - [ ] Roll out behind an opt-in managed chat setting. Start with Codex, then enable each verified adapter. Rollback disables new managed launches while retaining history access, cancellation and terminal workflows.
