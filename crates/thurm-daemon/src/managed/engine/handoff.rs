@@ -19,13 +19,14 @@ pub(super) struct Preview {
 impl Actor {
     pub(super) fn preview(&self, r: &Request, chat: &Chat) -> Result<(Preview, Value), String> {
         let req = &r.req;
-        if self
-            .journal
-            .receipts
-            .values()
-            .filter(|r| r.preview.is_some())
-            .count()
-            >= 32
+        if req["op"] == "preview"
+            && self
+                .journal
+                .receipts
+                .values()
+                .filter(|r| r.preview.is_some())
+                .count()
+                >= 32
         {
             return Err("too many recent handoff previews".into());
         }
@@ -49,14 +50,16 @@ impl Actor {
             "worktree" if r.local => true,
             _ => return Err("worktrees require a local client".into()),
         };
-        let mut parent = chat;
-        let mut depth = 0;
-        while let Some(key) = &parent.parent_id {
-            depth += 1;
-            if depth >= 4 {
-                return Err("maximum handoff depth reached".into());
+        if mode != "continue" {
+            let mut parent = chat;
+            let mut depth = 0;
+            while let Some(key) = &parent.parent_id {
+                depth += 1;
+                if depth >= 4 {
+                    return Err("maximum handoff depth reached".into());
+                }
+                parent = self.journal.chat(key)?;
             }
-            parent = self.journal.chat(key)?;
         }
         let instruction = prompt(req)?;
         let cwd = &chat.session.cwd;
@@ -142,7 +145,11 @@ fn content(
     {
         let kind = event["kind"].as_str().unwrap_or_default();
         let text = event["text"].as_str().unwrap_or_default();
-        let stream = (&event["session_id"], &event["turn_id"]);
+        let stream = (
+            &event["session_id"],
+            &event["turn_id"],
+            &event["data"]["item_id"],
+        );
         match kind {
             "user" | "assistant" | "plan" => messages.push((kind.into(), text.into())),
             "delta" => {

@@ -1782,16 +1782,23 @@ pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd>
                 libc::openat(parent, c".".as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             };
-            if sync_parent < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let sync_parent = unsafe { OwnedFd::from_raw_fd(sync_parent) };
+            let sync_parent = if sync_parent >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(sync_parent) })
+            } else {
+                let err = io::Error::last_os_error();
+                if !cfg!(target_os = "linux") || err.kind() != ErrorKind::PermissionDenied {
+                    return Err(err);
+                }
+                // A search and write grant permits mkdirat but not opening the
+                // parent for fsync. Keep using the pinned O_PATH descriptor.
+                None
+            };
             if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } != 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != ErrorKind::AlreadyExists {
                     return Err(err);
                 }
-            } else {
+            } else if let Some(sync_parent) = sync_parent {
                 fsync_fd(sync_parent.as_raw_fd())?;
             }
             fd = open();
@@ -2375,6 +2382,18 @@ mod tests {
             std::env::temp_dir().join(format!("thurm-sealfile-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_key_directory_under_writable_search_only_parent() {
+        let parent = temp_dir("write-search");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let dir = private_dir_walk(&parent.join("keys"), true);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(target_os = "linux")]

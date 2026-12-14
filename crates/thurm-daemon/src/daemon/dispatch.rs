@@ -506,6 +506,7 @@ impl Daemon {
             | Request::GitDiff { .. }
             | Request::GitDiffScoped { .. }
             | Request::GitCommits { .. }
+            | Request::AgentHistory { .. }
             | Request::AgentStreamPage { .. }
             | Request::AgentStreamPageV2 { .. }
             | Request::ReadAgentMedia { .. }
@@ -851,7 +852,8 @@ impl Daemon {
                 );
                 *client.name.lock() = name;
                 let managed = self.managed_access(client).is_some();
-                let negotiated = managed && has(thurm_proto::CAP_MANAGED_CHAT);
+                let negotiated = managed && (has(thurm_proto::CAP_MANAGED_CHAT)
+                    || client.managed_chat.load(Ordering::Acquire));
                 client.managed_chat.store(negotiated, Ordering::Release);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
@@ -2710,7 +2712,7 @@ impl Daemon {
                 })?;
                 Ok(Response::Ok)
             }
-            Request::AgentStreamPage {
+            Request::AgentHistory { pane, before_seq, limit } | Request::AgentStreamPage {
                 pane,
                 before_seq,
                 limit,
@@ -2719,7 +2721,7 @@ impl Daemon {
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
                 let (source, cwd) = self.resolve_pane_transcript(&p);
-                let snap = {
+                let (generation, snapshot) = {
                     let mut guard = p.agent_stream.lock();
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
@@ -2731,9 +2733,13 @@ impl Daemon {
                     if let Some((delta_v1, delta_v2)) = deltas {
                         self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
                     }
-                    snap
+                    (cached.stream.generation, snap)
                 };
-                Ok(Response::AgentStream(snap))
+                if matches!(req, Request::AgentHistory { .. }) {
+                    Ok(Response::AgentHistory { generation, snapshot })
+                } else {
+                    Ok(Response::AgentStream(snapshot))
+                }
             }
             Request::AgentStreamPageV2 {
                 pane,
@@ -3199,11 +3205,18 @@ impl Daemon {
             .get("op")
             .and_then(|op| op.as_str())
             .ok_or("missing chat operation")?;
+        let mut source_error = None;
         let pane = if op == "start" {
             let id = request["pane"].as_u64().ok_or("missing source pane")?;
             // The actor can return a saved receipt even after the pane has gone.
             // A fresh start with no verified directory fails during preparation.
-            self.pane_git_cwd(id).ok().map(|cwd| (id, PathBuf::from(cwd)))
+            match self.pane_git_cwd(id) {
+                Ok(cwd) => Some((id, PathBuf::from(cwd))),
+                Err(message) => {
+                    source_error = Some(message);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -3215,7 +3228,10 @@ impl Daemon {
         if client.gone.load(Ordering::Acquire) {
             self.managed_chat.disconnect(client.id);
         }
-        result.map(|payload| Response::ManagedChat { payload })
+        match (result, source_error) {
+            (Err(e), Some(message)) if e == "missing verified pane" => Err(message),
+            (result, _) => result.map(|payload| Response::ManagedChat { payload }),
+        }
     }
 
     fn pane_git_cwd(&self, pane: PaneId) -> Result<String, String> {

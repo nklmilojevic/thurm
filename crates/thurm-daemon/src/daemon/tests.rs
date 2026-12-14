@@ -15793,9 +15793,17 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     assert!(!hello(Some("managed-chat-v1")));
     assert!(list().is_err());
     assert!(hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
+    assert!(hello(None), "a version probe must preserve negotiated access");
+    let start = serde_json::json!({"op":"start","pane":98765,"provider":"codex",
+        "text":"hello","operation_id":"11111111-1111-4111-8111-111111111111",
+        "issued_at_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()});
+    let error = daemon.dispatch(&client, Request::ManagedChat { payload: start.to_string() }).unwrap_err();
+    assert_eq!(error, "no such pane: 98765");
     client.revoked.store(true, Ordering::Release);
     assert!(list().is_err());
     client.revoked.store(false, Ordering::Release);
+    let permits: Vec<_> = (1..daemon.request_pool.capacity())
+        .map(|_| daemon.request_pool.try_reserve().unwrap()).collect();
     // Pin the only chat worker. Requests must wait in FIFO order without
     // occupying capacity in the general request pool.
     let (release, blocked) = std::sync::mpsc::channel();
@@ -15806,6 +15814,7 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     let (tx, general) = std::sync::mpsc::channel();
     daemon.request_pool.try_submit(move || tx.send(()).unwrap()).unwrap();
     general.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(permits);
     release.send(()).unwrap();
     let mut ids = Vec::new();
     while ids.len() < 3 {

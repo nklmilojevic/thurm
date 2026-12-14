@@ -489,6 +489,7 @@ pub(crate) fn slice_media_bytes(
 /// which items are emitted or in what order.
 #[derive(Debug)]
 pub struct AgentStream {
+    pub(crate) generation: u64,
     source: Option<TranscriptSource>,
     offset: u64,
     file_id: Option<(u64, u64)>,
@@ -511,9 +512,16 @@ pub struct AgentStream {
     pub(crate) media_store: AgentMediaStore,
 }
 
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Default for AgentStream {
     fn default() -> Self {
         Self {
+            generation: next_generation(),
             source: None,
             offset: 0,
             file_id: None,
@@ -833,7 +841,10 @@ impl AgentStream {
         cap: usize,
         cwd: Option<&str>,
     ) -> Option<(Vec<StoredAgentItem>, AgentMediaStore)> {
-        let (mut f, _) = crate::transcript::open_regular_file(&source.path)?;
+        let (mut f, meta) = crate::transcript::open_regular_file(&source.path)?;
+        if self.file_id.is_none() || self.file_id != file_identity(&meta) || meta.len() < self.offset {
+            return None;
+        }
         let cp = self
             .checkpoints
             .iter()
@@ -896,6 +907,7 @@ impl AgentStream {
     }
 
     fn reset(&mut self, source: Option<TranscriptSource>) {
+        self.generation = next_generation();
         self.source = source;
         self.offset = 0;
         self.file_id = None;
@@ -4938,6 +4950,7 @@ mod tests {
         assert!(first.reset);
         assert!(matches!(&first.items[0].kind, AgentItemKind::User { text } if text == "alpha"));
 
+        let generation = stream.generation;
         // Replace atomically with a distinct inode of the exact same byte length.
         std::fs::write(&tmp, line_b).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
@@ -4945,6 +4958,7 @@ mod tests {
             .sync(1, Some(src.clone()), None)
             .expect("equal-size replacement delta");
         assert!(eq_delta.reset);
+        assert_ne!(generation, stream.generation);
         assert_eq!(eq_delta.items.len(), 1);
         assert_eq!(eq_delta.items[0].seq, 1);
         assert!(matches!(&eq_delta.items[0].kind, AgentItemKind::User { text } if text == "bravo"));

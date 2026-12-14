@@ -215,6 +215,9 @@ void thurm_string_free(char *s);
  *   {"Search":{"pane":1,"query":"error","direction":"Backward"}}
  *   {"Scroll":{"pane":1,"scroll":"PageUp"}}   {"Scroll":{"pane":1,"scroll":{"Lines":3}}}
  * Managed chat requires thurm_has_capability(client, "managed-chat-v2").
+ * For a lost mutation reply, send the original payload unchanged (including
+ * operation_id and issued_at_ms) with receipt_only: true. A missing or expired
+ * receipt requires checking the outcome before issuing another mutation.
  * Both envelopes carry a JSON string, limited to 4 MiB of decoded UTF-8 per payload.
  *   Request  {"ManagedChat":{"payload":"{\"op\":\"list\"}"}}
  *   Response {"ManagedChat":{"payload":"{\"threads\":[],\"providers\":[],\"persistent\":false}"}}

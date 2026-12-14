@@ -2493,6 +2493,7 @@ fn classify_outbound(
                     resp,
                     Response::GitDiff(_)
                         | Response::GitCommits(_)
+                        | Response::AgentHistory { .. }
                         | Response::AgentStream(_)
                         | Response::AgentStreamV2(_)
                         | Response::ResumeRecords(_)
@@ -2864,7 +2865,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     })
                     .sum::<usize>()
                     .max(256),
-                Response::AgentStream(s) => agent_items_weight(&s.items),
+                Response::AgentHistory { snapshot: s, .. } | Response::AgentStream(s) => agent_items_weight(&s.items),
                 Response::AgentStreamV2(s) => agent_items_v2_weight(&s.items),
                 Response::AgentMediaChunk(c) => 64usize
                     .saturating_add(c.mime.len())

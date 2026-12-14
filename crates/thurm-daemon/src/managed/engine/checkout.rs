@@ -90,14 +90,11 @@ impl Plan {
                 "worktree", "add", "--detach", "--quiet", "--", &plan.dest, &plan.head,
             ],
         ) {
-            // An unsuccessful add may have left a partial checkout. Only
-            // release our original reservation if it is still empty.
-            if prepared.check_identity(roots).is_ok() {
-                let _ = std::fs::remove_dir(&plan.dest);
-            }
-            return Err(err);
+            return Err(prepared.failed_add(roots, err));
         }
-        prepared.check_identity(roots)?;
+        prepared
+            .check_identity(roots)
+            .map_err(|err| prepared.retained(err))?;
         Ok(prepared)
     }
 }
@@ -129,6 +126,38 @@ impl Prepared {
         Ok(())
     }
 
+    fn retained(&self, reason: String) -> String {
+        let message = format!("{reason}. Retained worktree at {}", self.plan.dest);
+        // During shutdown the journal actor may already be gone.
+        log::warn!("{message}");
+        message
+    }
+
+    fn failed_add(&self, roots: &[PathBuf], reason: String) -> String {
+        let dest = &self.plan.dest;
+        // Only release the original empty reservation. Git may have left
+        // either partial files or a registration after a timeout.
+        if self.check_identity(roots).is_ok() {
+            let _ = std::fs::remove_dir(dest);
+        }
+        let absent = std::fs::symlink_metadata(dest)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        if absent
+            && git(
+                &self.plan.source,
+                &["worktree", "list", "--porcelain", "-z"],
+            )
+            .is_ok_and(|list| {
+                !list
+                    .split(|b| *b == 0)
+                    .any(|line| line.strip_prefix(b"worktree ") == Some(dest.as_bytes()))
+            })
+        {
+            return reason;
+        }
+        self.retained(reason)
+    }
+
     fn remove_unused(&self, roots: &[PathBuf]) -> Result<(), String> {
         let Plan {
             source,
@@ -145,6 +174,7 @@ impl Prepared {
             return Err("worktree moved".into());
         }
         safe_config(dest)?;
+        verify_index(dest)?;
         // Git's ordinary removal allows ignored files. Reject them too, along
         // with a new commit, an attached branch or local submodule changes.
         if head(dest)? != *expected
@@ -171,10 +201,7 @@ impl Prepared {
 
     pub(super) fn cancel(self, roots: &[PathBuf], reason: String) -> String {
         if let Err(err) = self.remove_unused(roots) {
-            let message = format!("{reason}. Retained worktree at {} ({err})", self.plan.dest);
-            // During shutdown the journal actor may already be gone.
-            log::warn!("{message}");
-            return message;
+            return self.retained(format!("{reason} ({err})"));
         }
         reason
     }
@@ -329,6 +356,21 @@ fn fingerprint(top: &str, status: &[u8]) -> Option<String> {
     Some(format!("{:?}", hash.finalize().as_slice()))
 }
 
+// Both status and non-forced worktree removal trust index flags. Lowercase
+// tags mean assume-unchanged, S means skip-worktree. Gitlinks point at a
+// separate checkout whose contents the parent status cannot authenticate.
+fn verify_index(top: &str) -> Result<(), String> {
+    let index = git(top, &["ls-files", "-v", "--stage", "-z"])?;
+    for entry in index.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if !entry.starts_with(b"H ") || entry.starts_with(b"H 160000 ") {
+            return Err(
+                "Cannot verify hidden index entries or submodules. Use a detached worktree.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn inspect(
     cwd: &str,
     isolated: bool,
@@ -372,10 +414,9 @@ pub(super) fn inspect(
     let state = if isolated {
         format!("{:?}", Sha256::digest(&status).as_slice())
     } else {
-        fingerprint(&top, &status).unwrap_or_else(|| {
-            notes.push("Live checkout. File contents could not be fully verified. Only Git status will be checked.".into());
-            format!("live-{:?}", Sha256::digest(&status).as_slice())
-        })
+        verify_index(&top)?;
+        fingerprint(&top, &status)
+            .ok_or("Cannot verify all shared checkout files. Use a detached worktree.")?
     };
     let mut paths = status.split(|b| *b == 0).filter(|p| !p.is_empty());
     for path in paths.by_ref().take(24) {
@@ -416,6 +457,7 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
@@ -440,10 +482,19 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     .args(args)
     .stdin(Stdio::null())
     .stderr(Stdio::null());
-    run_command(&mut cmd, Duration::from_secs(5))
+    let limit = if args.first() == Some(&"ls-files") {
+        8 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    run_command(&mut cmd, Duration::from_secs(5), limit)
 }
 
-fn run_command(cmd: &mut Command, timeout: Duration) -> Result<(i32, Vec<u8>), String> {
+fn run_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(i32, Vec<u8>), String> {
     cmd.stdout(Stdio::piped()).process_group(0);
     let mut child = crate::pty::spawn_locked(cmd).map_err(|_| "cannot launch Git")?;
     let start = Instant::now();
@@ -466,7 +517,7 @@ fn run_command(cmd: &mut Command, timeout: Duration) -> Result<(i32, Vec<u8>), S
                     }
                 }
                 Ok(n) => {
-                    if bytes.len() + n > 64 * 1024 {
+                    if bytes.len() + n > limit {
                         return Err("Git output too large");
                     }
                     bytes.extend_from_slice(&buf[..n]);
@@ -575,7 +626,13 @@ mod tests {
             views: HashMap::new(),
             tx,
         };
-        for change in [None, Some("tracked"), Some("ignored")] {
+        for (change, flag) in [
+            (None, None),
+            (Some("tracked"), None),
+            (Some("ignored"), None),
+            (Some("tracked"), Some("--assume-unchanged")),
+            (Some("tracked"), Some("--skip-worktree")),
+        ] {
             let plan = repo.plan();
             let dest = PathBuf::from(&plan.dest);
             actor.launch(Job {
@@ -587,6 +644,9 @@ mod tests {
                 panic!("checkout failed before readiness");
             };
             assert!(dest.join(".git").is_file());
+            if let Some(flag) = flag {
+                git(dest.to_str().unwrap(), &["update-index", flag, "tracked"]).unwrap();
+            }
             if let Some(file) = change {
                 fs::write(dest.join(file), "keep me").unwrap();
             }
@@ -605,9 +665,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shared_commit_rejects_second_edit_to_dirty_file() {
-        let repo = Repo::new();
+    fn fixture(repo: &Repo) -> (Actor, Request, String) {
         let mut actor = Actor {
             roots: repo.roots().to_vec(),
             journal: Journal::default(),
@@ -624,10 +682,16 @@ mod tests {
             reply: bounded(1).0,
         };
         let job = actor.begin(&request, "start").unwrap();
-        let chat = actor.journal.chat(&job.id).unwrap();
-        request.req = json!({"mode":"delegate","text":"task","isolation":"shared","seq":chat.seq,"provider":"fake"});
-        let path = repo.0.join("tracked");
-        fs::write(&path, "first").unwrap();
+        request.req = json!({"op":"preview","thread_id":job.id,"pane":1,"mode":"delegate","text":"task","isolation":"shared","seq":actor.journal.chat(&job.id).unwrap().seq,"provider":"fake"});
+        (actor, request, job.id)
+    }
+
+    fn preview_commit(actor: &mut Actor, mut request: Request) -> Request {
+        let chat = actor
+            .journal
+            .chat(request.req["thread_id"].as_str().unwrap())
+            .unwrap();
+        let scope = chat.id.clone();
         let (preview, reply) = actor.preview(&request, chat).unwrap();
         request.req = json!({"preview_id":reply["preview_id"]});
         actor.journal.receipts.insert(
@@ -635,11 +699,21 @@ mod tests {
             Receipt {
                 digest: [0; 32],
                 issued: now(),
-                scope: job.id,
+                scope,
                 reply: Ok(reply),
                 preview: Some(preview),
             },
         );
+        request
+    }
+
+    #[test]
+    fn shared_commit_rejects_second_edit_to_dirty_file() {
+        let repo = Repo::new();
+        let (mut actor, request, _) = fixture(&repo);
+        let path = repo.0.join("tracked");
+        fs::write(&path, "first").unwrap();
+        let request = preview_commit(&mut actor, request);
         assert!(actor.commit(&request).is_ok());
         fs::write(path, "other").unwrap();
         assert!(matches!(actor.commit(&request), Err(e) if e.contains("checkout changed")));
@@ -663,13 +737,150 @@ mod tests {
         let before = state();
         fs::write(&untracked, "two").unwrap();
         assert_ne!(before, state());
-        File::create(untracked)
+        File::create(&untracked)
             .unwrap()
             .set_len(9 * 1024 * 1024)
             .unwrap();
-        let (_, state, notes) = inspect(repo.cwd(), false, repo.roots()).unwrap();
-        assert!(state.starts_with("live-"));
-        assert!(notes.iter().any(|n| n.contains("Live checkout")));
+        for bytes in [b"first", b"other"] {
+            use std::io::Write;
+            File::options()
+                .write(true)
+                .open(&untracked)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+            assert!(inspect(repo.cwd(), false, repo.roots()).is_err());
+            assert!(inspect(repo.cwd(), true, repo.roots()).is_ok());
+        }
+    }
+
+    #[test]
+    fn handoff_uses_original_blobs_and_excludes_local_files() {
+        let repo = Repo::new();
+        repo.git(&["replace", "HEAD:tracked", "HEAD:.gitignore"]);
+        fs::write(repo.0.join("tracked"), "dirty").unwrap();
+        fs::write(repo.0.join("private"), "local").unwrap();
+        let (mut actor, mut request, _) = fixture(&repo);
+        request.req["isolation"] = json!("worktree");
+        let commit = preview_commit(&mut actor, request);
+        let job = actor.begin(&commit, "commit").unwrap();
+        let tree = job.checkout.unwrap().create(repo.roots()).unwrap();
+        let dest = Path::new(job.input["cwd"].as_str().unwrap());
+        assert_eq!(fs::read(dest.join("tracked")).unwrap(), b"committed");
+        assert!(!dest.join("private").exists());
+        assert_eq!(fs::read(repo.0.join("tracked")).unwrap(), b"dirty");
+        assert_eq!(fs::read(repo.0.join("private")).unwrap(), b"local");
+        assert_eq!(tree.plan.dest, job.input["cwd"]);
+    }
+
+    #[test]
+    fn shared_preview_rejects_populated_submodule() {
+        let repo = Repo::new();
+        let sub = Repo::new();
+        fs::rename(&sub.0, repo.0.join("module")).unwrap();
+        repo.git(&["add", "module"]);
+        repo.git(&[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "module",
+        ]);
+        let (actor, request, key) = fixture(&repo);
+        let preview = || actor.preview(&request, actor.journal.chat(&key).unwrap());
+        assert!(preview().is_err());
+        repo.git(&[
+            "-C",
+            "module",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "next",
+        ]);
+        assert!(preview().is_err());
+        assert!(repo.plan().create(repo.roots()).is_ok());
+    }
+
+    #[test]
+    fn scoped_task_does_not_consume_preview_capacity() {
+        let repo = Repo::new();
+        let (mut actor, mut request, key) = fixture(&repo);
+        let chat = actor.journal.chat(&key).unwrap();
+        let (preview, reply) = actor.preview(&request, chat).unwrap();
+        for _ in 0..32 {
+            actor.journal.receipts.insert(
+                id().unwrap(),
+                Receipt {
+                    digest: [0; 32],
+                    issued: now(),
+                    scope: key.clone(),
+                    reply: Ok(reply.clone()),
+                    preview: Some(preview.clone()),
+                },
+            );
+        }
+        assert!(
+            actor
+                .preview(&request, actor.journal.chat(&key).unwrap())
+                .is_err()
+        );
+        request.req["op"] = json!("delegate");
+        assert!(
+            actor
+                .begin(&request, "delegate")
+                .unwrap()
+                .checkout
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn continue_at_leaf_reuses_thread_but_new_child_is_refused() {
+        let repo = Repo::new();
+        let (mut actor, mut request, mut key) = fixture(&repo);
+        for _ in 0..4 {
+            let commit = preview_commit(&mut actor, request);
+            key = actor.begin(&commit, "commit").unwrap().id;
+            request = commit;
+            request.req = json!({"op":"preview","thread_id":key,"mode":"fork","text":"next","isolation":"shared","seq":actor.journal.chat(&key).unwrap().seq,"provider":"fake"});
+        }
+        assert!(
+            actor
+                .preview(&request, actor.journal.chat(&key).unwrap())
+                .is_err()
+        );
+        request.req["mode"] = json!("continue");
+        let commit = preview_commit(&mut actor, request);
+        assert_eq!(actor.begin(&commit, "commit").unwrap().id, key);
+    }
+
+    #[test]
+    fn adjacent_streamed_items_keep_message_boundaries() {
+        let repo = Repo::new();
+        let (mut actor, mut request, key) = fixture(&repo);
+        let chat = actor.journal.chats.get_mut(&key).unwrap();
+        for (item, text) in [("a", "first"), ("a", "!"), ("b", "second")] {
+            chat.event("delta", text, json!({"item_id":item}));
+        }
+        request.req["mode"] = json!("review");
+        request.req["seq"] = json!(chat.seq);
+        let (_, reply) = actor
+            .preview(&request, actor.journal.chat(&key).unwrap())
+            .unwrap();
+        let lines: Vec<Value> = reply["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(lines[1]["text"], "first!");
+        assert_eq!(lines[2]["text"], "second");
     }
 
     #[test]
@@ -684,6 +895,50 @@ mod tests {
         let before = fingerprint(repo.cwd(), b"? link\0").unwrap();
         fs::write(file, "outside").unwrap();
         assert_eq!(fingerprint(repo.cwd(), b"? link\0").unwrap(), before);
+    }
+
+    #[test]
+    fn failed_add_reports_existing_registration_after_empty_reservation_removed() {
+        let repo = Repo::new();
+        let plan = repo.plan();
+        let tree = plan.clone().create(repo.roots()).unwrap();
+        repo.git(&["worktree", "lock", &plan.dest]);
+        fs::rename(&plan.dest, repo.0.join("moved")).unwrap();
+        let error = plan.create(repo.roots()).err().unwrap();
+        assert!(
+            error.contains("Git operation failed") && error.contains(&tree.plan.dest),
+            "{error}"
+        );
+        assert!(!Path::new(&tree.plan.dest).exists());
+    }
+
+    #[test]
+    fn shared_commit_rejects_excess_status_records() {
+        let repo = Repo::new();
+        let (mut actor, request, _) = fixture(&repo);
+        for index in 0..512 {
+            fs::write(repo.0.join(index.to_string()), "test").unwrap();
+        }
+        let commit = preview_commit(&mut actor, request);
+        assert!(actor.commit(&commit).is_ok());
+        fs::write(repo.0.join("extra"), "test").unwrap();
+        assert!(matches!(actor.commit(&commit), Err(e) if e.contains("detached worktree")));
+    }
+
+    #[test]
+    fn failed_add_reports_partial_files_and_leftover_registration() {
+        let repo = Repo::new();
+        let tree = repo.plan().create(repo.roots()).unwrap();
+        let dest = Path::new(&tree.plan.dest);
+        let reason = "Git operation timed out";
+        let error = tree.failed_add(repo.roots(), reason.into());
+        assert!(error.contains(reason) && error.contains(&tree.plan.dest));
+        assert_eq!(fs::read(dest.join("tracked")).unwrap(), b"committed");
+        fs::rename(dest, repo.0.join("moved")).unwrap();
+        let error = tree.failed_add(repo.roots(), reason.into());
+        assert!(error.contains(reason) && error.contains(&tree.plan.dest));
+        repo.git(&["worktree", "prune", "--expire", "now"]);
+        assert_eq!(tree.failed_add(repo.roots(), reason.into()), reason);
     }
 
     #[test]
@@ -710,7 +965,7 @@ mod tests {
         cmd.current_dir(&repo.0)
             .args(["-c", "(touch ready; sleep 1; touch escaped) & wait"]);
         assert_eq!(
-            run_command(&mut cmd, Duration::from_millis(400)).unwrap_err(),
+            run_command(&mut cmd, Duration::from_millis(400), 64 * 1024).unwrap_err(),
             "Git operation timed out"
         );
         assert!(repo.0.join("ready").exists());

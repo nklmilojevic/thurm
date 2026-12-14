@@ -3678,6 +3678,7 @@ fn sync_from_async(launch: impl FnOnce(thurm_response_cb, *mut c_void)) -> *mut 
 
 #[derive(Clone, Copy, Default)]
 struct RequestCaps {
+    agent_history: bool,
     managed_chat: bool,
     idempotency: bool,
     undo_close: bool,
@@ -3700,6 +3701,7 @@ struct RequestCaps {
 impl RequestCaps {
     fn from_client(client: &Client) -> Self {
         Self {
+            agent_history: client.has_capability(thurm_proto::CAP_AGENT_HISTORY),
             managed_chat: client.has_capability(thurm_proto::CAP_MANAGED_CHAT),
             idempotency: client.has_capability(thurm_proto::CAP_IDEMPOTENCY),
             undo_close: client.has_capability(thurm_proto::CAP_UNDO_CLOSE),
@@ -3724,6 +3726,9 @@ impl RequestCaps {
 fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
     let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
     match req {
+        Request::AgentHistory { .. } if !caps.agent_history => {
+            Err("generation-pinned history is unavailable on this host".into())
+        }
         Request::ManagedChat { ref payload } => {
             if !caps.managed_chat {
                 return Err("managed chat is unavailable on this host".into());
@@ -7140,6 +7145,7 @@ mod tests {
             serde_json::from_str::<Request>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
         let caps_all = RequestCaps {
+            agent_history: true,
             managed_chat: true,
             idempotency: true,
             undo_close: true,
@@ -12816,6 +12822,7 @@ mod tests {
     #[test]
     fn permission_and_interrupt_parse_request_gating_and_sanitization() {
         let caps_all = RequestCaps {
+            agent_history: true,
             managed_chat: true,
             idempotency: true,
             undo_close: true,
@@ -12936,6 +12943,60 @@ mod tests {
         })
         .to_string();
         assert!(parse_request_str(&json, caps_all).is_ok());
+    }
+
+    #[test]
+    fn mobile_hello_and_public_request_require_receipt_safe_chat() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+        for enabled in [false, true] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut sent = 0;
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                    let response = match env.request {
+                        Request::Hello { capabilities, .. } => {
+                            assert!(capabilities.iter().any(|cap| cap == "managed-chat-v2"));
+                            assert!(capabilities.iter().any(|cap| cap == thurm_proto::CAP_MOBILE));
+                            Response::Hello {
+                                version: thurm_proto::PROTOCOL_VERSION,
+                                daemon_pid: 1,
+                                restored: false,
+                                build: "test".into(),
+                                capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into(), if enabled { "managed-chat-v2" } else { "managed-chat-v1" }.into()],
+                            }
+                        }
+                        Request::ManagedChat { payload } => {
+                            assert_eq!(payload, r#"{"op":"list"}"#);
+                            sent += 1;
+                            Response::ManagedChat { payload: "{}".into() }
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    codec::write_message(&mut peer, &ServerMessage::Response {
+                        id: env.id, result: Ok(response)
+                    }).unwrap();
+                }
+                sent
+            });
+            let client = new_connection(None, None, std::ptr::null_mut(), |events, disconnect| {
+                let c = Client::from_stream(stream, "mobile", false, &[thurm_proto::CAP_MOBILE], events, disconnect)
+                    .map_err(|e| e.to_string())?;
+                Ok((c, None))
+            }).unwrap();
+            let request = CString::new(serde_json::json!({"ManagedChat":{"payload":r#"{"op":"list"}"#}}).to_string()).unwrap();
+            unsafe {
+                assert_eq!(thurm_has_capability(client, c"managed-chat-v2".as_ptr()), enabled);
+                let reply = thurm_request_timeout(client, request.as_ptr(), 2000);
+                assert!(!reply.is_null());
+                let data: serde_json::Value = serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap();
+                thurm_string_free(reply);
+                assert_eq!(data.get("ManagedChat").is_some(), enabled, "{data}");
+                assert_eq!(data.get("error").is_some(), !enabled, "{data}");
+                thurm_disconnect(client);
+            }
+            assert_eq!(server.join().unwrap(), usize::from(enabled));
+        }
     }
 
     #[test]
@@ -13242,6 +13303,7 @@ mod tests {
     #[test]
     fn git_diff_and_commits_parse_request_gating_and_commit_ref_validation() {
         let caps_all = RequestCaps {
+            agent_history: true,
             managed_chat: true,
             idempotency: true,
             undo_close: true,
@@ -14039,6 +14101,7 @@ command_glob = "sudo *"
     #[test]
     fn program_resume_v2_parse_request_gating() {
         let caps_all = RequestCaps {
+            agent_history: true,
             managed_chat: true,
             idempotency: true,
             undo_close: true,

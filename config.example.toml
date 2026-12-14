@@ -262,6 +262,9 @@ default_view = "terminal"
 # Managed chat is off until you list trusted absolute project directories.
 # Use canonical directories without symlinks. Save pane work before restarting the daemon
 # to enable changes. Remote access includes all managed history and control.
+# Persisted history requires the same set of trusted roots. Before changing
+# roots, stop the daemon and archive its managed-chat state directory.
+# Restoring that history requires the original roots, state path and key.
 # Provider setup: https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md
 # managed_roots = ["/path/to/trusted/project"]
 managed_roots = []

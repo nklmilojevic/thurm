@@ -146,6 +146,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_SHARE,
     CAP_PRESENCE,
     CAP_MANAGED_CHAT,
+    CAP_AGENT_HISTORY,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -255,6 +256,8 @@ pub const CAP_AGENT_STREAM: &str = "agent-stream";
 /// must check it before sending a [`Request::ManagedChat`] to an older daemon.
 /// v2 guarantees receipt-only queries never execute a missing mutation.
 pub const CAP_MANAGED_CHAT: &str = "managed-chat-v2";
+/// Generation-pinned transcript pages for reviewed handoffs.
+pub const CAP_AGENT_HISTORY: &str = "agent-history-v1";
 pub const MANAGED_CHAT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The daemon answers [`Request::SubscribeAgentV2`], [`Request::AgentStreamPageV2`], and
@@ -1530,6 +1533,12 @@ pub enum Request {
     IrohRevokePeer { name: String },
     /// Versioned JSON operation encoded as a string for postcard compatibility.
     ManagedChat { payload: String },
+    /// Like AgentStreamPage, with a reset token in the response.
+    AgentHistory {
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1854,6 +1863,11 @@ pub enum Response {
     IrohRevokeOutcome(IrohRevokeOutcome),
     /// Result of a [`Request::ManagedChat`] operation.
     ManagedChat { payload: String },
+    /// Generation changes on stream replacement or reset.
+    AgentHistory {
+        generation: u64,
+        snapshot: AgentStreamSnapshot,
+    },
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]

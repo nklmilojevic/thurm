@@ -922,6 +922,7 @@ impl Daemon {
             | Request::SubscribeAgent { pane, .. }
             | Request::SubscribeAgentV2 { pane, .. }
             | Request::UnsubscribeAgent { pane }
+            | Request::AgentHistory { pane, .. }
             | Request::AgentStreamPage { pane, .. }
             | Request::AgentStreamPageV2 { pane, .. }
             | Request::ReadAgentMedia { pane, .. }
