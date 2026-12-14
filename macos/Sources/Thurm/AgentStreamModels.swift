@@ -2342,13 +2342,13 @@ final class PaneAgentStream: ObservableObject {
 
     enum SnapshotApplyOutcome: Equatable, Sendable {
         case applied(didReset: Bool)
-        case needsBridgeVerification
+        case appliedNeedsHistoryBackfill(previousItems: [AgentItem], targetEarliestSeq: UInt64)
     }
 
     /// Checks whether `incoming` is continuous with `cached` at shared sequence numbers.
     /// Returns `true` if at least one sequence overlaps and every shared sequence has identical
-    /// content (`kind`), `false` if any shared sequence disagrees (rewritten transcript), or `nil`
-    /// if there is no overlap yet.
+    /// content (`timestampMs`, `kind`, `attachments`), `false` if any shared sequence disagrees
+    /// (rewritten transcript), or `nil` if there is no overlap yet.
     nonisolated static func verifiedContinuity(
         cached: [AgentItem],
         incoming: [AgentItem]
@@ -2359,7 +2359,7 @@ final class PaneAgentStream: ObservableObject {
         for item in incoming {
             if let existing = cachedBySeq[item.seq] {
                 overlapCount += 1
-                if existing.kind != item.kind {
+                if existing != item {
                     return false
                 }
             }
@@ -2377,15 +2377,15 @@ final class PaneAgentStream: ObservableObject {
         if isLoadingOlder { isLoadingOlder = false }
         if error != nil { error = nil }
 
+        let previousItems = items
         let previousSessionId = sessionId
         let previousAgentKind = agentKind
-        let previousHasMore = hasMore
         let prevLastSeq = items.last?.seq ?? 0
         var didReset = false
+        var backfillRequest: (previousItems: [AgentItem], targetEarliestSeq: UInt64)? = nil
 
         var nextHasMore = snap.hasMore
         var nextItems: [AgentItem]
-        var keptEarlierHistory = false
 
         if prepend {
             setSupportState(snap.supported ? .supported : .unsupported)
@@ -2411,45 +2411,25 @@ final class PaneAgentStream: ObservableObject {
                     let snapFirstSeq = sortedSnap.first?.seq
                     let snapLastSeq = sortedSnap.last?.seq ?? 0
                     let isResetByBounds = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
-                    if isResetByBounds {
+                    let continuity = Self.verifiedContinuity(cached: items, incoming: sortedSnap)
+                    if isResetByBounds || continuity == false {
                         didReset = true
                         nextItems = sortedSnap
-                    } else if preserveHistory {
-                        switch Self.verifiedContinuity(cached: items, incoming: sortedSnap) {
-                        case .some(true):
-                            var bySeq: [UInt64: AgentItem] = Dictionary(
-                                items.map { ($0.seq, $0) },
-                                uniquingKeysWith: { _, new in new }
-                            )
-                            for item in sortedSnap { bySeq[item.seq] = item }
-                            nextItems = bySeq.values.sorted { $0.seq < $1.seq }
-                            let historyCeiling = maxItems * 3
-                            if nextItems.count > historyCeiling {
-                                nextItems.removeFirst(nextItems.count - historyCeiling)
-                                nextHasMore = true
-                            } else if let mergedFirst = nextItems.first?.seq,
-                                      let snapFirstSeq,
-                                      mergedFirst < snapFirstSeq {
-                                nextHasMore = previousHasMore
-                            }
-                            keptEarlierHistory = true
-                        case .some(false):
-                            // Shared sequence numbers disagree: transcript was rewritten in place.
-                            didReset = true
-                            nextItems = sortedSnap
-                        case .none:
-                            // No overlap between cached history and resumed tail (either adjacent or
-                            // gapped): keep cached items intact while store verifies/bridges backward.
-                            return .needsBridgeVerification
-                        }
                     } else {
-                        let continuity = Self.verifiedContinuity(cached: items, incoming: sortedSnap)
-                        if continuity == false {
-                            didReset = true
-                            nextItems = sortedSnap
-                        } else {
-                            let trailingLive = items.filter { $0.seq > snapLastSeq }
-                            nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                        let trailingLive = items.filter { $0.seq > snapLastSeq }
+                        nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                        if preserveHistory,
+                           let cachedFirst = previousItems.first?.seq,
+                           let snapFirstSeq,
+                           cachedFirst < snapFirstSeq {
+                            if snap.hasMore && snapFirstSeq > 1 {
+                                // Publish the fresh tail immediately and never retain an unverified
+                                // cached prefix before `snapFirstSeq`; the store backfills and
+                                // verifies older pages against `previousItems`.
+                                backfillRequest = (previousItems: previousItems, targetEarliestSeq: cachedFirst)
+                            } else {
+                                didReset = true
+                            }
                         }
                     }
                 } else {
@@ -2463,7 +2443,7 @@ final class PaneAgentStream: ObservableObject {
             setSupportState(snap.supported ? .supported : .unsupported)
             if agentKind != snap.agentKind { agentKind = snap.agentKind }
             if sessionId != snap.sessionId { sessionId = snap.sessionId }
-            if !keptEarlierHistory && nextItems.count > maxItems {
+            if nextItems.count > maxItems {
                 nextItems.removeFirst(nextItems.count - maxItems)
                 nextHasMore = true
             }
@@ -2480,6 +2460,12 @@ final class PaneAgentStream: ObservableObject {
             if !prepend {
                 liveUpdateRevision &+= 1
             }
+        }
+        if let backfillRequest {
+            return .appliedNeedsHistoryBackfill(
+                previousItems: backfillRequest.previousItems,
+                targetEarliestSeq: backfillRequest.targetEarliestSeq
+            )
         }
         return .applied(didReset: didReset)
     }

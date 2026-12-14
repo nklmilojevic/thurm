@@ -489,8 +489,18 @@ final class AgentStreamStore: ObservableObject {
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
     private(set) var drainInFlight: Set<PaneKey> = []
 
-    /// Maximum backward verification/gap-bridging pages fetched during a `preserveHistory` resume.
-    nonisolated static let maxResumeBridgePages = 8
+    /// Page size used when backfilling/verifying earlier history during a `preserveHistory` resume.
+    nonisolated static let resumeBridgePageSize: UInt32 = 150
+
+    /// Maximum backward verification/gap-bridging pages fetched during a `preserveHistory` resume,
+    /// sized to cover the stream's full retained history ceiling (`maxItems * 3`).
+    nonisolated static func maxResumeBridgePages(
+        forHistoryCeiling historyCeiling: Int,
+        pageSize: UInt32 = resumeBridgePageSize
+    ) -> Int {
+        let step = max(1, Int(pageSize))
+        return max(1, (max(0, historyCeiling) + step - 1) / step + 2)
+    }
 
     /// Frame-boundary coalescing interval (~60 Hz / 16.7 ms) for rapid `Event::AgentStreamV2` bursts.
     nonisolated static let defaultDeltaCoalesceInterval: TimeInterval = 1.0 / 60.0
@@ -628,13 +638,34 @@ final class AgentStreamStore: ObservableObject {
         themeState.bump()
     }
 
+    private func isSettledOrBlockedForSnapshot(_ pane: PaneKey) -> Bool {
+        if let status = paneStates[pane]?.agentStatus ?? SessionManager.shared.panes[pane]?.agent?.status {
+            return status != .working
+        }
+        return SessionManager.shared.panes[pane] != nil
+    }
+
+    private func reconcileSettledToolStateAfterSnapshot(
+        for pane: PaneKey,
+        stream s: PaneAgentStream,
+        maxSeq: UInt64? = nil
+    ) {
+        guard let state = paneStates[pane],
+              isSettledOrBlockedForSnapshot(pane),
+              let activeSeq = s.activeToolRun?.seq else {
+            return
+        }
+        if let maxSeq, activeSeq > maxSeq {
+            return
+        }
+        state.suppressInFlightTools(throughSeq: activeSeq)
+    }
+
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
-        if info.agent?.status != .working,
-           pendingDeltas[key] != nil,
-           !bridgingPanes.contains(key) {
+        if info.agent?.status != .working, pendingDeltas[key] != nil {
             flushPendingDeltas(for: key)
         }
         if let state = paneStates[key] {
@@ -701,11 +732,14 @@ final class AgentStreamStore: ObservableObject {
                 return
             }
             if let snap = AgentStreamSnapshot(json: resp) {
-                switch s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory) {
+                let snapLastSeq = snap.items.map(\.seq).max()
+                let outcome = s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
+                switch outcome {
                 case .applied(let didReset):
                     if didReset {
                         self.paneStates[pane]?.resetSuppressedToolSeq()
                     }
+                    self.reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: snapLastSeq)
                     if self.pendingDeltas[pane] != nil {
                         self.flushPendingDeltas(for: pane)
                     }
@@ -715,11 +749,20 @@ final class AgentStreamStore: ObservableObject {
                     {
                         s.markPendingTranscript()
                     }
-                case .needsBridgeVerification:
-                    self.startResumeBridge(
+                case .appliedNeedsHistoryBackfill(let previousItems, let targetEarliestSeq):
+                    // The fresh tail is already published to `s`; reconcile settled tool status
+                    // and flush any pending live deltas immediately, then verify and backfill older
+                    // history against `previousItems` without blocking live updates.
+                    self.reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: snapLastSeq)
+                    if self.pendingDeltas[pane] != nil {
+                        self.flushPendingDeltas(for: pane)
+                    }
+                    self.startResumeHistoryBackfill(
                         pane: pane,
                         stream: s,
                         tailSnapshot: snap,
+                        previousItems: previousItems,
+                        targetEarliestSeq: targetEarliestSeq,
                         epoch: epoch,
                         generation: bridgeGen
                     )
@@ -732,61 +775,105 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    private func startResumeBridge(
+    private func startResumeHistoryBackfill(
         pane: PaneKey,
         stream s: PaneAgentStream,
         tailSnapshot: AgentStreamSnapshot,
+        previousItems: [AgentItem],
+        targetEarliestSeq: UInt64,
         epoch: Int,
         generation: UInt64
     ) {
-        let initialItems = PaneAgentStream.dedupSorted(tailSnapshot.items)
-        guard let oldestSeq = initialItems.first?.seq,
-              oldestSeq > 1,
+        let sortedTail = PaneAgentStream.dedupSorted(tailSnapshot.items)
+        guard let tailFirstSeq = sortedTail.first?.seq,
+              tailFirstSeq > 1,
               tailSnapshot.hasMore,
               isConnected(pane.host) else {
-            finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
             return
         }
+        let tailLastSeq = sortedTail.last?.seq
+        let historyCeiling = s.maxItems * 3
+        let maxPages = Self.maxResumeBridgePages(forHistoryCeiling: historyCeiling)
         bridgingPanes.insert(pane)
-        if let work = deltaFlushTasks.removeValue(forKey: pane) {
-            work.cancel()
-        }
-        fetchResumeBridgePage(
+        fetchResumeBackfillPage(
             pane: pane,
             stream: s,
             tailSnapshot: tailSnapshot,
-            accumulatedItems: initialItems,
+            tailFirstSeq: tailFirstSeq,
+            tailLastSeq: tailLastSeq,
+            tailCount: sortedTail.count,
+            previousItems: previousItems,
+            targetEarliestSeq: targetEarliestSeq,
+            beforeSeq: tailFirstSeq,
+            accumulatedOlderItems: [],
             earliestHasMore: tailSnapshot.hasMore,
             maxTotalItems: tailSnapshot.totalItems,
-            remainingPages: Self.maxResumeBridgePages,
+            remainingPages: maxPages,
             epoch: epoch,
             generation: generation
         )
     }
 
-    private func fetchResumeBridgePage(
+    private func commitAccumulatedOlderHistory(
         pane: PaneKey,
         stream s: PaneAgentStream,
         tailSnapshot: AgentStreamSnapshot,
-        accumulatedItems: [AgentItem],
+        tailLastSeq: UInt64?,
+        olderItems: [AgentItem],
+        hasMore: Bool,
+        totalItems: UInt64
+    ) {
+        bridgingPanes.remove(pane)
+        guard !olderItems.isEmpty else { return }
+        let olderSnap = AgentStreamSnapshot(
+            pane: tailSnapshot.pane,
+            supported: tailSnapshot.supported,
+            agentKind: tailSnapshot.agentKind,
+            sessionId: tailSnapshot.sessionId,
+            items: olderItems,
+            hasMore: hasMore,
+            totalItems: totalItems
+        )
+        s.applySnapshot(olderSnap, prepend: true)
+        reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: tailLastSeq)
+    }
+
+    private func fetchResumeBackfillPage(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        tailFirstSeq: UInt64,
+        tailLastSeq: UInt64?,
+        tailCount: Int,
+        previousItems: [AgentItem],
+        targetEarliestSeq: UInt64,
+        beforeSeq: UInt64,
+        accumulatedOlderItems: [AgentItem],
         earliestHasMore: Bool,
         maxTotalItems: UInt64,
         remainingPages: Int,
         epoch: Int,
         generation: UInt64
     ) {
-        guard let beforeSeq = accumulatedItems.first?.seq,
-              beforeSeq > 1,
+        guard beforeSeq > 1,
               earliestHasMore,
               remainingPages > 0,
               isConnected(pane.host) else {
-            finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+            commitAccumulatedOlderHistory(
+                pane: pane,
+                stream: s,
+                tailSnapshot: tailSnapshot,
+                tailLastSeq: tailLastSeq,
+                olderItems: accumulatedOlderItems,
+                hasMore: earliestHasMore,
+                totalItems: maxTotalItems
+            )
             return
         }
         let useV2 = hasCapability(pane.host, "agent-media")
         let reqName = useV2 ? "AgentStreamPageV2" : "AgentStreamPage"
         requestAsync(
-            [reqName: ["pane": pane.number, "before_seq": NSNumber(value: beforeSeq), "limit": NSNumber(value: UInt32(150))]],
+            [reqName: ["pane": pane.number, "before_seq": NSNumber(value: beforeSeq), "limit": NSNumber(value: Self.resumeBridgePageSize)]],
             pane.host,
             Core.mainThreadTimeout
         ) { [weak self] resp in
@@ -800,81 +887,79 @@ final class AgentStreamStore: ObservableObject {
             guard let page = AgentStreamSnapshot(json: resp),
                   page.supported,
                   !page.items.isEmpty else {
-                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                self.commitAccumulatedOlderHistory(
+                    pane: pane,
+                    stream: s,
+                    tailSnapshot: tailSnapshot,
+                    tailLastSeq: tailLastSeq,
+                    olderItems: accumulatedOlderItems,
+                    hasMore: earliestHasMore,
+                    totalItems: maxTotalItems
+                )
                 return
             }
             let sameSession = tailSnapshot.sessionId == nil || page.sessionId == nil || tailSnapshot.sessionId == page.sessionId
             let sameAgent = tailSnapshot.agentKind == nil || page.agentKind == nil || tailSnapshot.agentKind == page.agentKind
             guard sameSession && sameAgent else {
-                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                self.bridgingPanes.remove(pane)
                 return
             }
 
-            let merged = PaneAgentStream.dedupSorted(page.items + accumulatedItems)
-            guard let newOldest = merged.first?.seq, newOldest < beforeSeq else {
-                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+            let olderPageItems = page.items.filter { $0.seq < tailFirstSeq }
+            let mergedOlder = PaneAgentStream.dedupSorted(olderPageItems + accumulatedOlderItems)
+            guard let newOldest = mergedOlder.first?.seq, newOldest < beforeSeq else {
+                self.commitAccumulatedOlderHistory(
+                    pane: pane,
+                    stream: s,
+                    tailSnapshot: tailSnapshot,
+                    tailLastSeq: tailLastSeq,
+                    olderItems: accumulatedOlderItems,
+                    hasMore: earliestHasMore,
+                    totalItems: maxTotalItems
+                )
                 return
             }
             let updatedTotal = max(maxTotalItems, page.totalItems)
+            let historyCeiling = s.maxItems * 3
+            let reachedTarget = newOldest <= targetEarliestSeq || !page.hasMore || newOldest <= 1
+            let reachedCeiling = mergedOlder.count + tailCount >= historyCeiling
 
-            switch PaneAgentStream.verifiedContinuity(cached: s.items, incoming: merged) {
-            case .some(true):
-                self.bridgingPanes.remove(pane)
-                let combined = AgentStreamSnapshot(
-                    pane: tailSnapshot.pane,
-                    supported: tailSnapshot.supported,
-                    agentKind: tailSnapshot.agentKind,
-                    sessionId: tailSnapshot.sessionId,
-                    items: merged,
-                    hasMore: page.hasMore,
-                    totalItems: updatedTotal
-                )
-                s.applySnapshot(combined, prepend: false, preserveHistory: true)
-                if self.pendingDeltas[pane] != nil {
-                    self.flushPendingDeltas(for: pane)
-                }
+            switch PaneAgentStream.verifiedContinuity(cached: previousItems, incoming: mergedOlder) {
             case .some(false):
-                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
-            case .none:
-                let historyCeiling = s.maxItems * 3
-                if page.hasMore,
-                   remainingPages > 1,
-                   newOldest > 1,
-                   merged.count < historyCeiling {
-                    self.fetchResumeBridgePage(
+                // Cached prefix disagrees with daemon history (rewritten transcript): stop and keep
+                // the live tail already displayed without prepending obsolete cached turns.
+                self.bridgingPanes.remove(pane)
+            case .some(true), .none:
+                if reachedTarget || reachedCeiling || remainingPages <= 1 {
+                    self.commitAccumulatedOlderHistory(
                         pane: pane,
                         stream: s,
                         tailSnapshot: tailSnapshot,
-                        accumulatedItems: merged,
+                        tailLastSeq: tailLastSeq,
+                        olderItems: mergedOlder,
+                        hasMore: page.hasMore,
+                        totalItems: updatedTotal
+                    )
+                } else {
+                    self.fetchResumeBackfillPage(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: tailSnapshot,
+                        tailFirstSeq: tailFirstSeq,
+                        tailLastSeq: tailLastSeq,
+                        tailCount: tailCount,
+                        previousItems: previousItems,
+                        targetEarliestSeq: targetEarliestSeq,
+                        beforeSeq: newOldest,
+                        accumulatedOlderItems: mergedOlder,
                         earliestHasMore: page.hasMore,
                         maxTotalItems: updatedTotal,
                         remainingPages: remainingPages - 1,
                         epoch: epoch,
                         generation: generation
                     )
-                } else {
-                    self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
                 }
             }
-        }
-    }
-
-    private func finishResumeBridgeFallback(
-        pane: PaneKey,
-        stream s: PaneAgentStream,
-        tailSnapshot: AgentStreamSnapshot
-    ) {
-        bridgingPanes.remove(pane)
-        let pendingToolSeq = pendingDeltas[pane].flatMap(Self.highestUnresolvedToolStartSeq)
-        s.applySnapshot(tailSnapshot, prepend: false, preserveHistory: false)
-        paneStates[pane]?.resetSuppressedToolSeq()
-        if pendingDeltas[pane] != nil {
-            flushPendingDeltas(for: pane)
-        }
-        if let state = paneStates[pane],
-           state.agentStatus != .working,
-           let pendingToolSeq {
-            state.suppressInFlightTools(throughSeq: pendingToolSeq)
         }
     }
 
@@ -1009,13 +1094,10 @@ final class AgentStreamStore: ObservableObject {
             pendingDeltas[key] = delta
         }
 
-        if bridgingPanes.contains(key) {
-            if delta.reset {
-                bridgingPanes.remove(key)
-                resumeBridgeGeneration[key, default: 0] &+= 1
-            } else {
-                return
-            }
+        if delta.reset, bridgingPanes.contains(key) {
+            // Live reset supersedes any in-flight background history backfill.
+            bridgingPanes.remove(key)
+            resumeBridgeGeneration[key, default: 0] &+= 1
         }
 
         let interval = max(0, deltaCoalesceInterval)

@@ -141,19 +141,26 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         closeBar(for: content?.findBarOwnerPane)
     }
 
-    func closeBar(for ownerPane: PaneKey?) {
-        if let pane = ownerPane ?? content?.findBarOwnerPane ?? content?.focusedPane {
-            if let sender = clearSearchSenderForTesting {
-                sender(pane)
-            } else {
-                Core.shared.send(object: [
-                    "Search": ["pane": pane.number, "query": NSNull(), "direction": "Backward"],
-                ], host: pane.host)
-            }
-            content?.views[pane]?.needsRender = true
+    func clearSearch(for ownerPane: PaneKey) {
+        if let sender = clearSearchSenderForTesting {
+            sender(ownerPane)
+        } else {
+            Core.shared.send(object: [
+                "Search": ["pane": ownerPane.number, "query": NSNull(), "direction": "Backward"],
+            ], host: ownerPane.host)
         }
+        content?.views[ownerPane]?.needsRender = true
         lastQuery = ""
         status.stringValue = ""
+    }
+
+    func closeBar(for ownerPane: PaneKey?) {
+        if let pane = ownerPane ?? content?.findBarOwnerPane ?? content?.focusedPane {
+            clearSearch(for: pane)
+        } else {
+            lastQuery = ""
+            status.stringValue = ""
+        }
         content?.hideFindBar()
     }
 

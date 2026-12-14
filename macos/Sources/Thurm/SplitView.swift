@@ -2075,6 +2075,9 @@ final class TabContentView: NSView {
             findBar = bar
         }
         guard let bar = findBar else { return }
+        if let previousOwner = findBarOwnerPane, previousOwner != focusedPane {
+            bar.clearSearch(for: previousOwner)
+        }
         findBarOwnerPane = focusedPane
         bar.isHidden = false
         layoutPanes()
