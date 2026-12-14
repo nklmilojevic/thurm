@@ -293,24 +293,19 @@ fn format_transcript(items: &[AgentItem], budget: usize) -> (String, bool) {
         (!clean.trim().is_empty()).then(|| (idx, format!("User: {clean}")))
     });
     let mut truncated = false;
-    let mut out = String::from(HEADER);
+    let mut remaining = budget.saturating_sub(HEADER.len());
     if let Some((_, request)) = &first {
-        // Leave at least half the transcript for recent activity.
-        let limit = budget.saturating_sub(HEADER.len() + 1) / 2;
-        out.push('\n');
-        if request.len() > limit {
-            let end = request.floor_char_boundary(limit.saturating_sub(3));
-            out.push_str(&request[..end]);
-            out.push_str("...");
-            truncated = true;
-        } else {
-            out.push_str(request);
-        }
+        let preview = request
+            .char_indices()
+            .nth("User: ".len() + 1500)
+            .map_or(request.len(), |(end, _)| end + 3);
+        let reserve = preview
+            .min(request.len())
+            .min(remaining.saturating_sub(1) / 2);
+        remaining = remaining.saturating_sub(1 + reserve);
     }
 
-    // Collect newest first. Only pay for the marker if something actually
-    // overflows, evicting the oldest selected lines to make room for it.
-    let mut remaining = budget.saturating_sub(out.len());
+    let mut omitted = false;
     let mut tail: Vec<String> = Vec::new();
     for (idx, item) in items.iter().enumerate().rev() {
         if first.as_ref().is_some_and(|(i, _)| *i == idx) {
@@ -326,15 +321,34 @@ fn format_transcript(items: &[AgentItem], budget: usize) -> (String, bool) {
                 remaining += oldest.len() + 1;
             }
             if remaining >= OMITTED.len() {
-                out.push_str(OMITTED);
+                omitted = true;
             }
             break;
         }
         remaining -= line.len() + 1;
         tail.push(line);
     }
-    if first.is_none() && tail.is_empty() && out.len() == HEADER.len() {
+    if first.is_none() && tail.is_empty() && !omitted {
         return (String::new(), truncated);
+    }
+    let mut out = String::from(HEADER);
+    if let Some((_, request)) = &first {
+        // Grow the opening preview only after protecting the recent suffix.
+        let suffix = tail.iter().map(|line| line.len() + 1).sum::<usize>()
+            + if omitted { OMITTED.len() } else { 0 };
+        let limit = budget.saturating_sub(HEADER.len() + 1 + suffix);
+        out.push('\n');
+        if request.len() > limit {
+            let end = request.floor_char_boundary(limit.saturating_sub(3));
+            out.push_str(&request[..end]);
+            out.push_str("...");
+            truncated = true;
+        } else {
+            out.push_str(request);
+        }
+    }
+    if omitted {
+        out.push_str(OMITTED);
     }
     for line in tail.iter().rev() {
         out.push('\n');
@@ -495,6 +509,57 @@ mod tests {
             assert!(truncated);
             assert!(text.len() <= limit);
         }
+    }
+
+    #[test]
+    fn opening_preview_grows_only_after_recent_turns_fit() {
+        let items = [
+            item(AgentItemKind::User {
+                text: "x".repeat(8000),
+            }),
+            item(AgentItemKind::User {
+                text: "follow up".into(),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "🦀".repeat(1500),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "🌍".repeat(1500),
+            }),
+        ];
+        let (text, truncated) = format_transcript(&items, TRANSCRIPT_BUDGET_BYTES);
+        assert!(truncated);
+        assert_eq!(text.len(), TRANSCRIPT_BUDGET_BYTES);
+        assert!(text.contains(&"x".repeat(1501)));
+        assert!(text.ends_with(&format!(
+            "...\nUser: follow up\nAssistant: {}\nAssistant: {}",
+            "🦀".repeat(1500),
+            "🌍".repeat(1500)
+        )));
+    }
+
+    #[test]
+    fn clipping_only_a_tool_label_marks_the_bundle_truncated() {
+        let out = build_handoff_bundle(&HandoffBundleInput {
+            transcript_items: vec![
+                item(AgentItemKind::User {
+                    text: "check".into(),
+                }),
+                item(AgentItemKind::ToolCall {
+                    call_id: "1".into(),
+                    name: "x".repeat(TOOL_OUTPUT_MAX_CHARS + 1),
+                    summary: "ok".into(),
+                    detail: None,
+                    is_diff: false,
+                }),
+            ],
+            ..Default::default()
+        });
+        assert!(out.truncated);
+        assert!(out.prompt.ends_with(&format!(
+            "ToolCall[{}...]: ok",
+            "x".repeat(TOOL_OUTPUT_MAX_CHARS)
+        )));
     }
 
     #[test]
