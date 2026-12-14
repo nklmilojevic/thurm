@@ -230,6 +230,9 @@ pub struct HandoffArgs {
     /// Handoff directive mode.
     #[arg(long, value_enum, default_value = "continue")]
     pub mode: HandoffModeArg,
+    /// Review the latest transcript page on the controlling terminal before sending (does not fetch older pages).
+    #[arg(long)]
+    pub review_history: bool,
     /// Additional instruction included in the handoff bundle.
     #[arg(long, value_name = "TEXT")]
     pub instruction: Option<String>,
@@ -973,6 +976,89 @@ fn run_cleanup(args: CleanupArgs, json: bool, stores: &TaskStores) -> crate::R {
     Ok(ExitCode::SUCCESS)
 }
 
+fn mark_incomplete(
+    mut items: Vec<thurm_proto::AgentItem>,
+    complete: bool,
+) -> Vec<thurm_proto::AgentItem> {
+    if !complete {
+        // The shared formatter reserves the first user slot. Keep follow-ups
+        // in the ordinary recent suffix when the original request is missing.
+        items.insert(
+            0,
+            thurm_proto::AgentItem {
+                seq: 0,
+                timestamp_ms: None,
+                kind: thurm_proto::AgentItemKind::User {
+                    text: "[Original request unavailable, transcript incomplete]".into(),
+                },
+            },
+        );
+    }
+    items
+}
+
+fn finalize_handoff_page(
+    pane: PaneId,
+    snap: thurm_proto::AgentStreamSnapshot,
+) -> (Option<String>, Vec<thurm_proto::AgentItem>) {
+    if !snap.supported || snap.pane != pane {
+        return (None, Vec::new());
+    }
+    if snap.items.is_empty() {
+        let items = if snap.has_more || snap.total_items > 0 {
+            mark_incomplete(Vec::new(), false)
+        } else {
+            Vec::new()
+        };
+        return (snap.agent_kind, items);
+    }
+    let complete = !snap.has_more
+        && snap.total_items > 0
+        && snap.items.len() as u64 == snap.total_items
+        && snap
+            .items
+            .iter()
+            .enumerate()
+            .all(|(idx, item)| item.seq == idx as u64 + 1);
+    (snap.agent_kind, mark_incomplete(snap.items, complete))
+}
+
+fn review_transcript(
+    transcript_items: Vec<thurm_proto::AgentItem>,
+    target: &str,
+    input: impl Read,
+    mut output: impl std::io::Write,
+) -> Result<Vec<thurm_proto::AgentItem>, Box<dyn std::error::Error>> {
+    let preview = HandoffBundleInput {
+        transcript_items,
+        ..Default::default()
+    };
+    let bundle = handoff_bundle::build_handoff_bundle(&preview);
+    let transcript = bundle
+        .prompt
+        .split_once("\n\n")
+        .map_or(bundle.prompt.as_str(), |(_, text)| text);
+    writeln!(
+        output,
+        "Review latest transcript page for {}. Check for credentials before sending.",
+        crate::escape_resume_display(target)
+    )?;
+    for line in transcript.lines() {
+        writeln!(output, "| {}", crate::escape_resume_display(line))?;
+    }
+    write!(
+        output,
+        "Type send to include this transcript, or press Enter to cancel: "
+    )?;
+    output.flush()?;
+    let mut answer = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(input.take(8)), &mut answer)?;
+    if answer.trim() != "send" {
+        return Err("handoff cancelled".into());
+    }
+    Ok(preview.transcript_items)
+}
+
 fn run_handoff(
     args: HandoffArgs,
     json: bool,
@@ -997,21 +1083,35 @@ fn run_handoff(
         .and_then(|p| p.agent.as_ref())
         .map(|a| a.kind.clone());
     let transcript_items = if client.has_capability(CAP_AGENT_STREAM) {
-        match client.request(Request::AgentStreamPage {
-            pane: from_pane,
-            before_seq: None,
-            limit: Some(40),
-        }) {
+        match client.request_timeout(
+            Request::AgentStreamPage {
+                pane: from_pane,
+                before_seq: None,
+                limit: Some(40),
+            },
+            Some(Duration::from_secs(3)),
+        ) {
             Ok(Response::AgentStream(snap)) => {
+                let (agent_kind, items) = finalize_handoff_page(from_pane, snap);
                 if source_agent.is_none() {
-                    source_agent = snap.agent_kind;
+                    source_agent = agent_kind;
                 }
-                snap.items
+                items
             }
             _ => Vec::new(),
         }
     } else {
         Vec::new()
+    };
+    let transcript_items = if args.review_history {
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| "--review-history requires a controlling terminal")?;
+        review_transcript(transcript_items, &args.to, &tty, &tty)?
+    } else {
+        transcript_items
     };
 
     let todo = if client.has_capability(CAP_TODO) {
@@ -1185,6 +1285,105 @@ fn run_handoff(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn incomplete_single_page_marks_missing_opening_instead_of_pinning_followup() {
+        use thurm_proto::{AgentItem, AgentItemKind, AgentStreamSnapshot};
+
+        let mut items = vec![AgentItem {
+            seq: 2,
+            timestamp_ms: None,
+            kind: AgentItemKind::User {
+                text: "unrelated follow-up".into(),
+            },
+        }];
+        items.extend((3..=35).map(|seq| AgentItem {
+            seq,
+            timestamp_ms: None,
+            kind: AgentItemKind::Assistant {
+                text: format!("recent {seq} {}", "x".repeat(1000)),
+            },
+        }));
+
+        // Both has_more = true and non-1-based suffix trigger the incomplete marker.
+        for has_more in [true, false] {
+            let snap = AgentStreamSnapshot {
+                pane: 5,
+                supported: true,
+                agent_kind: Some("codex".into()),
+                session_id: Some("s1".into()),
+                items: items.clone(),
+                has_more,
+                total_items: 35,
+            };
+            let (kind, finalized) = finalize_handoff_page(5, snap);
+            assert_eq!(kind.as_deref(), Some("codex"));
+            let bundle = handoff_bundle::build_handoff_bundle(&HandoffBundleInput {
+                transcript_items: finalized,
+                ..Default::default()
+            });
+            let transcript = bundle
+                .prompt
+                .split_once("## Agent Transcript Summary")
+                .unwrap()
+                .1;
+            assert!(transcript.contains("Original request unavailable"));
+            assert!(!transcript.contains("unrelated follow-up"));
+            assert!(transcript.contains("recent 35"));
+        }
+
+        // A complete 1..=total_items page without has_more does not inject the marker.
+        let complete_snap = AgentStreamSnapshot {
+            pane: 5,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            items: vec![
+                AgentItem {
+                    seq: 1,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::User {
+                        text: "original task".into(),
+                    },
+                },
+                AgentItem {
+                    seq: 2,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Assistant {
+                        text: "done".into(),
+                    },
+                },
+            ],
+            has_more: false,
+            total_items: 2,
+        };
+        let (_, complete_items) = finalize_handoff_page(5, complete_snap);
+        assert_eq!(complete_items.len(), 2);
+        assert_eq!(complete_items[0].seq, 1);
+    }
+
+    #[test]
+    fn review_transcript_requires_explicit_send_and_escapes_output() {
+        use thurm_proto::{AgentItem, AgentItemKind};
+
+        let items = vec![AgentItem {
+            seq: 1,
+            timestamp_ms: None,
+            kind: AgentItemKind::User {
+                text: "secret\x1b[31m-token".into(),
+            },
+        }];
+        let mut preview = Vec::new();
+        assert!(review_transcript(items.clone(), "codex", &b"\n"[..], &mut preview).is_err());
+        let shown = String::from_utf8(preview).unwrap();
+        assert!(shown.contains("Review latest transcript page for codex"));
+        assert!(!shown.contains('\x1b'));
+        assert!(shown.contains("secret"));
+
+        let approved = review_transcript(items.clone(), "codex", &b"send\n"[..], Vec::new())
+            .expect("explicit send should approve");
+        assert_eq!(approved, items);
+    }
 
     #[test]
     fn cli_parses_task_subcommands_and_flags() {

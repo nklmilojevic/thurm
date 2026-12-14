@@ -1520,6 +1520,18 @@ pub enum Request {
     /// Revoke paired Iroh peer(s) matching `name` on this daemon. Local-only.
     /// Answers [`Response::IrohRevokeOutcome`].
     IrohRevokePeer { name: String },
+    /// Retired wire slot (index 137) previously used by managed chat.
+    /// Kept so future protocol version 18 requests cannot reuse tag 137.
+    #[doc(hidden)]
+    RetiredManagedChat { payload: String },
+    /// Retired wire slot (index 138) previously used by `AgentHistory`.
+    /// Kept so future protocol version 18 requests cannot reuse tag 138.
+    #[doc(hidden)]
+    RetiredAgentHistory {
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1842,6 +1854,17 @@ pub enum Response {
     IrohStatus(IrohStatus),
     /// Result of revoking paired Iroh peer(s) ([`Request::IrohRevokePeer`]).
     IrohRevokeOutcome(IrohRevokeOutcome),
+    /// Retired wire slot (index 56) previously used by managed chat.
+    /// Kept so future protocol version 18 responses cannot reuse tag 56.
+    #[doc(hidden)]
+    RetiredManagedChat { payload: String },
+    /// Retired wire slot (index 57) previously used by `AgentHistory`.
+    /// Kept so future protocol version 18 responses cannot reuse tag 57.
+    #[doc(hidden)]
+    RetiredAgentHistory {
+        generation: u64,
+        snapshot: AgentStreamSnapshot,
+    },
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -5729,5 +5752,87 @@ mod tests {
         assert_eq!(revoke_bytes[0], 55u8);
         let revoke_back: Response = postcard::from_bytes(&revoke_bytes).unwrap();
         assert_eq!(to_json(&revoke_back), to_json(&revoke_resp));
+    }
+
+    #[test]
+    fn retired_managed_chat_postcard_tags_stay_pinned() {
+        assert!(!CAPABILITIES.contains(&"managed-chat-v2"));
+        assert!(!CAPABILITIES.contains(&"agent-history-v1"));
+
+        let retired_reqs = [
+            (
+                137u32,
+                Request::RetiredManagedChat {
+                    payload: r#"{"op":"list"}"#.into(),
+                },
+            ),
+            (
+                138u32,
+                Request::RetiredAgentHistory {
+                    pane: 7,
+                    before_seq: Some(40),
+                    limit: Some(20),
+                },
+            ),
+        ];
+        for (expected_tag, req) in retired_reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Retired Request Postcard tag changed for index {expected_tag}"
+            );
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 9,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back.request).unwrap(),
+                serde_json::to_string(&req).unwrap()
+            );
+        }
+
+        let retired_resps = [
+            (
+                56u8,
+                Response::RetiredManagedChat {
+                    payload: "{}".into(),
+                },
+            ),
+            (
+                57u8,
+                Response::RetiredAgentHistory {
+                    generation: 3,
+                    snapshot: AgentStreamSnapshot {
+                        pane: 7,
+                        supported: true,
+                        agent_kind: Some("codex".into()),
+                        session_id: Some("s1".into()),
+                        items: Vec::new(),
+                        has_more: false,
+                        total_items: 0,
+                    },
+                },
+            ),
+        ];
+        for (expected_tag, resp) in retired_resps {
+            let bytes = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(
+                bytes[0], expected_tag,
+                "Retired Response Postcard tag changed for index {expected_tag}"
+            );
+            let back: Response = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back).unwrap(),
+                serde_json::to_string(&resp).unwrap()
+            );
+        }
     }
 }

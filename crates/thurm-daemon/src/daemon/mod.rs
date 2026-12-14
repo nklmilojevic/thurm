@@ -2931,6 +2931,8 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                         .sum();
                     iroh_status_weight(&o.status).saturating_add(ids)
                 }
+                Response::RetiredManagedChat { payload } => payload.len().saturating_add(128),
+                Response::RetiredAgentHistory { .. } => 256,
             };
             (false, w)
         }
@@ -3871,7 +3873,7 @@ impl PaneState {
     }
 }
 
-/// How [`Daemon::create_pane_with_resume`] starts a restored pane with an OSC 7577 command.
+/// Selects normal pane startup or a daemon-owned launch for an OSC 7577 resume.
 pub(super) enum RestoreLaunch<'a> {
     Normal,
     /// Interactive shell (zsh, bash, fish) whose integration runs `--exec-resume` at its first
@@ -6051,39 +6053,61 @@ mod policy_tests {
             );
         }
 
-        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents / agents.policy* via SetSetting.
-        for protected_key in ["agents", " agents ", "agents.policy", "agents.policy.default"] {
-            let non_cli_err = daemon
-                .dispatch(
+        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents / agents.policy* or
+        // reserved legacy managed chat settings via SetSetting, and extensions hit their own guard.
+        for (protected_key, value) in [
+            ("agents", "deny"),
+            (" agents ", "deny"),
+            ("agents.policy", "deny"),
+            ("agents.policy.default", "deny"),
+            ("agents.managed_roots", r#"["/project"]"#),
+            ("agents.managed_remote", "true"),
+            ("agents.managed_persist", "true"),
+            ("agents.managed_codex_full_access", "true"),
+        ] {
+            let req = Request::SetSetting {
+                key: protected_key.into(),
+                value: value.into(),
+            };
+            let non_cli_err = daemon.dispatch(&local, req.clone()).unwrap_err();
+            assert!(
+                non_cli_err.contains("thurm CLI"),
+                "key={protected_key}: {non_cli_err}"
+            );
+
+            let ext_err = daemon
+                .ext_call(
                     &local,
-                    Request::SetSetting {
-                        key: protected_key.into(),
-                        value: "deny".into(),
-                    },
+                    thurm_proto::ext::method::REQUEST,
+                    serde_json::json!({ "request": req }),
                 )
                 .unwrap_err();
-            assert!(non_cli_err.contains("thurm CLI"), "key={protected_key}: {non_cli_err}");
+            assert!(
+                ext_err.contains("cannot be modified by extensions"),
+                "ext SetSetting key={protected_key}: {ext_err}"
+            );
         }
 
-        // Extension API (`ext` method::REQUEST) blocks SetSetting on agents / agents.policy* and audit RPCs.
-        for protected_key in ["agents", "agents.policy", "agents.policy.default"] {
-            assert!(
-                daemon
-                    .ext_call(
-                        &local,
-                        thurm_proto::ext::method::REQUEST,
-                        serde_json::json!({
-                            "request": {
-                                "SetSetting": {
-                                    "key": protected_key,
-                                    "value": "ask"
-                                }
-                            }
-                        }),
-                    )
-                    .is_err(),
-                "ext SetSetting should block {protected_key}"
-            );
+        // Retired wire slots reject direct and extension requests without executing anything.
+        for retired_req in [
+            Request::RetiredManagedChat {
+                payload: r#"{"op":"list"}"#.into(),
+            },
+            Request::RetiredAgentHistory {
+                pane: 1,
+                before_seq: None,
+                limit: Some(10),
+            },
+        ] {
+            assert!(daemon.dispatch(&local, retired_req.clone()).is_err());
+            let ext_err = daemon
+                .ext_call(
+                    &local,
+                    thurm_proto::ext::method::REQUEST,
+                    serde_json::json!({ "request": retired_req }),
+                )
+                .unwrap_err();
+            assert!(ext_err.contains("not through `request`"), "{ext_err}");
         }
         assert!(
             daemon

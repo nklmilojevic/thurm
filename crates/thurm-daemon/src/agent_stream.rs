@@ -833,7 +833,11 @@ impl AgentStream {
         cap: usize,
         cwd: Option<&str>,
     ) -> Option<(Vec<StoredAgentItem>, AgentMediaStore)> {
-        let (mut f, _) = crate::transcript::open_regular_file(&source.path)?;
+        let (mut f, meta) = crate::transcript::open_regular_file(&source.path)?;
+        if self.file_id.is_none() || self.file_id != file_identity(&meta) || meta.len() < self.offset
+        {
+            return None;
+        }
         let cp = self
             .checkpoints
             .iter()
@@ -4961,6 +4965,68 @@ mod tests {
         assert_eq!(larger_delta.items[1].seq, 2);
         assert!(
             matches!(&larger_delta.items[1].kind, AgentItemKind::User { text } if text == "charlie-longer")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paging_from_disk_rejects_replaced_or_truncated_transcript() {
+        let base =
+            std::env::temp_dir().join(format!("thurm-stream-stale-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("session.jsonl");
+        let tmp = base.join("session.jsonl.tmp");
+
+        let mut original = String::new();
+        for i in 1..=20 {
+            original.push_str(&format!(
+                "{{\"type\":\"user\",\"isSidechain\":false,\"message\":{{\"role\":\"user\",\"content\":\"orig-{i}\"}}}}\n"
+            ));
+        }
+        std::fs::write(&path, &original).unwrap();
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("stale-page".into()),
+            path: path.clone(),
+        };
+
+        // Keep only the last 5 items in memory so paging older items hits disk.
+        let mut stream = AgentStream::new();
+        stream.max_stored_items = 5;
+        stream.sync_v1_v2(1, Some(src), None);
+        assert_eq!(stream.items.front().unwrap().item.seq, 16);
+
+        // Sanity check: before replacement, paging older items succeeds from disk.
+        let before = stream.page(1, Some(16), Some(5), None);
+        assert_eq!(before.items.len(), 5);
+        assert!(matches!(
+            &before.items[0].kind,
+            AgentItemKind::User { text } if text == "orig-11"
+        ));
+
+        // Atomically replace with a different inode of equal/larger size without syncing.
+        let mut replacement = String::new();
+        for i in 1..=25 {
+            replacement.push_str(&format!(
+                "{{\"type\":\"user\",\"isSidechain\":false,\"message\":{{\"role\":\"user\",\"content\":\"replaced-{i}\"}}}}\n"
+            ));
+        }
+        std::fs::write(&tmp, &replacement).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let p1 = stream.page(1, Some(16), Some(5), None);
+        assert!(
+            p1.items.is_empty(),
+            "page must not return items from replaced inode: {:?}",
+            p1.items
+        );
+        let p2 = stream.page_v2(1, Some(16), Some(5), None);
+        assert!(
+            p2.items.is_empty(),
+            "page_v2 must not return items from replaced inode: {:?}",
+            p2.items
         );
 
         let _ = std::fs::remove_dir_all(&base);

@@ -146,6 +146,26 @@ On macOS only, use the composer’s **Hand Off → Continue…** to have another
 agent pick up the work, or **Hand Off → Review…** to ask for a review.
 Choose a target preset in the sheet and confirm the handoff.
 
+### Upgrading from managed chat
+
+The parallel managed chat stack (`thurm chat` and daemon-hosted managed threads)
+has been removed in favor of terminal-native agent chat. Terminal panes do not
+import managed threads, and this build does not open old managed journals.
+
+Before shutting down an older daemon or replacing the binaries:
+
+1. Finish or stop any active managed turns.
+2. Save any transcript content you want to keep privately using the old CLI:
+   run `thurm chat list` to list threads, then page each thread with
+   `thurm --json chat page THREAD --after SEQ` until `more` is `false`.
+3. Memory-only managed threads vanish on a full daemon restart and can only be
+   saved while the old daemon is still running.
+4. Persisted journals (`managed-chat/state.seal` in the daemon state directory)
+   are left untouched on disk and are not deleted on startup. To inspect a
+   sealed journal later, keep a compatible older build alongside the encrypted
+   state file, the original keyring key, the state path, and your trusted-root
+   config (subject to the older journal's expiry window).
+
 ## Diff inspector
 
 **View › Show Diff Inspector** (⌘⌥G) opens a drawer with the Git diff of the

@@ -2,13 +2,19 @@
 
 use super::*;
 
-pub(super) fn is_protected_agent_policy_setting_key(key: &str) -> bool {
-    let trimmed = key.trim();
-    if trimmed == "agents" || trimmed == "agents.policy" || trimmed.starts_with("agents.policy.") {
-        return true;
-    }
-    let mut segs = trimmed.split('.').map(str::trim);
-    segs.next() == Some("agents") && segs.next().is_none_or(|s| s == "policy" || s.is_empty())
+pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
+    let mut parts = key.split('.').map(str::trim);
+    parts.next() == Some("agents")
+        && parts.next().is_none_or(|part| {
+            matches!(
+                part,
+                "" | "policy"
+                    | "managed_roots"
+                    | "managed_remote"
+                    | "managed_persist"
+                    | "managed_codex_full_access"
+            )
+        })
 }
 
 impl Daemon {
@@ -1608,6 +1614,12 @@ impl Daemon {
                     status: res.status,
                 }))
             }
+            Request::RetiredManagedChat { .. } => {
+                Err("managed chat has been removed; use terminal agent chat instead".into())
+            }
+            Request::RetiredAgentHistory { .. } => {
+                Err("agent history has been removed; use AgentStreamPage instead".into())
+            }
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),
             )),
@@ -2292,11 +2304,11 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::SetSetting { key, value } => {
-                if is_protected_agent_policy_setting_key(&key)
+                if is_protected_agent_setting_key(&key)
                     && (!client.is_verified_local_peer() || !client.is_local_cli())
                 {
                     return Err(
-                        "agents.policy settings can only be modified by the local thurm CLI".into(),
+                        "agents.policy and reserved legacy managed chat settings can only be modified by the local thurm CLI".into(),
                     );
                 }
                 thurm_config::write_setting(&key, &value)?;

@@ -69,6 +69,7 @@ final class CrossAgentHandoffCoordinator {
     static let shared = CrossAgentHandoffCoordinator()
 
     struct Transport: Sendable {
+        var epoch: @MainActor @Sendable (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) }
         var paneInfo: @MainActor @Sendable (PaneKey) -> PaneInfo?
         var hasCapability: @MainActor @Sendable (HostId, String) -> Bool
         var fetchAgentStreamPage: @MainActor @Sendable (PaneKey, Int) async -> AgentStreamSnapshot?
@@ -88,9 +89,10 @@ final class CrossAgentHandoffCoordinator {
             _ inheritCwd: Bool,
             _ splitDirection: SplitDirName?
         ) async throws -> PaneKey
-        var dispatchPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        var submitPrompt: TaskPromptDispatcher.SubmitHandler
 
         init(
+            epoch: @escaping @MainActor @Sendable (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) },
             paneInfo: @escaping @MainActor @Sendable (PaneKey) -> PaneInfo?,
             hasCapability: @escaping @MainActor @Sendable (HostId, String) -> Bool,
             fetchAgentStreamPage: @escaping @MainActor @Sendable (PaneKey, Int) async -> AgentStreamSnapshot?,
@@ -112,8 +114,9 @@ final class CrossAgentHandoffCoordinator {
                 _ inheritCwd: Bool,
                 _ splitDirection: SplitDirName?
             ) async throws -> PaneKey,
-            dispatchPrompt: @escaping @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+            submitPrompt: @escaping TaskPromptDispatcher.SubmitHandler
         ) {
+            self.epoch = epoch
             self.paneInfo = paneInfo
             self.hasCapability = hasCapability
             self.fetchAgentStreamPage = fetchAgentStreamPage
@@ -127,7 +130,7 @@ final class CrossAgentHandoffCoordinator {
             self.cleanupTask = cleanupTask
             self.setTaskPane = setTaskPane
             self.openTargetPane = openTargetPane
-            self.dispatchPrompt = dispatchPrompt
+            self.submitPrompt = submitPrompt
         }
 
         static let live = Transport(
@@ -238,9 +241,10 @@ final class CrossAgentHandoffCoordinator {
             },
             openTargetPane: { sourcePane, targetPreset, cwd, inheritCwd, splitDirection in
                 let sm = SessionManager.shared
+                let epoch = Core.shared.connectionEpoch(for: sourcePane.host)
                 let ctrl = sm.controller(for: sourcePane) ?? sm.currentRegularController ?? sm.currentController
                 let size = sm.gridSize(forPoints: ctrl?.content.bounds.size ?? sm.defaultContentSize())
-                let newPane = try await withCheckedThrowingContinuation { continuation in
+                let newPane: PaneKey = try await withCheckedThrowingContinuation { continuation in
                     sm.createPaneAsync(
                         cols: size.cols,
                         rows: size.rows,
@@ -249,8 +253,15 @@ final class CrossAgentHandoffCoordinator {
                         host: sourcePane.host,
                         cwd: cwd
                     ) { result in
+                        guard Core.shared.connectionEpoch(for: sourcePane.host) == epoch else {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
                         continuation.resume(with: result)
                     }
+                }
+                guard Core.shared.connectionEpoch(for: sourcePane.host) == epoch else {
+                    throw CancellationError()
                 }
                 if let splitDirection, let tab = sm.tab(for: sourcePane) {
                     tab.content.split(target: sourcePane, newPane: newPane, direction: splitDirection)
@@ -260,8 +271,8 @@ final class CrossAgentHandoffCoordinator {
                 }
                 return newPane
             },
-            dispatchPrompt: { pane, prompt in
-                try await TaskPromptDispatcher.sendWhenReady(pane: pane, text: prompt)
+            submitPrompt: { pane, prompt, timeout, done in
+                Core.shared.submitAgentPromptAsync(pane, text: prompt, timeoutMs: timeout, completion: done)
             }
         )
     }
@@ -269,21 +280,55 @@ final class CrossAgentHandoffCoordinator {
     private let transport: Transport
     private var activeSheetWindow: NSWindow?
     private weak var sheetHostWindow: NSWindow?
+    private let review: @MainActor (NSWindow?, String, String) async -> Bool
 
-    init(transport: Transport = .live) {
+    init(
+        transport: Transport = .live,
+        review: @escaping @MainActor (NSWindow?, String, String) async -> Bool = CrossAgentHandoffCoordinator.reviewPrompt
+    ) {
         self.transport = transport
+        self.review = review
+    }
+
+    private static func reviewPrompt(_ origin: NSWindow?, _ preset: String, _ prompt: String) async -> Bool {
+        guard let window = origin, window.isVisible, window.attachedSheet == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Send this prompt to \(preset)?"
+        alert.informativeText = "Review the outgoing handoff prompt before sending."
+        alert.addButton(withTitle: "Send")
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 320)
+        guard let text = scroll.documentView as? NSTextView else { return false }
+        text.isEditable = false
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.string = prompt
+        text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        alert.accessoryView = scroll
+        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn && window.isVisible
     }
 
     // MARK: - Execution
 
     @discardableResult
-    func performHandoff(_ request: CrossAgentHandoffRequest) async throws -> CrossAgentHandoffResult {
+    func performHandoff(
+        _ request: CrossAgentHandoffRequest,
+        origin: NSWindow? = nil
+    ) async throws -> CrossAgentHandoffResult {
         let targetPreset = request.targetPreset.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetPreset.isEmpty else {
             throw CrossAgentHandoffError.emptyTargetPreset
         }
 
         let pane = request.sourcePane
+        let epoch = transport.epoch(pane.host)
+        func checkConnection() throws {
+            guard !Task.isCancelled, transport.epoch(pane.host) == epoch else {
+                throw CancellationError()
+            }
+        }
+        try checkConnection()
+
         let info = transport.paneInfo(pane)
         var sourceAgent = info?.agent?.kind.trimmingCharacters(in: .whitespacesAndNewlines)
         if sourceAgent?.isEmpty == true {
@@ -296,7 +341,16 @@ final class CrossAgentHandoffCoordinator {
                 if (sourceAgent == nil || sourceAgent?.isEmpty == true), let kind = snapshot.agentKind {
                     sourceAgent = kind
                 }
-                transcriptItems = snapshot.items.map(WireAgentItem.init(from:))
+                if snapshot.hasMore || (!snapshot.items.isEmpty && snapshot.items.first?.seq != 1) {
+                    // The shared formatter reserves its first user slot for the original request.
+                    transcriptItems.append(
+                        WireAgentItem(
+                            seq: 0,
+                            kind: .user(text: "[Original request unavailable, transcript incomplete]")
+                        )
+                    )
+                }
+                transcriptItems.append(contentsOf: snapshot.items.map(WireAgentItem.init(from:)))
             }
         }
 
@@ -323,10 +377,31 @@ final class CrossAgentHandoffCoordinator {
         }
 
         let sourceCwd = info?.cwd ?? rawDiff?.root
-        var createdTask: TaskRecord? = nil
-        let targetCwd: String?
-        let branch: String?
+        let branch = rawDiff?.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = HandoffBundleInput(
+            mode: request.mode,
+            sourceAgent: sourceAgent,
+            targetAgent: targetPreset,
+            paneTitle: info?.title,
+            cwd: request.createNewWorktree ? nil : sourceCwd,
+            branch: !request.createNewWorktree && branch?.isEmpty == false ? branch : nil,
+            instruction: request.instruction,
+            transcriptItems: transcriptItems,
+            todo: wireTodo,
+            diff: rawDiff.map(WireGitDiff.init(from:)),
+            commits: rawCommits.map(WireGitCommitInfo.init(from:))
+        )
 
+        try checkConnection()
+        let bundle = try await transport.buildBundle(input)
+        try checkConnection()
+        guard await review(origin, targetPreset, bundle.prompt) else {
+            throw CancellationError()
+        }
+        try checkConnection()
+
+        var createdTask: TaskRecord? = nil
+        var targetCwd = sourceCwd
         if request.createNewWorktree {
             guard let repoPath = (info?.git?.root ?? sourceCwd)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !repoPath.isEmpty else {
@@ -337,37 +412,18 @@ final class CrossAgentHandoffCoordinator {
                let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
                !sha.isEmpty {
                 try await transport.setProjectTrusted(repoPath, sha)
+                try checkConnection()
             }
             var prepareRequest = request
             prepareRequest.trustProject = false
             let record = try await transport.prepareTask(prepareRequest, repoPath)
             createdTask = record
             targetCwd = record.worktree
-            branch = record.branch
-        } else {
-            targetCwd = sourceCwd
-            let b = rawDiff?.branch.trimmingCharacters(in: .whitespacesAndNewlines)
-            branch = (b?.isEmpty == false) ? b : nil
         }
 
-        let input = HandoffBundleInput(
-            mode: request.mode,
-            sourceAgent: sourceAgent,
-            targetAgent: targetPreset,
-            paneTitle: info?.title,
-            cwd: targetCwd,
-            branch: branch,
-            instruction: request.instruction,
-            transcriptItems: transcriptItems,
-            todo: wireTodo,
-            diff: rawDiff.map(WireGitDiff.init(from:)),
-            commits: rawCommits.map(WireGitCommitInfo.init(from:))
-        )
-
-        let bundle: HandoffBundleOutput
         let targetPane: PaneKey
         do {
-            bundle = try await transport.buildBundle(input)
+            try checkConnection()
             targetPane = try await transport.openTargetPane(
                 pane,
                 targetPreset,
@@ -376,18 +432,26 @@ final class CrossAgentHandoffCoordinator {
                 request.splitDirection
             )
         } catch {
-            if let taskId = createdTask?.id {
+            if let taskId = createdTask?.id, transport.epoch(pane.host) == epoch {
                 await transport.cleanupTask(taskId)
             }
             throw error
         }
 
+        try checkConnection()
         if let taskId = createdTask?.id {
             try? await transport.setTaskPane(taskId, targetPane.id)
             createdTask?.pane = targetPane.id
         }
 
-        try await transport.dispatchPrompt(targetPane, bundle.prompt)
+        try checkConnection()
+        try await TaskPromptDispatcher.sendWhenReady(pane: targetPane, text: bundle.prompt) { [transport] target, text, timeout, done in
+            guard target.host == pane.host, transport.epoch(target.host) == epoch else {
+                done(.failure(CancellationError()))
+                return
+            }
+            transport.submitPrompt(target, text, timeout, done)
+        }
 
         return CrossAgentHandoffResult(
             sourcePane: pane,
@@ -443,14 +507,17 @@ final class CrossAgentHandoffCoordinator {
 
     func runInteractiveHandoff(_ request: CrossAgentHandoffRequest, sourcePane: PaneKey) {
         let sm = SessionManager.shared
+        let origin = sm.controller(for: sourcePane)?.window
         sm.view(for: sourcePane)?.showToast("Preparing handoff to \(request.targetPreset)…", duration: 4)
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.performHandoff(request)
+                let result = try await self.performHandoff(request, origin: origin)
                 let omitted = result.bundle.omittedSecretFiles
                 let note = omitted > 0 ? " (\(omitted) secret file(s) omitted)" : ""
                 sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)\(note)", duration: 4)
+            } catch is CancellationError {
+                sm.view(for: sourcePane)?.showToast("Handoff cancelled")
             } catch {
                 sm.view(for: sourcePane)?.showToast("Handoff failed: \(error.localizedDescription)", duration: 6)
             }
@@ -473,15 +540,20 @@ final class CrossAgentHandoffCoordinator {
             },
             onSubmit: { [weak self] request in
                 guard let self else { return }
+                let submittingSheet = self.activeSheetWindow
                 model.isSubmitting = true
                 model.errorMessage = nil
                 Task { @MainActor [weak self] in
                     do {
-                        let result = try await self?.performHandoff(request)
-                        self?.dismissHandOffSheet()
+                        let result = try await self?.performHandoff(request, origin: submittingSheet)
+                        if self?.activeSheetWindow === submittingSheet {
+                            self?.dismissHandOffSheet()
+                        }
                         if let result {
                             sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)", duration: 4)
                         }
+                    } catch is CancellationError {
+                        model.isSubmitting = false
                     } catch {
                         model.isSubmitting = false
                         model.errorMessage = error.localizedDescription
@@ -506,6 +578,7 @@ final class CrossAgentHandoffCoordinator {
         if let window {
             window.beginSheet(sheetWindow) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    guard self?.activeSheetWindow === sheetWindow else { return }
                     self?.activeSheetWindow = nil
                     self?.sheetHostWindow = nil
                 }

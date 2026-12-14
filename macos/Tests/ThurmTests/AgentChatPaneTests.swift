@@ -57,7 +57,8 @@ final class AgentChatPaneTests: XCTestCase {
         id: UInt64,
         agentKind: String?,
         status: String = "Working",
-        permission: UInt64? = nil
+        permission: UInt64? = nil,
+        sessionId: String? = nil
     ) throws -> PaneInfo {
         var json: [String: Any] = [
             "id": id,
@@ -74,6 +75,9 @@ final class AgentChatPaneTests: XCTestCase {
             ]
             if let permission {
                 agent["permission"] = permission
+            }
+            if let sessionId {
+                agent["session_id"] = sessionId
             }
             json["agent"] = agent
         }
@@ -374,6 +378,67 @@ final class AgentChatPaneTests: XCTestCase {
         SessionManager.shared.panes[p1] = shellInfo
         content.syncAgentChatMode(for: p1, info: shellInfo)
         XCTAssertFalse(content.isChatActive(p1))
+    }
+
+    func testTerminalDraftSurvivesViewToggleAndClearsOnSessionOrAgentChange() throws {
+        let pane = PaneKey.local(9001)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer { store.clearPane(pane) }
+
+        manager.agentStreamCapabilityChecker = { _ in true }
+        let initial = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: "session-1")
+        manager.panes[pane] = initial
+
+        let first = AgentChatPaneViewModel(pane: pane)
+        let attachment = AgentPendingAttachment(
+            filename: "shot.png",
+            mimeType: "image/png",
+            localURL: nil,
+            imageData: Data([0x89, 0x50, 0x4E, 0x47]),
+            pixelWidth: 1,
+            pixelHeight: 1,
+            byteCount: 4
+        )
+        first.composerDraft.draftText = "Unsent draft"
+        first.composerDraft.attachments = [attachment]
+        first.composerDraft.composerBannerError = "Transient error"
+
+        // Recreating the chat view model (as SplitView does when toggling Chat -> Terminal -> Chat)
+        // preserves the unsent draft text and attachments for the same live agent session.
+        let reopened = AgentChatPaneViewModel(pane: pane)
+        XCTAssertTrue(reopened.composerDraft === first.composerDraft)
+        XCTAssertEqual(reopened.composerDraft.draftText, "Unsent draft")
+        XCTAssertEqual(reopened.composerDraft.attachments, [attachment])
+
+        // Transient nil session_id on the same agent does not wipe the draft.
+        let transientNilSession = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: nil)
+        manager.panes[pane] = transientNilSession
+        store.notePaneInfoUpdated(transientNilSession)
+        XCTAssertEqual(reopened.composerDraft.draftText, "Unsent draft")
+        XCTAssertEqual(reopened.composerDraft.attachments, [attachment])
+
+        // Direct session_id replacement (e.g. /new in the same pane) clears text, attachments, and error.
+        let newSession = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: "session-2")
+        manager.panes[pane] = newSession
+        store.notePaneInfoUpdated(newSession)
+        XCTAssertTrue(reopened.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(reopened.composerDraft.attachments.isEmpty)
+        XCTAssertNil(reopened.composerDraft.composerBannerError)
+
+        // Switching agent kind also clears any new draft.
+        reopened.composerDraft.draftText = "Second draft"
+        let switchedKind = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "session-3")
+        manager.panes[pane] = switchedKind
+        store.notePaneInfoUpdated(switchedKind)
+        XCTAssertTrue(reopened.composerDraft.draftText.isEmpty)
+
+        // Pane teardown removes the stored draft entry so a future pane starts fresh.
+        reopened.composerDraft.draftText = "Before close"
+        store.clearPane(pane)
+        let afterClose = AgentChatPaneViewModel(pane: pane)
+        XCTAssertFalse(afterClose.composerDraft === reopened.composerDraft)
+        XCTAssertTrue(afterClose.composerDraft.draftText.isEmpty)
     }
 
     func testHiddenHeadersModeShowsFloatingTerminalEscapePill() throws {

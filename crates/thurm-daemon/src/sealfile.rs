@@ -471,21 +471,11 @@ impl FileKeyring {
     }
 
     fn open_private_dir_fd(&self) -> io::Result<OwnedFd> {
-        open_private_dir_nofollow(&self.key_dir, "keyring directory")
+        private_dir_walk(&self.key_dir, false)
     }
 
     fn ensure_private_dir_fd(&self) -> io::Result<OwnedFd> {
-        use std::os::unix::fs::DirBuilderExt;
-        match std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.key_dir)
-        {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        self.open_private_dir_fd()
+        private_dir_walk(&self.key_dir, true)
     }
 }
 
@@ -1741,6 +1731,95 @@ fn verify_private_dir_fd(fd: RawFd, label: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Pin each ancestor before descending, including during recursive creation.
+#[cfg(any(not(target_os = "macos"), test))]
+fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd> {
+    // macOS returns /var/folders/... for temporary directories. Start at
+    // the physical path for system aliases without following any symlink.
+    #[cfg(target_os = "macos")]
+    let physical = if path.starts_with("/var") || path.starts_with("/tmp") {
+        Some(Path::new("/private").join(path.strip_prefix("/").unwrap()))
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let path = physical.as_deref().unwrap_or(path);
+    let mut dir: OwnedFd = File::open(if path.is_absolute() { "/" } else { "." })?.into();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => CString::new(name.as_bytes())?,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "invalid directory component",
+                ));
+            }
+        };
+        let parent = dir.as_raw_fd();
+        // Linux permits traversal through search-only ancestors. The leaf
+        // must remain readable for flock, reads and directory fsync.
+        let access = if components.peek().is_none() {
+            libc::O_RDONLY
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                libc::O_PATH
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                libc::O_RDONLY
+            }
+        };
+        let open = || unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let mut fd = open();
+        if fd < 0 && create && io::Error::last_os_error().kind() == ErrorKind::NotFound {
+            // Reopen the pinned directory before making a change. O_PATH
+            // descriptors cannot be synced and the parent may have moved.
+            let sync_parent = unsafe {
+                libc::openat(
+                    parent,
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            let sync_parent = if sync_parent >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(sync_parent) })
+            } else {
+                let err = io::Error::last_os_error();
+                if !cfg!(target_os = "linux") || err.kind() != ErrorKind::PermissionDenied {
+                    return Err(err);
+                }
+                // A search and write grant permits mkdirat but not opening the
+                // parent for fsync. Keep using the pinned O_PATH descriptor.
+                None
+            };
+            if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            } else if let Some(sync_parent) = sync_parent {
+                fsync_fd(sync_parent.as_raw_fd())?;
+            }
+            fd = open();
+        }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    verify_private_dir_fd(dir.as_raw_fd(), "private directory")?;
+    Ok(dir)
+}
+
 fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     let dir_c = CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid directory path"))?;
@@ -2267,6 +2346,69 @@ mod tests {
             std::env::temp_dir().join(format!("thurm-sealfile-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn file_keyring_rejects_intermediate_symlink_for_open_and_create() {
+        let root = temp_dir("keyring-intermediate-symlink");
+        let real_target = root.join("real-target");
+        let existing_leaf = real_target.join("keys");
+        std::fs::create_dir_all(&existing_leaf).unwrap();
+        std::fs::set_permissions(&existing_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link = root.join("ancestor-link");
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+
+        // Opening an existing private 0o700 leaf through an intermediate symlink must fail.
+        let open_keyring = FileKeyring::new(link.join("keys"));
+        assert!(
+            open_keyring.open_private_dir_fd().is_err(),
+            "open_private_dir_fd must reject intermediate symlinks even with a 0o700 leaf"
+        );
+        assert!(
+            open_keyring.ensure_private_dir_fd().is_err(),
+            "ensure_private_dir_fd must reject intermediate symlinks for existing leaf"
+        );
+
+        // Creating a missing leaf through an intermediate symlink must also fail without creating it.
+        let missing_leaf = real_target.join("new-keys");
+        let create_keyring = FileKeyring::new(link.join("new-keys"));
+        assert!(
+            create_keyring.ensure_private_dir_fd().is_err(),
+            "ensure_private_dir_fd must reject intermediate symlinks during creation"
+        );
+        assert!(
+            !missing_leaf.exists(),
+            "intermediate symlink rejection must not create target directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_key_directory_under_writable_search_only_parent() {
+        let parent = temp_dir("write-search");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let dir = private_dir_walk(&parent.join("keys"), true);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_key_directory_under_search_only_ancestor() {
+        let parent = temp_dir("search-only");
+        let leaf = parent.join("private");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let dir = private_dir_walk(&leaf, true);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

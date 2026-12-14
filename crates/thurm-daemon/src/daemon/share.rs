@@ -984,6 +984,8 @@ impl Daemon {
             | Request::IrohStatus
             | Request::IrohAuthorizePeer { .. }
             | Request::IrohRevokePeer { .. }
+            | Request::RetiredManagedChat { .. }
+            | Request::RetiredAgentHistory { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

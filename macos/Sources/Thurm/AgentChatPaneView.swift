@@ -263,6 +263,12 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
+
+    func clear() {
+        draftText = ""
+        attachments = []
+        composerBannerError = nil
+    }
 }
 
 /// Scoped per-pane permission observer for `AgentChatBottomStackView` so global
@@ -413,7 +419,7 @@ extension View {
 @MainActor
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
-    let composerDraft = ComposerDraftState()
+    let composerDraft: ComposerDraftState
     let permissionState: AgentPanePermissionState
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
@@ -427,8 +433,14 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published var scrollToItemRequest: (id: String, token: Int)? = nil
     @Published var lightboxGallery: AgentLightboxGallery? = nil
 
-    init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
+    init(
+        pane: PaneKey,
+        store: AgentStreamStore = .shared,
+        composerDraft: ComposerDraftState? = nil,
+        permissionStore: PendingPermissionStore = .shared
+    ) {
         self.pane = pane
+        self.composerDraft = composerDraft ?? store.terminalComposerDraft(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
     }
 
@@ -536,12 +548,13 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     init(
         pane: PaneKey,
+        composerDraft: ComposerDraftState? = nil,
         onSwitchToTerminal: @escaping @MainActor () -> Void,
         onFocusPane: @escaping @MainActor () -> Void,
         onOpenFileDiff: (@MainActor (String) -> Void)? = nil
     ) {
         self.pane = pane
-        self.viewModel = AgentChatPaneViewModel(pane: pane)
+        self.viewModel = AgentChatPaneViewModel(pane: pane, composerDraft: composerDraft)
         self.onSwitchToTerminal = onSwitchToTerminal
         self.onFocusPane = onFocusPane
         self.onOpenFileDiff = onOpenFileDiff
@@ -1495,7 +1508,7 @@ private struct AgentChatBottomStackView: View {
                     },
                     onFocusRequested: { wantsFocus in
                         if !wantsFocus {
-                            onFocusPane()
+                            onRequestComposerFocus()
                         }
                     }
                 )

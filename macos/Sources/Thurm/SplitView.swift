@@ -1446,11 +1446,12 @@ final class TabContentView: NSView {
             if chatControllers[pane] == nil {
                 let ctrl = AgentChatPaneController(
                     pane: pane,
+                    composerDraft: AgentStreamStore.shared.terminalComposerDraft(for: pane),
                     onSwitchToTerminal: { [weak self] in
                         self?.setChatActive(false, for: pane, userInitiated: true)
                     },
                     onFocusPane: { [weak self] in
-                        self?.focus(pane)
+                        self?.setFocusedPane(pane)
                     }
                 )
                 chatControllers[pane] = ctrl

@@ -3980,6 +3980,9 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Err("this daemon does not support session replay export".into())
             }
         }
+        Request::RetiredManagedChat { .. } | Request::RetiredAgentHistory { .. } => {
+            Err("bad request: retired request".into())
+        }
         Request::CreateShare {
             scope,
             mode,
@@ -7215,6 +7218,19 @@ mod tests {
             Ok(Request::UndoClose)
         ));
         assert!(parse_request_str(r#""UndoClose""#, caps_none).is_err());
+        assert!(parse_request_str(
+            r#"{"RetiredManagedChat":{"payload":"{}"}}"#,
+            caps_all,
+        ).is_err());
+        assert!(parse_request_str(
+            r#"{"RetiredAgentHistory":{"pane":1,"before_seq":null,"limit":10}}"#,
+            caps_all,
+        ).is_err());
+        assert!(parse_request_str(r#"{"ManagedChat":{"payload":"{}"}}"#, caps_all).is_err());
+        assert!(parse_request_str(
+            r#"{"AgentHistory":{"pane":1,"before_seq":null,"limit":10}}"#,
+            caps_all,
+        ).is_err());
         let ev = serde_json::to_string(&Event::ConfigReloaded).unwrap();
         assert_eq!(ev, r#""ConfigReloaded""#);
         let ev = serde_json::to_string(&Event::ClipboardQuery {

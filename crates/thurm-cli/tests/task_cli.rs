@@ -552,7 +552,11 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             }),
             ..Default::default()
         })),
-        Request::AgentStreamPage { pane: 5, .. } => Ok(Response::AgentStream(AgentStreamSnapshot {
+        Request::AgentStreamPage {
+            pane: 5,
+            before_seq: None,
+            limit: Some(40),
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
             pane: 5,
             supported: true,
             agent_kind: Some("claude".into()),
@@ -672,6 +676,13 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
     assert_eq!(res["task"]["pane"], 55);
 
     let reqs = srv_full.join().unwrap();
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| matches!(r, Request::AgentStreamPage { .. }))
+            .count(),
+        1,
+        "expected exactly one AgentStreamPage request"
+    );
     let prompt_text = reqs
         .iter()
         .find_map(|r| match r {
@@ -833,4 +844,80 @@ fn task_new_supports_stdin_prompt_wait_exit_code_and_rejects_bad_base_before_con
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["prompt_outcome"], "NeedsInput");
     let _ = srv.join().unwrap();
+}
+
+#[test]
+fn task_handoff_review_history_refuses_without_controlling_terminal_before_creating_pane() {
+    use std::os::unix::process::CommandExt;
+
+    let f = TempFixture::new("handoff-review-notty");
+    let repo_str = f.repo.display().to_string();
+    let srv = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| match req {
+        Request::PaneInfo { pane: 5 } => Ok(Response::PaneInfo(PaneInfo {
+            id: 5,
+            title: "auth-fix".into(),
+            cwd: Some(repo_str.clone()),
+            alive: true,
+            ..Default::default()
+        })),
+        Request::AgentStreamPage {
+            pane: 5,
+            before_seq: None,
+            limit: Some(40),
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
+            pane: 5,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            items: vec![AgentItem {
+                seq: 1,
+                timestamp_ms: None,
+                kind: AgentItemKind::User {
+                    text: "Inspect credentials".into(),
+                },
+            }],
+            has_more: false,
+            total_items: 1,
+        })),
+        other => panic!("must not create task or pane without a controlling terminal: {other:?}"),
+    });
+
+    let mut cmd = f.thurm();
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd
+        .args([
+            "task",
+            "handoff",
+            "--to",
+            "codex",
+            "--from-pane",
+            "5",
+            "--review-history",
+            "--new-worktree",
+            "--backend",
+            "git-worktree",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("controlling terminal"),
+        "unexpected stderr: {stderr}"
+    );
+    let reqs = srv.join().unwrap();
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| matches!(r, Request::CreatePane(_) | Request::AgentPrompt { .. })),
+        "no pane or prompt should be created when /dev/tty is unavailable"
+    );
 }

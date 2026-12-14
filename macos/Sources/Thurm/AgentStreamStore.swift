@@ -520,6 +520,7 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
+        updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
         paneStates[key]?.sync(info: info, bumpRevision: true)
         if let permId = info.agent?.permission {
@@ -1246,9 +1247,70 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    private struct TerminalDraftEntry {
+        let draft: ComposerDraftState
+        var agentKind: String?
+        var sessionId: String?
+    }
+
+    private var terminalDrafts: [PaneKey: TerminalDraftEntry] = [:]
+
+    private static func normalizedSessionId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func terminalComposerDraft(for pane: PaneKey) -> ComposerDraftState {
+        if let existing = terminalDrafts[pane] {
+            return existing.draft
+        }
+        let agent = SessionManager.shared.panes[pane]?.agent
+        let entry = TerminalDraftEntry(
+            draft: ComposerDraftState(),
+            agentKind: agent?.kind,
+            sessionId: Self.normalizedSessionId(agent?.sessionId)
+        )
+        terminalDrafts[pane] = entry
+        return entry.draft
+    }
+
+    private func updateTerminalDraftIdentity(for pane: PaneKey, agent: AgentState?) {
+        guard var entry = terminalDrafts[pane] else { return }
+        let nextKind = agent?.kind
+        let nextSession = Self.normalizedSessionId(agent?.sessionId)
+
+        let agentDisappeared = entry.agentKind != nil && nextKind == nil
+        let kindChanged = entry.agentKind != nil && nextKind != nil && entry.agentKind != nextKind
+        let sessionChanged: Bool = {
+            guard let prev = entry.sessionId, let next = nextSession else { return false }
+            return prev != next
+        }()
+
+        if agentDisappeared || kindChanged || sessionChanged {
+            entry.draft.clear()
+        }
+
+        if agent == nil || kindChanged {
+            entry.agentKind = nextKind
+            entry.sessionId = nextSession
+        } else {
+            if let nextKind {
+                entry.agentKind = nextKind
+            }
+            if let nextSession {
+                entry.sessionId = nextSession
+            }
+        }
+        terminalDrafts[pane] = entry
+    }
+
     func clearPane(_ pane: PaneKey) {
         unsubscribe(pane)
         streams.removeValue(forKey: pane)
+        terminalDrafts.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         sendingPanes.remove(pane)
@@ -1266,6 +1328,7 @@ final class AgentStreamStore: ObservableObject {
     func clearHost(_ host: HostId) {
         let keys = Set(streams.keys)
             .union(subscribedPanes)
+            .union(terminalDrafts.keys)
             .union(pendingPrompts.keys)
             .union(queuedPrompts.keys)
             .union(sendingPanes)
@@ -1277,6 +1340,7 @@ final class AgentStreamStore: ObservableObject {
         for key in keys where key.host == host {
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
+            terminalDrafts.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
             queuedPrompts.removeValue(forKey: key)
             sendingPanes.remove(key)
