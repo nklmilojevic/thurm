@@ -39,6 +39,7 @@ impl ProviderCapabilities {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ProviderCapability {
     ResumeSession,
     InterruptTurn,
@@ -64,6 +65,8 @@ mod tests {
         );
         assert_eq!(state, serde_json::from_value(json).unwrap());
         let bytes = postcard::to_allocvec(&state).unwrap();
+        let primitive = ("thread", "session", "turn", u64::MAX);
+        assert_eq!(bytes, postcard::to_allocvec(&primitive).unwrap());
         assert_eq!(state, postcard::from_bytes(&bytes).unwrap());
     }
 
@@ -94,10 +97,14 @@ mod tests {
         let json = r#"["resume_session","handoff_v2","interrupt_turn"]"#;
         let capabilities: ProviderCapabilities = serde_json::from_str(json).unwrap();
         let bytes = postcard::to_allocvec(&capabilities).unwrap();
+        let names = vec!["resume_session", "handoff_v2", "interrupt_turn"];
+        assert_eq!(bytes, postcard::to_allocvec(&names).unwrap());
         let decoded: ProviderCapabilities = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
         assert!(decoded.supports(ProviderCapability::ResumeSession));
         assert!(decoded.supports(ProviderCapability::InterruptTurn));
         assert!(!decoded.supports(ProviderCapability::Handoff));
+        let exact: ProviderCapabilities = serde_json::from_str(r#"["handoff"]"#).unwrap();
+        assert!(exact.supports(ProviderCapability::Handoff));
     }
 }
