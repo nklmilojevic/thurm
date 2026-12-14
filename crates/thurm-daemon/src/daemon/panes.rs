@@ -285,6 +285,8 @@ impl Daemon {
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
+            agent_stream_dirty: AtomicBool::new(false),
+            last_agent_stream_wake_ms: AtomicU64::new(0),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -578,7 +580,7 @@ impl Daemon {
     /// [`Daemon::parse_output`], surviving a panic in the terminal code: the pane goes on with
     /// the next output instead of freezing with a dead parser thread.
     pub(super) fn parse_guarded(
-        &self,
+        self: &Arc<Self>,
         pane: &Arc<Pane>,
         bytes: &[u8],
         groups: &[(usize, Option<u32>)],
@@ -597,10 +599,38 @@ impl Daemon {
         }
     }
 
+    /// Minimum interval between PTY-output-triggered agent stream delta wakes for one pane.
+    pub(super) const AGENT_STREAM_PTY_WAKE_MS: u64 = 40;
+
+    /// Coalesced PTY-output wake: if at least [`Self::AGENT_STREAM_PTY_WAKE_MS`] elapsed since
+    /// the last PTY wake for `pane`, schedules [`Self::schedule_agent_stream_delta`] off-lock and
+    /// returns `true`.
+    pub(super) fn maybe_wake_agent_stream_from_pty(self: &Arc<Self>, pane: &Arc<Pane>) -> bool {
+        let now_ms = self.monotonic_ms_nonzero();
+        let mut prev = pane.last_agent_stream_wake_ms.load(Ordering::Relaxed);
+        loop {
+            if prev != 0 && now_ms.saturating_sub(prev) < Self::AGENT_STREAM_PTY_WAKE_MS {
+                return false;
+            }
+            match pane.last_agent_stream_wake_ms.compare_exchange_weak(
+                prev,
+                now_ms,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.schedule_agent_stream_delta(pane);
+                    return true;
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
     /// Feeds PTY output to the pane's terminal and forwards it to subscribers, a slice per
     /// lock so that requests for the pane are not held up by a long batch.
     /// `group` is the foreground process group when `bytes` were read.
-    pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
+    pub(super) fn parse_output(self: &Arc<Self>, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
             if pane.suspended_flag.load(Ordering::Acquire) {
                 let wake_kitty = {
@@ -612,7 +642,15 @@ impl Daemon {
                     self.wake_pane(pane);
                 }
             }
-            let (events, pending_attach, quiet, stale_seal, stale_persist, wake_kitty_after) = {
+            let (
+                events,
+                pending_attach,
+                quiet,
+                has_agent_subs,
+                stale_seal,
+                stale_persist,
+                wake_kitty_after,
+            ) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
                     st.note_activity();
@@ -637,12 +675,14 @@ impl Daemon {
                 } else {
                     None
                 };
+                let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
                 (
                     st.term.drain_events(),
                     pending_attach,
                     quiet,
+                    has_agent_subs,
                     stale_seal,
                     stale_persist,
                     wake_kitty_after,
@@ -662,6 +702,9 @@ impl Daemon {
                 pending.commit();
             }
             pane.pipe.finish_slice(slice.len());
+            if has_agent_subs {
+                self.maybe_wake_agent_stream_from_pty(pane);
+            }
             if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
@@ -1214,6 +1257,7 @@ impl Daemon {
             }
             (st.hold, info, st.closed, st.quarantined, st.restoring)
         };
+        self.transcript_watcher.unwatch(pane.id);
         if quarantined {
             if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
                 self.finalize_quarantined_pane(p);

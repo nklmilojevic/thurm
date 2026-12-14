@@ -300,6 +300,7 @@ impl Daemon {
     /// Finalizes a pane removed from `self.panes` with immediate hangup and client notification.
     pub(super) fn finish_immediate_close(&self, pane: Arc<Pane>) {
         let id = pane.id;
+        self.transcript_watcher.unwatch(id);
         self.idempotency.invalidate_pane(id);
         self.just_exited.lock().retain(|(p, _)| p.id != id);
         self.resume_tickets.lock().retain(|t| t.pane != id);
@@ -341,6 +342,7 @@ impl Daemon {
     /// quarantine, once its TTL expires or it is evicted/drained.
     pub(super) fn finalize_quarantined_pane(&self, pane: Arc<Pane>) {
         let id = pane.id;
+        self.transcript_watcher.unwatch(id);
         self.resume_tickets.lock().retain(|t| t.pane != id);
         let (stale_seal, stale_persist) = {
             let mut st = pane.state.lock();
@@ -428,6 +430,7 @@ impl Daemon {
                 self.finish_immediate_close(pane);
                 continue;
             }
+            self.transcript_watcher.unwatch(id);
             let _ = pane.take_pending_meta();
             pane.clip_spool.lock().clear();
             self.idempotency.invalidate_pane(id);

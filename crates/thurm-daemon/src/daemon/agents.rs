@@ -448,17 +448,23 @@ impl Daemon {
     }
 
     pub(super) fn schedule_agent_stream_delta(self: &Arc<Self>, pane: &Arc<Pane>) {
+        pane.agent_stream_dirty.store(true, Ordering::SeqCst);
         if pane
             .agent_stream_queued
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
         }
-        struct Reset<'a>(&'a AtomicBool);
+        struct Reset<'a> {
+            flag: &'a AtomicBool,
+            armed: bool,
+        }
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                if self.armed {
+                    self.flag.store(false, Ordering::SeqCst);
+                }
             }
         }
         let weak = Arc::downgrade(self);
@@ -466,16 +472,174 @@ impl Daemon {
         if self
             .agent_stream_pool
             .try_submit(move || {
-                let _reset = Reset(&pane_ref.agent_stream_queued);
-                let Some(d) = weak.upgrade() else { return };
-                if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire) {
+                let mut reset = Reset {
+                    flag: &pane_ref.agent_stream_queued,
+                    armed: true,
+                };
+                loop {
+                    pane_ref.agent_stream_dirty.store(false, Ordering::SeqCst);
+                    let Some(d) = weak.upgrade() else { return };
+                    if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    d.push_agent_stream_delta(&pane_ref, false);
+                    if pane_ref.agent_stream_dirty.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    reset.armed = false;
+                    pane_ref.agent_stream_queued.store(false, Ordering::SeqCst);
+                    if pane_ref.agent_stream_dirty.load(Ordering::SeqCst)
+                        && pane_ref
+                            .agent_stream_queued
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        reset.armed = true;
+                        continue;
+                    }
                     return;
                 }
-                d.push_agent_stream_delta(&pane_ref, true);
             })
             .is_err()
         {
-            pane.agent_stream_queued.store(false, Ordering::Release);
+            pane.agent_stream_queued.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Invoked by [`crate::transcript_watch::TranscriptWatcher`] on a filesystem event for `pane_id`.
+    /// Never acquires `pane.state` while registering/removing watches or scheduling deltas.
+    pub(super) fn on_transcript_watch_event(self: &Arc<Self>, pane_id: PaneId) {
+        if self.shutting_down.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(pane) = self.pane(pane_id) else {
+            self.transcript_watcher.unwatch(pane_id);
+            return;
+        };
+        self.schedule_agent_stream_delta(&pane);
+    }
+
+    /// Synchronize the OS transcript watch for `pane` strictly outside `pane.state`.
+    /// Returns whether `pane` currently has active `agent_subscribers`.
+    pub(super) fn sync_transcript_watch(&self, pane: &Arc<Pane>, path: Option<&Path>) -> bool {
+        let has_subs = {
+            let st = pane.state.lock();
+            !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty()
+        };
+        if has_subs {
+            if let Some(p) = path {
+                self.transcript_watcher.watch(pane.id, p.to_path_buf());
+            }
+        } else {
+            self.transcript_watcher.unwatch(pane.id);
+        }
+        has_subs
+    }
+
+    /// Run immediate foreground agent detection for `pane` without waiting for the 500 ms
+    /// monitor tick. All process/filesystem probing runs outside `pane.state`.
+    pub(super) fn refresh_pane_agent_now(self: &Arc<Self>, pane: &Arc<Pane>) {
+        let (detect, idle_after) = {
+            let c = self.config.read();
+            (
+                c.agents.detect,
+                Duration::from_millis(c.agents.idle_after_ms),
+            )
+        };
+        let defs = self.agent_defs.read().clone();
+        let (fg_pgrp, shell_pid, need_cwd) = {
+            let st = pane.state.lock();
+            if st.is_hidden() || !st.info.alive {
+                return;
+            }
+            (
+                st.pty.foreground_pgrp(),
+                st.info.pid,
+                st.osc_cwd.is_none() || !st.shell_integration_seen,
+            )
+        };
+        let fg = fg_pgrp.and_then(procinfo::process_info);
+        let probed_cwd = if need_cwd {
+            shell_pid.and_then(procinfo::cwd)
+        } else {
+            None
+        };
+        let (transcript_poll, should_notify) = {
+            let mut st = pane.state.lock();
+            if st.is_hidden() || !st.info.alive {
+                return;
+            }
+            self.flush_pending_meta(pane, &mut st);
+            if let Some(c) = probed_cwd
+                && (st.osc_cwd.is_none() || !st.shell_integration_seen)
+            {
+                st.info.cwd = Some(c);
+            }
+            let before_agent = st.info.agent.clone();
+            let before_fg = st.info.foreground.clone();
+            let invalidated = st.agent.invalidate_dead_report_owner();
+            if invalidated {
+                st.info.agent = st.agent.state().cloned();
+            }
+            let mut events = Vec::new();
+            let mut agent_changed = false;
+            let policy_pending = st.agent.is_policy_pending();
+            let idle = st.term.last_output.elapsed();
+            let transcript_poll = if detect && !policy_pending {
+                let is_agent = fg
+                    .as_ref()
+                    .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
+                let screen = if is_agent || st.agent.state().is_some() {
+                    st.term.screen_text()
+                } else {
+                    String::new()
+                };
+                let tail = crate::agents::tail(&screen, 20);
+                let pane_st = &mut *st;
+                pane_st.agent.saw_title(pane_st.term.title());
+                if let Some(new) = st.agent.update_without_transcript_io(
+                    &defs,
+                    fg.as_ref(),
+                    &tail,
+                    idle,
+                    idle_after,
+                ) {
+                    events.extend(self.agent_notifications(
+                        pane.id,
+                        &st,
+                        before_agent.as_ref(),
+                        new.as_ref(),
+                    ));
+                    st.info.agent = new;
+                    agent_changed = true;
+                }
+                st.agent.snapshot_transcript_for_poll()
+            } else if !detect {
+                if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
+                    st.info.agent = new;
+                    agent_changed = true;
+                }
+                None
+            } else {
+                None
+            };
+            st.info.foreground = fg;
+            let fg_changed = st.info.foreground != before_fg;
+            if (invalidated || agent_changed || fg_changed) && !st.agent.is_policy_pending() {
+                st.info.title = pane_title(&st, st.info.foreground.as_ref());
+                self.broadcast_pane_info(&mut st, false);
+                for ev in events {
+                    self.broadcast_outgoing(ev, true);
+                }
+            }
+            (transcript_poll, invalidated || agent_changed || fg_changed)
+        };
+        if should_notify {
+            self.state_notify.notify();
+        }
+        if let Some((generation, reader)) = transcript_poll {
+            self.schedule_transcript_poll(pane, generation, reader);
         }
     }
 
@@ -689,7 +853,7 @@ impl Daemon {
     /// while holding `pane.agent_stream` BEFORE inserting `client.id` into `agent_subscribers`, so
     /// the snapshot is strictly ordered before any live `Event::AgentStream` delta.
     pub(super) fn subscribe_agent_inner(
-        &self,
+        self: &Arc<Self>,
         client: &Arc<Client>,
         pane: PaneId,
         limit: Option<u32>,
@@ -706,11 +870,16 @@ impl Daemon {
             }
             p.clone()
         })?;
-        // Resolve transcript path and parse JSONL completely outside `p.state` and
-        // `p.agent_stream` so large session files and directory walks never block PTY output
+        // Immediate foreground discovery and transcript path resolution outside `p.state` and
+        // `p.agent_stream` so large session files and process probes never block PTY output
         // or hooks.
+        self.refresh_pane_agent_now(&p);
         let (source, cwd) = self.resolve_pane_transcript(&p);
-        let snap = {
+        let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
+        if will_subscribe && let Some(ref src) = source {
+            self.transcript_watcher.watch_sync(pane, src.path.clone());
+        }
+        let (snap, keep_watch) = {
             let mut guard = p.agent_stream.lock();
             let cached = guard.get_or_insert_with(|| CachedAgentStream {
                 stream: crate::agent_stream::AgentStream::new(),
@@ -723,22 +892,24 @@ impl Daemon {
                 self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
             }
             on_snapshot(snap.clone());
-            if client.agent_stream.load(Ordering::Relaxed) {
-                let mut st = p.state.lock();
-                if !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
-                    st.agent_subscribers
-                        .insert(client.id, super::AgentStreamVersion::V1);
-                }
+            let mut st = p.state.lock();
+            if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
+                st.agent_subscribers
+                    .insert(client.id, super::AgentStreamVersion::V1);
             }
-            snap
+            let keep_watch = !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty();
+            (snap, keep_watch)
         };
+        if !keep_watch {
+            self.transcript_watcher.unwatch(pane);
+        }
         Ok(snap)
     }
 
     /// Subscribe `client` to `pane`'s v2 agent stream (with [`AgentMediaRef`] attachments).
     /// Inserts `AgentStreamVersion::V2` strictly per subscription regardless of `Hello` flags.
     pub(super) fn subscribe_agent_v2_inner(
-        &self,
+        self: &Arc<Self>,
         client: &Arc<Client>,
         pane: PaneId,
         limit: Option<u32>,
@@ -754,8 +925,13 @@ impl Daemon {
             }
             p.clone()
         })?;
+        self.refresh_pane_agent_now(&p);
         let (source, cwd) = self.resolve_pane_transcript(&p);
-        let snap = {
+        let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
+        if will_subscribe && let Some(ref src) = source {
+            self.transcript_watcher.watch_sync(pane, src.path.clone());
+        }
+        let (snap, keep_watch) = {
             let mut guard = p.agent_stream.lock();
             let cached = guard.get_or_insert_with(|| CachedAgentStream {
                 stream: crate::agent_stream::AgentStream::new(),
@@ -768,15 +944,17 @@ impl Daemon {
                 self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
             }
             on_snapshot(snap.clone());
-            if client.agent_stream.load(Ordering::Relaxed) {
-                let mut st = p.state.lock();
-                if !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
-                    st.agent_subscribers
-                        .insert(client.id, super::AgentStreamVersion::V2);
-                }
+            let mut st = p.state.lock();
+            if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
+                st.agent_subscribers
+                    .insert(client.id, super::AgentStreamVersion::V2);
             }
-            snap
+            let keep_watch = !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty();
+            (snap, keep_watch)
         };
+        if !keep_watch {
+            self.transcript_watcher.unwatch(pane);
+        }
         Ok(snap)
     }
 
@@ -901,6 +1079,10 @@ impl Daemon {
     /// is currently parsing the transcript so the monitor loop never stalls.
     pub(super) fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
         let (source, cwd) = self.resolve_pane_transcript(pane);
+        let has_subs = self.sync_transcript_watch(pane, source.as_ref().map(|s| s.path.as_path()));
+        if !has_subs {
+            return;
+        }
         let mut guard = if nonblocking {
             let Some(g) = pane.agent_stream.try_lock() else {
                 return;

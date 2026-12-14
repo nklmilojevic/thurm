@@ -2691,9 +2691,13 @@ impl Daemon {
                 .subscribe_agent_v2_inner(client, pane, limit, |_| {})
                 .map(Response::AgentStreamV2),
             Request::UnsubscribeAgent { pane } => {
-                self.with_pane(pane, |_, st| {
+                let empty = self.with_pane(pane, |_, st| {
                     st.agent_subscribers.remove(&client.id);
+                    st.agent_subscribers.is_empty()
                 })?;
+                if empty {
+                    self.transcript_watcher.unwatch(pane);
+                }
                 Ok(Response::Ok)
             }
             Request::AgentStreamPage {

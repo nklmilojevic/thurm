@@ -344,6 +344,7 @@ impl Daemon {
                 if poll_agent_stream {
                     self.schedule_agent_stream_delta(&pane);
                 } else {
+                    self.transcript_watcher.unwatch(pane.id);
                     sweep_expired_agent_stream(&pane);
                 }
                 if let Some(mut spool) = pane.clip_spool.try_lock() {

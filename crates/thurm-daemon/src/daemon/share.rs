@@ -1490,9 +1490,15 @@ impl Daemon {
 
             for &pane_id in &departed {
                 if let Some(p) = self.pane(pane_id) {
-                    let mut st = p.state.lock();
-                    st.subscribers.remove(&client.id);
-                    st.agent_subscribers.remove(&client.id);
+                    let empty = {
+                        let mut st = p.state.lock();
+                        st.subscribers.remove(&client.id);
+                        st.agent_subscribers.remove(&client.id).is_some()
+                            && st.agent_subscribers.is_empty()
+                    };
+                    if empty {
+                        self.transcript_watcher.unwatch(pane_id);
+                    }
                 }
                 client.remove_pane(pane_id);
                 self.clear_presence_for_pane(pane_id, client.id);

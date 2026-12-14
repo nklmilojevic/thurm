@@ -2398,6 +2398,592 @@ fn subscribe_agent_and_page_broadcast_sync_deltas_and_order_snapshot_before_live
 }
 
 #[test]
+fn subscribe_agent_v2_streams_appends_creation_and_rotation_under_50ms() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-agent-stream-v2-fast-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("sess-fast.jsonl");
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Hook transcript path BEFORE the file exists on disk; monitor() is NOT running.
+    let (hook_client, _hrx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &hook_client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-fast".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    let (sub1, rx1) = daemon.add_client();
+    let _ = daemon
+        .dispatch(
+            &sub1,
+            Request::Hello {
+                version: thurm_proto::PROTOCOL_VERSION,
+                client: "ios-fast".into(),
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_AGENT_STREAM.into(),
+                    thurm_proto::CAP_AGENT_MEDIA.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let Response::AgentStreamV2(snap) = daemon
+        .dispatch(
+            &sub1,
+            Request::SubscribeAgentV2 {
+                pane,
+                limit: Some(50),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStreamV2 snapshot");
+    };
+    assert!(snap.supported);
+    assert!(snap.items.is_empty());
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+    while rx1.try_recv().is_ok() {}
+
+    let recv_delta_v2 =
+        |rx: &ClientReceiver, expected_seq: u64| -> (thurm_proto::AgentStreamV2Delta, Instant) {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(rem) {
+                    Ok(ServerMessage::Event(Event::AgentStreamV2(delta)))
+                        if delta.items.iter().any(|it| it.seq == expected_seq) =>
+                    {
+                        return (delta, Instant::now());
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        panic!("timed out waiting for AgentStreamV2 seq {expected_seq}: {e}")
+                    }
+                }
+            }
+        };
+
+    // 1) File creation triggers Event::AgentStreamV2 in < 50 ms (no monitor tick!).
+    let t_create = Instant::now();
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"hello fast\"}}\n",
+    )
+    .unwrap();
+    let (delta1, seen1) = recv_delta_v2(&rx1, 1);
+    let create_latency = seen1.duration_since(t_create);
+    assert!(!delta1.reset);
+    assert!(
+        create_latency < Duration::from_millis(50),
+        "file creation AgentStreamV2 latency exceeded 50ms: {create_latency:?}"
+    );
+
+    // 2) Multiple consecutive JSONL appends each arrive in < 50 ms.
+    let lines = [
+        r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"reply one"}]}}"#,
+        r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"follow up"}}"#,
+        r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"reply two"}]}}"#,
+    ];
+    let mut append_latencies = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let expected_seq = (idx as u64) + 2;
+        let t_append = Instant::now();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+        let (delta, seen) = recv_delta_v2(&rx1, expected_seq);
+        let latency = seen.duration_since(t_append);
+        assert!(!delta.reset);
+        assert!(
+            latency < Duration::from_millis(50),
+            "append seq {expected_seq} latency exceeded 50ms: {latency:?}"
+        );
+        append_latencies.push(latency);
+    }
+
+    // 3) Atomic file rotation (temp file + rename) triggers reset delta in < 50 ms and
+    // re-registers the new inode so subsequent appends also arrive in < 50 ms.
+    let tmp = dir.join("sess-fast.jsonl.tmp");
+    std::fs::write(
+        &tmp,
+        "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"rotated\"}}\n",
+    )
+    .unwrap();
+    let t_rotate = Instant::now();
+    std::fs::rename(&tmp, &transcript).unwrap();
+    let (rot_delta, seen_rot) = recv_delta_v2(&rx1, 1);
+    let rotate_latency = seen_rot.duration_since(t_rotate);
+    assert!(rot_delta.reset, "rotation should emit a reset delta");
+    assert!(
+        rotate_latency < Duration::from_millis(50),
+        "rotation AgentStreamV2 latency exceeded 50ms: {rotate_latency:?}"
+    );
+
+    daemon.transcript_watcher.flush();
+    let t_post_rot = Instant::now();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"after rotation"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    let (_, seen_post) = recv_delta_v2(&rx1, 2);
+    let post_rot_latency = seen_post.duration_since(t_post_rot);
+    assert!(
+        post_rot_latency < Duration::from_millis(50),
+        "post-rotation append latency exceeded 50ms: {post_rot_latency:?}"
+    );
+
+    eprintln!(
+        "measured AgentStreamV2 latencies: create={create_latency:?}, appends={append_latencies:?}, rotate={rotate_latency:?}, post_rotate={post_rot_latency:?}"
+    );
+
+    // 4) Unwatch triggers only when the LAST subscriber unsubscribes, and on pane close.
+    let (sub2, _rx2) = daemon.add_client();
+    sub2.agent_stream.store(true, Ordering::Relaxed);
+    let _ = daemon
+        .dispatch(
+            &sub2,
+            Request::SubscribeAgentV2 {
+                pane,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+
+    daemon
+        .dispatch(&sub1, Request::UnsubscribeAgent { pane })
+        .unwrap();
+    daemon.transcript_watcher.flush();
+    assert_eq!(
+        daemon.transcript_watcher.watched_pane_count(),
+        1,
+        "watch must remain active while sub2 is still subscribed"
+    );
+
+    daemon
+        .dispatch(&sub2, Request::UnsubscribeAgent { pane })
+        .unwrap();
+    daemon.transcript_watcher.flush();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 0);
+    assert_eq!(daemon.transcript_watcher.active_watch_count(), 0);
+
+    // Re-subscribe and close pane: watch must be removed immediately.
+    let _ = daemon
+        .dispatch(
+            &sub1,
+            Request::SubscribeAgentV2 {
+                pane,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+    daemon.close_pane(pane);
+    daemon.transcript_watcher.flush();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 0);
+    assert_eq!(daemon.transcript_watcher.active_watch_count(), 0);
+
+    daemon.notify_shutdown();
+    assert!(!daemon.transcript_watcher.is_running());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pty_output_coalesces_agent_stream_wakes_at_40ms() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-pty-coalesce-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("coalesce.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"init\"}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+
+    // Without active agent_subscribers, PTY output must not schedule agent stream wakes.
+    daemon.parse_output(&pane, b"no-sub-bytes", None);
+    assert_eq!(pane.last_agent_stream_wake_ms.load(Ordering::Acquire), 0);
+
+    let (client, rx) = daemon.add_client();
+    client.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-coalesce".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &client,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert!(
+        pane.state.lock().subscribers.is_empty(),
+        "test specifically covers chat-only subscriber with no raw terminal subscriber"
+    );
+    while rx.try_recv().is_ok() {}
+
+    // Disable the OS file watch so ONLY the 40 ms coalesced PTY wake can deliver deltas.
+    daemon.transcript_watcher.unwatch(pane_id);
+    daemon.transcript_watcher.flush();
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"wake 1"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    // First PTY chunk wakes immediately.
+    daemon.parse_output(&pane, b"chunk-1", None);
+    let wake1 = pane.last_agent_stream_wake_ms.load(Ordering::Acquire);
+    assert_ne!(wake1, 0);
+    let got1 = loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 2) =>
+            {
+                break true;
+            }
+            Ok(_) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        got1,
+        "first PTY chunk must schedule immediate agent stream delta"
+    );
+
+    // Second PTY chunk within 40 ms is coalesced (does not advance wake timestamp).
+    // Reset file watcher in case `push_agent_stream_delta` re-registered it during wake 1.
+    daemon.transcript_watcher.unwatch(pane_id);
+    daemon.transcript_watcher.flush();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"wake 2"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    daemon.parse_output(&pane, b"chunk-2-within-window", None);
+    assert_eq!(
+        pane.last_agent_stream_wake_ms.load(Ordering::Acquire),
+        wake1,
+        "PTY bytes within 40ms must coalesce without advancing wake timestamp"
+    );
+
+    // After >= 40 ms, the next PTY chunk wakes and delivers seq 3.
+    std::thread::sleep(Duration::from_millis(45));
+    daemon.parse_output(&pane, b"chunk-3-after-40ms", None);
+    let wake2 = pane.last_agent_stream_wake_ms.load(Ordering::Acquire);
+    assert!(
+        wake2 >= wake1 + Daemon::AGENT_STREAM_PTY_WAKE_MS,
+        "wake after 40ms must advance timestamp: wake1={wake1}, wake2={wake2}"
+    );
+    let got2 = loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 3) =>
+            {
+                break true;
+            }
+            Ok(_) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(got2, "PTY chunk after 40ms must deliver pending delta");
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn immediate_discovery_on_subscribe_agent_v2_and_agent_prompt() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-immediate-discovery-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.agents.define.push(thurm_config::AgentDef {
+        kind: "test-cat".into(),
+        name: "TestCatAgent".into(),
+        processes: vec!["cat".into()],
+        argv: Vec::new(),
+        working: Vec::new(),
+        working_title: Vec::new(),
+        attention: Vec::new(),
+        launch: None,
+        resume: None,
+        resume_session: None,
+        fork_session: None,
+        interrupt_key: &[],
+    });
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+
+    // Wait until /bin/cat is actually the foreground process (no monitor() running).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(fg) = pane.state.lock().pty.foreground_pgrp()
+            && procinfo::process_info(fg).is_some_and(|info| info.name == "cat")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cat did not become foreground");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Confirm monitor never ran: agent and foreground are still None.
+    {
+        let st = pane.state.lock();
+        assert!(st.info.agent.is_none());
+        assert!(st.info.foreground.is_none());
+    }
+
+    // 1) SubscribeAgentV2 discovers foreground agent immediately without waiting for monitor.
+    let (sub, _rx) = daemon.add_client();
+    sub.agent_stream.store(true, Ordering::Relaxed);
+    let _ = daemon
+        .dispatch(
+            &sub,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    {
+        let st = pane.state.lock();
+        assert!(
+            st.info.foreground.as_ref().is_some_and(|p| p.name == "cat"),
+            "SubscribeAgentV2 must discover foreground process immediately"
+        );
+        assert!(
+            st.info
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.name == "TestCatAgent"),
+            "SubscribeAgentV2 must detect foreground agent immediately"
+        );
+    }
+
+    // 2) On a hooked `agy` pane (whose `.pbtxt` hook path does not pre-populate
+    // `conversation_path`) without prior monitor ticks, AgentPrompt must discover the foreground
+    // process off-lock, resolve and cache `conversation_path`, and immediately register the OS
+    // transcript watch when an agent subscriber is present.
+    let agy_session_id = "sess-prompt-disc";
+    let agy_pbtxt = dir
+        .join("brain")
+        .join(agy_session_id)
+        .join("session.pbtxt");
+    let agy_transcript = dir
+        .join("brain")
+        .join(agy_session_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(agy_transcript.parent().unwrap()).unwrap();
+    std::fs::write(&agy_pbtxt, "").unwrap();
+    std::fs::write(&agy_transcript, "{}\n").unwrap();
+
+    let daemon2 = Daemon::new(
+        Config::default(),
+        dir.join("test2.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane2_id = daemon2
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane2 = daemon2.pane(pane2_id).unwrap();
+    let fg2 = loop {
+        if let Some(fg) = pane2.state.lock().pty.foreground_pgrp()
+            && procinfo::process_info(fg).is_some_and(|info| info.name == "cat")
+        {
+            break fg;
+        }
+        assert!(Instant::now() < deadline, "pane2 cat did not become foreground");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let (sub2, _rx2) = daemon2.add_client();
+    sub2.agent_stream.store(true, Ordering::Relaxed);
+    daemon2
+        .dispatch(
+            &sub2,
+            Request::AgentHook {
+                pane: pane2_id,
+                agent: "agy".into(),
+                event: "session-start".into(),
+                session_id: Some(agy_session_id.into()),
+                message: None,
+                transcript_path: Some(agy_pbtxt.to_string_lossy().into_owned()),
+                pgrp: Some(fg2),
+            },
+        )
+        .unwrap();
+    // Add subscriber directly and confirm transcript path is not cached and watch is not set yet.
+    pane2
+        .state
+        .lock()
+        .agent_subscribers
+        .insert(sub2.id, AgentStreamVersion::V2);
+    assert!(
+        pane2
+            .state
+            .lock()
+            .agent
+            .transcript_hint()
+            .and_then(|h| h.conversation_path)
+            .is_none()
+    );
+    assert!(pane2.state.lock().info.foreground.is_none());
+    assert_eq!(daemon2.transcript_watcher.watched_pane_count(), 0);
+
+    let ticket = daemon2
+        .submit_agent_prompt(pane2_id, "run quick check", 5000)
+        .expect("AgentPrompt should succeed immediately");
+    let _ = ticket;
+    {
+        let st = pane2.state.lock();
+        assert!(
+            st.info.foreground.as_ref().is_some_and(|p| p.name == "cat"),
+            "AgentPrompt must discover foreground process immediately"
+        );
+        assert_eq!(
+            st.agent
+                .transcript_hint()
+                .and_then(|h| h.conversation_path),
+            Some(agy_transcript),
+            "AgentPrompt must resolve and cache transcript path immediately"
+        );
+    }
+    daemon2.transcript_watcher.flush();
+    assert_eq!(
+        daemon2.transcript_watcher.watched_pane_count(),
+        1,
+        "AgentPrompt must immediately register OS watch for subscribed pane"
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    daemon2.close_pane(pane2_id);
+    daemon2.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn write_temp_file_enforces_private_dir_caps_and_extension_formatting() {
     let base = std::env::temp_dir().join(format!("thurm-temp-caps-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -3607,6 +4193,8 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
+            agent_stream_dirty: AtomicBool::new(false),
+            last_agent_stream_wake_ms: AtomicU64::new(0),
             pty_writer,
             pty_nonblocking,
             pty_outbox: Arc::new(PtyOutbox::default()),
@@ -4100,6 +4688,8 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         wake_lock: Mutex::new(()),
         transcript_poll_queued: AtomicBool::new(false),
         agent_stream_queued: AtomicBool::new(false),
+        agent_stream_dirty: AtomicBool::new(false),
+        last_agent_stream_wake_ms: AtomicU64::new(0),
         pty_writer,
         pty_nonblocking: false,
         pty_outbox: Arc::new(PtyOutbox::default()),
