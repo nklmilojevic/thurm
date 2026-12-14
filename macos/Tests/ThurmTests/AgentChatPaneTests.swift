@@ -628,6 +628,75 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(exitedChatTab.content.isChatActive(exitedChatPane))
     }
 
+    func testLocalReconnectSubscribesNewlyActivatedVisiblePaneOnceAndSkipsZoomHiddenPane() throws {
+        try requireMetal()
+        let zoomedPane = PaneKey.local(9006)
+        let hiddenSplitPane = PaneKey.local(9007)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(zoomedPane), second: .leaf(hiddenSplitPane)),
+            focused: zoomedPane,
+            zoomed: zoomedPane
+        )
+        let wc = manager.makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            tab.content.detachAll()
+            wc.close()
+            store.clearPane(zoomedPane)
+            store.clearPane(hiddenSplitPane)
+            manager.panes.removeValue(forKey: zoomedPane)
+            manager.panes.removeValue(forKey: hiddenSplitPane)
+        }
+
+        XCTAssertEqual(wc.window?.isVisible, true)
+        XCTAssertTrue(tab.content.visiblePaneIds.contains(zoomedPane))
+        XCTAssertFalse(tab.content.visiblePaneIds.contains(hiddenSplitPane))
+
+        // Both panes start in Terminal mode before reconnect; fresh ListPanes reports supported
+        // agents on both, with zoomedPane visible and hiddenSplitPane occluded behind the zoom.
+        let visibleAgent = try makePaneInfo(id: zoomedPane.id, agentKind: "claude", sessionId: "vis-1")
+        let hiddenAgent = try makePaneInfo(id: hiddenSplitPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "hid-1")
+        manager.panes[zoomedPane] = visibleAgent
+        manager.panes[hiddenSplitPane] = hiddenAgent
+        subscribedPanes.removeAll()
+
+        let priorChat = manager.localChatPaneIds()
+        XCTAssertTrue(priorChat.isEmpty)
+        manager.reconcileLocalPaneInfosAfterResync([visibleAgent, hiddenAgent])
+        manager.resubscribeLocalChatPanes(previouslyActive: priorChat)
+
+        // Visible pane auto-activates into Chat and subscribes exactly once (not twice).
+        XCTAssertTrue(tab.content.isChatActive(zoomedPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == zoomedPane }.count, 1)
+
+        // Pane hidden behind the zoomed split stays in Terminal mode and receives zero subscribe calls.
+        XCTAssertFalse(tab.content.isChatActive(hiddenSplitPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 0)
+    }
+
     func testStaleComposerCallbacksAreRejectedAfterSessionReset() async throws {
         @MainActor final class DeferredOpenPresenter: FilePanelPresenting {
             var pendingCompletion: (@MainActor ([URL]?) -> Void)?

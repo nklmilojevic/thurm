@@ -345,6 +345,7 @@ extension SessionManager {
             }
             ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
         }
+        let preReconcileChatPanes = localChatPaneIds()
         reconcileLocalPaneInfosAfterResync(infos)
         let live = liveControllers
         if live.isEmpty {
@@ -356,20 +357,15 @@ extension SessionManager {
             for view in t.content.views.values where !view.pane.isRemote {
                 view.resubscribe()
             }
-            for pane in t.content.chatPanes where !pane.isRemote {
-                AgentStreamStore.shared.subscribe(pane)
-            }
         }
         for ws in workspaces where !isShown(ws) {
             for tab in ws.cachedTabs ?? [] {
                 for view in tab.content.views.values where !view.pane.isRemote {
                     view.resubscribe()
                 }
-                for pane in tab.content.chatPanes where !pane.isRemote {
-                    AgentStreamStore.shared.subscribe(pane)
-                }
             }
         }
+        resubscribeLocalChatPanes(previouslyActive: preReconcileChatPanes)
         for c in live { c.updateTitle() }
         currentController?.content.focusedView?.showToast("Reconnected")
         TailscaleService.shared.refresh()
@@ -381,21 +377,59 @@ extension SessionManager {
         focusChanged()
     }
 
+    /// Snapshot of local panes currently in Chat mode across live and cached tabs.
+    func localChatPaneIds() -> Set<PaneKey> {
+        var active = Set<PaneKey>()
+        for t in liveTabs {
+            for pane in t.content.chatPanes where !pane.isRemote {
+                active.insert(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where !pane.isRemote {
+                    active.insert(pane)
+                }
+            }
+        }
+        return active
+    }
+
     /// Reconciles local draft identity and agent chat mode with fresh post-reconnect `ListPanes`
-    /// snapshots before resubscribing chat panes. Hidden cached tabs and unselected/invisible tabs
-    /// reconcile existing Chat views without auto-activating Terminal-mode panes so reconnect does
-    /// not subscribe to or acknowledge unread background agents.
+    /// snapshots before resubscribing chat panes. Hidden cached tabs, unselected/invisible tabs,
+    /// and panes hidden behind a zoomed split or minimized floating card reconcile existing Chat
+    /// views without auto-activating Terminal-mode panes so reconnect does not subscribe to or
+    /// acknowledge unread background agents.
     func reconcileLocalPaneInfosAfterResync(_ infos: [PaneInfo]) {
         for info in infos where !info.key.isRemote {
             AgentStreamStore.shared.notePaneInfoUpdated(info)
             if let tab = tab(for: info.key) {
-                let isVisible = tab.isSelected && tab.windowController?.window?.isVisible == true
+                let isVisible = tab.isSelected
+                    && tab.windowController?.window?.isVisible == true
+                    && tab.content.visiblePaneIds.contains(info.key)
                 tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: isVisible)
             } else {
                 for ws in workspaces where !isShown(ws) {
                     for tab in ws.cachedTabs ?? [] where tab.content.views[info.key] != nil {
                         tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: false)
                     }
+                }
+            }
+        }
+    }
+
+    /// Resubscribes only local panes that were already in Chat before reconciliation and remain in
+    /// Chat afterward; newly activated panes were already subscribed by `setChatActive`.
+    func resubscribeLocalChatPanes(previouslyActive: Set<PaneKey>) {
+        for t in liveTabs {
+            for pane in t.content.chatPanes where !pane.isRemote && previouslyActive.contains(pane) {
+                AgentStreamStore.shared.subscribe(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where !pane.isRemote && previouslyActive.contains(pane) {
+                    AgentStreamStore.shared.subscribe(pane)
                 }
             }
         }

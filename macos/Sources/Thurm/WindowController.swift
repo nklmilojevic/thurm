@@ -956,14 +956,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncTabMetadata(_ tab: TabItem) {
-        if window?.isVisible == true {
-            for key in tab.content.paneIds {
-                tab.content.syncAgentChatMode(
-                    for: key,
-                    info: SessionManager.shared.panes[key],
-                    allowAutoActivate: true
-                )
-            }
+        let windowVisible = window?.isVisible == true
+        let visiblePanes = windowVisible ? Set(tab.content.visiblePaneIds) : []
+        for key in tab.content.paneIds {
+            tab.content.syncAgentChatMode(
+                for: key,
+                info: SessionManager.shared.panes[key],
+                allowAutoActivate: windowVisible && visiblePanes.contains(key)
+            )
         }
         tab.content.refreshHeaders()
         for (key, view) in tab.content.views {
