@@ -157,7 +157,7 @@ final class PaneHeader: NSView {
         buttons.spacing = 0
         buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
         for (symbol, label, action) in [
-            ("bubble.left.and.text.bubble.right", "Show Agent Chat", #selector(toggleChat)),
+            ("bubble.left.and.text.bubble.right", "Show Chat", #selector(toggleChat)),
             ("rectangle.split.2x1", "Split Right", #selector(splitRight)),
             ("rectangle.split.1x2", "Split Down", #selector(splitDown)),
             ("minus", "Minimize Floating Pane", #selector(minimize)),
@@ -638,8 +638,7 @@ final class PaneHeader: NSView {
             }
             if b === chatButton {
                 let symbol = chatActive ? "terminal" : "bubble.left.and.text.bubble.right"
-                let chatLabel = managed ? (terminalChat ? "Show Chat (⇧⌘M)" : "Show Managed Chat (⇧⌘M)") : "Show Agent Chat (⇧⌘M)"
-                let label = chatActive ? "Show Terminal (⇧⌘M)" : chatLabel
+                let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Chat (⇧⌘M)"
                 if b.toolTip != label {
                     b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
                     b.toolTip = label

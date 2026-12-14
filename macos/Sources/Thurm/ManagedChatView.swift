@@ -122,13 +122,13 @@ struct ManagedChatView: View {
     private var header: some View {
         HStack {
             Menu {
-                Button("New managed chat") { chat.select(nil) }
+                Button("New chat") { chat.newChat() }
                 Divider()
                 ForEach((chat.catalog?.threads ?? []).filter { $0.archived != true }) { item in
                     Button("\(item.title) · \(item.status)") { chat.select(item) }
                 }
             } label: {
-                Label(chat.thread?.title ?? "Managed chat", systemImage: "bubble.left.and.bubble.right")
+                Label(chat.thread?.title ?? "Chat", systemImage: "bubble.left.and.bubble.right")
                     .lineLimit(1)
             }.menuStyle(.borderlessButton).disabled(chat.busy || chat.canRetry || chat.queued != nil)
             if let thread = chat.thread {
@@ -176,7 +176,9 @@ struct ManagedChatView: View {
                 Text("New conversation").font(.title2.bold())
                 Text(SessionManager.shared.panes[chat.pane]?.cwd ?? "Current pane directory")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId, model: $chat.model, metadata: chat.metadata)
+                ManagedDestination(providers: chat.catalog?.providers ?? [],
+                                   provider: Binding(get: { chat.providerId }, set: { chat.chooseProvider($0) }),
+                                   model: $chat.model, metadata: chat.metadata)
                 ManagedLibrary(chat: chat)
             }.padding(6).disabled(chat.busy || chat.canRetry || chat.queued != nil)
         }

@@ -17,7 +17,7 @@ managed_persist = false
 
 Set `managed_remote = true` only if you trust the authorized devices with **all managed conversations, project access and provider decisions** on this daemon. This includes previous history. A pane share doesn't grant access. An older daemon or client can still use terminal chat. The managed protocol uses the existing connection and has no separate push channel.
 
-On Mac, use the pane's chat button or Shift-Command-M. This release provides Mac and CLI controls. Mobile access requires a separate app build supporting `managed-chat-v2` and remote access enabled on the host. Pick a provider and optionally enter a model ID. A blank model uses the provider default. The daemon checks the source pane's directory when starting a thread. A follow-up uses the thread's directory even if the shell has moved.
+Open **Chat** in a pane (Shift-Command-M on Mac). On hosts that support managed conversations, Chat opens the native composer even when an agent is running in the terminal. Switch to **Terminal** to return to the shell. On Mac, **Terminal agent** shows the running agent’s transcript. Each device remembers your provider choice for new conversations on that host. Mobile access requires a compatible app and remote access enabled on the host. Pick a provider and optionally enter a model ID. A blank model uses the provider default. The daemon checks the source pane's directory when starting a thread. A follow-up uses the thread's directory even if the shell has moved.
 
 ## Provider setup
 

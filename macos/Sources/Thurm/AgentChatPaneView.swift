@@ -434,7 +434,6 @@ final class AgentChatPaneViewModel: ObservableObject {
         self.pane = pane
         self.managed = AgentStreamStore.shared.managedChat(for: pane)
         self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
-            && !SessionManager.shared.supportsAgentChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
         hostRemoval = AgentStreamStore.shared.managedHostRemoved.sink { [weak self] host in
             guard let self, pane.host == host else { return }
@@ -831,8 +830,8 @@ struct AgentChatPaneView: View {
         VStack(spacing: 0) {
             if terminalAvailable && (managedAvailable || viewModel.showManaged) {
                 Picker("Chat source", selection: $viewModel.showManaged) {
+                    Text("Chat").tag(true)
                     Text("Terminal agent").tag(false)
-                    Text("Managed chat").tag(true)
                 }
                 .labelsHidden().pickerStyle(.segmented).padding(8)
             }
