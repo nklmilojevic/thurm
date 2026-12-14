@@ -5,8 +5,6 @@
 #   ./macos/build.sh --install  build, then install into /Applications (or ~/Applications),
 #                               link the `thurm` CLI (and `thurm-nvim`) into ~/.local/bin, and open it
 #   SKIP_RUST=1 ./macos/build.sh  reuse the Rust artifacts already in target/aarch64-apple-darwin/release
-#   THURM_SWIFT_BUILD_SYSTEM=native ./macos/build.sh
-#                               use Swift's native build system
 #   THURM_SIGN_IDENTITY="Apple Development: …" ./macos/build.sh
 #                               override the signing identity (see `security find-identity
 #                               -v -p codesigning`). By default, local builds auto-detect
@@ -68,6 +66,12 @@ resolve_sign_identity "$HERE/.sign-identity" "$DISTRIBUTION"
 
 [[ "$(uname -s)" == "Darwin" ]] || die "Thurm.app can only be built on macOS"
 [[ "$(uname -m)" == "arm64" ]] || die "Thurm supports Apple silicon only; build on an arm64 Mac"
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export SDKROOT
+export CC=/usr/bin/clang CXX=/usr/bin/clang++
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$CC"
+
 command -v cargo >/dev/null || die "cargo not found (use the dev shell: nix develop)"
 command -v swift >/dev/null || die "swift not found (install Xcode 26 or later)"
 
@@ -96,7 +100,7 @@ if [[ -z "${SKIP_RUST:-}" ]]; then
         die "Rust target $RUST_TARGET not installed (rustup target add $RUST_TARGET)"
     fi
     log "cargo build --release ($RUST_TARGET)"
-    (cd "$ROOT" && cargo build --release -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
+    (cd "$ROOT" && cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
 else
     log "SKIP_RUST set; using existing artifacts in $RUST_OUT"
 fi
@@ -135,6 +139,13 @@ if [[ "$SWIFT_BUILD_SYSTEM" == "native" ]]; then
     die "THURM_SWIFT_BUILD_SYSTEM=native is unsupported; swiftbuild is required for App Intents metadata extraction"
 fi
 SWIFT_BUILD_FLAGS=(--build-system "$SWIFT_BUILD_SYSTEM")
+SWIFT_SCRATCH="$HERE/.build"
+if [[ "$INSTALL" == 1 && "$DISTRIBUTION" == 0 ]]; then
+    # A concurrent SwiftPM clean can remove the build database during installation.
+    SWIFT_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/thurm-install.XXXXXXXX")"
+    trap 'rm -rf "$SWIFT_SCRATCH"' EXIT
+    SWIFT_BUILD_FLAGS+=(--scratch-path "$SWIFT_SCRATCH")
+fi
 
 swift_release() {
     swift build ${SWIFT_BUILD_FLAGS[@]+"${SWIFT_BUILD_FLAGS[@]}"} -c release --arch arm64 "$@"
@@ -175,8 +186,8 @@ for b in thurm thurm-nvim; do
     cp "$RUST_OUT/$b" "$APP/Contents/Helpers/$b"
     chmod +x "$APP/Contents/Helpers/$b"
 done
-SPARKLE="$(find "$HERE/.build/artifacts" -path '*Sparkle.xcframework/macos-*/Sparkle.framework' -maxdepth 6 -type d | head -n1)"
-[[ -d "$SPARKLE" ]] || die "Sparkle.framework not found under macos/.build/artifacts"
+SPARKLE="$(find "$SWIFT_SCRATCH/artifacts" -path '*Sparkle.xcframework/macos-*/Sparkle.framework' -maxdepth 6 -type d | head -n1)"
+[[ -d "$SPARKLE" ]] || die "Sparkle.framework not found under $SWIFT_SCRATCH/artifacts"
 ditto "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"
 # thurmd runs it for the `[ai]` features (Apple Intelligence's on-device model).
 cp "$INTELLIGENCE_BIN" "$APP/Contents/Helpers/thurm-intelligence"
@@ -195,7 +206,7 @@ cp "$HERE/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$HERE/Resources/Thurm.sdef" "$APP/Contents/Resources/Thurm.sdef"
 
 # App Intents metadata for Shortcuts / Siri / Spotlight discovery.
-"$HERE/release/extract-appintents.sh" "$HERE" "$BIN_DIR" "$APP/Contents/Resources"
+SWIFT_SCRATCH="$SWIFT_SCRATCH" "$HERE/release/extract-appintents.sh" "$HERE" "$BIN_DIR" "$APP/Contents/Resources"
 plist() { /usr/libexec/PlistBuddy -c "$1" "$APP/Contents/Info.plist"; }
 plist "Set :CFBundleShortVersionString $VERSION"
 plist "Set :CFBundleVersion $BUILD_NUMBER"
