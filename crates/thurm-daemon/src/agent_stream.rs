@@ -113,15 +113,27 @@ fn agy_transcript_path(
 /// Walks newest date directories first, bounded so a large session archive never stalls.
 fn codex_transcript_path(session_id: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
     let id = safe_session_id(session_id)?;
+    let base = codex_sessions_dir(home)?;
+    if !base.is_dir() {
+        return None;
+    }
+    find_codex_rollout(&base, id, 512)
+}
+
+/// Return the Codex sessions directory to watch for rollout creation when a Codex session ID is
+/// known but its rollout file does not exist on disk yet.
+pub fn codex_discovery_watch_dir(session_id: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    let _ = safe_session_id(session_id)?;
+    codex_sessions_dir(home)
+}
+
+fn codex_sessions_dir(home: Option<&Path>) -> Option<PathBuf> {
     let base = std::env::var_os("CODEX_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".codex")))?
         .join("sessions");
-    if !base.is_dir() {
-        return None;
-    }
-    find_codex_rollout(&base, id, 512)
+    Some(base)
 }
 
 fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<PathBuf> {

@@ -37,10 +37,24 @@ impl Daemon {
                 Duration::from_millis(cfg.agents.idle_after_ms),
             )
         };
-        let mut probed: Option<(u32, thurm_proto::ProcessInfo, u64)> = None;
+
+        // Run the slower title-transcript poll BEFORE probing the foreground target so an exec
+        // during the transcript read cannot slip past process identity validation.
+        let mut polled_transcript = if detect {
+            let snap = self
+                .pane(pane)
+                .and_then(|p| p.state.lock().agent.snapshot_transcript_for_poll());
+            snap.map(|(generation, mut reader)| {
+                reader.poll();
+                (generation, reader)
+            })
+        } else {
+            None
+        };
+
         let mut retries = 0u8;
         let ticket = loop {
-            let fg_pgrp = {
+            let (raw_pgrp, report_owner) = {
                 let p = self
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
@@ -52,53 +66,52 @@ impl Daemon {
                 {
                     return Err("pane is not ready for an agent prompt".into());
                 }
-                st.pty.foreground_pgrp()
+                (
+                    st.pty.terminal_pgrp(),
+                    st.agent.active_report_owner_probe(),
+                )
+            };
+            let raw_pgrp = raw_pgrp.ok_or("cannot identify the foreground process")?;
+
+            // Probe proxy traversal, process identity, and report owner strictly outside
+            // `pane.state` with fresh metadata on every attempt (never reuse across retries).
+            let fg_pgrp = procinfo::behind_proxy(raw_pgrp);
+            let process = procinfo::process_info(fg_pgrp)
+                .ok_or("cannot identify the foreground process")?;
+            if procinfo::is_shell(&process.name) {
+                return Err("the foreground process is a shell, not an agent".into());
             }
-            .ok_or("cannot identify the foreground process")?;
+            let birth = procinfo::process_birth(process.pid)
+                .ok_or("cannot identify the foreground process start time")?;
+            let report_live = report_owner.map(|(pid, owner_birth)| {
+                let group = unsafe { libc::getpgid(pid as i32) };
+                (
+                    pid,
+                    owner_birth,
+                    procinfo::process_birth(pid),
+                    (group > 0).then_some(group as u32),
+                )
+            });
 
-            // Probe process metadata strictly outside `pane.state`.
-            let (process, birth) = match &probed {
-                Some((pg, proc_info, b)) if *pg == fg_pgrp => (proc_info.clone(), *b),
-                _ => {
-                    let process = procinfo::process_info(fg_pgrp)
-                        .ok_or("cannot identify the foreground process")?;
-                    if procinfo::is_shell(&process.name) {
-                        return Err("the foreground process is a shell, not an agent".into());
-                    }
-                    let birth = procinfo::process_birth(process.pid)
-                        .ok_or("cannot identify the foreground process start time")?;
-                    probed = Some((fg_pgrp, process.clone(), birth));
-                    (process, birth)
-                }
-            };
-
-            let polled_transcript = if detect {
-                let snap = self
-                    .pane(pane)
-                    .and_then(|p| p.state.lock().agent.snapshot_transcript_for_poll());
-                snap.map(|(generation, mut reader)| {
-                    reader.poll();
-                    (generation, reader)
-                })
-            } else {
-                None
-            };
-
+            let polled = polled_transcript.take();
             let attempt = self.with_awake_pane(pane, |p, st| -> Result<Option<PromptTicket>, String> {
                 if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some()
                 {
                     return Err("pane is not ready for an agent prompt".into());
                 }
-                if st.pty.foreground_pgrp() != Some(fg_pgrp) {
+                if st.pty.terminal_pgrp() != Some(raw_pgrp) {
                     return Ok(None);
                 }
-                if let Some((generation, reader)) = polled_transcript {
+                if let Some((generation, reader)) = polled {
                     st.agent.apply_polled_transcript(generation, reader, false);
                 }
                 let tail = crate::agents::tail(&st.term.screen_text(), 20);
                 let idle = st.term.last_output.elapsed();
                 st.agent.saw_title(st.term.title());
-                let invalidated = st.agent.invalidate_dead_report_owner();
+                let invalidated = report_live.is_some_and(|(pid, owner_birth, live_birth, live_grp)| {
+                    st.agent
+                        .apply_report_owner_probe(pid, owner_birth, live_birth, live_grp)
+                });
                 let changed = if detect {
                     st.agent.update_without_transcript_io(
                         &defs,
@@ -129,6 +142,17 @@ impl Daemon {
                     );
                 }
                 bytes.push(b'\r');
+
+                // Intentional short revalidation inside the write critical section: a group
+                // leader that exec'd another program keeps the same `raw_pgrp` and `birth`, so
+                // verify live `(pid, name, argv, birth)` immediately before reserving and writing.
+                let live_matches = st.pty.terminal_pgrp() == Some(raw_pgrp)
+                    && procinfo::process_info(fg_pgrp).as_ref() == Some(&process)
+                    && procinfo::process_birth(process.pid) == Some(birth);
+                if !live_matches {
+                    return Ok(None);
+                }
+
                 let token = st.agent.prompt.reserve(status)?;
                 st.agent.user_input();
                 if !p.try_write(bytes) {
@@ -153,13 +177,10 @@ impl Daemon {
             }
         };
 
-        // Outside `pane.state`: immediately resolve and cache the transcript path, and
-        // register/update the OS transcript watch if any agent subscribers are active.
+        // Queue transcript resolution and watch sync asynchronously on `agent_stream_pool` so
+        // `PromptTicket` returns immediately without spending its wait deadline on directory walks.
         if let Some(p) = self.pane(pane) {
-            let (source, _) = self.resolve_pane_transcript(&p);
-            if self.sync_transcript_watch(&p, source.as_ref().map(|s| s.path.as_path())) {
-                self.schedule_agent_stream_delta(&p);
-            }
+            self.schedule_prompt_transcript_discovery(&p);
         }
         Ok(ticket)
     }

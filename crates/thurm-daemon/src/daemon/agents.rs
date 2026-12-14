@@ -447,6 +447,9 @@ impl Daemon {
         }
     }
 
+    /// Maximum consecutive inline delta re-parses before yielding the worker back to the pool.
+    const MAX_INLINE_DELTA_PASSES: usize = 4;
+
     pub(super) fn schedule_agent_stream_delta(self: &Arc<Self>, pane: &Arc<Pane>) {
         pane.agent_stream_dirty.store(true, Ordering::SeqCst);
         if pane
@@ -476,6 +479,7 @@ impl Daemon {
                     flag: &pane_ref.agent_stream_queued,
                     armed: true,
                 };
+                let mut passes = 0usize;
                 loop {
                     pane_ref.agent_stream_dirty.store(false, Ordering::SeqCst);
                     let Some(d) = weak.upgrade() else { return };
@@ -483,9 +487,32 @@ impl Daemon {
                     {
                         return;
                     }
-                    d.push_agent_stream_delta(&pane_ref, false);
+                    if matches!(
+                        d.push_agent_stream_delta(&pane_ref, true),
+                        PushDeltaOutcome::Busy
+                    ) {
+                        // Do not park a shared worker behind a slow snapshot/page parse. Hand
+                        // catch-up back to the lock holder on unlock, retrying once non-blockingly
+                        // to close the release race.
+                        pane_ref.agent_stream_deferred.store(true, Ordering::SeqCst);
+                        if matches!(
+                            d.push_agent_stream_delta(&pane_ref, true),
+                            PushDeltaOutcome::Busy
+                        ) {
+                            return;
+                        }
+                        pane_ref.agent_stream_deferred.store(false, Ordering::SeqCst);
+                    }
+                    passes += 1;
                     if pane_ref.agent_stream_dirty.load(Ordering::SeqCst) {
-                        continue;
+                        if passes < Self::MAX_INLINE_DELTA_PASSES {
+                            continue;
+                        }
+                        // Yield worker back to the pool tail so other panes and title polls run.
+                        reset.armed = false;
+                        pane_ref.agent_stream_queued.store(false, Ordering::SeqCst);
+                        d.schedule_agent_stream_delta(&pane_ref);
+                        return;
                     }
                     reset.armed = false;
                     pane_ref.agent_stream_queued.store(false, Ordering::SeqCst);
@@ -496,6 +523,12 @@ impl Daemon {
                             .is_ok()
                     {
                         reset.armed = true;
+                        if passes >= Self::MAX_INLINE_DELTA_PASSES {
+                            reset.armed = false;
+                            pane_ref.agent_stream_queued.store(false, Ordering::SeqCst);
+                            d.schedule_agent_stream_delta(&pane_ref);
+                            return;
+                        }
                         continue;
                     }
                     return;
@@ -507,6 +540,41 @@ impl Daemon {
         }
     }
 
+    /// Re-schedule a delta parse if a background worker deferred because `pane.agent_stream` was
+    /// busy while we held it. Must be called AFTER releasing `pane.agent_stream`.
+    pub(super) fn drain_deferred_agent_stream(self: &Arc<Self>, pane: &Arc<Pane>) {
+        if pane.agent_stream_deferred.swap(false, Ordering::SeqCst) {
+            self.schedule_agent_stream_delta(pane);
+        }
+    }
+
+    /// Offload transcript path discovery and watch reconciliation after `AgentPrompt` so the
+    /// client request thread returns `PromptTicket` immediately without spending its deadline on
+    /// filesystem lookups.
+    pub(super) fn schedule_prompt_transcript_discovery(self: &Arc<Self>, pane: &Arc<Pane>) {
+        let weak = Arc::downgrade(self);
+        let pane_ref = Arc::clone(pane);
+        let _ = self.agent_stream_pool.try_submit(move || {
+            let Some(d) = weak.upgrade() else { return };
+            if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            #[cfg(test)]
+            {
+                let hook = d.test_prompt_discovery_hook.lock().clone();
+                if let Some(h) = hook {
+                    h(pane_ref.id);
+                }
+            }
+            let resolved = d.resolve_pane_transcript_with_watch(&pane_ref);
+            let has_subs =
+                d.reconcile_transcript_watch(&pane_ref, resolved.watch_spec, WatchAdmitMode::Explicit);
+            if has_subs {
+                d.schedule_agent_stream_delta(&pane_ref);
+            }
+        });
+    }
+
     /// Invoked by [`crate::transcript_watch::TranscriptWatcher`] on a filesystem event for `pane_id`.
     /// Never acquires `pane.state` while registering/removing watches or scheduling deltas.
     pub(super) fn on_transcript_watch_event(self: &Arc<Self>, pane_id: PaneId) {
@@ -514,31 +582,64 @@ impl Daemon {
             return;
         }
         let Some(pane) = self.pane(pane_id) else {
-            self.transcript_watcher.unwatch(pane_id);
+            self.transcript_watcher.unwatch(pane_id, u64::MAX);
             return;
         };
         self.schedule_agent_stream_delta(&pane);
     }
 
-    /// Synchronize the OS transcript watch for `pane` strictly outside `pane.state`.
-    /// Returns whether `pane` currently has active `agent_subscribers`.
-    pub(super) fn sync_transcript_watch(&self, pane: &Arc<Pane>, path: Option<&Path>) -> bool {
-        let has_subs = {
+    /// Synchronize the OS transcript watch for `pane` strictly outside `pane.state` using the
+    /// pane's monotonic `watch_rev`. Removes any prior watch when the pane is inactive OR when
+    /// `spec` is `None` (transcript source disappeared). Returns whether `pane` has active
+    /// `agent_subscribers`.
+    pub(super) fn reconcile_transcript_watch(
+        &self,
+        pane: &Arc<Pane>,
+        spec: Option<crate::transcript_watch::WatchSpec>,
+        mode: WatchAdmitMode,
+    ) -> bool {
+        let (want_watch, has_subs, rev) = {
             let st = pane.state.lock();
-            !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty()
+            let alive = !st.is_hidden() && st.info.alive;
+            let has_subs = alive && !st.agent_subscribers.is_empty();
+            let want_watch = alive
+                && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
+            (want_watch, has_subs, st.watch_rev)
         };
-        if has_subs {
-            if let Some(p) = path {
-                self.transcript_watcher.watch(pane.id, p.to_path_buf());
-            }
-        } else {
-            self.transcript_watcher.unwatch(pane.id);
-        }
+        self.apply_transcript_watch(pane.id, want_watch, spec, rev, mode);
         has_subs
     }
 
+    fn apply_transcript_watch(
+        &self,
+        pane_id: PaneId,
+        want_watch: bool,
+        spec: Option<crate::transcript_watch::WatchSpec>,
+        rev: u64,
+        mode: WatchAdmitMode,
+    ) {
+        if want_watch && let Some(watch_spec) = spec {
+            match mode {
+                WatchAdmitMode::Explicit => {
+                    self.transcript_watcher.watch(pane_id, watch_spec, rev);
+                }
+                WatchAdmitMode::Refresh => {
+                    self.transcript_watcher
+                        .watch_refresh(pane_id, watch_spec, rev);
+                }
+            }
+        } else {
+            self.transcript_watcher.unwatch(pane_id, rev);
+            if !want_watch {
+                self.pty_wake_scheduler.cancel(pane_id);
+            }
+        }
+    }
+
     /// Run immediate foreground agent detection for `pane` without waiting for the 500 ms
-    /// monitor tick. All process/filesystem probing runs outside `pane.state`.
+    /// monitor tick. All process-table and filesystem probes (`behind_proxy`, `process_info`,
+    /// `cwd`, report-owner liveness) run outside `pane.state`, and observations are revalidated
+    /// against `terminal_pgrp` before updating state.
     pub(super) fn refresh_pane_agent_now(self: &Arc<Self>, pane: &Arc<Pane>) {
         let (detect, idle_after) = {
             let c = self.config.read();
@@ -548,98 +649,135 @@ impl Daemon {
             )
         };
         let defs = self.agent_defs.read().clone();
-        let (fg_pgrp, shell_pid, need_cwd) = {
-            let st = pane.state.lock();
-            if st.is_hidden() || !st.info.alive {
-                return;
-            }
-            (
-                st.pty.foreground_pgrp(),
-                st.info.pid,
-                st.osc_cwd.is_none() || !st.shell_integration_seen,
-            )
-        };
-        let fg = fg_pgrp.and_then(procinfo::process_info);
-        let probed_cwd = if need_cwd {
-            shell_pid.and_then(procinfo::cwd)
-        } else {
-            None
-        };
-        let (transcript_poll, should_notify) = {
-            let mut st = pane.state.lock();
-            if st.is_hidden() || !st.info.alive {
-                return;
-            }
-            self.flush_pending_meta(pane, &mut st);
-            if let Some(c) = probed_cwd
-                && (st.osc_cwd.is_none() || !st.shell_integration_seen)
-            {
-                st.info.cwd = Some(c);
-            }
-            let before_agent = st.info.agent.clone();
-            let before_fg = st.info.foreground.clone();
-            let invalidated = st.agent.invalidate_dead_report_owner();
-            if invalidated {
-                st.info.agent = st.agent.state().cloned();
-            }
-            let mut events = Vec::new();
-            let mut agent_changed = false;
-            let policy_pending = st.agent.is_policy_pending();
-            let idle = st.term.last_output.elapsed();
-            let transcript_poll = if detect && !policy_pending {
-                let is_agent = fg
-                    .as_ref()
-                    .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
-                let screen = if is_agent || st.agent.state().is_some() {
-                    st.term.screen_text()
-                } else {
-                    String::new()
-                };
-                let tail = crate::agents::tail(&screen, 20);
-                let pane_st = &mut *st;
-                pane_st.agent.saw_title(pane_st.term.title());
-                if let Some(new) = st.agent.update_without_transcript_io(
-                    &defs,
-                    fg.as_ref(),
-                    &tail,
-                    idle,
-                    idle_after,
-                ) {
-                    events.extend(self.agent_notifications(
-                        pane.id,
-                        &st,
-                        before_agent.as_ref(),
-                        new.as_ref(),
-                    ));
-                    st.info.agent = new;
-                    agent_changed = true;
+        for _attempt in 0..2 {
+            let (raw_pgrp, shell_pid, need_cwd, report_owner, before_fg_snapshot) = {
+                let st = pane.state.lock();
+                if st.is_hidden() || !st.info.alive {
+                    return;
                 }
-                st.agent.snapshot_transcript_for_poll()
-            } else if !detect {
-                if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
-                    st.info.agent = new;
-                    agent_changed = true;
-                }
-                None
+                (
+                    st.pty.terminal_pgrp(),
+                    st.info.pid,
+                    st.osc_cwd.is_none() || !st.shell_integration_seen,
+                    st.agent.active_report_owner_probe(),
+                    st.info.foreground.clone(),
+                )
+            };
+            let fg_pgrp = raw_pgrp.map(procinfo::behind_proxy);
+            let fg = fg_pgrp.and_then(procinfo::process_info);
+            let probed_cwd = if need_cwd {
+                shell_pid.and_then(procinfo::cwd)
             } else {
                 None
             };
-            st.info.foreground = fg;
-            let fg_changed = st.info.foreground != before_fg;
-            if (invalidated || agent_changed || fg_changed) && !st.agent.is_policy_pending() {
-                st.info.title = pane_title(&st, st.info.foreground.as_ref());
-                self.broadcast_pane_info(&mut st, false);
-                for ev in events {
-                    self.broadcast_outgoing(ev, true);
+            let report_live = report_owner.map(|(pid, birth)| {
+                let group = unsafe { libc::getpgid(pid as i32) };
+                (
+                    pid,
+                    birth,
+                    procinfo::process_birth(pid),
+                    (group > 0).then_some(group as u32),
+                )
+            });
+
+            #[cfg(test)]
+            {
+                let hook = self.test_before_agent_refresh_apply_hook.lock().clone();
+                if let Some(h) = hook {
+                    h(pane.id);
                 }
             }
-            (transcript_poll, invalidated || agent_changed || fg_changed)
-        };
-        if should_notify {
-            self.state_notify.notify();
-        }
-        if let Some((generation, reader)) = transcript_poll {
-            self.schedule_transcript_poll(pane, generation, reader);
+
+            let outcome = {
+                let mut st = pane.state.lock();
+                if st.is_hidden() || !st.info.alive {
+                    return;
+                }
+                // Discard stale probe if the terminal foreground group or recorded foreground
+                // process changed while we probed off-lock.
+                if st.pty.terminal_pgrp() != raw_pgrp || st.info.foreground != before_fg_snapshot {
+                    None
+                } else {
+                    self.flush_pending_meta(pane, &mut st);
+                    if let Some(c) = probed_cwd
+                        && (st.osc_cwd.is_none() || !st.shell_integration_seen)
+                    {
+                        st.info.cwd = Some(c);
+                    }
+                    let before_agent = st.info.agent.clone();
+                    let before_fg = st.info.foreground.clone();
+                    let invalidated = report_live.is_some_and(|(pid, birth, live_birth, live_grp)| {
+                        st.agent
+                            .apply_report_owner_probe(pid, birth, live_birth, live_grp)
+                    });
+                    if invalidated {
+                        st.info.agent = st.agent.state().cloned();
+                    }
+                    let mut events = Vec::new();
+                    let mut agent_changed = false;
+                    let policy_pending = st.agent.is_policy_pending();
+                    let idle = st.term.last_output.elapsed();
+                    let transcript_poll = if detect && !policy_pending {
+                        let is_agent = fg
+                            .as_ref()
+                            .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
+                        let screen = if is_agent || st.agent.state().is_some() {
+                            st.term.screen_text()
+                        } else {
+                            String::new()
+                        };
+                        let tail = crate::agents::tail(&screen, 20);
+                        let pane_st = &mut *st;
+                        pane_st.agent.saw_title(pane_st.term.title());
+                        if let Some(new) = st.agent.update_without_transcript_io(
+                            &defs,
+                            fg.as_ref(),
+                            &tail,
+                            idle,
+                            idle_after,
+                        ) {
+                            events.extend(self.agent_notifications(
+                                pane.id,
+                                &st,
+                                before_agent.as_ref(),
+                                new.as_ref(),
+                            ));
+                            st.info.agent = new;
+                            agent_changed = true;
+                        }
+                        st.agent.snapshot_transcript_for_poll()
+                    } else if !detect {
+                        if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
+                            st.info.agent = new;
+                            agent_changed = true;
+                        }
+                        None
+                    } else {
+                        None
+                    };
+                    st.info.foreground = fg;
+                    let fg_changed = st.info.foreground != before_fg;
+                    if (invalidated || agent_changed || fg_changed)
+                        && !st.agent.is_policy_pending()
+                    {
+                        st.info.title = pane_title(&st, st.info.foreground.as_ref());
+                        self.broadcast_pane_info(&mut st, false);
+                        for ev in events {
+                            self.broadcast_outgoing(ev, true);
+                        }
+                    }
+                    Some((transcript_poll, invalidated || agent_changed || fg_changed))
+                }
+            };
+            if let Some((transcript_poll, should_notify)) = outcome {
+                if should_notify {
+                    self.state_notify.notify();
+                }
+                if let Some((generation, reader)) = transcript_poll {
+                    self.schedule_transcript_poll(pane, generation, reader);
+                }
+                return;
+            }
         }
     }
 
@@ -859,51 +997,13 @@ impl Daemon {
         limit: Option<u32>,
         on_snapshot: impl FnOnce(thurm_proto::AgentStreamSnapshot),
     ) -> Result<thurm_proto::AgentStreamSnapshot, String> {
-        let p = self.with_pane(pane, |p, st| {
-            // Opening a pane in Agent view reads it without taking terminal resize ownership.
-            self.pane_read(pane);
-            st.agent.acknowledge();
-            self.acknowledge_programs(pane, st);
-            if let Some(new) = st.agent.refresh() {
-                st.info.agent = new;
-                self.broadcast_pane_info(st, false);
-            }
-            p.clone()
-        })?;
-        // Immediate foreground discovery and transcript path resolution outside `p.state` and
-        // `p.agent_stream` so large session files and process probes never block PTY output
-        // or hooks.
-        self.refresh_pane_agent_now(&p);
-        let (source, cwd) = self.resolve_pane_transcript(&p);
-        let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
-        if will_subscribe && let Some(ref src) = source {
-            self.transcript_watcher.watch_sync(pane, src.path.clone());
-        }
-        let (snap, keep_watch) = {
-            let mut guard = p.agent_stream.lock();
-            let cached = guard.get_or_insert_with(|| CachedAgentStream {
-                stream: crate::agent_stream::AgentStream::new(),
-                last_used: Instant::now(),
-            });
-            let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
-            cached.last_used = Instant::now();
-            let snap = cached.stream.snapshot(pane, None, limit);
-            if let Some((delta_v1, delta_v2)) = deltas {
-                self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
-            }
-            on_snapshot(snap.clone());
-            let mut st = p.state.lock();
-            if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
-                st.agent_subscribers
-                    .insert(client.id, super::AgentStreamVersion::V1);
-            }
-            let keep_watch = !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty();
-            (snap, keep_watch)
-        };
-        if !keep_watch {
-            self.transcript_watcher.unwatch(pane);
-        }
-        Ok(snap)
+        self.subscribe_agent_common(
+            client,
+            pane,
+            super::AgentStreamVersion::V1,
+            |stream| stream.snapshot(pane, None, limit),
+            on_snapshot,
+        )
     }
 
     /// Subscribe `client` to `pane`'s v2 agent stream (with [`AgentMediaRef`] attachments).
@@ -915,7 +1015,26 @@ impl Daemon {
         limit: Option<u32>,
         on_snapshot: impl FnOnce(thurm_proto::AgentStreamV2Snapshot),
     ) -> Result<thurm_proto::AgentStreamV2Snapshot, String> {
-        let p = self.with_pane(pane, |p, st| {
+        self.subscribe_agent_common(
+            client,
+            pane,
+            super::AgentStreamVersion::V2,
+            |stream| stream.snapshot_v2(pane, None, limit),
+            on_snapshot,
+        )
+    }
+
+    fn subscribe_agent_common<S: Clone>(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        pane: PaneId,
+        version: super::AgentStreamVersion,
+        build_snapshot: impl FnOnce(&mut crate::agent_stream::AgentStream) -> S,
+        on_snapshot: impl FnOnce(S),
+    ) -> Result<S, String> {
+        let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
+        let (p, pre_rev) = self.with_pane(pane, |p, st| {
+            // Opening a pane in Agent view reads it without taking terminal resize ownership.
             self.pane_read(pane);
             st.agent.acknowledge();
             self.acknowledge_programs(pane, st);
@@ -923,37 +1042,98 @@ impl Daemon {
                 st.info.agent = new;
                 self.broadcast_pane_info(st, false);
             }
-            p.clone()
+            if will_subscribe {
+                st.pending_agent_subscribes = st.pending_agent_subscribes.saturating_add(1);
+                st.watch_rev = st.watch_rev.wrapping_add(1);
+            }
+            (p.clone(), st.watch_rev)
         })?;
-        self.refresh_pane_agent_now(&p);
-        let (source, cwd) = self.resolve_pane_transcript(&p);
-        let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
-        if will_subscribe && let Some(ref src) = source {
-            self.transcript_watcher.watch_sync(pane, src.path.clone());
+
+        struct PendingSubGuard<'a> {
+            daemon: &'a Daemon,
+            pane: &'a Arc<Pane>,
+            armed: bool,
         }
-        let (snap, keep_watch) = {
+        impl Drop for PendingSubGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let (want_watch, rev) = {
+                    let mut st = self.pane.state.lock();
+                    st.pending_agent_subscribes = st.pending_agent_subscribes.saturating_sub(1);
+                    st.watch_rev = st.watch_rev.wrapping_add(1);
+                    let want = !st.is_hidden()
+                        && st.info.alive
+                        && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
+                    (want, st.watch_rev)
+                };
+                if !want_watch {
+                    self.daemon.transcript_watcher.unwatch(self.pane.id, rev);
+                    self.daemon.pty_wake_scheduler.cancel(self.pane.id);
+                }
+            }
+        }
+        let mut pending_guard = PendingSubGuard {
+            daemon: self,
+            pane: &p,
+            armed: will_subscribe,
+        };
+
+        // Immediate foreground discovery and transcript path resolution outside `p.state` and
+        // `p.agent_stream` so large session files and process probes never block PTY output
+        // or hooks.
+        self.refresh_pane_agent_now(&p);
+        let resolved = self.resolve_pane_transcript_with_watch(&p);
+        if will_subscribe && let Some(ref spec) = resolved.watch_spec {
+            self.transcript_watcher
+                .watch_sync(pane, spec.clone(), pre_rev);
+        }
+
+        let (snap, keep_watch, subscribed, post_rev) = {
             let mut guard = p.agent_stream.lock();
             let cached = guard.get_or_insert_with(|| CachedAgentStream {
                 stream: crate::agent_stream::AgentStream::new(),
                 last_used: Instant::now(),
             });
-            let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+            let deltas = cached
+                .stream
+                .sync_v1_v2(pane, resolved.source, resolved.cwd.as_deref());
             cached.last_used = Instant::now();
-            let snap = cached.stream.snapshot_v2(pane, None, limit);
+            let snap = build_snapshot(&mut cached.stream);
             if let Some((delta_v1, delta_v2)) = deltas {
                 self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
             }
             on_snapshot(snap.clone());
             let mut st = p.state.lock();
-            if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
-                st.agent_subscribers
-                    .insert(client.id, super::AgentStreamVersion::V2);
+            if pending_guard.armed {
+                st.pending_agent_subscribes = st.pending_agent_subscribes.saturating_sub(1);
+                pending_guard.armed = false;
             }
-            let keep_watch = !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty();
-            (snap, keep_watch)
+            if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
+                st.agent_subscribers.insert(client.id, version);
+            }
+            st.watch_rev = st.watch_rev.wrapping_add(1);
+            let alive = !st.is_hidden() && st.info.alive;
+            let subscribed = alive && !st.agent_subscribers.is_empty();
+            let keep_watch =
+                alive && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
+            (snap, keep_watch, subscribed, st.watch_rev)
         };
-        if !keep_watch {
-            self.transcript_watcher.unwatch(pane);
+
+        // Reconcile the watch AFTER committing subscriber registration (and after releasing
+        // `p.agent_stream` and `p.state`), then schedule a catch-up read for any write that
+        // landed between `sync_v1_v2` and subscriber insertion.
+        self.apply_transcript_watch(
+            pane,
+            keep_watch,
+            resolved.watch_spec,
+            post_rev,
+            WatchAdmitMode::Explicit,
+        );
+        let deferred = p.agent_stream_deferred.swap(false, Ordering::SeqCst);
+        if deferred || (will_subscribe && subscribed) {
+            self.schedule_agent_stream_delta(&p);
         }
         Ok(snap)
     }
@@ -1033,59 +1213,106 @@ impl Daemon {
         Option<crate::agent_stream::TranscriptSource>,
         Option<String>,
     ) {
+        let resolved = self.resolve_pane_transcript_with_watch(pane);
+        (resolved.source, resolved.cwd)
+    }
+
+    pub(super) fn resolve_pane_transcript_with_watch(
+        &self,
+        pane: &Arc<Pane>,
+    ) -> ResolvedTranscript {
         let (hint, pid, cwd) = {
             let st = pane.state.lock();
             (st.agent.transcript_hint(), st.info.pid, st.info.cwd.clone())
         };
         let Some(hint) = hint else {
-            return (None, cwd);
+            return ResolvedTranscript {
+                source: None,
+                watch_spec: None,
+                cwd,
+            };
         };
         if let Some(path) = hint.conversation_path {
-            return (
-                Some(crate::agent_stream::TranscriptSource {
+            let watch_spec = Some(crate::transcript_watch::WatchSpec::File(path.clone()));
+            return ResolvedTranscript {
+                source: Some(crate::agent_stream::TranscriptSource {
                     agent_kind: hint.agent_kind,
                     session_id: hint.session_id,
                     path,
                 }),
+                watch_spec,
                 cwd,
-            );
+            };
         }
+        #[cfg(test)]
+        let home = self
+            .test_home_override
+            .lock()
+            .clone()
+            .or_else(|| pid_home_dir(pid));
+        #[cfg(not(test))]
         let home = pid_home_dir(pid);
-        let Some(path) = crate::agent_stream::resolve_transcript_path(
+        if let Some(path) = crate::agent_stream::resolve_transcript_path(
             &hint.agent_kind,
             hint.hook_path.as_deref(),
             hint.session_id.as_deref(),
             home.as_deref(),
-        ) else {
-            return (None, cwd);
+        ) {
+            pane.state.lock().agent.cache_conversation_path(
+                &hint.agent_kind,
+                hint.session_id.as_deref(),
+                path.clone(),
+            );
+            let watch_spec = Some(crate::transcript_watch::WatchSpec::File(path.clone()));
+            return ResolvedTranscript {
+                source: Some(crate::agent_stream::TranscriptSource {
+                    agent_kind: hint.agent_kind,
+                    session_id: hint.session_id,
+                    path,
+                }),
+                watch_spec,
+                cwd,
+            };
+        }
+        // Codex sessions report a session ID before creating their rollout `.jsonl` file:
+        // watch the sessions directory so rollout creation immediately triggers discovery and
+        // promotes to the exact file watch.
+        let watch_spec = if hint.agent_kind == "codex" {
+            crate::agent_stream::codex_discovery_watch_dir(
+                hint.session_id.as_deref(),
+                home.as_deref(),
+            )
+            .map(crate::transcript_watch::WatchSpec::DiscoveryDir)
+        } else {
+            None
         };
-        pane.state.lock().agent.cache_conversation_path(
-            &hint.agent_kind,
-            hint.session_id.as_deref(),
-            path.clone(),
-        );
-        (
-            Some(crate::agent_stream::TranscriptSource {
-                agent_kind: hint.agent_kind,
-                session_id: hint.session_id,
-                path,
-            }),
+        ResolvedTranscript {
+            source: None,
+            watch_spec,
             cwd,
-        )
+        }
     }
 
     /// Poll a pane's transcript stream off the pane lock and push any incremental delta to
-    /// subscribed clients. When `nonblocking` is true (monitor tick), skips if another thread
-    /// is currently parsing the transcript so the monitor loop never stalls.
-    pub(super) fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
-        let (source, cwd) = self.resolve_pane_transcript(pane);
-        let has_subs = self.sync_transcript_watch(pane, source.as_ref().map(|s| s.path.as_path()));
+    /// subscribed clients. When `nonblocking` is true, returns [`PushDeltaOutcome::Busy`] if
+    /// another thread currently holds `pane.agent_stream` so shared pool workers never stall.
+    pub(super) fn push_agent_stream_delta(
+        &self,
+        pane: &Arc<Pane>,
+        nonblocking: bool,
+    ) -> PushDeltaOutcome {
+        let resolved = self.resolve_pane_transcript_with_watch(pane);
+        let has_subs = self.reconcile_transcript_watch(
+            pane,
+            resolved.watch_spec,
+            WatchAdmitMode::Refresh,
+        );
         if !has_subs {
-            return;
+            return PushDeltaOutcome::Done;
         }
         let mut guard = if nonblocking {
             let Some(g) = pane.agent_stream.try_lock() else {
-                return;
+                return PushDeltaOutcome::Busy;
             };
             g
         } else {
@@ -1096,10 +1323,41 @@ impl Daemon {
             last_used: Instant::now(),
         });
         cached.last_used = Instant::now();
-        if let Some((delta_v1, delta_v2)) = cached.stream.sync_v1_v2(pane.id, source, cwd.as_deref()) {
+        if let Some((delta_v1, delta_v2)) =
+            cached
+                .stream
+                .sync_v1_v2(pane.id, resolved.source, resolved.cwd.as_deref())
+        {
             self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None);
         }
+        drop(guard);
+        #[cfg(test)]
+        {
+            let hook = self.test_after_delta_sync_hook.lock().clone();
+            if let Some(h) = hook {
+                h(pane.id);
+            }
+        }
+        PushDeltaOutcome::Done
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatchAdmitMode {
+    Explicit,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PushDeltaOutcome {
+    Done,
+    Busy,
+}
+
+pub(super) struct ResolvedTranscript {
+    pub(super) source: Option<crate::agent_stream::TranscriptSource>,
+    pub(super) watch_spec: Option<crate::transcript_watch::WatchSpec>,
+    pub(super) cwd: Option<String>,
 }
 
 pub(super) fn sweep_expired_agent_stream(pane: &Arc<Pane>) {

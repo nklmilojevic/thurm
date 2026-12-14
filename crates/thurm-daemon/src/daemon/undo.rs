@@ -300,7 +300,6 @@ impl Daemon {
     /// Finalizes a pane removed from `self.panes` with immediate hangup and client notification.
     pub(super) fn finish_immediate_close(&self, pane: Arc<Pane>) {
         let id = pane.id;
-        self.transcript_watcher.unwatch(id);
         self.idempotency.invalidate_pane(id);
         self.just_exited.lock().retain(|(p, _)| p.id != id);
         self.resume_tickets.lock().retain(|t| t.pane != id);
@@ -314,8 +313,13 @@ impl Daemon {
         st.quarantined = false;
         st.restoring = false;
         st.nvim_owner = None;
+        st.agent_subscribers.clear();
+        st.watch_rev = st.watch_rev.wrapping_add(1);
+        let unwatch_rev = st.watch_rev;
         st.pty.hangup();
         drop(st);
+        self.pty_wake_scheduler.cancel(id);
+        self.transcript_watcher.unwatch(id, unwatch_rev);
         self.remove_sealed_file(stale_seal);
         self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
@@ -342,9 +346,8 @@ impl Daemon {
     /// quarantine, once its TTL expires or it is evicted/drained.
     pub(super) fn finalize_quarantined_pane(&self, pane: Arc<Pane>) {
         let id = pane.id;
-        self.transcript_watcher.unwatch(id);
         self.resume_tickets.lock().retain(|t| t.pane != id);
-        let (stale_seal, stale_persist) = {
+        let (stale_seal, stale_persist, unwatch_rev) = {
             let mut st = pane.state.lock();
             let stale = st.take_suspended_file();
             let stale_persist = st.take_persisted_scrollback();
@@ -352,9 +355,14 @@ impl Daemon {
             st.quarantined = false;
             st.restoring = false;
             st.nvim_owner = None;
+            st.agent_subscribers.clear();
+            st.watch_rev = st.watch_rev.wrapping_add(1);
+            let rev = st.watch_rev;
             st.pty.hangup();
-            (stale, stale_persist)
+            (stale, stale_persist, rev)
         };
+        self.pty_wake_scheduler.cancel(id);
+        self.transcript_watcher.unwatch(id, unwatch_rev);
         self.remove_sealed_file(stale_seal);
         self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
@@ -400,10 +408,10 @@ impl Daemon {
         let mut quarantined = Vec::with_capacity(removed.len());
         for pane in removed {
             let id = pane.id;
-            let keep = {
+            let keep_rev = {
                 let mut st = pane.state.lock();
                 if st.closed || (!st.info.alive && !st.hold) {
-                    false
+                    None
                 } else {
                     st.quarantined = true;
                     st.restoring = false;
@@ -413,6 +421,7 @@ impl Daemon {
                     st.last_broadcast_shell_title = None;
                     st.subscribers.clear();
                     st.agent_subscribers.clear();
+                    st.watch_rev = st.watch_rev.wrapping_add(1);
                     st.terminal_attachment = None;
                     st.attachment_owner_atomic.store(0, Ordering::Release);
                     st.wanted.clear();
@@ -423,14 +432,15 @@ impl Daemon {
                     st.size_requested_by.clear();
                     st.pending_osc52_read = None;
                     st.term.clear_clipboard_load();
-                    true
+                    Some(st.watch_rev)
                 }
             };
-            if !keep {
+            let Some(unwatch_rev) = keep_rev else {
                 self.finish_immediate_close(pane);
                 continue;
-            }
-            self.transcript_watcher.unwatch(id);
+            };
+            self.pty_wake_scheduler.cancel(id);
+            self.transcript_watcher.unwatch(id, unwatch_rev);
             let _ = pane.take_pending_meta();
             pane.clip_spool.lock().clear();
             self.idempotency.invalidate_pane(id);

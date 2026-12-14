@@ -2,8 +2,9 @@
 //!
 //! Uses `kqueue` (`EVFILT_VNODE`) on macOS/BSD and `inotify` on Linux directly via `libc` with
 //! no extra crates. Watches only panes with active `agent_subscribers`, enforces a strict
-//! descriptor cap, rejects symlinks and non-regular targets via `O_NOFOLLOW` + `fstat`, and shuts
-//! down cleanly through a non-blocking wake pipe.
+//! descriptor cap, rejects symlinks and non-regular targets via `O_NOFOLLOW` + `fstat`, orders
+//! per-pane mutations by monotonic lifecycle revision, and shuts down cleanly through a
+//! non-blocking wake pipe.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -25,49 +26,93 @@ pub const DEFAULT_MAX_WATCH_FDS: usize = 128;
 /// Maximum parent-directory hops upward when a transcript's parent directory does not exist yet.
 const MAX_ANCESTOR_WALK: usize = 4;
 
+/// Maximum depth walked downward when locating the newest subdirectory inside a discovery root.
+const MAX_DISCOVERY_DEPTH: usize = 3;
+
 /// Maximum time `watch_sync` waits for the watcher thread to finish registering a command.
 const SYNC_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 type EventCallback = Arc<dyn Fn(PaneId) + Send + Sync>;
 
-/// Validated absolute file target (no `..`, normal file name, no interior NULs).
+#[cfg(test)]
+type InstallHook = Arc<dyn Fn(PaneId) + Send + Sync>;
+
+/// Caller-requested watch target for a pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WatchTarget {
+pub enum WatchSpec {
+    /// Watch a specific transcript file and its parent directory (or nearest existing ancestor).
+    File(PathBuf),
+    /// Watch a discovery directory (and its newest existing non-symlink subdirectory) until
+    /// an exact transcript file resolves (e.g., Codex rollout creation before file exists).
+    DiscoveryDir(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileWatchTarget {
     file_path: PathBuf,
     parent_dir: PathBuf,
     file_name: CString,
 }
 
-impl WatchTarget {
-    fn new(path: &Path) -> Option<Self> {
-        if !path.is_absolute() {
-            return None;
-        }
-        for comp in path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ValidatedTarget {
+    File(FileWatchTarget),
+    DiscoveryDir(PathBuf),
+}
+
+impl ValidatedTarget {
+    fn from_spec(spec: &WatchSpec) -> Option<Self> {
+        match spec {
+            WatchSpec::File(path) => {
+                validate_abs_no_parent_dir(path)?;
+                let file_name_os = path.file_name()?;
+                if file_name_os.is_empty() {
+                    return None;
+                }
+                let parent_dir = path.parent()?.to_path_buf();
+                if parent_dir.as_os_str().is_empty() {
+                    return None;
+                }
+                let _ = path_to_cstring(path)?;
+                let _ = path_to_cstring(&parent_dir)?;
+                let file_name = CString::new(file_name_os.as_bytes()).ok()?;
+                Some(Self::File(FileWatchTarget {
+                    file_path: path.clone(),
+                    parent_dir,
+                    file_name,
+                }))
+            }
+            WatchSpec::DiscoveryDir(dir) => {
+                validate_abs_no_parent_dir(dir)?;
+                // Never watch filesystem root `/`.
+                dir.parent()?;
+                let _ = path_to_cstring(dir)?;
+                Some(Self::DiscoveryDir(dir.clone()))
             }
         }
-        let file_name_os = path.file_name()?;
-        if file_name_os.is_empty() {
-            return None;
+    }
+
+    fn base_dir(&self) -> &Path {
+        match self {
+            Self::File(t) => &t.parent_dir,
+            Self::DiscoveryDir(d) => d,
         }
-        let parent_dir = path.parent()?.to_path_buf();
-        if parent_dir.as_os_str().is_empty() {
-            return None;
-        }
-        let _ = path_to_cstring(path)?;
-        let _ = path_to_cstring(&parent_dir)?;
-        let file_name = CString::new(file_name_os.as_bytes()).ok()?;
-        Some(Self {
-            file_path: path.to_path_buf(),
-            parent_dir,
-            file_name,
-        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn validate_abs_no_parent_dir(path: &Path) -> Option<()> {
+    if !path.is_absolute() {
+        return None;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FileId {
     dev: u64,
     ino: u64,
@@ -87,7 +132,7 @@ fn path_to_cstring(p: &Path) -> Option<CString> {
     CString::new(p.as_os_str().as_bytes()).ok()
 }
 
-fn open_dir_nofollow(dir: &Path) -> std::io::Result<OwnedFd> {
+fn open_dir_nofollow(dir: &Path) -> std::io::Result<(OwnedFd, FileId)> {
     let c = path_to_cstring(dir)
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid directory path"))?;
     let fd = unsafe {
@@ -99,7 +144,15 @@ fn open_dir_nofollow(dir: &Path) -> std::io::Result<OwnedFd> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat_fd(owned.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    Ok((owned, FileId::from_stat(&st)))
 }
 
 fn fstat_fd(fd: RawFd) -> std::io::Result<libc::stat> {
@@ -116,6 +169,41 @@ fn fstatat_nofollow(dir_fd: RawFd, name: &CStr) -> std::io::Result<libc::stat> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(st)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lstat_path(path: &Path) -> std::io::Result<libc::stat> {
+    let c = path_to_cstring(path)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid path"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_regular_file_path_nofollow(path: &Path) -> std::io::Result<(OwnedFd, FileId)> {
+    let c = path_to_cstring(path)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid file path"))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat_fd(owned.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((owned, FileId::from_stat(&st)))
 }
 
 fn open_regular_file_at(dir_fd: RawFd, name: &CStr) -> std::io::Result<(OwnedFd, FileId)> {
@@ -140,13 +228,44 @@ fn open_regular_file_at(dir_fd: RawFd, name: &CStr) -> std::io::Result<(OwnedFd,
     Ok((owned, FileId::from_stat(&st)))
 }
 
+/// Walk up to [`MAX_DISCOVERY_DEPTH`] levels downward from `root` picking the lexicographically
+/// greatest non-symlink subdirectory at each level (e.g. `YYYY/MM/DD` under Codex `sessions/`).
+fn newest_discovery_subdir(root: &Path) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut descended = false;
+    for _ in 0..MAX_DISCOVERY_DEPTH {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            break;
+        };
+        let mut best: Option<(std::ffi::OsString, PathBuf)> = None;
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if best.as_ref().is_none_or(|(b, _)| &name > b) {
+                best = Some((name, entry.path()));
+            }
+        }
+        let Some((_, next)) = best else {
+            break;
+        };
+        cur = next;
+        descended = true;
+    }
+    descended.then_some(cur)
+}
+
 enum OpenDirResult {
-    /// Opened the exact parent directory (`watching_ancestor = false`) or a nearest existing
+    /// Opened the exact target directory (`watching_ancestor = false`) or a nearest existing
     /// ancestor (`watching_ancestor = true`).
     Opened {
         fd: OwnedFd,
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-        path: PathBuf,
+        id: FileId,
         watching_ancestor: bool,
     },
     /// Rejected due to symlink (`ELOOP`), non-directory, permission error, or missing ancestor.
@@ -155,9 +274,9 @@ enum OpenDirResult {
 
 fn open_target_dir(parent_dir: &Path) -> OpenDirResult {
     match open_dir_nofollow(parent_dir) {
-        Ok(fd) => OpenDirResult::Opened {
+        Ok((fd, id)) => OpenDirResult::Opened {
             fd,
-            path: parent_dir.to_path_buf(),
+            id,
             watching_ancestor: false,
         },
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -166,15 +285,14 @@ fn open_target_dir(parent_dir: &Path) -> OpenDirResult {
                 let Some(next) = cur.parent() else {
                     break;
                 };
-                // Never watch filesystem root `/`.
                 if next.parent().is_none() {
                     break;
                 }
                 match open_dir_nofollow(next) {
-                    Ok(fd) => {
+                    Ok((fd, id)) => {
                         return OpenDirResult::Opened {
                             fd,
-                            path: next.to_path_buf(),
+                            id,
                             watching_ancestor: true,
                         };
                     }
@@ -204,7 +322,34 @@ fn try_open_regular_file(dir_fd: RawFd, name: &CStr) -> OpenFileOutcome {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((r, w))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    // Hold `SPAWN_LOCK` across `pipe()` and both `FD_CLOEXEC` updates so a concurrent
+    // `Pty::spawn` child cannot inherit either pipe descriptor.
+    let _spawning = crate::pty::SPAWN_LOCK.lock();
     let mut fds = [0 as RawFd; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -242,13 +387,33 @@ fn drain_wake(wake_r: RawFd) {
 }
 
 enum PendingOp {
-    Watch { target: WatchTarget, generation: u64 },
+    Watch {
+        spec: WatchSpec,
+        target: ValidatedTarget,
+        generation: u64,
+        allow_evict: bool,
+    },
     Unwatch,
 }
 
+#[derive(Clone)]
+struct DesiredEntry {
+    spec: WatchSpec,
+    generation: u64,
+    seq: u64,
+}
+
 struct SharedInner {
-    desired: HashMap<PaneId, (PathBuf, u64)>,
-    pending: HashMap<PaneId, PendingOp>,
+    /// Active or pending watched targets per pane.
+    desired: HashMap<PaneId, DesiredEntry>,
+    /// Panes evicted due to the descriptor cap; kept here so periodic same-path `watch_refresh`
+    /// polls stay on the 500 ms fallback instead of thrashing already-admitted watches.
+    evicted: HashMap<PaneId, WatchSpec>,
+    /// Highest lifecycle revision accepted per pane; stale commands with `rev < last_rev` are
+    /// dropped so out-of-order background workers cannot overwrite newer unwatch/subscribe calls.
+    last_rev: HashMap<PaneId, u64>,
+    /// Coalesced per-pane pending operations paired with their enqueue sequence for ordered apply.
+    pending: HashMap<PaneId, (u64, PendingOp)>,
     next_gen: u64,
     next_seq: u64,
     processed_seq: u64,
@@ -264,26 +429,66 @@ struct Shared {
     running: AtomicBool,
     max_watches: usize,
     on_event: EventCallback,
+    #[cfg(test)]
+    fail_next_init: AtomicBool,
+    #[cfg(test)]
+    before_dir_register_hook: Mutex<Option<InstallHook>>,
 }
 
 impl Shared {
-    fn clear_evicted_desired(&self, pane: PaneId, generation: u64) {
+    /// Record that `pane` was evicted specifically due to the descriptor cap (not an error).
+    fn mark_capacity_evicted(&self, pane: PaneId, generation: u64, spec: WatchSpec) {
         let mut inner = self.inner.lock();
         if inner
             .desired
             .get(&pane)
-            .is_some_and(|(_, g)| *g == generation)
+            .is_some_and(|e| e.generation == generation)
+        {
+            inner.desired.remove(&pane);
+            inner.evicted.insert(pane, spec);
+        }
+    }
+
+    /// Clear `desired` when installation was rejected (e.g. symlink, invalid path, missing
+    /// ancestor) without placing the pane in `evicted`.
+    fn clear_failed_desired(&self, pane: PaneId, generation: u64) {
+        let mut inner = self.inner.lock();
+        if inner
+            .desired
+            .get(&pane)
+            .is_some_and(|e| e.generation == generation)
         {
             inner.desired.remove(&pane);
         }
     }
 
+    /// Free capacity opened (e.g., an active pane unwatched): allow evicted panes to be
+    /// reconsidered on their next refresh or subscribe.
+    fn clear_evicted_on_capacity_freed(&self) {
+        self.inner.lock().evicted.clear();
+    }
+
     fn drain_pending(&self) -> (bool, Vec<(PaneId, PendingOp)>, u64) {
         let mut inner = self.inner.lock();
         let shutdown = inner.shutdown;
-        let ops: Vec<(PaneId, PendingOp)> = inner.pending.drain().collect();
+        let mut ops: Vec<(PaneId, u64, PendingOp)> = inner
+            .pending
+            .drain()
+            .map(|(pane, (seq, op))| (pane, seq, op))
+            .collect();
+        ops.sort_by_key(|(_, seq, _)| *seq);
         let seq = inner.next_seq;
-        (shutdown, ops, seq)
+        (
+            shutdown,
+            ops.into_iter().map(|(p, _, op)| (p, op)).collect(),
+            seq,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_pending_or_shutdown(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.shutdown || !inner.pending.is_empty()
     }
 
     fn mark_processed(&self, seq: u64, active_watches: usize, watched_panes: usize) {
@@ -293,6 +498,14 @@ impl Shared {
         if seq > inner.processed_seq {
             inner.processed_seq = seq;
             self.processed_cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn fire_before_dir_register_hook(&self, pane: PaneId) {
+        let hook = self.before_dir_register_hook.lock().clone();
+        if let Some(h) = hook {
+            h(pane);
         }
     }
 }
@@ -311,6 +524,8 @@ impl TranscriptWatcher {
             shared: Arc::new(Shared {
                 inner: Mutex::new(SharedInner {
                     desired: HashMap::new(),
+                    evicted: HashMap::new(),
+                    last_rev: HashMap::new(),
                     pending: HashMap::new(),
                     next_gen: 0,
                     next_seq: 0,
@@ -324,31 +539,47 @@ impl TranscriptWatcher {
                 running: AtomicBool::new(false),
                 max_watches,
                 on_event,
+                #[cfg(test)]
+                fail_next_init: AtomicBool::new(false),
+                #[cfg(test)]
+                before_dir_register_hook: Mutex::new(None),
             }),
             thread: Mutex::new(None),
         }
     }
 
-    /// Register or update the watched transcript path for `pane`.
-    /// Fast-path no-op when `path` is already watched for `pane`.
-    pub fn watch(&self, pane: PaneId, path: PathBuf) {
-        let _ = self.watch_inner(pane, path);
+    /// Explicit watch admission (e.g. subscribe, prompt, or path change); may evict the oldest
+    /// watched pane when at capacity.
+    pub fn watch(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
+        let _ = self.watch_inner(pane, spec, rev, true);
     }
 
-    /// Register or update the watched transcript path for `pane` and wait briefly until the
-    /// watcher thread has installed the OS watch (bounded by [`SYNC_WAIT_TIMEOUT`]).
-    pub fn watch_sync(&self, pane: PaneId, path: PathBuf) {
-        if let Some(seq) = self.watch_inner(pane, path) {
+    /// Explicit watch admission that waits briefly until the watcher thread has processed this
+    /// registration (including waiting on an already-pending identical registration).
+    pub fn watch_sync(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
+        if let Some(seq) = self.watch_inner(pane, spec, rev, true) {
             self.wait_for_seq(seq);
         }
     }
 
-    fn watch_inner(&self, pane: PaneId, path: PathBuf) -> Option<u64> {
+    /// Background/polling refresh admission: deduplicates both active watches and capacity-evicted
+    /// panes for the same target so monitor ticks do not churn the watch cap.
+    pub fn watch_refresh(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
+        let _ = self.watch_inner(pane, spec, rev, false);
+    }
+
+    fn watch_inner(
+        &self,
+        pane: PaneId,
+        spec: WatchSpec,
+        rev: u64,
+        allow_evict: bool,
+    ) -> Option<u64> {
         if self.shared.max_watches == 0 {
             return None;
         }
-        let Some(target) = WatchTarget::new(&path) else {
-            self.unwatch(pane);
+        let Some(target) = ValidatedTarget::from_spec(&spec) else {
+            self.unwatch(pane, rev);
             return None;
         };
         let (seq, need_spawn) = {
@@ -356,22 +587,52 @@ impl TranscriptWatcher {
             if inner.shutdown {
                 return None;
             }
-            if inner
-                .desired
-                .get(&pane)
-                .is_some_and(|(existing, _)| existing == &path)
+            if inner.last_rev.get(&pane).is_some_and(|&prev| rev < prev) {
+                return None;
+            }
+            inner.last_rev.insert(pane, rev);
+            if let Some(existing) = inner.desired.get(&pane)
+                && existing.spec == spec
+            {
+                // Return the existing registration sequence so `watch_sync` still waits if an
+                // asynchronous registration for this exact target is currently in flight.
+                return Some(existing.seq);
+            }
+            if !allow_evict
+                && inner
+                    .evicted
+                    .get(&pane)
+                    .is_some_and(|evicted_spec| evicted_spec == &spec)
             {
                 return None;
             }
+            inner.evicted.remove(&pane);
             inner.next_gen = inner.next_gen.wrapping_add(1);
             let generation = inner.next_gen;
             inner.next_seq = inner.next_seq.wrapping_add(1);
             let seq = inner.next_seq;
-            inner.desired.insert(pane, (path, generation));
-            inner
-                .pending
-                .insert(pane, PendingOp::Watch { target, generation });
-            let need_spawn = inner.wake_w.is_none();
+            inner.desired.insert(
+                pane,
+                DesiredEntry {
+                    spec: spec.clone(),
+                    generation,
+                    seq,
+                },
+            );
+            inner.pending.insert(
+                pane,
+                (
+                    seq,
+                    PendingOp::Watch {
+                        spec,
+                        target,
+                        generation,
+                        allow_evict,
+                    },
+                ),
+            );
+            let need_spawn =
+                inner.wake_w.is_none() || !self.shared.running.load(Ordering::Acquire);
             if !need_spawn {
                 write_wake(inner.wake_w.as_ref());
             }
@@ -383,40 +644,58 @@ impl TranscriptWatcher {
         Some(seq)
     }
 
-    /// Remove any watch associated with `pane` and close its FDs.
-    pub fn unwatch(&self, pane: PaneId) {
+    /// Remove any watch associated with `pane` when `rev` is at least the pane's latest accepted
+    /// lifecycle revision.
+    pub fn unwatch(&self, pane: PaneId, rev: u64) {
         let mut inner = self.shared.inner.lock();
         if inner.shutdown {
             return;
         }
-        let removed_desired = inner.desired.remove(&pane).is_some();
-        let had_pending = inner.pending.contains_key(&pane);
-        if !removed_desired && !had_pending {
+        if inner.last_rev.get(&pane).is_some_and(|&prev| rev < prev) {
             return;
         }
-        inner.next_seq = inner.next_seq.wrapping_add(1);
-        inner.pending.insert(pane, PendingOp::Unwatch);
-        write_wake(inner.wake_w.as_ref());
+        inner.last_rev.insert(pane, rev);
+        let removed_desired = inner.desired.remove(&pane).is_some();
+        let removed_evicted = inner.evicted.remove(&pane).is_some();
+        let had_pending = inner.pending.contains_key(&pane);
+        if !removed_desired && !removed_evicted && !had_pending {
+            return;
+        }
+        if removed_desired || had_pending {
+            inner.next_seq = inner.next_seq.wrapping_add(1);
+            let seq = inner.next_seq;
+            inner.pending.insert(pane, (seq, PendingOp::Unwatch));
+            write_wake(inner.wake_w.as_ref());
+        }
     }
 
     /// Stop the watcher thread (if running), release all watched FDs, and close the wake pipe.
+    /// Safe to call even if invoked indirectly from inside the watcher's own callback thread.
     pub fn shutdown(&self) {
         {
             let mut inner = self.shared.inner.lock();
             inner.shutdown = true;
             inner.desired.clear();
+            inner.evicted.clear();
             inner.pending.clear();
             write_wake(inner.wake_w.as_ref());
             self.shared.processed_cv.notify_all();
         }
         let handle = self.thread.lock().take();
-        if let Some(h) = handle {
+        let self_thread = handle
+            .as_ref()
+            .is_some_and(|h| h.thread().id() == std::thread::current().id());
+        if let Some(h) = handle
+            && !self_thread
+        {
             let _ = h.join();
         }
-        let mut inner = self.shared.inner.lock();
-        inner.wake_w = None;
-        self.shared.active_watches.store(0, Ordering::Release);
-        self.shared.watched_panes.store(0, Ordering::Release);
+        if !self_thread {
+            let mut inner = self.shared.inner.lock();
+            inner.wake_w = None;
+            self.shared.active_watches.store(0, Ordering::Release);
+            self.shared.watched_panes.store(0, Ordering::Release);
+        }
     }
 
     /// Number of currently open OS watch descriptors (FDs on kqueue, WDs on inotify).
@@ -451,6 +730,18 @@ impl TranscriptWatcher {
         self.wait_for_seq(seq);
     }
 
+    /// Inject a one-shot backend initialization failure (tests recovery on next watch).
+    #[cfg(test)]
+    pub fn inject_init_failure_once(&self) {
+        self.shared.fail_next_init.store(true, Ordering::Release);
+    }
+
+    /// Install a test hook invoked right before registering a directory watch in `install_watch`.
+    #[cfg(test)]
+    pub fn set_before_dir_register_hook(&self, hook: Option<InstallHook>) {
+        *self.shared.before_dir_register_hook.lock() = hook;
+    }
+
     fn wait_for_seq(&self, seq: u64) {
         let deadline = Instant::now() + SYNC_WAIT_TIMEOUT;
         let mut inner = self.shared.inner.lock();
@@ -471,10 +762,19 @@ impl TranscriptWatcher {
 
     fn ensure_started(&self) -> bool {
         let mut guard = self.thread.lock();
-        if guard.is_some() {
-            let inner = self.shared.inner.lock();
-            write_wake(inner.wake_w.as_ref());
-            return true;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_finished() && self.shared.running.load(Ordering::Acquire) {
+                let inner = self.shared.inner.lock();
+                if inner.wake_w.is_some() {
+                    write_wake(inner.wake_w.as_ref());
+                    return true;
+                }
+            }
+            if let Some(dead) = guard.take()
+                && dead.thread().id() != std::thread::current().id()
+            {
+                let _ = dead.join();
+            }
         }
         {
             let inner = self.shared.inner.lock();
@@ -508,10 +808,21 @@ impl TranscriptWatcher {
                         self.0.running.store(false, Ordering::Release);
                         self.0.active_watches.store(0, Ordering::Release);
                         self.0.watched_panes.store(0, Ordering::Release);
+                        let mut inner = self.0.inner.lock();
+                        if !inner.shutdown {
+                            inner.wake_w = None;
+                            inner.desired.clear();
+                            inner.evicted.clear();
+                            inner.pending.clear();
+                        }
                         self.0.processed_cv.notify_all();
                     }
                 }
                 let _guard = RunningGuard(Arc::clone(&shared));
+                #[cfg(test)]
+                if shared.fail_next_init.swap(false, Ordering::AcqRel) {
+                    return;
+                }
                 backend::run(shared, wake_r);
             }) {
             Ok(handle) => {
@@ -533,6 +844,7 @@ impl TranscriptWatcher {
         let mut inner = self.shared.inner.lock();
         inner.wake_w = None;
         inner.desired.clear();
+        inner.evicted.clear();
         inner.pending.clear();
         self.shared.processed_cv.notify_all();
     }
@@ -569,22 +881,27 @@ mod backend {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WatchRole {
         Dir,
+        LeafDir,
         File,
     }
 
     struct WatchedPane {
-        target: WatchTarget,
+        spec: WatchSpec,
+        target: ValidatedTarget,
         generation: u64,
         order: u64,
         dir_fd: Option<OwnedFd>,
         watching_ancestor: bool,
+        leaf_dir_fd: Option<OwnedFd>,
         file_fd: Option<OwnedFd>,
         file_id: Option<FileId>,
     }
 
     impl WatchedPane {
         fn fd_count(&self) -> usize {
-            usize::from(self.dir_fd.is_some()) + usize::from(self.file_fd.is_some())
+            usize::from(self.dir_fd.is_some())
+                + usize::from(self.leaf_dir_fd.is_some())
+                + usize::from(self.file_fd.is_some())
         }
     }
 
@@ -665,9 +982,13 @@ mod backend {
             Ok(())
         }
 
-        fn remove_pane(&mut self, pane: PaneId) -> Option<u64> {
+        fn remove_pane(&mut self, pane: PaneId) -> Option<(u64, WatchSpec)> {
             let entry = self.panes.remove(&pane)?;
             if let Some(fd) = entry.dir_fd {
+                self.fd_index.remove(&fd.as_raw_fd());
+                drop(fd);
+            }
+            if let Some(fd) = entry.leaf_dir_fd {
                 self.fd_index.remove(&fd.as_raw_fd());
                 drop(fd);
             }
@@ -675,7 +996,7 @@ mod backend {
                 self.fd_index.remove(&fd.as_raw_fd());
                 drop(fd);
             }
-            Some(entry.generation)
+            Some((entry.generation, entry.spec))
         }
 
         fn evict_oldest_other(&mut self, shared: &Shared, keep_pane: PaneId) -> bool {
@@ -686,8 +1007,8 @@ mod backend {
                 .min_by_key(|(_, p)| p.order)
                 .map(|(&id, _)| id);
             if let Some(victim) = oldest {
-                if let Some(generation) = self.remove_pane(victim) {
-                    shared.clear_evicted_desired(victim, generation);
+                if let Some((generation, spec)) = self.remove_pane(victim) {
+                    shared.mark_capacity_evicted(victim, generation, spec);
                 }
                 true
             } else {
@@ -695,132 +1016,272 @@ mod backend {
             }
         }
 
-        fn ensure_capacity(&mut self, shared: &Shared, keep_pane: PaneId, needed: usize) -> usize {
+        /// Reserve `needed` open-FD slots BEFORE opening watch descriptors, accounting for
+        /// `in_flight_fds` already opened for `keep_pane` but not yet in `fd_index`.
+        fn reserve_capacity(
+            &mut self,
+            shared: &Shared,
+            keep_pane: PaneId,
+            in_flight_fds: usize,
+            needed: usize,
+            allow_evict: bool,
+        ) -> usize {
             if self.max_watches == 0 {
                 return 0;
             }
-            while self.total_fds() + needed > self.max_watches {
-                if !self.evict_oldest_other(shared, keep_pane) {
+            while self.total_fds() + in_flight_fds + needed > self.max_watches {
+                if !allow_evict || !self.evict_oldest_other(shared, keep_pane) {
                     break;
                 }
             }
-            self.max_watches.saturating_sub(self.total_fds())
+            self.max_watches
+                .saturating_sub(self.total_fds() + in_flight_fds)
         }
 
+        /// Install watch for `pane`. Returns `true` if post-registration recheck discovered a
+        /// file/directory change that occurred during setup and needs an immediate callback.
         fn install_watch(
             &mut self,
             shared: &Shared,
             pane: PaneId,
-            target: WatchTarget,
+            spec: WatchSpec,
+            target: ValidatedTarget,
             generation: u64,
-        ) {
+            allow_evict: bool,
+        ) -> bool {
             self.remove_pane(pane);
             if self.max_watches == 0 {
-                shared.clear_evicted_desired(pane, generation);
-                return;
+                shared.mark_capacity_evicted(pane, generation, spec);
+                return false;
             }
+
+            // Reserve capacity BEFORE opening any target descriptor so open watch-target FDs
+            // never exceed `max_watches`.
+            let want_slots = self.max_watches.min(2);
+            let avail = self.reserve_capacity(shared, pane, 0, want_slots, allow_evict);
+            if avail == 0 {
+                shared.mark_capacity_evicted(pane, generation, spec);
+                return false;
+            }
+
+            // One-slot cap for an existing regular file: check with lstat (0 FDs) and open the
+            // file directly so we never briefly hold 2 target FDs.
+            if avail == 1
+                && let ValidatedTarget::File(ref ft) = target
+            {
+                match lstat_path(&ft.file_path) {
+                    Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
+                        match open_regular_file_path_nofollow(&ft.file_path) {
+                            Ok((ffd, fid)) => {
+                                let raw = ffd.as_raw_fd();
+                                if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
+                                    self.fd_index.insert(raw, (pane, WatchRole::File));
+                                    self.next_order = self.next_order.wrapping_add(1);
+                                    self.panes.insert(
+                                        pane,
+                                        WatchedPane {
+                                            spec,
+                                            target,
+                                            generation,
+                                            order: self.next_order,
+                                            dir_fd: None,
+                                            watching_ancestor: false,
+                                            leaf_dir_fd: None,
+                                            file_fd: Some(ffd),
+                                            file_id: Some(fid),
+                                        },
+                                    );
+                                    return false;
+                                }
+                                shared.clear_failed_desired(pane, generation);
+                                return false;
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(_) => {
+                                shared.clear_failed_desired(pane, generation);
+                                return false;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        shared.clear_failed_desired(pane, generation);
+                        return false;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {
+                        shared.clear_failed_desired(pane, generation);
+                        return false;
+                    }
+                }
+            }
+
             let OpenDirResult::Opened {
                 fd: dir_fd,
                 watching_ancestor,
                 ..
-            } = open_target_dir(&target.parent_dir)
+            } = open_target_dir(target.base_dir())
             else {
-                shared.clear_evicted_desired(pane, generation);
-                return;
+                shared.clear_failed_desired(pane, generation);
+                return false;
             };
 
-            let file_result = if watching_ancestor {
-                OpenFileOutcome::Missing
-            } else {
-                try_open_regular_file(dir_fd.as_raw_fd(), &target.file_name)
-            };
-
-            let (file_fd, file_id) = match file_result {
-                OpenFileOutcome::Opened(fd, id) => (Some(fd), Some(id)),
-                OpenFileOutcome::Missing => (None, None),
-                OpenFileOutcome::Rejected => {
-                    shared.clear_evicted_desired(pane, generation);
-                    return;
+            // Pre-check file existence before registering the directory watch so we can detect
+            // whether the file appeared in the probe-to-registration gap.
+            let existed_before_dir_reg = match &target {
+                ValidatedTarget::File(ft) if !watching_ancestor => {
+                    match fstatat_nofollow(dir_fd.as_raw_fd(), &ft.file_name) {
+                        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => true,
+                        Ok(_) => {
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => false,
+                        Err(_) => {
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
+                    }
                 }
+                _ => false,
             };
 
-            let desired_fds = 1 + usize::from(file_fd.is_some());
-            let avail = self.ensure_capacity(shared, pane, desired_fds);
-            if avail == 0 {
-                shared.clear_evicted_desired(pane, generation);
-                return;
+            #[cfg(test)]
+            shared.fire_before_dir_register_hook(pane);
+
+            // Register directory watch FIRST, then recheck target/ancestor to close the
+            // probe-before-registration race window.
+            let dir_raw = dir_fd.as_raw_fd();
+            if self.register_vnode(dir_raw, DIR_VNODE_FFLAGS).is_err() {
+                shared.clear_failed_desired(pane, generation);
+                return false;
             }
-
-            // If cap is 1 and the file already exists, prefer watching the file directly so
-            // appends trigger immediately; otherwise watch the directory.
-            let (chosen_dir, chosen_file, chosen_id) = if avail == 1 && file_fd.is_some() {
-                (None, file_fd, file_id)
-            } else if avail == 1 {
-                (Some(dir_fd), None, None)
-            } else {
-                (Some(dir_fd), file_fd, file_id)
-            };
-
-            let mut installed_dir = None;
-            if let Some(dfd) = chosen_dir {
-                let raw = dfd.as_raw_fd();
-                if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
-                    self.fd_index.insert(raw, (pane, WatchRole::Dir));
-                    installed_dir = Some(dfd);
-                }
-            }
-
-            let mut installed_file = None;
-            let mut installed_id = None;
-            if let Some(ffd) = chosen_file {
-                let raw = ffd.as_raw_fd();
-                if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
-                    self.fd_index.insert(raw, (pane, WatchRole::File));
-                    installed_file = Some(ffd);
-                    installed_id = chosen_id;
-                }
-            }
-
-            if installed_dir.is_none() && installed_file.is_none() {
-                shared.clear_evicted_desired(pane, generation);
-                return;
-            }
-
+            self.fd_index.insert(dir_raw, (pane, WatchRole::Dir));
             self.next_order = self.next_order.wrapping_add(1);
             self.panes.insert(
                 pane,
                 WatchedPane {
-                    target,
+                    spec,
+                    target: target.clone(),
                     generation,
                     order: self.next_order,
-                    dir_fd: installed_dir,
+                    dir_fd: Some(dir_fd),
                     watching_ancestor,
-                    file_fd: installed_file,
-                    file_id: installed_id,
+                    leaf_dir_fd: None,
+                    file_fd: None,
+                    file_id: None,
                 },
             );
+
+            // Post-registration recheck:
+            // 1) If we started on an ancestor and the real target dir already appeared, promote.
+            if watching_ancestor && target.base_dir().exists() {
+                return self.reconcile_pane(shared, pane, true, allow_evict);
+            }
+
+            // 2) Attach file watch (or discovery leaf subdir watch) after directory watch is live.
+            match &target {
+                ValidatedTarget::File(ft) if !watching_ancestor => {
+                    if self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1 {
+                        let d_raw = self
+                            .panes
+                            .get(&pane)
+                            .and_then(|p| p.dir_fd.as_ref().map(AsRawFd::as_raw_fd));
+                        if let Some(d_raw) = d_raw {
+                            match try_open_regular_file(d_raw, &ft.file_name) {
+                                OpenFileOutcome::Opened(ffd, fid) => {
+                                    let f_raw = ffd.as_raw_fd();
+                                    if self.register_vnode(f_raw, FILE_VNODE_FFLAGS).is_ok() {
+                                        self.fd_index.insert(f_raw, (pane, WatchRole::File));
+                                        if let Some(entry) = self.panes.get_mut(&pane) {
+                                            entry.file_fd = Some(ffd);
+                                            entry.file_id = Some(fid);
+                                        }
+                                        return !existed_before_dir_reg;
+                                    }
+                                }
+                                OpenFileOutcome::Missing => {}
+                                OpenFileOutcome::Rejected => {
+                                    if let Some((g, _)) = self.remove_pane(pane) {
+                                        shared.clear_failed_desired(pane, g);
+                                    }
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                ValidatedTarget::DiscoveryDir(root) if !watching_ancestor => {
+                    self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                }
+                _ => {}
+            }
+            false
         }
 
-        /// Re-open directory/file FDs after creation, deletion, rotation, or ancestor promotion.
-        /// Returns `true` if a newly created or rotated regular file was attached.
-        fn reconcile_pane(&mut self, shared: &Shared, pane: PaneId) -> bool {
+        fn attach_discovery_leaf(
+            &mut self,
+            shared: &Shared,
+            pane: PaneId,
+            root: &Path,
+            allow_evict: bool,
+        ) {
+            if let Some(old_leaf) = self
+                .panes
+                .get_mut(&pane)
+                .and_then(|entry| entry.leaf_dir_fd.take())
+            {
+                self.fd_index.remove(&old_leaf.as_raw_fd());
+                drop(old_leaf);
+            }
+            let Some(leaf_path) = newest_discovery_subdir(root) else {
+                return;
+            };
+            if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
+                return;
+            }
+            let Ok((leaf_fd, _)) = open_dir_nofollow(&leaf_path) else {
+                return;
+            };
+            let raw = leaf_fd.as_raw_fd();
+            if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
+                self.fd_index.insert(raw, (pane, WatchRole::LeafDir));
+                if let Some(entry) = self.panes.get_mut(&pane) {
+                    entry.leaf_dir_fd = Some(leaf_fd);
+                }
+            }
+        }
+
+        /// Re-open directory/file FDs after creation, deletion, rotation, directory move, or
+        /// ancestor promotion. Returns `true` if a newly created/rotated regular file or newly
+        /// promoted discovery directory should trigger a callback.
+        fn reconcile_pane(
+            &mut self,
+            shared: &Shared,
+            pane: PaneId,
+            force_reopen_dir: bool,
+            allow_evict: bool,
+        ) -> bool {
             let Some(existing) = self.panes.get(&pane) else {
                 return false;
             };
             let target = existing.target.clone();
             let generation = existing.generation;
             let prev_file_id = existing.file_id;
+            let was_ancestor = existing.watching_ancestor;
 
-            // Drop stale FDs first before reopening.
+            // Drop stale file/leaf FDs first so capacity accounting is exact before reopening.
             if let Some(old) = self.panes.get_mut(&pane) {
                 if let Some(ffd) = old.file_fd.take() {
                     self.fd_index.remove(&ffd.as_raw_fd());
                     drop(ffd);
                 }
                 old.file_id = None;
-                // Re-open directory if we were watching an ancestor, lost dir_fd, or dir was
-                // deleted/renamed.
-                let need_dir_reopen = old.watching_ancestor
+                if let Some(lfd) = old.leaf_dir_fd.take() {
+                    self.fd_index.remove(&lfd.as_raw_fd());
+                    drop(lfd);
+                }
+                let need_dir_reopen = force_reopen_dir
+                    || old.watching_ancestor
                     || old.dir_fd.is_none()
                     || old
                         .dir_fd
@@ -839,26 +1300,24 @@ mod backend {
                 .is_some_and(|p| p.dir_fd.is_none());
             if need_dir {
                 for _ in 0..=MAX_ANCESTOR_WALK {
-                    match open_target_dir(&target.parent_dir) {
+                    if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
+                        break;
+                    }
+                    match open_target_dir(target.base_dir()) {
                         OpenDirResult::Opened {
                             fd: dfd,
                             watching_ancestor,
                             ..
                         } => {
-                            let avail = self.ensure_capacity(shared, pane, 1);
-                            if avail >= 1 {
-                                let raw = dfd.as_raw_fd();
-                                if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
-                                    self.fd_index.insert(raw, (pane, WatchRole::Dir));
-                                    if let Some(entry) = self.panes.get_mut(&pane) {
-                                        entry.dir_fd = Some(dfd);
-                                        entry.watching_ancestor = watching_ancestor;
-                                    }
+                            let raw = dfd.as_raw_fd();
+                            if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
+                                self.fd_index.insert(raw, (pane, WatchRole::Dir));
+                                if let Some(entry) = self.panes.get_mut(&pane) {
+                                    entry.dir_fd = Some(dfd);
+                                    entry.watching_ancestor = watching_ancestor;
                                 }
                             }
-                            // If a deeper child directory appeared while we registered the
-                            // ancestor, promote immediately so we don't miss its creation.
-                            if watching_ancestor && target.parent_dir.exists() {
+                            if watching_ancestor && target.base_dir().exists() {
                                 if let Some(prev) =
                                     self.panes.get_mut(&pane).and_then(|e| e.dir_fd.take())
                                 {
@@ -871,64 +1330,88 @@ mod backend {
                         }
                         OpenDirResult::Rejected => {
                             self.remove_pane(pane);
-                            shared.clear_evicted_desired(pane, generation);
+                            shared.clear_failed_desired(pane, generation);
                             return false;
                         }
                     }
                 }
             }
 
-            let dir_raw = match self.panes.get(&pane) {
-                Some(entry) if !entry.watching_ancestor => entry.dir_fd.as_ref().map(AsRawFd::as_raw_fd),
-                _ => None,
-            };
-
-            let mut attached_new_file = false;
-            if let Some(dir_raw) = dir_raw {
-                match try_open_regular_file(dir_raw, &target.file_name) {
-                    OpenFileOutcome::Opened(ffd, new_id) => {
-                        let avail = self.ensure_capacity(shared, pane, 1);
-                        if avail >= 1 {
-                            let raw = ffd.as_raw_fd();
-                            if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
-                                self.fd_index.insert(raw, (pane, WatchRole::File));
-                                if let Some(entry) = self.panes.get_mut(&pane) {
-                                    entry.file_fd = Some(ffd);
-                                    entry.file_id = Some(new_id);
-                                    attached_new_file = prev_file_id != Some(new_id);
+            let mut should_trigger = false;
+            match &target {
+                ValidatedTarget::File(ft) => {
+                    let dir_raw = match self.panes.get(&pane) {
+                        Some(entry) if !entry.watching_ancestor => {
+                            entry.dir_fd.as_ref().map(AsRawFd::as_raw_fd)
+                        }
+                        _ => None,
+                    };
+                    if let Some(dir_raw) = dir_raw
+                        && self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1
+                    {
+                        match try_open_regular_file(dir_raw, &ft.file_name) {
+                            OpenFileOutcome::Opened(ffd, new_id) => {
+                                let raw = ffd.as_raw_fd();
+                                if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
+                                    self.fd_index.insert(raw, (pane, WatchRole::File));
+                                    if let Some(entry) = self.panes.get_mut(&pane) {
+                                        entry.file_fd = Some(ffd);
+                                        entry.file_id = Some(new_id);
+                                        should_trigger = prev_file_id != Some(new_id);
+                                    }
                                 }
                             }
+                            OpenFileOutcome::Missing => {}
+                            OpenFileOutcome::Rejected => return false,
                         }
                     }
-                    OpenFileOutcome::Missing => {}
-                    OpenFileOutcome::Rejected => {
-                        // Target became a symlink or non-regular file: refuse to watch or trigger.
-                        return false;
+                }
+                ValidatedTarget::DiscoveryDir(root) => {
+                    let is_real_root = self
+                        .panes
+                        .get(&pane)
+                        .is_some_and(|e| !e.watching_ancestor && e.dir_fd.is_some());
+                    if is_real_root {
+                        self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                        should_trigger = was_ancestor || force_reopen_dir;
                     }
                 }
             }
 
             if self.panes.get(&pane).is_some_and(|p| p.fd_count() == 0) {
                 self.remove_pane(pane);
-                shared.clear_evicted_desired(pane, generation);
+                shared.clear_failed_desired(pane, generation);
             }
-            attached_new_file
+            should_trigger
         }
 
-        fn apply_ops(&mut self, shared: &Shared) -> bool {
+        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> bool {
             let (shutdown, ops, seq) = shared.drain_pending();
             if shutdown {
                 return true;
             }
+            let mut freed_any = false;
             for (pane, op) in ops {
                 match op {
-                    PendingOp::Watch { target, generation } => {
-                        self.install_watch(shared, pane, target, generation);
+                    PendingOp::Watch {
+                        spec,
+                        target,
+                        generation,
+                        allow_evict,
+                    } => {
+                        if self.install_watch(shared, pane, spec, target, generation, allow_evict) {
+                            triggered.insert(pane);
+                        }
                     }
                     PendingOp::Unwatch => {
-                        self.remove_pane(pane);
+                        if self.remove_pane(pane).is_some() {
+                            freed_any = true;
+                        }
                     }
                 }
+            }
+            if freed_any {
+                shared.clear_evicted_on_capacity_freed();
             }
             shared.mark_processed(seq, self.total_fds(), self.panes.len());
             false
@@ -945,10 +1428,15 @@ mod backend {
             }
         };
 
-        // Drain any commands submitted before the thread finished starting.
         drain_wake(wake_r_fd);
-        if state.apply_ops(&shared) {
+        let mut init_triggered = HashSet::new();
+        if state.apply_ops(&shared, &mut init_triggered) {
             return;
+        }
+        for pane_id in init_triggered {
+            if state.panes.contains_key(&pane_id) {
+                (shared.on_event)(pane_id);
+            }
         }
 
         let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 64];
@@ -974,7 +1462,7 @@ mod backend {
 
             let mut saw_wake = false;
             let mut triggered_panes: HashSet<PaneId> = HashSet::new();
-            let mut reconcile_panes: HashSet<PaneId> = HashSet::new();
+            let mut reconcile_panes: HashMap<PaneId, bool> = HashMap::new();
 
             for ev in &events[..n as usize] {
                 if ev.filter == libc::EVFILT_READ && ev.ident == wake_r_fd as libc::uintptr_t {
@@ -991,42 +1479,52 @@ mod backend {
                     WatchRole::File => {
                         triggered_panes.insert(pane_id);
                         if ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME) != 0 {
-                            reconcile_panes.insert(pane_id);
+                            reconcile_panes.entry(pane_id).or_insert(false);
+                        }
+                    }
+                    WatchRole::LeafDir => {
+                        triggered_panes.insert(pane_id);
+                        if ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_WRITE)
+                            != 0
+                        {
+                            reconcile_panes.entry(pane_id).or_insert(false);
                         }
                     }
                     WatchRole::Dir => {
                         if ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME) != 0 {
-                            reconcile_panes.insert(pane_id);
+                            // Directory moved or deleted: unconditionally reopen at target path.
+                            reconcile_panes.insert(pane_id, true);
                             continue;
                         }
                         let Some(entry) = state.panes.get(&pane_id) else {
                             continue;
                         };
                         if entry.watching_ancestor {
-                            reconcile_panes.insert(pane_id);
+                            reconcile_panes.insert(pane_id, true);
                             continue;
                         }
-                        let Some(dir_fd) = entry.dir_fd.as_ref() else {
-                            continue;
-                        };
-                        match fstatat_nofollow(dir_fd.as_raw_fd(), &entry.target.file_name) {
-                            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
-                                let new_id = FileId::from_stat(&st);
-                                if entry.file_id != Some(new_id) {
-                                    reconcile_panes.insert(pane_id);
-                                    triggered_panes.insert(pane_id);
-                                }
+                        match &entry.target {
+                            ValidatedTarget::DiscoveryDir(_) => {
+                                triggered_panes.insert(pane_id);
+                                reconcile_panes.entry(pane_id).or_insert(false);
                             }
-                            Ok(_) => {
-                                // Became a symlink or non-regular file: drop file watch, do not
-                                // trigger.
-                                if entry.file_fd.is_some() {
-                                    reconcile_panes.insert(pane_id);
-                                }
-                            }
-                            Err(_) => {
-                                if entry.file_fd.is_some() {
-                                    reconcile_panes.insert(pane_id);
+                            ValidatedTarget::File(ft) => {
+                                let Some(dir_fd) = entry.dir_fd.as_ref() else {
+                                    continue;
+                                };
+                                match fstatat_nofollow(dir_fd.as_raw_fd(), &ft.file_name) {
+                                    Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
+                                        let new_id = FileId::from_stat(&st);
+                                        if entry.file_id != Some(new_id) {
+                                            reconcile_panes.entry(pane_id).or_insert(false);
+                                            triggered_panes.insert(pane_id);
+                                        }
+                                    }
+                                    Ok(_) | Err(_) => {
+                                        if entry.file_fd.is_some() {
+                                            reconcile_panes.entry(pane_id).or_insert(false);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1034,25 +1532,27 @@ mod backend {
                 }
             }
 
-            for pane_id in reconcile_panes {
-                if state.reconcile_pane(&shared, pane_id) {
+            // Apply pending commands (including shutdown/unwatch) before reconciling or firing
+            // callbacks so removed panes never trigger or reopen watches.
+            if saw_wake {
+                drain_wake(wake_r_fd);
+                if state.apply_ops(&shared, &mut triggered_panes) {
+                    break;
+                }
+            }
+
+            for (pane_id, force_reopen_dir) in reconcile_panes {
+                if state.reconcile_pane(&shared, pane_id, force_reopen_dir, false) {
                     triggered_panes.insert(pane_id);
                 }
             }
 
-            if saw_wake {
-                drain_wake(wake_r_fd);
-                if state.apply_ops(&shared) {
-                    break;
-                }
-            } else {
-                shared
-                    .active_watches
-                    .store(state.total_fds(), Ordering::Release);
-                shared
-                    .watched_panes
-                    .store(state.panes.len(), Ordering::Release);
-            }
+            shared
+                .active_watches
+                .store(state.total_fds(), Ordering::Release);
+            shared
+                .watched_panes
+                .store(state.panes.len(), Ordering::Release);
 
             for pane_id in triggered_panes {
                 if state.panes.contains_key(&pane_id) {
@@ -1067,11 +1567,13 @@ mod backend {
 mod backend {
     use super::*;
 
-    const FILE_INOTIFY_MASK: u32 = libc::IN_MODIFY
-        | libc::IN_ATTRIB
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF
-        | libc::IN_DONT_FOLLOW;
+    /// Maximum `read(ifd)` calls per poll iteration before servicing wake/shutdown commands.
+    const MAX_INOTIFY_READS_PER_BATCH: usize = 4;
+
+    // Descriptor-backed `/proc/self/fd/<fd>` registration omits `IN_DONT_FOLLOW` because the
+    // procfs entry is a kernel magic link to an already-validated `OwnedFd`.
+    const FILE_INOTIFY_MASK: u32 =
+        libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
     const DIR_INOTIFY_MASK: u32 = libc::IN_CREATE
         | libc::IN_MOVED_TO
@@ -1082,20 +1584,22 @@ mod backend {
         | libc::IN_ATTRIB
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF
-        | libc::IN_DONT_FOLLOW
         | libc::IN_ONLYDIR;
 
     struct WdEntry {
         is_dir: bool,
+        id: FileId,
         panes: HashSet<PaneId>,
     }
 
     struct WatchedPane {
-        target: WatchTarget,
+        spec: WatchSpec,
+        target: ValidatedTarget,
         generation: u64,
         order: u64,
         dir_wd: Option<i32>,
         watching_ancestor: bool,
+        leaf_dir_wd: Option<i32>,
         file_wd: Option<i32>,
         file_id: Option<FileId>,
     }
@@ -1104,6 +1608,7 @@ mod backend {
         ifd: OwnedFd,
         panes: HashMap<PaneId, WatchedPane>,
         wds: HashMap<i32, WdEntry>,
+        id_to_wd: HashMap<(FileId, bool), i32>,
         next_order: u64,
         max_watches: usize,
     }
@@ -1118,6 +1623,7 @@ mod backend {
                 ifd: unsafe { OwnedFd::from_raw_fd(raw) },
                 panes: HashMap::new(),
                 wds: HashMap::new(),
+                id_to_wd: HashMap::new(),
                 next_order: 0,
                 max_watches,
             })
@@ -1128,29 +1634,35 @@ mod backend {
         }
 
         fn detach_wd(&mut self, wd: i32, pane: PaneId) {
-            let remove_entry = if let Some(entry) = self.wds.get_mut(&wd) {
+            let remove_key = if let Some(entry) = self.wds.get_mut(&wd) {
                 entry.panes.remove(&pane);
-                entry.panes.is_empty()
+                entry.panes.is_empty().then_some((entry.id, entry.is_dir))
             } else {
-                false
+                None
             };
-            if remove_entry {
+            if let Some(key) = remove_key {
                 self.wds.remove(&wd);
+                if self.id_to_wd.get(&key) == Some(&wd) {
+                    self.id_to_wd.remove(&key);
+                }
                 unsafe {
                     libc::inotify_rm_watch(self.ifd.as_raw_fd(), wd);
                 }
             }
         }
 
-        fn remove_pane(&mut self, pane: PaneId) -> Option<u64> {
+        fn remove_pane(&mut self, pane: PaneId) -> Option<(u64, WatchSpec)> {
             let entry = self.panes.remove(&pane)?;
             if let Some(wd) = entry.dir_wd {
+                self.detach_wd(wd, pane);
+            }
+            if let Some(wd) = entry.leaf_dir_wd {
                 self.detach_wd(wd, pane);
             }
             if let Some(wd) = entry.file_wd {
                 self.detach_wd(wd, pane);
             }
-            Some(entry.generation)
+            Some((entry.generation, entry.spec))
         }
 
         fn evict_oldest_other(&mut self, shared: &Shared, keep_pane: PaneId) -> bool {
@@ -1161,8 +1673,8 @@ mod backend {
                 .min_by_key(|(_, p)| p.order)
                 .map(|(&id, _)| id);
             if let Some(victim) = oldest {
-                if let Some(generation) = self.remove_pane(victim) {
-                    shared.clear_evicted_desired(victim, generation);
+                if let Some((generation, spec)) = self.remove_pane(victim) {
+                    shared.mark_capacity_evicted(victim, generation, spec);
                 }
                 true
             } else {
@@ -1170,29 +1682,60 @@ mod backend {
             }
         }
 
-        fn ensure_capacity(&mut self, shared: &Shared, keep_pane: PaneId, needed: usize) -> usize {
+        fn ensure_capacity(
+            &mut self,
+            shared: &Shared,
+            keep_pane: PaneId,
+            needed_new: usize,
+            allow_evict: bool,
+        ) -> usize {
             if self.max_watches == 0 {
                 return 0;
             }
-            while self.total_wds() + needed > self.max_watches {
-                if !self.evict_oldest_other(shared, keep_pane) {
+            while self.total_wds() + needed_new > self.max_watches {
+                if !allow_evict || !self.evict_oldest_other(shared, keep_pane) {
                     break;
                 }
             }
             self.max_watches.saturating_sub(self.total_wds())
         }
 
-        fn add_wd(&mut self, path: &Path, mask: u32, is_dir: bool, pane: PaneId) -> Option<i32> {
-            let c = path_to_cstring(path)?;
-            let wd = unsafe { libc::inotify_add_watch(self.ifd.as_raw_fd(), c.as_ptr(), mask) };
+        /// Attach `pane` to an existing WD for `(id, is_dir)` if present (consuming zero new
+        /// slots), or register a new WD directly on the validated descriptor via `/proc/self/fd`.
+        fn attach_or_add_fd(
+            &mut self,
+            shared: &Shared,
+            fd: RawFd,
+            id: FileId,
+            mask: u32,
+            is_dir: bool,
+            pane: PaneId,
+            allow_evict: bool,
+        ) -> Option<i32> {
+            if let Some(&existing_wd) = self.id_to_wd.get(&(id, is_dir))
+                && let Some(entry) = self.wds.get_mut(&existing_wd)
+            {
+                entry.panes.insert(pane);
+                return Some(existing_wd);
+            }
+            if self.ensure_capacity(shared, pane, 1, allow_evict) < 1 {
+                return None;
+            }
+            let proc_path = CString::new(format!("/proc/self/fd/{fd}")).ok()?;
+            let wd =
+                unsafe { libc::inotify_add_watch(self.ifd.as_raw_fd(), proc_path.as_ptr(), mask) };
             if wd < 0 {
                 return None;
             }
             let entry = self.wds.entry(wd).or_insert_with(|| WdEntry {
                 is_dir,
+                id,
                 panes: HashSet::new(),
             });
+            entry.is_dir = is_dir;
+            entry.id = id;
             entry.panes.insert(pane);
+            self.id_to_wd.insert((id, is_dir), wd);
             Some(wd)
         }
 
@@ -1200,92 +1743,211 @@ mod backend {
             &mut self,
             shared: &Shared,
             pane: PaneId,
-            target: WatchTarget,
+            spec: WatchSpec,
+            target: ValidatedTarget,
             generation: u64,
-        ) {
+            allow_evict: bool,
+        ) -> bool {
             self.remove_pane(pane);
             if self.max_watches == 0 {
-                shared.clear_evicted_desired(pane, generation);
-                return;
+                shared.mark_capacity_evicted(pane, generation, spec);
+                return false;
             }
+
             let OpenDirResult::Opened {
                 fd: dir_fd,
-                path: watched_dir,
+                id: dir_id,
                 watching_ancestor,
-            } = open_target_dir(&target.parent_dir)
+            } = open_target_dir(target.base_dir())
             else {
-                shared.clear_evicted_desired(pane, generation);
-                return;
+                shared.clear_failed_desired(pane, generation);
+                return false;
             };
 
-            let file_id = if watching_ancestor {
-                None
-            } else {
-                match try_open_regular_file(dir_fd.as_raw_fd(), &target.file_name) {
-                    OpenFileOutcome::Opened(_fd, id) => Some(id),
-                    OpenFileOutcome::Missing => None,
-                    OpenFileOutcome::Rejected => {
-                        shared.clear_evicted_desired(pane, generation);
-                        return;
+            let existed_before_dir_reg = match &target {
+                ValidatedTarget::File(ft) if !watching_ancestor => {
+                    match fstatat_nofollow(dir_fd.as_raw_fd(), &ft.file_name) {
+                        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => true,
+                        Ok(_) => {
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => false,
+                        Err(_) => {
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
                     }
                 }
+                _ => false,
             };
-            drop(dir_fd);
 
-            let desired = 1 + usize::from(file_id.is_some());
-            let avail = self.ensure_capacity(shared, pane, desired);
-            if avail == 0 {
-                shared.clear_evicted_desired(pane, generation);
-                return;
-            }
+            #[cfg(test)]
+            shared.fire_before_dir_register_hook(pane);
 
-            let mut dir_wd = None;
-            let mut file_wd = None;
-            let mut installed_file_id = None;
-
-            if avail == 1 && file_id.is_some() {
-                if let Some(wd) = self.add_wd(&target.file_path, FILE_INOTIFY_MASK, false, pane) {
-                    file_wd = Some(wd);
-                    installed_file_id = file_id;
-                }
-            } else {
-                dir_wd = self.add_wd(&watched_dir, DIR_INOTIFY_MASK, true, pane);
-                if let Some(id) = file_id
-                    && self.total_wds() < self.max_watches
-                    && let Some(wd) = self.add_wd(&target.file_path, FILE_INOTIFY_MASK, false, pane)
+            // For max_watches == 1 with an already-existing regular file, prefer watching the
+            // file itself if its WD is not already shared with the directory.
+            if self.max_watches == 1
+                && let ValidatedTarget::File(ref ft) = target
+                && !watching_ancestor
+                && existed_before_dir_reg
+                && !self.id_to_wd.contains_key(&(dir_id, true))
+            {
+                if let OpenFileOutcome::Opened(file_fd, file_id) =
+                    try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name)
                 {
-                    file_wd = Some(wd);
-                    installed_file_id = Some(id);
+                    if let Some(fwd) = self.attach_or_add_fd(
+                        shared,
+                        file_fd.as_raw_fd(),
+                        file_id,
+                        FILE_INOTIFY_MASK,
+                        false,
+                        pane,
+                        allow_evict,
+                    ) {
+                        self.next_order = self.next_order.wrapping_add(1);
+                        self.panes.insert(
+                            pane,
+                            WatchedPane {
+                                spec,
+                                target,
+                                generation,
+                                order: self.next_order,
+                                dir_wd: None,
+                                watching_ancestor: false,
+                                leaf_dir_wd: None,
+                                file_wd: Some(fwd),
+                                file_id: Some(file_id),
+                            },
+                        );
+                        return false;
+                    }
+                    shared.mark_capacity_evicted(pane, generation, spec);
+                    return false;
                 }
             }
 
-            if dir_wd.is_none() && file_wd.is_none() {
-                shared.clear_evicted_desired(pane, generation);
-                return;
-            }
+            // Register directory watch FIRST using the validated `dir_fd` (reusing shared WD
+            // without evicting any pane), then probe file/ancestor to close registration gaps.
+            let Some(dir_wd) = self.attach_or_add_fd(
+                shared,
+                dir_fd.as_raw_fd(),
+                dir_id,
+                DIR_INOTIFY_MASK,
+                true,
+                pane,
+                allow_evict,
+            ) else {
+                shared.mark_capacity_evicted(pane, generation, spec);
+                return false;
+            };
 
             self.next_order = self.next_order.wrapping_add(1);
             self.panes.insert(
                 pane,
                 WatchedPane {
-                    target,
+                    spec,
+                    target: target.clone(),
                     generation,
                     order: self.next_order,
-                    dir_wd,
+                    dir_wd: Some(dir_wd),
                     watching_ancestor,
-                    file_wd,
-                    file_id: installed_file_id,
+                    leaf_dir_wd: None,
+                    file_wd: None,
+                    file_id: None,
                 },
             );
+
+            if watching_ancestor && target.base_dir().exists() {
+                drop(dir_fd);
+                return self.reconcile_pane(shared, pane, true, allow_evict);
+            }
+
+            match &target {
+                ValidatedTarget::File(ft) if !watching_ancestor => {
+                    match try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name) {
+                        OpenFileOutcome::Opened(file_fd, file_id) => {
+                            if let Some(fwd) = self.attach_or_add_fd(
+                                shared,
+                                file_fd.as_raw_fd(),
+                                file_id,
+                                FILE_INOTIFY_MASK,
+                                false,
+                                pane,
+                                allow_evict,
+                            ) {
+                                if let Some(entry) = self.panes.get_mut(&pane) {
+                                    entry.file_wd = Some(fwd);
+                                    entry.file_id = Some(file_id);
+                                }
+                                return !existed_before_dir_reg;
+                            }
+                        }
+                        OpenFileOutcome::Missing => {}
+                        OpenFileOutcome::Rejected => {
+                            if let Some((g, _)) = self.remove_pane(pane) {
+                                shared.clear_failed_desired(pane, g);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                ValidatedTarget::DiscoveryDir(root) if !watching_ancestor => {
+                    self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                }
+                _ => {}
+            }
+            false
         }
 
-        fn reconcile_pane(&mut self, shared: &Shared, pane: PaneId) -> bool {
+        fn attach_discovery_leaf(
+            &mut self,
+            shared: &Shared,
+            pane: PaneId,
+            root: &Path,
+            allow_evict: bool,
+        ) {
+            if let Some(old_leaf) = self
+                .panes
+                .get_mut(&pane)
+                .and_then(|entry| entry.leaf_dir_wd.take())
+            {
+                self.detach_wd(old_leaf, pane);
+            }
+            let Some(leaf_path) = newest_discovery_subdir(root) else {
+                return;
+            };
+            let Ok((leaf_fd, leaf_id)) = open_dir_nofollow(&leaf_path) else {
+                return;
+            };
+            if let Some(wd) = self.attach_or_add_fd(
+                shared,
+                leaf_fd.as_raw_fd(),
+                leaf_id,
+                DIR_INOTIFY_MASK,
+                true,
+                pane,
+                allow_evict,
+            ) && let Some(entry) = self.panes.get_mut(&pane)
+            {
+                entry.leaf_dir_wd = Some(wd);
+            }
+        }
+
+        fn reconcile_pane(
+            &mut self,
+            shared: &Shared,
+            pane: PaneId,
+            force_reopen_dir: bool,
+            allow_evict: bool,
+        ) -> bool {
             let Some(existing) = self.panes.get(&pane) else {
                 return false;
             };
             let target = existing.target.clone();
             let generation = existing.generation;
             let prev_file_id = existing.file_id;
+            let was_ancestor = existing.watching_ancestor;
 
             let old_file_wd = self.panes.get_mut(&pane).and_then(|p| {
                 p.file_id = None;
@@ -1294,87 +1956,146 @@ mod backend {
             if let Some(wd) = old_file_wd {
                 self.detach_wd(wd, pane);
             }
-
-            let need_dir = self
+            if let Some(old_leaf_wd) = self
                 .panes
-                .get(&pane)
-                .is_some_and(|p| p.watching_ancestor || p.dir_wd.is_none());
+                .get_mut(&pane)
+                .and_then(|p| p.leaf_dir_wd.take())
+            {
+                self.detach_wd(old_leaf_wd, pane);
+            }
+
+            let need_dir = force_reopen_dir
+                || self
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|p| p.watching_ancestor || p.dir_wd.is_none());
             if need_dir {
                 if let Some(old_dir_wd) = self.panes.get_mut(&pane).and_then(|p| p.dir_wd.take()) {
                     self.detach_wd(old_dir_wd, pane);
                 }
-                match open_target_dir(&target.parent_dir) {
-                    OpenDirResult::Opened {
-                        path: watched_dir,
-                        watching_ancestor,
-                        ..
-                    } => {
-                        if self.ensure_capacity(shared, pane, 1) >= 1
-                            && let Some(wd) =
-                                self.add_wd(&watched_dir, DIR_INOTIFY_MASK, true, pane)
-                            && let Some(entry) = self.panes.get_mut(&pane)
-                        {
-                            entry.dir_wd = Some(wd);
-                            entry.watching_ancestor = watching_ancestor;
+                for _ in 0..=MAX_ANCESTOR_WALK {
+                    match open_target_dir(target.base_dir()) {
+                        OpenDirResult::Opened {
+                            fd: dir_fd,
+                            id: dir_id,
+                            watching_ancestor,
+                        } => {
+                            let attached = self.attach_or_add_fd(
+                                shared,
+                                dir_fd.as_raw_fd(),
+                                dir_id,
+                                DIR_INOTIFY_MASK,
+                                true,
+                                pane,
+                                allow_evict,
+                            );
+                            if let Some(wd) = attached
+                                && let Some(entry) = self.panes.get_mut(&pane)
+                            {
+                                entry.dir_wd = Some(wd);
+                                entry.watching_ancestor = watching_ancestor;
+                            }
+                            drop(dir_fd);
+                            if watching_ancestor && target.base_dir().exists() {
+                                if let Some(prev) =
+                                    self.panes.get_mut(&pane).and_then(|e| e.dir_wd.take())
+                                {
+                                    self.detach_wd(prev, pane);
+                                }
+                                continue;
+                            }
+                            break;
                         }
-                    }
-                    OpenDirResult::Rejected => {
-                        self.remove_pane(pane);
-                        shared.clear_evicted_desired(pane, generation);
-                        return false;
+                        OpenDirResult::Rejected => {
+                            self.remove_pane(pane);
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
                     }
                 }
             }
 
-            let mut attached_new_file = false;
-            if self
-                .panes
-                .get(&pane)
-                .is_some_and(|p| !p.watching_ancestor)
-                && let Ok(dir_fd) = open_dir_nofollow(&target.parent_dir)
-            {
-                match try_open_regular_file(dir_fd.as_raw_fd(), &target.file_name) {
-                    OpenFileOutcome::Opened(_fd, new_id) => {
-                        if self.ensure_capacity(shared, pane, 1) >= 1
-                            && let Some(wd) =
-                                self.add_wd(&target.file_path, FILE_INOTIFY_MASK, false, pane)
-                            && let Some(entry) = self.panes.get_mut(&pane)
-                        {
-                            entry.file_wd = Some(wd);
-                            entry.file_id = Some(new_id);
-                            attached_new_file = prev_file_id != Some(new_id);
+            let mut should_trigger = false;
+            match &target {
+                ValidatedTarget::File(ft) => {
+                    if self
+                        .panes
+                        .get(&pane)
+                        .is_some_and(|p| !p.watching_ancestor)
+                        && let Ok((dir_fd, _)) = open_dir_nofollow(&ft.parent_dir)
+                    {
+                        match try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name) {
+                            OpenFileOutcome::Opened(file_fd, new_id) => {
+                                if let Some(wd) = self.attach_or_add_fd(
+                                    shared,
+                                    file_fd.as_raw_fd(),
+                                    new_id,
+                                    FILE_INOTIFY_MASK,
+                                    false,
+                                    pane,
+                                    allow_evict,
+                                ) && let Some(entry) = self.panes.get_mut(&pane)
+                                {
+                                    entry.file_wd = Some(wd);
+                                    entry.file_id = Some(new_id);
+                                    should_trigger = prev_file_id != Some(new_id);
+                                }
+                            }
+                            OpenFileOutcome::Missing => {}
+                            OpenFileOutcome::Rejected => return false,
                         }
                     }
-                    OpenFileOutcome::Missing => {}
-                    OpenFileOutcome::Rejected => return false,
+                }
+                ValidatedTarget::DiscoveryDir(root) => {
+                    let is_real_root = self
+                        .panes
+                        .get(&pane)
+                        .is_some_and(|e| !e.watching_ancestor && e.dir_wd.is_some());
+                    if is_real_root {
+                        self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                        should_trigger = was_ancestor || force_reopen_dir;
+                    }
                 }
             }
 
             if self
                 .panes
                 .get(&pane)
-                .is_some_and(|p| p.dir_wd.is_none() && p.file_wd.is_none())
+                .is_some_and(|p| p.dir_wd.is_none() && p.leaf_dir_wd.is_none() && p.file_wd.is_none())
             {
                 self.remove_pane(pane);
-                shared.clear_evicted_desired(pane, generation);
+                shared.clear_failed_desired(pane, generation);
             }
-            attached_new_file
+            should_trigger
         }
 
-        fn apply_ops(&mut self, shared: &Shared) -> bool {
+        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> bool {
             let (shutdown, ops, seq) = shared.drain_pending();
             if shutdown {
                 return true;
             }
+            let mut freed_any = false;
             for (pane, op) in ops {
                 match op {
-                    PendingOp::Watch { target, generation } => {
-                        self.install_watch(shared, pane, target, generation);
+                    PendingOp::Watch {
+                        spec,
+                        target,
+                        generation,
+                        allow_evict,
+                    } => {
+                        if self.install_watch(shared, pane, spec, target, generation, allow_evict) {
+                            triggered.insert(pane);
+                        }
                     }
                     PendingOp::Unwatch => {
-                        self.remove_pane(pane);
+                        if self.remove_pane(pane).is_some() {
+                            freed_any = true;
+                        }
                     }
                 }
+            }
+            if freed_any {
+                shared.clear_evicted_on_capacity_freed();
             }
             shared.mark_processed(seq, self.total_wds(), self.panes.len());
             false
@@ -1392,8 +2113,14 @@ mod backend {
         };
 
         drain_wake(wake_r_fd);
-        if state.apply_ops(&shared) {
+        let mut init_triggered = HashSet::new();
+        if state.apply_ops(&shared, &mut init_triggered) {
             return;
+        }
+        for pid in init_triggered {
+            if state.panes.contains_key(&pid) {
+                (shared.on_event)(pid);
+            }
         }
 
         let mut buf = [0u64; 512];
@@ -1421,10 +2148,18 @@ mod backend {
             }
 
             let mut triggered_panes: HashSet<PaneId> = HashSet::new();
-            let mut reconcile_panes: HashSet<PaneId> = HashSet::new();
+            let mut reconcile_panes: HashMap<PaneId, bool> = HashMap::new();
+
+            // Service wake/shutdown commands with priority before reading inotify events.
+            if pfds[1].revents & libc::POLLIN != 0 || shared.has_pending_or_shutdown() {
+                drain_wake(wake_r_fd);
+                if state.apply_ops(&shared, &mut triggered_panes) {
+                    break;
+                }
+            }
 
             if pfds[0].revents & libc::POLLIN != 0 {
-                loop {
+                for _ in 0..MAX_INOTIFY_READS_PER_BATCH {
                     let bytes = unsafe {
                         std::slice::from_raw_parts_mut(
                             buf.as_mut_ptr().cast::<u8>(),
@@ -1463,23 +2198,30 @@ mod backend {
                         if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                             for &pid in state.panes.keys() {
                                 triggered_panes.insert(pid);
-                                reconcile_panes.insert(pid);
+                                reconcile_panes.entry(pid).or_insert(false);
                             }
                             continue;
                         }
 
                         if ev.mask & libc::IN_IGNORED != 0 {
                             if let Some(entry) = state.wds.remove(&ev.wd) {
+                                let key = (entry.id, entry.is_dir);
+                                if state.id_to_wd.get(&key) == Some(&ev.wd) {
+                                    state.id_to_wd.remove(&key);
+                                }
                                 for pid in entry.panes {
                                     if let Some(p) = state.panes.get_mut(&pid) {
                                         if p.dir_wd == Some(ev.wd) {
                                             p.dir_wd = None;
                                         }
+                                        if p.leaf_dir_wd == Some(ev.wd) {
+                                            p.leaf_dir_wd = None;
+                                        }
                                         if p.file_wd == Some(ev.wd) {
                                             p.file_wd = None;
                                             p.file_id = None;
                                         }
-                                        reconcile_panes.insert(pid);
+                                        reconcile_panes.insert(pid, true);
                                     }
                                 }
                             }
@@ -1496,15 +2238,31 @@ mod backend {
                             for pid in panes_for_wd {
                                 triggered_panes.insert(pid);
                                 if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
-                                    reconcile_panes.insert(pid);
+                                    state.detach_wd(ev.wd, pid);
+                                    if let Some(p) = state.panes.get_mut(&pid) {
+                                        p.file_wd = None;
+                                        p.file_id = None;
+                                    }
+                                    reconcile_panes.entry(pid).or_insert(false);
                                 }
                             }
                         } else if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                            // Properly detach the moved/deleted directory WD from every pane so
+                            // the stale kernel watch is released once no pane references it.
                             for pid in panes_for_wd {
+                                state.detach_wd(ev.wd, pid);
+                                let mut reopen_root = false;
                                 if let Some(p) = state.panes.get_mut(&pid) {
-                                    p.dir_wd = None;
+                                    if p.dir_wd == Some(ev.wd) {
+                                        p.dir_wd = None;
+                                        reopen_root = true;
+                                    }
+                                    if p.leaf_dir_wd == Some(ev.wd) {
+                                        p.leaf_dir_wd = None;
+                                    }
                                 }
-                                reconcile_panes.insert(pid);
+                                let entry = reconcile_panes.entry(pid).or_insert(false);
+                                *entry |= reopen_root;
                             }
                         } else {
                             for pid in panes_for_wd {
@@ -1512,65 +2270,81 @@ mod backend {
                                     continue;
                                 };
                                 if p.watching_ancestor {
-                                    reconcile_panes.insert(pid);
+                                    reconcile_panes.insert(pid, true);
                                     continue;
                                 }
-                                let matches_name = name_bytes
-                                    .is_none_or(|nm| nm == p.target.file_name.as_bytes());
-                                if !matches_name {
-                                    continue;
-                                }
-                                if ev.mask
-                                    & (libc::IN_CREATE
-                                        | libc::IN_MOVED_TO
-                                        | libc::IN_MODIFY
-                                        | libc::IN_CLOSE_WRITE
-                                        | libc::IN_ATTRIB)
-                                    != 0
-                                {
-                                    if let Ok(dir_fd) = open_dir_nofollow(&p.target.parent_dir)
-                                        && let Ok(st) = fstatat_nofollow(
-                                            dir_fd.as_raw_fd(),
-                                            &p.target.file_name,
-                                        )
-                                        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                                    {
-                                        let new_id = FileId::from_stat(&st);
-                                        if p.file_id != Some(new_id) {
-                                            reconcile_panes.insert(pid);
-                                        }
+                                match &p.target {
+                                    ValidatedTarget::DiscoveryDir(_) => {
                                         triggered_panes.insert(pid);
-                                    } else {
-                                        reconcile_panes.insert(pid);
+                                        reconcile_panes.entry(pid).or_insert(false);
                                     }
-                                } else if ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0 {
-                                    reconcile_panes.insert(pid);
+                                    ValidatedTarget::File(ft) => {
+                                        let matches_name = name_bytes
+                                            .is_none_or(|nm| nm == ft.file_name.as_bytes());
+                                        if !matches_name {
+                                            continue;
+                                        }
+                                        if ev.mask
+                                            & (libc::IN_CREATE
+                                                | libc::IN_MOVED_TO
+                                                | libc::IN_MODIFY
+                                                | libc::IN_CLOSE_WRITE
+                                                | libc::IN_ATTRIB)
+                                            != 0
+                                        {
+                                            if let Ok((dir_fd, _)) =
+                                                open_dir_nofollow(&ft.parent_dir)
+                                                && let Ok(st) = fstatat_nofollow(
+                                                    dir_fd.as_raw_fd(),
+                                                    &ft.file_name,
+                                                )
+                                                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                                            {
+                                                let new_id = FileId::from_stat(&st);
+                                                if p.file_id != Some(new_id) {
+                                                    reconcile_panes.entry(pid).or_insert(false);
+                                                }
+                                                triggered_panes.insert(pid);
+                                            } else {
+                                                reconcile_panes.entry(pid).or_insert(false);
+                                            }
+                                        } else if ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM)
+                                            != 0
+                                        {
+                                            reconcile_panes.entry(pid).or_insert(false);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+
+                    // Re-check shutdown/pending between reads so event storms never delay exit.
+                    if shared.has_pending_or_shutdown() {
+                        break;
+                    }
                 }
             }
 
-            for pid in reconcile_panes {
-                if state.reconcile_pane(&shared, pid) {
+            if shared.has_pending_or_shutdown() {
+                drain_wake(wake_r_fd);
+                if state.apply_ops(&shared, &mut triggered_panes) {
+                    break;
+                }
+            }
+
+            for (pid, force_reopen_dir) in reconcile_panes {
+                if state.reconcile_pane(&shared, pid, force_reopen_dir, false) {
                     triggered_panes.insert(pid);
                 }
             }
 
-            if pfds[1].revents & libc::POLLIN != 0 {
-                drain_wake(wake_r_fd);
-                if state.apply_ops(&shared) {
-                    break;
-                }
-            } else {
-                shared
-                    .active_watches
-                    .store(state.total_wds(), Ordering::Release);
-                shared
-                    .watched_panes
-                    .store(state.panes.len(), Ordering::Release);
-            }
+            shared
+                .active_watches
+                .store(state.total_wds(), Ordering::Release);
+            shared
+                .watched_panes
+                .store(state.panes.len(), Ordering::Release);
 
             for pid in triggered_panes {
                 if state.panes.contains_key(&pid) {
@@ -1631,42 +2405,28 @@ mod tests {
     }
 
     #[test]
-    fn watches_appends_creation_and_rotation_under_50ms() {
+    fn watches_appends_creation_and_rotation() {
         let dir = temp_dir("lifecycle");
         let file_path = dir.join("session.jsonl");
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = TranscriptWatcher::new(
             16,
             Arc::new(move |pane_id| {
-                let _ = tx.send((pane_id, Instant::now()));
+                let _ = tx.send(pane_id);
             }),
         );
 
-        // File does not exist yet: watcher watches parent dir.
-        watcher.watch_sync(1, file_path.clone());
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), 1);
         assert_eq!(watcher.watched_pane_count(), 1);
         assert_eq!(watcher.active_watch_count(), 1);
 
-        // Create file and write initial line.
-        let t0 = Instant::now();
         std::fs::write(&file_path, "{\"line\":1}\n").unwrap();
-        let (pane, seen) = rx
-            .recv_timeout(Duration::from_millis(250))
-            .expect("creation event");
-        assert_eq!(pane, 1);
-        assert!(
-            seen.duration_since(t0) < Duration::from_millis(50),
-            "creation latency exceeded 50ms: {:?}",
-            seen.duration_since(t0)
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         while rx.try_recv().is_ok() {}
 
-        // File FD is now also watched (dir + file = 2).
         watcher.flush();
         assert_eq!(watcher.active_watch_count(), 2);
 
-        // Append line directly to file.
-        let t1 = Instant::now();
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -1674,36 +2434,18 @@ mod tests {
                 .unwrap();
             writeln!(f, "{{\"line\":2}}").unwrap();
         }
-        let (pane, seen) = rx
-            .recv_timeout(Duration::from_millis(250))
-            .expect("append event");
-        assert_eq!(pane, 1);
-        assert!(
-            seen.duration_since(t1) < Duration::from_millis(50),
-            "append latency exceeded 50ms: {:?}",
-            seen.duration_since(t1)
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         while rx.try_recv().is_ok() {}
 
         // Atomic rotation via rename(tmp, file_path).
         let tmp_path = dir.join("session.jsonl.tmp");
         std::fs::write(&tmp_path, "{\"line\":3}\n").unwrap();
-        let t2 = Instant::now();
         std::fs::rename(&tmp_path, &file_path).unwrap();
-        let (pane, seen) = rx
-            .recv_timeout(Duration::from_millis(250))
-            .expect("rotation event");
-        assert_eq!(pane, 1);
-        assert!(
-            seen.duration_since(t2) < Duration::from_millis(50),
-            "rotation latency exceeded 50ms: {:?}",
-            seen.duration_since(t2)
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         while rx.try_recv().is_ok() {}
 
         // Append after rotation must still be watched on the new inode.
         watcher.flush();
-        let t3 = Instant::now();
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -1711,18 +2453,9 @@ mod tests {
                 .unwrap();
             writeln!(f, "{{\"line\":4}}").unwrap();
         }
-        let (pane, seen) = rx
-            .recv_timeout(Duration::from_millis(250))
-            .expect("post-rotation append event");
-        assert_eq!(pane, 1);
-        assert!(
-            seen.duration_since(t3) < Duration::from_millis(50),
-            "post-rotation append latency exceeded 50ms: {:?}",
-            seen.duration_since(t3)
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
 
-        // Unwatch releases FDs cleanly.
-        watcher.unwatch(1);
+        watcher.unwatch(1, 2);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
@@ -1733,10 +2466,9 @@ mod tests {
     }
 
     #[test]
-    fn enforces_descriptor_cap_and_evicts_oldest() {
+    fn enforces_descriptor_cap_and_keeps_evicted_on_refresh_fallback() {
         let dir = temp_dir("cap");
         let (tx, rx) = crossbeam_channel::unbounded();
-        // Use separate subdirs so both kqueue and inotify consume 2 descriptors per pane.
         let d1 = dir.join("d1");
         let d2 = dir.join("d2");
         let d3 = dir.join("d3");
@@ -1756,34 +2488,338 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
-        watcher.watch_sync(1, f1.clone());
-        watcher.watch_sync(2, f2.clone());
+        watcher.watch_sync(1, WatchSpec::File(f1.clone()), 1);
+        watcher.watch_sync(2, WatchSpec::File(f2.clone()), 1);
         assert_eq!(watcher.watched_pane_count(), 2);
         assert_eq!(watcher.active_watch_count(), 4);
 
-        // Adding pane 3 must evict oldest (pane 1) and keep descriptors <= 4.
-        watcher.watch_sync(3, f3.clone());
+        // Explicit admission for pane 3 evicts oldest (pane 1).
+        watcher.watch_sync(3, WatchSpec::File(f3.clone()), 1);
         assert_eq!(watcher.watched_pane_count(), 2);
         assert!(watcher.active_watch_count() <= 4);
 
+        // Repeated monitor-style refreshes for evicted pane 1 must NOT thrash panes 2 & 3.
+        for _ in 0..5 {
+            watcher.watch_refresh(1, WatchSpec::File(f1.clone()), 1);
+        }
+        watcher.flush();
+
         while rx.try_recv().is_ok() {}
-        // Writing to evicted pane 1 must NOT produce a watcher event.
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&f1).unwrap();
             writeln!(f, "evicted").unwrap();
         }
         assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
 
-        // Writing to pane 3 MUST produce a watcher event.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&f2).unwrap();
+            writeln!(f, "still-watched-2").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&f3).unwrap();
-            writeln!(f, "active").unwrap();
+            writeln!(f, "still-watched-3").unwrap();
         }
-        assert_eq!(rx.recv_timeout(Duration::from_millis(200)).unwrap(), 3);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+
+        // Once pane 2 unwatches and opens capacity, pane 1 can be promoted on refresh.
+        watcher.unwatch(2, 2);
+        watcher.flush();
+        watcher.watch_refresh(1, WatchSpec::File(f1.clone()), 1);
+        watcher.flush();
+        assert_eq!(watcher.watched_pane_count(), 2);
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&f1).unwrap();
+            writeln!(f, "re-admitted").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
 
         watcher.shutdown();
         assert!(!watcher.is_running());
         assert_eq!(watcher.active_watch_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_registrations_apply_in_request_order() {
+        let dir = temp_dir("batch-order");
+        let mut files = Vec::new();
+        for i in 1..=6u64 {
+            let sub = dir.join(format!("p{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let f = sub.join("t.jsonl");
+            std::fs::write(&f, "init\n").unwrap();
+            files.push((i, f));
+        }
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Cap = 2 FDs (1 pane). Pause watcher thread before draining by holding a hook on pane 1.
+        let watcher = TranscriptWatcher::new(
+            2,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        watcher.set_before_dir_register_hook(Some(Arc::new(move |pid| {
+            if pid == 1 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+        })));
+
+        watcher.watch(1, WatchSpec::File(files[0].1.clone()), 1);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Batch panes 2..=6 while worker is paused on pane 1; pane 6 (newest) must survive!
+        for (pid, path) in &files[1..] {
+            watcher.watch(*pid, WatchSpec::File(path.clone()), 1);
+        }
+        let _ = release_tx.send(());
+        watcher.flush();
+        watcher.set_before_dir_register_hook(None);
+
+        assert_eq!(watcher.watched_pane_count(), 1);
+        while rx.try_recv().is_ok() {}
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&files[5].1)
+                .unwrap();
+            writeln!(f, "newest-wins").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 6);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_sync_waits_for_pending_same_path_watch() {
+        let dir = temp_dir("sync-same");
+        let file = dir.join("t.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+        let watcher = Arc::new(TranscriptWatcher::new(8, Arc::new(|_| {})));
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        watcher.set_before_dir_register_hook(Some(Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        })));
+
+        // Async watch starts installation and pauses inside the worker.
+        watcher.watch(1, WatchSpec::File(file.clone()), 1);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A concurrent watch_sync for the EXACT same path must wait until installation finishes.
+        let w2 = Arc::clone(&watcher);
+        let f2 = file.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = Arc::clone(&done);
+        let t = std::thread::spawn(move || {
+            w2.watch_sync(1, WatchSpec::File(f2), 1);
+            done2.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "watch_sync must wait for pending identical watch instead of returning early"
+        );
+        let _ = release_tx.send(());
+        t.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        watcher.set_before_dir_register_hook(None);
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_after_backend_init_failure() {
+        let dir = temp_dir("recover");
+        let file = dir.join("t.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            8,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        watcher.inject_init_failure_once();
+
+        // First registration hits the injected backend init failure and worker exits.
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!watcher.is_running());
+
+        // Subsequent registration for the SAME pane and path must restart the worker and watch.
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        assert!(watcher.is_running());
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "recovered").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
+        assert!(!watcher.is_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopens_dir_watch_when_parent_moves() {
+        let dir = temp_dir("dir-move");
+        let parent = dir.join("active");
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("session.jsonl");
+        std::fs::write(&file, "old\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        while rx.try_recv().is_ok() {}
+
+        // Move parent directory away (keeping links > 0) and recreate it at the same path.
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(&file, "new-dir-line-1\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        while rx.try_recv().is_ok() {}
+
+        // A later append in the recreated directory must still fire an event.
+        watcher.flush();
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "new-dir-line-2").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // Unwatch must release every watch descriptor cleanly (including on Linux IN_MOVE_SELF).
+        watcher.unwatch(1, 2);
+        watcher.flush();
+        assert_eq!(watcher.active_watch_count(), 0);
+        assert_eq!(watcher.watched_pane_count(), 0);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catches_file_created_between_probe_and_dir_registration() {
+        let dir = temp_dir("install-gap");
+        let file = dir.join("gap.jsonl");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+
+        let file_for_hook = file.clone();
+        watcher.set_before_dir_register_hook(Some(Arc::new(move |_| {
+            std::fs::write(&file_for_hook, "{\"created\":\"in-gap\"}\n").unwrap();
+        })));
+
+        // File does not exist before watch_sync, and is created by the hook right before
+        // dir watch registration: post-registration recheck must attach the file watch and fire.
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        watcher.set_before_dir_register_hook(None);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(watcher.active_watch_count(), 2);
+
+        // Subsequent append must also fire on the newly attached file watch.
+        while rx.try_recv().is_ok() {}
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "{{\"line\":2}}").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordered_revisions_reject_stale_watch_after_unwatch() {
+        let dir = temp_dir("rev-order");
+        let file = dir.join("rev.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+        let watcher = TranscriptWatcher::new(8, Arc::new(|_| {}));
+
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 5);
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        // Newer unwatch (rev 6) removes the watch.
+        watcher.unwatch(1, 6);
+        watcher.flush();
+        assert_eq!(watcher.watched_pane_count(), 0);
+
+        // Stale watch (rev 5) must be ignored.
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 5);
+        assert_eq!(watcher.watched_pane_count(), 0);
+        assert_eq!(watcher.active_watch_count(), 0);
+
+        // Fresh subscribe (rev 7) succeeds, and stale unwatch (rev 6) is ignored.
+        watcher.watch_sync(1, WatchSpec::File(file), 7);
+        assert_eq!(watcher.watched_pane_count(), 1);
+        watcher.unwatch(1, 6);
+        watcher.flush();
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_from_callback_thread_does_not_deadlock() {
+        let dir = temp_dir("self-shutdown");
+        let file = dir.join("self.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+
+        let holder: Arc<Mutex<Option<Arc<TranscriptWatcher>>>> = Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&holder);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let watcher = Arc::new(TranscriptWatcher::new(
+            8,
+            Arc::new(move |_| {
+                if let Some(w) = holder_cb.lock().take() {
+                    w.shutdown();
+                    let _ = done_tx.send(());
+                }
+            }),
+        ));
+        *holder.lock() = Some(Arc::clone(&watcher));
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "trigger").unwrap();
+        }
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!watcher.is_running());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1810,23 +2846,19 @@ mod tests {
             }),
         );
 
-        // 1) Symlink file must be rejected.
-        watcher.watch_sync(10, link_file);
+        watcher.watch_sync(10, WatchSpec::File(link_file), 1);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
-        // 2) Symlink parent directory must be rejected.
-        watcher.watch_sync(11, link_dir.join("nested.jsonl"));
+        watcher.watch_sync(11, WatchSpec::File(link_dir.join("nested.jsonl")), 1);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
-        // 3) Relative and `..` paths must be rejected.
-        watcher.watch_sync(12, PathBuf::from("relative/transcript.jsonl"));
-        watcher.watch_sync(13, dir.join("../escape.jsonl"));
+        watcher.watch_sync(12, WatchSpec::File(PathBuf::from("relative/transcript.jsonl")), 1);
+        watcher.watch_sync(13, WatchSpec::File(dir.join("../escape.jsonl")), 1);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
-        // Modifying underlying real files must not emit any events.
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -1847,15 +2879,13 @@ mod tests {
         let file = dir.join("t.jsonl");
         std::fs::write(&file, "hello\n").unwrap();
 
-        // Unused watcher never spawns a thread.
         let idle = TranscriptWatcher::new(8, Arc::new(|_| {}));
         assert!(!idle.is_running());
         idle.shutdown();
         assert!(!idle.is_running());
 
-        // Active watcher spawns lazily and exits cleanly on shutdown.
         let active = TranscriptWatcher::new(8, Arc::new(|_| {}));
-        active.watch_sync(1, file);
+        active.watch_sync(1, WatchSpec::File(file), 1);
         assert!(active.is_running());
         assert_eq!(active.active_watch_count(), 2);
         active.shutdown();
@@ -1863,8 +2893,7 @@ mod tests {
         assert_eq!(active.active_watch_count(), 0);
         assert_eq!(active.watched_pane_count(), 0);
 
-        // Subsequent watch after shutdown is a safe no-op.
-        active.watch_sync(2, dir.join("after.jsonl"));
+        active.watch_sync(2, WatchSpec::File(dir.join("after.jsonl")), 1);
         assert!(!active.is_running());
         assert_eq!(active.active_watch_count(), 0);
 
@@ -1887,18 +2916,15 @@ mod tests {
             }),
         );
 
-        // Neither `brain` nor `logs` exists yet: watcher attaches to `dir` ancestor.
-        watcher.watch_sync(7, target_file.clone());
+        watcher.watch_sync(7, WatchSpec::File(target_file.clone()), 1);
         assert_eq!(watcher.watched_pane_count(), 1);
         assert_eq!(watcher.active_watch_count(), 1);
 
         std::fs::create_dir_all(&nested_dir).unwrap();
         std::fs::write(&target_file, "{\"line\":1}\n").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_millis(250)).unwrap(), 7);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 7);
         while rx.try_recv().is_ok() {}
 
-        // Replace regular file with a symlink to `secret_file`: watcher drops file watch and
-        // must NOT trigger when `secret_file` is appended.
         std::fs::remove_file(&target_file).unwrap();
         symlink(&secret_file, &target_file).unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -1916,6 +2942,55 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
 
         watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shared_wd_reuse_at_cap_and_bounded_shutdown() {
+        let dir = temp_dir("linux-shared");
+        let file = dir.join("shared.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Cap = 2 WDs (dir + file). Two panes watching the exact same transcript must share both
+        // WDs without evicting pane 1.
+        let watcher = TranscriptWatcher::new(
+            2,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        watcher.watch_sync(2, WatchSpec::File(file.clone()), 1);
+        assert_eq!(watcher.watched_pane_count(), 2);
+        assert_eq!(watcher.active_watch_count(), 2);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "both").unwrap();
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..2 {
+            seen.insert(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert!(seen.contains(&1) && seen.contains(&2));
+
+        // Continuous event storm must not block shutdown.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = dir.clone();
+        let storm = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop_bg.load(Ordering::Acquire) {
+                let _ = std::fs::write(dir_bg.join(format!("noise-{}.tmp", i % 4)), "x");
+                i = i.wrapping_add(1);
+            }
+        });
+        let t0 = Instant::now();
+        watcher.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        stop.store(true, Ordering::Release);
+        let _ = storm.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

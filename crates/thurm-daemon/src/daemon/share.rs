@@ -1490,14 +1490,22 @@ impl Daemon {
 
             for &pane_id in &departed {
                 if let Some(p) = self.pane(pane_id) {
-                    let empty = {
+                    let unwatch_rev = {
                         let mut st = p.state.lock();
                         st.subscribers.remove(&client.id);
-                        st.agent_subscribers.remove(&client.id).is_some()
+                        if st.agent_subscribers.remove(&client.id).is_some()
                             && st.agent_subscribers.is_empty()
+                            && st.pending_agent_subscribes == 0
+                        {
+                            st.watch_rev = st.watch_rev.wrapping_add(1);
+                            Some(st.watch_rev)
+                        } else {
+                            None
+                        }
                     };
-                    if empty {
-                        self.transcript_watcher.unwatch(pane_id);
+                    if let Some(rev) = unwatch_rev {
+                        self.pty_wake_scheduler.cancel(pane_id);
+                        self.transcript_watcher.unwatch(pane_id, rev);
                     }
                 }
                 client.remove_pane(pane_id);

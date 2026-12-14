@@ -2171,7 +2171,8 @@ impl Daemon {
                     }
                 }
                 if has_agent_subs && let Some(p) = self.pane(pane) {
-                    self.push_agent_stream_delta(&p, false);
+                    let _ = self.push_agent_stream_delta(&p, false);
+                    self.drain_deferred_agent_stream(&p);
                 }
                 self.session_dirty.store(true, Ordering::Relaxed);
                 Ok(Response::Ok)
@@ -2691,12 +2692,18 @@ impl Daemon {
                 .subscribe_agent_v2_inner(client, pane, limit, |_| {})
                 .map(Response::AgentStreamV2),
             Request::UnsubscribeAgent { pane } => {
-                let empty = self.with_pane(pane, |_, st| {
+                let unwatch_rev = self.with_pane(pane, |_, st| {
                     st.agent_subscribers.remove(&client.id);
-                    st.agent_subscribers.is_empty()
+                    if st.agent_subscribers.is_empty() && st.pending_agent_subscribes == 0 {
+                        st.watch_rev = st.watch_rev.wrapping_add(1);
+                        Some(st.watch_rev)
+                    } else {
+                        None
+                    }
                 })?;
-                if empty {
-                    self.transcript_watcher.unwatch(pane);
+                if let Some(rev) = unwatch_rev {
+                    self.pty_wake_scheduler.cancel(pane);
+                    self.transcript_watcher.unwatch(pane, rev);
                 }
                 Ok(Response::Ok)
             }
@@ -2723,6 +2730,7 @@ impl Daemon {
                     }
                     snap
                 };
+                self.drain_deferred_agent_stream(&p);
                 Ok(Response::AgentStream(snap))
             }
             Request::AgentStreamPageV2 {
@@ -2750,6 +2758,7 @@ impl Daemon {
                     }
                     snap
                 };
+                self.drain_deferred_agent_stream(&p);
                 Ok(Response::AgentStreamV2(snap))
             }
             Request::ReadAgentMedia {
