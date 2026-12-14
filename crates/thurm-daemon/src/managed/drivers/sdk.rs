@@ -40,7 +40,7 @@ pub(super) fn command(id: &str) -> Result<Command, String> {
 }
 
 pub(super) fn start(p: &mut Process, input: &Value) -> Outcome {
-    p.send(json!({"cwd":input["cwd"],"provider":input["provider"],"model":model(input),"effort":input["options"]["effort"],"native_id":input["native_id"]}))?;
+    p.send(json!({"persistent":input["persistent"] == true,"cwd":input["cwd"],"provider":input["provider"],"model":model(input),"effort":input["options"]["effort"],"native_id":input["native_id"]}))?;
     match p.next()? {
         Message::Provider(v) if v["kind"] == "ready" => Ok(()),
         _ => Err("SDK startup failed. Check host SDK and CLI versions, login and session".into()),
@@ -76,10 +76,12 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                 if !identifier(id) || input["native_id"].as_str().is_some_and(|s| s != id) {
                     return Err("SDK session mismatch".into());
                 }
-                event(emit, "native_id", id);
+                if input["persistent"] == true {
+                    event(emit, "native_id", id);
+                }
                 session = true;
             }
-            "approval" if session && pending.is_none() => {
+            "approval" if input["provider"] == "claude" && session && pending.is_none() => {
                 let key = field(&v, "decision_id")?;
                 let text = field(&v, "text")?;
                 if !identifier(key) || text.len() > 4096 {

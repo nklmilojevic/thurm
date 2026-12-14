@@ -17,6 +17,8 @@ mod tests;
 mod transport;
 use transport::{Message, Process};
 
+pub(super) const MAX_EVENT: usize = 16 * 1024;
+
 type Emit<'a> = &'a mut dyn FnMut(Value);
 type Outcome = Result<(), String>;
 
@@ -64,18 +66,7 @@ fn command(id: &str) -> Result<Command, String> {
         }
         "pi" => {
             let mut cmd = Command::new(program("pi")?);
-            cmd.args([
-                "--mode",
-                "rpc",
-                "--no-tools",
-                "--no-extensions",
-                "--no-mcp",
-                "--no-approve",
-                "--no-skills",
-                "--no-prompt-templates",
-                "--no-context-files",
-                "--no-themes",
-            ]);
+            pi::restrict_tools(&mut cmd);
             cmd
         }
         "acp" => {
@@ -120,17 +111,40 @@ const PROVIDERS: &[(&str, &str, &[&str])] = &[
         &["effort", "usage", "tools", "approval"],
     ),
     ("acp", "ACP", &["approval", "tools"]),
-    ("pi", "Pi", &["steer", "effort", "usage"]),
-    ("opencode", "OpenCode", &["usage", "tools", "approval"]),
+    // Codex still exposes model tools without a shell or execution environment.
+    // Only Pi disables all tools, including extensions and MCP.
+    ("pi", "Pi", &["steer", "effort", "usage", "scoped_delegate"]),
+    ("opencode", "OpenCode", &["usage"]),
 ];
 
+// The engine needs the static capabilities for validation. Only offer a
+// resume action in the list when a native ID can actually be retained.
+pub(super) fn for_storage(mut providers: Vec<Value>, persistent: bool) -> Vec<Value> {
+    if !persistent {
+        for provider in &mut providers {
+            if matches!(
+                provider["id"].as_str(),
+                Some("codex" | "pi" | "claude" | "opencode")
+            ) && let Some(caps) = provider["capabilities"].as_array_mut()
+            {
+                caps.retain(|c| c != "resume_session");
+            }
+        }
+    }
+    providers
+}
+
 pub(crate) fn providers() -> Vec<Value> {
+    catalog(codex::write_enabled())
+}
+
+fn catalog(write: bool) -> Vec<Value> {
     PROVIDERS
         .iter()
         .map(|(id, name, features)| {
-            let mut capabilities = vec!["interrupt_turn", "resume_session", "handoff"];
+            let mut capabilities = vec!["interrupt_turn", "handoff", "resume_session"];
             capabilities.extend_from_slice(features);
-            if *id == "codex" && codex::write_enabled() {
+            if *id == "codex" && write {
                 capabilities.extend(["approval", "tools", "commands", "diffs"]);
             }
             json!({
@@ -148,22 +162,37 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing provider field {key}"))
 }
 
-fn event(emit: Emit<'_>, kind: &str, text: &str) {
-    if matches!(kind, "assistant" | "delta") {
-        let mut rest = text;
-        let mut part = kind;
-        while !rest.is_empty() {
-            let (chunk, next) = rest.split_at(rest.floor_char_boundary(16 * 1024));
-            emit(json!({"kind":part,"text":chunk}));
-            part = "delta";
-            rest = next;
+// Count UTF-8 and JSON escapes exactly as serde_json does. Stop scanning
+// at the first character that would overflow the serialized event.
+fn prefix(text: &str, budget: usize) -> &str {
+    let mut remaining = budget;
+    for (i, ch) in text.char_indices() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if remaining < bytes {
+            return &text[..i];
         }
-    } else if !text.is_empty() {
-        let end = text.floor_char_boundary(16 * 1024);
-        emit(json!({"kind":kind,"text":&text[..end]}));
-        if end < text.len() {
-            emit(json!({"kind":"notice","text":"Provider output truncated"}))
+        remaining -= bytes;
+    }
+    text
+}
+
+fn event(emit: Emit<'_>, mut kind: &str, mut text: &str) {
+    while !text.is_empty() {
+        let wrapper = json!({"kind":kind,"text":""}).to_string().len();
+        let chunk = prefix(text, MAX_EVENT - wrapper);
+        emit(json!({"kind":kind,"text":chunk}));
+        text = &text[chunk.len()..];
+        if !matches!(kind, "assistant" | "delta") {
+            if !text.is_empty() {
+                emit(json!({"kind":"notice","text":"Provider output truncated"}))
+            }
+            break;
         }
+        kind = "delta";
     }
 }
 
@@ -226,6 +255,9 @@ pub(crate) fn run(
     mut emit: impl FnMut(Value) + Send,
 ) -> Outcome {
     let id = field(&input, "provider")?;
+    if id != "acp" && input["persistent"] != true && !input["native_id"].is_null() {
+        return Err("native session storage is disabled".into());
+    }
     let (_, _, features) = PROVIDERS
         .iter()
         .find(|p| p.0 == id)
@@ -240,15 +272,20 @@ pub(crate) fn run(
     {
         return Err("invalid model".into());
     }
-    if !input["native_id"].is_null() && !identifier(field(&input, "native_id")?) {
-        return Err("invalid session id".into());
+    if !input["native_id"].is_null() {
+        let native = field(&input, "native_id")?;
+        let valid = if id == "acp" {
+            acp::valid_session_id(native)
+        } else {
+            identifier(native)
+        };
+        if !valid {
+            return Err("invalid session id".into());
+        }
     }
     let options = &input["options"];
     if let Some(e) = options["effort"].as_str()
-        && (!features.contains(&"effort")
-            || !(matches!(e, "low" | "medium" | "high" | "xhigh" | "max")
-                || (id != "claude" && e == "minimal")
-                || (id == "codex" && e == "none")))
+        && (!features.contains(&"effort") || !super::engine::valid_effort(id, e))
     {
         return Err("unsupported effort".into());
     }
@@ -275,15 +312,7 @@ pub(crate) fn run(
     if id == "codex" {
         codex::configure(&mut cmd, cwd, write)?;
     } else if id == "pi" {
-        if let Some(m) = model(&input) {
-            cmd.arg("--model").arg(m);
-        }
-        if let Some(e) = options["effort"].as_str() {
-            cmd.arg("--thinking").arg(e);
-        }
-        if let Some(s) = input["native_id"].as_str() {
-            cmd.arg("--session").arg(s);
-        }
+        pi::configure(&mut cmd, &input);
     }
     let mut process = Process::start(&mut cmd, controls)?;
     match id {

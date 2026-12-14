@@ -4045,6 +4045,7 @@ pub struct Daemon {
     pub(super) ai: ai::Model,
     pub(super) ai_tx: Sender<AiJob>,
     pub(super) request_pool: WorkerPool,
+    managed_pool: WorkerPool,
     pub(super) wait_pool: WorkerPool,
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
@@ -4155,6 +4156,7 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.notify_shutdown();
         self.plugins.notify_stop();
+        self.managed_pool.shutdown();
         self.request_pool.shutdown();
         self.wait_pool.shutdown();
         self.clipboard_pool.shutdown();
@@ -4521,6 +4523,7 @@ impl Daemon {
             ai,
             ai_tx: ai_channel.0,
             request_pool: WorkerPool::new("request", 32, 96),
+            managed_pool: WorkerPool::new("managed-chat", 1, 8),
             wait_pool: WorkerPool::with_idle_timeout("wait", 64, 0, Some(Duration::from_secs(5))),
             clipboard_pool: WorkerPool::with_idle_timeout(
                 "clipboard",
@@ -4606,6 +4609,10 @@ impl Daemon {
         let mut v: Vec<_> = self.panes.lock().values().cloned().collect();
         v.sort_by_key(|p| p.id);
         v
+    }
+
+    pub(crate) fn managed_chat_for_upgrade(&self) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+        self.managed_chat.for_upgrade()
     }
 
     pub fn notify_shutdown(&self) {
@@ -5596,7 +5603,11 @@ impl Daemon {
         let iroh_cfg = cfg.iroh_listen.clone();
         {
             let _guard = self.listener_config_lock.lock();
-            *self.config.write() = cfg;
+            {
+                let mut config = self.config.write();
+                self.managed_chat.apply_config(&cfg.agents);
+                *config = cfg;
+            }
             if self.handing_over.load(Ordering::SeqCst) {
                 self.listener_reload_deferred.store(true, Ordering::SeqCst);
                 // Re-check after publishing `self.config` and `listener_reload_deferred` so an

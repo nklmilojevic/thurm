@@ -1,5 +1,34 @@
 use super::*;
 
+pub(super) fn restrict_tools(cmd: &mut Command) {
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-approve",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-themes",
+    ]);
+}
+
+pub(super) fn configure(cmd: &mut Command, input: &Value) {
+    if let Some(m) = model(input) {
+        cmd.arg("--model").arg(m);
+    }
+    if let Some(e) = input["options"]["effort"].as_str() {
+        cmd.arg("--thinking").arg(e);
+    }
+    if input["persistent"] != true {
+        cmd.arg("--no-session");
+    } else if let Some(s) = input["native_id"].as_str() {
+        cmd.arg("--session").arg(s);
+    }
+}
+
 pub(super) fn state(p: &mut Process) -> Result<Value, String> {
     p.send(json!({"id":"state","type":"get_state"}))?;
     loop {
@@ -24,7 +53,11 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
     if data["model"]["id"] == "unknown" {
         return Err("Sign in to Pi on the host".into());
     }
-    event(emit, "native_id", session);
+    if input["persistent"] == true {
+        event(emit, "native_id", session);
+    } else if !data["sessionFile"].is_null() {
+        return Err("Pi session storage is enabled".into());
+    }
     p.send(json!({"id":"turn","type":"prompt","message":input["text"]}))?;
     p.ready();
     let mut streamed = false;

@@ -1,9 +1,13 @@
 use super::*;
 pub(super) mod drivers {
     use super::*;
+    pub(super) static DELIVERIES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     pub fn providers() -> Vec<Value> {
         vec![
-            json!({"id":"fake","available":true,"models":[],"capabilities":["approval","questions","interrupt_turn","steer","handoff","resume_session"]}),
+            json!({"id":"fake","available":true,"models":[],"capabilities":["approval","questions","interrupt_turn","steer","handoff","resume_session","images","scoped_delegate"]}),
+            json!({"id":"claude","available":true,"models":[],"capabilities":["effort"]}),
         ]
     }
     pub fn run(
@@ -18,7 +22,31 @@ pub(super) mod drivers {
         if input["text"].as_str().unwrap().ends_with("fail handoff") {
             return Err("launch failed".into());
         }
-        if input["text"] == "ask" {
+        match input["text"].as_str().unwrap() {
+            "restart fixture" => {
+                assert_eq!(input["persistent"], true);
+                DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            "long reply" => {
+                emit(json!({"kind":"delta","text":"x".repeat(HISTORY + 1)}));
+            }
+            "partial reply" => {
+                emit(json!({"kind":"delta","text":"partial"}));
+                return Err("provider failed".into());
+            }
+            "stream" => {
+                for (kind, text) in [
+                    ("delta", "one"),
+                    ("delta", "!"),
+                    ("tool", "excluded"),
+                    ("delta", "two"),
+                ] {
+                    emit(json!({"kind":kind,"text":text}));
+                }
+            }
+            _ => {}
+        }
+        if input["text"] == "ask" || input["text"] == "restart fixture" {
             emit(
                 json!({"kind":"approval","text":"approve?","data":{"decision_id":"d","choices":["yes","no"]}}),
             );
@@ -251,7 +279,7 @@ fn sibling_cancellation_and_stale_preview() {
     );
     e.disconnect(1);
     e.request(
-        mutation(json!({"op":"cancel","task_id":a["task_id"]})),
+        mutation(json!({"op":"cancel","task_id":a["task_id"],"turn_id":a["turn_id"]})),
         None,
         2,
         true,
@@ -332,14 +360,7 @@ fn recovery_never_resends_and_paging_resets() {
         client: 1,
         reply: bounded(1).0,
     };
-    let mut actor = Actor {
-        journal: Journal::default(),
-        roots: vec![dir.0.clone()],
-        storage: Storage::memory(),
-        live: HashMap::new(),
-        views: HashMap::new(),
-        tx: bounded(1).0,
-    };
+    let mut actor = test_actor(&dir);
     let first = actor.request(&request).unwrap().unwrap();
     let key = first["thread"]["id"].as_str().unwrap();
     let chat = actor.journal.chats.get_mut(key).unwrap();
@@ -482,12 +503,16 @@ fn bounded_runs_and_media_validation() {
             true,
         )
     };
-    assert!(
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let image = start("test", json!({"images":[png]})).unwrap();
+    wait(&e, &image["thread"]["id"], "completed");
+    assert_eq!(
         start(
             "test",
             json!({"images":["data:image/png;base64,aW52YWxpZA=="]})
         )
-        .is_err()
+        .unwrap_err(),
+        "invalid image format"
     );
     assert!(start("test", json!({"plan":true})).is_err());
     assert!(start(&"a".repeat(MAX_PROMPT + 1), json!({})).is_err());
@@ -496,18 +521,17 @@ fn bounded_runs_and_media_validation() {
     let mut ids = Vec::new();
     for _ in 0..MAX_RUNS {
         let id = dir.start(&e, "ask");
-        wait(&e, &id, "waiting");
-        ids.push(id);
+        ids.push(wait(&e, &id, "waiting")["thread"].clone());
     }
     assert!(start("too many", json!({})).is_err());
     e.request(
-        mutation(json!({"op":"interrupt","thread_id":ids[0]})),
+        mutation(json!({"op":"interrupt","thread_id":ids[0]["id"],"turn_id":ids[0]["turn_id"]})),
         None,
         1,
         true,
     )
     .unwrap();
-    wait(&e, &ids[0], "interrupted");
+    wait(&e, &ids[0]["id"], "interrupted");
     wait(&e, &dir.start(&e, "new"), "completed");
     e.shutdown();
     assert!(e.request(json!({"op":"list"}), None, 1, true).is_err());
@@ -533,9 +557,395 @@ fn review_filters_sensitive_messages_and_keeps_instruction() {
 
 #[test]
 fn journal_is_bound_to_the_original_trusted_roots() {
-    let roots = vec![PathBuf::from("/project")];
-    let journal = Journal::open(None, &roots).unwrap();
-    let bytes = serde_json::to_vec(&journal).unwrap();
+    let roots = [PathBuf::from("/project"), PathBuf::from("/other")];
+    let mut saved = json!(Journal::open(None, &roots).unwrap());
+    saved["trusted_roots"] = json!(["/project", "/other", "/project"]);
+    let bytes = serde_json::to_vec(&saved).unwrap();
     assert!(Journal::open(Some(bytes.clone()), &roots).is_ok());
-    assert!(Journal::open(Some(bytes), &[PathBuf::from("/other")]).is_err());
+    assert!(Journal::open(Some(bytes.clone()), &[roots[1].clone(), roots[0].clone()]).is_ok());
+    assert!(Journal::open(Some(bytes.clone()), &roots[..1]).is_err());
+    assert!(
+        Journal::open(
+            Some(bytes),
+            &[roots[0].clone(), roots[1].clone(), "/extra".into()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn restart_replays_start_after_pane_closed_without_redelivery() {
+    use std::sync::atomic::Ordering;
+    let dir = Project::new();
+    let ring = crate::sealfile::InMemoryKeyring::new();
+    let open = || Storage::with_keyring(&dir.0, &ring);
+    let req = mutation(json!({"op":"start","provider":"fake","pane":1,"text":"restart fixture"}));
+    let engine = Engine::new(open().unwrap());
+    let first = engine
+        .request(req.clone(), Some((1, dir.0.clone())), 1, true)
+        .unwrap();
+    let id = &first["thread"]["id"];
+    wait(&engine, id, "waiting");
+    assert_eq!(drivers::DELIVERIES.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.request(req.clone(), None, 2, true).unwrap(), first);
+
+    // Restore the in-flight snapshot instead of the graceful shutdown record.
+    let path = dir.0.join("managed-chat/state.seal");
+    let snapshot = std::fs::read(&path).unwrap();
+    drop(engine);
+    let start = Instant::now();
+    let storage = loop {
+        match open() {
+            Ok(storage) => break storage,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(2) =>
+            {
+                thread::yield_now()
+            }
+            Err(err) => panic!("{err}"),
+        }
+    };
+    std::fs::write(path, snapshot).unwrap();
+    let restored = Engine::new(storage);
+    let page = wait(&restored, id, "interrupted");
+    assert_eq!(restored.request(req, None, 2, true).unwrap(), first);
+    assert_eq!(wait(&restored, id, "interrupted"), page);
+    assert_eq!(
+        restored
+            .request(json!({"op":"list"}), None, 2, true)
+            .unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(drivers::DELIVERIES.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn task_results_preserve_partial_output_and_report_eviction() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    let parent = dir.start(&e, "parent");
+    wait(&e, &parent, "completed");
+    let delegate = |text, status| {
+        let p = preview(&e, &parent, "delegate", text, "shared", true).unwrap();
+        let task = commit(&e, &p).unwrap()["thread"].clone();
+        wait(&e, &task["id"], status);
+        task
+    };
+    let result = |task: &Value| {
+        e.request(
+            json!({"op":"result","task_id":task["task_id"]}),
+            None,
+            1,
+            true,
+        )
+        .unwrap()
+    };
+    let long = delegate("long reply", "completed");
+    let output = result(&long);
+    assert_eq!(output["truncated"], true);
+    let suffix = output["text"].as_str().unwrap();
+    assert!(suffix.starts_with('x') && suffix.ends_with("done") && suffix.len() < HISTORY);
+    e.request(
+        mutation(json!({"op":"submit","thread_id":long["id"],"text":"resume"})),
+        None,
+        1,
+        true,
+    )
+    .unwrap();
+    wait(&e, &long["id"], "completed");
+    assert_eq!(result(&long)["truncated"], false);
+    let failed = result(&delegate("partial reply", "failed"));
+    assert_eq!(failed["text"], "partial");
+    assert_eq!(failed["error"], "provider failed");
+    assert_eq!(failed["truncated"], false);
+}
+
+#[test]
+fn invalid_effort_never_creates_a_thread() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    let req = mutation(
+        json!({"op":"start","pane":1,"provider":"claude","text":"hello","options":{"effort":"minimal"}}),
+    );
+    assert_eq!(
+        e.request(req, Some((1, dir.0.clone())), 1, true)
+            .unwrap_err(),
+        "unsupported effort"
+    );
+    assert_eq!(
+        e.request(json!({"op":"list"}), None, 1, true).unwrap()["threads"],
+        json!([])
+    );
+}
+
+#[test]
+fn handoff_keeps_stream_boundaries_and_budgets_escaped_lines() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    let id = dir.start(&e, "stream");
+    wait(&e, &id, "completed");
+    let p = preview(&e, &id, "review", "review", "shared", true).unwrap();
+    let content = p["content"].as_str().unwrap();
+    assert!(!content.contains("excluded"));
+    let messages: Vec<Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(messages[1], json!({"role":"assistant","text":"one!"}));
+    assert_eq!(messages[2], json!({"role":"assistant","text":"two"}));
+    let id = dir.start(&e, &("history".to_owned() + &"\n".repeat(8000)));
+    wait(&e, &id, "completed");
+    let instruction = "\n".repeat(28000) + "go";
+    let p = preview(&e, &id, "review", &instruction, "shared", true).unwrap();
+    let content = p["content"].as_str().unwrap();
+    assert!(content.ends_with(&instruction));
+    assert!(content.contains("done"));
+    assert!(size(&p["content"]) <= HISTORY / 2);
+    assert!(p["omissions"].to_string().contains("exceeded"));
+}
+
+fn local_request(req: Value) -> Request {
+    Request {
+        req: mutation(req),
+        pane: None,
+        client: 1,
+        local: true,
+        reply: bounded(1).0,
+    }
+}
+
+fn test_actor(dir: &Project) -> Actor {
+    Actor {
+        journal: Journal::default(),
+        roots: vec![dir.0.clone()],
+        storage: Storage::memory(),
+        live: HashMap::new(),
+        views: HashMap::new(),
+        tx: bounded(1).0,
+    }
+}
+
+fn live_task(actor: &mut Actor) -> (Value, mpsc::Receiver<Value>) {
+    let mut start = local_request(json!({"op":"start","provider":"fake","pane":1,"text":"task"}));
+    start.pane = Some((1, actor.roots[0].clone()));
+    let job = actor.begin(&start, "start").unwrap();
+    assert_eq!(job.input["persistent"], false);
+    let chat = actor.journal.chats.get_mut(&job.id).unwrap();
+    chat.task_id = Some(id().unwrap());
+    let summary = chat.summary();
+    let key = job.id.clone();
+    actor.launch(job);
+    // Capture controls directly. The disconnected actor queue prevents a provider launch.
+    let (control, rx) = mpsc::channel();
+    actor.live.get_mut(&key).unwrap().control = control;
+    (summary, rx)
+}
+
+#[test]
+fn only_first_valid_stops_use_emergency_receipts() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let tasks: Vec<_> = (0..MAX_RUNS).map(|_| live_task(&mut actor)).collect();
+    for n in 0..MAX_RECEIPTS {
+        actor.journal.receipts.insert(
+            n.to_string(),
+            Receipt {
+                digest: [0; 32],
+                issued: now(),
+                scope: String::new(),
+                reply: Ok(json!({})),
+                preview: None,
+            },
+        );
+    }
+    for _ in 0..MAX_RUNS {
+        let bad =
+            local_request(json!({"op":"interrupt","thread_id":"missing","turn_id":"unknown"}));
+        assert!(actor.request(&bad).unwrap().is_err());
+    }
+    for (task, rx) in tasks {
+        let stop = json!({"op":"cancel","task_id":task["task_id"],"turn_id":task["turn_id"]});
+        let req = local_request(stop.clone());
+        actor.request(&req).unwrap().unwrap();
+        actor.request(&req).unwrap().unwrap();
+        assert!(actor.request(&local_request(stop)).unwrap().is_err());
+        assert_eq!(rx.try_recv().unwrap()["op"], "interrupt");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn stale_controls_leave_the_next_turn_untouched() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let (first, rx) = live_task(&mut actor);
+    let id = first["id"].as_str().unwrap();
+    actor.output(id, json!({"kind":"native_id","text":"session"}));
+    let live = actor.live.remove(id).unwrap();
+    actor.journal.chats.get_mut(id).unwrap().finish("completed");
+    actor
+        .begin(
+            &local_request(json!({"op":"submit","thread_id":id,"text":"next"})),
+            "submit",
+        )
+        .unwrap();
+    actor.live.insert(id.into(), live);
+    let next = actor.journal.chats[id].summary();
+    assert_ne!(next["turn_id"], first["turn_id"]);
+    for op in ["steer", "interrupt", "cancel"] {
+        let mut req = json!({"op":op,"thread_id":id,"task_id":first["task_id"],"text":"late"});
+        assert!(actor.request(&local_request(req.clone())).unwrap().is_err());
+        req["turn_id"] = first["turn_id"].clone();
+        assert_eq!(
+            actor.request(&local_request(req)).unwrap().unwrap_err(),
+            "stale turn"
+        );
+    }
+    assert_eq!(actor.journal.chats[id].summary(), next);
+    assert!(!actor.live[id].cancelled);
+    assert!(rx.try_recv().is_err());
+    actor
+        .request(&local_request(
+            json!({"op":"steer","thread_id":id,"turn_id":next["turn_id"],"text":"current"}),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap()["text"], "current");
+}
+
+#[test]
+fn last_decision_has_an_answer_slot_and_the_next_is_rejected() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let (task, rx) = live_task(&mut actor);
+    let id = task["id"].as_str().unwrap();
+    actor.live.get_mut(id).unwrap().sent = MAX_CONTROLS - 1;
+    let decision =
+        json!({"kind":"approval","text":"allow?","data":{"decision_id":"d","choices":["yes"]}});
+    actor.output(id, decision.clone());
+    let public = actor.journal.chats[id].events[2]["data"]["decision_id"].clone();
+    let steer = local_request(
+        json!({"op":"steer","thread_id":id,"turn_id":task["turn_id"],"text":"later"}),
+    );
+    assert!(actor.request(&steer).unwrap().is_err());
+    let answer = local_request(
+        json!({"op":"respond","thread_id":id,"turn_id":task["turn_id"],"decision_id":public,"answer":"yes"}),
+    );
+    actor.request(&answer).unwrap().unwrap();
+    assert_eq!(rx.try_recv().unwrap()["op"], "respond");
+    actor.output(id, decision);
+    assert_eq!(rx.try_recv().unwrap()["op"], "interrupt");
+    actor.done(id, Ok(()));
+    let chat = &actor.journal.chats[id];
+    assert_eq!(chat.status, "interrupted");
+    assert_eq!(
+        chat.events
+            .iter()
+            .filter(|e| e["kind"] == "approval")
+            .count(),
+        1
+    );
+    assert!(
+        chat.events
+            .iter()
+            .any(|e| e["kind"] == "error" && e["text"].as_str().unwrap().contains("control limit"))
+    );
+}
+
+#[test]
+fn queued_submit_requires_the_latest_completed_turn() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    let start = mutation(json!({"op":"start","provider":"fake","pane":1,"text":"first"}));
+    let first = e.request(start, Some((1, dir.0.clone())), 1, true).unwrap()["thread"].clone();
+    assert_eq!(first["resumable"], false);
+    let id = &first["id"];
+    let page = wait(&e, id, "completed");
+    assert_eq!(page["thread"]["turn_id"], first["turn_id"]);
+    assert_eq!(page["thread"]["resumable"], true);
+    let submit = |after: &Value, text: &str| {
+        e.request(
+            mutation(json!({"op":"submit","thread_id":id,"after_turn_id":after,"text":text})),
+            None,
+            1,
+            true,
+        )
+    };
+    assert!(submit(&Value::Null, "invalid").is_err());
+    let second = submit(&first["turn_id"], "resume").unwrap()["thread"].clone();
+    assert_ne!(second["turn_id"], first["turn_id"]);
+    wait(&e, id, "completed");
+    assert!(submit(&first["turn_id"], "late").is_err());
+    let third = submit(&second["turn_id"], "partial reply").unwrap()["thread"].clone();
+    let failed = wait(&e, id, "failed");
+    assert!(submit(&third["turn_id"], "after failure").is_err());
+    assert_eq!(wait(&e, id, "failed"), failed);
+    e.request(
+        mutation(json!({"op":"submit","thread_id":id,"text":"resume"})),
+        None,
+        1,
+        true,
+    )
+    .unwrap();
+    wait(&e, id, "completed");
+}
+
+#[test]
+fn scoped_delegation_retries_recover_the_same_detached_child() {
+    let dir = Project::new();
+    dir.git(&["init", "-q"]);
+    dir.git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let e = Engine::new_with_roots(Storage::memory(), vec![dir.0.clone()]);
+    let parent = dir.start(&e, "private context");
+    wait(&e, &parent, "completed");
+    let page = e
+        .request(json!({"op":"page","thread_id":parent}), None, 1, true)
+        .unwrap();
+    let req = json!({"op":"delegate","thread_id":parent,"provider":"fake","pane":1,
+        "text":"only this task","seq":page["thread"]["seq"]});
+    assert!(e.request(mutation(req.clone()), None, 1, false).is_err());
+    let mut wrong = req.clone();
+    wrong["pane"] = json!(2);
+    assert!(e.request(mutation(wrong), None, 1, true).is_err());
+    let grant = mutation(req);
+    let child = e.request(grant.clone(), None, 1, true).unwrap();
+    assert_eq!(child["thread"]["isolation"], "worktree");
+    assert_eq!(child, e.request(grant, None, 2, true).unwrap());
+    let key = &child["thread"]["id"];
+    wait(&e, key, "completed");
+    let page = e
+        .request(json!({"op":"page","thread_id":key}), None, 2, true)
+        .unwrap();
+    assert_eq!(page["events"][0]["text"], "only this task");
+    let tasks = e
+        .request(json!({"op":"tasks","thread_id":parent}), None, 2, true)
+        .unwrap();
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn retry_only_recovers_an_existing_receipt_and_never_relaunches() {
+    let dir = Project::new();
+    let original = Engine::new(Storage::memory());
+    let mut req = mutation(json!({"op":"start","pane":1,"provider":"fake","text":"once"}));
+    let pane = Some((1, dir.0.clone()));
+    let reply = original
+        .request(req.clone(), pane.clone(), 1, true)
+        .unwrap();
+    req["receipt_only"] = json!(true);
+    assert_eq!(original.request(req.clone(), None, 2, true).unwrap(), reply);
+    original.shutdown();
+    let fresh = Engine::new(Storage::memory());
+    assert!(
+        fresh
+            .request(req, pane, 3, true)
+            .unwrap_err()
+            .contains("No receipt")
+    );
+    let threads = fresh.request(json!({"op":"list"}), None, 3, true).unwrap();
+    assert_eq!(threads["threads"], json!([]));
 }

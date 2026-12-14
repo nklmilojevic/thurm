@@ -481,6 +481,24 @@ impl Daemon {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            // The journal serializes mutations. Keep dependent requests in arrival
+            // order without consuming the general pool while waiting for it.
+            Request::ManagedChat { payload } => {
+                if !client.managed_chat.load(Ordering::Acquire) {
+                    Err("managed chat was not negotiated".into())
+                } else if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+                    Err("managed chat request too large".into())
+                } else {
+                    let daemon = self.clone();
+                    let c = client.clone();
+                    match self.spawn_pool_request(&self.managed_pool, client, id, move || {
+                        daemon.dispatch(&c, Request::ManagedChat { payload })
+                    }) {
+                        Ok(()) => return,
+                        Err(e) => Err(e),
+                    }
+                }
+            }
             // Slow queries must not block later requests, including the desktop client's reply.
             // Responses carry their request ID.
             slow @ (Request::Complete { .. }
@@ -488,7 +506,6 @@ impl Daemon {
             | Request::GitDiff { .. }
             | Request::GitDiffScoped { .. }
             | Request::GitCommits { .. }
-            | Request::ManagedChat { .. }
             | Request::AgentStreamPage { .. }
             | Request::AgentStreamPageV2 { .. }
             | Request::ReadAgentMedia { .. }
@@ -834,9 +851,8 @@ impl Daemon {
                 );
                 *client.name.lock() = name;
                 let managed = self.managed_access(client).is_some();
-                if managed && has(thurm_proto::CAP_MANAGED_CHAT) {
-                    client.managed_chat.store(true, Ordering::Release);
-                }
+                let negotiated = managed && has(thurm_proto::CAP_MANAGED_CHAT);
+                client.managed_chat.store(negotiated, Ordering::Release);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -845,7 +861,7 @@ impl Daemon {
                     capabilities: thurm_proto::CAPABILITIES
                         .iter()
                         .copied()
-                        .filter(|cap| managed || *cap != thurm_proto::CAP_MANAGED_CHAT)
+                        .filter(|cap| negotiated || *cap != thurm_proto::CAP_MANAGED_CHAT)
                         .chain([
                             thurm_proto::CAP_PENDING_PROMPT,
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -3136,6 +3152,7 @@ impl Daemon {
     fn managed_access(&self, client: &Client) -> Option<(bool, idempotency::IdempotencyScope)> {
         use idempotency::IdempotencyScope as Scope;
         if client.is_share_or_pending()
+            || client.revoked.load(Ordering::Acquire)
             || client.gone.load(Ordering::Acquire)
             || self.shutdown.load(Ordering::Acquire)
             || self.config.read().agents.managed_roots.is_empty()
@@ -3184,7 +3201,9 @@ impl Daemon {
             .ok_or("missing chat operation")?;
         let pane = if op == "start" {
             let id = request["pane"].as_u64().ok_or("missing source pane")?;
-            Some((id, PathBuf::from(self.pane_git_cwd(id)?)))
+            // The actor can return a saved receipt even after the pane has gone.
+            // A fresh start with no verified directory fails during preparation.
+            self.pane_git_cwd(id).ok().map(|cwd| (id, PathBuf::from(cwd)))
         } else {
             None
         };

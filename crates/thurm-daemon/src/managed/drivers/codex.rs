@@ -5,9 +5,68 @@ pub(super) fn write_enabled() -> bool {
     env::var("THURM_MANAGED_CODEX_WRITE").as_deref() == Ok("1")
 }
 
+fn reject_rules(dir: &Path) -> Outcome {
+    let rules = dir.join("rules");
+    match rules.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(m)
+            if m.is_dir()
+                && rules
+                    .read_dir()
+                    .is_ok_and(|mut files| files.next().is_none()) =>
+        {
+            Ok(())
+        }
+        _ => Err("managed Codex writing requires an empty rules directory".into()),
+    }
+}
+
+pub(super) fn isolated_home(
+    cmd: &mut Command,
+    cwd: &Path,
+    home: &Path,
+    ordinary: &Path,
+) -> Outcome {
+    let home = home
+        .canonicalize()
+        .map_err(|_| "missing managed Codex home")?;
+    if !home.is_dir() || home.starts_with(cwd) || ordinary.canonicalize().is_ok_and(|p| p == home) {
+        return Err("use a separate managed Codex home outside the project".into());
+    }
+    reject_rules(&home)?;
+    cmd.env("CODEX_HOME", home);
+    Ok(())
+}
+
 pub(super) fn configure(cmd: &mut Command, cwd: &Path, write: bool) -> Outcome {
-    if !write {
-        cmd.args(["--disable", "shell_tool", "--disable", "unified_exec"]);
+    if write {
+        let home = PathBuf::from(
+            env::var_os("THURM_MANAGED_CODEX_HOME").ok_or("configure THURM_MANAGED_CODEX_HOME")?,
+        );
+        let ordinary = env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+            .ok_or("missing Codex home")?;
+        if !home.is_absolute() {
+            return Err("managed Codex home must be absolute".into());
+        }
+        isolated_home(cmd, cwd, &home, &ordinary)?;
+    } else {
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "apps",
+            "browser_use",
+            "computer_use",
+            "image_generation",
+            "view_image",
+            "multi_agent_v2",
+            "skill_mcp_dependency_install",
+            "code_mode",
+            "memories",
+        ] {
+            cmd.args(["--disable", feature]);
+        }
     }
     // A single TOML inline table keeps dots in paths out of CLI dotted keys.
     let path = cwd
@@ -25,10 +84,28 @@ fn request(p: &mut Process, id: u64, method: &str, params: Value) -> Outcome {
     p.send(json!({"id":id,"method":method,"params":params}))
 }
 
-fn response(p: &mut Process, id: u64) -> Result<Value, String> {
+#[derive(Default)]
+pub(super) struct Steering(VecDeque<Value>);
+
+impl Steering {
+    fn queue(&mut self, control: Value) -> Outcome {
+        if self.0.len() >= 64 || field(&control, "text")?.len() > 32 * 1024 {
+            return Err("too much pending Codex steering".into());
+        }
+        self.0.push_back(control);
+        Ok(())
+    }
+}
+
+fn response(p: &mut Process, id: u64, early: &mut Steering) -> Result<Value, String> {
     loop {
-        let Message::Provider(v) = p.next()? else {
-            return Err("turn interrupted before start".into());
+        let v = match p.next()? {
+            Message::Provider(v) => v,
+            Message::Control(c) if c["op"] == "steer" => {
+                early.queue(c)?;
+                continue;
+            }
+            Message::Control(_) => return Err("turn interrupted before start".into()),
         };
         if v.get("method").is_some() {
             if v.get("id").is_some() {
@@ -45,14 +122,19 @@ fn response(p: &mut Process, id: u64) -> Result<Value, String> {
     }
 }
 
-pub(super) fn open(p: &mut Process, input: &Value, write: bool) -> Result<Value, String> {
+pub(super) fn open(
+    p: &mut Process,
+    input: &Value,
+    write: bool,
+    early: &mut Steering,
+) -> Result<Value, String> {
     request(
         p,
         1,
         "initialize",
         json!({"clientInfo":{"name":"thurm","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
     )?;
-    response(p, 1)?;
+    response(p, 1, early)?;
     p.send(json!({"method":"initialized","params":{}}))?;
     request(
         p,
@@ -60,17 +142,34 @@ pub(super) fn open(p: &mut Process, input: &Value, write: bool) -> Result<Value,
         "config/read",
         json!({"cwd":input["cwd"],"includeLayers":true}),
     )?;
-    let config = response(p, 2)?;
-    if config["layers"]
+    let config = response(p, 2, early)?;
+    for layer in config["layers"]
         .as_array()
         .ok_or("missing Codex configuration layers")?
-        .iter()
-        .any(|l| {
-            l["name"]["type"] == "project" && l["disabledReason"].as_str().is_none_or(str::is_empty)
-        })
     {
-        return Err("Codex project configuration must be disabled".into());
+        if layer["disabledReason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        let name = &layer["name"];
+        match field(name, "type")? {
+            "project" => return Err("Codex project configuration must be disabled".into()),
+            "sessionFlags" => {}
+            "system" | "user" | "packagedDefaults" if write => {
+                let file = Path::new(field(name, "file")?);
+                reject_rules(
+                    file.parent()
+                        .filter(|p| p.is_absolute())
+                        .ok_or("unknown Codex rule source")?,
+                )?;
+            }
+            _ if write => return Err("unknown Codex rule source".into()),
+            _ => {}
+        }
     }
+    let ephemeral = input["persistent"] != true;
     let policy = if write { "on-request" } else { "untrusted" };
     let mut params = json!({"cwd":input["cwd"],"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":if write{"workspace-write"}else{"read-only"}});
     if write {
@@ -94,14 +193,18 @@ pub(super) fn open(p: &mut Process, input: &Value, write: bool) -> Result<Value,
         params["model"] = json!(m)
     }
     let method = if let Some(id) = input["native_id"].as_str() {
+        if ephemeral {
+            return Err("Codex resume requires native storage".into());
+        }
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);
         "thread/resume"
     } else {
+        params["ephemeral"] = json!(ephemeral);
         "thread/start"
     };
     request(p, 3, method, params)?;
-    let result = response(p, 3)?;
+    let result = response(p, 3, early)?;
     let thread = field(&result["thread"], "id")?;
     let sandbox = &result["sandbox"];
     let environments = &result["thread"]["environments"];
@@ -125,7 +228,8 @@ pub(super) fn open(p: &mut Process, input: &Value, write: bool) -> Result<Value,
         sandbox["type"] == "readOnly"
             && (environments == &json!([]) || (method == "thread/resume" && local))
     };
-    if !identifier(thread)
+    if (ephemeral && (result["thread"]["ephemeral"] != true || !result["thread"]["path"].is_null()))
+        || !identifier(thread)
         || input["native_id"].as_str().is_some_and(|s| s != thread)
         || result["cwd"] != input["cwd"]
         || result["approvalPolicy"] != policy
@@ -155,15 +259,34 @@ impl Pending {
         if q["isSecret"] == true {
             return Err("secret questions are unsupported".into());
         }
-        let choices: Vec<_> = q["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|o| o["label"].as_str())
-            .collect();
-        emit(
-            json!({"kind":"question","text":field(q,"question")?,"data":{"decision_id":key,"choices":choices}}),
-        );
+        let mut text = field(q, "question")?.to_owned();
+        let mut choices = vec![];
+        for option in q["options"].as_array().into_iter().flatten() {
+            let label = field(option, "label")?;
+            choices.push(label);
+            if let Some(description) = option["description"].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(&format!("\n{label} — {description}"));
+            }
+        }
+        let mut question =
+            json!({"kind":"question","text":"","data":{"decision_id":key,"choices":choices}});
+        let budget = MAX_EVENT
+            .checked_sub(question.to_string().len())
+            .ok_or("Codex options too large")?;
+        if choices.len() > 64 || prefix(field(q, "question")?, budget) != field(q, "question")? {
+            return Err("Codex question too large".into());
+        }
+        let shown = prefix(&text, budget);
+        question["text"] = if shown.len() == text.len() {
+            json!(shown)
+        } else {
+            let shown = prefix(&text, budget.saturating_sub(3));
+            if shown.len() < field(q, "question")?.len() {
+                return Err("Codex question too large".into());
+            }
+            json!(format!("{shown}…"))
+        };
+        emit(question);
         Ok(())
     }
 }
@@ -347,9 +470,12 @@ impl Turn {
 }
 
 pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -> Outcome {
-    let session = open(p, input, write)?;
+    let mut early = Steering::default();
+    let session = open(p, input, write, &mut early)?;
     let thread = field(&session["thread"], "id")?;
-    event(emit, "native_id", thread);
+    if input["persistent"] == true {
+        event(emit, "native_id", thread);
+    }
     let options = &input["options"];
     let mut items = vec![text_input(&input["text"])];
     for image in options["images"].as_array().into_iter().flatten() {
@@ -366,9 +492,17 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
     let mut seq = 4;
     p.ready();
     loop {
-        let v = match p.next()? {
+        let next = match turn.as_ref().and_then(|_| early.0.pop_front()) {
+            Some(c) => Message::Control(c),
+            None => p.next()?,
+        };
+        let v = match next {
             Message::Control(c) => {
                 let Some(id) = turn.as_deref() else {
+                    if c["op"] == "steer" {
+                        early.queue(c)?;
+                        continue;
+                    }
                     return Err("interrupted before Codex started".into());
                 };
                 match field(&c, "op")? {

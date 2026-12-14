@@ -37,16 +37,134 @@ fn wait(p: &mut Process, id: u64) -> Result<Value, String> {
     }
 }
 
-pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
-    let capabilities = initialize(p)?;
-    let resume = input["native_id"].as_str();
-    if resume.is_some() && capabilities["loadSession"] != true {
-        return Err("ACP agent cannot resume sessions".into());
+pub(super) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control)
+}
+
+fn select_model(p: &mut Process, session: &Value, id: &str, model: &str) -> Outcome {
+    let selector = session["configOptions"].as_array().and_then(|options| {
+        options
+            .iter()
+            .find(|o| o["category"] == "model" && o["type"] == "select")
+    });
+    if let Some(selector) = selector {
+        let available = selector["options"].as_array().is_some_and(|options| {
+            options.iter().any(|o| match o["options"].as_array() {
+                Some(group) => group.iter().any(|item| item["value"] == model),
+                None => o["value"] == model,
+            })
+        });
+        if !available {
+            return Err("ACP model unavailable".into());
+        }
+        request(
+            p,
+            3,
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":field(selector,"id")?,"value":model}),
+        )?;
+    } else if session["models"]["availableModels"]
+        .as_array()
+        .is_some_and(|ms| ms.iter().any(|entry| entry["modelId"] == model))
+    {
+        request(
+            p,
+            3,
+            "session/set_model",
+            json!({"sessionId":id,"modelId":model}),
+        )?;
+    } else {
+        return Err("ACP model unavailable".into());
     }
+    wait(p, 3)?;
+    Ok(())
+}
+
+struct Permission {
+    rpc: Value,
+    key: String,
+    allow: String,
+    reject: Option<String>,
+}
+
+fn unique_option(options: &[Value], kind: &str) -> Option<String> {
+    let mut matches = options.iter().filter(|o| o["kind"] == kind);
+    let id = matches.next()?["optionId"].as_str()?;
+    (matches.next().is_none()
+        && !id.is_empty()
+        && options.iter().filter(|o| o["optionId"] == id).count() == 1)
+        .then(|| id.to_owned())
+}
+
+fn permission_response(rpc: &Value, selected: Option<&str>) -> Value {
+    let outcome = match selected {
+        Some(id) => json!({"outcome":"selected","optionId":id}),
+        None => json!({"outcome":"cancelled"}),
+    };
+    json!({"jsonrpc":"2.0","id":rpc,"result":{"outcome":outcome}})
+}
+
+fn cancel(p: &mut Process, id: &str, rpc: Option<&Value>) -> Outcome {
+    let notification = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}});
+    if let Some(rpc) = rpc {
+        p.send(notification)?;
+        p.interrupt(permission_response(rpc, None))
+    } else {
+        p.interrupt(notification)
+    }
+}
+
+#[derive(Default)]
+struct Tools(std::collections::HashMap<String, Value>);
+
+impl Tools {
+    fn merge(&mut self, update: &Value) -> Option<String> {
+        let key = update["toolCallId"].as_str().filter(|s| !s.is_empty());
+        let mut details = key
+            .and_then(|id| self.0.remove(id))
+            .unwrap_or_else(|| json!({}));
+        if update["sessionUpdate"] == "tool_call" {
+            details = json!({});
+        }
+        for (name, value) in update.as_object()? {
+            if name != "sessionUpdate" {
+                details[name] = value.clone();
+            }
+        }
+        let text = details.to_string();
+        if text.len() > 4096 {
+            return None;
+        }
+        let identified = details["title"].as_str().is_some_and(|s| {
+            !s.trim().is_empty() && Some(s.trim()) != key && !s.chars().any(char::is_control)
+        });
+        if let Some(key) = key
+            && self.0.len() < 64
+        {
+            self.0.insert(key.to_owned(), details);
+        }
+        identified.then_some(text)
+    }
+}
+
+pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
+    let resume = match &input["native_id"] {
+        Value::Null => None,
+        Value::String(id) if valid_session_id(id) => Some(id.as_str()),
+        _ => return Err("invalid ACP session".into()),
+    };
+    let capabilities = initialize(p)?;
+    let restore = if capabilities["sessionCapabilities"]["resume"].is_object() {
+        Some("session/resume")
+    } else if capabilities["loadSession"] == true {
+        Some("session/load")
+    } else {
+        None
+    };
     let mut params = json!({"cwd":field(input,"cwd")?,"mcpServers":[]});
     let method = if let Some(id) = resume {
         params["sessionId"] = json!(id);
-        "session/load"
+        restore.ok_or("ACP agent cannot resume sessions")?
     } else {
         "session/new"
     };
@@ -56,26 +174,14 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
         Some(id) => id,
         None => field(&session, "sessionId")?,
     };
-    if !identifier(id) {
+    if !valid_session_id(id) {
         return Err("invalid ACP session".into());
     }
-    if capabilities["loadSession"] == true {
+    if restore.is_some() {
         event(emit, "native_id", id)
     }
     if let Some(m) = model(input) {
-        if !session["models"]["availableModels"]
-            .as_array()
-            .is_some_and(|ms| ms.iter().any(|entry| entry["modelId"] == m))
-        {
-            return Err("ACP model unavailable".into());
-        }
-        request(
-            p,
-            3,
-            "session/set_model",
-            json!({"sessionId":id,"modelId":m}),
-        )?;
-        wait(p, 3)?;
+        select_model(p, &session, id, m)?;
     }
     request(
         p,
@@ -84,24 +190,32 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
         json!({"sessionId":id,"prompt":[{"type":"text","text":input["text"]}]}),
     )?;
     p.ready();
-    let mut pending = None;
+    let mut tools = Tools::default();
+    let mut pending: Option<Permission> = None;
     let mut serial = 0;
     loop {
         let v = match p.next()? {
             Message::Control(c) => {
-                match field(&c,"op")?{
-                    "interrupt"=>return p.interrupt(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})),
-                    "respond"=>{
-                        let (rpc,key,allow)=pending.take().ok_or("no pending ACP permission")?;
-                        if c["decision_id"]!=key{return Err("expired ACP permission".into())}
-                        let outcome=match field(&c,"answer")?{
-                            "allow_once"=>json!({"outcome":"selected","optionId":allow}),
-                            "deny"=>json!({"outcome":"cancelled"}),
-                            _=>return Err("invalid ACP permission".into()),
-                        };
-                        p.send(json!({"jsonrpc":"2.0","id":rpc,"result":{"outcome":outcome}}))?;
+                match field(&c, "op")? {
+                    "interrupt" => {
+                        return cancel(p, id, pending.as_ref().map(|permission| &permission.rpc));
                     }
-                    _=>return Err("unsupported ACP control".into())
+                    "respond" => {
+                        let permission = pending.take().ok_or("no pending ACP permission")?;
+                        if c["decision_id"] != permission.key {
+                            return Err("expired ACP permission".into());
+                        }
+                        let selected = match field(&c, "answer")? {
+                            "allow_once" => &permission.allow,
+                            "deny" => match &permission.reject {
+                                Some(reject) => reject,
+                                None => return cancel(p, id, Some(&permission.rpc)),
+                            },
+                            _ => return Err("invalid ACP permission".into()),
+                        };
+                        p.send(permission_response(&permission.rpc, Some(selected)))?;
+                    }
+                    _ => return Err("unsupported ACP control".into()),
                 }
                 continue;
             }
@@ -129,36 +243,57 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                 return Err("unexpected ACP request".into());
             }
             let options = params["options"].as_array().ok_or("missing ACP choices")?;
-            let allow = options
-                .iter()
-                .find(|o| o["kind"] == "allow_once")
-                .and_then(|o| o["optionId"].as_str());
-            let text = params["toolCall"].to_string();
-            let Some(allow) = allow.filter(|s| {
-                !s.is_empty()
-                    && options.iter().filter(|o| o["optionId"] == *s).count() == 1
-                    && text.len() <= 4096
-                    && params["toolCall"].is_object()
-            }) else {
-                p.send(json!({"jsonrpc":"2.0","id":v["id"],"result":{"outcome":{"outcome":"cancelled"}}}))?;
+            let reject = unique_option(options, "reject_once");
+            let Some((allow, mut text)) =
+                unique_option(options, "allow_once").zip(tools.merge(&params["toolCall"]))
+            else {
+                if reject.is_none() {
+                    event(
+                        emit,
+                        "notice",
+                        "Cannot safely reject this ACP action. Cancelling the turn.",
+                    );
+                    return cancel(p, id, Some(&v["id"]));
+                }
+                p.send(permission_response(&v["id"], reject.as_deref()))?;
                 continue;
             };
+            if reject.is_none() {
+                text.push_str(
+                    "\nDeny will cancel this turn because the agent offers no one-time rejection.",
+                );
+            }
             serial += 1;
             let key = format!("acp-{serial}");
             emit(
                 json!({"kind":"approval","text":text,"data":{"decision_id":key,"choices":["deny","allow_once"]}}),
             );
-            pending = Some((v["id"].clone(), key, allow.to_owned()));
+            pending = Some(Permission {
+                rpc: v["id"].clone(),
+                key,
+                allow,
+                reject,
+            });
         } else if v["method"] == "session/update" {
             let update = &params["update"];
             match field(update, "sessionUpdate")? {
-                "agent_message_chunk" if update["content"]["type"] == "text" => {
-                    event(emit, "delta", field(&update["content"], "text")?)
+                "agent_message_chunk" if update["content"]["type"] == "text" => event(
+                    emit,
+                    "delta",
+                    update["content"]["text"]
+                        .as_str()
+                        .ok_or("invalid ACP text chunk")?,
+                ),
+                "tool_call" | "tool_call_update" => {
+                    tools.merge(update);
+                    event(emit, "tool", &update.to_string())
                 }
-                "tool_call" | "tool_call_update" => event(emit, "tool", &update.to_string()),
                 "plan" => event(emit, "plan", &update["entries"].to_string()),
                 _ => {}
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

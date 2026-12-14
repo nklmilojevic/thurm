@@ -214,6 +214,10 @@ void thurm_string_free(char *s);
  *   {"Selection":{"pane":1,"op":{"Start":{"col":0,"row":0,"right_half":false,"kind":"Simple"}}}}
  *   {"Search":{"pane":1,"query":"error","direction":"Backward"}}
  *   {"Scroll":{"pane":1,"scroll":"PageUp"}}   {"Scroll":{"pane":1,"scroll":{"Lines":3}}}
+ * Managed chat requires thurm_has_capability(client, "managed-chat-v1").
+ * Both envelopes carry a JSON string, limited to 4 MiB of decoded UTF-8 per payload.
+ *   Request  {"ManagedChat":{"payload":"{\"op\":\"list\"}"}}
+ *   Response {"ManagedChat":{"payload":"{\"threads\":[],\"providers\":[],\"persistent\":false}"}}
  * Blocks until the daemon answers. Returns a JSON `Response` such as {"PaneCreated":{"pane":5}},
  * "Ok", {"Text":"..."}, {"Layout":"..."|null}, or {"error":"message"}. Free the result.
  * ------------------------------------------------------------------------------------- */

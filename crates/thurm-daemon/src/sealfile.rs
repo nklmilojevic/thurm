@@ -1744,7 +1744,8 @@ pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd>
     #[cfg(target_os = "macos")]
     let path = physical.as_deref().unwrap_or(path);
     let mut dir: OwnedFd = File::open(if path.is_absolute() { "/" } else { "." })?.into();
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         let name = match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(name) => CString::new(name.as_bytes())?,
@@ -1756,22 +1757,42 @@ pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd>
             }
         };
         let parent = dir.as_raw_fd();
+        // Linux permits traversal through search-only ancestors. The leaf
+        // must remain readable for flock, reads and directory fsync.
+        let access = if components.peek().is_none() {
+            libc::O_RDONLY
+        } else {
+            #[cfg(target_os = "linux")]
+            { libc::O_PATH }
+            #[cfg(not(target_os = "linux"))]
+            { libc::O_RDONLY }
+        };
         let open = || unsafe {
             libc::openat(
                 parent,
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         let mut fd = open();
         if fd < 0 && create && io::Error::last_os_error().kind() == ErrorKind::NotFound {
+            // Reopen the pinned directory before making a change. O_PATH
+            // descriptors cannot be synced and the parent may have moved.
+            let sync_parent = unsafe {
+                libc::openat(parent, c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            };
+            if sync_parent < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sync_parent = unsafe { OwnedFd::from_raw_fd(sync_parent) };
             if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } != 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != ErrorKind::AlreadyExists {
                     return Err(err);
                 }
             } else {
-                fsync_fd(parent)?;
+                fsync_fd(sync_parent.as_raw_fd())?;
             }
             fd = open();
         }
@@ -2354,6 +2375,20 @@ mod tests {
             std::env::temp_dir().join(format!("thurm-sealfile-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_key_directory_under_search_only_ancestor() {
+        let parent = temp_dir("search-only");
+        let leaf = parent.join("private");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let dir = private_dir_walk(&leaf, true);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

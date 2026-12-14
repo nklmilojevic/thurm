@@ -37,7 +37,7 @@ impl Storage {
         Self::with_keyring(state_dir, ring.as_ref()).map_err(message)
     }
 
-    fn with_keyring(state_dir: &Path, ring: &dyn KeyringBackend) -> io::Result<Self> {
+    pub(super) fn with_keyring(state_dir: &Path, ring: &dyn KeyringBackend) -> io::Result<Self> {
         let parent = sealfile::private_dir_walk(state_dir, true)?;
         let name = c"managed-chat";
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
@@ -261,6 +261,9 @@ mod tests {
         drop(store);
         let reopened = f.open().unwrap();
         assert!(!temp.exists());
+        let intact = fs::read(f.path()).unwrap();
+        assert!(reopened.save(b"before load").is_err());
+        assert_eq!(fs::read(f.path()).unwrap(), intact);
         assert_eq!(reopened.load().unwrap().unwrap(), secret);
         reopened.save(&[]).unwrap();
         assert!(!f.path().exists());

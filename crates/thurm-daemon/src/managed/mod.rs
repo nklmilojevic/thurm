@@ -1,11 +1,19 @@
 //! One host-owned journal, shared by the authenticated clients of this daemon.
+//!
+//! Admission is shared for requests. An upgrade takes exclusive admission and
+//! asks the actor to flush, deferring if a worker still owns a checkout or
+//! provider, or an in-memory journal would be lost. Returning from an aborted
+//! exec drops the guard. Shutdown closes admission permanently and waits for
+//! the journal thread, including provider teardown. Disconnect only drops views.
 
 mod drivers;
 mod engine;
 mod storage;
 
 use engine::Engine;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -18,16 +26,37 @@ pub(crate) struct ManagedChat {
     persistent: bool,
     remote: bool,
     closed: AtomicBool,
-    engine: OnceLock<Result<Engine, String>>,
+    admission: RwLock<()>,
+    initializing: Mutex<()>,
+    policy: Arc<Policy>,
+    engine: OnceLock<Engine>,
+}
+
+// A short revoke/restore between actor polls must still cancel existing
+// turns. Retain only roots continuously trusted since the last poll.
+#[derive(Default)]
+struct Policy {
+    blocked: AtomicBool,
+    retained: Mutex<Option<Vec<PathBuf>>>,
+}
+
+fn roots(config: &AgentsConfig) -> Vec<PathBuf> {
+    let mut roots = config.managed_roots.clone();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 impl ManagedChat {
     pub(crate) fn new(config: &AgentsConfig) -> Self {
         Self {
-            roots: config.managed_roots.clone(),
+            roots: roots(config),
             persistent: config.managed_persist,
             remote: config.managed_remote,
             closed: AtomicBool::new(false),
+            admission: RwLock::new(()),
+            initializing: Mutex::new(()),
+            policy: Arc::default(),
             engine: OnceLock::new(),
         }
     }
@@ -37,9 +66,53 @@ impl ManagedChat {
     pub(crate) fn enabled(&self, config: &AgentsConfig, local: bool) -> bool {
         !self.closed.load(Ordering::Acquire)
             && !self.roots.is_empty()
-            && self.roots == config.managed_roots
+            && self.roots == roots(config)
             && self.persistent == config.managed_persist
             && (local || (self.remote && config.managed_remote))
+    }
+
+    // Called under the config publication lock. Never wait on storage or
+    // provider I/O here. The actor checks revocations before granting Ready.
+    pub(crate) fn apply_config(&self, config: &AgentsConfig) {
+        let current = roots(config);
+        let changed = self.roots != current;
+        self.policy.blocked.store(
+            changed || self.persistent != config.managed_persist,
+            Ordering::Release,
+        );
+        if changed {
+            self.policy
+                .retained
+                .lock()
+                .get_or_insert_with(|| self.roots.clone())
+                .retain(|root| current.binary_search(root).is_ok());
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.admission.is_locked() || self.engine.get().is_some_and(Engine::active)
+    }
+
+    pub(crate) fn for_upgrade(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        let guard = self.admission.try_write()?;
+        if self.closed.load(Ordering::Acquire)
+            || self.engine.get().is_some_and(|e| !e.can_upgrade())
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn engine(&self, open: impl FnOnce() -> Result<Engine, String>) -> Result<&Engine, String> {
+        let _guard = self.initializing.lock();
+        if self.closed.load(Ordering::Acquire) || self.policy.blocked.load(Ordering::Acquire) {
+            return Err("managed chat unavailable".into());
+        }
+        if let Some(engine) = self.engine.get() {
+            return Ok(engine);
+        }
+        let engine = open()?;
+        Ok(self.engine.get_or_init(|| engine))
     }
 
     fn initialize(&self, state_dir: &Path) -> Result<Engine, String> {
@@ -64,7 +137,7 @@ impl ManagedChat {
         } else {
             Storage::memory()
         };
-        Ok(Engine::new_with_roots(storage, roots))
+        Engine::open(storage, roots, self.policy.clone())
     }
 
     pub(crate) fn request(
@@ -75,14 +148,8 @@ impl ManagedChat {
         client: u64,
         local: bool,
     ) -> Result<String, String> {
-        let engine = self
-            .engine
-            .get_or_init(|| self.initialize(state_dir))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err("managed chat is shutting down".into());
-        }
+        let _guard = self.admission.try_read().ok_or("managed chat upgrading")?;
+        let engine = self.engine(|| self.initialize(state_dir))?;
         let reply = engine.request(request, pane, client, local)?;
         let payload = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
         if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
@@ -92,17 +159,15 @@ impl ManagedChat {
     }
 
     pub(crate) fn disconnect(&self, client: u64) {
-        if let Some(Ok(engine)) = self.engine.get() {
+        if let Some(engine) = self.engine.get() {
             engine.disconnect(client);
         }
     }
 
     pub(crate) fn shutdown(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel)
-            && let Ok(engine) = self
-                .engine
-                .get_or_init(|| Err("managed chat closed".into()))
-        {
+        self.closed.store(true, Ordering::Release);
+        let _guard = self.initializing.lock();
+        if let Some(engine) = self.engine.get() {
             engine.shutdown();
         }
     }

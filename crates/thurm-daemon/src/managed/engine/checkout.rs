@@ -1,4 +1,6 @@
 use super::*;
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -52,7 +54,7 @@ impl Plan {
         })
     }
 
-    pub(super) fn create(&self, roots: &[PathBuf]) -> Result<(), String> {
+    pub(super) fn create(self, roots: &[PathBuf]) -> Result<Prepared, String> {
         verify(&self.source, roots)?;
         let dest = Path::new(&self.dest);
         let parent = dest
@@ -76,20 +78,105 @@ impl Plan {
             .mode(0o700)
             .create(dest)
             .map_err(|_| "cannot reserve worktree directory")?;
-        let result = verify(&self.dest, roots).and_then(|()| {
-            git(
-                &self.source,
-                &[
-                    "worktree", "add", "--detach", "--quiet", "--", &self.dest, &self.head,
-                ],
-            )
-            .map(|_| ())
-        });
-        if result.is_err() {
-            // Never recurse into a checkout which may now hold user files.
-            let _ = std::fs::remove_dir(dest);
+        let prepared = Prepared {
+            directory: open_directory(dest)?,
+            plan: self,
+        };
+        let plan = &prepared.plan;
+        prepared.check_identity(roots)?;
+        if let Err(err) = git(
+            &plan.source,
+            &[
+                "worktree", "add", "--detach", "--quiet", "--", &plan.dest, &plan.head,
+            ],
+        ) {
+            // An unsuccessful add may have left a partial checkout. Only
+            // release our original reservation if it is still empty.
+            if prepared.check_identity(roots).is_ok() {
+                let _ = std::fs::remove_dir(&plan.dest);
+            }
+            return Err(err);
         }
-        result
+        prepared.check_identity(roots)?;
+        Ok(prepared)
+    }
+}
+
+fn open_directory(path: &Path) -> Result<File, String> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| "cannot open worktree directory".into())
+}
+
+// Keep the original inode pinned across the readiness handshake. Never clean
+// up by path alone, or after handing the directory to a provider.
+pub(super) struct Prepared {
+    plan: Plan,
+    directory: File,
+}
+
+impl Prepared {
+    fn check_identity(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let dest = &self.plan.dest;
+        verify(dest, roots)?;
+        let original = self.directory.metadata().map_err(|_| "lost worktree")?;
+        let current = std::fs::symlink_metadata(dest).map_err(|_| "lost worktree")?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err("worktree replaced".into());
+        }
+        Ok(())
+    }
+
+    fn remove_unused(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let Plan {
+            source,
+            dest,
+            head: expected,
+        } = &self.plan;
+        self.check_identity(roots)?;
+        verify(source, roots)?;
+        repository(source, roots)?;
+        safe_config(source)?;
+        if !std::fs::symlink_metadata(Path::new(dest).join(".git")).is_ok_and(|m| m.is_file())
+            || repository(dest, roots)? != *dest
+        {
+            return Err("worktree moved".into());
+        }
+        safe_config(dest)?;
+        // Git's ordinary removal allows ignored files. Reject them too, along
+        // with a new commit, an attached branch or local submodule changes.
+        if head(dest)? != *expected
+            || command(dest, &["symbolic-ref", "-q", "HEAD"])?.0 != 1
+            || !git(
+                dest,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--ignored",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?
+            .is_empty()
+        {
+            return Err("worktree changed".into());
+        }
+        self.check_identity(roots)?;
+        git(source, &["worktree", "remove", "--", dest])?;
+        Ok(())
+    }
+
+    pub(super) fn cancel(self, roots: &[PathBuf], reason: String) -> String {
+        if let Err(err) = self.remove_unused(roots) {
+            let message = format!("{reason}. Retained worktree at {} ({err})", self.plan.dest);
+            // During shutdown the journal actor may already be gone.
+            log::warn!("{message}");
+            return message;
+        }
+        reason
     }
 }
 
@@ -122,7 +209,7 @@ fn head(cwd: &str) -> Result<String, String> {
     Ok(hash.into())
 }
 
-fn repository(cwd: &str, roots: &[PathBuf]) -> Result<(), String> {
+fn repository(cwd: &str, roots: &[PathBuf]) -> Result<String, String> {
     let bytes = git(
         cwd,
         &[
@@ -145,8 +232,101 @@ fn repository(cwd: &str, roots: &[PathBuf]) -> Result<(), String> {
     match std::fs::symlink_metadata(admin) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err("unsafe Git worktree metadata directory".into()),
+        _ => Err("unsafe Git worktree metadata directory"),
+    }?;
+    Ok(text.lines().next().unwrap().to_owned())
+}
+
+// Porcelain v2 includes the staged blob IDs, even when a subsequent
+// unstaged edit hides that change in the working file.
+fn status_path(record: &[u8]) -> Option<&[u8]> {
+    let fields = match record.first()? {
+        b'1' => 9,
+        b'u' => 11,
+        b'?' => 2,
+        _ => return None,
+    };
+    record.splitn(fields, |b| *b == b' ').nth(fields - 1)
+}
+
+fn fingerprint(top: &str, status: &[u8]) -> Option<String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let root = open_directory(Path::new(top)).ok()?;
+    let mut hash = Sha256::new();
+    hash.update(status);
+    let mut remaining = 8 * 1024 * 1024;
+    let mut buf = [0; 16384];
+    for (index, record) in status
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .enumerate()
+    {
+        if index >= 512 {
+            return None;
+        }
+        let path = status_path(record)?;
+        if record.starts_with(b"1 ") && (record[3] == b'D' || record.starts_with(b"1 D.")) {
+            continue;
+        }
+        // Walk from the verified repository root. Never follow links, even
+        // if a parent directory is replaced between status and open.
+        let mut dir = root.try_clone().ok()?;
+        let mut components = path.split(|b| *b == b'/').peekable();
+        while let Some(part) = components.next() {
+            if matches!(part, b"" | b"." | b"..") {
+                return None;
+            }
+            let name = std::ffi::CString::new(part).ok()?;
+            let last = components.peek().is_none();
+            let flags = libc::O_RDONLY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK
+                | if last { 0 } else { libc::O_DIRECTORY };
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                if !last {
+                    return None;
+                }
+                let len = unsafe {
+                    libc::readlinkat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                let target = buf.get(..usize::try_from(len).ok()?)?;
+                if target.len() == buf.len() {
+                    return None;
+                }
+                hash.update(b"link");
+                hash.update(Sha256::digest(target));
+                break;
+            }
+            dir = unsafe { File::from_raw_fd(fd) };
+            if last {
+                let meta = dir.metadata().ok()?;
+                if !meta.is_file() || meta.len() > remaining {
+                    return None;
+                }
+                let mut content = Sha256::new();
+                let mut reader = dir.take(remaining + 1);
+                loop {
+                    let n = reader.read(&mut buf).ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    remaining = remaining.checked_sub(n as u64)?;
+                    content.update(&buf[..n]);
+                }
+                hash.update(meta.mode().to_le_bytes());
+                hash.update(content.finalize());
+                break;
+            }
+        }
     }
+    Some(format!("{:?}", hash.finalize().as_slice()))
 }
 
 pub(super) fn inspect(
@@ -154,27 +334,34 @@ pub(super) fn inspect(
     isolated: bool,
     roots: &[PathBuf],
 ) -> Result<(String, String, Vec<String>), String> {
-    if let Err(err) = repository(cwd, roots) {
-        if isolated {
-            return Err(err);
+    let top = match repository(cwd, roots) {
+        Ok(top) => top,
+        Err(err) => {
+            if isolated {
+                return Err(err);
+            }
+            return Ok((
+                String::new(),
+                String::new(),
+                vec!["Shared writable directory. Git state unavailable.".into()],
+            ));
         }
-        return Ok((
-            String::new(),
-            String::new(),
-            vec!["Shared writable directory. Git state unavailable.".into()],
-        ));
-    }
+    };
     safe_config(cwd)?;
     let head = head(cwd)?;
     let status = git(
         cwd,
         &[
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
             "-z",
             "--no-renames",
             "--ignore-submodules=all",
-            "--untracked-files=normal",
+            if isolated {
+                "--untracked-files=normal"
+            } else {
+                "--untracked-files=all"
+            },
         ],
     )?;
     let mut notes = vec![if isolated {
@@ -182,24 +369,34 @@ pub(super) fn inspect(
     } else {
         "Shared writable checkout includes local changes and untracked files.".into()
     }];
+    let state = if isolated {
+        format!("{:?}", Sha256::digest(&status).as_slice())
+    } else {
+        fingerprint(&top, &status).unwrap_or_else(|| {
+            notes.push("Live checkout. File contents could not be fully verified. Only Git status will be checked.".into());
+            format!("live-{:?}", Sha256::digest(&status).as_slice())
+        })
+    };
     let mut paths = status.split(|b| *b == 0).filter(|p| !p.is_empty());
     for path in paths.by_ref().take(24) {
-        notes.push(
-            String::from_utf8_lossy(path)
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(160)
-                .collect(),
-        );
+        let status = match path.first() {
+            Some(b'?') => "??",
+            _ => path
+                .get(2..4)
+                .and_then(|xy| std::str::from_utf8(xy).ok())
+                .unwrap_or("  "),
+        };
+        let name: String = String::from_utf8_lossy(status_path(path).unwrap_or(path))
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(157)
+            .collect();
+        notes.push(format!("{status} {name}"));
     }
     if paths.next().is_some() {
         notes.push("Additional paths omitted.".into());
     }
-    Ok((
-        head,
-        format!("{:?}", Sha256::digest(status).as_slice()),
-        notes,
-    ))
+    Ok((head, state, notes))
 }
 
 fn git(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -242,10 +439,13 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     ])
     .args(args)
     .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .process_group(0);
-    let mut child = crate::pty::spawn_locked(&mut cmd).map_err(|_| "cannot launch Git")?;
+    .stderr(Stdio::null());
+    run_command(&mut cmd, Duration::from_secs(5))
+}
+
+fn run_command(cmd: &mut Command, timeout: Duration) -> Result<(i32, Vec<u8>), String> {
+    cmd.stdout(Stdio::piped()).process_group(0);
+    let mut child = crate::pty::spawn_locked(cmd).map_err(|_| "cannot launch Git")?;
     let start = Instant::now();
     let mut bytes = Vec::new();
     let mut pipe = child.stdout.take().unwrap();
@@ -256,13 +456,13 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
         }
         let mut buf = [0; 8192];
         loop {
-            if start.elapsed() > Duration::from_secs(5) {
+            if start.elapsed() > timeout {
                 return Err("Git operation timed out");
             }
             match pipe.read(&mut buf) {
                 Ok(0) => {
                     if let Ok(Some(status)) = child.try_wait() {
-                        return Ok((status.code().ok_or("Git terminated")?, bytes));
+                        return Ok(status);
                     }
                 }
                 Ok(n) => {
@@ -278,9 +478,243 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
             thread::sleep(Duration::from_millis(5));
         }
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    match result {
+        // try_wait reaped the leader. Never signal its ID again, even if
+        // the exit was due to a signal.
+        Ok(status) => Ok((status.code().ok_or("Git terminated")?, bytes)),
+        Err(err) => {
+            // The unreaped leader still owns this process group ID.
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = child.wait();
+            Err(err.into())
+        }
     }
-    result.map_err(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Repo(PathBuf);
+
+    impl Repo {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(id().unwrap());
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            let repo = Self(path);
+            repo.git(&["init", "-q"]);
+            fs::write(repo.0.join("tracked"), "committed").unwrap();
+            fs::write(repo.0.join(".gitignore"), "ignored\n").unwrap();
+            repo.git(&["add", "tracked", ".gitignore"]);
+            repo.git(&[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-qm",
+                "base",
+            ]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> Vec<u8> {
+            git(self.cwd(), args).unwrap()
+        }
+
+        fn cwd(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        fn roots(&self) -> &[PathBuf] {
+            std::slice::from_ref(&self.0)
+        }
+
+        fn plan(&self) -> Plan {
+            let (head, _, _) = inspect(self.cwd(), true, self.roots()).unwrap();
+            Plan::new(self.cwd(), self.roots(), head).unwrap()
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn detached_checkout_only_contains_committed_files() {
+        let repo = Repo::new();
+        fs::write(repo.0.join("tracked"), "dirty").unwrap();
+        fs::write(repo.0.join("untracked"), "private").unwrap();
+        let tree = repo.plan().create(repo.roots()).unwrap();
+        let dest = Path::new(&tree.plan.dest);
+        assert_eq!(fs::read(dest.join("tracked")).unwrap(), b"committed");
+        assert!(!dest.join("untracked").exists());
+        assert_eq!(fs::read(repo.0.join("tracked")).unwrap(), b"dirty");
+        assert_eq!(fs::read(repo.0.join("untracked")).unwrap(), b"private");
+    }
+
+    #[test]
+    fn cancelled_launch_removes_only_unused_clean_worktree() {
+        let repo = Repo::new();
+        let list = || repo.git(&["worktree", "list", "--porcelain"]);
+        let original = list();
+        let (tx, rx) = bounded(8);
+        let mut actor = Actor {
+            roots: repo.roots().to_vec(),
+            journal: Journal::default(),
+            storage: Storage::memory(),
+            live: HashMap::new(),
+            views: HashMap::new(),
+            tx,
+        };
+        for change in [None, Some("tracked"), Some("ignored")] {
+            let plan = repo.plan();
+            let dest = PathBuf::from(&plan.dest);
+            actor.launch(Job {
+                id: id().unwrap(),
+                input: json!({"cwd":dest}),
+                checkout: Some(plan),
+            });
+            let Message::Ready(_, ack) = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
+                panic!("checkout failed before readiness");
+            };
+            assert!(dest.join(".git").is_file());
+            if let Some(file) = change {
+                fs::write(dest.join(file), "keep me").unwrap();
+            }
+            ack.send(false).unwrap();
+            let Message::Done(_, Err(reason)) = rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            else {
+                panic!("provider must not run");
+            };
+            if let Some(file) = change {
+                assert!(reason.contains(dest.to_str().unwrap()));
+                assert_eq!(fs::read(dest.join(file)).unwrap(), b"keep me");
+            } else {
+                assert!(!dest.exists(), "{reason}");
+                assert_eq!(list(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_commit_rejects_second_edit_to_dirty_file() {
+        let repo = Repo::new();
+        let mut actor = Actor {
+            roots: repo.roots().to_vec(),
+            journal: Journal::default(),
+            storage: Storage::memory(),
+            live: HashMap::new(),
+            views: HashMap::new(),
+            tx: bounded(1).0,
+        };
+        let mut request = Request {
+            req: json!({"pane":1,"provider":"fake","text":"start"}),
+            pane: Some((1, repo.0.clone())),
+            client: 1,
+            local: true,
+            reply: bounded(1).0,
+        };
+        let job = actor.begin(&request, "start").unwrap();
+        let chat = actor.journal.chat(&job.id).unwrap();
+        request.req = json!({"mode":"delegate","text":"task","isolation":"shared","seq":chat.seq,"provider":"fake"});
+        let path = repo.0.join("tracked");
+        fs::write(&path, "first").unwrap();
+        let (preview, reply) = actor.preview(&request, chat).unwrap();
+        request.req = json!({"preview_id":reply["preview_id"]});
+        actor.journal.receipts.insert(
+            id().unwrap(),
+            Receipt {
+                digest: [0; 32],
+                issued: now(),
+                scope: job.id,
+                reply: Ok(reply),
+                preview: Some(preview),
+            },
+        );
+        assert!(actor.commit(&request).is_ok());
+        fs::write(path, "other").unwrap();
+        assert!(matches!(actor.commit(&request), Err(e) if e.contains("checkout changed")));
+    }
+
+    #[test]
+    fn shared_state_tracks_index_and_nested_untracked_content() {
+        let repo = Repo::new();
+        let state = || inspect(repo.cwd(), false, repo.roots()).unwrap().1;
+        let path = repo.0.join("tracked");
+        let stage = |bytes| {
+            fs::write(&path, bytes).unwrap();
+            repo.git(&["add", "tracked"]);
+            fs::write(&path, "same working file").unwrap();
+            state()
+        };
+        assert_ne!(stage("one"), stage("two"));
+        fs::create_dir(repo.0.join("new")).unwrap();
+        let untracked = repo.0.join("new/file with spaces");
+        fs::write(&untracked, "one").unwrap();
+        let before = state();
+        fs::write(&untracked, "two").unwrap();
+        assert_ne!(before, state());
+        File::create(untracked)
+            .unwrap()
+            .set_len(9 * 1024 * 1024)
+            .unwrap();
+        let (_, state, notes) = inspect(repo.cwd(), false, repo.roots()).unwrap();
+        assert!(state.starts_with("live-"));
+        assert!(notes.iter().any(|n| n.contains("Live checkout")));
+    }
+
+    #[test]
+    fn fingerprint_never_follows_file_or_parent_links() {
+        use std::os::unix::fs::symlink;
+        let repo = Repo::new();
+        let other = Repo::new();
+        symlink(&other.0, repo.0.join("parent")).unwrap();
+        assert!(fingerprint(repo.cwd(), b"? parent/tracked\0").is_none());
+        let file = other.0.join("tracked");
+        symlink(&file, repo.0.join("link")).unwrap();
+        let before = fingerprint(repo.cwd(), b"? link\0").unwrap();
+        fs::write(file, "outside").unwrap();
+        assert_eq!(fingerprint(repo.cwd(), b"? link\0").unwrap(), before);
+    }
+
+    #[test]
+    fn replaced_worktree_directory_is_preserved() {
+        let repo = Repo::new();
+        let prepared = repo.plan().create(repo.roots()).unwrap();
+        let path = PathBuf::from(&prepared.plan.dest);
+        fs::rename(&path, repo.0.join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("user"), "preserved").unwrap();
+        assert!(
+            prepared
+                .remove_unused(repo.roots())
+                .unwrap_err()
+                .contains("replaced")
+        );
+        assert_eq!(fs::read(path.join("user")).unwrap(), b"preserved");
+    }
+
+    #[test]
+    fn timeout_stops_checkout_descendant() {
+        let repo = Repo::new();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&repo.0)
+            .args(["-c", "(touch ready; sleep 1; touch escaped) & wait"]);
+        assert_eq!(
+            run_command(&mut cmd, Duration::from_millis(400)).unwrap_err(),
+            "Git operation timed out"
+        );
+        assert!(repo.0.join("ready").exists());
+        thread::sleep(Duration::from_secs(1));
+        assert!(!repo.0.join("escaped").exists());
+    }
 }

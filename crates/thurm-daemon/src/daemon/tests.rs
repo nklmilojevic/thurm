@@ -15751,8 +15751,8 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
         root.join("state"),
         Arc::new(AtomicBool::new(false)),
     );
-    let (client, _rx) = daemon.add_client();
-    let hello = || {
+    let (client, rx) = daemon.add_client();
+    let hello = |offer: bool| {
         let Response::Hello { capabilities, .. } = daemon
             .dispatch(
                 &client,
@@ -15760,7 +15760,7 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
                     client: "chat-test".into(),
                     version: PROTOCOL_VERSION,
                     ui: false,
-                    capabilities: vec![thurm_proto::CAP_MANAGED_CHAT.into()],
+                    capabilities: if offer { vec![thurm_proto::CAP_MANAGED_CHAT.into()] } else { vec![] },
                 },
             )
             .unwrap()
@@ -15779,16 +15779,40 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
             },
         )
     };
-    assert!(!hello());
+    assert!(!hello(true));
     assert!(list().is_err());
     *client.principal.lock() = Some(thurm_proto::Principal {
         kind: thurm_proto::PrincipalKind::WireGuard,
         ..Default::default()
     });
-    assert!(!hello());
+    assert!(!hello(true));
     client.principal.lock().as_mut().unwrap().node = Some("paired-key".into());
     assert!(list().is_err());
-    assert!(hello());
+    assert!(!hello(false));
+    assert!(list().is_err());
+    assert!(hello(true));
+    client.revoked.store(true, Ordering::Release);
+    assert!(list().is_err());
+    client.revoked.store(false, Ordering::Release);
+    // Pin the only chat worker. Requests must wait in FIFO order without
+    // occupying capacity in the general request pool.
+    let (release, blocked) = std::sync::mpsc::channel();
+    daemon.managed_pool.try_submit(move || { let _ = blocked.recv(); }).unwrap();
+    for id in 1..=3 {
+        daemon.handle(&client, id, Request::ManagedChat { payload: r#"{"op":"list"}"#.into() });
+    }
+    let (tx, general) = std::sync::mpsc::channel();
+    daemon.request_pool.try_submit(move || tx.send(()).unwrap()).unwrap();
+    general.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    let mut ids = Vec::new();
+    while ids.len() < 3 {
+        if let ServerMessage::Response { id, result } = rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            assert!(result.is_ok());
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, [1, 2, 3]);
     let Response::ManagedChat { payload } = list().unwrap() else {
         panic!("expected chat list")
     };
@@ -15797,14 +15821,14 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     assert_eq!(data["threads"], serde_json::json!([]));
     daemon.config.write().agents.managed_remote = false;
     assert!(list().is_err());
-    assert!(!hello());
+    assert!(!hello(true));
     daemon.config.write().agents.managed_remote = true;
     client.share_pending.store(true, Ordering::Release);
-    assert!(!hello());
+    assert!(!hello(true));
     assert!(list().is_err());
     client.share_pending.store(false, Ordering::Release);
     client.share_authenticated.store(true, Ordering::Release);
-    assert!(!hello());
+    assert!(!hello(true));
     assert!(list().is_err());
     daemon.notify_shutdown();
     let _ = std::fs::remove_dir_all(root);

@@ -1,15 +1,19 @@
 #[cfg(not(test))]
-use super::drivers;
+use super::drivers::{self, MAX_EVENT};
 use super::storage::Storage;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     io::Read,
     path::PathBuf,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,17 +23,21 @@ use tests::drivers;
 mod checkout;
 mod handoff;
 #[cfg(test)]
+mod lifecycle;
+#[cfg(test)]
 mod tests;
 
 type Reply = Result<Value, String>;
 const WINDOW: u64 = 15 * 60 * 1000;
 const HISTORY: usize = 128 * 1024;
 const MAX_THREADS: usize = 24;
+const MAX_RECEIPTS: usize = 2048;
 const MAX_RUNS: usize = 8;
 const MAX_VIEWS: usize = 256;
 const MAX_CONTROLS: usize = 64;
 const MAX_PROMPT: usize = 32 * 1024;
 const MAX_INPUT: usize = 4 * 1024 * 1024;
+#[cfg(test)]
 const MAX_EVENT: usize = 16 * 1024;
 
 fn now() -> u64 {
@@ -96,6 +104,8 @@ struct Chat {
     seq: u64,
     events: VecDeque<Value>,
     bytes: usize,
+    #[serde(default)]
+    truncated: bool,
     parent_id: Option<String>,
     task_id: Option<String>,
     source_seq: Option<u64>,
@@ -103,7 +113,8 @@ struct Chat {
 
 impl Chat {
     fn summary(&self) -> Value {
-        json!({"id":self.id,"title":self.title,"pane":self.pane,"provider":self.session.provider,
+        json!({"id":self.id,"turn_id":self.turn,"title":self.title,"pane":self.pane,"provider":self.session.provider,
+            "resumable":self.session.native_id.is_some(),
             "model":self.session.model,"cwd":self.session.cwd,"status":self.status,"seq":self.seq,
             "parent_id":self.parent_id,"task_id":self.task_id,"source_seq":self.source_seq,"isolation":self.session.isolation})
     }
@@ -118,7 +129,13 @@ impl Chat {
         self.bytes += size(&event);
         self.events.push_back(event);
         while self.bytes > HISTORY || self.events.len() > 1024 {
-            self.bytes -= size(&self.events.pop_front().expect("nonempty journal"));
+            let removed = self.events.pop_front().expect("nonempty journal");
+            self.bytes -= size(&removed);
+            if removed["turn_id"] == self.turn
+                && matches!(removed["kind"].as_str(), Some("assistant" | "delta"))
+            {
+                self.truncated = true;
+            }
         }
     }
 
@@ -170,7 +187,7 @@ struct Receipt {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Journal {
-    trusted_roots: Vec<PathBuf>,
+    trusted_roots: BTreeSet<PathBuf>,
     clock: u64,
     chats: HashMap<String, Chat>,
     receipts: HashMap<String, Receipt>,
@@ -178,15 +195,16 @@ struct Journal {
 
 impl Journal {
     fn open(bytes: Option<Vec<u8>>, roots: &[PathBuf]) -> Result<Self, String> {
+        let trusted_roots = roots.iter().cloned().collect();
         let Some(bytes) = bytes else {
             return Ok(Self {
-                trusted_roots: roots.to_vec(),
+                trusted_roots,
                 ..Self::default()
             });
         };
         let journal: Self =
             serde_json::from_slice(&bytes).map_err(|_| "invalid managed chat journal")?;
-        if journal.trusted_roots != roots {
+        if journal.trusted_roots != trusted_roots {
             return Err("Managed chat project roots changed. Restore the original list or archive the existing journal.".into());
         }
         Ok(journal)
@@ -221,6 +239,13 @@ impl Journal {
         self.receipts
             .retain(|_, r| r.issued.saturating_add(WINDOW) > self.clock);
         let mut body = req.clone();
+        // A retry can only read a matching receipt. If the daemon restarted
+        // without durable state, never turn an uncertain send into a new action.
+        let receipt_only = match body.as_object_mut().and_then(|o| o.remove("receipt_only")) {
+            Some(Value::Bool(value)) => value,
+            Some(_) => return Err("invalid receipt_only flag".into()),
+            None => false,
+        };
         body.sort_all_objects();
         let digest = Sha256::digest(serde_json::to_vec(&(local, body)).unwrap()).into();
         if let Some(r) = self.receipts.get(&key) {
@@ -230,13 +255,16 @@ impl Journal {
                 Err("operation ID reused with different input".into())
             };
         }
+        if receipt_only {
+            return Err("No receipt available. Check the provider and project before starting a new operation.".into());
+        }
         // Always leave space for stopping all active workers.
-        if self.receipts.len() >= 2048
+        if self.receipts.len() >= MAX_RECEIPTS
             && !matches!(req["op"].as_str(), Some("cancel" | "interrupt"))
         {
             return Err("chat operation limit reached".into());
         }
-        if self.receipts.len() >= 2048 + MAX_RUNS {
+        if self.receipts.len() >= MAX_RECEIPTS + MAX_RUNS {
             return Err("chat operation limit reached".into());
         }
         Ok(Attempt::New {
@@ -275,11 +303,20 @@ struct Pending {
 }
 
 struct Live {
+    worker: Option<thread::JoinHandle<()>>,
     control: mpsc::Sender<Value>,
     started: Instant,
     sent: usize,
     cancelled: bool,
     pending: Option<Pending>,
+}
+
+impl Live {
+    fn stop(&mut self) {
+        self.cancelled = true;
+        // Disconnect forces the driver out even without interrupt support.
+        self.control = mpsc::channel().0;
+    }
 }
 
 struct Request {
@@ -293,7 +330,8 @@ struct Request {
 enum Message {
     Request(Request),
     Disconnect(u64),
-    Shutdown(Sender<()>),
+    Shutdown,
+    Upgrade(Sender<bool>),
     Ready(String, Sender<bool>),
     Output(String, Value),
     Done(String, Result<(), String>),
@@ -302,6 +340,8 @@ enum Message {
 pub(super) struct Engine {
     tx: Sender<Message>,
     lifecycle: Sender<Message>,
+    active: Arc<AtomicBool>,
+    actor: parking_lot::Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Engine {
@@ -309,39 +349,53 @@ impl Engine {
     pub(super) fn new(storage: Storage) -> Self {
         Self::new_with_roots(storage, vec![PathBuf::from("/")])
     }
+    #[cfg(test)]
     pub(super) fn new_with_roots(storage: Storage, roots: Vec<PathBuf>) -> Self {
+        Self::open(storage, roots, Arc::default()).unwrap()
+    }
+
+    pub(super) fn open(
+        storage: Storage,
+        roots: Vec<PathBuf>,
+        policy: Arc<super::Policy>,
+    ) -> Result<Self, String> {
         let (tx, rx) = bounded(32);
         let (lifecycle, control) = bounded(MAX_VIEWS + 1);
-        let sender = tx.clone();
-        let _ = thread::Builder::new()
+        let active = Arc::new(AtomicBool::new(false));
+        let busy = active.clone();
+        let journal = Journal::open(storage.load()?, &roots)?;
+        let mut actor = Actor {
+            roots,
+            journal,
+            storage,
+            live: HashMap::new(),
+            views: HashMap::new(),
+            tx: tx.clone(),
+        };
+        if actor.journal.recover() {
+            actor.save()?;
+        }
+        let handle = thread::Builder::new()
             .name("managed-journal".into())
-            .spawn(move || {
-                let state = storage.load().and_then(|bytes| Journal::open(bytes, &roots));
-                match state {
-                    Ok(journal) => {
-                        Actor {
-                            roots,
-                            journal,
-                            storage,
-                            live: HashMap::new(),
-                            views: HashMap::new(),
-                            tx: sender,
-                        }
-                        .run(rx,control);
-                    }
-                    Err(err) => {
-                        loop {
-                            crossbeam_channel::select! {
-                                recv(rx) -> msg => if let Ok(Message::Request(r))=msg{
-                                    let _=r.reply.send(Err(err.clone()));
-                                } else {break;},
-                                recv(control) -> msg => if !matches!(msg,Ok(Message::Disconnect(_))){break;}
-                            }
-                        }
-                    }
-                }
-            });
-        Self { tx, lifecycle }
+            .spawn(move || actor.run(rx, control, &busy, &policy))
+            .map_err(|_| "cannot start managed journal")?;
+        Ok(Self {
+            tx,
+            lifecycle,
+            active,
+            actor: parking_lot::Mutex::new(Some(handle)),
+        })
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire) || !self.tx.is_empty()
+    }
+
+    // Admission is exclusive. Queue behind any request whose caller timed out.
+    pub(super) fn can_upgrade(&self) -> bool {
+        let (reply, rx) = bounded(1);
+        self.tx.try_send(Message::Upgrade(reply)).is_ok()
+            && rx.recv_timeout(Duration::from_secs(5)) == Ok(true)
     }
 
     pub(super) fn request(
@@ -372,13 +426,12 @@ impl Engine {
         let _ = self.lifecycle.try_send(Message::Disconnect(client));
     }
     pub(super) fn shutdown(&self) {
-        let (tx, rx) = bounded(1);
-        if self
-            .lifecycle
-            .send_timeout(Message::Shutdown(tx), Duration::from_secs(2))
-            .is_ok()
-        {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+        let mut actor = self.actor.lock();
+        if let Some(handle) = actor.take() {
+            let _ = self.lifecycle.send(Message::Shutdown);
+            if handle.join().is_err() {
+                log::error!("managed journal stopped unexpectedly");
+            }
         }
     }
 }
@@ -407,18 +460,64 @@ impl Actor {
         Ok(())
     }
 
-    fn run(mut self, rx: Receiver<Message>, control: Receiver<Message>) {
-        if self.journal.recover() && self.save().is_err() {
-            return;
+    fn run(
+        mut self,
+        rx: Receiver<Message>,
+        control: Receiver<Message>,
+        active: &AtomicBool,
+        policy: &super::Policy,
+    ) {
+        self.serve(&rx, control, active, policy);
+        // A fatal storage error also reaches this path. Release blocked sends
+        // and readiness replies before joining workers still in setup or I/O.
+        drop(rx);
+        let workers: Vec<_> = self
+            .live
+            .drain()
+            .filter_map(|(_, live)| live.worker)
+            .collect();
+        for worker in workers {
+            let _ = worker.join();
         }
+        active.store(false, Ordering::Release);
+    }
+
+    fn serve(
+        &mut self,
+        rx: &Receiver<Message>,
+        control: Receiver<Message>,
+        active: &AtomicBool,
+        policy: &super::Policy,
+    ) {
         let mut dirty = false;
         let mut last = Instant::now();
         loop {
+            active.store(!self.live.is_empty(), Ordering::Release);
             let message = crossbeam_channel::select_biased! {
                 recv(control) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
                 recv(rx) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
                 default(Duration::from_millis(100))=>Err(crossbeam_channel::RecvTimeoutError::Timeout)
             };
+            // Publish readiness under the same short lock as revocation.
+            let mut retained = policy.retained.lock();
+            if let Some(roots) = retained.take() {
+                for (id, live) in &mut self.live {
+                    let cwd = std::path::Path::new(&self.journal.chats[id].session.cwd);
+                    if !roots.iter().any(|root| cwd.starts_with(root)) {
+                        live.stop();
+                    }
+                }
+            }
+            if let Ok(Message::Ready(id, ack)) = &message {
+                let _ = ack.try_send(self.live.get(id).is_some_and(|live| !live.cancelled));
+            }
+            drop(retained);
+            if matches!(message, Ok(Message::Shutdown)) {
+                if dirty || !self.live.is_empty() {
+                    self.settle(rx);
+                }
+                return;
+            }
             if last.elapsed() >= Duration::from_millis(100)
                 || matches!(message, Ok(Message::Request(_)))
             {
@@ -436,6 +535,11 @@ impl Actor {
             }
             match message {
                 Ok(Message::Request(r)) => {
+                    if policy.blocked.load(Ordering::Acquire) {
+                        let _ = r.reply.send(Err("managed chat policy changed".into()));
+                        continue;
+                    }
+                    active.store(true, Ordering::Release);
                     let result = self.request(&r);
                     let fatal = result.is_none();
                     let _ = r
@@ -448,17 +552,17 @@ impl Actor {
                 Ok(Message::Disconnect(client)) => {
                     self.views.retain(|(owner, _), _| *owner != client)
                 }
-                Ok(Message::Shutdown(ack)) => {
-                    self.live.clear();
-                    if self.journal.recover() || dirty {
-                        let _ = self.save();
-                    }
-                    let _ = ack.send(());
-                    return;
+                Ok(Message::Shutdown) => unreachable!(),
+                Ok(Message::Upgrade(ack)) => {
+                    let safe = self.live.is_empty()
+                        && if self.storage.persistent() {
+                            self.save().is_ok()
+                        } else {
+                            self.journal.chats.is_empty() && self.journal.receipts.is_empty()
+                        };
+                    let _ = ack.send(safe);
                 }
-                Ok(Message::Ready(id, ack)) => {
-                    let _ = ack.send(self.live.get(&id).is_some_and(|live| !live.cancelled));
-                }
+                Ok(Message::Ready(..)) => {}
                 Ok(Message::Output(id, event)) => {
                     self.output(&id, event);
                     dirty = true;
@@ -476,6 +580,49 @@ impl Actor {
         }
     }
 
+    // The priority shutdown signal can overtake output and Done. Consume
+    // exactly the queued prefix before cancelling, so a busy producer cannot
+    // delay cancellation indefinitely. Done follows driver drop and reap.
+    fn settle(&mut self, rx: &Receiver<Message>) {
+        for _ in 0..rx.len() {
+            if let Ok(message) = rx.try_recv() {
+                self.drain(message);
+            }
+        }
+        for live in self.live.values_mut() {
+            live.stop();
+        }
+        // Driver writes time out after three seconds. If a worker is still
+        // in checkout or blocked sending events after the grace period, run
+        // drops the receiver and joins it. Only the driver may signal its
+        // unreaped process group. Never return to process::exit on a timeout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.live.is_empty() {
+            let Ok(message) = rx.recv_deadline(deadline) else {
+                break;
+            };
+            self.drain(message);
+        }
+        self.journal.recover();
+        if let Err(e) = self.save() {
+            log::error!("managed chat shutdown save failed: {e}");
+        }
+    }
+
+    fn drain(&mut self, message: Message) {
+        match message {
+            Message::Output(id, event) => self.output(&id, event),
+            Message::Done(id, result) => self.done(&id, result),
+            Message::Ready(_, reply) => {
+                let _ = reply.send(false);
+            }
+            Message::Request(r) => {
+                let _ = r.reply.send(Err("managed chat shutting down".into()));
+            }
+            _ => {}
+        }
+    }
+
     // None is a failed durable write. Drop all control channels before another
     // request can observe or act on the uncommitted state.
     fn request(&mut self, r: &Request) -> Option<Reply> {
@@ -485,14 +632,14 @@ impl Actor {
             "list" => {
                 return Some(Ok(json!({
                     "threads":self.journal.chats.values().map(Chat::summary).collect::<Vec<_>>(),
-                    "providers":drivers::providers(),"persistent":self.storage.persistent()
+                    "providers":super::drivers::for_storage(drivers::providers(),self.storage.persistent()),"persistent":self.storage.persistent()
                 })));
             }
             "page" | "unsubscribe" | "tasks" | "result" => {
                 return Some(self.read(req, r.client, op));
             }
             "start" | "submit" | "steer" | "respond" | "interrupt" | "delete" | "preview"
-            | "commit" | "cancel" => {}
+            | "commit" | "delegate" | "cancel" => {}
             _ => return Some(Err("unknown managed operation".into())),
         }
         let (key, digest, issued) = match self.journal.replay(req, r.local, now()) {
@@ -513,6 +660,10 @@ impl Actor {
         };
         let mut effect = Effect::None;
         if let Err(err) = self.prepare(r, op, &mut receipt, &mut effect) {
+            // Only accepted stops may occupy the emergency reserve.
+            if self.journal.receipts.len() >= MAX_RECEIPTS {
+                return Some(Err(err));
+            }
             receipt.reply = Err(err);
         }
         let reply = receipt.reply.clone();
@@ -551,11 +702,20 @@ impl Actor {
                     .iter()
                     .filter(|e| {
                         e["turn_id"] == chat.turn
-                            && matches!(e["kind"].as_str(), Some("assistant" | "delta" | "error"))
+                            && matches!(e["kind"].as_str(), Some("assistant" | "delta"))
                     })
                     .filter_map(|e| e["text"].as_str())
                     .collect();
-                Ok(json!({"thread_id":chat.id,"status":chat.status,"text":text}))
+                let mut result = json!({"thread_id":chat.id,"status":chat.status,"text":text,"truncated":chat.truncated});
+                if let Some(event) = chat
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e["turn_id"] == chat.turn && e["kind"] == "error")
+                {
+                    result["error"] = event["text"].clone();
+                }
+                Ok(result)
             }
             "tasks" => {
                 let parent = self.journal.chat(field(req, "thread_id")?)?;
@@ -588,7 +748,7 @@ impl Actor {
         effect: &mut Effect,
     ) -> Result<(), String> {
         let req = &r.req;
-        if matches!(op, "start" | "submit" | "commit") {
+        if matches!(op, "start" | "submit" | "commit" | "delegate") {
             if std::env::var_os("THURM_MANAGED_PAUSED").is_some_and(|value| value == "1") {
                 return Err("New turns are paused by the host".into());
             }
@@ -634,6 +794,9 @@ impl Actor {
             }
             return Ok(());
         }
+        if field(req, "turn_id")? != chat.turn {
+            return Err("stale turn".into());
+        }
         let live = self.live.get_mut(&id).ok_or("no running turn")?;
         if live.cancelled {
             return Err("turn stopping".into());
@@ -664,8 +827,8 @@ impl Actor {
             "respond" => {
                 let decision = field(req, "decision_id")?;
                 let answer = field(req, "answer")?;
-                if answer.len() > 4096 || field(req, "turn_id")? != chat.turn {
-                    return Err("invalid answer or stale turn".into());
+                if answer.len() > 4096 {
+                    return Err("invalid answer".into());
                 }
                 let pending = live
                     .pending
@@ -691,6 +854,33 @@ impl Actor {
         Ok(())
     }
 
+    // A scoped MCP call authorizes only the task text and one local detached
+    // checkout. Build and consume the plan in this actor step, so failed calls
+    // leave no preview behind and the original operation ID recovers the child.
+    fn scoped_task(&self, r: &Request) -> Result<(handoff::Preview, String), String> {
+        let req = &r.req;
+        let parent = self.journal.chat(field(req, "thread_id")?)?;
+        if !r.local || req["pane"].as_u64() != Some(parent.pane) {
+            return Err("scoped delegation requires the local parent pane".into());
+        }
+        let target = field(req, "provider")?;
+        capability(&provider(target)?, "scoped_delegate")?;
+        let text = prompt(req)?;
+        let plan = Request {
+            req: json!({"op":"delegate", "mode":"delegate", "isolation":"worktree",
+                "seq":req["seq"], "provider":target, "text":text, "_caller":req["_caller"]}),
+            pane: None,
+            client: r.client,
+            local: true,
+            reply: r.reply.clone(),
+        };
+        let (preview, _) = self.preview(&plan, parent)?;
+        if preview.checkout.is_none() || preview.mode != "delegate" {
+            return Err("invalid delegated checkout".into());
+        }
+        Ok((preview, text.into()))
+    }
+
     fn begin(&mut self, r: &Request, op: &str) -> Result<Job, String> {
         let req = &r.req;
         let mut checkout = None;
@@ -709,6 +899,11 @@ impl Actor {
             }
             "submit" => {
                 let chat = self.journal.chat(field(req, "thread_id")?)?;
+                if req.get("after_turn_id").is_some()
+                    && (field(req, "after_turn_id")? != chat.turn || chat.status != "completed")
+                {
+                    return Err("queued turn requires the latest completed turn".into());
+                }
                 if self.live.contains_key(&chat.id) {
                     return Err("turn already running".into());
                 }
@@ -723,7 +918,11 @@ impl Actor {
                 (chat.session.clone(), chat.pane, text.to_owned(), text)
             }
             _ => {
-                let (preview, content) = self.commit(r)?;
+                let (preview, content) = if op == "delegate" {
+                    self.scoped_task(r)?
+                } else {
+                    self.commit(r)?
+                };
                 let chat = self.journal.chat(&preview.source)?;
                 if preview.mode == "continue" {
                     reuse = Some(chat.id.clone());
@@ -737,13 +936,13 @@ impl Actor {
             checkout::verify(&session.cwd, &self.roots)?;
         }
         let p = provider(&session.provider)?;
-        let options = if op == "commit" {
+        let options = if matches!(op, "commit" | "delegate") {
             json!({})
         } else {
             options(req, &p)?
         };
         let turn = id()?;
-        let mut input = json!({"provider":session.provider,"model":session.model,"cwd":session.cwd,"text":text,"options":options});
+        let mut input = json!({"persistent":self.storage.persistent(),"provider":session.provider,"model":session.model,"cwd":session.cwd,"text":text,"options":options});
         if let Some(native) = &session.native_id {
             input["native_id"] = json!(native);
         }
@@ -753,6 +952,7 @@ impl Actor {
                 chat.fallback = Some(std::mem::replace(&mut chat.session, session));
             }
             chat.turn = turn;
+            chat.truncated = false;
             chat
         } else {
             if self.journal.chats.len() >= MAX_THREADS {
@@ -794,6 +994,7 @@ impl Actor {
                 seq: 0,
                 events: VecDeque::new(),
                 bytes: 0,
+                truncated: false,
                 parent_id: source.as_ref().map(|s| s.0.clone()),
                 task_id,
                 source_seq: source.as_ref().map(|s| s.1),
@@ -815,6 +1016,7 @@ impl Actor {
         self.live.insert(
             id.clone(),
             Live {
+                worker: None,
                 control,
                 started: Instant::now(),
                 sent: 0,
@@ -827,18 +1029,27 @@ impl Actor {
             .name("managed-turn".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(plan) = job.checkout {
-                        plan.create(&roots)?;
-                    }
+                    let prepared = job.checkout.map(|plan| plan.create(&roots)).transpose()?;
                     // A local worktree may take seconds. Honor a stop or shutdown
                     // received during setup before starting the provider.
                     let (ready, proceed) = bounded(1);
-                    if tx.send(Message::Ready(job.id.clone(), ready)).is_err()
-                        || proceed.recv() != Ok(true)
-                    {
-                        return Err("launch cancelled".into());
+                    let launch = field(&job.input, "cwd")
+                        .and_then(|cwd| checkout::verify(cwd, &roots))
+                        .and_then(|()| {
+                            if tx.send(Message::Ready(job.id.clone(), ready)).is_err()
+                                || proceed.recv() != Ok(true)
+                            {
+                                Err("launch cancelled".into())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    if let Err(err) = launch {
+                        return Err(match prepared {
+                            Some(worktree) => worktree.cancel(&roots, err),
+                            None => err,
+                        });
                     }
-                    checkout::verify(field(&job.input, "cwd")?, &roots)?;
                     drivers::run(job.input, rx, |event| {
                         let _ = tx.send(Message::Output(job.id.clone(), event));
                     })
@@ -846,8 +1057,9 @@ impl Actor {
                 .unwrap_or_else(|_| Err("managed worker stopped unexpectedly".into()));
                 let _ = tx.send(Message::Done(job.id, result));
             });
-        if spawn.is_err() {
-            self.done(&id, Err("cannot start worker".into()));
+        match spawn {
+            Ok(worker) => self.live.get_mut(&id).unwrap().worker = Some(worker),
+            Err(_) => self.done(&id, Err("cannot start worker".into())),
         }
     }
 
@@ -901,12 +1113,20 @@ impl Actor {
                         && (kind != "approval" || !a.is_empty())
                         && a.iter().all(Value::is_string)
                 });
-            if !valid || live.pending.is_some() || size(&event) > MAX_EVENT {
+            if live.sent >= MAX_CONTROLS
+                || !valid
+                || live.pending.is_some()
+                || size(&event) > MAX_EVENT
+            {
                 live.cancelled = true;
                 let _ = live.control.send(json!({"op":"interrupt"}));
                 chat.event(
                     "error",
-                    "Invalid or overlapping provider decision.",
+                    if live.sent >= MAX_CONTROLS {
+                        "Turn control limit reached. Cannot accept another decision."
+                    } else {
+                        "Invalid or overlapping provider decision."
+                    },
                     Value::Null,
                 );
                 return;
@@ -1038,6 +1258,12 @@ fn prompt(req: &Value) -> Result<&str, String> {
     Ok(text)
 }
 
+pub(super) fn valid_effort(provider: &str, effort: &str) -> bool {
+    matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+        || (provider != "claude" && effort == "minimal")
+        || (provider == "codex" && effort == "none")
+}
+
 fn options(req: &Value, p: &Value) -> Reply {
     use base64::Engine as _;
     let Some(options) = req.get("options") else {
@@ -1045,11 +1271,11 @@ fn options(req: &Value, p: &Value) -> Reply {
     };
     for (key, value) in options.as_object().ok_or("invalid chat options")? {
         match key.as_str() {
-            "effort"
-                if matches!(
-                    value.as_str(),
-                    Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max")
-                ) => {}
+            "effort" => {
+                if !valid_effort(field(p, "id")?, field(options, "effort")?) {
+                    return Err("unsupported effort".into());
+                }
+            }
             "plan" if value.is_boolean() => {}
             "images" => {
                 let images = value

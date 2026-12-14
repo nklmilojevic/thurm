@@ -4,6 +4,16 @@ use super::panes::raw_shell_title;
 use super::*;
 
 impl Daemon {
+    fn idle_exit_due(&self) -> bool {
+        let idle_exit = self.config.read().session.daemon_idle_exit_secs;
+        idle_exit > 0
+            && self.panes.lock().is_empty()
+            && self.undo_quarantine.is_empty()
+            && self.clients.lock().is_empty()
+            && !self.managed_chat.active()
+            && self.last_activity.lock().elapsed() > Duration::from_secs(idle_exit)
+    }
+
     pub fn monitor(self: Arc<Self>) {
         let mut last_save = Instant::now();
         let mut tick: u64 = 0;
@@ -404,13 +414,7 @@ impl Daemon {
                 self.schedule_save(false);
                 last_save = Instant::now();
             }
-            let idle_exit = self.config.read().session.daemon_idle_exit_secs;
-            if idle_exit > 0
-                && self.panes.lock().is_empty()
-                && self.undo_quarantine.is_empty()
-                && self.clients.lock().is_empty()
-                && self.last_activity.lock().elapsed() > Duration::from_secs(idle_exit)
-            {
+            if self.idle_exit_due() {
                 log::info!("idle, exiting");
                 self.shutdown.store(true, Ordering::Release);
                 self.wake_shutdown_waiters();
@@ -564,3 +568,6 @@ impl Daemon {
         }
     }
 }
+
+#[cfg(test)]
+mod managed_idle;

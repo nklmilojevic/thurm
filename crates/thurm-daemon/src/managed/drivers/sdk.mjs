@@ -29,6 +29,7 @@ async function claude(sdk, input) {
   const tools = ["Read", "Edit", "Write"]
   const options = {
     pathToClaudeCodeExecutable: cli, cwd: input.cwd, abortController: controller,
+    persistSession: input.persistent === true,
     settingSources: [], tools, strictMcpConfig: true, mcpServers: {},
     permissionMode: "default",
     settings: { disableAllHooks: true, permissions: {
@@ -78,6 +79,7 @@ async function claude(sdk, input) {
 async function opencode(sdk, input) {
   // The SDK launches the server by name. Restrict PATH to the resolved CLI first.
   const password = randomBytes(32).toString("hex")
+  if (input.persistent !== true) process.env.OPENCODE_DB = ":memory:"
   process.env.OPENCODE_SERVER_PASSWORD = password
   process.env.OPENCODE_SERVER_USERNAME = "opencode"
   process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "1"
@@ -85,7 +87,7 @@ async function opencode(sdk, input) {
   process.env.PATH = cli.slice(0, cli.lastIndexOf("/")) + ":" + process.env.PATH
   const server = await sdk.createOpencodeServer({
     hostname: "127.0.0.1", port: 0, timeout: 20000, signal: controller.signal,
-    config: { permission: "deny", share: "disabled", snapshot: false },
+    config: { lsp: false, permission: "deny", share: "disabled", snapshot: false },
   })
   try {
     check(/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(server.url))
@@ -95,11 +97,11 @@ async function opencode(sdk, input) {
       fetch: request => fetch(request, { redirect: "error", signal: controller.signal }),
     })
     const directory = input.cwd
-    const permission = [
-      { permission: "*", pattern: "*", action: "deny" },
-      { permission: "read", pattern: "*", action: "ask" },
-      { permission: "edit", pattern: "*", action: "ask" },
-    ]
+    const effective = await client.config.get({ directory })
+    check(effective.data.lsp === false)
+    // Built-in read/edit follow mutable symlinks after approval. Until the
+    // server supports filesystem confinement, never grant either operation.
+    const permission = [{ permission: "*", pattern: "*", action: "deny" }]
     const { data } = input.native_id
       ? await client.session.get({ directory, sessionID: input.native_id })
       : await client.session.create({ directory, permission })
@@ -128,10 +130,9 @@ async function opencode(sdk, input) {
           const { data: requests } = await client.permission.list({ directory })
           for (const entry of requests) {
             if (entry.sessionID !== sessionID || finished) continue
-            const allowed = ["read", "edit"].includes(entry.permission) &&
-              await approve(entry.permission, { patterns: entry.patterns, metadata: entry.metadata })
-            await client.permission.reply({ directory, requestID: entry.id, reply: allowed ? "once" : "reject" })
-            if (allowed) send("tool", entry.permission)
+            await client.permission.reply({ directory, requestID: entry.id, reply: "reject" })
+            // Rejection invalidates the whole session's pending snapshot.
+            break
           }
         }
         return new Promise(() => {})
