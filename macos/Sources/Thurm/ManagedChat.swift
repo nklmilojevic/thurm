@@ -477,6 +477,7 @@ final class ManagedChat {
         guard visible else { return }
         let subscription = UUID().uuidString
         var registered = false
+        var firstCatalog = true
         var untilRefresh = 0
         let token = refresh
         while !Task.isCancelled && token == refresh {
@@ -490,7 +491,8 @@ final class ManagedChat {
                     catalog = list
                     if !supports("queue") { serverQueue = nil }
                     if supports("queue") && queued != nil { restoreQueued() }
-                    if providerId.isEmpty { restoreProvider() }
+                    if firstCatalog || providerId.isEmpty { restoreProvider() }
+                    firstCatalog = false
                     if let thread {
                         if !list.threads.contains(where: { $0.id == thread.id }), !busy, !canRetry {
                             recoverMissingThread()

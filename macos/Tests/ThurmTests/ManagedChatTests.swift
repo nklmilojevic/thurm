@@ -318,17 +318,20 @@ final class ManagedChatTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         func load(_ pane: PaneKey, agy: Bool = true) async throws -> ManagedChat {
+            var available = agy
             let chat = ManagedChat(pane: pane, defaults: defaults) { _ in
-                """
+                defer { available = true }
+                return """
                 {"threads":[],"providers":[
                     {"id":"codex","name":"Codex","models":[],"capabilities":[],"available":true},
-                    {"id":"agy","name":"Antigravity","models":[],"capabilities":[],"available":\(agy)}
+                    {"id":"agy","name":"Antigravity","models":[],"capabilities":[],"available":\(available)}
                 ],"persistent":true}
                 """
             }
             let loader = Task { await chat.poll() }
-            defer { loader.cancel() }
             for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+            loader.cancel()
+            await loader.value
             XCTAssertNotNil(chat.catalog)
             return chat
         }
@@ -343,6 +346,11 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertEqual(offline.providerId, "codex")
         offline.chooseProvider("agy")
         XCTAssertEqual(offline.providerId, "codex")
+        let reopened = Task { await offline.poll() }
+        for _ in 0..<100 where offline.providerId != "agy" { try await Task.sleep(for: .milliseconds(5)) }
+        reopened.cancel()
+        await reopened.value
+        XCTAssertEqual(offline.providerId, "agy")
         let restored = try await load(.local(4))
         XCTAssertEqual(restored.providerId, "agy")
         first.draft.text = "Unsent"
