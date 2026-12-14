@@ -1490,3 +1490,52 @@ fn resolve_worktree_preserves_trailing_space_with_unspaced_sibling_repo() {
         &f.stores,
     );
 }
+
+#[test]
+fn handoff_snapshot_preserves_trailing_space_in_separate_git_dir() {
+    let f = TaskFixture::new("separate-gitdir-space");
+    let work_tree = f.dir.join("worktree-repo");
+    let separate_git_dir = f.dir.join("custom-gitdir ");
+    std::fs::create_dir_all(&work_tree).unwrap();
+
+    let out = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg("-b")
+        .arg("main")
+        .arg("--separate-git-dir")
+        .arg(&separate_git_dir)
+        .arg(&work_tree)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git init --separate-git-dir");
+    assert!(
+        out.status.success(),
+        "git init --separate-git-dir failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(&work_tree, &["config", "user.name", "Tester"]);
+    git(&work_tree, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(work_tree.join("base.txt"), "v1\n").unwrap();
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "-q", "-m", "init"]);
+
+    // Add a dirty modification + untracked file so snapshot creates a temp index inside `git_dir`.
+    std::fs::write(work_tree.join("base.txt"), "v2\n").unwrap();
+    std::fs::write(work_tree.join("new.txt"), "untracked\n").unwrap();
+
+    // Ensure the unspaced sibling path does not exist, so trimming `--absolute-git-dir` would fail.
+    let unspaced = f.dir.join("custom-gitdir");
+    assert!(!unspaced.exists());
+
+    let snap = handoff::snapshot(&work_tree)
+        .expect("handoff::snapshot must preserve trailing space in --separate-git-dir");
+    assert!(snap.wip, "expected WIP snapshot for dirty working tree");
+    let files = git(
+        &work_tree,
+        &["ls-tree", "-r", "--name-only", &snap.commit],
+    );
+    assert!(files.contains("base.txt"));
+    assert!(files.contains("new.txt"));
+    assert!(!unspaced.exists(), "must not touch unspaced sibling path");
+}

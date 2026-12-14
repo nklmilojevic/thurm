@@ -264,7 +264,10 @@ pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
     ensure_repo_safe(repo)?;
     let head = git_out(repo, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
         .map_err(|_| "the repository has no commits yet; commit something first".to_owned())?;
-    let git_dir = PathBuf::from(git_out(repo, &["rev-parse", "--absolute-git-dir"])?);
+    let git_dir = PathBuf::from(run_git_path_checked(
+        repo,
+        &["rev-parse", "--absolute-git-dir"],
+    )?);
     // One index per snapshot: the app may snapshot the same repository concurrently.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let index = git_dir.join(format!(
