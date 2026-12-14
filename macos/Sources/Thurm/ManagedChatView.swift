@@ -62,10 +62,13 @@ struct ManagedChatView: View {
                 library
             }
             ManagedErrorBar(chat: chat)
-            if chat.thread == nil, let recovered = chat.recoveredDraft {
-                Button("Swap with recovered draft") {
-                    chat.recoveredDraft = chat.draft
-                    chat.draft = recovered
+            if chat.thread == nil, !chat.recoveredDrafts.isEmpty {
+                Menu("Recover draft") {
+                    ForEach(chat.recoveredDrafts) { entry in
+                        Button("\(entry.title) · \(entry.draft.text.prefix(40)) \(entry.draft.filename ?? "")") {
+                            chat.recover(entry.id)
+                        }
+                    }
                 }.disabled(chat.busy || chat.canRetry || chat.imageImport != nil)
             }
             if let event = chat.decision, let id = event.data?.decisionId {
@@ -322,8 +325,11 @@ struct ManagedChatView: View {
                     }
                 }
                 let queueing = chat.thread?.active == true
-                let prior = queueing ? chat.thread?.observedTurn : nil
-                Button(queueing ? "Queue" : "Send") { chat.send(observedTurn: prior) }
+                let prior = chat.thread?.observedTurn
+                Button(queueing ? "Queue" : "Send") {
+                    guard prior == chat.thread?.observedTurn, queueing == (chat.thread?.active == true) else { return }
+                    chat.send(observedTurn: queueing ? prior : nil)
+                }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
                     .disabled(!ready || chat.needsHandoff || (queueing && prior == nil))
             }
@@ -374,8 +380,12 @@ struct ManagedErrorBar: View {
         } else if let error = chat.failure {
             HStack {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
-                if chat.canRetry { Button("Check receipt") { chat.retry() } }
-                Button("Dismiss") { chat.discardError() }
+                if chat.canRetry {
+                    Button("Check receipt") { chat.retry() }
+                    Button("Check manually") { chat.checkOutcomeManually() }
+                } else {
+                    Button("Dismiss") { chat.discardError() }
+                }
             }
         }
     }
@@ -392,7 +402,8 @@ private struct ManagedDecision: View {
                 ScrollView(.horizontal) {
                     HStack { ForEach(choices, id: \.self) { choice in Button(choice) { answer(choice) } } }
                 }
-            } else {
+            }
+            if event.allowsFreeText {
                 HStack {
                     TextField("Your response", text: $reply)
                     if reply.utf8.count > 4096 { Text("Limit 4 KiB").foregroundStyle(.red) }

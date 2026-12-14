@@ -22,11 +22,15 @@ struct ManagedEvent: Decodable, Identifiable, Equatable {
     struct Details: Decodable, Equatable {
         let decisionId: String?
         let choices: [String]?
+        var freeText: Bool?
     }
     let seq: UInt64
     let sessionId, turnId: String
     var kind, text: String
     let data: Details?
+    var allowsFreeText: Bool {
+        data?.choices?.isEmpty != false || (kind == "question" && data?.freeText == true)
+    }
     var id: UInt64 { seq }
     var end: UInt64 { lastSeq ?? seq }
     var lastSeq: UInt64?
@@ -37,6 +41,7 @@ struct ManagedPage: Decodable {
     let thread: ManagedThread
     let events: [ManagedEvent]
     let more, reset: Bool
+    var pending: ManagedEvent?
 }
 
 struct ManagedCatalog: Decodable {
@@ -59,6 +64,7 @@ struct ManagedFailure: LocalizedError {
 struct ManagedRequest {
     private var body: [String: Any]
     var payload: String { JSON.encode(body) }
+    var isReceiptLookup: Bool { body["receipt_only"] as? Bool == true }
     var isMutation: Bool { body["operation_id"] != nil }
 
     func receiptLookup() -> Self {
@@ -117,9 +123,11 @@ struct ManagedHistory {
     private(set) var cursor: UInt64 = 0
     private(set) var trimmed = false
     private var bytes = 0
+    private var pendingDecision: ManagedEvent?
 
     mutating func apply(_ page: ManagedPage) throws {
         if page.reset { self = Self() }
+        pendingDecision = page.pending
         for var event in page.events where event.seq > cursor {
             if (cursor != 0 || !page.reset) && event.seq - cursor != 1 {
                 self = Self()
@@ -153,6 +161,11 @@ struct ManagedHistory {
 
     func pending(for thread: ManagedThread?) -> ManagedEvent? {
         guard let thread, thread.status == "waiting", cursor == thread.seq else { return nil }
+        if let pendingDecision {
+            guard pendingDecision.turnId == thread.observedTurn,
+                  pendingDecision.kind == "question" || pendingDecision.kind == "approval" else { return nil }
+            return pendingDecision
+        }
         return rows.last {
             (thread.turnId == nil || $0.turnId == thread.turnId) && ($0.kind == "question" || $0.kind == "approval")
         }
@@ -273,6 +286,10 @@ final class ManagedChat {
 
     func select(_ next: ManagedThread?) {
         guard queued == nil, !canRetry else { return }
+        if thread == nil, next != nil, recoveredDrafts.count >= 32, !draft.text.isEmpty || draft.image != nil {
+            failure = "Draft storage is full. Send or clear the current draft before opening another conversation."
+            return
+        }
         let key = thread?.id ?? ""
         let destination = next?.id ?? ""
         if key != destination {
@@ -296,15 +313,34 @@ final class ManagedChat {
         refresh = UUID()
     }
 
-    var recoveredDraft: ManagedDraft?
+    struct Recovery: Identifiable {
+        let id = UUID()
+        let title: String
+        let draft: ManagedDraft
+    }
+    private(set) var recoveredDrafts: [Recovery] = []
+
+    func recover(_ id: UUID) {
+        guard thread == nil, !busy, !canRetry, imageImport == nil,
+              let index = recoveredDrafts.firstIndex(where: { $0.id == id }) else { return }
+        let selected = recoveredDrafts.remove(at: index)
+        if draft != ManagedDraft() {
+            recoveredDrafts.append(Recovery(title: "Previous draft", draft: draft))
+        }
+        draft = selected.draft
+    }
 
     private func returnToLibrary() {
         restoreQueued()
+        let title = thread?.title ?? "Conversation"
         let unsent = draft
         draft = ManagedDraft()
         select(nil)
-        if draft == ManagedDraft() { draft = unsent }
-        else if unsent != ManagedDraft() { recoveredDraft = unsent }
+        if draft.text.isEmpty && draft.image == nil {
+            if unsent != ManagedDraft() { draft = unsent }
+        } else if unsent != ManagedDraft() {
+            recoveredDrafts.append(Recovery(title: title, draft: unsent))
+        }
     }
 
     private func recoverMissingThread() {
@@ -404,8 +440,21 @@ final class ManagedChat {
         discardError()
     }
 
-    func discardError() { retryAction = nil; failure = nil }
+    func discardError() {
+        guard !canRetry else { return }
+        failure = nil
+    }
+
+    func checkOutcomeManually() {
+        guard canRetry, !busy else { return }
+        needsOutcomeCheck = true
+        retryAction = nil
+        restoreQueued()
+        failure = nil
+    }
+
     func retry() {
+        guard !busy else { return }
         let action = retryAction
         retryAction = nil
         action?()
@@ -428,14 +477,14 @@ final class ManagedChat {
             } catch {
                 guard origin == thread?.id else { return }
                 failure = error.localizedDescription
-                if error is DeliveryUnknown, request.isMutation {
+                if request.isMutation, let message = (error as? ManagedFailure)?.errorDescription,
+                   message.hasPrefix("No receipt available") || message.hasPrefix("Chat request expired") {
+                    restoreQueued()
+                    needsOutcomeCheck = true
+                } else if request.isReceiptLookup || (error is DeliveryUnknown && request.isMutation) {
                     retryAction = { [weak self] in
                         self?.perform(request.receiptLookup(), as: type, success: success)
                     }
-                } else if request.isMutation, let message = (error as? ManagedFailure)?.errorDescription,
-                          message.hasPrefix("No receipt available") || message.hasPrefix("Chat request expired") {
-                    restoreQueued()
-                    needsOutcomeCheck = true
                 }
             }
         }
@@ -470,7 +519,11 @@ final class ManagedChat {
             guard let turn = thread?.observedTurn, thread?.active == true else { return }
             fields["turn_id"] = turn
         }
-        if let after { fields["after_turn_id"] = after }
+        if let after {
+            fields["after_turn_id"] = after
+        } else if !steer, let turn = thread?.observedTurn {
+            fields["expected_turn_id"] = turn
+        }
         if !steer { fields["options"] = draft.options(for: provider) }
         if let thread { fields["thread_id"] = thread.id }
         else {

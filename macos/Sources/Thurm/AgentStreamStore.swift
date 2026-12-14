@@ -1255,10 +1255,13 @@ final class AgentStreamStore: ObservableObject {
         return chat
     }
 
+    let managedHostRemoved = PassthroughSubject<HostId, Never>()
+
     func discardManagedChats(for host: HostId) {
-        for pane in managedChats.keys where pane.host == host {
-            managedChats.removeValue(forKey: pane)?.visible = false
-        }
+        let removed = managedChats.filter { $0.key.host == host }
+        for pane in removed.keys { managedChats.removeValue(forKey: pane) }
+        managedHostRemoved.send(host)
+        for chat in removed.values { chat.visible = false }
     }
 
     func clearPane(_ pane: PaneKey) {

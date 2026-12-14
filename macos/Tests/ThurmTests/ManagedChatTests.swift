@@ -37,6 +37,136 @@ final class ManagedChatTests: XCTestCase {
                      data: kind == "approval" ? .init(decisionId: "approval", choices: ["yes", "no"]) : nil)
     }
 
+    func testPendingQuestionOutsideTrimmedHistoryAllowsChoiceOrText() throws {
+        let page = try ManagedRequest.decode(#"""
+        {"thread":{"id":"root","title":"Example","pane":7,"provider":"codex","status":"waiting","turn_id":"one","cwd":"/tmp","seq":9},
+         "events":[{"seq":9,"session_id":"s","turn_id":"one","kind":"status","text":"waiting"}],
+         "pending":{"seq":2,"session_id":"s","turn_id":"one","kind":"question","text":"Choose",
+                    "data":{"decision_id":"d","choices":["a","b"],"free_text":true}},
+         "more":false,"reset":true}
+        """#, as: ManagedPage.self)
+        var history = ManagedHistory()
+        try history.apply(page)
+        let question = try XCTUnwrap(history.pending(for: page.thread))
+        XCTAssertEqual(question.data?.choices, ["a", "b"])
+        XCTAssertTrue(question.allowsFreeText)
+        XCTAssertFalse(event(1, kind: "approval").allowsFreeText)
+        XCTAssertEqual(history.rows.map(\.seq), [9])
+        try history.apply(.init(thread: page.thread, events: [], more: false, reset: false))
+        XCTAssertNil(history.pending(for: page.thread))
+    }
+
+    func testHostRemovalRebindsLiveAndCachedModels() {
+        let pane = PaneKey("removed-test", 7)
+        defer { AgentStreamStore.shared.clearPane(pane) }
+        let live = AgentChatPaneViewModel(pane: pane)
+        let cached = AgentChatPaneViewModel(pane: pane)
+        let previous = live.managed
+        previous.draft.text = "old"
+        AgentStreamStore.shared.discardManagedChats(for: pane.host)
+        XCTAssertFalse(previous.visible)
+        XCTAssertFalse(previous === live.managed)
+        XCTAssertTrue(live.managed === cached.managed)
+        XCTAssertTrue(live.managed.visible)
+        XCTAssertEqual(live.managed.draft, ManagedDraft())
+    }
+
+    func testRecoverMultipleDeletedDraftsWithoutOverwritingLibrary() async throws {
+        let chat = ManagedChat(pane: .local(7)) { _ in "{}" }
+        let library = ManagedDraft(text: "new", image: "original")
+        chat.draft = library
+        for id in ["first", "second"] {
+            chat.select(thread(id, status: "completed"))
+            chat.draft = ManagedDraft(text: id, image: id)
+            chat.control("delete")
+            try await waitForMutation(chat)
+        }
+        XCTAssertEqual(chat.draft, library)
+        XCTAssertEqual(chat.recoveredDrafts.count, 2)
+        for entry in chat.recoveredDrafts {
+            chat.recover(entry.id)
+            XCTAssertEqual(chat.draft, entry.draft)
+        }
+        XCTAssertEqual(chat.draft.image, "second")
+        XCTAssertEqual(chat.recoveredDrafts.map(\.draft), [library, ManagedDraft(text: "first", image: "first")])
+    }
+
+    func testFullRecoveryListPreservesOldestDraft() async throws {
+        let chat = ManagedChat(pane: .local(7)) { _ in "{}" }
+        chat.draft.text = "new"
+        for index in 0..<32 {
+            chat.select(thread(String(index), status: "completed"))
+            chat.draft.text = String(index)
+            chat.control("delete")
+            try await waitForMutation(chat)
+        }
+        chat.select(thread())
+        XCTAssertNil(chat.thread)
+        XCTAssertNotNil(chat.failure)
+        XCTAssertEqual(chat.recoveredDrafts.first?.draft.text, "0")
+        chat.draft = ManagedDraft()
+        chat.recover(try XCTUnwrap(chat.recoveredDrafts.first?.id))
+        chat.select(thread())
+        XCTAssertEqual(chat.thread?.id, "root")
+    }
+
+    func testOfflineReceiptLookupAndManualCheckKeepMutationGuard() async throws {
+        var attempts: [String] = []
+        let chat = ManagedChat(pane: .local(7)) { request in
+            attempts.append(request.payload)
+            if attempts.count == 1 { throw DeliveryUnknown() }
+            throw ManagedFailure("offline")
+        }
+        chat.select(thread())
+        chat.control("delete")
+        try await waitForMutation(chat)
+        chat.discardError()
+        XCTAssertTrue(chat.canRetry)
+        chat.retry()
+        try await waitForMutation(chat)
+        XCTAssertTrue(chat.canRetry)
+        chat.control("delete")
+        XCTAssertFalse(chat.busy)
+        chat.retry()
+        try await waitForMutation(chat)
+        try assertReceiptLookups(attempts)
+        chat.checkOutcomeManually()
+        XCTAssertFalse(chat.canRetry)
+        XCTAssertTrue(chat.needsOutcomeCheck)
+        chat.control("delete")
+        XCTAssertFalse(chat.busy)
+        XCTAssertEqual(attempts.count, 3)
+    }
+
+    func testHistoryWireRequiresVersionedGeneration() throws {
+        let snapshot: [String: Any] = ["pane": 7, "supported": true, "items": []]
+        typealias Page = CrossAgentHandoffCoordinator.HistoryPage
+        let versioned: [String: Any] = ["AgentHistory": ["generation": UInt64.max, "snapshot": snapshot]]
+        let page = try XCTUnwrap(Page(json: versioned, versioned: true))
+        XCTAssertEqual(page.generation, UInt64.max)
+        XCTAssertEqual(page.snapshot.pane, 7)
+        XCTAssertNil(Page(json: ["AgentHistory": ["snapshot": snapshot]], versioned: true))
+        XCTAssertNil(Page(json: ["AgentStream": snapshot], versioned: true))
+        let legacy = try XCTUnwrap(Page(json: ["AgentStream": snapshot], versioned: false))
+        XCTAssertNil(legacy.generation)
+    }
+
+    func testHistoryRejectsResetGenerationAndUsesOneLegacySnapshot() async {
+        for versioned in [false, true] {
+            var calls = 0
+            let snapshot = await CrossAgentHandoffCoordinator.history(pane: .local(7)) { before, _ in
+                calls += 1
+                let item = AgentItem(seq: before == nil ? 2 : 1, kind: .user(text: "message"))
+                return .init(generation: versioned ? UInt64(calls) : nil,
+                             snapshot: .init(pane: 7, supported: true, sessionId: "s", items: [item],
+                                             hasMore: before == nil, totalItems: 2))
+            }
+            XCTAssertEqual(calls, versioned ? 2 : 1)
+            XCTAssertEqual(snapshot?.items.map(\.seq), [2])
+            XCTAssertEqual(snapshot?.hasMore, true)
+        }
+    }
+
     func testDuplicatesGapsResetsAndDecisionDismissal() throws {
         var history = ManagedHistory()
         let waiting = thread(status: "waiting")
@@ -170,15 +300,15 @@ final class ManagedChatTests: XCTestCase {
             let items = before == nil
                 ? (3...42).map { AgentItem(seq: UInt64($0), kind: .assistant(text: "recent")) }
                 : [AgentItem(seq: 1, kind: .user(text: "original 🦀")), AgentItem(seq: 2, kind: .thinking(text: "hidden"))]
-            return AgentStreamSnapshot(pane: 7, supported: true, sessionId: "s", items: items,
-                                       hasMore: before == nil, totalItems: 42)
+            return .init(generation: 9, snapshot: AgentStreamSnapshot(pane: 7, supported: true, sessionId: "s", items: items,
+                                       hasMore: before == nil, totalItems: 42))
         }
         XCTAssertEqual(snapshot?.items.first?.kind, .user(text: "original 🦀"))
         XCTAssertEqual(snapshot?.items.count, 41)
         XCTAssertEqual(snapshot?.hasMore, false)
         let truncated = await CrossAgentHandoffCoordinator.history(pane: .local(7)) { _, _ in
-            AgentStreamSnapshot(pane: 7, supported: true, items: [AgentItem(seq: 42, kind: .user(text: "late"))],
-                                hasMore: false, totalItems: 42)
+            .init(generation: nil, snapshot: AgentStreamSnapshot(pane: 7, supported: true, items: [AgentItem(seq: 42, kind: .user(text: "late"))],
+                                hasMore: false, totalItems: 42))
         }
         XCTAssertEqual(truncated?.hasMore, true)
     }
@@ -220,7 +350,7 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertNil(requests.last?["pane"])
     }
 
-    func testNativePaneMountAndDraftAcrossTerminalToggle() {
+    func testNativePaneMountAndDraftAcrossReopening() {
         let pane = PaneKey.local(802012)
         defer { AgentStreamStore.shared.clearPane(pane) }
         let model = AgentChatPaneViewModel(pane: pane)
@@ -316,7 +446,15 @@ final class ManagedChatTests: XCTestCase {
             XCTAssertEqual(chat.needsHandoff, !resumable)
             XCTAssertEqual(submitted.count, shouldSend ? 1 : 0)
             XCTAssertEqual(chat.draft.text, shouldSend ? "" : "Next")
-            if shouldSend { XCTAssertEqual(submitted.first?["after_turn_id"] as? String, "one") }
+            if shouldSend {
+                XCTAssertEqual(submitted.first?["after_turn_id"] as? String, "one")
+                XCTAssertNil(submitted.first?["expected_turn_id"])
+                chat.draft.text = "Manual"
+                chat.send()
+                try await waitForMutation(chat)
+                XCTAssertEqual(submitted.last?["expected_turn_id"] as? String, "one")
+                XCTAssertNil(submitted.last?["after_turn_id"])
+            }
         }
     }
 
@@ -452,7 +590,8 @@ final class ManagedChatTests: XCTestCase {
         var attempts: [String] = []
         let chat = ManagedChat(pane: .local(7)) { request in
             attempts.append(request.payload)
-            if attempts.count < 3 { throw DeliveryUnknown() }
+            if attempts.count == 1 { throw DeliveryUnknown() }
+            if attempts.count == 2 { throw ManagedFailure("offline") }
             return "{}"
         }
         chat.select(thread("child", parent: "root"))

@@ -376,7 +376,7 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(content.isChatActive(p1))
     }
 
-    func testManagedSourceFocusReconnectSelectionAndTerminalExit() throws {
+    func testManagedSourceFocusReconnectSelectionAndTerminalExit() async throws {
         try requireMetal()
         let pane = PaneKey.local(9001)
         let other = PaneKey.local(9002)
@@ -399,15 +399,43 @@ final class AgentChatPaneTests: XCTestCase {
         let controller = try XCTUnwrap(content.chatController(for: pane))
         let model = controller.viewModel
         XCTAssertTrue(content.terminalChatPanes.contains(pane))
-        model.showManaged = true
-        controller.view.layoutSubtreeIfNeeded()
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        func renderedControls() -> [NSView] {
+            controller.view.layoutSubtreeIfNeeded()
+            return descendants(controller.view).filter { !$0.isHiddenOrHasHiddenAncestor }
+        }
+        func selectSource(_ index: Int) async throws {
+            await Task.yield()
+            let picker = try XCTUnwrap(renderedControls().compactMap { $0 as? NSSegmentedControl }
+                .first { $0.segmentCount == 2 && $0.label(forSegment: 1) == "Managed chat" })
+            picker.selectedSegment = index
+            XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+            await Task.yield()
+        }
+        func assertManaged(_ managed: Bool) {
+            let controls = renderedControls()
+            XCTAssertEqual(controls.contains { $0 is AgentMacComposerTextView.ComposerNSTextView }, !managed)
+            let composer = controls.compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Message agent…" }
+            XCTAssertEqual(composer != nil, managed)
+            if managed { XCTAssertEqual(composer?.stringValue, model.managed.draft.text) }
+        }
+        await Task.yield()
+        assertManaged(false)
+        try await selectSource(1)
+        assertManaged(true)
         model.managed.draft.text = "Unsent"
         XCTAssertFalse(content.terminalChatPanes.contains(pane))
         controller.onFocusPane()
         XCTAssertEqual(content.focusedPane, pane)
-        model.showManaged = false
-        controller.view.layoutSubtreeIfNeeded()
+        try await selectSource(0)
+        assertManaged(false)
         XCTAssertTrue(content.terminalChatPanes.contains(pane))
+        try await selectSource(1)
+        assertManaged(true)
+        XCTAssertEqual(model.managed.draft.text, "Unsent")
+        try await selectSource(0)
         manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: nil)
         content.syncAgentChatMode(for: pane, info: manager.panes[pane])
         controller.view.layoutSubtreeIfNeeded()

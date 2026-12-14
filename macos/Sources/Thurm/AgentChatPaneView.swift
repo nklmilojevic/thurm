@@ -413,7 +413,8 @@ extension View {
 @MainActor
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
-    let managed: ManagedChat
+    @Published private(set) var managed: ManagedChat
+    private var hostRemoval: AnyCancellable?
     @Published var showManaged: Bool
     let composerDraft = ComposerDraftState()
     let permissionState: AgentPanePermissionState
@@ -435,6 +436,12 @@ final class AgentChatPaneViewModel: ObservableObject {
         self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
             && !SessionManager.shared.supportsAgentChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
+        hostRemoval = AgentStreamStore.shared.managedHostRemoved.sink { [weak self] host in
+            guard let self, pane.host == host else { return }
+            let replacement = AgentStreamStore.shared.managedChat(for: pane)
+            replacement.visible = managed.visible
+            managed = replacement
+        }
     }
 
     var activeFindMatchID: String? {
@@ -831,6 +838,7 @@ struct AgentChatPaneView: View {
             }
             if viewModel.showManaged {
                 ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal, onFocusPane: onFocusPane)
+                    .id(ObjectIdentifier(viewModel.managed))
             } else {
                 terminalChat
             }

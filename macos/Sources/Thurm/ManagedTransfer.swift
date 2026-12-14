@@ -80,7 +80,8 @@ struct ManagedTransferView: View {
             ManagedErrorBar(chat: chat)
             HStack {
                 Button("Cancel") {
-                    if !committing { chat.discardError() }
+                    if chat.canRetry { chat.checkOutcomeManually() }
+                    else if !committing { chat.discardError() }
                     chat.preview = nil
                     dismiss()
                 }.keyboardShortcut(.cancelAction).disabled(chat.busy)
