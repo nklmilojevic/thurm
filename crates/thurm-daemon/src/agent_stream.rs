@@ -489,7 +489,6 @@ pub(crate) fn slice_media_bytes(
 /// which items are emitted or in what order.
 #[derive(Debug)]
 pub struct AgentStream {
-    pub(crate) generation: u64,
     source: Option<TranscriptSource>,
     offset: u64,
     file_id: Option<(u64, u64)>,
@@ -512,24 +511,9 @@ pub struct AgentStream {
     pub(crate) media_store: AgentMediaStore,
 }
 
-// An in-place upgrade can retain the PID and reopen the same transcript.
-// Randomize the initial cursor for each daemon image, then allocate locally.
-fn generation_seed() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-    RandomState::new().hash_one(std::process::id())
-}
-
-fn next_generation() -> u64 {
-    use std::sync::LazyLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(generation_seed()));
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 impl Default for AgentStream {
     fn default() -> Self {
         Self {
-            generation: next_generation(),
             source: None,
             offset: 0,
             file_id: None,
@@ -849,10 +833,7 @@ impl AgentStream {
         cap: usize,
         cwd: Option<&str>,
     ) -> Option<(Vec<StoredAgentItem>, AgentMediaStore)> {
-        let (mut f, meta) = crate::transcript::open_regular_file(&source.path)?;
-        if self.file_id.is_none() || self.file_id != file_identity(&meta) || meta.len() < self.offset {
-            return None;
-        }
+        let (mut f, _) = crate::transcript::open_regular_file(&source.path)?;
         let cp = self
             .checkpoints
             .iter()
@@ -915,7 +896,6 @@ impl AgentStream {
     }
 
     fn reset(&mut self, source: Option<TranscriptSource>) {
-        self.generation = next_generation();
         self.source = source;
         self.offset = 0;
         self.file_id = None;
@@ -4935,12 +4915,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_generation_sequences_do_not_repeat_with_the_same_pid() {
-        assert_ne!(generation_seed(), generation_seed());
-        assert_ne!(AgentStream::new().generation, AgentStream::new().generation);
-    }
-
-    #[test]
     fn atomic_replacement_with_equal_or_larger_new_inode_resets_stream() {
         let base = std::env::temp_dir().join(format!("thurm-stream-ino-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4964,7 +4938,6 @@ mod tests {
         assert!(first.reset);
         assert!(matches!(&first.items[0].kind, AgentItemKind::User { text } if text == "alpha"));
 
-        let generation = stream.generation;
         // Replace atomically with a distinct inode of the exact same byte length.
         std::fs::write(&tmp, line_b).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
@@ -4972,7 +4945,6 @@ mod tests {
             .sync(1, Some(src.clone()), None)
             .expect("equal-size replacement delta");
         assert!(eq_delta.reset);
-        assert_ne!(generation, stream.generation);
         assert_eq!(eq_delta.items.len(), 1);
         assert_eq!(eq_delta.items[0].seq, 1);
         assert!(matches!(&eq_delta.items[0].kind, AgentItemKind::User { text } if text == "bravo"));

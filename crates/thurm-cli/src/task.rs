@@ -12,9 +12,9 @@ use thurm_client::{Client, ClientError};
 use thurm_config::Config;
 use thurm_config::project::TaskBackend;
 use thurm_proto::{
-    AgentPromptOutcome, CAP_AGENT_HISTORY, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES,
-    CAP_TODO, CreatePane, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, PaneId, Request,
-    Response, SplitDir, TodoListKey, UiCommand,
+    AgentPromptOutcome, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES, CAP_TODO,
+    CreatePane, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, PaneId, Request, Response,
+    SplitDir, TodoListKey, UiCommand,
 };
 use thurm_remote::handoff::{self, Host, SshHost};
 use thurm_remote::handoff_bundle::{self, HandoffBundleInput, HandoffMode};
@@ -230,9 +230,6 @@ pub struct HandoffArgs {
     /// Handoff directive mode.
     #[arg(long, value_enum, default_value = "continue")]
     pub mode: HandoffModeArg,
-    /// Review the transcript on the controlling terminal. Fetch older items on supported hosts.
-    #[arg(long)]
-    pub review_history: bool,
     /// Additional instruction included in the handoff bundle.
     #[arg(long, value_name = "TEXT")]
     pub instruction: Option<String>,
@@ -976,136 +973,6 @@ fn run_cleanup(args: CleanupArgs, json: bool, stores: &TaskStores) -> crate::R {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Read contiguous pages from one transcript. A retained suffix alone cannot
-/// establish which prompt started the conversation.
-fn handoff_history(
-    pane: PaneId,
-    review_history: bool,
-    mut page: impl FnMut(
-        Option<u64>,
-        Duration,
-    ) -> Option<(Option<u64>, thurm_proto::AgentStreamSnapshot)>,
-) -> (Option<String>, Vec<thurm_proto::AgentItem>, bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut remaining = 2 * 1024 * 1024usize;
-    let mut before: Option<u64> = None;
-    let mut session = None;
-    let mut generation = None;
-    let mut agent = None;
-    let mut items = Vec::new();
-    let mut complete = false;
-    let page_limit = if review_history { 16 } else { 1 };
-    'pages: for _ in 0..page_limit {
-        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        let Some((token, mut snap)) = page(before, timeout) else {
-            break;
-        };
-        if !snap.supported || snap.pane != pane || snap.items.is_empty() {
-            break;
-        }
-        if before.is_none() {
-            generation = token;
-            session = snap.session_id;
-            agent = snap.agent_kind;
-        } else {
-            if generation != token
-                || session != snap.session_id
-                || agent != snap.agent_kind
-                || snap.items.len() < 2
-                || snap.items.last() != items.last()
-            {
-                break;
-            }
-            snap.items.pop();
-        }
-        let mut expected = before.map_or(snap.total_items, |seq| seq - 2);
-        for item in snap.items.into_iter().rev().take(40) {
-            if item.seq == 0 || item.seq != expected || Instant::now() >= deadline {
-                break 'pages;
-            }
-            let Ok(bytes) = serde_json::to_vec(&item) else {
-                break 'pages;
-            };
-            let Some(left) = remaining.checked_sub(bytes.len()) else {
-                break 'pages;
-            };
-            remaining = left;
-            before = item.seq.checked_add(1);
-            expected -= 1;
-            items.push(item);
-        }
-        if !snap.has_more || expected == 0 {
-            complete = !snap.has_more && expected == 0;
-            break;
-        }
-        if generation.is_none() || before.is_none() || session.as_deref().is_none_or(str::is_empty)
-        {
-            break;
-        }
-    }
-    items.reverse();
-    (agent, items, complete)
-}
-
-fn mark_incomplete(
-    mut items: Vec<thurm_proto::AgentItem>,
-    complete: bool,
-) -> Vec<thurm_proto::AgentItem> {
-    if !complete {
-        // The shared formatter reserves the first user slot. Keep follow-ups
-        // in the ordinary recent suffix when the original request is missing.
-        items.insert(
-            0,
-            thurm_proto::AgentItem {
-                seq: 0,
-                timestamp_ms: None,
-                kind: thurm_proto::AgentItemKind::User {
-                    text: "[Original request unavailable, transcript incomplete]".into(),
-                },
-            },
-        );
-    }
-    items
-}
-
-fn review_transcript(
-    transcript_items: Vec<thurm_proto::AgentItem>,
-    target: &str,
-    input: impl Read,
-    mut output: impl std::io::Write,
-) -> Result<Vec<thurm_proto::AgentItem>, Box<dyn std::error::Error>> {
-    let preview = HandoffBundleInput {
-        transcript_items,
-        ..Default::default()
-    };
-    let bundle = handoff_bundle::build_handoff_bundle(&preview);
-    let transcript = bundle
-        .prompt
-        .split_once("\n\n")
-        .map_or(bundle.prompt.as_str(), |(_, text)| text);
-    writeln!(
-        output,
-        "Review transcript for {}. Check for credentials before sending.",
-        crate::escape_resume_display(target)
-    )?;
-    for line in transcript.lines() {
-        writeln!(output, "| {}", crate::escape_resume_display(line))?;
-    }
-    write!(
-        output,
-        "Type send to include this transcript, or press Enter to cancel: "
-    )?;
-    output.flush()?;
-    let mut answer = String::new();
-    std::io::BufRead::read_line(&mut std::io::BufReader::new(input.take(8)), &mut answer)?;
-    if answer.trim() != "send" {
-        return Err("handoff cancelled".into());
-    }
-    Ok(preview.transcript_items)
-}
-
 fn run_handoff(
     args: HandoffArgs,
     json: bool,
@@ -1129,44 +996,19 @@ fn run_handoff(
         .as_ref()
         .and_then(|p| p.agent.as_ref())
         .map(|a| a.kind.clone());
-    let pane_title = pane_info.as_ref().map(|p| p.title.clone());
-    let history = args.review_history && client.has_capability(CAP_AGENT_HISTORY);
-    let transcript_items = if history || client.has_capability(CAP_AGENT_STREAM) {
-        let (agent, items, complete) =
-            handoff_history(from_pane, history, |before_seq, timeout| {
-                let request = if history {
-                    Request::AgentHistory {
-                        pane: from_pane,
-                        before_seq,
-                        limit: Some(40),
-                    }
-                } else {
-                    Request::AgentStreamPage {
-                        pane: from_pane,
-                        before_seq,
-                        limit: Some(40),
-                    }
-                };
-                match client.request_timeout(request, Some(timeout)) {
-                    Ok(Response::AgentHistory {
-                        generation,
-                        snapshot,
-                    }) if history => Some((Some(generation), snapshot)),
-                    Ok(Response::AgentStream(snap)) if !history => Some((None, snap)),
-                    _ => None,
+    let transcript_items = if client.has_capability(CAP_AGENT_STREAM) {
+        match client.request(Request::AgentStreamPage {
+            pane: from_pane,
+            before_seq: None,
+            limit: Some(40),
+        }) {
+            Ok(Response::AgentStream(snap)) => {
+                if source_agent.is_none() {
+                    source_agent = snap.agent_kind;
                 }
-            });
-        source_agent = source_agent.or(agent);
-        let items = mark_incomplete(items, complete);
-        if args.review_history {
-            let tty = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .map_err(|_| "--review-history requires a controlling terminal")?;
-            review_transcript(items, &args.to, &tty, &tty)?
-        } else {
-            items
+                snap.items
+            }
+            _ => Vec::new(),
         }
     } else {
         Vec::new()
@@ -1263,7 +1105,7 @@ fn run_handoff(
         mode: args.mode.into(),
         source_agent,
         target_agent: args.to.clone(),
-        pane_title,
+        pane_title: pane_info.as_ref().map(|p| p.title.clone()),
         cwd: target_cwd.clone(),
         branch,
         instruction: args.instruction,
@@ -1343,113 +1185,6 @@ fn run_handoff(
 mod tests {
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn handoff_rejects_cross_session_pages_and_unverified_starts() {
-        use thurm_proto::{AgentItem, AgentItemKind, AgentStreamSnapshot};
-        for switched in [false, true] {
-            let (_, items, complete) = handoff_history(5, true, |before, _| {
-                let older = before.is_some();
-                Some((
-                    Some(1),
-                    AgentStreamSnapshot {
-                        pane: 5,
-                        supported: true,
-                        agent_kind: Some("codex".into()),
-                        session_id: Some(if older { "other" } else { "initial" }.into()),
-                        items: vec![AgentItem {
-                            seq: if older { 1 } else { 2 },
-                            timestamp_ms: None,
-                            kind: AgentItemKind::User {
-                                text: "recent".into(),
-                            },
-                        }],
-                        has_more: switched && !older,
-                        total_items: 2,
-                    },
-                ))
-            });
-            assert!(!complete);
-            assert_eq!(items.len(), 1);
-            assert_eq!(items[0].seq, 2);
-        }
-    }
-
-    #[test]
-    fn handoff_rejects_replaced_history_and_requires_review_for_older_text() {
-        use thurm_proto::{AgentItem, AgentItemKind, AgentStreamSnapshot};
-        let item = |seq, text: &str| AgentItem {
-            seq,
-            timestamp_ms: None,
-            kind: AgentItemKind::User { text: text.into() },
-        };
-        for (review, reset) in [(false, false), (true, true), (true, false)] {
-            let (_, items, complete) = handoff_history(5, review, |before, _| {
-                let items = if let Some(cursor) = before {
-                    assert!(review);
-                    assert_eq!(cursor, 3);
-                    vec![item(1, "old credential"), item(2, "follow-up")]
-                } else {
-                    vec![item(2, "follow-up")]
-                };
-                Some((
-                    Some(if reset && before.is_some() { 2 } else { 1 }),
-                    AgentStreamSnapshot {
-                        pane: 5,
-                        supported: true,
-                        agent_kind: Some("codex".into()),
-                        session_id: Some("same".into()),
-                        items,
-                        has_more: before.is_none(),
-                        total_items: 2,
-                    },
-                ))
-            });
-            assert_eq!(complete, review && !reset);
-            let items = mark_incomplete(items, complete);
-            let mut preview = Vec::new();
-            assert!(review_transcript(items.clone(), "pi", &b"no\n"[..], &mut preview).is_err());
-            let shown = String::from_utf8(preview).unwrap();
-            assert_eq!(shown.contains("old credential"), complete);
-            assert_eq!(shown.contains("Original request unavailable"), !complete);
-            assert_eq!(shown.matches("follow-up").count(), 1);
-            assert_eq!(
-                review_transcript(items.clone(), "pi", &b"send\n"[..], Vec::new()).unwrap(),
-                items
-            );
-        }
-    }
-
-    #[test]
-    fn incomplete_history_does_not_pin_a_follow_up_ahead_of_recent_context() {
-        use thurm_proto::{AgentItem, AgentItemKind};
-        let mut items = vec![AgentItem {
-            seq: 2,
-            timestamp_ms: None,
-            kind: AgentItemKind::User {
-                text: "unrelated follow-up".into(),
-            },
-        }];
-        items.extend((3..=35).map(|seq| AgentItem {
-            seq,
-            timestamp_ms: None,
-            kind: AgentItemKind::Assistant {
-                text: format!("recent {seq} {}", "x".repeat(1000)),
-            },
-        }));
-        let bundle = handoff_bundle::build_handoff_bundle(&HandoffBundleInput {
-            transcript_items: mark_incomplete(items, false),
-            ..Default::default()
-        });
-        let transcript = bundle
-            .prompt
-            .split_once("## Agent Transcript Summary")
-            .unwrap()
-            .1;
-        assert!(transcript.contains("Original request unavailable"));
-        assert!(!transcript.contains("unrelated follow-up"));
-        assert!(transcript.contains("recent 35"));
-    }
 
     #[test]
     fn cli_parses_task_subcommands_and_flags() {

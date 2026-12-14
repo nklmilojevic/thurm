@@ -61,7 +61,7 @@ pub use migrate::{DEFAULT_CONFIG_TOML, ensure_default_config};
 pub use notifications::{NoticeState, NotificationConfig, StateNotice};
 pub use paths::{
     command_with_user_path, config_dir, config_path, configure_command_path, daemon_id,
-    expand_home, host_tool_dirs, mark_remote_added, plugins_dir, remote_added, remote_added_path, remote_dir,
+    expand_home, mark_remote_added, plugins_dir, remote_added, remote_added_path, remote_dir,
     remote_socket_path, remote_state_path, resolved_git, resolved_path_env, resume_key_dir,
     state_dir, take_remote_added, themes_dir, which,
 };

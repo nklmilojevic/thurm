@@ -1863,11 +1863,11 @@ extension TerminalWindowController: NSMenuItemValidation {
             return !tv.isDetached && !tv.isOffline
         case #selector(togglePaneChat(_:)):
             guard !content.focusedSurface.isBrowser else {
-                menuItem.title = "Show Chat"
+                menuItem.title = "Show Agent Chat"
                 return false
             }
             let pane = content.focusedPane
-            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Chat"
+            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
             return !isQuick && content.canToggleChat(pane)
         case #selector(toggleFloat(_:)):
             let floats = content.isFloatingSurface(content.focusedSurface)

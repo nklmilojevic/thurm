@@ -2,16 +2,13 @@
 
 use super::*;
 
-pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
-    let mut parts = key.split('.').map(str::trim);
-    parts.next() == Some("agents")
-        && parts.next().is_none_or(|part| {
-            matches!(
-                part,
-                "" | "policy" | "managed_roots" | "managed_remote" | "managed_persist"
-                    | "managed_codex_full_access"
-            )
-        })
+pub(super) fn is_protected_agent_policy_setting_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed == "agents" || trimmed == "agents.policy" || trimmed.starts_with("agents.policy.") {
+        return true;
+    }
+    let mut segs = trimmed.split('.').map(str::trim);
+    segs.next() == Some("agents") && segs.next().is_none_or(|s| s == "policy" || s.is_empty())
 }
 
 impl Daemon {
@@ -482,24 +479,6 @@ impl Daemon {
                     Err(e) => Err(e.to_string()),
                 }
             }
-            // The journal serializes mutations. Keep dependent requests in arrival
-            // order without consuming the general pool while waiting for it.
-            Request::ManagedChat { payload } => {
-                if !client.managed_chat.load(Ordering::Acquire) {
-                    Err("managed chat was not negotiated".into())
-                } else if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
-                    Err("managed chat request too large".into())
-                } else {
-                    let daemon = self.clone();
-                    let c = client.clone();
-                    match self.spawn_pool_request(&self.managed_pool, client, id, move || {
-                        daemon.dispatch(&c, Request::ManagedChat { payload })
-                    }) {
-                        Ok(()) => return,
-                        Err(e) => Err(e),
-                    }
-                }
-            }
             // Slow queries must not block later requests, including the desktop client's reply.
             // Responses carry their request ID.
             slow @ (Request::Complete { .. }
@@ -507,7 +486,6 @@ impl Daemon {
             | Request::GitDiff { .. }
             | Request::GitDiffScoped { .. }
             | Request::GitCommits { .. }
-            | Request::AgentHistory { .. }
             | Request::AgentStreamPage { .. }
             | Request::AgentStreamPageV2 { .. }
             | Request::ReadAgentMedia { .. }
@@ -557,7 +535,6 @@ impl Daemon {
         self.authorize_share_request(client, &req)?;
         self.require_local_peer(client, &req)?;
         match req {
-            Request::ManagedChat { payload } => self.managed_request(client, &payload),
             Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
             Request::DetachTerminal { pane } => self.detach_terminal(client, pane),
             Request::Hello {
@@ -615,7 +592,6 @@ impl Daemon {
                         capabilities: thurm_proto::CAPABILITIES
                             .iter()
                             .copied()
-                            .filter(|cap| *cap != thurm_proto::CAP_MANAGED_CHAT)
                             .chain([
                                 thurm_proto::CAP_PENDING_PROMPT,
                                 thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -852,10 +828,6 @@ impl Daemon {
                     },
                 );
                 *client.name.lock() = name;
-                let managed = self.managed_access(client).is_some();
-                let negotiated = managed && (has(thurm_proto::CAP_MANAGED_CHAT)
-                    || client.managed_chat.load(Ordering::Acquire));
-                client.managed_chat.store(negotiated, Ordering::Release);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -864,7 +836,6 @@ impl Daemon {
                     capabilities: thurm_proto::CAPABILITIES
                         .iter()
                         .copied()
-                        .filter(|cap| negotiated || *cap != thurm_proto::CAP_MANAGED_CHAT)
                         .chain([
                             thurm_proto::CAP_PENDING_PROMPT,
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -2321,11 +2292,11 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::SetSetting { key, value } => {
-                if is_protected_agent_setting_key(&key)
+                if is_protected_agent_policy_setting_key(&key)
                     && (!client.is_verified_local_peer() || !client.is_local_cli())
                 {
                     return Err(
-                        "Agent policy and managed chat settings can only be modified by the local thurm CLI".into(),
+                        "agents.policy settings can only be modified by the local thurm CLI".into(),
                     );
                 }
                 thurm_config::write_setting(&key, &value)?;
@@ -2713,7 +2684,7 @@ impl Daemon {
                 })?;
                 Ok(Response::Ok)
             }
-            Request::AgentHistory { pane, before_seq, limit } | Request::AgentStreamPage {
+            Request::AgentStreamPage {
                 pane,
                 before_seq,
                 limit,
@@ -2722,7 +2693,7 @@ impl Daemon {
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
                 let (source, cwd) = self.resolve_pane_transcript(&p);
-                let (generation, snapshot) = {
+                let snap = {
                     let mut guard = p.agent_stream.lock();
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
@@ -2734,13 +2705,9 @@ impl Daemon {
                     if let Some((delta_v1, delta_v2)) = deltas {
                         self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
                     }
-                    (cached.stream.generation, snap)
+                    snap
                 };
-                if matches!(req, Request::AgentHistory { .. }) {
-                    Ok(Response::AgentHistory { generation, snapshot })
-                } else {
-                    Ok(Response::AgentStream(snapshot))
-                }
+                Ok(Response::AgentStream(snap))
             }
             Request::AgentStreamPageV2 {
                 pane,
@@ -3153,87 +3120,6 @@ impl Daemon {
                 list.push(entry);
             }
             Ok(Response::ResumeRecords(list))
-        }
-    }
-
-    pub(super) fn managed_access(&self, client: &Client) -> Option<(bool, idempotency::IdempotencyScope)> {
-        use idempotency::IdempotencyScope as Scope;
-        if client.is_share_or_pending()
-            || client.revoked.load(Ordering::Acquire)
-            || client.gone.load(Ordering::Acquire)
-            || self.shutdown.load(Ordering::Acquire)
-            || self.config.read().agents.managed_roots.is_empty()
-        {
-            return None;
-        }
-        let scope = Scope::from_client(client);
-        let local = match &scope {
-            Scope::LocalUid(_) if client.is_verified_local_peer() => {
-                if client.is_local_desktop_app() || client.is_local_cli() {
-                    true
-                } else if self.is_trusted_ssh_peer(client) {
-                    false
-                } else {
-                    return None;
-                }
-            }
-            Scope::WireGuardPeer { .. } | Scope::IrohPeer { .. } => false,
-            Scope::TailscaleUser { .. } | Scope::TailscaleServeLogin { .. }
-                if self.is_host_book_authorized(client) =>
-            {
-                false
-            }
-            _ => return None,
-        };
-        self.managed_chat
-            .enabled(&self.config.read().agents, local)
-            .then_some((local, scope))
-    }
-
-    fn managed_request(self: &Arc<Self>, client: &Client, payload: &str) -> Result<Response, String> {
-        if !client.managed_chat.load(Ordering::Acquire) {
-            return Err("managed chat was not negotiated".into());
-        }
-        let (local, scope) = self
-            .managed_access(client)
-            .ok_or("managed chat is unavailable")?;
-        if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
-            return Err("managed chat request too large".into());
-        }
-        let mut request: serde_json::Value =
-            serde_json::from_str(payload).map_err(|_| "invalid managed chat JSON")?;
-        let op = request
-            .get("op")
-            .and_then(|op| op.as_str())
-            .ok_or("missing chat operation")?;
-        let mut source_error = None;
-        let pane = if op == "start" || (op == "catalog" && request.get("pane").is_some()) {
-            let id = request["pane"].as_u64().ok_or("missing source pane")?;
-            // The actor can return a saved receipt even after the pane has gone.
-            // A fresh start with no verified directory fails during preparation.
-            match self.pane_git_cwd(id) {
-                Ok(cwd) => Some((id, PathBuf::from(cwd))),
-                Err(message) => {
-                    source_error = Some(message);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // Bind replay receipts to a verified peer even across reconnects.
-        request["_caller"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
-        let result = self
-            .managed_chat
-            .request_with(&self.state_dir, request, pane, client.id, local, |op, reply| {
-                self.finish_chat_terminal(client, op, reply)
-            });
-        if client.gone.load(Ordering::Acquire) {
-            self.managed_chat.disconnect(client.id);
-        }
-        match (result, source_error) {
-            (Err(e), Some(message)) if e == "missing verified pane" => Err(message),
-            (result, _) => result.map(|payload| Response::ManagedChat { payload }),
         }
     }
 

@@ -218,12 +218,6 @@ final class SessionManager: NSObject, CoreDelegate {
     var agentStreamStore: AgentStreamStore { AgentStreamStore.shared }
     var agentStreamCapabilityChecker: @MainActor (HostId) -> Bool = { Core.shared.hasCapability($0, "agent-stream") }
 
-    var managedChatCapabilityChecker: @MainActor (HostId) -> Bool = { Core.shared.hasCapability($0, "managed-chat-v2") }
-
-    func supportsManagedChat(for pane: PaneKey) -> Bool {
-        panes[pane]?.alive == true && managedChatCapabilityChecker(pane.host)
-    }
-
     func supportsAgentChat(for pane: PaneKey) -> Bool {
         hasChatSource(for: pane) && agentStreamCapabilityChecker(pane.host)
     }
@@ -1693,33 +1687,6 @@ final class SessionManager: NSObject, CoreDelegate {
         return workspaces.compactMap(\.cachedTabs).joined().contains { tab in
             tab.content.views.values.contains { !$0.transfers.isEmpty }
         }
-    }
-
-    func revealManagedTerminal(_ target: PaneKey, from chat: ManagedChat, token: UUID) async {
-        let epoch = Core.shared.connectionEpoch(for: target.host)
-        var info = panes[target]
-        if info == nil {
-            info = await withCheckedContinuation { continuation in
-                Core.shared.requestAsync(object: ["PaneInfo": ["pane": target.number]], host: target.host,
-                                         timeout: Core.mainThreadTimeout) { reply in
-                    let payload = JSON.variant(reply)?.payload
-                    continuation.resume(returning: self.panes[target] ?? PaneInfo(json: payload, host: target.host))
-                }
-            }
-        }
-        guard chat.visible, chat.refresh == token, Core.shared.connectionEpoch(for: target.host) == epoch,
-              let origin = tab(for: chat.pane), origin.isSelected, origin.content.focusedPane == chat.pane,
-              origin.content.chatController(for: chat.pane)?.viewModel.showManaged == true else { return }
-        guard let info, info.key == target, info.alive else {
-            chat.failure = "The terminal pane is no longer available."
-            return
-        }
-        if panes[target] == nil { panes[target] = info }
-        if tab(for: target) == nil && hiddenTabLocation(for: target) == nil {
-            newCommandTab(target, target: chat.pane, background: false)
-        }
-        focusPane(target, activate: true)
-        tab(for: target)?.content.setChatActive(false, for: target, userInitiated: true)
     }
 
     /// Focuses a pane, bringing its workspace and tab to the front.

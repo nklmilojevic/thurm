@@ -157,7 +157,7 @@ final class PaneHeader: NSView {
         buttons.spacing = 0
         buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
         for (symbol, label, action) in [
-            ("bubble.left.and.text.bubble.right", "Show Chat", #selector(toggleChat)),
+            ("bubble.left.and.text.bubble.right", "Show Agent Chat", #selector(toggleChat)),
             ("rectangle.split.2x1", "Split Right", #selector(splitRight)),
             ("rectangle.split.1x2", "Split Down", #selector(splitDown)),
             ("minus", "Minimize Floating Pane", #selector(minimize)),
@@ -629,16 +629,14 @@ final class PaneHeader: NSView {
         updateDragHandle(fg: fg)
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         let chatActive = content?.isChatActive(pane) ?? false
-        let managed = SessionManager.shared.supportsManagedChat(for: pane)
-        let terminalChat = SessionManager.shared.supportsAgentChat(for: pane)
-        let showChatToggle = chatActive || managed || terminalChat
+        let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
         for case let b as HeaderButton in buttons.arrangedSubviews {
             if b === moreButton, b.isHidden {
                 b.isHidden = false
             }
             if b === chatButton {
                 let symbol = chatActive ? "terminal" : "bubble.left.and.text.bubble.right"
-                let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Chat (⇧⌘M)"
+                let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Agent Chat (⇧⌘M)"
                 if b.toolTip != label {
                     b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
                     b.toolTip = label

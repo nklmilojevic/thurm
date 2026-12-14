@@ -132,28 +132,12 @@ thurm agent audit --clear
 
 ## Agent chat
 
-To run agents through the daemon, switch providers or delegate a task, see the
-[managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
-For new managed Codex chats, the host owner can enable **Full Access** with
-`thurm set agents.managed_codex_full_access true` on the host. This lets all
-authorized managed clients run commands outside the project and use the
-network without approval. Supported apps default to Full Access on that host
-until you choose standard access in the new chat composer. Each device
-remembers its selection per host. Set the option to `false` to revoke it.
-
-Managed chat is opt-in. Terminal chat works without that setup.
-
-**View › Show Chat** (⌘⇧M) opens the running agent’s transcript in a pane
-with a supported terminal agent. Choose **New Chat** to start a separate
-daemon conversation. Use **Open in Terminal** in a daemon thread to follow it
-in a dedicated pane. Messages and decisions use the same conversation in both views.
-Anyone with interactive access to that pane can send messages, stop turns and
-answer approvals. Share it read-only with observers.
-Press ⌘⇧M again to return to Terminal. To open agent panes in
+**View › Show Agent Chat** (⌘⇧M) shows or hides a native view of the structured
+transcript, for panes that run a supported coding agent. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
 `"terminal"`.
 
-The terminal transcript shows the structured turn history as it arrives. Its composer has
+Agent chat shows the structured turn history as it arrives. Its composer has
 autocomplete, and images show as inline previews. You can open referenced files
 with Quick Look, in a Neovim split or tab, or in Leaf. The
 [Web Cockpit](/remote/#in-a-browser) also shows the transcript.

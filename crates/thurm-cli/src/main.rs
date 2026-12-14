@@ -8,7 +8,6 @@ mod agent;
 mod agent_prompt;
 mod attach;
 mod browser;
-mod chat;
 mod clip;
 mod cp;
 mod diff;
@@ -860,8 +859,6 @@ enum Cmd {
     },
     /// Open and control native WKWebView browser preview surfaces (`open`, `screenshot`, `console`, `network`, `eval`, `click`, `wait`).
     Browser(browser::BrowserArgs),
-    /// Manage daemon-hosted agent conversations and delegated tasks.
-    Chat(chat::Args),
     /// Migrate settings, colors, fonts, and keybindings from Ghostty, Alacritty, Kitty,
     /// tmux, WezTerm, iTerm2, or Zellij into Thurm's config.toml.
     Migrate(migrate::MigrateArgs),
@@ -2030,7 +2027,6 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         } => return open::run(c, pane, leaf, app.as_deref(), &targets, json, remote.is_some()),
         Cmd::Todo(args) => return todo::run(c, args, json),
         Cmd::Browser(args) => return browser::run(c, args, json),
-        Cmd::Chat(args) => return chat::run(c, args, json),
         Cmd::Diff(args) => return diff::run_diff(c, args, json),
         Cmd::Commits(args) => return diff::run_commits(c, args, json),
         Cmd::Replay { action } => return replay::run(c, action, json),

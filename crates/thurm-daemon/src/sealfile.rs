@@ -471,11 +471,21 @@ impl FileKeyring {
     }
 
     fn open_private_dir_fd(&self) -> io::Result<OwnedFd> {
-        private_dir_walk(&self.key_dir, false)
+        open_private_dir_nofollow(&self.key_dir, "keyring directory")
     }
 
     fn ensure_private_dir_fd(&self) -> io::Result<OwnedFd> {
-        private_dir_walk(&self.key_dir, true)
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.key_dir)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        self.open_private_dir_fd()
     }
 }
 
@@ -1524,7 +1534,7 @@ impl SealStore {
     }
 }
 
-pub(crate) fn verify_private_regular_fd(fd: std::os::fd::RawFd, max_bytes: u64) -> io::Result<u64> {
+fn verify_private_regular_fd(fd: std::os::fd::RawFd, max_bytes: u64) -> io::Result<u64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1690,7 +1700,7 @@ fn open_or_create_private_lock_at(
     ))
 }
 
-pub(crate) fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
+fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(fd, op) } == 0 {
             return Ok(());
@@ -1731,87 +1741,6 @@ fn verify_private_dir_fd(fd: RawFd, label: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Pin each ancestor before descending, including during recursive creation.
-pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd> {
-    // macOS returns /var/folders/... for temporary directories. Start at
-    // the physical path for system aliases without following any symlink.
-    #[cfg(target_os = "macos")]
-    let physical = if path.starts_with("/var") || path.starts_with("/tmp") {
-        Some(Path::new("/private").join(path.strip_prefix("/").unwrap()))
-    } else {
-        None
-    };
-    #[cfg(target_os = "macos")]
-    let path = physical.as_deref().unwrap_or(path);
-    let mut dir: OwnedFd = File::open(if path.is_absolute() { "/" } else { "." })?.into();
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Normal(name) => CString::new(name.as_bytes())?,
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "invalid directory component",
-                ));
-            }
-        };
-        let parent = dir.as_raw_fd();
-        // Linux permits traversal through search-only ancestors. The leaf
-        // must remain readable for flock, reads and directory fsync.
-        let access = if components.peek().is_none() {
-            libc::O_RDONLY
-        } else {
-            #[cfg(target_os = "linux")]
-            { libc::O_PATH }
-            #[cfg(not(target_os = "linux"))]
-            { libc::O_RDONLY }
-        };
-        let open = || unsafe {
-            libc::openat(
-                parent,
-                name.as_ptr(),
-                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        let mut fd = open();
-        if fd < 0 && create && io::Error::last_os_error().kind() == ErrorKind::NotFound {
-            // Reopen the pinned directory before making a change. O_PATH
-            // descriptors cannot be synced and the parent may have moved.
-            let sync_parent = unsafe {
-                libc::openat(parent, c".".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            };
-            let sync_parent = if sync_parent >= 0 {
-                Some(unsafe { OwnedFd::from_raw_fd(sync_parent) })
-            } else {
-                let err = io::Error::last_os_error();
-                if !cfg!(target_os = "linux") || err.kind() != ErrorKind::PermissionDenied {
-                    return Err(err);
-                }
-                // A search and write grant permits mkdirat but not opening the
-                // parent for fsync. Keep using the pinned O_PATH descriptor.
-                None
-            };
-            if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != ErrorKind::AlreadyExists {
-                    return Err(err);
-                }
-            } else if let Some(sync_parent) = sync_parent {
-                fsync_fd(sync_parent.as_raw_fd())?;
-            }
-            fd = open();
-        }
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    }
-    verify_private_dir_fd(dir.as_raw_fd(), "private directory")?;
-    Ok(dir)
-}
-
 fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     let dir_c = CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid directory path"))?;
@@ -1829,7 +1758,7 @@ fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
-pub(crate) fn open_private_dir_at_nofollow(
+fn open_private_dir_at_nofollow(
     parent_fd: &OwnedFd,
     name_c: &std::ffi::CStr,
     label: &str,
@@ -1879,50 +1808,6 @@ fn derive_file_key(
             &expires_at.to_le_bytes(),
         ],
     )
-}
-
-// Managed chat has its own keyring account and key domain. The v2 envelope
-// authenticates the snapshot timestamp and every chunk, including the last.
-impl SealKey {
-    pub(crate) fn seal_chat(
-        &self,
-        bytes: &[u8],
-        now: u64,
-        ttl: u64,
-        cap: u64,
-    ) -> io::Result<Vec<u8>> {
-        let mut id = [0; FILE_ID_LEN];
-        read_random(&mut id)?;
-        let expires = now
-            .checked_add(ttl)
-            .ok_or_else(|| io::Error::other("invalid expiry"))?;
-        let master = hmac_sha256(self, &[b"thurm-managed-chat-v1"]);
-        let key = derive_file_key(&master, &id, now, expires);
-        encrypt_chunks_v2(&key, 0, &id, read_nonzero_u64()?, now, expires, bytes, cap)
-    }
-
-    pub(crate) fn unseal_chat(
-        &self,
-        mut reader: impl Read,
-        now: u64,
-        ttl: u64,
-        cap: u64,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let header = read_header_v2(&mut reader)?;
-        let master = hmac_sha256(self, &[b"thurm-managed-chat-v1"]);
-        let key = derive_file_key(
-            &master,
-            &header.file_id,
-            header.created_at,
-            header.expires_at,
-        );
-        let bytes = decrypt_chunks_v2(&key, &mut reader, 0, &header, cap)?;
-        if now == 0 || header.created_at > now.saturating_add(MAX_FUTURE_CREATED_SKEW_SECS) {
-            return Err(io::Error::other("managed chat clock rollback"));
-        }
-        let deadline = header.expires_at.min(header.created_at.saturating_add(ttl));
-        Ok((now < deadline).then_some(bytes))
-    }
 }
 
 fn is_expired_v2(
@@ -2382,32 +2267,6 @@ mod tests {
             std::env::temp_dir().join(format!("thurm-sealfile-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn create_key_directory_under_writable_search_only_parent() {
-        let parent = temp_dir("write-search");
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let dir = private_dir_walk(&parent.join("keys"), true);
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
-        std::fs::remove_dir_all(parent).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn existing_key_directory_under_search_only_ancestor() {
-        let parent = temp_dir("search-only");
-        let leaf = parent.join("private");
-        std::fs::create_dir_all(&leaf).unwrap();
-        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o100)).unwrap();
-        let dir = private_dir_walk(&leaf, true);
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        fsync_fd(dir.unwrap().as_raw_fd()).unwrap();
-        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

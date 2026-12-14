@@ -348,7 +348,7 @@ extension SessionManager {
             for view in t.content.views.values where !view.pane.isRemote {
                 view.resubscribe()
             }
-            for pane in t.content.terminalChatPanes where !pane.isRemote {
+            for pane in t.content.chatPanes where !pane.isRemote {
                 AgentStreamStore.shared.subscribe(pane)
             }
         }
@@ -357,7 +357,7 @@ extension SessionManager {
                 for view in tab.content.views.values where !view.pane.isRemote {
                     view.resubscribe()
                 }
-                for pane in tab.content.terminalChatPanes where !pane.isRemote {
+                for pane in tab.content.chatPanes where !pane.isRemote {
                     AgentStreamStore.shared.subscribe(pane)
                 }
             }
