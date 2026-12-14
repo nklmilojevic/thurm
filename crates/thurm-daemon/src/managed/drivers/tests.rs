@@ -1167,3 +1167,83 @@ fn minimal_daemon_path_finds_profile_providers_and_their_interpreters() {
             .success()
     );
 }
+
+#[test]
+fn antigravity_runs_its_own_acp_command_and_resumes() {
+    if let Some(root) = env::var_os("THURM_AGY_FIXTURE") {
+        let root = PathBuf::from(root);
+        let cwd = root.join("project");
+        let list = for_storage(providers(), true);
+        let agy = list.iter().find(|p| p["id"] == "agy").unwrap();
+        assert_eq!(agy["name"], "Antigravity");
+        assert_eq!(agy["available"], true);
+        assert!(
+            list.iter()
+                .any(|p| p["id"] == "acp" && p["available"] == false)
+        );
+        for resume in [false, true] {
+            let mut req = json!({"provider":"agy","cwd":cwd,"persistent":true,"text":"hello","model":"example-high"});
+            if resume {
+                req["native_id"] = json!("opaque:session/1");
+            }
+            let (_tx, rx) = mpsc::channel();
+            let mut events = Vec::new();
+            run_in_roots(
+                req,
+                rx,
+                |event| events.push(event),
+                std::slice::from_ref(&cwd),
+            )
+            .unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["kind"] == "native_id" && e["text"] == "opaque:session/1")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["kind"] == "delta" && e["text"] == "reply")
+            );
+        }
+        assert!(cwd.join("resumed").exists());
+        return;
+    }
+    let root = Scratch::new();
+    std::fs::create_dir(root.0.join("project")).unwrap();
+    let cli = root.0.join("agy");
+    std::fs::write(&cli,r#"#!/bin/sh
+set -eu
+test "$1" = acp
+case "$*" in *--dangerously-skip-permissions*) exit 1;; esac
+test -d "$HOME/project" && test "$PWD" = "$HOME/project"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+read -r start
+case "$start" in *session/new*) ;; *session/resume*opaque:session/1*) : > resumed;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"opaque:session/1","configOptions":[{"category":"model","type":"select","id":"model","options":[{"value":"example"}]}],"models":{"availableModels":[{"modelId":"example-high"}]}}}'
+read -r model
+case "$model" in *session/set_model*example-high*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque:session/1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("THURM_AGY_FIXTURE", &root.0)
+        .env("HOME", &root.0)
+        .env("PATH", &root.0)
+        .args([
+            "--exact",
+            "managed::drivers::tests::antigravity_runs_its_own_acp_command_and_resumes",
+        ]);
+    assert!(
+        crate::pty::spawn_locked(&mut cmd)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success()
+    );
+}
