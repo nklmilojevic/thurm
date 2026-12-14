@@ -55,6 +55,16 @@ struct ManagedCatalog: Decodable {
     let providers: [ManagedProvider]
     let persistent: Bool
     var features: [String]?
+    var terminalPanes: [String: String]?
+
+    func entryThread(pane: UInt64, allowSource: Bool) -> ManagedThread? {
+        if let mapped = terminalPanes?[String(pane)] {
+            return threads.first { $0.id == mapped }
+        }
+        guard allowSource, features?.contains("terminal") == true else { return nil }
+        let matches = threads.lazy.filter { $0.pane == pane && $0.archived != true }.prefix(2)
+        return matches.count == 1 ? matches.first : nil
+    }
 }
 
 struct ManagedPreview: Decodable {
@@ -86,7 +96,7 @@ struct ManagedRequest {
         var body = fields
         body.removeValue(forKey: "receipt_only")
         body["op"] = op
-        if !["list", "page", "unsubscribe", "tasks", "result", "changes", "catalog"].contains(op) {
+        if !["list", "page", "unsubscribe", "tasks", "result", "changes", "catalog", "terminal"].contains(op) {
             body["operation_id"] = UUID().uuidString
             body["issued_at_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
         }
@@ -385,6 +395,80 @@ final class ManagedChat {
         }
     }
 
+    private enum Source { case automatic, managed, terminal }
+    private var source = Source.automatic
+    private(set) var terminalDraft = ComposerDraftState()
+    @ObservationIgnored private var terminalAgent: AgentState?
+
+    func updateTerminalAgent(_ agent: AgentState?) {
+        if let old = terminalAgent, old.kind != agent?.kind ||
+            (old.sessionId != nil && agent?.sessionId != nil && old.sessionId != agent?.sessionId) {
+            terminalDraft = ComposerDraftState()
+            if source == .terminal { source = .automatic }
+        }
+        terminalAgent = agent
+    }
+
+    private(set) var entering = false
+
+    private var hasNativeSelection: Bool {
+        thread != nil || draft != ManagedDraft() || imageImport != nil || !model.isEmpty ||
+            busy || canRetry || needsOutcomeCheck
+    }
+
+    var prefersTerminal: Bool {
+        source == .terminal || (source == .automatic && !hasNativeSelection)
+    }
+
+    func enterChat(hasAgent: Bool) -> Bool {
+        updateTerminalAgent(SessionManager.shared.panes[pane]?.agent)
+        entering = true
+        return !hasAgent || !prefersTerminal
+    }
+
+    func chooseSource(managed: Bool) {
+        entering = false
+        source = managed ? .managed : .terminal
+        refresh = UUID()
+    }
+
+    // Resolve once on entry. Later list refreshes must respect New Chat and manual switches.
+    func resolveEntry(_ list: ManagedCatalog, hasAgent: Bool) -> Bool {
+        guard entering else { return false }
+        entering = false
+        let allowSource = !hasAgent && source == .automatic && !hasNativeSelection
+        guard !busy, !canRetry, !needsOutcomeCheck,
+              let target = list.entryThread(pane: pane.id, allowSource: allowSource) else { return false }
+        select(target)
+        return thread?.id == target.id
+    }
+
+    func checkTerminalMapping() async -> Bool {
+        guard entering, visible else { return false }
+        let token = refresh
+        guard let list = try? ManagedRequest.decode(await transport(ManagedRequest("list")), as: ManagedCatalog.self),
+              !Task.isCancelled, token == refresh, visible else { return false }
+        return resolveEntry(list, hasAgent: true)
+    }
+
+    private struct TerminalReply: Decodable { let pane: UInt64 }
+    private(set) var openingTerminal = false
+
+    func openTerminal(reveal: (PaneKey) async -> Void) async {
+        guard supports("terminal"), visible, let thread, !openingTerminal, !busy, !canRetry else { return }
+        openingTerminal = true
+        defer { openingTerminal = false }
+        let token = refresh
+        do {
+            let request = ManagedRequest("terminal", ["thread_id": thread.id])
+            let reply = try ManagedRequest.decode(await transport(request), as: TerminalReply.self)
+            guard token == refresh, visible, !Task.isCancelled, supports("terminal") else { return }
+            await reveal(PaneKey(pane.host, reply.pane))
+        } catch {
+            if token == refresh, visible, !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
     func newChat() {
         select(nil)
         restoreProvider()
@@ -416,6 +500,8 @@ final class ManagedChat {
         }
         imageImport = nil
         thread = next
+        entering = false
+        source = .managed
         if next == nil && providerId.isEmpty { restoreProvider() }
         preview = nil
         result = nil
@@ -491,6 +577,7 @@ final class ManagedChat {
                     catalog = list
                     if !supports("queue") { serverQueue = nil }
                     if supports("queue") && queued != nil { restoreQueued() }
+                    if resolveEntry(list, hasAgent: SessionManager.shared.panes[pane]?.agent != nil) { break }
                     if firstCatalog || providerId.isEmpty { restoreProvider() }
                     firstCatalog = false
                     if let thread {

@@ -376,6 +376,31 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(content.isChatActive(p1))
     }
 
+    func testTerminalDraftAndExplicitSourceSurviveReopeningUntilAgentChanges() throws {
+        let pane = PaneKey.local(9001)
+        let manager = SessionManager.shared
+        let original = manager.managedChatCapabilityChecker
+        manager.managedChatCapabilityChecker = { _ in true }
+        defer { manager.managedChatCapabilityChecker = original }
+        manager.agentStreamCapabilityChecker = { _ in true }
+        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex")
+        let first = AgentChatPaneViewModel(pane: pane)
+        XCTAssertFalse(first.showManaged)
+        first.composerDraft.draftText = "Live draft"
+        first.managed.newChat()
+        first.managed.draft.text = "Native draft"
+        XCTAssertTrue(AgentChatPaneViewModel(pane: pane).showManaged)
+        first.managed.chooseSource(managed: false)
+        let reopened = AgentChatPaneViewModel(pane: pane)
+        XCTAssertFalse(reopened.showManaged)
+        XCTAssertEqual(reopened.composerDraft.draftText, "Live draft")
+        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "claude")
+        let replacement = AgentChatPaneViewModel(pane: pane)
+        XCTAssertTrue(replacement.showManaged)
+        XCTAssertTrue(replacement.composerDraft.draftText.isEmpty)
+        XCTAssertEqual(replacement.managed.draft.text, "Native draft")
+    }
+
     func testManagedSourceFocusReconnectSelectionAndTerminalExit() async throws {
         try requireMetal()
         let pane = PaneKey.local(9001)
@@ -398,7 +423,7 @@ final class AgentChatPaneTests: XCTestCase {
         content.setChatActive(true, for: pane, userInitiated: true)
         let controller = try XCTUnwrap(content.chatController(for: pane))
         let model = controller.viewModel
-        XCTAssertFalse(content.terminalChatPanes.contains(pane))
+        XCTAssertTrue(content.terminalChatPanes.contains(pane))
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
@@ -423,7 +448,11 @@ final class AgentChatPaneTests: XCTestCase {
             if managed { XCTAssertEqual(composer?.stringValue, model.managed.draft.text) }
         }
         await Task.yield()
+        assertManaged(false)
+        model.composerDraft.draftText = "Terminal only"
+        try await selectSource(0)
         assertManaged(true)
+        XCTAssertTrue(model.managed.draft.text.isEmpty)
         model.managed.draft.text = "Unsent"
         XCTAssertFalse(content.terminalChatPanes.contains(pane))
         controller.onFocusPane()
@@ -431,6 +460,7 @@ final class AgentChatPaneTests: XCTestCase {
         try await selectSource(1)
         assertManaged(false)
         XCTAssertTrue(content.terminalChatPanes.contains(pane))
+        XCTAssertEqual(model.composerDraft.draftText, "Terminal only")
         try await selectSource(0)
         assertManaged(true)
         XCTAssertEqual(model.managed.draft.text, "Unsent")

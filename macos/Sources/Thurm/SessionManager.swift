@@ -1695,6 +1695,33 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
+    func revealManagedTerminal(_ target: PaneKey, from chat: ManagedChat, token: UUID) async {
+        let epoch = Core.shared.connectionEpoch(for: target.host)
+        var info = panes[target]
+        if info == nil {
+            info = await withCheckedContinuation { continuation in
+                Core.shared.requestAsync(object: ["PaneInfo": ["pane": target.number]], host: target.host,
+                                         timeout: Core.mainThreadTimeout) { reply in
+                    let payload = JSON.variant(reply)?.payload
+                    continuation.resume(returning: self.panes[target] ?? PaneInfo(json: payload, host: target.host))
+                }
+            }
+        }
+        guard chat.visible, chat.refresh == token, Core.shared.connectionEpoch(for: target.host) == epoch,
+              let origin = tab(for: chat.pane), origin.isSelected, origin.content.focusedPane == chat.pane,
+              origin.content.chatController(for: chat.pane)?.viewModel.showManaged == true else { return }
+        guard let info, info.key == target, info.alive else {
+            chat.failure = "The terminal pane is no longer available."
+            return
+        }
+        if panes[target] == nil { panes[target] = info }
+        if tab(for: target) == nil && hiddenTabLocation(for: target) == nil {
+            newCommandTab(target, target: chat.pane, background: false)
+        }
+        focusPane(target, activate: true)
+        tab(for: target)?.content.setChatActive(false, for: target, userInitiated: true)
+    }
+
     /// Focuses a pane, bringing its workspace and tab to the front.
     func focusPane(_ id: PaneKey, activate: Bool, from host: TerminalWindowController? = nil) {
         if tab(for: id) == nil,

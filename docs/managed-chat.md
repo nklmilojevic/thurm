@@ -17,7 +17,17 @@ managed_persist = false
 
 Set `managed_remote = true` only if you trust the authorized devices with **all managed conversations, project access and provider decisions** on this daemon. This includes previous history. A pane share doesn't grant access. An older daemon or client can still use terminal chat. The managed protocol uses the existing connection and has no separate push channel.
 
-Open **Chat** in a pane (Shift-Command-M on Mac). On hosts that support managed conversations, Chat opens the native composer even when an agent is running in the terminal. Switch to **Terminal** to return to the shell. On Mac, **Terminal agent** shows the running agent’s transcript. Each device remembers your provider choice for new conversations on that host. Mobile access requires a compatible app and remote access enabled on the host. Pick a provider and optionally enter a model ID. A blank model uses the provider default. The daemon checks the source pane's directory when starting a thread. A follow-up uses the thread's directory even if the shell has moved.
+## Moving between Chat and Terminal
+
+Open **Chat** in a pane (Shift-Command-M on Mac). If the pane already runs a supported agent, Chat opens its live transcript unless you have selected a different conversation or started a draft. Type in either view to talk to that same process. The transcript depends on the provider’s hooks and history. Older terminal sessions remain with the original provider. To start a separate daemon thread, choose **New Chat**. Each device remembers your provider choice for new conversations on that host.
+
+For a daemon thread, choose **Open in Terminal**. Thurm opens a dedicated pane on the host and leaves your shell alone. Repeating the action returns to the same live pane. Switch that pane to Chat to read the same thread. A shell pane with one matching unarchived thread can reopen it automatically. If several threads match, select one from the library.
+
+The terminal client follows the daemon’s history, tool events and decisions. Switching views does not run the provider again. Drafts stay in their respective composers until you send them. Opening a terminal view exposes messages in its scrollback and to anyone you share that pane with. Anyone with interactive access to the pane can send messages, stop turns and answer approval requests through the terminal, even without direct managed API access. Use read-only sharing for observers. On a host running an older daemon, use the existing Chat and Terminal views separately.
+
+Use `thurm chat list` to find a thread ID. Run `thurm chat attach THREAD` in an interactive shell to follow it there, or `thurm --json chat terminal THREAD` to create or find its dedicated pane. Enter a message to submit it. Use `/answer TEXT` then `/confirm` for the current question or approval, `/stop` to interrupt the current turn, and `/quit` to detach. Detaching leaves the conversation running.
+
+Mobile access requires a compatible app and remote access enabled on the host. The daemon checks the source pane’s directory when starting a thread.
 
 ## Provider setup
 

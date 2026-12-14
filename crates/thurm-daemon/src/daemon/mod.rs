@@ -93,6 +93,7 @@ mod plugins;
 mod share;
 mod suspend;
 mod terminal_attach;
+mod chat_terminal;
 mod todos;
 mod undo;
 #[cfg(test)]
@@ -3876,9 +3877,10 @@ impl PaneState {
     }
 }
 
-/// How [`Daemon::create_pane_with_resume`] starts a restored pane with an OSC 7577 command.
+/// Launch overrides owned by the daemon, never supplied as arbitrary wire arguments.
 pub(super) enum RestoreLaunch<'a> {
     Normal,
+    ChatTerminal { cli: &'a str, thread: &'a str },
     /// Interactive shell (zsh, bash, fish) whose integration runs `--exec-resume` at its first
     /// prompt.
     Hook {
@@ -4087,6 +4089,7 @@ pub struct Daemon {
     pub socket: PathBuf,
     pub(super) state_dir: PathBuf,
     managed_chat: crate::managed::ManagedChat,
+    chat_terminals: Mutex<Vec<(String, std::sync::Weak<Pane>)>>,
     pub(super) integration_dir: Option<PathBuf>,
     pub(super) session_dirty: AtomicBool,
     /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
@@ -4489,6 +4492,7 @@ impl Daemon {
             agent_defs: RwLock::new(config.agent_defs()),
             program_defs: RwLock::new(config.program_defs()),
             managed_chat: crate::managed::ManagedChat::new(&config.agents),
+            chat_terminals: Mutex::new(Vec::new()),
             config: RwLock::new(config),
             panes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),

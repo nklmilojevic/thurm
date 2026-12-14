@@ -50,6 +50,23 @@ struct ManagedChatView: View {
     var body: some View {
         VStack(spacing: 8) {
             header
+            if chat.thread != nil && chat.supports("terminal") {
+                HStack {
+                    Button("Open in Terminal", systemImage: "terminal") {
+                        onFocusPane()
+                        let token = chat.refresh
+                        Task { @MainActor in
+                            guard token == chat.refresh else { return }
+                            await chat.openTerminal { target in
+                                await SessionManager.shared.revealManagedTerminal(target, from: chat, token: token)
+                            }
+                        }
+                    }
+                    .disabled(chat.openingTerminal || chat.busy || chat.canRetry || chat.offline != nil)
+                    Text("The transcript will be visible in a terminal pane.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let message = chat.offline {
                 HStack {
                     Text(message).lineLimit(2)
@@ -399,7 +416,7 @@ struct ManagedChatView: View {
     }
 
     private var ready: Bool {
-        !chat.unsupportedPlan && chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !chat.entering && !chat.unsupportedPlan && chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (chat.draft.images.isEmpty || chat.provider?.supports("images") == true)
     }
 

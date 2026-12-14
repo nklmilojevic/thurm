@@ -3155,7 +3155,7 @@ impl Daemon {
         }
     }
 
-    fn managed_access(&self, client: &Client) -> Option<(bool, idempotency::IdempotencyScope)> {
+    pub(super) fn managed_access(&self, client: &Client) -> Option<(bool, idempotency::IdempotencyScope)> {
         use idempotency::IdempotencyScope as Scope;
         if client.is_share_or_pending()
             || client.revoked.load(Ordering::Acquire)
@@ -3189,7 +3189,7 @@ impl Daemon {
             .then_some((local, scope))
     }
 
-    fn managed_request(&self, client: &Client, payload: &str) -> Result<Response, String> {
+    fn managed_request(self: &Arc<Self>, client: &Client, payload: &str) -> Result<Response, String> {
         if !client.managed_chat.load(Ordering::Acquire) {
             return Err("managed chat was not negotiated".into());
         }
@@ -3224,7 +3224,9 @@ impl Daemon {
         request["_caller"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
         let result = self
             .managed_chat
-            .request(&self.state_dir, request, pane, client.id, local);
+            .request_with(&self.state_dir, request, pane, client.id, local, |op, reply| {
+                self.finish_chat_terminal(client, op, reply)
+            });
         if client.gone.load(Ordering::Acquire) {
             self.managed_chat.disconnect(client.id);
         }

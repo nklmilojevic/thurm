@@ -89,8 +89,59 @@ def test(root):
             raise AssertionError(page)
 
         first = completed(thread)
+        # Join an existing conversation from another view, without starting
+        # another provider or feeding commands to the project's shell.
+        view = str(cli("chat", "terminal", thread)["pane"])
+        assert view != pane
+        def control(*args):
+            subprocess.run([bins / "thurm", *args], env=env, cwd=project, timeout=10, check=True)
+
+        control("close", "--pane", view, "--undoable=60")
+        assert cli("chat", "list")["terminal_panes"] == {}
+        replacement = str(cli("chat", "terminal", thread)["pane"])
+        assert replacement != view
+        control("undo-close")
+        assert cli("chat", "list")["terminal_panes"] == {view: thread, replacement: thread}
+        control("close", "--pane", replacement)
+        assert Path(next(p for p in cli("list") if str(p["id"]) == view)["cwd"]) == project
+        assert str(cli("chat", "terminal", thread)["pane"]) == view
+        catalog = cli("chat", "list")
+        assert "terminal" in catalog["features"]
+        assert catalog["terminal_panes"] == {view: thread}
+        assert len(catalog["threads"]) == 1
+
+        def terminal(*args):
+            return subprocess.check_output([bins / "thurm", args[0], "--pane", view, *args[1:]],
+                                           env=env, cwd=project, timeout=10, text=True)
+
+        def displayed(text):
+            for _ in range(100):
+                screen = terminal("capture")
+                if text in screen:
+                    return
+                time.sleep(0.05)
+            raise AssertionError(screen)
+
+        displayed("hello")
+        assert completed(thread) == first
         cli("chat", "submit", thread, "second")
         assert completed(thread) > first
+        displayed("second")
+        terminal("send", "from-terminal")
+        for _ in range(100):
+            events = cli("chat", "page", thread)["events"]
+            if any(event["text"] == "from-terminal" for event in events):
+                break
+            time.sleep(0.05)
+        assert sum(event["text"] == "from-terminal" for event in events) == 1
+        completed(thread)
+        terminal("send", "/quit")
+        for _ in range(100):
+            if view not in cli("chat", "list")["terminal_panes"]:
+                break
+            time.sleep(0.05)
+        assert cli("chat", "list")["terminal_panes"] == {}
+        assert len(cli("chat", "list")["threads"]) == 1
         for mode in ("fork", "review", "delegate", "continue"):
             isolated = mode == "delegate"
             instruction = "isolated delegation" if isolated else "test instruction"
