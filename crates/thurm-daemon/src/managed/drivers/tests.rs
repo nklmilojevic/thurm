@@ -1017,6 +1017,7 @@ for word in first second; do
     read -r steer
     case "$steer" in *'"type":"steer"'*) ;; *) exit 1;; esac
     case "$steer" in *"$word"*) ;; *) exit 1;; esac
+    echo '{"type":"response","command":"steer","success":true}'
 done
 echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
 echo '{"type":"agent_settled","aborted":false}'
@@ -1029,6 +1030,27 @@ echo '{"type":"agent_settled","aborted":false}'
         }
     })
     .unwrap();
+}
+
+#[test]
+fn pi_settling_before_steer_acknowledgement_reports_uncertain_delivery() {
+    let (tx, mut p) = fixture(&format!(
+        "{PI_PROMPT}{}",
+        r#"
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+read -r steer
+read -r next
+"#
+    ));
+    tx.send(json!({"op":"steer","text":"next"})).unwrap();
+    let mut events = vec![];
+    pi::run(&mut p, &input(), &mut |v| events.push(v)).unwrap_err();
+    assert!(
+        events
+            .iter()
+            .any(|v| v["kind"] == "notice" && v["text"].as_str().unwrap().contains("steering"))
+    );
 }
 
 #[test]

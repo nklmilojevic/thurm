@@ -14,6 +14,8 @@ struct ManagedThread: Decodable, Identifiable, Equatable {
     let turnId: String?
     let resumable: Bool?
     let seq, pane: UInt64
+    var pin, archived, unread: Bool?
+    var queueCount: Int?
     var observedTurn: String? { turnId?.isEmpty == false ? turnId : nil }
     var active: Bool { status == "running" || status == "waiting" }
 }
@@ -22,6 +24,7 @@ struct ManagedEvent: Decodable, Identifiable, Equatable {
     struct Details: Decodable, Equatable {
         let decisionId: String?
         let choices: [String]?
+        var itemId: String?
         var freeText: Bool?
     }
     let seq: UInt64
@@ -42,12 +45,16 @@ struct ManagedPage: Decodable {
     let events: [ManagedEvent]
     let more, reset: Bool
     var pending: ManagedEvent?
+    var queue: [ManagedQueue.Entry]?
+    var queueRevision: UInt64?
+    var queuePaused: Bool?
 }
 
 struct ManagedCatalog: Decodable {
     let threads: [ManagedThread]
     let providers: [ManagedProvider]
     let persistent: Bool
+    var features: [String]?
 }
 
 struct ManagedPreview: Decodable {
@@ -79,7 +86,7 @@ struct ManagedRequest {
         var body = fields
         body.removeValue(forKey: "receipt_only")
         body["op"] = op
-        if !["list", "page", "unsubscribe", "tasks", "result"].contains(op) {
+        if !["list", "page", "unsubscribe", "tasks", "result", "changes", "catalog"].contains(op) {
             body["operation_id"] = UUID().uuidString
             body["issued_at_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
         }
@@ -138,13 +145,9 @@ struct ManagedHistory {
             bytes += event.text.utf8.count
             if let previous = rows.last, previous.turnId == event.turnId,
                previous.sessionId == event.sessionId,
+               previous.data?.itemId == event.data?.itemId,
                previous.text.utf8.count + event.text.utf8.count <= 65536,
-               (event.kind == "delta" && previous.kind == "assistant")
-                || (event.kind == "tool" && previous.kind == "tool") {
-                if event.kind == "tool" {
-                    rows[rows.count - 1].text += "\n"
-                    bytes += 1
-                }
+               event.kind == "delta", previous.kind == "assistant" {
                 rows[rows.count - 1].text += event.text
                 rows[rows.count - 1].lastSeq = cursor
             } else {
@@ -176,8 +179,7 @@ struct ManagedDraft: Equatable {
     var text = ""
     var plan = false
     var effort = ""
-    var image: String?
-    var filename: String?
+    var images: [ManagedImage] = []
 
     var mention: String? {
         let token = text.reversed().prefix { !$0.isWhitespace }.reversed()
@@ -194,7 +196,7 @@ struct ManagedDraft: Equatable {
         var values: [String: Any] = [:]
         if provider.supports("effort"), !effort.isEmpty { values["effort"] = effort }
         if provider.supports("plan"), plan { values["plan"] = true }
-        if provider.supports("images"), let image { values["images"] = [image] }
+        if provider.supports("images"), !images.isEmpty { values["images"] = images.map(\.data) }
         return values
     }
 }
@@ -219,8 +221,64 @@ final class ManagedChat {
         return event
     }
     var failure: String?
-    var providerId = ""
-    var model = ""
+    var providerId = "" {
+        didSet {
+            guard oldValue != providerId, thread == nil else { return }
+            cancelImageImport()
+            model = ""
+            draft.effort = ""
+        }
+    }
+    var model = "" {
+        didSet { if oldValue != model { draft.effort = "" } }
+    }
+    struct QueueEdit: Equatable {
+        let snapshot: ManagedQueue
+        let id: String
+        var text: String
+    }
+    var queueEdit: QueueEdit?
+    private(set) var serverQueue: ManagedQueue?
+    private var discovery: (scope: ManagedScope, value: ManagedDiscovery)?
+
+    func supports(_ feature: String) -> Bool { catalog?.features?.contains(feature) == true }
+
+    func scope(for id: String) -> ManagedScope? {
+        guard visible, supports("catalog"), !id.isEmpty else { return nil }
+        return ManagedScope(provider: id, threadId: thread?.id,
+                            cwd: thread?.cwd ?? SessionManager.shared.panes[pane]?.cwd, refresh: refresh)
+    }
+
+    var currentScope: ManagedScope? { scope(for: provider?.id ?? "") }
+    var metadata: ManagedDiscovery? { discovery?.scope == currentScope ? discovery?.value : nil }
+    var efforts: [String] {
+        if !supports("catalog") || (provider?.id == "claude" && metadata?.models.isEmpty != false) {
+            return ["low", "medium", "high"]
+        }
+        let selected = thread == nil ? model : thread?.model ?? ""
+        return metadata?.models.first { $0.id == selected }?.efforts ?? []
+    }
+
+    func lookup(_ scope: ManagedScope) async throws -> ManagedDiscovery {
+        var fields: [String: Any] = ["provider": scope.provider]
+        if let id = scope.threadId { fields["thread_id"] = id }
+        else { fields["pane"] = pane.number }
+        return try ManagedRequest.decode(await transport(ManagedRequest("catalog", fields)), as: ManagedDiscovery.self)
+    }
+
+    func refreshDiscovery(_ scope: ManagedScope?) async {
+        guard let scope, scope == currentScope else { return }
+        let value = try? await lookup(scope)
+        guard !Task.isCancelled, scope == currentScope else { return }
+        discovery = value.map { (scope, $0) }
+        if provider?.supports("effort") != true || !efforts.contains(draft.effort) { draft.effort = "" }
+    }
+
+    func changes(for id: String) async throws -> ManagedChanges {
+        guard supports("changes") else { throw ManagedFailure("Changes unavailable.") }
+        return try ManagedRequest.decode(await transport(ManagedRequest("changes", ["thread_id": id])), as: ManagedChanges.self)
+    }
+
     var draft = ManagedDraft()
     private(set) var imageImport: UUID?
 
@@ -232,13 +290,28 @@ final class ManagedChat {
         return token
     }
 
-    func finishImageImport(_ token: UUID, data: String?, name: String) {
+    func finishTextImport(_ token: UUID, text: String?) {
         guard token == imageImport else { return }
         imageImport = nil
         guard queued == nil, !busy else { return }
-        guard let data else { failure = "Choose a valid PNG or JPEG up to 2 MiB."; return }
-        draft.filename = name
-        draft.image = data
+        guard let text, !text.isEmpty, draft.text.utf8.count + text.utf8.count + (draft.text.isEmpty ? 0 : 1) <= 32768 else {
+            failure = "Choose a UTF-8 text file that fits in the 32 KiB draft."
+            return
+        }
+        draft.text += (draft.text.isEmpty ? "" : "\n") + text
+    }
+
+    func finishImageImport(_ token: UUID, images additions: [ManagedImage]) {
+        guard token == imageImport else { return }
+        imageImport = nil
+        guard queued == nil, !busy else { return }
+        guard !additions.isEmpty else { failure = "Choose valid PNG or JPEG files up to 2 MiB each."; return }
+        let images = draft.images + additions
+        guard images.count <= 4, JSON.encode(images.map(\.data)).utf8.count < 4 * 1024 * 1024 else {
+            failure = "Choose up to four images. The encoded message must fit within 4 MiB."
+            return
+        }
+        draft.images = images
     }
     var preview: ManagedPreview?
     var result: String?
@@ -253,6 +326,14 @@ final class ManagedChat {
     var refresh = UUID()
     private var followUp: (draft: ManagedDraft, turn: String)?
     var queued: ManagedDraft? { followUp?.draft }
+    var unsupportedPlan: Bool { draft.plan && provider?.supports("plan") != true }
+
+    var canAttachImages: Bool {
+        guard provider?.available == true, provider?.supports("images") == true else { return false }
+        guard let thread else { return true }
+        return !needsHandoff && thread.observedTurn != nil && !(thread.active && supports("queue"))
+    }
+
     var needsHandoff: Bool {
         guard let thread else { return false }
         return provider?.supports("resume_session") == false || (!thread.active && thread.resumable == false)
@@ -286,13 +367,18 @@ final class ManagedChat {
 
     func select(_ next: ManagedThread?) {
         guard queued == nil, !canRetry else { return }
-        if thread == nil, next != nil, recoveredDrafts.count >= 32, !draft.text.isEmpty || draft.image != nil {
+        if thread == nil, next != nil, recoveredDrafts.count >= 32, !draft.text.isEmpty || !draft.images.isEmpty {
             failure = "Draft storage is full. Send or clear the current draft before opening another conversation."
             return
         }
         let key = thread?.id ?? ""
         let destination = next?.id ?? ""
         if key != destination {
+            if drafts.count >= 32, drafts[destination] == nil, draft != ManagedDraft() {
+                failure = "Draft storage is full. Send or clear this draft before switching conversations."
+                return
+            }
+            serverQueue = nil
             history = ManagedHistory()
             answered = nil
             tasks = []
@@ -301,7 +387,6 @@ final class ManagedChat {
                 drafts[key] = draft
                 draftOrder.append(key)
             }
-            if draftOrder.count > 32 { drafts[draftOrder.removeFirst()] = nil }
             draft = drafts.removeValue(forKey: destination) ?? ManagedDraft()
         }
         imageImport = nil
@@ -320,6 +405,19 @@ final class ManagedChat {
     }
     private(set) var recoveredDrafts: [Recovery] = []
 
+    private func recoverOrphans(in list: ManagedCatalog) {
+        let ids = Set(list.threads.map(\.id))
+        // Reserve room for the visible conversation if a library draft is also saved.
+        let limit = drafts[""] == nil ? 32 : 31
+        for id in draftOrder where !id.isEmpty && !ids.contains(id) {
+            guard recoveredDrafts.count < limit else { break }
+            guard let saved = drafts.removeValue(forKey: id) else { continue }
+            let title = catalog?.threads.first { $0.id == id }?.title ?? "Deleted conversation"
+            recoveredDrafts.append(Recovery(title: title, draft: saved))
+        }
+        draftOrder.removeAll { drafts[$0] == nil }
+    }
+
     func recover(_ id: UUID) {
         guard thread == nil, !busy, !canRetry, imageImport == nil,
               let index = recoveredDrafts.firstIndex(where: { $0.id == id }) else { return }
@@ -336,7 +434,7 @@ final class ManagedChat {
         let unsent = draft
         draft = ManagedDraft()
         select(nil)
-        if draft.text.isEmpty && draft.image == nil {
+        if draft.text.isEmpty && draft.images.isEmpty {
             if unsent != ManagedDraft() { draft = unsent }
         } else if unsent != ManagedDraft() {
             recoveredDrafts.append(Recovery(title: title, draft: unsent))
@@ -362,7 +460,10 @@ final class ManagedChat {
                     let list = try ManagedRequest.decode(await transport(ManagedRequest("list")), as: ManagedCatalog.self)
                     guard token == refresh, !Task.isCancelled else { break }
                     if version != revision { continue }
+                    recoverOrphans(in: list)
                     catalog = list
+                    if !supports("queue") { serverQueue = nil }
+                    if supports("queue") && queued != nil { restoreQueued() }
                     if providerId.isEmpty { providerId = list.providers.first(where: \.available)?.id ?? "" }
                     if let thread {
                         if !list.threads.contains(where: { $0.id == thread.id }), !busy, !canRetry {
@@ -388,6 +489,7 @@ final class ManagedChat {
                     try history.apply(page)
                     if page.thread.status != "waiting" { answered = nil }
                     self.thread = page.thread
+                    serverQueue = supports("queue") ? ManagedQueue(page) : nil
                     offline = nil
                     if queued != nil && (page.reset || followUp?.turn != page.thread.observedTurn ||
                                          thread.provider != page.thread.provider) {
@@ -499,7 +601,11 @@ final class ManagedChat {
     func send(steer: Bool = false, observedTurn: String? = nil, after: String? = nil) {
         guard !busy, !canRetry, !needsOutcomeCheck, queued == nil, imageImport == nil else { return }
         if let observedTurn, observedTurn != thread?.observedTurn || thread?.active != true { return }
-        if steer && (provider?.supports("steer") != true || draft.image != nil) { return }
+        if unsupportedPlan && provider != nil {
+            failure = "This provider cannot use plan mode. Turn it off before sending."
+            return
+        }
+        if steer && (provider?.supports("steer") != true || !draft.images.isEmpty) { return }
         guard draft.text.utf8.count <= 32768 else { failure = "Message exceeds 32 KiB."; return }
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if !steer && needsHandoff {
@@ -508,11 +614,31 @@ final class ManagedChat {
         }
         if thread?.active == true && !steer {
             guard let turn = thread?.observedTurn else { return }
+            if supports("queue") {
+                guard draft.images.isEmpty, !draft.plan, draft.effort.isEmpty else {
+                    failure = "The host queue accepts plain text only. Remove images and reset plan and effort."
+                    return
+                }
+                guard let queue = serverQueue, queue.turn == turn else {
+                    failure = "Waiting for the latest queue."
+                    return
+                }
+                updateQueue(queue, .add(draft.text))
+                return
+            }
             followUp = (draft, turn)
             draft = ManagedDraft()
             return
         }
         guard let provider, provider.available else { return }
+        guard draft.images.count <= 4, draft.images.isEmpty || provider.supports("images") else {
+            failure = "Remove unsupported images before sending."
+            return
+        }
+        guard steer || draft.effort.isEmpty || (provider.supports("effort") && efforts.contains(draft.effort)) else {
+            failure = "Reset effort or select a supported model."
+            return
+        }
         let sent = draft
         var fields: [String: Any] = ["text": sent.text]
         if steer {
@@ -521,7 +647,11 @@ final class ManagedChat {
         }
         if let after {
             fields["after_turn_id"] = after
-        } else if !steer, let turn = thread?.observedTurn {
+        } else if !steer, let thread {
+            guard let turn = thread.observedTurn else {
+                failure = "Refresh the conversation before sending. The host did not identify the last turn."
+                return
+            }
             fields["expected_turn_id"] = turn
         }
         if !steer { fields["options"] = draft.options(for: provider) }
@@ -532,7 +662,12 @@ final class ManagedChat {
             if !model.isEmpty { fields["model"] = model }
         }
         let op = thread == nil ? "start" : steer ? "steer" : "submit"
-        perform(ManagedRequest(op, fields), as: Outcome.self) { [weak self] reply in
+        let request = ManagedRequest(op, fields)
+        guard request.receiptLookup().payload.utf8.count < 4 * 1024 * 1024 else {
+            failure = "Encoded message exceeds 4 MiB. Remove an image or shorten the message."
+            return
+        }
+        perform(request, as: Outcome.self) { [weak self] reply in
             guard let self else { return }
             if op == "start" && reply.thread == nil {
                 self.failure = "Missing new conversation. Check history before sending again."
@@ -540,11 +675,42 @@ final class ManagedChat {
             }
             if self.draft == sent {
                 self.draft.text = ""
-                self.draft.image = nil
-                self.draft.filename = nil
+                self.draft.images = []
             }
             if op == "start", let next = reply.thread { self.select(next) }
             if op == "submit", let next = reply.thread, next.id == self.thread?.id { self.thread = next }
+        }
+    }
+
+    func updateQueue(_ snapshot: ManagedQueue, _ action: ManagedQueue.Action) {
+        guard supports("queue"), snapshot.threadId == thread?.id, snapshot == serverQueue,
+              snapshot.turn == thread?.observedTurn else {
+            failure = "Queue changed. Check the latest items before editing."
+            return
+        }
+        let sent = draft
+        perform(snapshot.request(action), as: Outcome.self) { [weak self] reply in
+            guard let self, reply.thread?.id == snapshot.threadId else { return }
+            if case .add = action, self.draft == sent { self.draft = ManagedDraft() }
+            if case let .edit(id, text) = action,
+               self.queueEdit == QueueEdit(snapshot: snapshot, id: id, text: text) {
+                self.queueEdit = nil
+            }
+            self.serverQueue = nil
+            self.refresh = UUID()
+        }
+    }
+
+    enum Organization: String { case pin, archived, unread }
+
+    func organize(_ target: ManagedThread, _ key: Organization, _ value: Bool) {
+        guard supports("library") else { return }
+        let request = ManagedRequest("organize", ["thread_id": target.id, key.rawValue: value])
+        perform(request, as: Outcome.self) { [weak self] reply in
+            guard let self, let updated = reply.thread, updated.id == target.id else { return }
+            if self.thread?.id == target.id { self.thread = updated }
+            if let index = self.tasks.firstIndex(where: { $0.id == target.id }) { self.tasks[index] = updated }
+            self.refresh = UUID()
         }
     }
 
@@ -581,9 +747,13 @@ final class ManagedChat {
         perform(ManagedRequest("preview", fields), as: ManagedPreview.self) { [weak self] in self?.preview = $0 }
     }
 
-    func commit(_ preview: ManagedPreview) {
+    func commit(_ preview: ManagedPreview, continuing sourceDraft: ManagedDraft? = nil) {
         perform(ManagedRequest("commit", ["preview_id": preview.previewId]), as: Outcome.self) { [weak self] in
-            if let next = $0.thread { self?.select(next) }
+            guard let self, let next = $0.thread else { return }
+            if next.id == self.thread?.id, let sourceDraft, sourceDraft.images.isEmpty, self.draft == sourceDraft {
+                self.draft = ManagedDraft()
+            }
+            self.select(next)
         }
     }
 

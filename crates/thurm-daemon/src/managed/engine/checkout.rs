@@ -291,6 +291,39 @@ fn open_child(dir: &File, name: &std::ffi::CStr, directory: bool) -> Option<File
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
+const MAX_TASK_WORKTREES: usize = 1024;
+
+impl Journal {
+    // Older journals only recorded destinations in current and fallback sessions.
+    pub(super) fn restore_worktrees(&mut self) -> Result<(), String> {
+        for chat in self.chats.values() {
+            for session in std::iter::once(&chat.session).chain(&chat.fallback) {
+                if session.isolation == "worktree" {
+                    self.task_worktrees.insert(PathBuf::from(&session.cwd));
+                }
+            }
+        }
+        if self.task_worktrees.len() > MAX_TASK_WORKTREES {
+            return Err("too many registered task worktrees".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_worktree(&mut self) -> Result<(), String> {
+        if self.task_worktrees.len() >= MAX_TASK_WORKTREES {
+            // A launch can still be waiting to create its reserved directory.
+            self.task_worktrees.retain(|path| {
+                !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            });
+            self.restore_worktrees()?;
+            if self.task_worktrees.len() >= MAX_TASK_WORKTREES {
+                return Err("Remove unused task worktrees before creating another.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 // Git collapses a nested worktree to one untracked directory. Only accept
 // journaled destinations with reciprocal links into this repository's admin
 // directory. Never run Git in a candidate supplied by status.
@@ -348,9 +381,7 @@ fn fingerprint(top: &str, status: &[u8], admin: &Path, journal: &Journal) -> Opt
             let dest = Path::new(top).join(name);
             if !name.starts_with(".thurm-task-")
                 || name.contains('/')
-                || !journal.chats.values().any(|chat| {
-                    chat.session.isolation == "worktree" && Path::new(&chat.session.cwd) == dest
-                })
+                || !journal.task_worktrees.contains(&dest)
             {
                 return None;
             }
@@ -821,6 +852,21 @@ mod tests {
     }
 
     #[test]
+    fn full_registry_reclaims_missing_destinations_only() {
+        let repo = Repo::new();
+        let mut journal = Journal::default();
+        for i in 0..MAX_TASK_WORKTREES {
+            journal
+                .task_worktrees
+                .insert(repo.0.join(format!(".thurm-task-{i}")));
+        }
+        let retained = repo.0.join(".thurm-task-0");
+        fs::create_dir(&retained).unwrap();
+        journal.reserve_worktree().unwrap();
+        assert_eq!(journal.task_worktrees, BTreeSet::from([retained]));
+    }
+
+    #[test]
     fn shared_handoff_recognizes_only_retained_task_worktrees() {
         let repo = Repo::new();
         let (mut actor, mut request, key) = fixture(&repo);
@@ -834,17 +880,40 @@ mod tests {
             .get_mut(&job.id)
             .unwrap()
             .finish("completed");
+        let mut legacy = serde_json::to_value(&actor.journal).unwrap();
+        legacy.as_object_mut().unwrap().remove("task_worktrees");
+        let restored = Journal::open(Some(serde_json::to_vec(&legacy).unwrap()), &[]).unwrap();
+        assert!(restored.task_worktrees.contains(Path::new(&tree.plan.dest)));
+
         let mut shared = commit;
         shared.req = json!({"op":"preview","thread_id":key,"mode":"review","text":"review","isolation":"shared","seq":actor.journal.chat(&key).unwrap().seq,"provider":"fake"});
-        let shared_req = shared.req.clone();
+        let parent_preview = shared.req.clone();
         let shared_commit = preview_commit(&mut actor, shared);
         assert!(actor.commit(&shared_commit).is_ok());
         fs::write(repo.0.join("tracked"), "changed").unwrap();
         assert!(actor.commit(&shared_commit).is_err());
         fs::write(repo.0.join("tracked"), "committed").unwrap();
-        let chat = actor.journal.chat(&key).unwrap();
         let mut request = shared_commit;
-        request.req = shared_req;
+        request.req = json!({"op":"preview","thread_id":job.id,"mode":"continue","text":"continue","isolation":"shared","seq":actor.journal.chat(&job.id).unwrap().seq,"provider":"fake"});
+        let mut request = preview_commit(&mut actor, request);
+        let continued = actor.begin(&request, "commit").unwrap();
+        assert_eq!(continued.id, job.id);
+        let child = actor.journal.chats.get_mut(&job.id).unwrap();
+        child.finish("completed");
+        assert_eq!(child.session.isolation, "shared");
+        request.req = parent_preview.clone();
+        actor
+            .preview(&request, actor.journal.chat(&key).unwrap())
+            .unwrap();
+
+        request.req = json!({"op":"delete","thread_id":job.id,"operation_id":"e06356e8-e4e9-4b50-8c86-d8eb389b7ef1","issued_at_ms":now()});
+        actor.request(&request).unwrap().unwrap();
+        assert!(!actor.journal.chats.contains_key(&job.id));
+        actor.journal =
+            Journal::open(Some(serde_json::to_vec(&actor.journal).unwrap()), &[]).unwrap();
+        request.req = parent_preview;
+        let chat = actor.journal.chat(&key).unwrap();
+        actor.preview(&request, chat).unwrap();
         let unrelated = repo.plan().create(repo.roots()).unwrap();
         assert!(actor.preview(&request, chat).is_err());
         unrelated.remove_unused(repo.roots()).unwrap();

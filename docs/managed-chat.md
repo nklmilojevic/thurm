@@ -29,17 +29,28 @@ Set environment variables on the daemon before launch. Use trusted executables o
 | Claude | Node 22 or later, Claude CLI 2.1.346 and `@anthropic-ai/claude-agent-sdk@0.3.346`. Requests approval for Read, Edit and Write. |
 | OpenCode | Node 22 or later, CLI 1.19.6 and `@opencode-ai/sdk@1.19.6`. Chat only over an authenticated loopback server. Set the provider API key in the daemon environment. This profile does not load interactive logins, project configuration or plugins. Tools and language servers are disabled. Avoid checkout paths with percent escapes. Model IDs use `provider/model`. Displays the final response. |
 | Pi | RPC, tested with 1.10.0. Chat and steering with tools and extensions disabled. |
-| ACP | Set `THURM_ACP_COMMAND` to a JSON array such as `["/opt/bin/agent","acp"]`. Use an agent configured to request permission before tools and disable automatic project hooks. The agent enforces its own policy. Resume requires loadSession support. With persistence off, set `THURM_MANAGED_ACP_EPHEMERAL=1` only when you have verified the agent keeps no local transcripts. |
+| ACP | Set `THURM_ACP_COMMAND` to a JSON array such as `["/opt/bin/agent","acp"]`. Use an agent configured to request permission before tools and disable automatic project hooks. The agent enforces its own policy. Resume requires session/resume or loadSession support. With persistence off, set `THURM_MANAGED_ACP_EPHEMERAL=1` only when you have verified the agent keeps no local transcripts. |
 
 For Codex writing, point `THURM_MANAGED_CODEX_HOME` to a private, separately authenticated absolute Codex home outside all workspaces. Keep it separate from interactive configuration. Reusable allow rules could bypass individual decisions, so keep the rules directories empty in that home and in system and managed profiles. Keep policy unchanged during turns.
 
 For Claude and OpenCode install the SDK separately and set `THURM_MANAGED_NODE_MODULES` to the absolute host node_modules directory. Model names, skill references and slash commands depend on provider support. A reference in a prompt does not upload a file. Only attach images to a provider offering that control.
 
+## Work across devices
+
+The host advertises each of these features separately. Older hosts can still provide the original managed controls.
+
+- **Composer.** Codex and Pi can list available models. Codex can list skills for the current project. If discovery fails, enter the model ID manually. The host reports its tool policy. Model changes cannot expand that policy. Choose up to four images for a supported turn and remove any you decide to keep private. The entire request must fit in 4 MiB after encoding.
+- **Queue.** While a resumable turn runs, queue up to eight plain-text follow-ups. Review, edit, pause or remove them from another device. The host advances after success. Failure, interruption or restart pauses remaining work. With persistence enabled, a restart during dispatch can leave a delivery warning containing the original prompt. Check the provider before retrying. Thurm never replays an uncertain prompt automatically. Refresh before editing if another device has changed the queue. A draft on one device stays there until you submit or queue it.
+- **Library.** Pin a conversation to find it quickly. Archive to hide it from the active list and restore it later. Archives still count toward the host limit. A finished child task can be marked read independently of reviewing its result.
+- **Activity.** Expand grouped work to inspect commands and changes. Providers may also report plan steps or token counts. Token totals alone do not tell you how much context remains.
+
 ## Transfer a turn or delegate work
 
 Choose **Continue** to switch sessions in the current thread, **Review** for a separate review, **Fork** to branch at a selected event or **Delegate** to send only the task instructions. Read the outgoing text and omissions before committing. Filters can miss credentials in prose. Historical messages may contain misleading instructions. A transfer starts a fresh session and excludes raw tool state and attachments.
 
-A shared checkout exposes local changes and untracked files. Avoid simultaneous edits. New worktree and `--isolation worktree` require a local client. Remote clients can only choose Shared. A detached worktree starts at the source checkout’s current `HEAD` shown in the preview and excludes uncommitted files. Forking at an earlier event changes only the transferred history. It does not rewind files. Keep the checkout path from the preview. Review changes there before integrating them. Cancellation and thread deletion preserve populated worktrees.
+For a review, select messages and tracked files, then check the exact outgoing text. Selecting a file includes its text patch against the current commit, including staged and unstaged changes. Binary files, untracked content and submodule contents are excluded from patch selection. Large changes may be unavailable. If a selected change becomes stale, refresh the diff and prepare another preview. Including a patch in the prompt does not install it in the target checkout.
+
+A shared checkout exposes local changes and untracked files. Avoid simultaneous edits. New worktree and `--isolation worktree` require a local client. Remote clients can only choose Shared. Thurm creates each task checkout under the most specific trusted root. Thurm excludes verified, registered task worktrees from shared checkout verification. Other nested repositories can prevent verification. Use a dedicated trusted parent containing only the intended projects if you want sibling worktrees. A detached worktree starts at the source checkout’s current `HEAD` shown in the preview and excludes uncommitted files. Forking at an earlier event changes only the transferred history. It does not rewind files. Keep the checkout path from the preview. Review changes there before integrating them. Cancellation and thread deletion preserve populated worktrees.
 
 ```sh
 thurm chat start --pane 42 --provider codex 'Review the parser'

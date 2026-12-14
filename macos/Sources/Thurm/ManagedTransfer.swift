@@ -12,12 +12,13 @@ struct ManagedTransfer: Identifiable {
         return Self(source: thread, mode: mode, seq: thread.seq)
     }
 
-    func fields(provider: String, model: String, instruction: String, isolation: String) -> [String: Any] {
+    func fields(provider: String, model: String, instruction: String, isolation: String, selection: ManagedSelection = .init()) -> [String: Any] {
         var payload: [String: Any] = [
             "thread_id": source.id, "seq": seq, "mode": mode, "provider": provider,
             "text": instruction, "isolation": isolation
         ]
         if !model.isEmpty { payload["model"] = model }
+        payload.merge(selection.fields(mode: mode)) { current, _ in current }
         return payload
     }
 }
@@ -31,7 +32,10 @@ struct ManagedTransferView: View {
     @State private var provider = ""
     @State private var model = ""
     @State private var instruction = ""
+    @State private var sourceDraft: ManagedDraft?
     @State private var isolation = "shared"
+    @State private var selection = ManagedSelection()
+    @State private var metadata: ManagedDiscovery?
     @State private var approved = false
     @State private var committing = false
 
@@ -63,10 +67,23 @@ struct ManagedTransferView: View {
                 }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                 if (preview.isolation ?? isolation) == "shared" {
                     Toggle("Allow this agent to read and modify the shared checkout, including uncommitted files.", isOn: $approved)
+                } else if selection.explicit && !selection.files.isEmpty {
+                    Toggle("Send the selected patches to the agent in the new worktree.", isOn: $approved)
                 }
             } else {
                 ManagedDestination(providers: chat.catalog?.providers.filter { $0.supports("handoff") } ?? [],
-                                   provider: $provider, model: $model).disabled(chat.canRetry)
+                                   provider: $provider, model: $model, metadata: metadata).disabled(chat.canRetry)
+                if let metadata { Text(metadata.permission).font(.caption) }
+                if current.mode == "continue" && !chat.draft.text.isEmpty {
+                    if chat.draft.images.isEmpty {
+                        Button("Use composer draft") {
+                            sourceDraft = chat.draft
+                            instruction = chat.draft.text
+                        }.disabled(!instruction.isEmpty || chat.canRetry)
+                    } else {
+                        Text("Images stay in the composer. Continue accepts text only.").font(.caption)
+                    }
+                }
                 TextField("Instructions for the agent", text: $instruction, axis: .vertical).lineLimit(3...8).disabled(chat.canRetry)
                 Picker("Checkout", selection: $isolation) {
                     Text("Shared").tag("shared")
@@ -75,7 +92,11 @@ struct ManagedTransferView: View {
                 Text(isolation == "shared" ? "The agent can see dirty and untracked files in the current checkout."
                      : "The new checkout starts at HEAD. Uncommitted changes stay in the original checkout.")
                     .font(.callout).foregroundStyle(.secondary)
-                Spacer()
+                if chat.supports("changes") && current.mode != "delegate" {
+                    ManagedSelectionView(chat: chat, transfer: current, selection: $selection)
+                        .disabled(chat.canRetry)
+                }
+                Spacer(minLength: 0)
             }
             ManagedErrorBar(chat: chat)
             HStack {
@@ -87,23 +108,36 @@ struct ManagedTransferView: View {
                 }.keyboardShortcut(.cancelAction).disabled(chat.busy)
                 Spacer()
                 if let preview = chat.preview {
+                    let requiresConsent = (preview.isolation ?? isolation) == "shared" ||
+                        (selection.explicit && !selection.files.isEmpty)
                     Button("Edit") { chat.preview = nil; approved = false }.disabled(chat.canRetry)
                     Button("Send to agent") {
                         committing = true
-                        chat.commit(preview)
+                        chat.commit(preview, continuing: sourceDraft?.text == instruction ? sourceDraft : nil)
                     }.buttonStyle(.borderedProminent)
-                        .disabled(((preview.isolation ?? isolation) == "shared" && !approved) || chat.canRetry || chat.offline != nil)
+                        .disabled((requiresConsent && !approved) || chat.canRetry || chat.offline != nil)
                 } else {
                     Button("Preview") {
+                        approved = false
                         chat.prepare(current.fields(provider: provider, model: model,
-                                                     instruction: instruction, isolation: isolation))
+                                                     instruction: instruction, isolation: isolation, selection: selection))
                     }.disabled(provider.isEmpty || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.canRetry)
                 }
             }
         }
         .disabled(chat.busy)
+        .task(id: chat.scope(for: provider)) {
+            metadata = nil
+            guard let scope = chat.scope(for: provider) else { return }
+            if scope == chat.currentScope, let details = chat.metadata {
+                metadata = details
+                return
+            }
+            let value = try? await chat.lookup(scope)
+            if !Task.isCancelled && scope == chat.scope(for: provider) { metadata = value }
+        }
         .interactiveDismissDisabled(chat.busy || chat.canRetry)
-        .padding(20).frame(width: 520, height: 500)
+        .padding(20).frame(width: 560, height: 610)
         .onChange(of: chat.preview?.previewId) {
             if committing && chat.preview == nil { dismiss() }
         }
@@ -141,10 +175,13 @@ struct ManagedTaskTree: View {
                 }
                 Text(root.title).font(.headline)
                 let rows = Self.descendants(root: root.id, threads: chat.tasks + (chat.catalog?.threads ?? []))
+                Text("\(rows.filter { $0.thread.active }.count) active · \(rows.filter { $0.thread.unread == true }.count) unread")
+                    .font(.caption)
                 List(rows, id: \.thread.id) { row in
                     let child = row.thread
                     HStack {
                         VStack(alignment: .leading) {
+                            if child.unread == true { Text("Unread").font(.caption.bold()).foregroundStyle(.tint) }
                             Text(child.title).lineLimit(2)
                             Text("\(child.provider) · \(child.status)").font(.caption).foregroundStyle(.secondary)
                         }
@@ -153,6 +190,9 @@ struct ManagedTaskTree: View {
                         if child.taskId != nil {
                             if child.active && child.observedTurn != nil {
                                 Button("Cancel task", role: .destructive) { cancelling = child }
+                            }
+                            if child.unread == true && chat.supports("library") {
+                                Button("Mark read") { chat.organize(child, .unread, false) }
                             }
                             Button("Result") { chat.showResult(child) }
                         }

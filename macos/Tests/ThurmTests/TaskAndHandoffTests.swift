@@ -849,7 +849,7 @@ final class TaskAndHandoffTests: XCTestCase {
             },
             setTaskPane: { _, _ in },
             openTargetPane: { _, _, _, _, _ in .local(12) },
-            dispatchPrompt: { _, _ in }
+            submitPrompt: { _, _, _, done in done(.success(())) }
         )
         let request = CrossAgentHandoffRequest(
             sourcePane: .local(10),
@@ -963,9 +963,10 @@ final class TaskAndHandoffTests: XCTestCase {
                 XCTAssertEqual(split, .right)
                 return .local(11)
             },
-            dispatchPrompt: { pane, prompt in
+            submitPrompt: { pane, prompt, _, done in
                 capture.dispatchedPane = pane
                 capture.dispatchedPrompt = prompt
+                done(.success(()))
             }
         )
 
@@ -1070,7 +1071,7 @@ final class TaskAndHandoffTests: XCTestCase {
                 XCTAssertNil(split)
                 return PaneKey("remote-box", 21)
             },
-            dispatchPrompt: { _, _ in }
+            submitPrompt: { _, _, _, done in done(.success(())) }
         )
 
         let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _, _ in true }
@@ -1142,7 +1143,7 @@ final class TaskAndHandoffTests: XCTestCase {
             openTargetPane: { _, _, _, _, _ in
                 throw CrossAgentHandoffError.paneCreationFailed("daemon unreachable")
             },
-            dispatchPrompt: { _, _ in XCTFail("dispatchPrompt must not run if openTargetPane fails") }
+            submitPrompt: { _, _, _, done in XCTFail("Unexpected submit"); done(.success(())) }
         )
 
         let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _, _ in true }
@@ -1297,5 +1298,52 @@ final class TaskAndHandoffTests: XCTestCase {
             "New Agent Task…",
             "Compare Agents in Arena…",
         ])
+    }
+}
+
+extension TaskAndHandoffTests {
+    @MainActor
+    func testIncompleteHistoryReservesOriginalSlotAndReconnectStopsPromptRetry() async throws {
+        @MainActor final class State {
+            var epoch = 1
+            var attempts = 0
+        }
+        let state = State()
+        var transport = CrossAgentHandoffCoordinator.Transport(
+            paneInfo: { _ in nil },
+            hasCapability: { _, name in name == "agent-history-v1" },
+            fetchAgentStreamPage: { _, _ in
+                let recent = (3...35).map { seq in
+                    AgentItem(seq: UInt64(seq), kind: .assistant(text: "recent \(seq) " + String(repeating: "x", count: 1000)))
+                }
+                return AgentStreamSnapshot(pane: 10, supported: true,
+                    items: [AgentItem(seq: 2, kind: .user(text: "unrelated follow-up"))] + recent, hasMore: true)
+            },
+            fetchTodo: { _ in nil },
+            fetchGitDiffScoped: { _, _ in nil },
+            fetchGitDiff: { _ in nil },
+            fetchGitCommits: { _, _ in [] },
+            buildBundle: { input in try await TasksStore().buildHandoffBundle(input) },
+            prepareTask: { _, _ in throw CancellationError() },
+            setTaskPane: { _, _ in },
+            openTargetPane: { _, _, _, _, _ in .local(11) },
+            submitPrompt: { _, _, _, done in
+                state.attempts += 1
+                state.epoch += 1
+                done(.failure(Core.GitDiffError.daemon("pane is not ready")))
+            }
+        )
+        transport.epoch = { _ in state.epoch }
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _, prompt in
+            XCTAssertTrue(prompt.contains("Original request unavailable"))
+            XCTAssertFalse(prompt.contains("unrelated follow-up"))
+            XCTAssertTrue(prompt.contains("recent 35"))
+            return true
+        }
+        do {
+            try await coordinator.performHandoff(.init(sourcePane: .local(10), mode: .review, targetPreset: "codex"))
+            XCTFail("Reconnected target accepted reviewed transcript")
+        } catch TaskPromptDispatcher.DispatchError.fatal {}
+        XCTAssertEqual(state.attempts, 1)
     }
 }
