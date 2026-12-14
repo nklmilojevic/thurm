@@ -1567,10 +1567,11 @@ final class TabContentView: NSView {
         guard wasOpen != open else { return }
         let wasFocused = focusedSurface == .pane(pane)
         let terminalHadFocus = window?.firstResponder === terminalView
+        let findBarHadFocus = isTerminalFindBarFocused(for: pane)
         if open {
             chatDrawerOpenPanes.insert(pane)
         } else {
-            if terminalHadFocus,
+            if (terminalHadFocus || findBarHadFocus),
                let responder = chatControllers[pane]?.preferredFirstResponder,
                !responder.isHiddenOrHasHiddenAncestor {
                 window?.makeFirstResponder(responder)
@@ -1580,7 +1581,11 @@ final class TabContentView: NSView {
                 draggingChatDrawerPane = nil
             }
             if findBarOwnerPane == pane {
-                hideFindBar()
+                if let bar = findBar {
+                    bar.closeBar(for: pane)
+                } else {
+                    findBarOwnerPane = nil
+                }
             }
         }
         layoutPanes()
@@ -1591,7 +1596,7 @@ final class TabContentView: NSView {
             }
             if open {
                 window?.makeFirstResponder(terminalView)
-            } else if terminalHadFocus,
+            } else if (terminalHadFocus || findBarHadFocus),
                       let responder = chatControllers[pane]?.preferredFirstResponder,
                       !responder.isHiddenOrHasHiddenAncestor {
                 window?.makeFirstResponder(responder)
@@ -1755,7 +1760,11 @@ final class TabContentView: NSView {
             draggingChatDrawerPane = nil
         }
         if findBarOwnerPane == pane {
-            findBarOwnerPane = nil
+            if let bar = findBar, !bar.isHidden {
+                bar.closeBar(for: pane)
+            } else {
+                findBarOwnerPane = nil
+            }
         }
         if let divider = chatDrawerDividers.removeValue(forKey: pane) {
             divider.removeFromSuperview()
@@ -2075,10 +2084,12 @@ final class TabContentView: NSView {
 
     func hideFindBar() {
         guard let bar = findBar, !bar.isHidden else { return }
+        let hadFindFocus = (window?.firstResponder as? NSView)?.isDescendant(of: bar) ?? false
         let owner = findBarOwnerPane
         findBarOwnerPane = nil
         bar.isHidden = true
         views.values.forEach { $0.layoutOverlays() }
+        guard hadFindFocus || owner == nil || owner == focusedPane else { return }
         if let owner, owner == focusedPane, isChatDrawerOpen(owner),
            let tv = views[owner], !tv.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(tv)

@@ -481,11 +481,16 @@ final class AgentStreamStore: ObservableObject {
     }
     private var streamObservers: [PaneKey: [WeakViewModelBox]] = [:]
     private var subscribedPanes: Set<PaneKey> = []
+    private var bridgingPanes: Set<PaneKey> = []
+    private var resumeBridgeGeneration: [PaneKey: UInt64] = [:]
     private var pendingDeltas: [PaneKey: AgentStreamDelta] = [:]
     private var deltaFlushTasks: [PaneKey: DispatchWorkItem] = [:]
     private var lastDeltaFlushTime: [PaneKey: CFTimeInterval] = [:]
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
     private(set) var drainInFlight: Set<PaneKey> = []
+
+    /// Maximum backward verification/gap-bridging pages fetched during a `preserveHistory` resume.
+    nonisolated static let maxResumeBridgePages = 8
 
     /// Frame-boundary coalescing interval (~60 Hz / 16.7 ms) for rapid `Event::AgentStreamV2` bursts.
     nonisolated static let defaultDeltaCoalesceInterval: TimeInterval = 1.0 / 60.0
@@ -627,11 +632,26 @@ final class AgentStreamStore: ObservableObject {
         let key = info.key
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
+        if info.agent?.status != .working,
+           pendingDeltas[key] != nil,
+           !bridgingPanes.contains(key) {
+            flushPendingDeltas(for: key)
+        }
         if let state = paneStates[key] {
             state.sync(info: info, bumpRevision: true)
-            if info.agent?.status != .working,
-               let activeSeq = streams[key]?.activeToolRun?.seq {
-                state.suppressInFlightTools(throughSeq: activeSeq)
+            if info.agent?.status != .working {
+                let streamActiveSeq = streams[key]?.activeToolRun?.seq
+                let pendingToolSeq = pendingDeltas[key].flatMap(Self.highestUnresolvedToolStartSeq)
+                let settleSeq: UInt64?
+                switch (streamActiveSeq, pendingToolSeq) {
+                case let (a?, b?): settleSeq = max(a, b)
+                case let (a?, nil): settleSeq = a
+                case let (nil, b?): settleSeq = b
+                case (nil, nil): settleSeq = nil
+                }
+                if let settleSeq {
+                    state.suppressInFlightTools(throughSeq: settleSeq)
+                }
             }
         }
         if let permId = info.agent?.permission {
@@ -650,6 +670,10 @@ final class AgentStreamStore: ObservableObject {
 
     func subscribe(_ pane: PaneKey, limit: UInt32 = 200, preserveHistory: Bool = false) {
         let s = stream(for: pane)
+        _ = paneState(for: pane)
+        bridgingPanes.remove(pane)
+        let bridgeGen = (resumeBridgeGeneration[pane] ?? 0) &+ 1
+        resumeBridgeGeneration[pane] = bridgeGen
         guard isConnected(pane.host) else {
             s.markTransientError(message: "\(pane.host) is not connected")
             return
@@ -670,28 +694,35 @@ final class AgentStreamStore: ObservableObject {
                 s.isLoading = false
                 return
             }
-            guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
+            guard self.subscribedPanes.contains(pane),
+                  self.connectionEpoch(pane.host) == epoch,
+                  self.resumeBridgeGeneration[pane] == bridgeGen else {
                 s.isLoading = false
                 return
             }
             if let snap = AgentStreamSnapshot(json: resp) {
-                let prevSessionId = s.sessionId
-                let prevLastSeq = s.items.last?.seq ?? 0
-                s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
-                let didReset = (prevSessionId != nil && snap.sessionId != nil && prevSessionId != snap.sessionId)
-                    || (snap.items.isEmpty && prevLastSeq > 0)
-                    || snap.totalItems < prevLastSeq
-                if didReset {
-                    self.paneStates[pane]?.resetSuppressedToolSeq()
-                }
-                if self.pendingDeltas[pane] != nil {
-                    self.flushPendingDeltas(for: pane)
-                }
-                if !snap.supported, s.items.isEmpty,
-                   let info = SessionManager.shared.panes[pane],
-                   PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
-                {
-                    s.markPendingTranscript()
+                switch s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory) {
+                case .applied(let didReset):
+                    if didReset {
+                        self.paneStates[pane]?.resetSuppressedToolSeq()
+                    }
+                    if self.pendingDeltas[pane] != nil {
+                        self.flushPendingDeltas(for: pane)
+                    }
+                    if !snap.supported, s.items.isEmpty,
+                       let info = SessionManager.shared.panes[pane],
+                       PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
+                    {
+                        s.markPendingTranscript()
+                    }
+                case .needsBridgeVerification:
+                    self.startResumeBridge(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: snap,
+                        epoch: epoch,
+                        generation: bridgeGen
+                    )
                 }
             } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                 s.markTransientError(message: err)
@@ -701,7 +732,155 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    private func startResumeBridge(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        epoch: Int,
+        generation: UInt64
+    ) {
+        let initialItems = PaneAgentStream.dedupSorted(tailSnapshot.items)
+        guard let oldestSeq = initialItems.first?.seq,
+              oldestSeq > 1,
+              tailSnapshot.hasMore,
+              isConnected(pane.host) else {
+            finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+            return
+        }
+        bridgingPanes.insert(pane)
+        if let work = deltaFlushTasks.removeValue(forKey: pane) {
+            work.cancel()
+        }
+        fetchResumeBridgePage(
+            pane: pane,
+            stream: s,
+            tailSnapshot: tailSnapshot,
+            accumulatedItems: initialItems,
+            earliestHasMore: tailSnapshot.hasMore,
+            maxTotalItems: tailSnapshot.totalItems,
+            remainingPages: Self.maxResumeBridgePages,
+            epoch: epoch,
+            generation: generation
+        )
+    }
+
+    private func fetchResumeBridgePage(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        accumulatedItems: [AgentItem],
+        earliestHasMore: Bool,
+        maxTotalItems: UInt64,
+        remainingPages: Int,
+        epoch: Int,
+        generation: UInt64
+    ) {
+        guard let beforeSeq = accumulatedItems.first?.seq,
+              beforeSeq > 1,
+              earliestHasMore,
+              remainingPages > 0,
+              isConnected(pane.host) else {
+            finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+            return
+        }
+        let useV2 = hasCapability(pane.host, "agent-media")
+        let reqName = useV2 ? "AgentStreamPageV2" : "AgentStreamPage"
+        requestAsync(
+            [reqName: ["pane": pane.number, "before_seq": NSNumber(value: beforeSeq), "limit": NSNumber(value: UInt32(150))]],
+            pane.host,
+            Core.mainThreadTimeout
+        ) { [weak self] resp in
+            guard let self else { return }
+            guard self.subscribedPanes.contains(pane),
+                  self.connectionEpoch(pane.host) == epoch,
+                  self.resumeBridgeGeneration[pane] == generation,
+                  self.bridgingPanes.contains(pane) else {
+                return
+            }
+            guard let page = AgentStreamSnapshot(json: resp),
+                  page.supported,
+                  !page.items.isEmpty else {
+                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                return
+            }
+            let sameSession = tailSnapshot.sessionId == nil || page.sessionId == nil || tailSnapshot.sessionId == page.sessionId
+            let sameAgent = tailSnapshot.agentKind == nil || page.agentKind == nil || tailSnapshot.agentKind == page.agentKind
+            guard sameSession && sameAgent else {
+                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                return
+            }
+
+            let merged = PaneAgentStream.dedupSorted(page.items + accumulatedItems)
+            guard let newOldest = merged.first?.seq, newOldest < beforeSeq else {
+                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                return
+            }
+            let updatedTotal = max(maxTotalItems, page.totalItems)
+
+            switch PaneAgentStream.verifiedContinuity(cached: s.items, incoming: merged) {
+            case .some(true):
+                self.bridgingPanes.remove(pane)
+                let combined = AgentStreamSnapshot(
+                    pane: tailSnapshot.pane,
+                    supported: tailSnapshot.supported,
+                    agentKind: tailSnapshot.agentKind,
+                    sessionId: tailSnapshot.sessionId,
+                    items: merged,
+                    hasMore: page.hasMore,
+                    totalItems: updatedTotal
+                )
+                s.applySnapshot(combined, prepend: false, preserveHistory: true)
+                if self.pendingDeltas[pane] != nil {
+                    self.flushPendingDeltas(for: pane)
+                }
+            case .some(false):
+                self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+            case .none:
+                let historyCeiling = s.maxItems * 3
+                if page.hasMore,
+                   remainingPages > 1,
+                   newOldest > 1,
+                   merged.count < historyCeiling {
+                    self.fetchResumeBridgePage(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: tailSnapshot,
+                        accumulatedItems: merged,
+                        earliestHasMore: page.hasMore,
+                        maxTotalItems: updatedTotal,
+                        remainingPages: remainingPages - 1,
+                        epoch: epoch,
+                        generation: generation
+                    )
+                } else {
+                    self.finishResumeBridgeFallback(pane: pane, stream: s, tailSnapshot: tailSnapshot)
+                }
+            }
+        }
+    }
+
+    private func finishResumeBridgeFallback(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot
+    ) {
+        bridgingPanes.remove(pane)
+        let pendingToolSeq = pendingDeltas[pane].flatMap(Self.highestUnresolvedToolStartSeq)
+        s.applySnapshot(tailSnapshot, prepend: false, preserveHistory: false)
+        paneStates[pane]?.resetSuppressedToolSeq()
+        if pendingDeltas[pane] != nil {
+            flushPendingDeltas(for: pane)
+        }
+        if let state = paneStates[pane],
+           state.agentStatus != .working,
+           let pendingToolSeq {
+            state.suppressInFlightTools(throughSeq: pendingToolSeq)
+        }
+    }
+
     func unsubscribe(_ pane: PaneKey) {
+        bridgingPanes.remove(pane)
+        resumeBridgeGeneration[pane, default: 0] &+= 1
         cancelPendingDeltas(for: pane)
         let wasSubscribed = subscribedPanes.remove(pane) != nil
         guard wasSubscribed, isConnected(pane.host) else { return }
@@ -710,7 +889,7 @@ final class AgentStreamStore: ObservableObject {
 
     func loadOlder(_ pane: PaneKey, limit: UInt32 = 150) {
         let s = stream(for: pane)
-        guard !s.isLoadingOlder, s.hasMore, let before = s.earliestSeq, before > 1 else { return }
+        guard !bridgingPanes.contains(pane), !s.isLoadingOlder, s.hasMore, let before = s.earliestSeq, before > 1 else { return }
         guard isConnected(pane.host) else { return }
         s.isLoadingOlder = true
         let useV2 = hasCapability(pane.host, "agent-media")
@@ -758,31 +937,40 @@ final class AgentStreamStore: ObservableObject {
         )
     }
 
-    nonisolated static func containsUnresolvedToolStart(_ delta: AgentStreamDelta) -> Bool {
-        var openCallIDs: Set<String> = []
-        var openAnonymousCalls = 0
+    nonisolated static func highestUnresolvedToolStartSeq(_ delta: AgentStreamDelta) -> UInt64? {
+        var openCallSeqByID: [String: UInt64] = [:]
+        var openAnonymousSeqs: [UInt64] = []
         for item in delta.items {
             switch item.kind {
             case .toolCall(let callId, _, _, _, _):
                 if callId.isEmpty {
-                    openAnonymousCalls += 1
+                    openAnonymousSeqs.append(item.seq)
                 } else {
-                    openCallIDs.insert(callId)
+                    openCallSeqByID[callId] = item.seq
                 }
             case .toolResult(let callId, _, _, _, _):
                 if callId.isEmpty {
-                    if openAnonymousCalls > 0 { openAnonymousCalls -= 1 }
+                    if !openAnonymousSeqs.isEmpty { openAnonymousSeqs.removeLast() }
                 } else {
-                    openCallIDs.remove(callId)
+                    openCallSeqByID.removeValue(forKey: callId)
                 }
             case .user:
-                openCallIDs.removeAll(keepingCapacity: true)
-                openAnonymousCalls = 0
+                openCallSeqByID.removeAll(keepingCapacity: true)
+                openAnonymousSeqs.removeAll(keepingCapacity: true)
             case .assistant, .thinking, .notice, .other:
                 break
             }
         }
-        return !openCallIDs.isEmpty || openAnonymousCalls > 0
+        switch (openCallSeqByID.values.max(), openAnonymousSeqs.max()) {
+        case let (a?, b?): return max(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    nonisolated static func containsUnresolvedToolStart(_ delta: AgentStreamDelta) -> Bool {
+        highestUnresolvedToolStartSeq(delta) != nil
     }
 
     func hasPendingDeltas(for pane: PaneKey) -> Bool {
@@ -819,6 +1007,15 @@ final class AgentStreamStore: ObservableObject {
             pendingDeltas[key] = Self.mergeDeltas(existing, delta)
         } else {
             pendingDeltas[key] = delta
+        }
+
+        if bridgingPanes.contains(key) {
+            if delta.reset {
+                bridgingPanes.remove(key)
+                resumeBridgeGeneration[key, default: 0] &+= 1
+            } else {
+                return
+            }
         }
 
         let interval = max(0, deltaCoalesceInterval)
@@ -1562,6 +1759,7 @@ final class AgentStreamStore: ObservableObject {
 
     func clearPane(_ pane: PaneKey) {
         unsubscribe(pane)
+        resumeBridgeGeneration.removeValue(forKey: pane)
         lastDeltaFlushTime.removeValue(forKey: pane)
         streams.removeValue(forKey: pane)
         terminalDrafts.removeValue(forKey: pane)?.draft.clear()
@@ -1600,6 +1798,8 @@ final class AgentStreamStore: ObservableObject {
     func clearHost(_ host: HostId) {
         let keys = Set(streams.keys)
             .union(subscribedPanes)
+            .union(bridgingPanes)
+            .union(resumeBridgeGeneration.keys)
             .union(pendingDeltas.keys)
             .union(deltaFlushTasks.keys)
             .union(lastDeltaFlushTime.keys)
@@ -1612,6 +1812,8 @@ final class AgentStreamStore: ObservableObject {
             .union(paneStates.keys)
             .union(turnSummaryCaches.keys)
         for key in keys where key.host == host {
+            bridgingPanes.remove(key)
+            resumeBridgeGeneration.removeValue(forKey: key)
             cancelPendingDeltas(for: key)
             lastDeltaFlushTime.removeValue(forKey: key)
             subscribedPanes.remove(key)

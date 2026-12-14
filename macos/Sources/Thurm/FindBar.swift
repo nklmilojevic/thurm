@@ -16,11 +16,15 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     var announcementHandlerForTesting: ((String) -> Void)?
     /// Test hook for observing search directions dispatched by FindBar.
     var searchDirectionObserverForTesting: ((String) -> Void)?
+    /// Test hook for observing clear-search requests dispatched by FindBar.
+    var clearSearchSenderForTesting: ((PaneKey) -> Void)?
 
     var searchFieldForTesting: NSSearchField { field }
     var previousButtonForTesting: NSButton { previousButton }
     var nextButtonForTesting: NSButton { nextButton }
     var closeButtonForTesting: NSButton { closeButton }
+    var lastQueryForTesting: String { lastQuery }
+    var statusTextForTesting: String { status.stringValue }
 
     init() {
         previousButton = FindBar.button(symbol: "chevron.up", fallback: "▲",
@@ -134,10 +138,19 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     }
 
     @objc func closeBar(_ sender: Any?) {
-        if let pane = content?.focusedPane {
-            Core.shared.send(object: [
-                "Search": ["pane": pane.number, "query": NSNull(), "direction": "Backward"],
-            ], host: pane.host)
+        closeBar(for: content?.findBarOwnerPane)
+    }
+
+    func closeBar(for ownerPane: PaneKey?) {
+        if let pane = ownerPane ?? content?.findBarOwnerPane ?? content?.focusedPane {
+            if let sender = clearSearchSenderForTesting {
+                sender(pane)
+            } else {
+                Core.shared.send(object: [
+                    "Search": ["pane": pane.number, "query": NSNull(), "direction": "Backward"],
+                ], host: pane.host)
+            }
+            content?.views[pane]?.needsRender = true
         }
         lastQuery = ""
         status.stringValue = ""
@@ -146,7 +159,7 @@ final class FindBar: NSView, NSSearchFieldDelegate {
 
     private func search(direction: String) {
         let query = field.stringValue
-        guard !query.isEmpty, let pane = content?.focusedPane else { return }
+        guard !query.isEmpty, let pane = content?.findBarOwnerPane ?? content?.focusedPane else { return }
         lastQuery = query
         if let observer = searchDirectionObserverForTesting {
             observer(direction)

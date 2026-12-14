@@ -2305,7 +2305,7 @@ final class PaneAgentStream: ObservableObject {
         return AgentChatActivityGroup.actionLabel(for: run, active: true, gitRoot: gitRoot, cwd: cwd)
     }
 
-    private static func dedupSorted(_ list: [AgentItem]) -> [AgentItem] {
+    nonisolated static func dedupSorted(_ list: [AgentItem]) -> [AgentItem] {
         Dictionary(list.map { ($0.seq, $0) }, uniquingKeysWith: { _, new in new })
             .values
             .sorted { $0.seq < $1.seq }
@@ -2340,7 +2340,39 @@ final class PaneAgentStream: ObservableObject {
         }
     }
 
-    func applySnapshot(_ snap: AgentStreamSnapshot, prepend: Bool, preserveHistory: Bool = false) {
+    enum SnapshotApplyOutcome: Equatable, Sendable {
+        case applied(didReset: Bool)
+        case needsBridgeVerification
+    }
+
+    /// Checks whether `incoming` is continuous with `cached` at shared sequence numbers.
+    /// Returns `true` if at least one sequence overlaps and every shared sequence has identical
+    /// content (`kind`), `false` if any shared sequence disagrees (rewritten transcript), or `nil`
+    /// if there is no overlap yet.
+    nonisolated static func verifiedContinuity(
+        cached: [AgentItem],
+        incoming: [AgentItem]
+    ) -> Bool? {
+        guard !cached.isEmpty, !incoming.isEmpty else { return nil }
+        let cachedBySeq = Dictionary(cached.map { ($0.seq, $0) }, uniquingKeysWith: { _, new in new })
+        var overlapCount = 0
+        for item in incoming {
+            if let existing = cachedBySeq[item.seq] {
+                overlapCount += 1
+                if existing.kind != item.kind {
+                    return false
+                }
+            }
+        }
+        return overlapCount > 0 ? true : nil
+    }
+
+    @discardableResult
+    func applySnapshot(
+        _ snap: AgentStreamSnapshot,
+        prepend: Bool,
+        preserveHistory: Bool = false
+    ) -> SnapshotApplyOutcome {
         if isLoading { isLoading = false }
         if isLoadingOlder { isLoadingOlder = false }
         if error != nil { error = nil }
@@ -2348,15 +2380,17 @@ final class PaneAgentStream: ObservableObject {
         let previousSessionId = sessionId
         let previousAgentKind = agentKind
         let previousHasMore = hasMore
-        setSupportState(snap.supported ? .supported : .unsupported)
-        if agentKind != snap.agentKind { agentKind = snap.agentKind }
-        if sessionId != snap.sessionId { sessionId = snap.sessionId }
+        let prevLastSeq = items.last?.seq ?? 0
+        var didReset = false
 
         var nextHasMore = snap.hasMore
         var nextItems: [AgentItem]
         var keptEarlierHistory = false
 
         if prepend {
+            setSupportState(snap.supported ? .supported : .unsupported)
+            if agentKind != snap.agentKind { agentKind = snap.agentKind }
+            if sessionId != snap.sessionId { sessionId = snap.sessionId }
             var bySeq: [UInt64: AgentItem] = Dictionary(
                 items.map { ($0.seq, $0) },
                 uniquingKeysWith: { _, new in new }
@@ -2374,38 +2408,61 @@ final class PaneAgentStream: ObservableObject {
                 let sameAgent = previousAgentKind == nil || snap.agentKind == nil || previousAgentKind == snap.agentKind
                 let sortedSnap = Self.dedupSorted(snap.items)
                 if sameSession && sameAgent && !items.isEmpty {
-                    let prevLastSeq = items.last?.seq ?? 0
                     let snapFirstSeq = sortedSnap.first?.seq
                     let snapLastSeq = sortedSnap.last?.seq ?? 0
-                    let isReset = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
-                    let isContiguous = snapFirstSeq.map { $0 <= prevLastSeq + 1 } ?? false
-                    if isReset {
+                    let isResetByBounds = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
+                    if isResetByBounds {
+                        didReset = true
                         nextItems = sortedSnap
-                    } else if preserveHistory && isContiguous, let snapFirstSeq {
-                        var bySeq: [UInt64: AgentItem] = Dictionary(
-                            items.map { ($0.seq, $0) },
-                            uniquingKeysWith: { _, new in new }
-                        )
-                        for item in sortedSnap { bySeq[item.seq] = item }
-                        nextItems = bySeq.values.sorted { $0.seq < $1.seq }
-                        let historyCeiling = maxItems * 3
-                        if nextItems.count > historyCeiling {
-                            nextItems.removeFirst(nextItems.count - historyCeiling)
-                            nextHasMore = true
-                        } else if let mergedFirst = nextItems.first?.seq, mergedFirst < snapFirstSeq {
-                            nextHasMore = previousHasMore
+                    } else if preserveHistory {
+                        switch Self.verifiedContinuity(cached: items, incoming: sortedSnap) {
+                        case .some(true):
+                            var bySeq: [UInt64: AgentItem] = Dictionary(
+                                items.map { ($0.seq, $0) },
+                                uniquingKeysWith: { _, new in new }
+                            )
+                            for item in sortedSnap { bySeq[item.seq] = item }
+                            nextItems = bySeq.values.sorted { $0.seq < $1.seq }
+                            let historyCeiling = maxItems * 3
+                            if nextItems.count > historyCeiling {
+                                nextItems.removeFirst(nextItems.count - historyCeiling)
+                                nextHasMore = true
+                            } else if let mergedFirst = nextItems.first?.seq,
+                                      let snapFirstSeq,
+                                      mergedFirst < snapFirstSeq {
+                                nextHasMore = previousHasMore
+                            }
+                            keptEarlierHistory = true
+                        case .some(false):
+                            // Shared sequence numbers disagree: transcript was rewritten in place.
+                            didReset = true
+                            nextItems = sortedSnap
+                        case .none:
+                            // No overlap between cached history and resumed tail (either adjacent or
+                            // gapped): keep cached items intact while store verifies/bridges backward.
+                            return .needsBridgeVerification
                         }
-                        keptEarlierHistory = true
                     } else {
-                        let trailingLive = items.filter { $0.seq > snapLastSeq }
-                        nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                        let continuity = Self.verifiedContinuity(cached: items, incoming: sortedSnap)
+                        if continuity == false {
+                            didReset = true
+                            nextItems = sortedSnap
+                        } else {
+                            let trailingLive = items.filter { $0.seq > snapLastSeq }
+                            nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                        }
                     }
                 } else {
+                    didReset = !items.isEmpty
                     nextItems = sortedSnap
                 }
             } else {
+                didReset = !items.isEmpty
                 nextItems = Self.dedupSorted(snap.items)
             }
+            setSupportState(snap.supported ? .supported : .unsupported)
+            if agentKind != snap.agentKind { agentKind = snap.agentKind }
+            if sessionId != snap.sessionId { sessionId = snap.sessionId }
             if !keptEarlierHistory && nextItems.count > maxItems {
                 nextItems.removeFirst(nextItems.count - maxItems)
                 nextHasMore = true
@@ -2424,6 +2481,7 @@ final class PaneAgentStream: ObservableObject {
                 liveUpdateRevision &+= 1
             }
         }
+        return .applied(didReset: didReset)
     }
 
     func applyDelta(_ delta: AgentStreamDelta) {
