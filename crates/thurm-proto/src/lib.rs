@@ -7,6 +7,7 @@
 //! [`ServerMessage::Event`]s.
 
 pub mod bytes;
+pub mod chat;
 pub mod codec;
 pub mod ext;
 pub mod host_book;

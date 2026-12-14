@@ -1,0 +1,103 @@
+//! Managed chat types. Provider features are independent of daemon negotiation.
+
+use serde::{Deserialize, Serialize};
+
+/// A conversation that survives provider handoffs.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThreadId(pub String);
+
+/// One agent session within a thread.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(pub String);
+
+/// One exchange within an agent session.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(pub String);
+
+/// Last applied sequence in a thread. Zero starts replay from the beginning.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SequenceCursor(pub u64);
+
+/// Keep names on the wire so older postcard readers can skip future features.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderCapabilities(pub Vec<String>);
+
+impl ProviderCapabilities {
+    pub fn supports(&self, capability: ProviderCapability) -> bool {
+        let name = match capability {
+            ProviderCapability::ResumeSession => "resume_session",
+            ProviderCapability::InterruptTurn => "interrupt_turn",
+            ProviderCapability::Handoff => "handoff",
+        };
+        self.0.iter().any(|feature| feature == name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderCapability {
+    ResumeSession,
+    InterruptTurn,
+    Handoff,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_identity_and_cursor_round_trip() {
+        let state = (
+            ThreadId("thread".into()),
+            SessionId("session".into()),
+            TurnId("turn".into()),
+            SequenceCursor(u64::MAX),
+        );
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!(["thread", "session", "turn", u64::MAX])
+        );
+        assert_eq!(state, serde_json::from_value(json).unwrap());
+        let bytes = postcard::to_allocvec(&state).unwrap();
+        assert_eq!(state, postcard::from_bytes(&bytes).unwrap());
+    }
+
+    #[test]
+    fn missing_capabilities_enable_nothing() {
+        #[derive(Deserialize)]
+        struct Provider {
+            #[serde(default)]
+            capabilities: ProviderCapabilities,
+        }
+
+        let provider: Provider = serde_json::from_str("{}").unwrap();
+        assert!(
+            !provider
+                .capabilities
+                .supports(ProviderCapability::ResumeSession)
+        );
+        assert!(
+            !provider
+                .capabilities
+                .supports(ProviderCapability::InterruptTurn)
+        );
+        assert!(!provider.capabilities.supports(ProviderCapability::Handoff));
+    }
+
+    #[test]
+    fn unknown_capabilities_survive_without_enabling_known_features() {
+        let json = r#"["resume_session","handoff_v2","interrupt_turn"]"#;
+        let capabilities: ProviderCapabilities = serde_json::from_str(json).unwrap();
+        let bytes = postcard::to_allocvec(&capabilities).unwrap();
+        let decoded: ProviderCapabilities = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        assert!(decoded.supports(ProviderCapability::ResumeSession));
+        assert!(decoded.supports(ProviderCapability::InterruptTurn));
+        assert!(!decoded.supports(ProviderCapability::Handoff));
+    }
+}
