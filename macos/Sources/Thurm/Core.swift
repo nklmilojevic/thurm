@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import os
 import QuartzCore
@@ -634,8 +635,21 @@ final class Core {
         self.disconnectTransport = disconnectTransport
     }
 
-    func installConnectedClientForTesting(_ client: OpaquePointer, host: HostId) {
+    private let connectionChanges = PassthroughSubject<HostId, Never>()
+    var connectionDidChange: AnyPublisher<HostId, Never> {
+        connectionChanges.eraseToAnyPublisher()
+    }
+
+    @discardableResult
+    private func setClient(_ client: OpaquePointer?, for host: HostId) -> OpaquePointer? {
+        let previous = clients[host]
         clients[host] = client
+        if previous != client { connectionChanges.send(host) }
+        return previous
+    }
+
+    func installConnectedClientForTesting(_ client: OpaquePointer, host: HostId) {
+        setClient(client, for: host)
     }
 
     /// The live connection to this Mac's daemon, nil while disconnected.
@@ -778,7 +792,7 @@ final class Core {
         thurm_client_set_ctx_drop(c, coreTokenDropCallback)
         thurm_set_warm_limit(c, Core.warmPaneLimit)
         thurm_set_retention_key(c, "local")
-        clients[localHost] = c
+        setClient(c, for: localHost)
         lastError = nil
         NotificationCenter.default.post(name: Self.localDaemonConnectionDidChangeNotification, object: nil)
         return true
@@ -842,7 +856,7 @@ final class Core {
                     }
                     thurm_set_warm_limit(c, Core.warmPaneLimit)
                     ("remote:" + host).withCString { thurm_set_retention_key(c, $0) }
-                    core.clients[host] = c
+                    core.setClient(c, for: host)
                     completion(nil)
                 }
             }
@@ -917,7 +931,7 @@ final class Core {
                     }
                     thurm_set_warm_limit(c, Core.warmPaneLimit)
                     ("remote:" + host).withCString { thurm_set_retention_key(c, $0) }
-                    core.clients[host] = c
+                    core.setClient(c, for: host)
                     completion(nil)
                 }
             }
@@ -995,7 +1009,7 @@ final class Core {
         AgentMediaLoader.shared.cancelHost(host)
         AgentPromptQueue.shared.handleDisconnect(host: host)
         let wasConnecting = connecting.removeValue(forKey: host) != nil
-        let c = clients.removeValue(forKey: host)
+        let c = setClient(nil, for: host)
         if wasConnecting || c != nil {
             // Late events and in-flight connects from the old epoch are ignored.
             epochs[host] = (epochs[host] ?? 0) + 1
@@ -1025,7 +1039,7 @@ final class Core {
         for host in Set(clients.keys).union(connecting.keys) {
             dirtyTracker.removeAll(host: host)
             let wasConnecting = connecting.removeValue(forKey: host) != nil
-            let c = clients.removeValue(forKey: host)
+            let c = setClient(nil, for: host)
             if wasConnecting || c != nil {
                 epochs[host] = (epochs[host] ?? 0) + 1
             }

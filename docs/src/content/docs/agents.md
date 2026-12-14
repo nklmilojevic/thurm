@@ -140,7 +140,11 @@ chat view by default, set `[agents] default_view = "chat"`. The default is
 Agent chat shows the structured turn history as it arrives. Its composer has
 autocomplete, and images show as inline previews. You can open referenced files
 with Quick Look, in a Neovim split or tab, or in Leaf. The
-[Web Cockpit](/remote/#in-a-browser) has the same chat view.
+[Web Cockpit](/remote/#in-a-browser) also shows the transcript.
+
+On macOS only, use the composer’s **Hand Off → Continue…** to have another
+agent pick up the work, or **Hand Off → Review…** to ask for a review.
+Choose a target preset in the sheet and confirm the handoff.
 
 ## Diff inspector
 

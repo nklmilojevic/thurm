@@ -3947,6 +3947,47 @@ private struct AgentMacQueuedPromptPill: View {
 
 // MARK: - Native Composer (`NSTextView` with Enter / Shift+Enter / IME / @file / /slash / Paste)
 
+struct AgentChatHandoffMenu: View {
+    let pane: PaneKey
+
+    @State private var enabled = false
+
+    var isAvailable: Bool {
+        AgentStreamStore.shared.isConnected(pane.host) && SessionManager.shared.supportsAgentChat(for: pane)
+    }
+
+    func availability(core: Core = .shared) -> some Publisher<Bool, Never> {
+        let hostChanges = core.connectionDidChange
+            .filter { [pane] in $0 == pane.host }
+            .map { _ in () }
+        return SessionManager.shared.chatSourceChanges(for: pane)
+            .merge(with: hostChanges)
+            .map { isAvailable }
+            .removeDuplicates()
+    }
+
+    func sheetModel(for mode: WireHandoffMode) -> HandOffSheetModel? {
+        guard isAvailable else { return nil }
+        return HandOffSheetModel(sourcePane: pane, mode: mode)
+    }
+
+    var body: some View {
+        Menu("Hand Off") {
+            ForEach([WireHandoffMode.continue, .review], id: \.rawValue) { mode in
+                Button("\(mode.label)…") {
+                    guard let model = sheetModel(for: mode) else { return }
+                    CrossAgentHandoffCoordinator.shared.showHandOffSheet(model)
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!enabled)
+        .onReceive(availability()) { enabled = $0 }
+        .help("Continue or review this chat with another agent")
+    }
+}
+
 private struct AgentMacComposerView: View {
     let pane: PaneKey
     let agentName: String
@@ -4038,6 +4079,8 @@ private struct AgentMacComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Attach image")
+
+                    AgentChatHandoffMenu(pane: pane)
 
                     ZStack(alignment: .topLeading) {
                         if draftState.draftText.isEmpty {
