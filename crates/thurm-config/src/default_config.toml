@@ -314,6 +314,14 @@ idle_after_ms = 1500
 session_titles = true
 # Default view for panes running a supported coding agent: "terminal" or "chat".
 default_view = "terminal"
+# Managed chat is off until you list trusted absolute project directories.
+# Restart the daemon after changes. Remote access includes history and agent controls.
+# managed_roots = ["/path/to/trusted/project"]
+managed_roots = []
+# Let authenticated remote peers use managed chat on this host.
+managed_remote = false
+# Store managed chat history encrypted across restarts.
+managed_persist = false
 # Launch presets for the command palette (default: every detected agent CLI on PATH).
 # presets = [{ name = "Claude (plan mode)", command = ["claude", "--permission-mode", "plan"] }]
 # Add Thurm's status hooks to Claude Code's / Codex's settings when one is launched without

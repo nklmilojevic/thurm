@@ -2883,3 +2883,20 @@ fn sidebar_defaults_parse_validate_and_roundtrip() {
     assert!(on_cfg.window.sidebar_compact);
     assert!(on_cfg.window.sidebar_host.is_empty());
 }
+
+#[test]
+fn managed_chat_requires_explicit_project_roots() {
+    for cfg in [Config::default(), Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap()] {
+        assert!(cfg.agents.managed_roots.is_empty());
+        assert!(!cfg.agents.managed_remote);
+        assert!(!cfg.agents.managed_persist);
+    }
+    let cfg = Config::parse_strict(r#"
+[agents]
+managed_roots = ["/project"]
+managed_remote = true
+managed_persist = true
+"#).unwrap();
+    assert_eq!(cfg.agents.managed_roots, [std::path::PathBuf::from("/project")]);
+    assert!(cfg.agents.managed_remote && cfg.agents.managed_persist);
+}

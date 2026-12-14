@@ -740,6 +740,12 @@ pub struct AgentsConfig {
     pub session_titles: bool,
     /// Default view for panes running a supported coding agent (`terminal` or `chat`).
     pub default_view: AgentDefaultView,
+    /// Absolute project roots trusted for daemon-managed agents. Empty disables managed chat.
+    pub managed_roots: Vec<PathBuf>,
+    /// Allow authenticated remote clients to control managed threads.
+    pub managed_remote: bool,
+    /// Keep encrypted managed history across daemon restarts.
+    pub managed_persist: bool,
     /// Additional / overriding agent definitions.
     pub define: Vec<AgentDef>,
     /// Launch presets shown in the command palette. Defaults to the installed built-ins.
@@ -759,6 +765,9 @@ impl Default for AgentsConfig {
             idle_after_ms: 1500,
             session_titles: true,
             default_view: AgentDefaultView::Terminal,
+            managed_roots: Vec::new(),
+            managed_remote: false,
+            managed_persist: false,
             define: Vec::new(),
             presets: Vec::new(),
             install_hooks: true,
