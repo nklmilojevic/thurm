@@ -5839,3 +5839,195 @@ fn block_output_text_small_cap_on_large_block_preserves_prefix() {
         Some("line-0000\nline-")
     );
 }
+
+#[test]
+fn active_top_continues_wrap_matches_extend_end_abs_across_active_mutations() {
+    let cases: &[(&str, &[u8])] = &[
+        ("ed2", b"\x1b[2J"),
+        ("ed1", b"\x1b[1J"),
+        ("el0_row0", b"\x1b[H\x1b[K"),
+        ("el2_row0", b"\x1b[H\x1b[2K"),
+        ("il_row0", b"\x1b[H\x1b[L"),
+        ("dl_row0", b"\x1b[H\x1b[M"),
+        ("scroll_down", b"\x1b[T"),
+        ("scroll_up", b"\x1b[S"),
+        ("newline_scroll", b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"),
+    ];
+    for &(name, seq) in cases {
+        let mut t = Terminal::new(
+            PaneSize {
+                cols: 20,
+                rows: 6,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 200,
+                ..Default::default()
+            },
+        );
+        // Finish a block mid-row and wrap its final line across history into active row 0.
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07seed\x1b]133;D;0\x07");
+        t.advance(&[b'x'; 20 * 10 + 5]);
+        assert!(t.vt.history() > 0, "{name}: expected scrollback history");
+        assert!(
+            t.active_top_continues_wrap(),
+            "{name}: expected active row 0 to continue wrap"
+        );
+        let gen_before = t.blocks_generation();
+        let end_before = t.command_blocks()[0].end_abs_row;
+
+        t.advance(seq);
+        let history = t.vt.history();
+        let end_after = t.command_blocks()[0].end_abs_row;
+        if !t.active_top_continues_wrap() {
+            assert!(
+                end_after < history,
+                "{name}: extend_end_abs_across_wraps crossed into active screen (end={end_after}, history={history}) despite !active_top_continues_wrap()"
+            );
+            if end_before >= history {
+                assert!(
+                    t.blocks_generation() > gen_before,
+                    "{name}: breaking active wrap continuation must bump blocks_generation"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn finished_unfolded_block_streaming_wrap_skips_historical_walk_on_writes() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 2_000,
+            ..Default::default()
+        },
+    );
+    // Finish an unfolded block mid-row with no trailing newline.
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07seed\x1b]133;D;0\x07");
+    assert_eq!(t.blocks.len(), 1);
+    assert!(!t.blocks[0].folded);
+
+    // Push the finished block's anchors deep into scrollback while continuously wrapping its final
+    // logical line across 400 rows.
+    t.advance(&vec![b'a'; 20 * 400]);
+    assert!(
+        t.blocks[0]
+            .end_anchor
+            .as_ref()
+            .is_some_and(|a| a.has_value() && a.active_point().is_none()),
+        "end_anchor must live in scrollback history"
+    );
+    assert!(
+        !t.blocks[0].fully_in_scrollback,
+        "block whose wrap chain still crosses into active screen must stay active"
+    );
+
+    // Subsequent writes extending the same wrapped line must not walk historical rows via
+    // screen_ref, while still bumping blocks_generation and preserving exact reader metadata.
+    let gen_before = t.blocks_generation();
+    let hist_before = t.vt.history();
+    vt::reset_test_screen_ref_probes();
+    for _ in 0..25 {
+        t.advance(&[b'b'; 20]);
+    }
+    assert_eq!(
+        vt::test_screen_ref_probes().0,
+        0,
+        "advance() must not walk historical scrollback rows for a finished block's wrap chain"
+    );
+    assert_eq!(t.vt.history(), hist_before + 25);
+    assert!(
+        t.blocks_generation() > gen_before,
+        "blocks_generation must bump as the active wrap tail grows"
+    );
+    let views = t.command_blocks();
+    assert_eq!(views.len(), 1);
+    let expected_end = t.vt.history() + usize::from(t.vt.cursor().1);
+    assert_eq!(views[0].end_abs_row, expected_end);
+
+    // Ending the wrapped line and scrolling it past active row 0 seals the block in scrollback
+    // without walking history.
+    vt::reset_test_screen_ref_probes();
+    t.advance(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n");
+    assert_eq!(
+        vt::test_screen_ref_probes().0,
+        0,
+        "archiving a finished block once active wrap continuation breaks must not walk history"
+    );
+    assert!(
+        t.blocks[0].fully_in_scrollback,
+        "finished block must archive once active row 0 is no longer a wrap continuation"
+    );
+    let sealed_end = t.command_blocks()[0].end_abs_row;
+    assert_eq!(sealed_end, expected_end);
+}
+
+#[test]
+fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_boundary() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 4_000,
+            ..Default::default()
+        },
+    );
+    let mut seed = Vec::with_capacity(2_600 * 24);
+    // Line 0 (screen row 0) matches the forward query immediately.
+    seed.extend_from_slice(b"NEEDLE_HIT\r\n");
+    // Rows 1..2047 are complete non-matching lines.
+    for i in 1..2_047usize {
+        seed.extend_from_slice(format!("r{i:04}\r\n").as_bytes());
+    }
+    // Row 2047 begins a 500-row soft-wrapped logical line spanning rows 2047..=2546, containing
+    // a match across the 2047->2048 boundary and another match on its final row.
+    seed.extend_from_slice(b"0123456789abcdefNEED");
+    seed.extend_from_slice(b"LE_HIT");
+    seed.extend_from_slice(&vec![b'z'; 20 * 498 - 6]);
+    seed.extend_from_slice(b"TAIL_NEEDLE_HIT\r\n");
+    for i in 0..10usize {
+        seed.extend_from_slice(format!("after-{i}\r\n").as_bytes());
+    }
+    t.advance(&seed);
+
+    let r2047 = t.vt.screen_ref(0, 2_047).expect("row 2047");
+    let r2546 = t.vt.screen_ref(0, 2_546).expect("row 2546");
+    assert!(vt::row_wrapped(&r2047), "row 2047 must soft-wrap");
+    assert!(!vt::row_wrapped(&r2546), "row 2546 must terminate the 500-row wrapped line");
+
+    let top = -(t.vt.history() as i32);
+    let bottom = t.rows as i32 - 1;
+    let re = regex::Regex::new("NEEDLE_HIT").unwrap();
+
+    // Stopping on the first match must not fetch any rows past the initial 2048-row chunk
+    // (row index 2047).
+    vt::reset_test_screen_ref_probes();
+    let first_only = find_matches(&t, &re, top, bottom, 1);
+    let (_, max_probed_y) = vt::test_screen_ref_probes();
+    assert_eq!(first_only.len(), 1);
+    assert_eq!(first_only[0].0, Point::new(top, 0));
+    assert!(
+        max_probed_y.is_some_and(|y| y <= 2_047),
+        "early-exit forward search must not extend across row 2047 (max_probed_y={max_probed_y:?})"
+    );
+
+    // Continuing past line 0 lazily extends the trailing 500-row wrapped line and finds both
+    // the boundary-spanning match (2047->2048) and the tail match on row 2546.
+    let all = find_matches(&t, &re, top, bottom, 10);
+    assert_eq!(all.len(), 3, "expected line 0, boundary-spanning, and tail matches: {all:?}");
+    assert_eq!(all[0].0.line, top);
+    assert_eq!(all[1].0.line, top + 2_047);
+    assert_eq!(all[1].1.line, top + 2_048);
+    assert_eq!(all[2].0.line, top + 2_546);
+}

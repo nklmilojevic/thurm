@@ -1106,6 +1106,14 @@ impl Terminal {
         self.active_block_start_id = self.blocks.front().map_or(u64::MAX, |b| b.id);
     }
 
+    fn active_top_continues_wrap(&self) -> bool {
+        self.vt.history() > 0
+            && self
+                .vt
+                .active_ref(0, 0)
+                .is_some_and(|r| vt::row_wrap_continuation(&r))
+    }
+
     fn refresh_active_block_tracking(&mut self) {
         if self.blocks.is_empty() {
             self.active_block_start_id = u64::MAX;
@@ -1113,6 +1121,7 @@ impl Terminal {
         }
         let history = self.vt.history();
         let can_archive = self.cfg.scrollback > 0 && history > 0;
+        let active_continues_wrap = can_archive && self.active_top_continues_wrap();
         let mut min_active_id = u64::MAX;
         for idx in 0..self.blocks.len() {
             if self.blocks[idx].fully_in_scrollback {
@@ -1130,14 +1139,13 @@ impl Terminal {
                 .iter()
                 .any(|a| a.as_ref().is_some_and(|t| t.active_point().is_some()));
                 if !any_on_active {
-                    let end_screen_y = b
-                        .has_output
-                        .then(|| b.end_anchor.as_ref().and_then(vt::Tracked::screen_point))
-                        .flatten()
-                        .map(|(_, y)| y as usize);
-                    let wraps_into_active = end_screen_y
-                        .is_some_and(|y| self.extend_end_abs_across_wraps(y) >= history);
-                    if !wraps_into_active {
+                    // Never walk historical rows on the write path. A finished block whose anchors
+                    // have all moved into history can only continue growing on the active screen
+                    // while active row 0 is still a wrap continuation of history.
+                    let may_wrap_into_active = b.has_output
+                        && b.end_anchor.as_ref().is_some_and(vt::Tracked::has_value)
+                        && active_continues_wrap;
+                    if !may_wrap_into_active {
                         self.blocks[idx].fully_in_scrollback = true;
                         continue;
                     }
@@ -1213,6 +1221,7 @@ impl Terminal {
             a.as_ref()
                 .map(|t| (t.has_value(), t.active_point().map(|(_, y)| y)))
         };
+        let mut historical_active_wrap_end: Option<Option<usize>> = None;
         for b in self
             .blocks
             .iter()
@@ -1232,11 +1241,14 @@ impl Terminal {
                     Some((true, Some(ey))) => {
                         Some(self.extend_end_abs_across_wraps(history + ey as usize))
                     }
-                    Some((true, None)) => b
-                        .end_anchor
-                        .as_ref()
-                        .and_then(vt::Tracked::screen_point)
-                        .map(|(_, y)| self.extend_end_abs_across_wraps(y as usize)),
+                    // Anchor is in scrollback: avoid walking historical rows on writes. If active
+                    // row 0 still continues a wrap from history, track only the O(active_rows)
+                    // active-screen wrap tail; exact historical resolution stays deferred to
+                    // metadata readers.
+                    Some((true, None)) => *historical_active_wrap_end.get_or_insert_with(|| {
+                        self.active_top_continues_wrap()
+                            .then(|| self.extend_end_abs_across_wraps(history))
+                    }),
                     _ => None,
                 };
                 (end_key, wrapped_end_abs).hash(&mut h);
@@ -1771,9 +1783,9 @@ impl Terminal {
         }
     }
 
-    /// Batched grid references for `top..=bottom` (`-history..rows`). Ranges entirely on the live
-    /// screen (`top >= 0`) use active-relative lookups (`active_row_refs`); ranges reaching into
-    /// scrollback use batched page-boundary probes (`row_refs`).
+    /// Batched grid references for `top..=bottom` (`-history..rows`). Active-screen rows use
+    /// active-relative lookups (`active_row_refs`); history rows use batched page-boundary probes
+    /// (`row_refs`, O(P^2) in scrollback page count until libghostty-vt exposes a page iterator).
     fn line_refs(&self, top: i32, bottom: i32) -> Option<Vec<GridRef>> {
         if top > bottom {
             return Some(Vec::new());
@@ -1924,13 +1936,18 @@ impl Terminal {
     fn extend_end_abs_across_wraps(&self, mut abs_row: usize) -> usize {
         let history = self.vt.history() as i32;
         let max_abs = self.total_rows().saturating_sub(1);
-        while abs_row < max_abs {
-            let line = abs_row as i32 - history;
-            if self.row_wrapped(line) {
-                abs_row += 1;
-            } else {
+        let Some(mut cur) = self.row_ref(abs_row as i32 - history) else {
+            return abs_row;
+        };
+        while abs_row < max_abs && vt::row_wrapped(&cur) {
+            let Some(next) = self.row_ref(abs_row as i32 + 1 - history) else {
+                break;
+            };
+            if !vt::row_wrap_continuation(&next) {
                 break;
             }
+            abs_row += 1;
+            cur = next;
         }
         abs_row
     }
@@ -6436,60 +6453,108 @@ fn for_each_match(
     if total_rows >= 32 {
         const CHUNK_ROWS: i64 = 2048;
         const WRAP_EXT_BATCH: i64 = 64;
+        let mut scan_batch =
+            |batch_start: i32, batch_end: i32, batch_refs: Option<&[GridRef]>| -> (i32, bool) {
+                if let Some(refs) = batch_refs
+                    && refs.len() >= 32
+                    && let Some(candidates) = t.vt.search_candidate_lines(refs, regex, t.cols)
+                {
+                    for rel in candidates {
+                        let (_, keep_going) =
+                            scan_logical_line(batch_start + rel as i32, batch_start, Some(refs));
+                        if !keep_going {
+                            return (batch_end + 1, false);
+                        }
+                    }
+                    return (batch_end + 1, true);
+                }
+                let mut cur = batch_start;
+                while cur <= batch_end {
+                    let (next_line, keep_going) =
+                        scan_logical_line(cur, batch_start, batch_refs);
+                    if !keep_going {
+                        return (next_line, false);
+                    }
+                    cur = next_line;
+                }
+                (cur, true)
+            };
+
         let mut chunk_start = i64::from(base_line);
         let end_i64 = i64::from(end);
         while chunk_start <= end_i64 {
             let mut chunk_end = (chunk_start + CHUNK_ROWS - 1).min(end_i64);
-            let mut chunk_refs = t.line_refs(chunk_start as i32, chunk_end as i32);
-            // Keep soft-wrapped logical lines intact inside one chunk without fetching the
-            // rest of scrollback up front.
-            if let Some(refs) = &mut chunk_refs {
-                while chunk_end < end_i64 && refs.last().is_some_and(vt::row_wrapped) {
-                    let ext_start = chunk_end + 1;
-                    let ext_end = (ext_start + WRAP_EXT_BATCH - 1).min(end_i64);
-                    let Some(ext_refs) = t.line_refs(ext_start as i32, ext_end as i32) else {
-                        chunk_refs = None;
-                        break;
-                    };
-                    let mut pushed = 0i64;
-                    for r in ext_refs {
-                        let wrapped = vt::row_wrapped(&r);
-                        refs.push(r);
-                        pushed += 1;
-                        if !wrapped {
+            let chunk_refs = t.line_refs(chunk_start as i32, chunk_end as i32);
+
+            let has_split_wrap = chunk_end < end_i64
+                && chunk_refs
+                    .as_deref()
+                    .and_then(|refs| refs.last())
+                    .is_some_and(vt::row_wrapped);
+
+            if has_split_wrap {
+                let mut refs = chunk_refs.expect("checked Some above");
+                // Find the first row of the trailing soft-wrapped logical line crossing `chunk_end`.
+                let mut tail_start_idx = refs.len() - 1;
+                while tail_start_idx > 0 && vt::row_wrapped(&refs[tail_start_idx - 1]) {
+                    tail_start_idx -= 1;
+                }
+                // Scan all complete logical lines strictly before the trailing wrap first so an
+                // early match terminates without extending across `chunk_end`.
+                if tail_start_idx > 0 {
+                    let prefix_end = (chunk_start + tail_start_idx as i64 - 1) as i32;
+                    let (_, keep_going) = scan_batch(
+                        chunk_start as i32,
+                        prefix_end,
+                        Some(&refs[..tail_start_idx]),
+                    );
+                    if !keep_going {
+                        return;
+                    }
+                }
+                // Lazily extend the trailing soft-wrapped logical line across `chunk_end` in
+                // bounded batches only after earlier lines did not stop the scan.
+                let tail_start = chunk_start + tail_start_idx as i64;
+                let mut tail_refs = Some(refs.split_off(tail_start_idx));
+                if let Some(trefs) = &mut tail_refs {
+                    while chunk_end < end_i64 && trefs.last().is_some_and(vt::row_wrapped) {
+                        let ext_start = chunk_end + 1;
+                        let ext_end = (ext_start + WRAP_EXT_BATCH - 1).min(end_i64);
+                        let Some(ext_refs) = t.line_refs(ext_start as i32, ext_end as i32) else {
+                            tail_refs = None;
+                            break;
+                        };
+                        let mut pushed = 0i64;
+                        for r in ext_refs {
+                            let wrapped = vt::row_wrapped(&r);
+                            trefs.push(r);
+                            pushed += 1;
+                            if !wrapped {
+                                break;
+                            }
+                        }
+                        chunk_end += pushed;
+                        if pushed == 0 {
                             break;
                         }
                     }
-                    chunk_end += pushed;
-                    if pushed == 0 {
-                        break;
-                    }
                 }
-            }
-            if let Some(refs) = chunk_refs.as_deref()
-                && refs.len() >= 32
-                && let Some(candidates) = t.vt.search_candidate_lines(refs, regex, t.cols)
-            {
-                for rel in candidates {
-                    let (_, keep_going) =
-                        scan_logical_line(chunk_start as i32 + rel as i32, chunk_start as i32, Some(refs));
-                    if !keep_going {
-                        return;
-                    }
+                let (next_line, keep_going) =
+                    scan_batch(tail_start as i32, chunk_end as i32, tail_refs.as_deref());
+                if !keep_going {
+                    return;
                 }
-                chunk_start = chunk_end + 1;
+                chunk_start = i64::from(next_line);
             } else {
-                let mut cur = chunk_start as i32;
-                let chunk_last = chunk_end as i32;
-                while cur <= chunk_last {
-                    let (next_line, keep_going) =
-                        scan_logical_line(cur, chunk_start as i32, chunk_refs.as_deref());
-                    if !keep_going {
-                        return;
-                    }
-                    cur = next_line;
+                let (next_line, keep_going) = scan_batch(
+                    chunk_start as i32,
+                    chunk_end as i32,
+                    chunk_refs.as_deref(),
+                );
+                if !keep_going {
+                    return;
                 }
-                chunk_start = i64::from(cur);
+                chunk_start = i64::from(next_line);
             }
         }
         return;

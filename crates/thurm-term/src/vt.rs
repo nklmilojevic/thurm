@@ -417,6 +417,22 @@ fn version_number(v: &str) -> u16 {
         .saturating_add(c)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCREEN_REF_PROBES: std::cell::Cell<(usize, Option<u32>)> =
+        const { std::cell::Cell::new((0, None)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_screen_ref_probes() {
+    TEST_SCREEN_REF_PROBES.with(|c| c.set((0, None)));
+}
+
+#[cfg(test)]
+pub(crate) fn test_screen_ref_probes() -> (usize, Option<u32>) {
+    TEST_SCREEN_REF_PROBES.with(std::cell::Cell::get)
+}
+
 impl Vt {
     /// A terminal keeping at least `scrollback` lines of history.
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
@@ -823,6 +839,11 @@ impl Vt {
 
     /// Grid reference for (column, row) with rows counted from the top of the scrollback.
     pub fn screen_ref(&self, x: u16, y: u32) -> Option<GridRef> {
+        #[cfg(test)]
+        TEST_SCREEN_REF_PROBES.with(|c| {
+            let (count, max_y) = c.get();
+            c.set((count + 1, Some(max_y.map_or(y, |m| m.max(y)))));
+        });
         self.grid_ref(ffi::PointTag::SCREEN, x, y)
     }
 
@@ -1530,11 +1551,30 @@ impl Vt {
         Some(candidates)
     }
 
-    /// Grid references to the screen rows `sy..=ey` (column 0), in order, via batched
-    /// page-boundary probes (`screen_ref`) stepped consecutively within each page. Because each
-    /// `screen_ref` probe walks from the top of scrollback, callers that may stop early should
-    /// request bounded chunks rather than an entire deep scrollback at once.
+    /// Grid references to the screen rows `sy..=ey` (column 0), in order.
+    ///
+    /// Any rows in the active screen (`>= history`) are resolved via active-relative lookups
+    /// (`active_ref`) from the tail without traversing scrollback. Because `ghostty-vt-rs-sys`
+    /// 0.4.0 does not expose a forward page/row iterator over scrollback, history rows use batched
+    /// page-boundary probes (`screen_ref`), which reduces lookups to ~2 probes per uniform page
+    /// after the first while remaining O(P^2) in scrollback page count P. Callers that may stop
+    /// early should request bounded chunks rather than an entire deep scrollback at once.
     pub(crate) fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+        if sy > ey {
+            return Some(Vec::new());
+        }
+        let history = self.history();
+        if let Ok(hist_u32) = u32::try_from(history) {
+            if sy >= hist_u32 {
+                return self.active_row_refs(sy - hist_u32, ey - hist_u32);
+            }
+            if ey >= hist_u32 {
+                let mut out = self.row_refs_with(sy, hist_u32 - 1, |y| self.screen_ref(0, y))?;
+                let active = self.active_row_refs(0, ey - hist_u32)?;
+                out.extend(active);
+                return Some(out);
+            }
+        }
         self.row_refs_with(sy, ey, |y| self.screen_ref(0, y))
     }
 
@@ -1548,43 +1588,127 @@ impl Vt {
         &self,
         sy: u32,
         ey: u32,
-        lookup: impl Fn(u32) -> Option<GridRef>,
+        mut lookup: impl FnMut(u32) -> Option<GridRef>,
     ) -> Option<Vec<GridRef>> {
+        if sy > ey {
+            return Some(Vec::new());
+        }
         let mut out = Vec::with_capacity((ey - sy + 1) as usize);
         let mut y = sy;
+        // Cached `(row_y, GridRef)` from the previous page's boundary probe so the next page
+        // starts without an extra `lookup(y)`.
+        let mut pending: Option<(u32, GridRef)> = None;
+        // Total rows on the most recently completed page (`r.y + last + 1`); uniform pages hit the
+        // exact boundary in 2 probes instead of ~2*log2(page_rows).
+        let mut est_page_rows: Option<u32> = None;
+
         while y <= ey {
-            let r = lookup(y)?;
-            // Whether row `y + k` is on `r`'s page, `k` rows below it.
-            let on_page = |k: u32| {
-                u16::try_from(u32::from(r.y) + k).is_ok_and(|py| {
-                    lookup(y + k).is_some_and(|p| p.node == r.node && p.y == py)
-                })
+            let r = match pending.take() {
+                Some((py, pr)) if py == y => pr,
+                _ => lookup(y)?,
             };
-            // `last`: a row on the page; `past`: the first row known not to be (or past `ey`).
-            let (mut last, mut step) = (0, 1);
-            let mut past = loop {
-                let k = last + step;
-                if k > ey - y {
-                    break ey - y + 1;
+            let max_k = ey - y;
+            if max_k == 0 {
+                out.push(r);
+                break;
+            }
+            let mut probe = |k: u32| -> Result<(), Option<GridRef>> {
+                let Ok(py) = u16::try_from(u32::from(r.y) + k) else {
+                    return Err(None);
+                };
+                match lookup(y + k) {
+                    Some(p) if p.node == r.node && p.y == py => Ok(()),
+                    other => Err(other),
                 }
-                if !on_page(k) {
-                    break k;
-                }
-                last = k;
-                step *= 2;
             };
-            while past - last > 1 {
-                let mid = last + (past - last) / 2;
-                if on_page(mid) {
-                    last = mid;
+
+            let mut last = 0u32;
+            let mut past: Option<u32> = None;
+            let mut past_ref: Option<GridRef> = None;
+
+            if let Some(page_rows) = est_page_rows {
+                let est_last = page_rows.saturating_sub(u32::from(r.y) + 1);
+                if est_last >= max_k {
+                    match probe(max_k) {
+                        Ok(()) => {
+                            last = max_k;
+                            past = Some(max_k + 1);
+                        }
+                        Err(pr) => {
+                            past = Some(max_k);
+                            past_ref = pr;
+                        }
+                    }
                 } else {
-                    past = mid;
+                    let est_on_page = if est_last == 0 {
+                        true
+                    } else {
+                        match probe(est_last) {
+                            Ok(()) => {
+                                last = est_last;
+                                true
+                            }
+                            Err(pr) => {
+                                past = Some(est_last);
+                                past_ref = pr;
+                                false
+                            }
+                        }
+                    };
+                    if est_on_page {
+                        match probe(est_last + 1) {
+                            Ok(()) => last = est_last + 1,
+                            Err(pr) => {
+                                past = Some(est_last + 1);
+                                past_ref = pr;
+                            }
+                        }
+                    }
                 }
             }
+
+            let mut past = past.unwrap_or_else(|| {
+                let mut step = 1u32;
+                loop {
+                    let k = last.saturating_add(step);
+                    if k > max_k {
+                        break max_k + 1;
+                    }
+                    match probe(k) {
+                        Ok(()) => {
+                            last = k;
+                            step = step.saturating_mul(2);
+                        }
+                        Err(pr) => {
+                            past_ref = pr;
+                            break k;
+                        }
+                    }
+                }
+            });
+
+            while past - last > 1 {
+                let mid = last + (past - last) / 2;
+                match probe(mid) {
+                    Ok(()) => last = mid,
+                    Err(pr) => {
+                        past = mid;
+                        past_ref = pr;
+                    }
+                }
+            }
+
             out.extend((0..=last).map(|k| GridRef {
                 y: r.y + k as u16,
                 ..r
             }));
+            if last == max_k {
+                break;
+            }
+            est_page_rows = Some(u32::from(r.y) + last + 1);
+            if let Some(pr) = past_ref {
+                pending = Some((y + past, pr));
+            }
             y += last + 1;
         }
         Some(out)
@@ -2127,6 +2251,11 @@ pub fn from_rgb(c: ColorRgb) -> u32 {
 /// Row-level data.
 pub fn row_wrapped(r: &GridRef) -> bool {
     row_flag(r, ffi::RowData::WRAP)
+}
+
+/// Whether this row is a soft-wrap continuation of the preceding row.
+pub fn row_wrap_continuation(r: &GridRef) -> bool {
+    row_flag(r, ffi::RowData::WRAP_CONTINUATION)
 }
 
 /// Whether the row has prompt cells (OSC 133): `PROMPT` for a prompt's first line,
@@ -3535,6 +3664,64 @@ mod tests {
         assert!(
             wrapped_cands.contains(&25),
             "wrapped logical line with concealed DEL must remain a candidate: {wrapped_cands:?}"
+        );
+    }
+
+    #[test]
+    fn row_refs_matches_screen_ref_uses_active_fast_path_and_reuses_page_probes() {
+        let mut vt = Vt::new(80, 24, 4_000);
+        let mut payload = String::new();
+        for i in 0..3_200 {
+            if i % 37 == 0 {
+                // Mix in styled + combining-mark rows so page capacities vary across pages.
+                payload.push_str(&format!("\x1b[38;2;12;34;56mrow-{i:04} e\u{0301}\x1b[0m\r\n"));
+            } else {
+                payload.push_str(&format!("row-{i:04} plain ascii text\r\n"));
+            }
+        }
+        vt.write(payload.as_bytes());
+
+        let history = vt.history() as u32;
+        let total = history + u32::from(vt.rows());
+        assert!(history > 500);
+
+        // 1. Active-only range uses active_ref exclusively (0 screen_ref calls).
+        reset_test_screen_ref_probes();
+        let active_refs = vt
+            .row_refs(history, total - 1)
+            .expect("active-only row_refs");
+        assert_eq!(test_screen_ref_probes(), (0, None));
+        assert_eq!(active_refs.len(), usize::from(vt.rows()));
+        for (i, r) in active_refs.iter().enumerate() {
+            let expected = vt.active_ref(0, i as u32).expect("active_ref");
+            assert_eq!((r.node, r.x, r.y), (expected.node, expected.x, expected.y));
+        }
+
+        // 2. Full range spanning history + active never calls screen_ref for active rows, matches
+        //    every row's exact GridRef, and uses far fewer probes than naive log2-per-page.
+        reset_test_screen_ref_probes();
+        let all_refs = vt.row_refs(0, total - 1).expect("full row_refs");
+        let (probe_count, max_y) = test_screen_ref_probes();
+        assert_eq!(all_refs.len(), total as usize);
+        assert!(
+            max_y.is_some_and(|y| y < history),
+            "mixed history+active row_refs must not probe active rows via screen_ref (max_y={max_y:?}, history={history})"
+        );
+        let mut pages = 0usize;
+        let mut prev_node = ptr::null_mut();
+        for (y, r) in all_refs.iter().enumerate() {
+            let expected = vt.screen_ref(0, y as u32).expect("screen_ref");
+            assert_eq!((r.node, r.x, r.y), (expected.node, expected.x, expected.y));
+            if (y as u32) < history && r.node != prev_node {
+                pages += 1;
+                prev_node = r.node;
+            }
+        }
+        assert!(pages >= 4, "expected multiple scrollback pages, got {pages}");
+        // First page takes <= 18 probes; subsequent pages reuse pending + predicted boundary.
+        assert!(
+            probe_count <= 20 + pages * 6,
+            "expected compact page-boundary probes across {pages} pages, got {probe_count}"
         );
     }
 }
