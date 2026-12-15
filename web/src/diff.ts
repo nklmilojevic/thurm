@@ -358,9 +358,25 @@ export function reconcileDiffReviewOnRefresh(
     return { oldFile, newFile: nextFiles[nextIdx], newCardKey: nextCardKeys[nextIdx] };
   };
 
+  const normalizeOneLineHunkHeaders = (patch: string): string =>
+    patch.replace(
+      /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm,
+      (_m, oldStart: string, oldCount: string | undefined, newStart: string, newCount: string | undefined) =>
+        `@@ -${oldStart},${oldCount ?? "1"} +${newStart},${newCount ?? "1"} @@`,
+    );
+
+  const isEquivalentPatch = (oldFile: GitDiffFile, newFile: GitDiffFile): boolean => {
+    if (oldFile.patch === newFile.patch) return true;
+    const isUntrackedAddedSwap =
+      (oldFile.status === "untracked" && newFile.status === "added") ||
+      (oldFile.status === "added" && newFile.status === "untracked");
+    if (!isUntrackedAddedSwap) return false;
+    return normalizeOneLineHunkHeaders(oldFile.patch) === normalizeOneLineHunkHeaders(newFile.patch);
+  };
+
   if (reviewCardKey !== null && !presentCardKeys.has(reviewCardKey)) {
     const match = reviewTarget !== null ? remapUniqueCard(reviewCardKey) : null;
-    const samePatch = match !== null && match.oldFile.patch === match.newFile.patch;
+    const samePatch = match !== null && isEquivalentPatch(match.oldFile, match.newFile);
     if (match && reviewTarget && (reviewTarget.kind === "file" || samePatch)) {
       const prevReviewKey = reviewCardKey;
       reviewCardKey = match.newCardKey;
@@ -378,7 +394,7 @@ export function reconcileDiffReviewOnRefresh(
 
   if (selection !== null && !presentCardKeys.has(selection.cardKey)) {
     const match = remapUniqueCard(selection.cardKey);
-    if (match && match.oldFile.patch === match.newFile.patch) {
+    if (match && isEquivalentPatch(match.oldFile, match.newFile)) {
       selection = { ...selection, cardKey: match.newCardKey };
     } else {
       selection = null;

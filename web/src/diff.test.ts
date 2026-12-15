@@ -810,6 +810,65 @@ describe("PromptQueueManager", () => {
       reviewCardKey: addedKey,
     });
 
+    // 1b. One-line untracked file staged without edits: daemon untracked header `@@ -0,0 +1,1 @@`
+    //     vs git staged header `@@ -0,0 +1 @@` both retain line selection and hunk review,
+    //     while changed one-line content still clears them.
+    const oneLineUntracked = [mk("one.ts", "untracked", "@@ -0,0 +1,1 @@\n+export const x = 1;\n")];
+    const oneLineAdded = [mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 1;\n")];
+    const oneLineAddedEdited = [mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 2;\n")];
+    const [oneUntrackedKey] = computeDiffCardKeys(oneLineUntracked);
+    const [oneAddedKey] = computeDiffCardKeys(oneLineAdded);
+    const oneLineSel: DiffLineSelection = { cardKey: oneUntrackedKey, filePath: "one.ts", anchorIndex: 1, endIndex: 1 };
+    const oneLineTarget: DiffReviewTarget = {
+      kind: "lineRange",
+      path: "one.ts",
+      startLine: 1,
+      endLine: 1,
+      side: "new",
+      snippet: "+export const x = 1;",
+    };
+    const oneHunkTarget: DiffReviewTarget = {
+      kind: "hunk",
+      path: "one.ts",
+      oldRange: null,
+      newRange: [1, 1],
+      header: "@@ -0,0 +1,1 @@",
+      patchSlice: "@@ -0,0 +1,1 @@\n+export const x = 1;\n",
+    };
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneLineTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneHunkTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneHunkTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAddedEdited, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
+
     // 2. Unique untracked -> added with CHANGED patch:
     //    file target survives, while line/hunk targets and line selection are cleared.
     const nextAddedChanged = [mk("new.ts", "added", patchV2)];
