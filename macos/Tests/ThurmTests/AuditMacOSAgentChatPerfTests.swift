@@ -1096,4 +1096,196 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         ])
         window.orderOut(nil)
     }
+
+    func testIncrementalApplyDeltaMatchesFullRebuildAcrossStreamingLifecycle() throws {
+        let stream = PaneAgentStream(maxItems: 14)
+
+        func assertParity(context: String, file: StaticString = #filePath, line: UInt = #line) {
+            let expectedTimeline = AgentTimelineEntry.build(from: stream.items)
+            let expectedDisplay = AgentChatDisplayItem.group(from: expectedTimeline)
+            var expectedAttachments: [UInt64: [AgentMediaRef]] = [:]
+            for item in stream.items where !item.attachments.isEmpty {
+                expectedAttachments[item.seq] = item.attachments
+            }
+            let expectedPlan = AgentPlanCardModel.parseLatestTranscriptPlan(in: stream.items)
+
+            XCTAssertEqual(stream.timeline, expectedTimeline, "timeline mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.displayItems, expectedDisplay, "displayItems mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.attachmentsBySeq, expectedAttachments, "attachments mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.cachedTranscriptPlan, expectedPlan, "plan mismatch at \(context)", file: file, line: line)
+        }
+
+        let attach1 = try XCTUnwrap(AgentMediaRef(json: [
+            "Path": [
+                "id": "aaaabbbbccccddddeeeeffff00001111",
+                "path": "artifacts/shot.png",
+            ],
+        ]))
+        let snap = AgentStreamSnapshot(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            items: [
+                AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Start"), attachments: [attach1]),
+                AgentItem(seq: 2, timestampMs: nil, kind: .toolCall(callId: "c1", name: "", summary: "run", detail: nil, isDiff: false)),
+            ],
+            hasMore: false,
+            totalItems: 2
+        )
+        stream.applySnapshot(snap, prepend: false)
+        assertParity(context: "initial snapshot")
+        let rev0 = stream.displayItemsRevision
+
+        let deltaSteps: [(String, [AgentItem])] = [
+            // Tool result fills missing name & timestampMs on an existing activity group.
+            ("toolResult backfill", [
+                AgentItem(seq: 3, timestampMs: 1_500, kind: .toolResult(callId: "c1", name: "Bash", output: "ok", isError: false, truncated: false)),
+            ]),
+            // Thinking + open tool + plan tool update in one multi-item delta.
+            ("thinking + open tool + plan", [
+                AgentItem(seq: 4, timestampMs: 1_600, kind: .thinking(text: "Planning next step")),
+                AgentItem(seq: 5, timestampMs: 1_700, kind: .toolCall(callId: "c2", name: "Edit", summary: "/repo/a.swift", detail: nil, isDiff: true)),
+                AgentItem(seq: 6, timestampMs: 1_800, kind: .toolCall(callId: "c3", name: "TodoWrite", summary: "", detail: #"{"todos":[{"content":"Step A","status":"in_progress"},{"content":"Step B","status":"pending"}]}"#, isDiff: false)),
+            ]),
+            // Orphan toolResult (unknown callId) + assistant message + notice + other.
+            ("orphan + assistant + notice", [
+                AgentItem(seq: 7, timestampMs: 1_900, kind: .toolResult(callId: "orphan", name: nil, output: "err", isError: true, truncated: true)),
+                AgentItem(seq: 8, timestampMs: 2_000, kind: .assistant(text: "Halfway done."), attachments: [attach1]),
+                AgentItem(seq: 9, timestampMs: 2_100, kind: .notice(text: "Rate limit warning", isError: false)),
+                AgentItem(seq: 10, timestampMs: 2_200, kind: .other(label: "tokens", text: "1.2k")),
+            ]),
+            // Next user message settles still-open tools (c2, c3) in earlier activity group!
+            ("user settles open tools", [
+                AgentItem(seq: 11, timestampMs: 2_500, kind: .user(text: "Continue")),
+            ]),
+            // Out-of-order + duplicate seq delta (tests dedup fallback while staying incremental).
+            ("out-of-order + dup seq", [
+                AgentItem(seq: 11, timestampMs: 2_500, kind: .user(text: "Duplicate ignored")),
+                AgentItem(seq: 13, timestampMs: 2_700, kind: .assistant(text: "Cleared plan")),
+                AgentItem(seq: 12, timestampMs: 2_600, kind: .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)),
+            ]),
+            // Exceeds maxItems (14) -> triggers front trim + full rebuild fallback, then next delta resumes incremental.
+            ("trim ceiling fallback", [
+                AgentItem(seq: 14, timestampMs: 2_800, kind: .thinking(text: "Checking")),
+                AgentItem(seq: 15, timestampMs: 2_900, kind: .toolCall(callId: "c5", name: "Read", summary: "/repo/b.swift", detail: nil, isDiff: false)),
+                AgentItem(seq: 16, timestampMs: 3_000, kind: .toolResult(callId: "c5", name: "Read", output: "done", isError: false, truncated: false)),
+            ]),
+        ]
+
+        let cache = AgentTurnSummaryCache()
+        var prevRev = rev0
+        for (label, batch) in deltaSteps {
+            let delta = AgentStreamDelta(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s1",
+                reset: false,
+                items: batch,
+                hasMore: false,
+                totalItems: batch.map(\.seq).max() ?? 0
+            )
+            stream.applyDelta(delta)
+            XCTAssertGreaterThan(stream.displayItemsRevision, prevRev, "displayItemsRevision must advance at \(label)")
+            prevRev = stream.displayItemsRevision
+            assertParity(context: label)
+            XCTAssertEqual(
+                cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo"),
+                AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo"),
+                "turnSummaries cache mismatch at \(label)"
+            )
+        }
+    }
+
+    func testTurnSummaryCacheUsesDisplayItemsRevisionAndStreamIdentity() {
+        let streamA = PaneAgentStream()
+        let streamB = PaneAgentStream()
+
+        streamA.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sA",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Edit A")),
+                    AgentItem(seq: 2, timestampMs: 2_000, kind: .toolCall(callId: "c1", name: "Edit", summary: "/repo/a.swift", detail: nil, isDiff: true)),
+                    AgentItem(seq: 3, timestampMs: 4_000, kind: .assistant(text: "Done A")),
+                ],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+        streamB.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 2,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sB",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Edit B")),
+                    AgentItem(seq: 2, timestampMs: 2_000, kind: .toolCall(callId: "c2", name: "Edit", summary: "/repo/b.swift", detail: nil, isDiff: true)),
+                    AgentItem(seq: 3, timestampMs: 5_000, kind: .assistant(text: "Done B")),
+                ],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(streamA.displayItemsRevision, streamB.displayItemsRevision)
+
+        let cache = AgentTurnSummaryCache()
+        let s1 = cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertEqual(s1["a-3"]?.editedFiles, ["a.swift"])
+
+        // Repeated calls with same stream & revision hit O(1) cache.
+        for _ in 0..<5 {
+            XCTAssertEqual(cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo"), s1)
+        }
+        XCTAssertEqual(cache.recomputeCount, 1)
+
+        // Switching to a different stream instance with the same revision number must NOT collide.
+        let s2 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 2)
+        XCTAssertEqual(s2["a-3"]?.editedFiles, ["b.swift"])
+
+        // Streaming delta on streamB bumps displayItemsRevision and invalidates cache.
+        streamB.applyDelta(AgentStreamDelta(
+            pane: 2,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "sB",
+            reset: false,
+            items: [
+                AgentItem(seq: 4, timestampMs: 6_000, kind: .toolCall(callId: "c3", name: "Edit", summary: "/repo/c.swift", detail: nil, isDiff: true)),
+                AgentItem(seq: 5, timestampMs: 7_000, kind: .assistant(text: "Done C")),
+            ],
+            hasMore: false,
+            totalItems: 5
+        ))
+        let s3 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 3)
+        XCTAssertEqual(s3["a-5"]?.editedFiles, ["c.swift"])
+    }
+
+    func testSyntaxHighlighterCoalescesLargePlainAndCommentBlocksLosslessly() {
+        let proseLine = "here are plain documentation words and identifiers like foo_bar across lines.\n"
+        let largeMarkdown = String(repeating: proseLine, count: 550)
+        XCTAssertLessThanOrEqual(largeMarkdown.utf8.count, SyntaxHighlighter.maxBlockBytes)
+
+        let mdTokens = SyntaxHighlighter.tokenize(largeMarkdown, language: .markdown)
+        XCTAssertEqual(mdTokens.count, 1)
+        XCTAssertEqual(mdTokens.first?.kind, .plain)
+        XCTAssertEqual(mdTokens.first?.text, largeMarkdown)
+
+        let commentBody = "/*\n" + String(repeating: "comment text line without closing stars\n", count: 800) + "*/\nlet x = 1"
+        XCTAssertLessThanOrEqual(commentBody.utf8.count, SyntaxHighlighter.maxBlockBytes)
+        let swiftTokens = SyntaxHighlighter.tokenize(commentBody, language: .swift)
+        XCTAssertEqual(swiftTokens.map(\.text).joined(), commentBody)
+        XCTAssertTrue(swiftTokens.contains(where: { $0.kind == .comment }))
+        XCTAssertTrue(swiftTokens.contains(where: { $0.kind == .keyword && $0.text == "let" }))
+    }
 }

@@ -204,8 +204,7 @@ enum CommandBlockTextSanitizer {
 struct CommandBlockRefreshKey: Equatable, Sendable {
     let paneKey: PaneKey
     let snapshotValid: Bool
-    let generation: UInt64
-    let snapshotRevision: UInt64
+    let blocksGeneration: UInt64
     let displayOffset: UInt32
     let altScreen: Bool
 

@@ -562,8 +562,7 @@ extension TerminalView {
         let nextKey = CommandBlockRefreshKey(
             paneKey: pane,
             snapshotValid: renderer.snapshot.valid,
-            generation: renderer.snapshot.info.generation,
-            snapshotRevision: renderer.snapshot.revision,
+            blocksGeneration: renderer.snapshot.info.blocks_generation,
             displayOffset: renderer.snapshot.info.display_offset,
             altScreen: altScreen
         )

@@ -46,7 +46,9 @@ final class CommandBlockFrontendTests: XCTestCase {
         to tv: TerminalView,
         displayOffset: UInt32,
         lines: [String] = Array(repeating: "output line", count: 24),
-        cols: Int = 80
+        cols: Int = 80,
+        generation: UInt64 = 0,
+        blocksGeneration: UInt64 = 0
     ) {
         var info = thurm_grid_info()
         info.cols = UInt16(cols)
@@ -54,6 +56,8 @@ final class CommandBlockFrontendTests: XCTestCase {
         info.foreground = 0xCDD6F4
         info.background = 0x1E1E2E
         info.display_offset = displayOffset
+        info.generation = generation
+        info.blocks_generation = blocksGeneration
         var cells: [thurm_cell] = []
         cells.reserveCapacity(lines.count * cols)
         for line in lines {
@@ -631,8 +635,7 @@ final class CommandBlockFrontendTests: XCTestCase {
         let baseKey = CommandBlockRefreshKey(
             paneKey: paneA,
             snapshotValid: true,
-            generation: 10,
-            snapshotRevision: 2,
+            blocksGeneration: 10,
             displayOffset: 0,
             altScreen: false
         )
@@ -641,19 +644,18 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: baseKey, force: true))
 
         for changed in [
-            CommandBlockRefreshKey(paneKey: paneB, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: false),
-            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: false, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: false),
-            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 11, snapshotRevision: 2, displayOffset: 0, altScreen: false),
-            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 3, displayOffset: 0, altScreen: false),
-            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 4, altScreen: false),
-            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: true),
+            CommandBlockRefreshKey(paneKey: paneB, snapshotValid: true, blocksGeneration: 10, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: false, blocksGeneration: 10, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, blocksGeneration: 11, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, blocksGeneration: 10, displayOffset: 4, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, blocksGeneration: 10, displayOffset: 0, altScreen: true),
         ] {
             XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: changed))
         }
 
         let tv = TerminalView(pane: paneA)
         tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
-        applySnapshot(to: tv, displayOffset: 2)
+        applySnapshot(to: tv, displayOffset: 2, generation: 1, blocksGeneration: 5)
         var fetches = 0
         var folded = false
         tv.commandBlocksFetcherForTesting = { _ in
@@ -682,7 +684,20 @@ final class CommandBlockFrontendTests: XCTestCase {
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 1)
 
-        // Explicit fold toggle forces immediate re-fetch even before snapshot generation advances.
+        // Same-line PTY output advances frame generation and snapshot revision, but keeps
+        // blocks_generation unchanged: must NOT refetch command blocks.
+        applySnapshot(
+            to: tv,
+            displayOffset: 2,
+            lines: ["prompt$ cargo test", "spinner 50%"],
+            cols: 40,
+            generation: 2,
+            blocksGeneration: 5
+        )
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+
+        // Explicit fold toggle forces immediate re-fetch even before blocks_generation advances.
         let router = CommandBlockActionRouter()
         router.toggleFold = { _, _ in
             folded.toggle()
@@ -693,27 +708,46 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertEqual(fetches, 2)
         XCTAssertEqual(tv.commandBlocks.first?.folded, true)
 
-        // Snapshot update invalidates cache key and fetches once for the new state.
-        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ cargo test", "out"], cols: 40)
+        // Block state transition advances blocks_generation and fetches once for the new state.
+        applySnapshot(
+            to: tv,
+            displayOffset: 2,
+            lines: ["prompt$ cargo test", "out"],
+            cols: 40,
+            generation: 3,
+            blocksGeneration: 6
+        )
         tv.refreshCommandBlocks()
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 3)
 
+        // Scrollback offset change invalidates cache key and fetches once.
+        applySnapshot(
+            to: tv,
+            displayOffset: 3,
+            lines: ["prompt$ cargo test", "out"],
+            cols: 40,
+            generation: 4,
+            blocksGeneration: 6
+        )
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 4)
+
         // Resubscribe clears cache key so next refresh fetches even if snapshot state is unchanged.
         tv.resubscribe()
         tv.refreshCommandBlocks()
-        XCTAssertEqual(fetches, 4)
+        XCTAssertEqual(fetches, 5)
 
         // Offline clears cached blocks & key, hiding sticky header; coming back online re-fetches.
         tv.setOffline("Disconnected")
         tv.refreshCommandBlocks()
-        XCTAssertEqual(fetches, 4)
+        XCTAssertEqual(fetches, 5)
         XCTAssertTrue(tv.commandBlocks.isEmpty)
         XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
 
         tv.setOffline(nil)
         tv.refreshCommandBlocks()
-        XCTAssertEqual(fetches, 5)
+        XCTAssertEqual(fetches, 6)
         XCTAssertEqual(tv.commandBlocks.count, 1)
     }
 

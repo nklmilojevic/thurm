@@ -355,34 +355,123 @@ final class AgentPaneLiveState {
 }
 
 /// O(1)-fast-path cache for `AgentChatDisplayItem.turnSummaries(in:gitRoot:cwd:)`.
-/// Retains the previous `Array` value so identical CoW backing storage skips recomputation
-/// without scanning the display item list.
+/// Keyed by `(stream, displayItemsRevision, gitRoot, cwd)` when passed a `PaneAgentStream`
+/// (or explicit `revision`), so cache hits and misses both avoid O(N) deep array comparisons
+/// and avoid retaining an extra reference that would trigger CoW copies on `displayItems`.
 @MainActor
 final class AgentTurnSummaryCache {
+    private weak var lastStream: PaneAgentStream? = nil
     private var lastDisplayItems: [AgentChatDisplayItem] = []
+    private var lastRevision: UInt64? = nil
+    private var lastRebuildGeneration: UInt64 = 0
     private var lastGitRoot: String? = nil
     private var lastCwd: String? = nil
     private var hasCachedValue = false
     private var cachedSummaries: [String: AgentTurnSummary] = [:]
+    /// Fold checkpoint immediately after the last finalized turn boundary (`.user` or `.assistant`)
+    /// so live streaming deltas touching only the trailing open turn fold in O(tail) instead of O(N).
+    private var settledPrefixCount: Int = 0
+    private var settledFoldState = AgentChatDisplayItem.TurnSummaryFoldState()
     private(set) var recomputeCount: Int = 0
 
     func summaries(
-        for displayItems: [AgentChatDisplayItem],
+        for stream: PaneAgentStream,
         gitRoot: String?,
         cwd: String?
     ) -> [String: AgentTurnSummary] {
-        if hasCachedValue, lastGitRoot == gitRoot, lastCwd == cwd {
-            let sameStorage = lastDisplayItems.withUnsafeBufferPointer { prev in
-                displayItems.withUnsafeBufferPointer { curr in
-                    prev.count == curr.count && prev.baseAddress == curr.baseAddress
+        let rev = stream.displayItemsRevision
+        let rebuildGen = stream.displayItemsRebuildGeneration
+        if hasCachedValue,
+           lastStream === stream,
+           lastRebuildGeneration == rebuildGen,
+           lastGitRoot == gitRoot,
+           lastCwd == cwd {
+            if lastRevision == rev {
+                return settledFoldState.summaries
+            }
+            if let lastRev = lastRevision,
+               let minMutated = stream.earliestMutatedDisplayIndex(after: lastRev, rebuildGeneration: rebuildGen),
+               minMutated >= settledPrefixCount,
+               settledPrefixCount <= stream.displayItems.count {
+                let items = stream.displayItems
+                // Fast-path: advance the settled checkpoint across any newly finalized turns in the tail,
+                // then fold the remaining open turn (if any) without mutating settledFoldState.
+                var lastBoundary = settledPrefixCount
+                for idx in settledPrefixCount..<items.count {
+                    switch items[idx] {
+                    case .user, .assistant:
+                        lastBoundary = idx + 1
+                    case .activity, .notice, .other:
+                        break
+                    }
                 }
+                if lastBoundary > settledPrefixCount {
+                    for idx in settledPrefixCount..<lastBoundary {
+                        settledFoldState.consume(items[idx], gitRoot: gitRoot, cwd: cwd)
+                    }
+                    settledPrefixCount = lastBoundary
+                }
+                // Trailing `.activity`/`.notice`/`.other` items after `settledPrefixCount` cannot
+                // emit a new turn summary until an `.assistant` item arrives, so `settledFoldState.summaries`
+                // is already exact.
+                lastRevision = rev
+                recomputeCount += 1
+                return settledFoldState.summaries
             }
-            if sameStorage {
-                return cachedSummaries
+        }
+
+        let items = stream.displayItems
+        var lastBoundary = 0
+        for idx in 0..<items.count {
+            switch items[idx] {
+            case .user, .assistant:
+                lastBoundary = idx + 1
+            case .activity, .notice, .other:
+                break
             }
-            if lastDisplayItems == displayItems {
-                lastDisplayItems = displayItems
-                return cachedSummaries
+        }
+        var state = AgentChatDisplayItem.TurnSummaryFoldState()
+        for idx in 0..<lastBoundary {
+            state.consume(items[idx], gitRoot: gitRoot, cwd: cwd)
+        }
+        settledFoldState = state
+        settledPrefixCount = lastBoundary
+        cachedSummaries = [:]
+        lastStream = stream
+        lastDisplayItems = []
+        lastRevision = rev
+        lastRebuildGeneration = rebuildGen
+        lastGitRoot = gitRoot
+        lastCwd = cwd
+        hasCachedValue = true
+        recomputeCount += 1
+        return settledFoldState.summaries
+    }
+
+    func summaries(
+        for displayItems: [AgentChatDisplayItem],
+        revision: UInt64? = nil,
+        gitRoot: String?,
+        cwd: String?
+    ) -> [String: AgentTurnSummary] {
+        if hasCachedValue, lastStream == nil, lastGitRoot == gitRoot, lastCwd == cwd {
+            if let revision, let lastRevision {
+                if revision == lastRevision {
+                    return cachedSummaries
+                }
+            } else if revision == nil, lastRevision == nil {
+                let sameStorage = lastDisplayItems.withUnsafeBufferPointer { prev in
+                    displayItems.withUnsafeBufferPointer { curr in
+                        prev.count == curr.count && prev.baseAddress == curr.baseAddress
+                    }
+                }
+                if sameStorage {
+                    return cachedSummaries
+                }
+                if lastDisplayItems == displayItems {
+                    lastDisplayItems = displayItems
+                    return cachedSummaries
+                }
             }
         }
         let computed = AgentChatDisplayItem.turnSummaries(
@@ -390,7 +479,12 @@ final class AgentTurnSummaryCache {
             gitRoot: gitRoot,
             cwd: cwd
         )
-        lastDisplayItems = displayItems
+        lastStream = nil
+        lastDisplayItems = revision == nil ? displayItems : []
+        lastRevision = revision
+        lastRebuildGeneration = 0
+        settledPrefixCount = 0
+        settledFoldState = AgentChatDisplayItem.TurnSummaryFoldState()
         lastGitRoot = gitRoot
         lastCwd = cwd
         cachedSummaries = computed
@@ -400,7 +494,12 @@ final class AgentTurnSummaryCache {
     }
 
     func reset() {
+        lastStream = nil
         lastDisplayItems = []
+        lastRevision = nil
+        lastRebuildGeneration = 0
+        settledPrefixCount = 0
+        settledFoldState = AgentChatDisplayItem.TurnSummaryFoldState()
         lastGitRoot = nil
         lastCwd = nil
         cachedSummaries = [:]
@@ -779,7 +878,7 @@ final class AgentStreamStore: ObservableObject {
         cwd: String?
     ) -> [String: AgentTurnSummary] {
         turnSummaryCache(for: pane).summaries(
-            for: stream.displayItems,
+            for: stream,
             gitRoot: gitRoot,
             cwd: cwd
         )

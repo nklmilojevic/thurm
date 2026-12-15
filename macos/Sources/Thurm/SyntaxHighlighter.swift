@@ -85,7 +85,7 @@ enum SyntaxHighlighter: Sendable {
 
     struct Token: Equatable, Sendable {
         let kind: TokenKind
-        let text: String
+        var text: String
     }
 
     struct Palette: Sendable {
@@ -469,8 +469,8 @@ enum SyntaxHighlighter: Sendable {
 
     private nonisolated static func appendToken(_ token: Token, into tokens: inout [Token]) {
         guard !token.text.isEmpty else { return }
-        if let last = tokens.last, last.kind == token.kind {
-            tokens[tokens.count - 1] = Token(kind: token.kind, text: last.text + token.text)
+        if !tokens.isEmpty, tokens[tokens.count - 1].kind == token.kind {
+            tokens[tokens.count - 1].text.append(token.text)
         } else {
             tokens.append(token)
         }

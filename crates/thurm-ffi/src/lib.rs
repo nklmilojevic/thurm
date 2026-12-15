@@ -100,6 +100,7 @@ pub struct thurm_grid_info {
     pub scroll_hint_left: u16,
     pub scroll_hint_right: u16,
     pub scroll_hint_delta: i16,
+    pub blocks_generation: u64,
 }
 
 #[repr(C)]
@@ -5547,11 +5548,15 @@ unsafe fn grid_lock_inner(
     let slot = c.shared.grids.lock().entry(pane).or_default().clone();
     let mut guard = slot.lock_arc();
     if let Some(local) = c.shared.local_entry(pane) {
-        let snap = {
+        let (snap, blocks_gen) = {
             let mut guard = local.pane.lock();
-            guard
-                .as_mut()
-                .and_then(|l| l.term.snapshot(pane, &mut l.view))
+            match guard.as_mut() {
+                Some(l) => (
+                    l.term.snapshot(pane, &mut l.view),
+                    Some(l.term.blocks_generation()),
+                ),
+                None => (None, None),
+            }
         };
         if let Some(snap) = snap {
             let mut images = c.shared.images.lock();
@@ -5570,6 +5575,9 @@ unsafe fn grid_lock_inner(
             let had_unconsumed = guard.has_frame && guard.last_consumed_gen < guard.info.generation;
             guard.apply(snap.frame);
             guard.apply_scroll_hint(snap.scroll_hint, had_unconsumed);
+        }
+        if let Some(blocks_gen) = blocks_gen {
+            guard.info.blocks_generation = blocks_gen;
         }
     }
     if !guard.has_frame {
@@ -14071,6 +14079,110 @@ command_glob = "sudo *"
         let frames = unsafe { &*probe_ptr }.frames.lock().clone();
         assert_eq!(frames.len(), 2, "expected 2 frame callbacks for fold + unfold, got {frames:?}");
         assert!(frames.iter().all(|(p, free)| *p == 1 && *free));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_exposes_blocks_generation_and_ignores_same_line_output() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-gen", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let c = unsafe { client_ref(client) }.unwrap();
+
+        let size = PaneSize {
+            cols: 60,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let advance = |bytes: &[u8]| {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(bytes);
+        };
+        let lock_info = || -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let ok = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(ok);
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+
+        // Initial plain output without blocks advances `generation` but not `blocks_generation`.
+        advance(b"hello world");
+        let i0 = lock_info();
+        assert_eq!(i0.blocks_generation, 0);
+        advance(b" more text");
+        let i1 = lock_info();
+        assert!(i1.generation > i0.generation);
+        assert_eq!(i1.blocks_generation, i0.blocks_generation);
+
+        // OSC 133 A/B/C starts a running block and bumps `blocks_generation`.
+        advance(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        let i2 = lock_info();
+        assert!(i2.blocks_generation > i1.blocks_generation);
+
+        // First output on the running line bumps `blocks_generation`; subsequent in-place
+        // spinner updates on the same row advance `generation` without bumping `blocks_generation`.
+        advance(b"progress 10%");
+        let i3 = lock_info();
+        assert!(i3.blocks_generation > i2.blocks_generation);
+        advance(b"\rprogress 20%");
+        let i4 = lock_info();
+        assert!(i4.generation > i3.generation);
+        assert_eq!(i4.blocks_generation, i3.blocks_generation);
+
+        // New output line + finish + fold each bump `blocks_generation`.
+        advance(b"\r\nline2\r\n\x1b]133;D;0\x07");
+        let i5 = lock_info();
+        assert!(i5.blocks_generation > i4.blocks_generation);
+
+        let blocks_ptr = unsafe { thurm_pane_blocks_json(client, 1) };
+        assert!(!blocks_ptr.is_null());
+        let blocks_str = unsafe { CStr::from_ptr(blocks_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(blocks_ptr) };
+        let blocks: serde_json::Value = serde_json::from_str(&blocks_str).unwrap();
+        let block_id = blocks[0]["id"].as_u64().unwrap();
+
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, block_id) }, 1);
+        let i6 = lock_info();
+        assert!(i6.blocks_generation > i5.blocks_generation);
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();

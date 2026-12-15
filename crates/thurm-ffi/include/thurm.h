@@ -586,6 +586,8 @@ typedef struct {
     uint16_t scroll_hint_left;
     uint16_t scroll_hint_right;
     int16_t scroll_hint_delta;
+    /* Incremented whenever command block state or viewport-relative block rows change. */
+    uint64_t blocks_generation;
 } thurm_grid_info;
 
 enum {

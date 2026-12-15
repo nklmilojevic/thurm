@@ -30,7 +30,7 @@ extension FontSettings {
 }
 
 /// One positioned glyph of a shaped row.
-struct ShapedGlyph: Sendable {
+struct ShapedGlyph: Equatable, Sendable {
     /// Grid column of the glyph's cluster.
     var col: Int
     /// Pixel offset from the column's left edge (non zero for ligature pieces and marks).
@@ -254,14 +254,27 @@ final class FontShaper: MacOSMainActor {
 
     private var fontList: [CTFont] = []
     private var fontIndex: [String: Int] = [:]
+    /// Pointer-identity cache for retained `CTFont` instances in `fontList`.
+    private var fontPtrIndex: [ObjectIdentifier: Int] = [:]
+    /// Cached `.traitColorGlyphs` flag per `fontList` entry.
+    private var fontIsColor: [Bool] = []
     /// Font ids of the Nerd Font symbols fallback (their glyphs are fitted to the cell).
     private var symbolFonts: Set<Int> = []
+    /// Precomputed fast-path tables for the four primary `styleFonts` (0..<4).
+    private var styleFontIds: [Int] = []
+    private var styleIsColor: [Bool] = []
+    private var styleIsSymbol: [Bool] = []
+    private var styleHasFLigatures: [Bool] = []
+    /// Flat 4 * 128 table mapping `(style * 128 + asciiScalar)` to `CGGlyph` (0 = use CoreText).
+    private var asciiGlyphs: [CGGlyph] = []
+    private let ligaturesDisabled: Bool
     private var rowCache = ShapeRowCache()
     private var scratchKey: [UInt32] = []
     private var scratchUnits: [UniChar] = []
     private var scratchMap: [Int] = []
     private var scratchBlankAfter: [Bool] = []
 
+    internal var bypassASCIIFastPathForTesting = false
     internal var rowCacheCountForTesting: Int { rowCache.currentCount }
     internal var oldRowCacheCountForTesting: Int { rowCache.previousCount }
     internal var rowCacheBytesForTesting: Int { rowCache.currentBytes }
@@ -300,6 +313,7 @@ final class FontShaper: MacOSMainActor {
         let italic = face(config.fontFamilyItalic, .traitItalic)
         let boldItalic = face(config.fontFamilyBoldItalic ?? config.fontFamilyBold, [.traitBold, .traitItalic])
         styleFonts = [regular, bold, italic, boldItalic]
+        ligaturesDisabled = FontShaper.areLigaturesDisabled(config.fontFeatures)
 
         // Cell metrics from the primary font.
         let ascent = CTFontGetAscent(regular)
@@ -326,6 +340,8 @@ final class FontShaper: MacOSMainActor {
         }
         underlineOffset = ulOffset
         strikeOffset = max(1, Int((CTFontGetXHeight(regular) / 2).rounded()))
+
+        buildASCIIFastTables()
     }
 
     // MARK: Font construction
@@ -531,13 +547,142 @@ final class FontShaper: MacOSMainActor {
 
     // MARK: Font registry
 
+    nonisolated private static func areLigaturesDisabled(_ list: [String]) -> Bool {
+        var values: [String: Int] = [:]
+        for entry in featureSettings(list) {
+            if let tag = entry[kCTFontOpenTypeFeatureTag as String] as? String,
+               let val = entry[kCTFontOpenTypeFeatureValue as String] as? Int {
+                values[tag] = val
+            }
+        }
+        return values["calt"] == 0
+            && values["liga"] == 0
+            && values["dlig"] == 0
+            && (values["clig"] ?? 0) == 0
+            && (values["hlig"] ?? 0) == 0
+    }
+
+    private func buildASCIIFastTables() {
+        styleFontIds = styleFonts.map { fontId($0) }
+        styleIsColor = styleFontIds.map { fontIsColor[$0] }
+        styleIsSymbol = styleFontIds.map { symbolFonts.contains($0) }
+        styleHasFLigatures = [Bool](repeating: false, count: styleFonts.count)
+        asciiGlyphs = [CGGlyph](repeating: 0, count: styleFonts.count * 128)
+
+        // Shape every printable ASCII scalar isolated by spaces once per style so single-char
+        // OpenType features (e.g. `zero`, `ss01`, `cv01`) match CoreText identically.
+        var spacedUnits: [UniChar] = []
+        spacedUnits.reserveCapacity(94 * 2)
+        for ch in 0x21...0x7E {
+            if !spacedUnits.isEmpty { spacedUnits.append(32) }
+            spacedUnits.append(UniChar(ch))
+        }
+        let spacedString = String(utf16CodeUnits: spacedUnits, count: spacedUnits.count)
+
+        for style in 0..<styleFonts.count {
+            let baseFont = styleFonts[style]
+            let expectedFid = styleFontIds[style]
+            let attr = NSAttributedString(string: spacedString, attributes: [fontAttributeKey: baseFont])
+            let line = CTLineCreateWithAttributedString(attr as CFAttributedString)
+            let runs = CTLineGetGlyphRuns(line) as! [CTRun]
+
+            var counts = [UInt8](repeating: 0, count: 128)
+            var glyphs = [CGGlyph](repeating: 0, count: 128)
+            var valid = [Bool](repeating: true, count: 128)
+
+            for run in runs {
+                let count = CTRunGetGlyphCount(run)
+                if count <= 0 { continue }
+                var runFont = baseFont
+                let attrs = CTRunGetAttributes(run) as NSDictionary
+                if let value = attrs[kCTFontAttributeName as String] {
+                    runFont = value as! CTFont
+                }
+                let fid = fontId(runFont)
+                var glyphIds = [CGGlyph](repeating: 0, count: count)
+                var positions = [CGPoint](repeating: .zero, count: count)
+                var indices = [CFIndex](repeating: 0, count: count)
+                let all = CFRange(location: 0, length: 0)
+                CTRunGetGlyphs(run, all, &glyphIds)
+                CTRunGetPositions(run, all, &positions)
+                CTRunGetStringIndices(run, all, &indices)
+
+                for i in 0..<count {
+                    let si = indices[i]
+                    guard si >= 0, si < spacedUnits.count else { continue }
+                    let u = Int(spacedUnits[si])
+                    if u == 32 || u >= 128 { continue }
+                    if counts[u] < 2 { counts[u] += 1 }
+                    if fid != expectedFid || positions[i].y != 0 || glyphIds[i] == 0 {
+                        valid[u] = false
+                    } else {
+                        glyphs[u] = glyphIds[i]
+                    }
+                }
+            }
+
+            let baseOffset = style * 128
+            for ch in 0x21...0x7E where counts[ch] == 1 && valid[ch] {
+                asciiGlyphs[baseOffset + ch] = glyphs[ch]
+            }
+
+            if !ligaturesDisabled {
+                let probe = "fi fl ff"
+                let probeUnits = Array(probe.utf16)
+                let probeAttr = NSAttributedString(string: probe, attributes: [fontAttributeKey: baseFont])
+                let probeLine = CTLineCreateWithAttributedString(probeAttr as CFAttributedString)
+                let probeRuns = CTLineGetGlyphRuns(probeLine) as! [CTRun]
+                var produced: [CGGlyph] = []
+                var clean = true
+                for run in probeRuns {
+                    let count = CTRunGetGlyphCount(run)
+                    if count <= 0 { continue }
+                    var runFont = baseFont
+                    let attrs = CTRunGetAttributes(run) as NSDictionary
+                    if let value = attrs[kCTFontAttributeName as String] {
+                        runFont = value as! CTFont
+                    }
+                    if fontId(runFont) != expectedFid { clean = false; break }
+                    var glyphIds = [CGGlyph](repeating: 0, count: count)
+                    var positions = [CGPoint](repeating: .zero, count: count)
+                    var indices = [CFIndex](repeating: 0, count: count)
+                    let all = CFRange(location: 0, length: 0)
+                    CTRunGetGlyphs(run, all, &glyphIds)
+                    CTRunGetPositions(run, all, &positions)
+                    CTRunGetStringIndices(run, all, &indices)
+                    for i in 0..<count {
+                        let si = indices[i]
+                        if si >= 0, si < probeUnits.count, probeUnits[si] == 32 { continue }
+                        if positions[i].y != 0 { clean = false; break }
+                        produced.append(glyphIds[i])
+                    }
+                }
+                let f = asciiGlyphs[baseOffset + 0x66]
+                let iGlyph = asciiGlyphs[baseOffset + 0x69]
+                let l = asciiGlyphs[baseOffset + 0x6C]
+                let expected: [CGGlyph] = [f, iGlyph, f, l, f, f]
+                styleHasFLigatures[style] = !clean || f == 0 || iGlyph == 0 || l == 0 || produced != expected
+            }
+        }
+    }
+
     func fontId(_ font: CTFont) -> Int {
+        if styleFontIds.count == 4 {
+            if font === styleFonts[0] { return styleFontIds[0] }
+            if font === styleFonts[1] { return styleFontIds[1] }
+            if font === styleFonts[2] { return styleFontIds[2] }
+            if font === styleFonts[3] { return styleFontIds[3] }
+        }
+        let ptr = ObjectIdentifier(font)
+        if let id = fontPtrIndex[ptr] { return id }
         let name = CTFontCopyPostScriptName(font) as String
         let key = "\(name)|\(CTFontGetSize(font))"
         if let id = fontIndex[key] { return id }
         fontList.append(font)
         let id = fontList.count - 1
         fontIndex[key] = id
+        fontPtrIndex[ptr] = id
+        fontIsColor.append(CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs))
         if (CTFontCopyFamilyName(font) as String) == FontShaper.symbolsFamily { symbolFonts.insert(id) }
         return id
     }
@@ -593,7 +738,16 @@ final class FontShaper: MacOSMainActor {
         }
 
         var out: [ShapedGlyph] = []
+        if clusters.isEmpty, tryShapeASCIIRow(cells, into: &out) {
+            let keyCopy = Array(scratchKey)
+            let bytes = keyCopy.count * 4 + out.count * MemoryLayout<ShapedGlyph>.stride + 96
+            rowCache.store(hash: hash, key: ShapeKey(cells: keyCopy, clusters: clusters), glyphs: out, bytes: bytes)
+            return out
+        }
+        out.removeAll(keepingCapacity: true)
+
         var runStyle = -1
+        var runHasCluster = false
         scratchBlankAfter.removeAll(keepingCapacity: true)
         if scratchBlankAfter.capacity < cols { scratchBlankAfter.reserveCapacity(cols) }
         for c in 0..<cols {
@@ -626,13 +780,16 @@ final class FontShaper: MacOSMainActor {
             let style = Int(cell.flags & 3)
             if style != runStyle {
                 if runStyle >= 0 {
-                    shapeRun(scratchUnits, scratchMap, style: runStyle, blankAfter: scratchBlankAfter, into: &out)
+                    shapeRun(scratchUnits, scratchMap, style: runStyle, hasCluster: runHasCluster,
+                             blankAfter: scratchBlankAfter, into: &out)
                 }
                 scratchUnits.removeAll(keepingCapacity: true)
                 scratchMap.removeAll(keepingCapacity: true)
                 runStyle = style
+                runHasCluster = false
             }
             if let cluster = cluster {
+                runHasCluster = true
                 for u in cluster.utf16 {
                     scratchUnits.append(u)
                     scratchMap.append(c)
@@ -645,7 +802,8 @@ final class FontShaper: MacOSMainActor {
             }
         }
         if runStyle >= 0 {
-            shapeRun(scratchUnits, scratchMap, style: runStyle, blankAfter: scratchBlankAfter, into: &out)
+            shapeRun(scratchUnits, scratchMap, style: runStyle, hasCluster: runHasCluster,
+                     blankAfter: scratchBlankAfter, into: &out)
         }
 
         let keyCopy = Array(scratchKey)
@@ -655,12 +813,131 @@ final class FontShaper: MacOSMainActor {
         return out
     }
 
+    @inline(__always)
+    private nonisolated static func isASCIIAlnum(_ ch: UInt32) -> Bool {
+        (ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x5A) || (ch >= 0x61 && ch <= 0x7A)
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIDigit(_ ch: UInt32) -> Bool {
+        ch >= 0x30 && ch <= 0x39
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIHexDigit(_ ch: UInt32) -> Bool {
+        (ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x46) || (ch >= 0x61 && ch <= 0x66)
+    }
+
+    @inline(__always)
+    private func triggersLigatureContext(prevPrev: UInt32, prev: UInt32, cur: UInt32, style: Int) -> Bool {
+        if prev == 0 { return false }
+        if !Self.isASCIIAlnum(prev) && !Self.isASCIIAlnum(cur) { return true }
+        if styleHasFLigatures[style] && prev == 0x66 && (cur == 0x66 || cur == 0x69 || cur == 0x6C) {
+            return true
+        }
+        if prevPrev != 0 {
+            if prev == 0x3A && Self.isASCIIDigit(prevPrev) && Self.isASCIIDigit(cur) { return true }
+            if (prev == 0x78 || prev == 0x58) && Self.isASCIIDigit(prevPrev) && Self.isASCIIHexDigit(cur) {
+                return true
+            }
+            if prevPrev == 0x77 && prev == 0x77 && cur == 0x77 { return true }
+        }
+        return false
+    }
+
+    private func tryShapeASCIIRow(_ cells: UnsafeBufferPointer<thurm_cell>, into out: inout [ShapedGlyph]) -> Bool {
+        if bypassASCIIFastPathForTesting { return false }
+        let cols = cells.count
+        out.reserveCapacity(cols)
+        var activeStyle = -1
+        var prevPrev: UInt32 = 0
+        var prev: UInt32 = 0
+        let checkLigatures = !ligaturesDisabled
+
+        for c in 0..<cols {
+            let cell = cells[c]
+            let flags = cell.flags
+            if flags & (CellFlag.wideSpacer | CellFlag.wide) != 0 { return false }
+            let scalar = FontShaper.shapedScalar(cell)
+            if scalar == 32 {
+                prevPrev = 0
+                prev = 0
+                continue
+            }
+            if scalar < 0x21 || scalar > 0x7E || scalar == 0x60 { return false }
+            let style = Int(flags & 3)
+            if styleIsSymbol[style] { return false }
+            if style != activeStyle {
+                activeStyle = style
+                prevPrev = 0
+                prev = 0
+            } else if checkLigatures && triggersLigatureContext(prevPrev: prevPrev, prev: prev, cur: scalar, style: style) {
+                return false
+            }
+            let glyph = asciiGlyphs[(style << 7) | Int(scalar)]
+            if glyph == 0 { return false }
+            out.append(ShapedGlyph(col: c, x: 0, y: 0,
+                                   font: styleFontIds[style],
+                                   glyph: glyph,
+                                   color: styleIsColor[style],
+                                   span: 0))
+            prevPrev = prev
+            prev = scalar
+        }
+        return true
+    }
+
+    private func tryShapeASCIIRun(_ units: [UniChar], _ map: [Int], style: Int, into out: inout [ShapedGlyph]) -> Bool {
+        if bypassASCIIFastPathForTesting || styleIsSymbol[style] { return false }
+        let baseOffset = style << 7
+        let fid = styleFontIds[style]
+        let isColor = styleIsColor[style]
+        let checkLigatures = !ligaturesDisabled
+        var prevPrev: UInt32 = 0
+        var prev: UInt32 = 0
+        let startCount = out.count
+
+        for i in 0..<units.count {
+            let scalar = UInt32(units[i])
+            if scalar == 32 {
+                prevPrev = 0
+                prev = 0
+                continue
+            }
+            if scalar < 0x21 || scalar > 0x7E || scalar == 0x60 {
+                out.removeSubrange(startCount..<out.count)
+                return false
+            }
+            if checkLigatures && triggersLigatureContext(prevPrev: prevPrev, prev: prev, cur: scalar, style: style) {
+                out.removeSubrange(startCount..<out.count)
+                return false
+            }
+            let glyph = asciiGlyphs[baseOffset | Int(scalar)]
+            if glyph == 0 {
+                out.removeSubrange(startCount..<out.count)
+                return false
+            }
+            out.append(ShapedGlyph(col: map[i], x: 0, y: 0,
+                                   font: fid,
+                                   glyph: glyph,
+                                   color: isColor,
+                                   span: 0))
+            prevPrev = prev
+            prev = scalar
+        }
+        return true
+    }
+
     /// Shapes one run of identically styled text. `map[i]` is the column of UTF-16 unit `i`.
     /// `blankAfter[c]`: the cell after column `c` is empty (a Nerd Font icon may use it).
-    private func shapeRun(_ units: [UniChar], _ map: [Int], style: Int, blankAfter: [Bool],
-                          into out: inout [ShapedGlyph]) {
+    private func shapeRun(_ units: [UniChar], _ map: [Int], style: Int, hasCluster: Bool,
+                          blankAfter: [Bool], into out: inout [ShapedGlyph]) {
         guard !units.isEmpty, units.contains(where: { $0 != 32 }) else { return }
-        let baseFont = styleFonts[max(0, min(3, style))]
+        let clampedStyle = max(0, min(3, style))
+        if !hasCluster, tryShapeASCIIRun(units, map, style: clampedStyle, into: &out) {
+            return
+        }
+        let baseFont = styleFonts[clampedStyle]
         let string = String(utf16CodeUnits: units, count: units.count)
         let attributed = NSAttributedString(string: string, attributes: [fontAttributeKey: baseFont])
         let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
@@ -678,7 +955,7 @@ final class FontShaper: MacOSMainActor {
                 runFont = value as! CTFont
             }
             let fid = fontId(runFont)
-            let isColor = CTFontGetSymbolicTraits(runFont).contains(.traitColorGlyphs)
+            let isColor = fontIsColor[fid]
 
             var glyphIds = [CGGlyph](repeating: 0, count: count)
             var positions = [CGPoint](repeating: .zero, count: count)

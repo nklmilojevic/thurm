@@ -59,13 +59,11 @@ enum BoxDrawing {
 
     /// True when `ch` is drawn procedurally (and must therefore be excluded from shaping).
     static func isProcedural(_ ch: UInt32) -> Bool {
-        if ch >= 0x2580 && ch <= 0x259F { return true }
+        guard ch >= 0x2500 && ch <= 0x259F else { return false }
+        if ch >= 0x2580 { return true }
         if dashed(ch) != nil || (ch >= 0x256D && ch <= 0x2570) { return true }
-        if ch >= 0x2500 && ch <= 0x257F {
-            let i = Int(ch - 0x2500)
-            return i < arms.count && arms[i] != nil
-        }
-        return false
+        let i = Int(ch - 0x2500)
+        return i < arms.count && arms[i] != nil
     }
 
     /// Rectangles for `ch` in a `width`×`height` cell. `light` is the light line thickness.
