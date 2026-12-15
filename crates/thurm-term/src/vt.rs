@@ -115,9 +115,14 @@ impl Drop for Tracked {
 }
 
 impl Tracked {
+    /// Whether the tracked cell is still alive (O(1), without walking the page list).
+    pub fn has_value(&self) -> bool {
+        unsafe { ffi::ghostty_tracked_grid_ref_has_value(self.0) }
+    }
+
     /// (column, row from the top of the scrollback), or `None` once the cell is gone.
     pub fn screen_point(&self) -> Option<(u16, u32)> {
-        if !unsafe { ffi::ghostty_tracked_grid_ref_has_value(self.0) } {
+        if !self.has_value() {
             return None;
         }
         let mut out = ffi::PointCoordinate::default();
@@ -125,6 +130,28 @@ impl Tracked {
             unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::PointTag::SCREEN, &mut out) };
         (r == ffi::Result::SUCCESS).then_some((out.x, out.y))
     }
+
+    /// (column, row within the active viewport area), or `None` if in scrollback or gone.
+    /// Does not traverse the scrollback page list.
+    pub fn active_point(&self) -> Option<(u16, u32)> {
+        if !self.has_value() {
+            return None;
+        }
+        let mut out = ffi::PointCoordinate::default();
+        let r =
+            unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::PointTag::ACTIVE, &mut out) };
+        (r == ffi::Result::SUCCESS).then_some((out.x, out.y))
+    }
+}
+
+/// Minimal cell data needed for plain-text extraction and search (skips hyperlink & bg lookups).
+#[derive(Clone, Copy, Default)]
+pub struct PlainCell {
+    pub codepoint: u32,
+    pub tag: ffi::CellContentTag::Type,
+    pub wide: ffi::CellWide::Type,
+    pub has_styling: bool,
+    pub style_id: u16,
 }
 
 /// One cell's data, read through a grid reference.
@@ -388,6 +415,22 @@ fn version_number(v: &str) -> u16 {
     a.saturating_mul(10000)
         .saturating_add(b * 100)
         .saturating_add(c)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCREEN_REF_PROBES: std::cell::Cell<(usize, Option<u32>)> =
+        const { std::cell::Cell::new((0, None)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_screen_ref_probes() {
+    TEST_SCREEN_REF_PROBES.with(|c| c.set((0, None)));
+}
+
+#[cfg(test)]
+pub(crate) fn test_screen_ref_probes() -> (usize, Option<u32>) {
+    TEST_SCREEN_REF_PROBES.with(std::cell::Cell::get)
 }
 
 impl Vt {
@@ -796,6 +839,11 @@ impl Vt {
 
     /// Grid reference for (column, row) with rows counted from the top of the scrollback.
     pub fn screen_ref(&self, x: u16, y: u32) -> Option<GridRef> {
+        #[cfg(test)]
+        TEST_SCREEN_REF_PROBES.with(|c| {
+            let (count, max_y) = c.get();
+            c.set((count + 1, Some(max_y.map_or(y, |m| m.max(y)))));
+        });
         self.grid_ref(ffi::PointTag::SCREEN, x, y)
     }
 
@@ -1282,46 +1330,385 @@ impl Vt {
         styled_text(&styled, self.mode(mode(2027, false)), &hidden)
     }
 
-    /// Grid references to the rows `sy..=ey` (column 0), in order. A lookup by row walks the
-    /// pages from the top of the scrollback, so rather than one per row, each page's run of
-    /// rows is found with a few (the rows of a page are consecutive) and stepped through.
-    pub(crate) fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
-        let mut out = Vec::with_capacity((ey - sy + 1) as usize);
-        let mut y = sy;
-        while y <= ey {
-            let r = self.screen_ref(0, y)?;
-            // Whether row `y + k` is on `r`'s page, `k` rows below it.
-            let on_page = |k: u32| {
-                u16::try_from(u32::from(r.y) + k).is_ok_and(|py| {
-                    self.screen_ref(0, y + k)
-                        .is_some_and(|p| p.node == r.node && p.y == py)
-                })
+    /// Prefilters a contiguous slice of row refs (`x == 0`, length >= 1) using libghostty-vt's
+    /// formatter so large scrollback searches only read cells on logical lines that can match
+    /// `regex` or contain SGR 8 concealed text.
+    ///
+    /// Returns the starting indices in `refs` of candidate logical lines, or `None` if formatting
+    /// failed, exceeded its byte budget, `scan_cols` differs from the VT's current width, or line
+    /// alignment could not be verified (caller falls back to exact cell scan).
+    pub(crate) fn search_candidate_lines(
+        &self,
+        refs: &[GridRef],
+        regex: &regex::Regex,
+        scan_cols: usize,
+    ) -> Option<Vec<usize>> {
+        self.search_candidate_lines_with_budget(refs, regex, scan_cols, SEARCH_PREFILTER_MAX_BYTES)
+    }
+
+    pub(crate) fn search_candidate_lines_with_budget(
+        &self,
+        refs: &[GridRef],
+        regex: &regex::Regex,
+        scan_cols: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<usize>> {
+        let first = *refs.first()?;
+        let last = *refs.last()?;
+        let cols = usize::from(self.cols());
+        if scan_cols != cols {
+            return None;
+        }
+        let sel = ffi::Selection {
+            start: first,
+            end: GridRef {
+                x: self.cols().saturating_sub(1),
+                ..last
+            },
+            rectangle: false,
+        };
+        let row_count = refs.len();
+        let vt_bytes = self.try_format_bounded(
+            ffi::FormatterFormat::VT,
+            false,
+            false,
+            ffi::FORMATTER_EXTRAS_NONE,
+            Some(&sel),
+            max_bytes,
+        )?;
+        let sgr8_mask = crate::redact::Sgr8StreamFilter::concealed_lines(&vt_bytes);
+        let nl_count = memchr::memchr_iter(b'\n', &vt_bytes).count();
+        let has_trailing_terminator = vt_bytes.ends_with(b"\n") && nl_count == row_count;
+        let line_count = if has_trailing_terminator {
+            nl_count
+        } else {
+            nl_count + 1
+        };
+        if line_count != row_count {
+            return None;
+        }
+        let vt_non_ascii_counts: Option<Vec<usize>> = (!vt_bytes.is_ascii()).then(|| {
+            let slice = if has_trailing_terminator {
+                &vt_bytes[..vt_bytes.len() - 1]
+            } else {
+                &vt_bytes[..]
             };
-            // `last`: a row on the page; `past`: the first row known not to be (or past `ey`).
-            let (mut last, mut step) = (0, 1);
-            let mut past = loop {
-                let k = last + step;
-                if k > ey - y {
-                    break ey - y + 1;
-                }
-                if !on_page(k) {
-                    break k;
-                }
-                last = k;
-                step *= 2;
-            };
-            while past - last > 1 {
-                let mid = last + (past - last) / 2;
-                if on_page(mid) {
-                    last = mid;
-                } else {
-                    past = mid;
+            slice
+                .split(|&b| b == b'\n')
+                .map(|l| l.iter().filter(|&&b| b >= 0x80).count())
+                .collect()
+        });
+        drop(vt_bytes);
+
+        let plain_bytes = self.try_format_bounded(
+            ffi::FormatterFormat::PLAIN,
+            false,
+            false,
+            ffi::FORMATTER_EXTRAS_NONE,
+            Some(&sel),
+            max_bytes,
+        )?;
+        let mut raw_lines: Vec<&[u8]> = plain_bytes.split(|&b| b == b'\n').collect();
+        if raw_lines.len() == row_count + 1 && raw_lines.last() == Some(&&b""[..]) {
+            raw_lines.pop();
+        }
+        if raw_lines.len() > row_count {
+            return None;
+        }
+        if raw_lines.len() < row_count {
+            raw_lines.resize(row_count, b"");
+        }
+        let anchored_eol = regex.as_str().contains('$') || regex.as_str().contains("\\z");
+        let spaces = " ".repeat(cols);
+        let mut scratch = String::with_capacity(cols.saturating_mul(2));
+        let mut candidates = Vec::new();
+        let mut idx = 0;
+        while idx < row_count {
+            let start_idx = idx;
+            let mut has_sgr8 = sgr8_mask
+                .as_ref()
+                .is_some_and(|m| m.get(idx).copied().unwrap_or(false));
+            while row_wrapped(&refs[idx]) && idx + 1 < row_count {
+                idx += 1;
+                if sgr8_mask
+                    .as_ref()
+                    .is_some_and(|m| m.get(idx).copied().unwrap_or(false))
+                {
+                    has_sgr8 = true;
                 }
             }
+            let end_idx = idx;
+            let continues_past_end = end_idx + 1 == row_count && row_wrapped(&refs[end_idx]);
+            idx = end_idx + 1;
+
+            if has_sgr8 || continues_past_end {
+                candidates.push(start_idx);
+                continue;
+            }
+
+            if start_idx == end_idx {
+                let raw = raw_lines[start_idx];
+                if memchr::memchr(0x7f, raw).is_some() {
+                    candidates.push(start_idx);
+                    continue;
+                }
+                let Ok(s) = std::str::from_utf8(raw) else {
+                    candidates.push(start_idx);
+                    continue;
+                };
+                let vt_non_ascii = vt_non_ascii_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get(start_idx).copied())
+                    .unwrap_or(0);
+                let plain_non_ascii = if s.is_ascii() {
+                    0
+                } else {
+                    s.bytes().filter(|&b| b >= 0x80).count()
+                };
+                if plain_non_ascii != vt_non_ascii {
+                    candidates.push(start_idx);
+                } else if s.is_ascii() {
+                    if s.len() < cols {
+                        scratch.clear();
+                        scratch.push_str(s);
+                        scratch.push_str(&spaces[..cols - s.len()]);
+                        if regex.is_match(&scratch) {
+                            candidates.push(start_idx);
+                        }
+                    } else if regex.is_match(s) {
+                        candidates.push(start_idx);
+                    }
+                } else if anchored_eol || regex.is_match(s) {
+                    candidates.push(start_idx);
+                } else {
+                    scratch.clear();
+                    scratch.push_str(s);
+                    scratch.push_str(&spaces);
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
+                    }
+                }
+            } else {
+                scratch.clear();
+                let mut uncertain = false;
+                for (k, raw) in raw_lines
+                    .iter()
+                    .enumerate()
+                    .take(end_idx + 1)
+                    .skip(start_idx)
+                {
+                    if memchr::memchr(0x7f, raw).is_some() {
+                        uncertain = true;
+                        break;
+                    }
+                    let Ok(s) = std::str::from_utf8(raw) else {
+                        uncertain = true;
+                        break;
+                    };
+                    let vt_non_ascii = vt_non_ascii_counts
+                        .as_ref()
+                        .and_then(|counts| counts.get(k).copied())
+                        .unwrap_or(0);
+                    let plain_non_ascii = if s.is_ascii() {
+                        0
+                    } else {
+                        s.bytes().filter(|&b| b >= 0x80).count()
+                    };
+                    if plain_non_ascii != vt_non_ascii
+                        || (k < end_idx && (!s.is_ascii() || s.len() < cols))
+                    {
+                        uncertain = true;
+                        break;
+                    }
+                    scratch.push_str(s);
+                }
+                if uncertain {
+                    candidates.push(start_idx);
+                    continue;
+                }
+                let last_raw = raw_lines[end_idx];
+                let Ok(last_s) = std::str::from_utf8(last_raw) else {
+                    candidates.push(start_idx);
+                    continue;
+                };
+                if last_s.is_ascii() {
+                    if last_s.len() < cols {
+                        scratch.push_str(&spaces[..cols - last_s.len()]);
+                    }
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
+                    }
+                } else if anchored_eol || regex.is_match(&scratch) {
+                    candidates.push(start_idx);
+                } else {
+                    scratch.push_str(&spaces);
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
+                    }
+                }
+            }
+        }
+        Some(candidates)
+    }
+
+    /// Grid references to the screen rows `sy..=ey` (column 0), in order.
+    ///
+    /// Any rows in the active screen (`>= history`) are resolved via active-relative lookups
+    /// (`active_ref`) from the tail without traversing scrollback. Because `ghostty-vt-rs-sys`
+    /// 0.4.0 does not expose a forward page/row iterator over scrollback, history rows use batched
+    /// page-boundary probes (`screen_ref`), which reduces lookups to ~2 probes per uniform page
+    /// after the first while remaining O(P^2) in scrollback page count P. Callers that may stop
+    /// early should request bounded chunks rather than an entire deep scrollback at once.
+    pub(crate) fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+        if sy > ey {
+            return Some(Vec::new());
+        }
+        let history = self.history();
+        if let Ok(hist_u32) = u32::try_from(history) {
+            if sy >= hist_u32 {
+                return self.active_row_refs(sy - hist_u32, ey - hist_u32);
+            }
+            if ey >= hist_u32 {
+                let mut out = self.row_refs_with(sy, hist_u32 - 1, |y| self.screen_ref(0, y))?;
+                let active = self.active_row_refs(0, ey - hist_u32)?;
+                out.extend(active);
+                return Some(out);
+            }
+        }
+        self.row_refs_with(sy, ey, |y| self.screen_ref(0, y))
+    }
+
+    /// Grid references to the active-screen rows `sy..=ey` (column 0), in order, resolved via
+    /// active-relative lookups (`active_ref`) without traversing scrollback pages.
+    pub(crate) fn active_row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+        self.row_refs_with(sy, ey, |y| self.active_ref(0, y))
+    }
+
+    fn row_refs_with(
+        &self,
+        sy: u32,
+        ey: u32,
+        mut lookup: impl FnMut(u32) -> Option<GridRef>,
+    ) -> Option<Vec<GridRef>> {
+        if sy > ey {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity((ey - sy + 1) as usize);
+        let mut y = sy;
+        // Cached `(row_y, GridRef)` from the previous page's boundary probe so the next page
+        // starts without an extra `lookup(y)`.
+        let mut pending: Option<(u32, GridRef)> = None;
+        // Total rows on the most recently completed page (`r.y + last + 1`); uniform pages hit the
+        // exact boundary in 2 probes instead of ~2*log2(page_rows).
+        let mut est_page_rows: Option<u32> = None;
+
+        while y <= ey {
+            let r = match pending.take() {
+                Some((py, pr)) if py == y => pr,
+                _ => lookup(y)?,
+            };
+            let max_k = ey - y;
+            if max_k == 0 {
+                out.push(r);
+                break;
+            }
+            let mut probe = |k: u32| -> Result<(), Option<GridRef>> {
+                let Ok(py) = u16::try_from(u32::from(r.y) + k) else {
+                    return Err(None);
+                };
+                match lookup(y + k) {
+                    Some(p) if p.node == r.node && p.y == py => Ok(()),
+                    other => Err(other),
+                }
+            };
+
+            let mut last = 0u32;
+            let mut past: Option<u32> = None;
+            let mut past_ref: Option<GridRef> = None;
+
+            if let Some(page_rows) = est_page_rows {
+                let est_last = page_rows.saturating_sub(u32::from(r.y) + 1);
+                if est_last >= max_k {
+                    match probe(max_k) {
+                        Ok(()) => {
+                            last = max_k;
+                            past = Some(max_k + 1);
+                        }
+                        Err(pr) => {
+                            past = Some(max_k);
+                            past_ref = pr;
+                        }
+                    }
+                } else {
+                    let est_on_page = if est_last == 0 {
+                        true
+                    } else {
+                        match probe(est_last) {
+                            Ok(()) => {
+                                last = est_last;
+                                true
+                            }
+                            Err(pr) => {
+                                past = Some(est_last);
+                                past_ref = pr;
+                                false
+                            }
+                        }
+                    };
+                    if est_on_page {
+                        match probe(est_last + 1) {
+                            Ok(()) => last = est_last + 1,
+                            Err(pr) => {
+                                past = Some(est_last + 1);
+                                past_ref = pr;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut past = past.unwrap_or_else(|| {
+                let mut step = 1u32;
+                loop {
+                    let k = last.saturating_add(step);
+                    if k > max_k {
+                        break max_k + 1;
+                    }
+                    match probe(k) {
+                        Ok(()) => {
+                            last = k;
+                            step = step.saturating_mul(2);
+                        }
+                        Err(pr) => {
+                            past_ref = pr;
+                            break k;
+                        }
+                    }
+                }
+            });
+
+            while past - last > 1 {
+                let mid = last + (past - last) / 2;
+                match probe(mid) {
+                    Ok(()) => last = mid,
+                    Err(pr) => {
+                        past = mid;
+                        past_ref = pr;
+                    }
+                }
+            }
+
             out.extend((0..=last).map(|k| GridRef {
                 y: r.y + k as u16,
                 ..r
             }));
+            if last == max_k {
+                break;
+            }
+            est_page_rows = Some(u32::from(r.y) + last + 1);
+            if let Some(pr) = past_ref {
+                pending = Some((y + past, pr));
+            }
             y += last + 1;
         }
         Some(out)
@@ -1727,7 +2114,95 @@ impl Vt {
         unsafe { ffi::ghostty_formatter_free(f) };
         res
     }
+
+    /// Stream formatted output through `ghostty_formatter_format`, aborting if it would exceed
+    /// `max_bytes`. Returns `None` on setup/format failure or budget exhaustion.
+    fn try_format_bounded(
+        &self,
+        emit: ffi::FormatterFormat::Type,
+        unwrap: bool,
+        trim: bool,
+        extras: ffi::FormatterExtras,
+        sel: Option<&ffi::Selection>,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        struct BoundedWriter {
+            buf: Vec<u8>,
+            limit: usize,
+            exceeded: bool,
+        }
+
+        unsafe extern "C" fn write_cb(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
+            if userdata.is_null() {
+                return false;
+            }
+            let state = unsafe { &mut *userdata.cast::<BoundedWriter>() };
+            if len == 0 {
+                return true;
+            }
+            if data.is_null() {
+                state.exceeded = true;
+                return false;
+            }
+            let Some(new_len) = state.buf.len().checked_add(len) else {
+                state.exceeded = true;
+                return false;
+            };
+            if new_len > state.limit {
+                state.exceeded = true;
+                return false;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(data, len) };
+            state.buf.extend_from_slice(slice);
+            true
+        }
+
+        #[cfg(test)]
+        if FAIL_FORMAT.with(|f| f.get()) == Some(emit) {
+            return None;
+        }
+        let mut f: ffi::Formatter = ptr::null_mut();
+        if unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw) }
+            != ffi::Result::SUCCESS
+        {
+            return None;
+        }
+        fn set<T>(f: ffi::Formatter, opt: ffi::FormatterOption::Type, value: &T) -> bool {
+            let value = (value as *const T).cast();
+            unsafe { ffi::ghostty_formatter_set(f, opt, value) == ffi::Result::SUCCESS }
+        }
+        use ffi::FormatterOption as O;
+        let applied = set(f, O::EMIT, &emit)
+            && set(f, O::UNWRAP, &unwrap)
+            && set(f, O::TRIM, &trim)
+            && set(f, O::EXTRAS, &extras)
+            && sel.is_none_or(|s| set(f, O::SELECTION, s));
+        if !applied {
+            unsafe { ffi::ghostty_formatter_free(f) };
+            return None;
+        }
+        let mut state = BoundedWriter {
+            buf: Vec::new(),
+            limit: max_bytes,
+            exceeded: false,
+        };
+        let writer = ffi::Writer {
+            write: Some(write_cb),
+            userdata: (&mut state as *mut BoundedWriter).cast(),
+        };
+        let r = unsafe { ffi::ghostty_formatter_format(f, writer) };
+        unsafe { ffi::ghostty_formatter_free(f) };
+        (r == ffi::Result::SUCCESS && !state.exceeded).then_some(state.buf)
+    }
 }
+
+/// Hard cap on temporary formatted bytes per search prefilter chunk so pathological OSC 8 link
+/// transitions fall back to exact cell scanning instead of allocating unbounded memory.
+const SEARCH_PREFILTER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn empty_ref() -> GridRef {
     GridRef {
@@ -1776,6 +2251,11 @@ pub fn from_rgb(c: ColorRgb) -> u32 {
 /// Row-level data.
 pub fn row_wrapped(r: &GridRef) -> bool {
     row_flag(r, ffi::RowData::WRAP)
+}
+
+/// Whether this row is a soft-wrap continuation of the preceding row.
+pub fn row_wrap_continuation(r: &GridRef) -> bool {
+    row_flag(r, ffi::RowData::WRAP_CONTINUATION)
 }
 
 /// Whether the row has prompt cells (OSC 133): `PROMPT` for a prompt's first line,
@@ -1841,6 +2321,41 @@ pub fn cell(r: &GridRef) -> RawCell {
     decode_cell(raw)
 }
 
+/// Raw opaque cell value at `r` (a pure value type; equal `Cell`s always decode identically).
+pub fn raw_cell(r: &GridRef) -> Option<ffi::Cell> {
+    let mut raw: ffi::Cell = 0;
+    (unsafe { ffi::ghostty_grid_ref_cell(r, &mut raw) } == ffi::Result::SUCCESS).then_some(raw)
+}
+
+/// Decodes the minimal plain-text fields of an already-fetched `ffi::Cell`.
+pub fn decode_plain_cell(raw: ffi::Cell) -> PlainCell {
+    let mut c = PlainCell::default();
+    let keys = [
+        ffi::CellData::CODEPOINT,
+        ffi::CellData::CONTENT_TAG,
+        ffi::CellData::WIDE,
+        ffi::CellData::HAS_STYLING,
+        ffi::CellData::STYLE_ID,
+    ];
+    let mut values: [*mut c_void; 5] = [
+        (&mut c.codepoint as *mut u32).cast(),
+        (&mut c.tag as *mut ffi::CellContentTag::Type).cast(),
+        (&mut c.wide as *mut ffi::CellWide::Type).cast(),
+        (&mut c.has_styling as *mut bool).cast(),
+        (&mut c.style_id as *mut u16).cast(),
+    ];
+    unsafe {
+        ffi::ghostty_cell_get_multi(
+            raw,
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    c
+}
+
 fn decode_cell(raw: ffi::Cell) -> RawCell {
     let mut c = RawCell::default();
     let keys = [
@@ -1888,12 +2403,25 @@ fn decode_cell(raw: ffi::Cell) -> RawCell {
     c
 }
 
+const RENDER_STYLE_CACHE_LEN: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RenderStyleSlot {
+    epoch: u32,
+    id: u16,
+    style: Style,
+}
+
 /// libghostty-vt's render state of a terminal's viewport: rows it rebuilds only where they
 /// changed, and marks dirty until [`Render::clean`].
 pub struct Render {
     state: ffi::RenderState,
     rows: ffi::RenderStateRowIterator,
     cells: ffi::RenderStateRowCells,
+    row_buf: Vec<RenderCell>,
+    style_cache: Box<[RenderStyleSlot; RENDER_STYLE_CACHE_LEN]>,
+    style_cache_epoch: u32,
+    grapheme_buf: Vec<u32>,
 }
 
 unsafe impl Send for Render {}
@@ -1918,6 +2446,10 @@ impl Render {
             state: ptr::null_mut(),
             rows: ptr::null_mut(),
             cells: ptr::null_mut(),
+            row_buf: Vec::new(),
+            style_cache: Box::new([RenderStyleSlot::default(); RENDER_STYLE_CACHE_LEN]),
+            style_cache_epoch: 0,
+            grapheme_buf: Vec::new(),
         };
         unsafe {
             ffi::ghostty_render_state_new(ptr::null(), &mut r.state);
@@ -1948,9 +2480,48 @@ impl Render {
         mut want: impl FnMut(usize, bool) -> bool,
         mut f: impl FnMut(usize, bool, bool, Option<Vec<RenderCell>>),
     ) {
+        self.visit_rows(
+            &mut (),
+            |_, y, dirty| want(y, dirty),
+            |_, y, dirty, wrapped, cells| f(y, dirty, wrapped, cells.map(std::mem::take)),
+        );
+    }
+
+    /// Like [`Render::rows`], reusing a single row buffer across all rows and calls and threading
+    /// `ctx` into both callbacks so callers can check and update their row cache in place.
+    pub fn for_each_row_with<Ctx>(
+        &mut self,
+        ctx: &mut Ctx,
+        mut want: impl FnMut(&Ctx, usize, bool) -> bool,
+        mut f: impl FnMut(&mut Ctx, usize, bool, bool, Option<&[RenderCell]>),
+    ) {
+        self.visit_rows(
+            ctx,
+            |ctx, y, dirty| want(ctx, y, dirty),
+            |ctx, y, dirty, wrapped, cells| f(ctx, y, dirty, wrapped, cells.map(|v| v.as_slice())),
+        );
+    }
+
+    fn visit_rows<Ctx>(
+        &mut self,
+        ctx: &mut Ctx,
+        mut want: impl FnMut(&Ctx, usize, bool) -> bool,
+        mut f: impl FnMut(&mut Ctx, usize, bool, bool, Option<&mut Vec<RenderCell>>),
+    ) {
         use ffi::RenderStateRowCellsData as C;
         use ffi::RenderStateRowData as R;
+        let mut row_buf = std::mem::take(&mut self.row_buf);
+        let mut grapheme_buf = std::mem::take(&mut self.grapheme_buf);
+        let style_cache = &mut *self.style_cache;
         unsafe {
+            let mut cols = 0u16;
+            ffi::ghostty_render_state_get(
+                self.state,
+                ffi::RenderStateData::COLS,
+                (&mut cols as *mut u16).cast(),
+            );
+            let cols = usize::from(cols);
+
             let mut it = self.rows;
             if ffi::ghostty_render_state_get(
                 self.state,
@@ -1958,6 +2529,8 @@ impl Render {
                 (&mut it as *mut ffi::RenderStateRowIterator).cast(),
             ) != ffi::Result::SUCCESS
             {
+                self.row_buf = row_buf;
+                self.grapheme_buf = grapheme_buf;
                 return;
             }
             let mut y = 0;
@@ -1968,8 +2541,21 @@ impl Render {
                 ffi::ghostty_render_state_row_get(it, R::RAW, (&mut row as *mut ffi::Row).cast());
                 let mut wrapped = false;
                 ffi::ghostty_row_get(row, ffi::RowData::WRAP, (&mut wrapped as *mut bool).cast());
-                let cells = want(y, dirty).then(|| {
-                    let mut cells = Vec::new();
+                let wanted = want(ctx, y, dirty);
+                if wanted {
+                    row_buf.clear();
+                    if row_buf.capacity() < cols {
+                        row_buf.reserve(cols - row_buf.len());
+                    }
+                    self.style_cache_epoch = self.style_cache_epoch.wrapping_add(1);
+                    if self.style_cache_epoch == 0 {
+                        for slot in style_cache.iter_mut() {
+                            slot.epoch = 0;
+                        }
+                        self.style_cache_epoch = 1;
+                    }
+                    let mut last_raw: Option<(ffi::Cell, RawCell)> = None;
+                    let mut last_style: Option<(u16, Style)> = None;
                     let mut c = self.cells;
                     ffi::ghostty_render_state_row_get(
                         it,
@@ -1983,48 +2569,105 @@ impl Render {
                             C::RAW,
                             (&mut raw as *mut ffi::Cell).cast(),
                         );
-                        let cell = decode_cell(raw);
-                        let style = cell.has_styling.then(|| {
-                            let mut st = default_style();
-                            ffi::ghostty_render_state_row_cells_get(
-                                c,
-                                C::STYLE,
-                                (&mut st as *mut Style).cast(),
-                            );
-                            st
-                        });
+                        let cell = match last_raw {
+                            Some((prev, decoded)) if prev == raw => decoded,
+                            _ => {
+                                let decoded = decode_cell(raw);
+                                last_raw = Some((raw, decoded));
+                                decoded
+                            }
+                        };
+                        let style = if cell.has_styling {
+                            if cell.style_id != 0 {
+                                if let Some((id, st)) = last_style
+                                    && id == cell.style_id
+                                {
+                                    Some(st)
+                                } else {
+                                    let slot = &mut style_cache
+                                        [(cell.style_id as usize) & (RENDER_STYLE_CACHE_LEN - 1)];
+                                    if slot.epoch == self.style_cache_epoch
+                                        && slot.id == cell.style_id
+                                    {
+                                        last_style = Some((cell.style_id, slot.style));
+                                        Some(slot.style)
+                                    } else {
+                                        let mut st = Style::default();
+                                        ffi::ghostty_render_state_row_cells_get(
+                                            c,
+                                            C::STYLE,
+                                            (&mut st as *mut Style).cast(),
+                                        );
+                                        slot.epoch = self.style_cache_epoch;
+                                        slot.id = cell.style_id;
+                                        slot.style = st;
+                                        last_style = Some((cell.style_id, st));
+                                        Some(st)
+                                    }
+                                }
+                            } else {
+                                let mut st = Style::default();
+                                ffi::ghostty_render_state_row_cells_get(
+                                    c,
+                                    C::STYLE,
+                                    (&mut st as *mut Style).cast(),
+                                );
+                                Some(st)
+                            }
+                        } else {
+                            None
+                        };
                         let graphemes = if cell.tag == TAG_GRAPHEME {
-                            let mut len = 0u32;
-                            ffi::ghostty_render_state_row_cells_get(
-                                c,
-                                C::GRAPHEMES_LEN,
-                                (&mut len as *mut u32).cast(),
-                            );
-                            let mut buf = vec![0u32; len as usize];
+                            let mut stack = [0u32; 16];
                             let mut out = ffi::CodepointBuffer {
-                                ptr: buf.as_mut_ptr(),
-                                cap: buf.len(),
+                                ptr: stack.as_mut_ptr(),
+                                cap: stack.len(),
                                 len: 0,
                             };
-                            ffi::ghostty_render_state_row_cells_get(
+                            let res = ffi::ghostty_render_state_row_cells_get(
                                 c,
                                 C::GRAPHEMES_BUF,
                                 (&mut out as *mut ffi::CodepointBuffer).cast(),
                             );
-                            buf.truncate(out.len.min(buf.len()));
-                            buf.into_iter().filter_map(char::from_u32).collect()
+                            let slice: &[u32] = if res == ffi::Result::OUT_OF_SPACE {
+                                let needed = out.len;
+                                if grapheme_buf.len() < needed {
+                                    grapheme_buf.resize(needed, 0);
+                                }
+                                let mut big_out = ffi::CodepointBuffer {
+                                    ptr: grapheme_buf.as_mut_ptr(),
+                                    cap: grapheme_buf.len(),
+                                    len: 0,
+                                };
+                                let big_res = ffi::ghostty_render_state_row_cells_get(
+                                    c,
+                                    C::GRAPHEMES_BUF,
+                                    (&mut big_out as *mut ffi::CodepointBuffer).cast(),
+                                );
+                                if big_res == ffi::Result::SUCCESS {
+                                    &grapheme_buf[..big_out.len.min(grapheme_buf.len())]
+                                } else {
+                                    &[]
+                                }
+                            } else if res == ffi::Result::SUCCESS {
+                                &stack[..out.len.min(stack.len())]
+                            } else {
+                                &[]
+                            };
+                            slice.iter().copied().filter_map(char::from_u32).collect()
                         } else {
                             Vec::new()
                         };
-                        cells.push(RenderCell {
+                        row_buf.push(RenderCell {
                             raw: cell,
                             style,
                             graphemes,
                         });
                     }
-                    cells
-                });
-                f(y, dirty, wrapped, cells);
+                    f(ctx, y, dirty, wrapped, Some(&mut row_buf));
+                } else {
+                    f(ctx, y, dirty, wrapped, None);
+                }
                 let clean = false;
                 ffi::ghostty_render_state_row_set(
                     it,
@@ -2040,6 +2683,8 @@ impl Render {
                 (&clean as *const ffi::RenderStateDirty::Type).cast(),
             );
         }
+        self.row_buf = row_buf;
+        self.grapheme_buf = grapheme_buf;
     }
 }
 
@@ -2131,11 +2776,51 @@ impl Drop for Render {
 }
 
 pub fn style(r: &GridRef) -> Style {
-    let mut s = default_style();
+    let mut s = Style::default();
     if unsafe { ffi::ghostty_grid_ref_style(r, &mut s) } != ffi::Result::SUCCESS {
-        return default_style();
+        return Style::default();
     }
     s
+}
+
+/// Appends the cell's grapheme cluster directly to `out` without allocating a `Vec<char>`,
+/// matching `gcell` semantics (`base_codepoint == 0` emits `' '` as base).
+/// Returns the base character emitted (before combining marks).
+pub fn push_graphemes(r: &GridRef, base_codepoint: u32, out: &mut String) -> char {
+    let mut buf = [0u32; 16];
+    let mut len = 0usize;
+    let mut res =
+        unsafe { ffi::ghostty_grid_ref_graphemes(r, buf.as_mut_ptr(), buf.len(), &mut len) };
+    let mut big = Vec::new();
+    if res == ffi::Result::OUT_OF_SPACE {
+        big = vec![0u32; len];
+        res = unsafe { ffi::ghostty_grid_ref_graphemes(r, big.as_mut_ptr(), big.len(), &mut len) };
+    }
+    if res != ffi::Result::SUCCESS || len == 0 {
+        let ch = if base_codepoint == 0 {
+            ' '
+        } else {
+            char::from_u32(base_codepoint).unwrap_or(' ')
+        };
+        out.push(ch);
+        return ch;
+    }
+    let cps = if big.is_empty() {
+        &buf[..len]
+    } else {
+        &big[..len]
+    };
+    let mut chars = cps.iter().filter_map(|&cp| char::from_u32(cp));
+    let base = chars
+        .next()
+        .or_else(|| char::from_u32(base_codepoint))
+        .unwrap_or(' ');
+    let ch = if base_codepoint == 0 { ' ' } else { base };
+    out.push(ch);
+    for c in chars {
+        out.push(c);
+    }
+    ch
 }
 
 /// Cells the first grapheme cluster of `cps` takes, as the terminal lays it out, and how many
@@ -2749,5 +3434,294 @@ mod tests {
         let ok_b64 = base64::engine::general_purpose::STANDARD.encode("hello");
         vt.write(format!("\x1b]52;c;{ok_b64}\x07").as_bytes());
         assert_eq!(vt.effects().clipboard, vec!["hello"]);
+    }
+
+    #[test]
+    fn grapheme_clusters_over_16_codepoints_and_tracked_has_value_eviction() {
+        // 1. > 16-codepoint grapheme cluster exercises OUT_OF_SPACE retry in both
+        // Render::for_each_row_with and vt::push_graphemes.
+        let mut vt = Vt::new(20, 4, 100);
+        vt.write(b"\x1b[?2027h");
+        let mut cluster = String::from("e");
+        for _ in 0..20 {
+            cluster.push('\u{0301}');
+        }
+        vt.write(cluster.as_bytes());
+        vt.write(b"X");
+
+        let mut render = Render::new();
+        render.update(&vt);
+        let mut got_graphemes = Vec::new();
+        let mut got_next_cp = 0u32;
+        render.for_each_row_with(
+            &mut (),
+            |_, y, _| y == 0,
+            |_, y, _, _, cells| {
+                if y == 0
+                    && let Some(cells) = cells
+                {
+                    got_graphemes = cells[0].graphemes.clone();
+                    got_next_cp = cells[1].raw.codepoint;
+                }
+            },
+        );
+        let expected_chars: Vec<char> = cluster.chars().collect();
+        assert_eq!(got_graphemes.len(), 21);
+        assert_eq!(got_graphemes, expected_chars);
+        assert_eq!(got_next_cp, 'X' as u32);
+
+        let r0 = vt.screen_ref(0, 0).expect("row 0 col 0 ref");
+        let plain_c = decode_plain_cell(raw_cell(&r0).expect("raw cell"));
+        assert_eq!(plain_c.tag, TAG_GRAPHEME);
+        let mut pushed = String::new();
+        let base = push_graphemes(&r0, plain_c.codepoint, &mut pushed);
+        assert_eq!(base, 'e');
+        assert_eq!(pushed, cluster);
+
+        // 2. Direct-mapped Render style cache handles > 64 distinct truecolor styles on one row
+        // (exercising slot collisions on the 64-entry table).
+        let mut grad = Vt::new(100, 2, 10);
+        let mut line = String::new();
+        for i in 0..90u8 {
+            line.push_str(&format!("\x1b[38;2;{};{};{}mA", i, 255 - i, i.wrapping_mul(3)));
+        }
+        grad.write(line.as_bytes());
+        let mut grad_render = Render::new();
+        grad_render.update(&grad);
+        let mut fgs = Vec::new();
+        grad_render.for_each_row_with(
+            &mut (),
+            |_, y, _| y == 0,
+            |_, y, _, _, cells| {
+                if y == 0
+                    && let Some(cells) = cells
+                {
+                    for cell in &cells[..90] {
+                        let st = cell.style.expect("styled cell");
+                        assert_eq!(u32::from(st.fg_color.tag), ffi::StyleColorTag::RGB);
+                        let rgb = unsafe { st.fg_color.value.rgb };
+                        fgs.push((rgb.r, rgb.g, rgb.b));
+                    }
+                }
+            },
+        );
+        assert_eq!(fgs.len(), 90);
+        for (i, &(r, g, b)) in fgs.iter().enumerate() {
+            let i = i as u8;
+            assert_eq!((r, g, b), (i, 255 - i, i.wrapping_mul(3)));
+        }
+
+        // 3. Tracked::has_value transitions from true to false on scrollback page eviction and ED 3.
+        let mut evict_vt = Vt::new(40, 4, 1);
+        evict_vt.write(b"first-row\r\n");
+        let pin = evict_vt.track(0, 0).expect("track (0,0)");
+        assert!(pin.has_value());
+        assert_eq!(pin.screen_point(), Some((0, 0)));
+
+        // Write enough lines to exceed SCROLLBACK_MAX_LINES (1 + 512) and prune the first page.
+        let mut bulk = String::new();
+        for i in 0..1_200 {
+            bulk.push_str(&format!("line-{i}\r\n"));
+        }
+        evict_vt.write(bulk.as_bytes());
+        assert!(!pin.has_value());
+        assert_eq!(pin.screen_point(), None);
+
+        // Fresh pin on current top of scrollback is invalidated by ED 3 (`\x1b[3J`).
+        let pin2 = evict_vt.track(0, 0).expect("track new (0,0)");
+        assert!(pin2.has_value());
+        evict_vt.write(b"\x1b[3J");
+        assert!(!pin2.has_value());
+        assert_eq!(pin2.screen_point(), None);
+    }
+
+    #[test]
+    fn search_candidate_lines_pads_omitted_trailing_blank_rows() {
+        // Case 1: Active screen with 1 trailing blank row (cursor row after final `\r\n`).
+        let mut vt = Vt::new(40, 20, 200);
+        for i in 0..30 {
+            if i == 5 {
+                vt.write(b"row-05 FIND_ME_TARGET\r\n");
+            } else {
+                vt.write(format!("row-{i:02} filler text\r\n").as_bytes());
+            }
+        }
+        let total = vt.history() + usize::from(vt.rows());
+        let refs = vt
+            .row_refs(0, (total - 1) as u32)
+            .expect("row refs for full screen");
+        let re = regex::Regex::new("FIND_ME_TARGET").unwrap();
+        let candidates = vt
+            .search_candidate_lines(&refs, &re, usize::from(vt.cols()))
+            .expect("trailing blank row must not force cell-scan fallback");
+        assert_eq!(candidates, vec![5]);
+
+        // Space regex also matches the padded trailing blank row.
+        let spaces_re = regex::Regex::new("          ").unwrap();
+        let space_candidates = vt
+            .search_candidate_lines(&refs, &spaces_re, usize::from(vt.cols()))
+            .expect("space regex must succeed with trailing blank row");
+        assert!(
+            space_candidates.contains(&(total - 1)),
+            "trailing blank row must be padded and match spaces: {space_candidates:?}"
+        );
+
+        // Case 2: Many trailing blank rows (35 blank rows at the bottom of a 40-row screen).
+        let mut sparse = Vt::new(40, 40, 200);
+        for i in 0..5 {
+            if i == 2 {
+                sparse.write(b"sparse-02 SPARSE_HIT\r\n");
+            } else {
+                sparse.write(format!("sparse-{i:02}\r\n").as_bytes());
+            }
+        }
+        let sparse_total = sparse.history() + usize::from(sparse.rows());
+        let sparse_refs = sparse
+            .row_refs(0, (sparse_total - 1) as u32)
+            .expect("sparse refs");
+        let sparse_re = regex::Regex::new("SPARSE_HIT").unwrap();
+        let sparse_cands = sparse
+            .search_candidate_lines(&sparse_refs, &sparse_re, usize::from(sparse.cols()))
+            .expect("multiple trailing blank rows must be padded instead of falling back");
+        assert_eq!(sparse_cands, vec![2]);
+        let sparse_spaces = sparse
+            .search_candidate_lines(&sparse_refs, &spaces_re, usize::from(sparse.cols()))
+            .expect("space regex must match padded sparse trailing rows");
+        assert!(sparse_spaces.contains(&(sparse_total - 1)));
+    }
+
+    #[test]
+    fn search_candidate_lines_bounds_vt_output_and_keeps_concealed_del_eligible() {
+        // 1. Long OSC 8 URIs interleaved with unlinked text exceed a small byte budget, so
+        // search_candidate_lines_with_budget returns None and forces exact fallback.
+        let mut linked = Vt::new(80, 10, 200);
+        let uri = format!("https://example.invalid/{}", "a".repeat(256));
+        for row in 0..40 {
+            for col in 0..4 {
+                linked.write(
+                    format!("\x1b]8;;{uri}/{row}/{col}\x07L\x1b]8;;\x07 ").as_bytes(),
+                );
+            }
+            linked.write(b"\r\n");
+        }
+        let linked_total = linked.history() + usize::from(linked.rows());
+        let linked_refs = linked
+            .row_refs(0, (linked_total - 1) as u32)
+            .expect("linked refs");
+        let re_link = regex::Regex::new("L L").unwrap();
+        assert!(
+            linked
+                .search_candidate_lines_with_budget(
+                    &linked_refs,
+                    &re_link,
+                    usize::from(linked.cols()),
+                    4096,
+                )
+                .is_none(),
+            "exceeding the formatter byte budget must return None for exact fallback"
+        );
+        assert!(
+            linked
+                .search_candidate_lines_with_budget(
+                    &linked_refs,
+                    &re_link,
+                    usize::from(linked.cols()),
+                    SEARCH_PREFILTER_MAX_BYTES,
+                )
+                .is_some(),
+            "within budget the same batch must still prefilter"
+        );
+
+        // 2. Concealed DEL (0x7f under SGR 8) on both single-row and wrapped-row paths must keep
+        // the logical line eligible for the query with a space in place of DEL.
+        let mut del_vt = Vt::new(20, 10, 200);
+        for i in 0..40 {
+            if i == 10 {
+                del_vt.write(b"left\x1b[8m\x7f\x1b[28mright\r\n");
+            } else if i == 25 {
+                // Soft-wrapped logical line with SGR 8 DEL on the continuation row.
+                del_vt.write(b"0123456789abcdefghijwrap\x1b[8m\x7f\x1b[28mend\r\n");
+            } else {
+                del_vt.write(format!("row-{i:02} filler\r\n").as_bytes());
+            }
+        }
+        let del_total = del_vt.history() + usize::from(del_vt.rows());
+        let del_refs = del_vt
+            .row_refs(0, (del_total - 1) as u32)
+            .expect("del refs");
+        let re_single = regex::Regex::new("left right").unwrap();
+        let single_cands = del_vt
+            .search_candidate_lines(&del_refs, &re_single, usize::from(del_vt.cols()))
+            .expect("prefilter should succeed on concealed DEL batch");
+        assert!(
+            single_cands.contains(&10),
+            "single row with concealed DEL must remain a candidate: {single_cands:?}"
+        );
+        let re_wrapped = regex::Regex::new("ghijwrap end").unwrap();
+        let wrapped_cands = del_vt
+            .search_candidate_lines(&del_refs, &re_wrapped, usize::from(del_vt.cols()))
+            .expect("prefilter should succeed on wrapped concealed DEL batch");
+        assert!(
+            wrapped_cands.contains(&25),
+            "wrapped logical line with concealed DEL must remain a candidate: {wrapped_cands:?}"
+        );
+    }
+
+    #[test]
+    fn row_refs_matches_screen_ref_uses_active_fast_path_and_reuses_page_probes() {
+        let mut vt = Vt::new(80, 24, 4_000);
+        let mut payload = String::new();
+        for i in 0..3_200 {
+            if i % 37 == 0 {
+                // Mix in styled + combining-mark rows so page capacities vary across pages.
+                payload.push_str(&format!("\x1b[38;2;12;34;56mrow-{i:04} e\u{0301}\x1b[0m\r\n"));
+            } else {
+                payload.push_str(&format!("row-{i:04} plain ascii text\r\n"));
+            }
+        }
+        vt.write(payload.as_bytes());
+
+        let history = vt.history() as u32;
+        let total = history + u32::from(vt.rows());
+        assert!(history > 500);
+
+        // 1. Active-only range uses active_ref exclusively (0 screen_ref calls).
+        reset_test_screen_ref_probes();
+        let active_refs = vt
+            .row_refs(history, total - 1)
+            .expect("active-only row_refs");
+        assert_eq!(test_screen_ref_probes(), (0, None));
+        assert_eq!(active_refs.len(), usize::from(vt.rows()));
+        for (i, r) in active_refs.iter().enumerate() {
+            let expected = vt.active_ref(0, i as u32).expect("active_ref");
+            assert_eq!((r.node, r.x, r.y), (expected.node, expected.x, expected.y));
+        }
+
+        // 2. Full range spanning history + active never calls screen_ref for active rows, matches
+        //    every row's exact GridRef, and uses far fewer probes than naive log2-per-page.
+        reset_test_screen_ref_probes();
+        let all_refs = vt.row_refs(0, total - 1).expect("full row_refs");
+        let (probe_count, max_y) = test_screen_ref_probes();
+        assert_eq!(all_refs.len(), total as usize);
+        assert!(
+            max_y.is_some_and(|y| y < history),
+            "mixed history+active row_refs must not probe active rows via screen_ref (max_y={max_y:?}, history={history})"
+        );
+        let mut pages = 0usize;
+        let mut prev_node = ptr::null_mut();
+        for (y, r) in all_refs.iter().enumerate() {
+            let expected = vt.screen_ref(0, y as u32).expect("screen_ref");
+            assert_eq!((r.node, r.x, r.y), (expected.node, expected.x, expected.y));
+            if (y as u32) < history && r.node != prev_node {
+                pages += 1;
+                prev_node = r.node;
+            }
+        }
+        assert!(pages >= 4, "expected multiple scrollback pages, got {pages}");
+        // First page takes <= 18 probes; subsequent pages reuse pending + predicted boundary.
+        assert!(
+            probe_count <= 20 + pages * 6,
+            "expected compact page-boundary probes across {pages} pages, got {probe_count}"
+        );
     }
 }

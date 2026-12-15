@@ -34,9 +34,16 @@ pub struct TitleScan {
 
 impl TitleScan {
     pub fn only_titles(&mut self, bytes: &[u8]) -> bool {
-        let mut input = std::mem::take(&mut self.pending);
-        input.extend_from_slice(bytes);
-        let mut rest = &input[..];
+        let owned;
+        let input: &[u8] = if self.pending.is_empty() {
+            bytes
+        } else {
+            let mut buf = std::mem::take(&mut self.pending);
+            buf.extend_from_slice(bytes);
+            owned = buf;
+            &owned
+        };
+        let mut rest = input;
         while !rest.is_empty() {
             if title_start(rest) {
                 self.keep(rest);
@@ -48,7 +55,7 @@ impl TitleScan {
             if !matches!(body, [b'0'..=b'2', b';', ..]) {
                 return false;
             }
-            let Some(end) = body.iter().position(|&b| b == 0x07 || b == 0x1b) else {
+            let Some(end) = memchr::memchr2(0x07, 0x1b, body) else {
                 self.keep(rest);
                 return true;
             };
@@ -1779,5 +1786,30 @@ mod tests {
         let mut f_oscesc = StreamFilter::new();
         f_oscesc.feed(b"\x1b]2;title\x1b", &mut Vec::new());
         assert!(f_oscesc.may_receive_kitty_apc(b"_Ga=T"));
+    }
+
+    #[test]
+    fn title_scan_borrowed_fast_path_and_split_chunks() {
+        let mut scan = TitleScan::default();
+        assert!(!scan.only_titles(b""));
+        assert!(!scan.only_titles(b"plain terminal output\r\n"));
+        assert!(scan.only_titles(b"\x1b]0;hello\x07"));
+        assert!(scan.only_titles(b"\x1b]2;world\x1b\\"));
+        assert!(scan.only_titles(b"\x1b]0;a\x07\x1b]1;b\x1b\\"));
+        assert!(!scan.only_titles(b"\x1b]0;a\x07visible"));
+
+        // Split title across multiple chunks (pending populated then drained).
+        assert!(scan.only_titles(b"\x1b"));
+        assert!(scan.only_titles(b"]"));
+        assert!(scan.only_titles(b"2;split-title"));
+        assert!(scan.only_titles(b"\x1b"));
+        assert!(scan.only_titles(b"\\"));
+        // After draining, ordinary text returns false cleanly.
+        assert!(!scan.only_titles(b"normal output"));
+
+        // Aborted pending title followed by non-title clears pending and returns false.
+        assert!(scan.only_titles(b"\x1b]0;partial"));
+        assert!(!scan.only_titles(b"\x07trailing-text"));
+        assert!(scan.only_titles(b"\x1b]0;fresh\x07"));
     }
 }
