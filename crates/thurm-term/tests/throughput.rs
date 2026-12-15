@@ -248,15 +248,26 @@ fn snapshot_styled_200x60() {
     let mut view = ClientView::default();
     let mut toggle = false;
     let mut total_rows = 0usize;
-    let (med, min, max) = measure_runs(15, || {
+    let mut run_20_frames = || {
+        let mut elapsed = Duration::ZERO;
         for _ in 0..20 {
             toggle = !toggle;
             t.advance(if toggle { &frame_a } else { &frame_b });
+            let start = Instant::now();
             let snap = t.snapshot(1, &mut view).expect("snapshot");
+            elapsed += start.elapsed();
             total_rows += snap.frame.lines.len();
             std::hint::black_box(&snap);
         }
-    });
+        elapsed
+    };
+    // One warmup run so lazy init / caches don't skew run 0.
+    let _ = run_20_frames();
+    let mut times: Vec<Duration> = (0..15).map(|_| run_20_frames()).collect();
+    times.sort();
+    let med = times[times.len() / 2];
+    let min = times[0];
+    let max = *times.last().unwrap();
     assert!(total_rows > 0);
     println!(
         "snapshot (200x60 styled, 20 frames): median {:.3} ms ({:.3} ms/frame, range {:.3}..{:.3} ms, 15 runs)",

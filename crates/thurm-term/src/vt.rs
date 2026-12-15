@@ -1320,7 +1320,7 @@ impl Vt {
             rectangle: false,
         };
         let row_count = refs.len();
-        let (sgr8_mask, vt_non_ascii): (Option<Vec<bool>>, Option<Vec<bool>>) = self
+        let (sgr8_mask, vt_non_ascii_counts): (Option<Vec<bool>>, Option<Vec<usize>>) = self
             .try_format_with(
                 ffi::FormatterFormat::VT,
                 false,
@@ -1340,15 +1340,18 @@ impl Vt {
                     if line_count != row_count {
                         return Err(());
                     }
-                    let non_ascii = (!vt_bytes.is_ascii()).then(|| {
+                    let non_ascii_counts = (!vt_bytes.is_ascii()).then(|| {
                         let slice = if has_trailing_terminator {
                             &vt_bytes[..vt_bytes.len() - 1]
                         } else {
                             vt_bytes
                         };
-                        slice.split(|&b| b == b'\n').map(|l| !l.is_ascii()).collect()
+                        slice
+                            .split(|&b| b == b'\n')
+                            .map(|l| l.iter().filter(|&&b| b >= 0x80).count())
+                            .collect()
                     });
-                    Ok((mask, non_ascii))
+                    Ok((mask, non_ascii_counts))
                 },
             )?
             .ok()?;
@@ -1404,10 +1407,16 @@ impl Vt {
                             candidates.push(start_idx);
                             continue;
                         };
-                        let vt_has_non_ascii = vt_non_ascii
+                        let vt_non_ascii = vt_non_ascii_counts
                             .as_ref()
-                            .is_some_and(|na| na.get(start_idx).copied().unwrap_or(false));
-                        if s.is_ascii() && vt_has_non_ascii {
+                            .and_then(|counts| counts.get(start_idx).copied())
+                            .unwrap_or(0);
+                        let plain_non_ascii = if s.is_ascii() {
+                            0
+                        } else {
+                            s.bytes().filter(|&b| b >= 0x80).count()
+                        };
+                        if plain_non_ascii != vt_non_ascii {
                             candidates.push(start_idx);
                         } else if s.is_ascii() {
                             if s.len() < cols {
@@ -1443,10 +1452,16 @@ impl Vt {
                                 uncertain = true;
                                 break;
                             };
-                            let vt_has_non_ascii = vt_non_ascii
+                            let vt_non_ascii = vt_non_ascii_counts
                                 .as_ref()
-                                .is_some_and(|na| na.get(k).copied().unwrap_or(false));
-                            if (s.is_ascii() && vt_has_non_ascii)
+                                .and_then(|counts| counts.get(k).copied())
+                                .unwrap_or(0);
+                            let plain_non_ascii = if s.is_ascii() {
+                                0
+                            } else {
+                                s.bytes().filter(|&b| b >= 0x80).count()
+                            };
+                            if plain_non_ascii != vt_non_ascii
                                 || (k < end_idx && (!s.is_ascii() || s.len() < cols))
                             {
                                 uncertain = true;
@@ -2236,7 +2251,6 @@ impl Render {
         let mut row_buf = std::mem::take(&mut self.row_buf);
         let mut grapheme_buf = std::mem::take(&mut self.grapheme_buf);
         let style_cache = &mut *self.style_cache;
-        let mut style_cache_epoch = self.style_cache_epoch;
         unsafe {
             let mut cols = 0u16;
             ffi::ghostty_render_state_get(
@@ -2254,7 +2268,6 @@ impl Render {
             ) != ffi::Result::SUCCESS
             {
                 self.row_buf = row_buf;
-                self.style_cache_epoch = style_cache_epoch;
                 self.grapheme_buf = grapheme_buf;
                 return;
             }
@@ -2272,12 +2285,12 @@ impl Render {
                     if row_buf.capacity() < cols {
                         row_buf.reserve(cols - row_buf.len());
                     }
-                    style_cache_epoch = style_cache_epoch.wrapping_add(1);
-                    if style_cache_epoch == 0 {
+                    self.style_cache_epoch = self.style_cache_epoch.wrapping_add(1);
+                    if self.style_cache_epoch == 0 {
                         for slot in style_cache.iter_mut() {
                             slot.epoch = 0;
                         }
-                        style_cache_epoch = 1;
+                        self.style_cache_epoch = 1;
                     }
                     let mut last_raw: Option<(ffi::Cell, RawCell)> = None;
                     let mut last_style: Option<(u16, Style)> = None;
@@ -2311,7 +2324,9 @@ impl Render {
                                 } else {
                                     let slot = &mut style_cache
                                         [(cell.style_id as usize) & (RENDER_STYLE_CACHE_LEN - 1)];
-                                    if slot.epoch == style_cache_epoch && slot.id == cell.style_id {
+                                    if slot.epoch == self.style_cache_epoch
+                                        && slot.id == cell.style_id
+                                    {
                                         last_style = Some((cell.style_id, slot.style));
                                         Some(slot.style)
                                     } else {
@@ -2321,7 +2336,7 @@ impl Render {
                                             C::STYLE,
                                             (&mut st as *mut Style).cast(),
                                         );
-                                        slot.epoch = style_cache_epoch;
+                                        slot.epoch = self.style_cache_epoch;
                                         slot.id = cell.style_id;
                                         slot.style = st;
                                         last_style = Some((cell.style_id, st));
@@ -2407,7 +2422,6 @@ impl Render {
             );
         }
         self.row_buf = row_buf;
-        self.style_cache_epoch = style_cache_epoch;
         self.grapheme_buf = grapheme_buf;
     }
 }

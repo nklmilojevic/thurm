@@ -5106,6 +5106,27 @@ fn scrollback_scans_strictly_blank_sgr8_concealed_text() {
 
     assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Backward));
     assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Forward));
+    // Query matching both a styled page-0 row and the concealed page-1 secret ensures
+    // for_each_match visits page 0 first (populating its style cache) and still blanks page 1
+    // instead of reusing page 0's colliding style_id.
+    for dir in [SearchDirection::Backward, SearchDirection::Forward] {
+        assert!(mp.search(Some("page0-visible-line-0000|PAGE1_SECRET_VALUE"), dir));
+        let focused = mp
+            .search
+            .as_ref()
+            .and_then(|s| s.focused)
+            .expect("focused match on page 0");
+        let focused_abs_y =
+            usize::try_from(focused.0.line + mp.vt.history() as i32).expect("focused abs row");
+        assert_ne!(focused_abs_y, p1_y);
+        assert_eq!(
+            mp.vt
+                .screen_ref(0, focused_abs_y as u32)
+                .expect("focused row ref")
+                .node,
+            page0_node
+        );
+    }
     assert!(mp.search(Some("PAGE1_VISIBLE"), SearchDirection::Backward));
 
     mp.enter_copy_mode();
@@ -5140,65 +5161,95 @@ fn scrollback_scans_strictly_blank_sgr8_concealed_text() {
 #[test]
 fn blocks_generation_bumps_on_full_scrollback_prune_clear_screen_and_viewport_scroll() {
     // 1. Full-scrollback page prune invalidates scrollback_top_pin and bumps blocks_generation
-    // even when surviving active-screen blocks are not evicted.
-    let mut t = Terminal::new(
-        PaneSize {
-            cols: 200,
-            rows: 4,
-            cell_width: 8,
-            cell_height: 16,
-        },
-        EngineConfig {
-            scrollback: 1,
-            ..Default::default()
-        },
-    );
-    // Advance onto a second Ghostty page so `keep_id` lives on page 1+ while `scrollback_top_pin`
-    // pins page 0. When page 0 is pruned, `keep_id` survives while shifting up.
-    let page0_node = t.vt.screen_ref(0, 0).expect("page 0 ref").node;
-    for i in 0..500 {
-        let cur_y = t.vt.history() + t.vt.cursor().1 as usize;
-        if t.vt
-            .screen_ref(0, cur_y as u32)
-            .is_some_and(|r| r.node != page0_node)
-        {
+    // even when a single advance() writes `page0_rows` lines so `vt.history()` is unchanged while
+    // surviving active-screen blocks shift up.
+    let make_prune_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 200,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let walk_to_page1 = |term: &mut Terminal| -> usize {
+        let page0_node = term.vt.screen_ref(0, 0).expect("page 0 ref").node;
+        for i in 0..500 {
+            let cur_y = term.vt.history() + term.vt.cursor().1 as usize;
+            if term
+                .vt
+                .screen_ref(0, cur_y as u32)
+                .is_some_and(|r| r.node != page0_node)
+            {
+                return cur_y;
+            }
+            term.advance(format!("warm-{i}\r\n").as_bytes());
+        }
+        panic!("expected output to spill onto a second Ghostty page");
+    };
+    let keep_block_seq = b"\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07";
+
+    // Probe an identical terminal line-by-line to find the exact step right before page 0 prunes.
+    let mut probe = make_prune_term();
+    let page0_rows = walk_to_page1(&mut probe);
+    probe.advance(keep_block_seq);
+    let mut steps_before_prune = None;
+    for i in 0..1_200 {
+        let prev_hist = probe.vt.history();
+        probe.advance(format!("tick-{i}\r\n").as_bytes());
+        if probe.vt.history() <= prev_hist {
+            steps_before_prune = Some(i);
             break;
         }
-        t.advance(format!("warm-{i}\r\n").as_bytes());
     }
-    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+    let steps_before_prune =
+        steps_before_prune.expect("expected probe to trigger page 0 scrollback prune");
+
+    let mut t = make_prune_term();
+    assert_eq!(walk_to_page1(&mut t), page0_rows);
+    t.advance(keep_block_seq);
     let keep_id = t.command_blocks()[0].id;
     assert!(t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value));
 
-    // Write enough lines to force page 0 to prune while keeping `keep_id` alive, and verify
-    // `blocks_generation` bumps on the exact write where `scrollback_top_pin` is lost.
-    let mut observed_prune_bump = false;
-    for i in 0..1_200 {
-        let prev_hist = t.vt.history();
-        let prev_gen = t.blocks_generation();
-        let prev_blocks = t.command_blocks();
+    for i in 0..steps_before_prune {
         t.advance(format!("tick-{i}\r\n").as_bytes());
-        let now_hist = t.vt.history();
-        let now_blocks = t.command_blocks();
-        if now_hist <= prev_hist && now_blocks.iter().any(|b| b.id == keep_id) {
-            assert!(
-                t.blocks_generation() > prev_gen,
-                "page prune with surviving blocks must bump blocks_generation even when history <= prev_hist"
-            );
-            assert_ne!(
-                prev_blocks[0].prompt_abs_row, now_blocks[0].prompt_abs_row,
-                "surviving block prompt_abs_row shifted on prune"
-            );
-            observed_prune_bump = true;
-            break;
-        }
-        if !now_blocks.iter().any(|b| b.id == keep_id) {
-            break;
-        }
     }
     assert!(
-        observed_prune_bump,
-        "expected to observe a scrollback page prune while block remained alive"
+        t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value),
+        "scrollback_top_pin should still be live right before the prune step"
+    );
+
+    let prev_hist = t.vt.history();
+    let prev_gen = t.blocks_generation();
+    let prev_blocks = t.command_blocks();
+    let mut batch = String::new();
+    for i in 0..page0_rows {
+        batch.push_str(&format!("batch-{i}\r\n"));
+    }
+    t.advance(batch.as_bytes());
+
+    let now_blocks = t.command_blocks();
+    assert_eq!(
+        t.vt.history(),
+        prev_hist,
+        "writing page0_rows lines across page 0 prune must yield zero net vt.history() change"
+    );
+    assert!(
+        now_blocks.iter().any(|b| b.id == keep_id),
+        "surviving block on page 1 must remain alive after page 0 prunes"
+    );
+    assert_ne!(
+        now_blocks[0].prompt_abs_row, prev_blocks[0].prompt_abs_row,
+        "surviving block prompt_abs_row must shift on prune"
+    );
+    assert!(
+        t.blocks_generation() > prev_gen,
+        "page prune with zero net history change and surviving blocks must bump blocks_generation"
     );
 
     // 2. clear_screen() with top > 0 and history == 0 shifts active blocks up to row 0 and
@@ -5395,8 +5446,11 @@ fn scrollback_search_finds_soft_wrapped_non_ascii_ech_and_space_combining_marks(
     t2.advance(b"\x1b[?2027h");
     for i in 0..40 {
         if i == 15 {
-            // Trailing space + combining acute accent (U+0301).
+            // Trailing space + combining acute accent (U+0301) after ASCII prefix.
             t2.advance("prefix \u{0301}\r\n".as_bytes());
+        } else if i == 25 {
+            // Trailing space + combining acute accent (U+0301) after non-ASCII prefix.
+            t2.advance("café \u{0301}\r\n".as_bytes());
         } else {
             t2.advance(format!("row-{i:02} ordinary ascii\r\n").as_bytes());
         }
@@ -5416,11 +5470,111 @@ fn scrollback_search_finds_soft_wrapped_non_ascii_ech_and_space_combining_marks(
         "row 15 with space + combining mark must be a candidate: {cands2:?}"
     );
     assert!(
+        cands2.contains(&25),
+        "row 25 with non-ASCII prefix + space + combining mark must be a candidate: {cands2:?}"
+    );
+    let re_cafe = regex::Regex::new("café \u{0301}").unwrap();
+    let cands_cafe = t2
+        .vt
+        .search_candidate_lines(&refs2, &re_cafe)
+        .expect("formatter prefilter must stay active for non-ASCII prefix combining-mark test");
+    assert!(
+        cands_cafe.contains(&25),
+        "row 25 must be a candidate for non-ASCII prefix query: {cands_cafe:?}"
+    );
+    assert!(
         t2.search(Some(" \u{0301}"), SearchDirection::Backward),
         "search must find combining mark attached to space-base cell on >= 32-row scrollback"
     );
     assert!(
         t2.search(Some(" \u{0301}"), SearchDirection::Forward),
         "forward search must also find space + combining mark"
+    );
+    assert!(
+        t2.search(Some("café \u{0301}"), SearchDirection::Backward),
+        "backward search must find non-ASCII prefix + space + combining mark"
+    );
+    assert!(
+        t2.search(Some("café \u{0301}"), SearchDirection::Forward),
+        "forward search must find non-ASCII prefix + space + combining mark"
+    );
+}
+
+#[test]
+fn blocks_generation_bumps_on_scroll_and_ed3_in_single_advance_with_zero_net_history_change() {
+    let mut t = term(40, 6);
+    t.advance(
+        b"above0\r\nabove1\r\n\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+    );
+    assert_eq!(t.vt.history(), 0);
+    let prev_blocks = t.command_blocks();
+    assert_eq!(prev_blocks.len(), 1);
+    assert_eq!(prev_blocks[0].prompt_abs_row, 2);
+    let prev_hist = t.vt.history();
+    let prev_gen = t.blocks_generation();
+
+    // Scroll 2 rows into scrollback and immediately erase scrollback in one advance():
+    // net vt.history() stays 0 while the surviving active-screen block shifts up to row 0.
+    t.advance(b"\x1b[2S\x1b[3J");
+
+    let now_blocks = t.command_blocks();
+    assert_eq!(t.vt.history(), prev_hist);
+    assert_eq!(now_blocks.len(), 1);
+    assert_eq!(now_blocks[0].id, prev_blocks[0].id);
+    assert_eq!(now_blocks[0].prompt_abs_row, 0);
+    assert_ne!(now_blocks[0].prompt_abs_row, prev_blocks[0].prompt_abs_row);
+    assert!(
+        t.blocks_generation() > prev_gen,
+        "combined scroll + ED3 with zero net history change must bump blocks_generation"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn discard_scrollback_in_copy_mode_with_folded_block_bumps_fold_and_blocks_generations() {
+    let mut t = term(40, 10);
+    run_shell_cmd(&mut t, "foldme", "out1\r\nout2\r\nout3\r\nout4\r\n", 0, 5);
+    assert_eq!(t.vt.history(), 0);
+    let block_id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(block_id), Some(true));
+    assert!(t.fold_projection_active());
+
+    let mut view = ClientView::default();
+    let _ = t.snapshot(1, &mut view).expect("folded snapshot");
+
+    t.enter_copy_mode();
+    assert!(t.copy_mode_snapshot().is_some());
+    assert!(!t.fold_projection_active());
+    let _ = t.snapshot(1, &mut view).expect("copy-mode snapshot");
+
+    let prev_fold_gen = t.fold_generation;
+    let prev_blocks_gen = t.blocks_generation();
+
+    t.discard_scrollback();
+
+    assert!(t.copy_mode_snapshot().is_none());
+    assert!(t.fold_projection_active());
+    assert!(
+        t.fold_generation > prev_fold_gen,
+        "discard_scrollback exiting copy mode with a folded block must bump fold_generation"
+    );
+    assert!(
+        t.blocks_generation() > prev_blocks_gen,
+        "discard_scrollback exiting copy mode with a folded block must bump blocks_generation"
+    );
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].folded);
+    let after = t.snapshot(1, &mut view).expect("post-discard snapshot");
+    let after_text: String = after
+        .frame
+        .lines
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !after_text.contains("out2"),
+        "post-discard folded frame must hide folded output lines: {after_text:?}"
     );
 }

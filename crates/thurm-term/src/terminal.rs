@@ -1262,6 +1262,9 @@ impl Terminal {
             self.scrollback_cleared = true;
             self.scrollback_join_intact = false;
             self.scrollback_top_pin = None;
+            if !self.blocks.is_empty() {
+                self.bump_blocks_generation();
+            }
         }
         if self.filter.take_broke_scroll_boundary() && (!was_alt || !self.is_alt_screen()) {
             self.scrollback_join_intact = false;
@@ -2871,7 +2874,7 @@ impl Terminal {
         let Some(r0) = self.row_ref(line) else {
             return (String::new(), false);
         };
-        let mut styles = Vec::new();
+        let mut styles = PageStyleCache::new();
         self.extract_row_plain_at(&r0, start_col, &mut styles)
     }
 
@@ -2879,8 +2882,9 @@ impl Terminal {
         &self,
         r0: &GridRef,
         start_col: usize,
-        styles: &mut Vec<(u16, PlainStyleInfo)>,
+        styles: &mut PageStyleCache<PlainStyleInfo>,
     ) -> (String, bool) {
+        styles.reset_if_page_changed(r0.node);
         let wrapped = vt::row_wrapped(r0);
         let mut text = String::new();
         let mut first_hidden_start: Option<usize> = None;
@@ -2903,19 +2907,9 @@ impl Terminal {
                 continue;
             }
             let style_info = if c.has_styling {
-                match styles.iter().find(|(id, _)| *id == c.style_id) {
-                    Some(&(_, info)) => info,
-                    None => {
-                        let info = PlainStyleInfo::from_style(&vt::style(&r));
-                        styles.push((c.style_id, info));
-                        info
-                    }
-                }
+                styles.get_or_insert_with(c.style_id, || PlainStyleInfo::from_style(&vt::style(&r)))
             } else {
-                PlainStyleInfo {
-                    hidden: false,
-                    keeps_trailing_space: false,
-                }
+                PlainStyleInfo::default()
             };
             let keeps_trailing = style_info.keeps_trailing_space
                 || c.tag == vt::TAG_BG_PALETTE
@@ -2969,8 +2963,7 @@ impl Terminal {
             max_bytes.min(MAX_BLOCK_EXTRACT_BYTES)
         };
         let batch_refs = self.line_refs(start_line, end_line);
-        let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
-        let mut prev_node = None;
+        let mut plain_styles = PageStyleCache::new();
         let mut out = String::new();
         let mut pending_newline = false;
         for (idx, line) in (start_line..=end_line).enumerate() {
@@ -2985,13 +2978,7 @@ impl Terminal {
                 .copied()
                 .or_else(|| self.row_ref(line));
             let (row_text, wrapped) = match r0 {
-                Some(r0) => {
-                    if prev_node != Some(r0.node) {
-                        plain_styles.clear();
-                        prev_node = Some(r0.node);
-                    }
-                    self.extract_row_plain_at(&r0, col0, &mut plain_styles)
-                }
+                Some(r0) => self.extract_row_plain_at(&r0, col0, &mut plain_styles),
                 None => (String::new(), false),
             };
             if pending_newline {
@@ -3054,8 +3041,7 @@ impl Terminal {
                     (end_line + 1 - MAX_FAILURE_CONTEXT_LINES as i32).max(start_line);
                 let line_truncated = scan_start > start_line;
                 let batch_refs = self.line_refs(scan_start, end_line);
-                let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
-                let mut prev_node = None;
+                let mut plain_styles = PageStyleCache::new();
                 let mut raw_tail = String::new();
                 let mut pending_newline = false;
                 for (idx, line) in (scan_start..=end_line).enumerate() {
@@ -3070,13 +3056,7 @@ impl Terminal {
                         .copied()
                         .or_else(|| self.row_ref(line));
                     let (row_text, wrapped) = match r0 {
-                        Some(r0) => {
-                            if prev_node != Some(r0.node) {
-                                plain_styles.clear();
-                                prev_node = Some(r0.node);
-                            }
-                            self.extract_row_plain_at(&r0, col0, &mut plain_styles)
-                        }
+                        Some(r0) => self.extract_row_plain_at(&r0, col0, &mut plain_styles),
                         None => (String::new(), false),
                     };
                     let clean_row = sanitize_failure_text(&row_text);
@@ -4987,8 +4967,7 @@ impl Terminal {
         let mut out = Vec::with_capacity(count);
         let batch_refs = self.line_refs(top, bottom);
         if !ansi {
-            let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
-            let mut prev_node = None;
+            let mut plain_styles = PageStyleCache::new();
             for (idx, line) in (top..=bottom).enumerate() {
                 let r0 = batch_refs
                     .as_ref()
@@ -4996,13 +4975,7 @@ impl Terminal {
                     .copied()
                     .or_else(|| self.row_ref(line));
                 let pair = match r0 {
-                    Some(r0) => {
-                        if prev_node != Some(r0.node) {
-                            plain_styles.clear();
-                            prev_node = Some(r0.node);
-                        }
-                        self.extract_row_plain_at(&r0, 0, &mut plain_styles)
-                    }
+                    Some(r0) => self.extract_row_plain_at(&r0, 0, &mut plain_styles),
                     None => (String::new(), false),
                 };
                 out.push(pair);
@@ -5193,6 +5166,7 @@ impl Terminal {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn discard_scrollback(&mut self) {
         let saved_last_output = self.last_output;
+        let had_copy = self.copy_mode.is_some();
         let alt = self.is_alt_screen();
         if alt {
             self.vt.write(b"\x1b[?47l");
@@ -5211,8 +5185,15 @@ impl Terminal {
             let proj_hist = self.fold_projection().projected_history(self.rows);
             self.folded_display_offset =
                 Some(self.folded_display_offset.unwrap_or(0).min(proj_hist));
-        } else {
-            self.folded_display_offset = None;
+            if had_copy {
+                self.fold_generation = self.fold_generation.wrapping_add(1);
+                self.bump_blocks_generation();
+            }
+        } else if self.folded_display_offset.take().is_some() || had_copy {
+            self.fold_generation = self.fold_generation.wrapping_add(1);
+            if !self.blocks.is_empty() {
+                self.bump_blocks_generation();
+            }
         }
         self.frame_rows.clear();
         self.folded_cache_key = None;
@@ -5858,7 +5839,7 @@ impl CopyGrid for Terminal {
             out.wrapped = false;
             return;
         };
-        let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
+        let mut hidden_styles = PageStyleCache::new();
         self.fill_copy_row_at(&r0, out, &mut hidden_styles);
     }
 
@@ -5874,8 +5855,7 @@ impl CopyGrid for Terminal {
             cells: Vec::with_capacity(self.cols),
             wrapped: false,
         };
-        let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
-        let mut prev_node = None;
+        let mut hidden_styles = PageStyleCache::new();
         for abs_row in 0..total {
             let r0 = batch_refs
                 .as_ref()
@@ -5883,13 +5863,7 @@ impl CopyGrid for Terminal {
                 .copied()
                 .or_else(|| u32::try_from(abs_row).ok().and_then(|y| self.vt.screen_ref(0, y)));
             match r0 {
-                Some(r0) => {
-                    if prev_node != Some(r0.node) {
-                        hidden_styles.clear();
-                        prev_node = Some(r0.node);
-                    }
-                    self.fill_copy_row_at(&r0, &mut row, &mut hidden_styles);
-                }
+                Some(r0) => self.fill_copy_row_at(&r0, &mut row, &mut hidden_styles),
                 None => {
                     row.cells.clear();
                     row.cells.resize_with(self.cols, CopyCell::blank);
@@ -5908,8 +5882,9 @@ impl Terminal {
         &self,
         r0: &GridRef,
         out: &mut CopyRow,
-        hidden_styles: &mut Vec<(u16, bool)>,
+        hidden_styles: &mut PageStyleCache<bool>,
     ) {
+        hidden_styles.reset_if_page_changed(r0.node);
         out.cells.clear();
         out.cells.reserve(self.cols);
         let mut last_raw = None;
@@ -5927,14 +5902,9 @@ impl Terminal {
                 None => vt::PlainCell::default(),
             };
             let hidden = if c.has_styling {
-                match hidden_styles.iter().find(|(id, _)| *id == c.style_id) {
-                    Some((_, h)) => *h,
-                    None => {
-                        let h = vt::style(&r).flags & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE != 0;
-                        hidden_styles.push((c.style_id, h));
-                        h
-                    }
-                }
+                hidden_styles.get_or_insert_with(c.style_id, || {
+                    vt::style(&r).flags & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE != 0
+                })
             } else {
                 false
             };
@@ -5985,7 +5955,65 @@ impl Terminal {
     }
 }
 
-#[derive(Clone, Copy)]
+const PAGE_STYLE_CACHE_LEN: usize = 64;
+
+/// Stack-allocated direct-mapped per-page style cache (`style_id` is local to each Ghostty page).
+struct PageStyleCache<T: Copy + Default> {
+    page: Option<*mut std::ffi::c_void>,
+    epoch: u32,
+    last: Option<(u16, T)>,
+    slots: [(u32, u16, T); PAGE_STYLE_CACHE_LEN],
+}
+
+impl<T: Copy + Default> PageStyleCache<T> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            page: None,
+            epoch: 1,
+            last: None,
+            slots: [(0, 0, T::default()); PAGE_STYLE_CACHE_LEN],
+        }
+    }
+
+    #[inline]
+    fn reset_if_page_changed(&mut self, node: *mut std::ffi::c_void) {
+        if self.page != Some(node) {
+            self.page = Some(node);
+            self.last = None;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                for slot in &mut self.slots {
+                    slot.0 = 0;
+                }
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_with(&mut self, style_id: u16, fetch: impl FnOnce() -> T) -> T {
+        if style_id == 0 {
+            return fetch();
+        }
+        if let Some((id, val)) = self.last
+            && id == style_id
+        {
+            return val;
+        }
+        let slot = &mut self.slots[(style_id as usize) & (PAGE_STYLE_CACHE_LEN - 1)];
+        if slot.0 == self.epoch && slot.1 == style_id {
+            self.last = Some((style_id, slot.2));
+            return slot.2;
+        }
+        let val = fetch();
+        *slot = (self.epoch, style_id, val);
+        self.last = Some((style_id, val));
+        val
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct PlainStyleInfo {
     hidden: bool,
     keeps_trailing_space: bool,
@@ -6080,8 +6108,7 @@ fn for_each_match(
     let batch_refs = t.line_refs(base_line, end);
     let mut text = String::new();
     let mut at: Vec<(usize, Point)> = Vec::new();
-    let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
-    let mut prev_node = None;
+    let mut hidden_styles = PageStyleCache::new();
     let mut last_raw = None;
 
     let mut scan_logical_line = |mut cur_line: i32| -> (i32, bool) {
@@ -6098,10 +6125,7 @@ fn for_each_match(
                 .copied()
                 .or_else(|| t.row_ref(cur_line));
             let wrapped = if let Some(r0) = r0 {
-                if prev_node != Some(r0.node) {
-                    hidden_styles.clear();
-                    prev_node = Some(r0.node);
-                }
+                hidden_styles.reset_if_page_changed(r0.node);
                 for col in 0..t.cols {
                     let r = GridRef { x: col as u16, ..r0 };
                     let c = match vt::raw_cell(&r) {
@@ -6120,16 +6144,9 @@ fn for_each_match(
                     }
                     at.push((text.len(), Point::new(cur_line, col)));
                     let hidden = if c.has_styling {
-                        match hidden_styles.iter().find(|(id, _)| *id == c.style_id) {
-                            Some(&(_, h)) => h,
-                            None => {
-                                let h = vt::style(&r).flags
-                                    & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE
-                                    != 0;
-                                hidden_styles.push((c.style_id, h));
-                                h
-                            }
-                        }
+                        hidden_styles.get_or_insert_with(c.style_id, || {
+                            vt::style(&r).flags & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE != 0
+                        })
                     } else {
                         false
                     };
