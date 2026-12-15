@@ -60,13 +60,14 @@ final class FontShaperFastPathTests: XCTestCase {
         return cells
     }
 
+    @discardableResult
     private func assertFastMatchesCoreText(
         shaper: FontShaper,
         cells: [thurm_cell],
         clusters: [Int: String] = [:],
         file: StaticString = #filePath,
         line: UInt = #line
-    ) {
+    ) -> [ShapedGlyph] {
         shaper.purgeCaches()
         shaper.bypassASCIIFastPathForTesting = false
         let fast = cells.withUnsafeBufferPointer { shaper.shapeRow($0, clusters: clusters) }
@@ -77,6 +78,7 @@ final class FontShaperFastPathTests: XCTestCase {
         shaper.bypassASCIIFastPathForTesting = false
 
         XCTAssertEqual(fast, coreText, file: file, line: line)
+        return fast
     }
 
     func testASCIIFastPathMatchesCoreTextAcrossMenloAndJetBrainsMono() throws {
@@ -142,6 +144,21 @@ final class FontShaperFastPathTests: XCTestCase {
                 cells: makeCells("secret─│box", extraFlagsForCol: { $0 < 6 ? CellFlag.hidden : 0 })
             )
         }
+
+        // Targeted ligature-context check on JetBrains Mono: disabling only calt/liga/dlig leaves
+        // clig active so ligature-context rows must bypass the fast path, while also disabling clig
+        // allows the row fast path to hit.
+        let ligRow = makeCells("a -> b != c")
+        let partialDisable = try makeShaper(family: "JetBrains Mono", features: ["-calt", "-liga", "-dlig"])
+        partialDisable.resetFastPathCountersForTesting()
+        assertFastMatchesCoreText(shaper: partialDisable, cells: ligRow)
+        XCTAssertEqual(partialDisable.asciiRowFastPathHitsForTesting, 0)
+        XCTAssertEqual(partialDisable.asciiRunFastPathHitsForTesting, 0)
+
+        let fullDisable = try makeShaper(family: "JetBrains Mono", features: ["-calt", "-liga", "-dlig", "-clig"])
+        fullDisable.resetFastPathCountersForTesting()
+        assertFastMatchesCoreText(shaper: fullDisable, cells: ligRow)
+        XCTAssertGreaterThan(fullDisable.asciiRowFastPathHitsForTesting, 0)
     }
 
     func testASCIIFastPathBypassesNonAllowlistedOpenTypeFeatures() throws {
@@ -176,7 +193,8 @@ final class FontShaperFastPathTests: XCTestCase {
         shaper.resetFastPathCountersForTesting()
 
         // Combining cluster on col 5 with distinct styles on prefix (regular), cluster run (bold,
-        // including ASCII prefix before non-ASCII/cluster so startCount > 0 rollback executes), and suffix (italic).
+        // skipped by `hasCluster` before `tryShapeASCIIRun`; `startCount > 0` rollback is exercised
+        // by the wide and icon cases below), and suffix (italic).
         let clusterCells = makeCells("cafe e test", styleForCol: { col in
             if col < 4 { return 0 }
             if col < 7 { return CellFlag.bold }
@@ -184,6 +202,26 @@ final class FontShaperFastPathTests: XCTestCase {
         })
         assertFastMatchesCoreText(shaper: shaper, cells: clusterCells, clusters: [5: "e\u{0301}"])
         XCTAssertGreaterThan(shaper.asciiRunFastPathHitsForTesting, 0)
+
+        // Pure-ASCII multi-scalar cluster (`clusters: [5: "ae"]`) in a distinct style run must match
+        // CoreText and record zero `asciiRunFastPathHitsForTesting` increment on the cluster run
+        // (only the regular prefix and italic suffix runs hit the ASCII run fast path).
+        let beforeASCIIClusterHits = shaper.asciiRunFastPathHitsForTesting
+        let asciiClusterCells = makeCells("pre  a  end", styleForCol: { col in
+            if col < 4 { return 0 }
+            if col < 7 { return CellFlag.bold }
+            return CellFlag.italic
+        })
+        assertFastMatchesCoreText(shaper: shaper, cells: asciiClusterCells, clusters: [5: "ae"])
+        XCTAssertEqual(shaper.asciiRunFastPathHitsForTesting - beforeASCIIClusterHits, 2)
+
+        // Single-run row containing only pure-ASCII text + pure-ASCII multi-scalar cluster at col 5
+        // must record zero fast-path hits.
+        let beforeSingleRunClusterHits = shaper.asciiRunFastPathHitsForTesting
+        let beforeSingleRunRowHits = shaper.asciiRowFastPathHitsForTesting
+        assertFastMatchesCoreText(shaper: shaper, cells: makeCells("helloa world"), clusters: [5: "ae"])
+        XCTAssertEqual(shaper.asciiRunFastPathHitsForTesting, beforeSingleRunClusterHits)
+        XCTAssertEqual(shaper.asciiRowFastPathHitsForTesting, beforeSingleRunRowHits)
 
         // Wide cell + wideSpacer alongside distinct-style ASCII runs, including a bold run that starts
         // with ASCII ("ok") and then hits a wide CJK glyph so tryShapeASCIIRun rolls back from startCount > 0.
@@ -210,8 +248,14 @@ final class FontShaperFastPathTests: XCTestCase {
         })
         iconCells[6].ch = 0xF015 // Nerd Font home icon followed by space (span 2)
         iconCells[10].ch = 0xF015 // Nerd Font home icon followed by text (span 1)
-        assertFastMatchesCoreText(shaper: shaper, cells: iconCells)
+        let iconGlyphs = assertFastMatchesCoreText(shaper: shaper, cells: iconCells)
         XCTAssertGreaterThan(shaper.asciiRunFastPathHitsForTesting, beforeIconHits)
+        let iconAt6 = iconGlyphs.filter { $0.col == 6 }
+        XCTAssertEqual(iconAt6.count, 1)
+        XCTAssertEqual(iconAt6.first?.span, 2)
+        let iconAt10 = iconGlyphs.filter { $0.col == 10 }
+        XCTAssertEqual(iconAt10.count, 1)
+        XCTAssertEqual(iconAt10.first?.span, 1)
     }
 
     func testFontIdCacheReturnsConsistentIdsForStyleFonts() throws {

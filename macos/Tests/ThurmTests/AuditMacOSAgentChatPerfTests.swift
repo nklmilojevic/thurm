@@ -1099,6 +1099,11 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
 
     func testIncrementalApplyDeltaMatchesFullRebuildAcrossStreamingLifecycle() throws {
         let stream = PaneAgentStream(maxItems: 14)
+        var objectWillChangeCount = 0
+        let cancellable = stream.objectWillChange.sink { _ in
+            objectWillChangeCount += 1
+        }
+        defer { cancellable.cancel() }
 
         func assertParity(context: String, file: StaticString = #filePath, line: UInt = #line) {
             let expectedTimeline = AgentTimelineEntry.build(from: stream.items)
@@ -1177,6 +1182,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         let cache = AgentTurnSummaryCache()
         var prevRev = rev0
         for (stepIdx, (label, batch)) in deltaSteps.enumerated() {
+            let changesBefore = objectWillChangeCount
             let delta = AgentStreamDelta(
                 pane: 1,
                 supported: true,
@@ -1188,6 +1194,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 totalItems: batch.map(\.seq).max() ?? 0
             )
             stream.applyDelta(delta)
+            XCTAssertGreaterThan(objectWillChangeCount, changesBefore, "objectWillChange must fire at \(label)")
             XCTAssertGreaterThan(stream.displayItemsRevision, prevRev, "displayItemsRevision must advance at \(label)")
             prevRev = stream.displayItemsRevision
             if stepIdx < 5 {
@@ -1214,6 +1221,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         // Post-trim incremental delta (with raised backfill ceiling) must advance displayItemsRevision
         // without bumping displayItemsRebuildGeneration.
         stream.retainHistoryCeilingDuringBackfill = true
+        let changesBeforePostTrim = objectWillChangeCount
         stream.applyDelta(AgentStreamDelta(
             pane: 1,
             supported: true,
@@ -1227,6 +1235,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             hasMore: true,
             totalItems: 18
         ))
+        XCTAssertGreaterThan(objectWillChangeCount, changesBeforePostTrim)
         XCTAssertGreaterThan(stream.displayItemsRevision, prevRev)
         XCTAssertEqual(stream.displayItemsRebuildGeneration, initialRebuildGen + 1)
         assertParity(context: "post-trim incremental")
@@ -1235,6 +1244,69 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo"),
             "turnSummaries cache mismatch at post-trim incremental"
         )
+
+        // Duplicate no-op delta with unchanged metadata must emit 0 objectWillChange notifications.
+        let changesBeforeDup = objectWillChangeCount
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            reset: false,
+            items: [
+                AgentItem(seq: 18, timestampMs: 3_200, kind: .assistant(text: "Duplicate ignored")),
+            ],
+            hasMore: true,
+            totalItems: 18
+        ))
+        XCTAssertEqual(objectWillChangeCount, changesBeforeDup, "duplicate no-op delta must not emit objectWillChange")
+
+        // Prepending older history with unchanged hasMore/totalItems/isLoading/isLoadingOlder
+        // must still emit objectWillChange via explicit send().
+        XCTAssertTrue(stream.hasMore)
+        XCTAssertEqual(stream.totalItems, 18)
+        XCTAssertFalse(stream.isLoading)
+        XCTAssertFalse(stream.isLoadingOlder)
+        let changesBeforePrepend = objectWillChangeCount
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s1",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Start"), attachments: [attach1]),
+                    AgentItem(seq: 2, timestampMs: 1_050, kind: .toolCall(callId: "c1", name: "Bash", summary: "run", detail: nil, isDiff: false)),
+                ],
+                hasMore: true,
+                totalItems: 18
+            ),
+            prepend: true
+        )
+        XCTAssertTrue(stream.hasMore)
+        XCTAssertEqual(stream.totalItems, 18)
+        XCTAssertFalse(stream.isLoading)
+        XCTAssertFalse(stream.isLoadingOlder)
+        XCTAssertGreaterThan(objectWillChangeCount, changesBeforePrepend, "prepend snapshot must emit objectWillChange")
+        assertParity(context: "prepend snapshot")
+
+        // delta.reset: true with unchanged metadata must emit objectWillChange and rebuild cleanly.
+        let changesBeforeReset = objectWillChangeCount
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            reset: true,
+            items: [
+                AgentItem(seq: 1, timestampMs: 4_000, kind: .user(text: "Fresh session")),
+                AgentItem(seq: 2, timestampMs: 4_100, kind: .assistant(text: "Reset complete")),
+            ],
+            hasMore: true,
+            totalItems: 18
+        ))
+        XCTAssertGreaterThan(objectWillChangeCount, changesBeforeReset, "delta.reset must emit objectWillChange")
+        assertParity(context: "delta reset")
     }
 
     func testTurnSummaryCacheUsesDisplayItemsRevisionAndStreamIdentity() {
@@ -1278,6 +1350,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         let cache = AgentTurnSummaryCache()
         let s1 = cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo")
         XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertEqual(cache.fullRecomputeCount, 1)
         XCTAssertEqual(s1["a-3"]?.editedFiles, ["a.swift"])
 
         // Repeated calls with same stream & revision hit O(1) cache.
@@ -1285,13 +1358,22 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             XCTAssertEqual(cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo"), s1)
         }
         XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertEqual(cache.fullRecomputeCount, 1)
 
         // Switching to a different stream instance with the same revision number must NOT collide.
         let s2 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
         XCTAssertEqual(cache.recomputeCount, 2)
+        XCTAssertEqual(cache.fullRecomputeCount, 2)
         XCTAssertEqual(s2["a-3"]?.editedFiles, ["b.swift"])
 
-        // Streaming delta on streamB bumps displayItemsRevision and invalidates cache.
+        // Tail-only streaming delta on streamB uses the O(tail) fast path: bumps recomputeCount
+        // without incrementing fullRecomputeCount.
+        let revBeforeTail = streamB.displayItemsRevision
+        let genBeforeTail = streamB.displayItemsRebuildGeneration
+        XCTAssertEqual(
+            streamB.earliestMutatedDisplayIndex(after: revBeforeTail, rebuildGeneration: genBeforeTail),
+            streamB.displayItems.count
+        )
         streamB.applyDelta(AgentStreamDelta(
             pane: 2,
             supported: true,
@@ -1305,8 +1387,13 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             hasMore: false,
             totalItems: 5
         ))
+        XCTAssertEqual(
+            streamB.earliestMutatedDisplayIndex(after: revBeforeTail, rebuildGeneration: genBeforeTail),
+            3
+        )
         let s3 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
         XCTAssertEqual(cache.recomputeCount, 3)
+        XCTAssertEqual(cache.fullRecomputeCount, 2)
         XCTAssertEqual(s3["a-5"]?.editedFiles, ["c.swift"])
     }
 
@@ -1334,6 +1421,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let cache = AgentTurnSummaryCache()
             let before = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
             XCTAssertEqual(before["a-3"]?.editedFiles, [])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
+            let genBefore = stream.displayItemsRebuildGeneration
 
             stream.applyDelta(AgentStreamDelta(
                 pane: 10,
@@ -1347,7 +1437,12 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 hasMore: false,
                 totalItems: 4
             ))
+            XCTAssertEqual(
+                stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore),
+                1
+            )
             let after = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
             XCTAssertEqual(after["a-3"]?.editedFiles, ["late.swift"])
             XCTAssertEqual(
                 after,
@@ -1378,6 +1473,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let cache = AgentTurnSummaryCache()
             let initial = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
             XCTAssertEqual(initial["a-3"]?.editedFiles, [])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
+            let genBefore = stream.displayItemsRebuildGeneration
 
             // Delta 1 mutates before settledPrefixCount; deltas 2..70 push delta 1 off the 64-entry log.
             stream.applyDelta(AgentStreamDelta(
@@ -1407,7 +1505,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                     totalItems: seq
                 ))
             }
+            XCTAssertNil(stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore))
             let afterOverflow = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
             XCTAssertEqual(afterOverflow["a-3"]?.editedFiles, ["overflow.swift"])
             XCTAssertEqual(
                 afterOverflow,
@@ -1437,6 +1537,8 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let cache = AgentTurnSummaryCache()
             let s1 = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
             XCTAssertEqual(s1["a-3"]?.editedFiles, ["first.swift"])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
             let genBefore = stream.displayItemsRebuildGeneration
 
             stream.applyDelta(AgentStreamDelta(
@@ -1454,7 +1556,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 totalItems: 6
             ))
             XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore + 1)
+            XCTAssertNil(stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore))
             let s2 = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
             XCTAssertNil(s2["a-3"])
             XCTAssertEqual(s2["a-6"]?.editedFiles, ["second.swift"])
             XCTAssertEqual(
@@ -1497,6 +1601,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
 
             XCTAssertNil(weakStream, "ephemeral PaneAgentStream must deallocate before displayItems call")
             let countBefore = cache.recomputeCount
+            let fullBefore = cache.fullRecomputeCount
             let fromArray = cache.summaries(
                 for: savedDisplayItems,
                 revision: savedRev,
@@ -1504,6 +1609,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 cwd: "/repo"
             )
             XCTAssertEqual(cache.recomputeCount, countBefore + 1)
+            XCTAssertEqual(cache.fullRecomputeCount, fullBefore + 1)
             XCTAssertEqual(fromArray["a-3"]?.editedFiles, ["ephemeral.swift"])
             XCTAssertEqual(
                 fromArray,

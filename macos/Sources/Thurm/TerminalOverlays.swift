@@ -554,6 +554,7 @@ extension TerminalView {
             commandBlocks = []
             hoveredBlockId = nil
             lastCommandBlocksFetchKey = nil
+            lastRunningStickyRefreshTime = 0
             if hadState || stickyCommandHeader?.isHidden == false {
                 updateStickyCommandHeader()
             }
@@ -566,14 +567,22 @@ extension TerminalView {
             displayOffset: renderer.snapshot.info.display_offset,
             altScreen: altScreen
         )
-        let didFetch = CommandBlockRefreshKey.shouldFetch(
+        let now = commandBlocksNowProviderForTesting?() ?? CACurrentMediaTime()
+        var didFetch = CommandBlockRefreshKey.shouldFetch(
             lastKey: lastCommandBlocksFetchKey,
             nextKey: nextKey,
             force: force
         )
+        if !didFetch,
+           stickyCommandHeader?.isHidden == false,
+           stickyCommandHeader?.currentBlock?.phase == .running,
+           now - lastRunningStickyRefreshTime >= 1.0 {
+            didFetch = true
+        }
         if didFetch {
             commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
             lastCommandBlocksFetchKey = nextKey
+            lastRunningStickyRefreshTime = now
         }
         if isInCopyMode {
             hoveredBlockId = nil

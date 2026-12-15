@@ -299,10 +299,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var hasPermissionStoreObserverForTesting: Bool { permissionStoreObserver != nil }
     var commandBlocks: [CommandBlockInfo] = []
     var lastCommandBlocksFetchKey: CommandBlockRefreshKey?
+    var lastRunningStickyRefreshTime: CFTimeInterval = 0
     var hoveredBlockId: UInt64?
     var stickyCommandHeader: StickyCommandHeaderView?
     var commandBlockActionRouter = CommandBlockActionRouter()
     var commandBlocksFetcherForTesting: ((PaneKey) -> [CommandBlockInfo])?
+    var commandBlocksNowProviderForTesting: (() -> CFTimeInterval)?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))

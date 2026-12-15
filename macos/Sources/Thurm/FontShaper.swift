@@ -606,8 +606,8 @@ final class FontShaper: MacOSMainActor {
         }
         asciiGlyphs = [CGGlyph](repeating: 0, count: styleFonts.count * 128)
 
-        // Shape every printable ASCII scalar isolated by spaces once per style so single-char
-        // OpenType features (e.g. `zero`, `ss01`, `cv01`) match CoreText identically.
+        // Shape every printable ASCII scalar isolated by spaces once per style so allowlisted
+        // single-char OpenType features (e.g. `zero`, `tnum`, `onum`) match CoreText identically.
         var spacedUnits: [UniChar] = []
         spacedUnits.reserveCapacity(94 * 2)
         for ch in 0x21...0x7E {
@@ -707,7 +707,12 @@ final class FontShaper: MacOSMainActor {
             if !probeMatchesIsolated("fi fl ff fb fh fk fj ft") {
                 styleHasFLigatures[style] = true
             }
-            if !probeMatchesIsolated("st ct Th Qu ae oe im mi il li rn wm mw av va To We") {
+            if !probeMatchesIsolated("st ct Th Qu ae oe im mi il li rn wm mw av va To We 'a' \"a\" Hello world [TODO]") {
+                styleASCIIFastPathEnabled[style] = false
+            }
+            if ligaturesDisabled,
+               styleASCIIFastPathEnabled[style],
+               !probeMatchesIsolated("-> != == <= >= :: 12:30 0xFF www") {
                 styleASCIIFastPathEnabled[style] = false
             }
         }

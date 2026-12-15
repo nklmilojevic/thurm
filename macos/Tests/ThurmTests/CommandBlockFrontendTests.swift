@@ -653,8 +653,21 @@ final class CommandBlockFrontendTests: XCTestCase {
             XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: changed))
         }
 
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
         let tv = TerminalView(pane: paneA)
         tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        tv.assumeVisibleForTesting = true
+        window.contentView = tv
+        defer {
+            tv.assumeVisibleForTesting = false
+            window.contentView = nil
+            window.orderOut(nil)
+        }
         applySnapshot(to: tv, displayOffset: 2, generation: 1, blocksGeneration: 5)
         var fetches = 0
         var folded = false
@@ -738,17 +751,113 @@ final class CommandBlockFrontendTests: XCTestCase {
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 5)
 
+        // Hiding and showing the hosted pane via visibilityChanged() clears cache key so next refresh fetches.
+        XCTAssertNotNil(tv.lastCommandBlocksFetchKey)
+        tv.isHidden = true
+        tv.visibilityChanged()
+        XCTAssertNil(tv.lastCommandBlocksFetchKey)
+
+        tv.isHidden = false
+        tv.visibilityChanged()
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 6)
+
         // Offline clears cached blocks & key, hiding sticky header; coming back online re-fetches.
         tv.setOffline("Disconnected")
         tv.refreshCommandBlocks()
-        XCTAssertEqual(fetches, 5)
+        XCTAssertEqual(fetches, 6)
         XCTAssertTrue(tv.commandBlocks.isEmpty)
         XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
 
         tv.setOffline(nil)
         tv.refreshCommandBlocks()
-        XCTAssertEqual(fetches, 6)
+        XCTAssertEqual(fetches, 7)
         XCTAssertEqual(tv.commandBlocks.count, 1)
+    }
+
+    func testRunningStickyHeaderRefreshesAtOneHertzDuringSameLineUpdates() throws {
+        let pane = PaneKey.local(13)
+        let tv = TerminalView(pane: pane)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ long-build", "step 1"], cols: 40, generation: 1, blocksGeneration: 4)
+
+        var now: CFTimeInterval = 100.0
+        var phase: CommandBlockPhase = .running
+        var durationMs: UInt64 = 2_000
+        var fetches = 0
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksFetcherForTesting = { _ in
+            fetches += 1
+            return [
+                self.makeBlock(
+                    id: 19,
+                    phase: phase,
+                    command: "long-build",
+                    exitCode: phase == .running ? nil : 0,
+                    durationMs: durationMs,
+                    totalOutputLines: 8,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ]
+        }
+
+        // Initial refresh fetches once and displays the running sticky badge.
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        let initialBlock = try XCTUnwrap(tv.stickyCommandHeader?.currentBlock)
+        XCTAssertEqual(StickyCommandHeaderView.statusBadgeText(for: initialBlock), "running · 2.0s")
+
+        // Sub-second same-line PTY updates keep blocks_generation unchanged and must NOT refetch.
+        for step in 1...5 {
+            now = 100.0 + Double(step) * 0.16
+            durationMs = 2_000 + UInt64(step) * 160
+            applySnapshot(
+                to: tv,
+                displayOffset: 2,
+                lines: ["prompt$ long-build", "spinner \(step)"],
+                cols: 40,
+                generation: UInt64(1 + step),
+                blocksGeneration: 4
+            )
+            tv.refreshCommandBlocks()
+        }
+        XCTAssertEqual(fetches, 1)
+
+        // Once 1.0s elapses, the next refresh fetches once and updates the running elapsed badge.
+        now = 101.0
+        durationMs = 3_000
+        applySnapshot(
+            to: tv,
+            displayOffset: 2,
+            lines: ["prompt$ long-build", "spinner 6"],
+            cols: 40,
+            generation: 7,
+            blocksGeneration: 4
+        )
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 2)
+        let tickedBlock = try XCTUnwrap(tv.stickyCommandHeader?.currentBlock)
+        XCTAssertEqual(tickedBlock.durationMs, 3_000)
+        XCTAssertEqual(StickyCommandHeaderView.statusBadgeText(for: tickedBlock), "running · 3.0s")
+
+        // Immediately following sub-second frames stay throttled until the next 1.0s boundary.
+        now = 101.5
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 2)
+
+        // Once the sticky block finishes, subsequent elapsed time no longer triggers 1 Hz refreshes.
+        phase = .finished
+        durationMs = 4_000
+        now = 102.0
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 3)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .finished)
+
+        now = 110.0
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 3)
     }
 
     func testStickyHeaderModesScrollbackAlwaysAndOff() {

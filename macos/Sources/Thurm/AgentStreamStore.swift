@@ -379,6 +379,7 @@ final class AgentTurnSummaryCache {
     private var settledPrefixCount: Int = 0
     private var settledFoldState = AgentChatDisplayItem.TurnSummaryFoldState()
     private(set) var recomputeCount: Int = 0
+    private(set) var fullRecomputeCount: Int = 0
 
     func summaries(
         for stream: PaneAgentStream,
@@ -400,8 +401,8 @@ final class AgentTurnSummaryCache {
                minMutated >= settledPrefixCount,
                settledPrefixCount <= stream.displayItems.count {
                 let items = stream.displayItems
-                // Fast-path: advance the settled checkpoint across any newly finalized turns in the tail,
-                // then fold the remaining open turn (if any) without mutating settledFoldState.
+                // Fast-path: advance the settled checkpoint across any newly finalized turns in the tail;
+                // trailing open-turn items cannot emit a summary yet.
                 var lastBoundary = settledPrefixCount
                 for idx in settledPrefixCount..<items.count {
                     switch items[idx] {
@@ -451,6 +452,7 @@ final class AgentTurnSummaryCache {
         lastGitRoot = gitRoot
         lastCwd = cwd
         recomputeCount += 1
+        fullRecomputeCount += 1
         return settledFoldState.summaries
     }
 
@@ -496,6 +498,7 @@ final class AgentTurnSummaryCache {
         lastCwd = cwd
         cachedSummaries = computed
         recomputeCount += 1
+        fullRecomputeCount += 1
         return computed
     }
 
