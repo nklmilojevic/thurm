@@ -325,6 +325,10 @@ fn file_stat_stamp(path: &Path) -> Option<String> {
     }
 }
 
+fn strip_git_trailing_newlines(s: &str) -> &str {
+    s.trim_end_matches(['\r', '\n'])
+}
+
 fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
     let dot_git = root.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
@@ -338,16 +342,23 @@ fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
         let BoundedRead::Ok(raw) = read_bounded_regular_file(&dot_git, MAX_GITFILE_BYTES) else {
             return None;
         };
-        let rest = raw.strip_prefix("gitdir:")?.trim();
-        if rest.is_empty() || rest.contains('\0') {
+        // Match Git's `read_gitfile_gently`: strip only trailing CR/LF (preserving trailing
+        // spaces in directory names) and skip leading ASCII whitespace after `gitdir:`.
+        let rest = strip_git_trailing_newlines(raw.strip_prefix("gitdir:")?)
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() || rest.contains('\0') || rest.contains(['\r', '\n']) {
             return None;
         }
         let target = Path::new(rest);
-        return Some(if target.is_absolute() {
+        let resolved = if target.is_absolute() {
             target.to_path_buf()
         } else {
             root.join(target)
-        });
+        };
+        if !resolved.is_dir() {
+            return None;
+        }
+        return Some(resolved);
     }
     None
 }
@@ -398,7 +409,12 @@ pub fn worktree_cache_key(cwd: &str) -> WorktreeCacheKey {
         BoundedRead::Missing => "-".to_owned(),
         BoundedRead::Unsafe => return WorktreeCacheKey::BypassCache,
         BoundedRead::Ok(common_raw) => {
-            let common_rel = common_raw.trim();
+            // Match Git's `strbuf_trim_trailing_newline`: strip only trailing `\n` / `\r\n`,
+            // preserving leading/trailing spaces in directory names.
+            let common_rel = common_raw
+                .strip_suffix('\n')
+                .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                .unwrap_or(&common_raw);
             if common_rel.is_empty() || common_rel.contains('\0') {
                 return WorktreeCacheKey::BypassCache;
             }
@@ -407,6 +423,9 @@ pub fn worktree_cache_key(cwd: &str) -> WorktreeCacheKey {
             } else {
                 git_dir.join(common_rel)
             };
+            if !common_dir.is_dir() {
+                return WorktreeCacheKey::BypassCache;
+            }
             file_stat_stamp(&common_dir.join("config")).unwrap_or_else(|| "-".to_owned())
         }
     };
@@ -2704,6 +2723,57 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "worktree_cache_key blocked on FIFO commondir"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gitfile_target_with_trailing_space_preserves_path_and_invalidates_on_config_change() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-trailing-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let spaced_git_dir = base.join("separate-gitdir ");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut init = std::process::Command::new("git");
+        init.args([
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+        ])
+        .arg(&spaced_git_dir)
+        .arg(&repo)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        assert!(crate::pty::status_locked(&mut init).unwrap().success());
+
+        let resolved = resolve_git_dir_for_root(&repo).expect("resolves trailing-space gitdir");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&spaced_git_dir).unwrap()
+        );
+        let key_before = worktree_cache_key(repo.to_str().unwrap());
+        assert!(matches!(key_before, WorktreeCacheKey::Key(_)));
+
+        let mut cfg = std::process::Command::new("git");
+        cfg.arg("-C")
+            .arg(&repo)
+            .args(["config", "core.bare", "true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        assert!(crate::pty::status_locked(&mut cfg).unwrap().success());
+
+        let key_after = worktree_cache_key(repo.to_str().unwrap());
+        assert_ne!(
+            key_before, key_after,
+            "editing config inside a trailing-space gitdir must change worktree_cache_key"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
