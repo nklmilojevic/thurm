@@ -82,29 +82,90 @@ fn probe_repo_and_branch(cwd: &str) -> Option<(String, String, bool)> {
     }
 }
 
+/// Resolves the canonical work-tree root via `git rev-parse --show-toplevel`.
+fn git_toplevel(cwd: &str) -> Option<String> {
+    let raw = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = raw.strip_suffix('\n').unwrap_or(&raw);
+    if root.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(root)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .or_else(|| Some(root.to_owned()))
+}
+
+enum DotGit {
+    None,
+    Worktree,
+    DelegateToGit,
+}
+
+fn is_git_dir_candidate(dir: &Path) -> bool {
+    std::fs::metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file())
+        && (std::fs::metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
+            || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
+        && (std::fs::metadata(dir.join("refs")).is_ok_and(|m| m.is_dir())
+            || std::fs::metadata(dir.join("reftable")).is_ok_and(|m| m.is_dir())
+            || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
+}
+
+fn classify_dot_git(dot_git: &Path) -> DotGit {
+    let Ok(lmeta) = std::fs::symlink_metadata(dot_git) else {
+        return DotGit::None;
+    };
+    if lmeta.file_type().is_symlink() {
+        return DotGit::DelegateToGit;
+    }
+    if lmeta.is_dir() {
+        return if is_git_dir_candidate(dot_git) {
+            DotGit::Worktree
+        } else {
+            DotGit::None
+        };
+    }
+    if lmeta.is_file() {
+        use std::io::Read;
+        let Some((mut f, _)) = crate::transcript::open_regular_file(dot_git) else {
+            return DotGit::DelegateToGit;
+        };
+        let mut buf = [0u8; 7];
+        return if f.read_exact(&mut buf).is_ok() && &buf == b"gitdir:" {
+            DotGit::Worktree
+        } else {
+            DotGit::DelegateToGit
+        };
+    }
+    DotGit::DelegateToGit
+}
+
 /// Fast worktree root resolution for probe deduplication, walking ancestors for a `.git`
-/// directory (containing `HEAD`) or `gitdir:` link file without spawning `git`.
+/// directory or `gitdir:` link file without spawning `git`.
 ///
 /// Keeps separate worktrees, submodules, and nested repositories distinct, respects filesystem
-/// boundaries (`st_dev`), and returns `None` inside `.git` metadata directories. Falls back to
-/// `git rev-parse --show-toplevel` when `GIT_DIR` or `GIT_WORK_TREE` is set in the environment.
+/// boundaries (`st_dev`), and delegates to `git rev-parse --show-toplevel` from the original
+/// `cwd` whenever Git environment overrides, bare-repository / git-dir candidates, or ambiguous
+/// `.git` entries are encountered.
 pub fn worktree_root(cwd: &str) -> Option<String> {
     let path = Path::new(cwd);
     if !path.is_dir() {
         return None;
     }
-    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
-        let raw = git(cwd, &["rev-parse", "--show-toplevel"])?;
-        let root = raw.strip_suffix('\n').unwrap_or(&raw);
-        return (!root.is_empty()).then(|| root.to_owned());
+    const GIT_DISCOVERY_ENVS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ];
+    if GIT_DISCOVERY_ENVS
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return git_toplevel(cwd);
     }
     let canonical = std::fs::canonicalize(path).ok()?;
-    if canonical
-        .components()
-        .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".git"))
-    {
-        return None;
-    }
     #[cfg(unix)]
     let cross_fs = std::env::var("GIT_DISCOVERY_ACROSS_FILESYSTEM")
         .ok()
@@ -125,30 +186,17 @@ pub fn worktree_root(cwd: &str) -> Option<String> {
                 break;
             }
         }
-        if is_dot_git_entry(&dir.join(".git")) {
-            return dir.to_str().map(str::to_owned);
+        match classify_dot_git(&dir.join(".git")) {
+            DotGit::Worktree => return dir.to_str().map(str::to_owned),
+            DotGit::DelegateToGit => return git_toplevel(cwd),
+            DotGit::None => {}
+        }
+        if is_git_dir_candidate(dir) {
+            return git_toplevel(cwd);
         }
         cur = dir.parent();
     }
     None
-}
-
-fn is_dot_git_entry(dot_git: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(dot_git) else {
-        return false;
-    };
-    if meta.is_dir() {
-        return std::fs::metadata(dot_git.join("HEAD")).is_ok_and(|m| m.is_file());
-    }
-    if meta.is_file() {
-        use std::io::Read;
-        let Some((mut f, _)) = crate::transcript::open_regular_file(dot_git) else {
-            return false;
-        };
-        let mut buf = [0u8; 7];
-        return f.read_exact(&mut buf).is_ok() && &buf == b"gitdir:";
-    }
-    false
 }
 
 /// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
@@ -2217,6 +2265,54 @@ mod tests {
             canon_linked.to_str()
         );
         assert!(worktree_root(main_repo.join(".git").to_str().unwrap()).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_root_stops_at_nested_bare_repo_and_matches_git_discovery() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-nested-bare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outer = base.join("outer");
+        let bare = outer.join("bare.git");
+        let inner_in_bare = bare.join("inner-checkout");
+        let invalid_gitfile = outer.join("bad-gitfile");
+        let empty_dot_git = outer.join("fake-dot-git/.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&inner_in_bare).unwrap();
+        std::fs::create_dir_all(&invalid_gitfile).unwrap();
+        std::fs::create_dir_all(&empty_dot_git).unwrap();
+
+        run(&outer, &["init", "-q", "-b", "main"]);
+        run(&bare, &["init", "--bare", "-q"]);
+        run(&inner_in_bare, &["init", "-q", "-b", "inner"]);
+        std::fs::write(invalid_gitfile.join(".git"), "not a gitdir pointer\n").unwrap();
+
+        let canon_outer = std::fs::canonicalize(&outer).unwrap();
+        let canon_inner = std::fs::canonicalize(&inner_in_bare).unwrap();
+
+        // Bare repo nested inside an ordinary checkout stops discovery (never leaks outer).
+        assert!(worktree_root(bare.to_str().unwrap()).is_none());
+        assert!(worktree_root(bare.join("objects").to_str().unwrap()).is_none());
+
+        // A normal checkout nested inside the bare repo still resolves to itself.
+        assert_eq!(
+            worktree_root(inner_in_bare.to_str().unwrap()).as_deref(),
+            canon_inner.to_str()
+        );
+
+        // Invalid `.git` file stops discovery just like Git; empty non-repo `.git` dir does not.
+        assert!(worktree_root(invalid_gitfile.to_str().unwrap()).is_none());
+        assert_eq!(
+            worktree_root(empty_dot_git.to_str().unwrap()).as_deref(),
+            canon_outer.to_str()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

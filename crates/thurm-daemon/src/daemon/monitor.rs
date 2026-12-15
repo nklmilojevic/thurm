@@ -17,19 +17,6 @@ struct FgProcessCache {
     entries: HashMap<u32, CachedFgProcess>,
 }
 
-/// Returns whether `info`'s classification can change across a same-name `exec` when the
-/// platform identity lacks a per-exec generation counter.
-fn needs_fresh_argv(info: &thurm_proto::ProcessInfo) -> bool {
-    let exe = thurm_config::executable_name(&info.name);
-    matches!(exe, "node" | "bun" | "deno" | "ruby" | "uv" | "npx" | "env")
-        || exe
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("python"))
-        // Linux truncates `/proc/<pid>/comm` at 15 bytes, so distinct binaries sharing a
-        // 15-byte prefix can report identical `comm` across `execve`.
-        || info.name.len() >= 15
-}
-
 impl FgProcessCache {
     fn get_or_fetch(
         &mut self,
@@ -45,7 +32,6 @@ impl FgProcessCache {
         if let Some(cached) = self.entries.get(&pid)
             && cached.identity == identity
             && now.saturating_duration_since(cached.refreshed_at) < FG_CACHE_TTL
-            && (identity.exec_gen.is_some() || !needs_fresh_argv(&cached.info))
         {
             return Some(cached.info.clone());
         }
@@ -726,14 +712,10 @@ mod monitor_cache_tests {
     use super::*;
 
     fn id(birth: u64, name: &str) -> procinfo::ProcessIdentity {
-        id_with_gen(birth, name, None)
+        id_with_gen(birth, name, 1)
     }
 
-    fn id_with_gen(
-        birth: u64,
-        name: &str,
-        exec_gen: Option<u32>,
-    ) -> procinfo::ProcessIdentity {
+    fn id_with_gen(birth: u64, name: &str, exec_gen: u32) -> procinfo::ProcessIdentity {
         let mut comm = [0u8; 32];
         let b = name.as_bytes();
         let n = b.len().min(comm.len());
@@ -825,13 +807,13 @@ mod monitor_cache_tests {
     }
 
     #[test]
-    fn fg_cache_refreshes_interpreter_argv_across_same_name_exec() {
+    fn fg_cache_refreshes_argv_across_same_name_exec() {
         let defs = thurm_config::builtin_agents();
         let claude = defs.iter().find(|d| d.kind == "claude").expect("claude def");
 
-        // 1. Platform without exec generation (Linux): same PID, birth, and `node` comm must
-        //    refresh argv so an interpreter execing from a non-agent script into an agent is
-        //    detected immediately within TTL.
+        // 1. Platform without exec generation (Linux, where `process_identity` returns `None`):
+        //    never caches argv, so same-name execs (both interpreters and short-named native
+        //    binaries) refresh immediately on the next tick.
         let mut cache = FgProcessCache::default();
         let t0 = Instant::now();
         let mut fetches = 0usize;
@@ -840,7 +822,7 @@ mod monitor_cache_tests {
             .get_or_fetch(
                 77,
                 t0,
-                |_| Some(id(500, "node")),
+                |_| None,
                 |pid| {
                     fetches += 1;
                     Some(thurm_proto::ProcessInfo {
@@ -858,7 +840,7 @@ mod monitor_cache_tests {
             .get_or_fetch(
                 77,
                 t0 + Duration::from_millis(500),
-                |_| Some(id(500, "node")),
+                |_| None,
                 |pid| {
                     fetches += 1;
                     Some(thurm_proto::ProcessInfo {
@@ -878,6 +860,41 @@ mod monitor_cache_tests {
         );
         assert_eq!(fetches, 2);
 
+        // Short-named native process changing argv also refreshes without caching.
+        let native1 = cache
+            .get_or_fetch(
+                78,
+                t0,
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "sh".into(),
+                        argv: vec!["sh".into(), "-c".into(), "sleep 1".into()],
+                    })
+                },
+            )
+            .unwrap();
+        let native2 = cache
+            .get_or_fetch(
+                78,
+                t0 + Duration::from_millis(500),
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "sh".into(),
+                        argv: vec!["sh".into(), "-c".into(), "claude".into()],
+                    })
+                },
+            )
+            .unwrap();
+        assert_ne!(native1.argv, native2.argv);
+        assert_eq!(fetches, 4);
+        assert!(cache.entries.is_empty());
+
         // 2. Platform with exec generation (macOS): hits cache while exec_gen is unchanged and
         //    refreshes immediately when exec_gen advances on a same-name exec.
         let mut mac_cache = FgProcessCache::default();
@@ -886,7 +903,7 @@ mod monitor_cache_tests {
             .get_or_fetch(
                 88,
                 t0,
-                |_| Some(id_with_gen(600, "node", Some(10))),
+                |_| Some(id_with_gen(600, "node", 10)),
                 |pid| {
                     mac_fetches += 1;
                     Some(thurm_proto::ProcessInfo {
@@ -905,7 +922,7 @@ mod monitor_cache_tests {
             .get_or_fetch(
                 88,
                 t0 + Duration::from_millis(500),
-                |_| Some(id_with_gen(600, "node", Some(10))),
+                |_| Some(id_with_gen(600, "node", 10)),
                 |_| {
                     mac_fetches += 1;
                     unreachable!("unchanged exec_gen should hit cache")
@@ -920,7 +937,7 @@ mod monitor_cache_tests {
             .get_or_fetch(
                 88,
                 t0 + Duration::from_millis(1000),
-                |_| Some(id_with_gen(600, "node", Some(11))),
+                |_| Some(id_with_gen(600, "node", 11)),
                 |pid| {
                     mac_fetches += 1;
                     Some(thurm_proto::ProcessInfo {

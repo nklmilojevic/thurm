@@ -43,7 +43,7 @@ impl GitProbeCache {
         cwd: &str,
         mut now: impl FnMut() -> Instant,
         resolve_root: impl FnOnce(&str) -> Option<String>,
-        probe_root: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
+        probe_cwd: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
     ) -> Option<thurm_proto::GitInfo> {
         let root = resolve_root(cwd)?;
         let started = now();
@@ -52,7 +52,7 @@ impl GitProbeCache {
         {
             return Some(info.clone());
         }
-        let Some(info) = probe_root(&root) else {
+        let Some(info) = probe_cwd(cwd) else {
             // Do not cache negative results: a newly opened pane after `git init` must
             // discover the repository on its first probe instead of waiting 30 s.
             self.entries.remove(&root);
@@ -1608,7 +1608,7 @@ mod git_probe_cache_tests {
     fn shares_status_probe_across_subdirs_and_separates_nested_or_distinct_worktrees() {
         let mut cache = GitProbeCache::new();
         let t0 = Instant::now();
-        let mut probed_roots: Vec<String> = Vec::new();
+        let mut probed_cwds: Vec<String> = Vec::new();
         let resolve = |cwd: &str| -> Option<String> {
             if cwd.starts_with("/repo/nested") {
                 Some("/repo/nested".into())
@@ -1625,34 +1625,34 @@ mod git_probe_cache_tests {
             "/repo/src/a",
             || t0,
             resolve,
-            |root| {
-                probed_roots.push(root.to_owned());
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
                 Some(fake_git("main"))
             },
         );
         assert_eq!(sub1, Some(fake_git("main")));
-        assert_eq!(probed_roots, vec!["/repo"]);
+        assert_eq!(probed_cwds, vec!["/repo/src/a"]);
 
         // Sibling subdirectory in the same worktree reuses the cached status probe.
         let sub2 = cache.get_or_probe(
             "/repo/tests/b",
             || t0 + Duration::from_millis(200),
             resolve,
-            |root| {
-                probed_roots.push(root.to_owned());
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
                 Some(fake_git("unexpected"))
             },
         );
         assert_eq!(sub2, Some(fake_git("main")));
-        assert_eq!(probed_roots, vec!["/repo"]);
+        assert_eq!(probed_cwds, vec!["/repo/src/a"]);
 
-        // Nested repository and distinct worktree each probe independently.
+        // Nested repository and distinct worktree each probe independently from their own cwd.
         let nested = cache.get_or_probe(
             "/repo/nested/pkg",
             || t0 + Duration::from_millis(200),
             resolve,
-            |root| {
-                probed_roots.push(root.to_owned());
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
                 Some(fake_git("nested-branch"))
             },
         );
@@ -1662,13 +1662,117 @@ mod git_probe_cache_tests {
             "/wt2/src",
             || t0 + Duration::from_millis(200),
             resolve,
-            |root| {
-                probed_roots.push(root.to_owned());
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
                 Some(fake_git("wt2-branch"))
             },
         );
         assert_eq!(wt2, Some(fake_git("wt2-branch")));
-        assert_eq!(probed_roots, vec!["/repo", "/repo/nested", "/wt2"]);
+        assert_eq!(
+            probed_cwds,
+            vec!["/repo/src/a", "/repo/nested/pkg", "/wt2/src"]
+        );
+    }
+
+    #[test]
+    fn nested_bare_repo_never_reuses_warm_outer_checkout_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-agents-nested-bare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outer = base.join("outer");
+        let sub = outer.join("sub");
+        let bare = outer.join("bare.git");
+        let marked_bare = outer.join("marked-bare");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&marked_bare).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args);
+            let status = crate::pty::status_locked(&mut cmd).expect("spawn git");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        };
+        run_git(&outer, &["init", "-q", "-b", "main"]);
+        std::fs::write(outer.join("a.txt"), "hello\n").unwrap();
+        run_git(&outer, &["add", "a.txt"]);
+        run_git(&outer, &["commit", "-q", "-m", "init"]);
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&marked_bare, &["init", "-q", "-b", "other"]);
+        run_git(&marked_bare, &["config", "core.bare", "true"]);
+
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+
+        // Warm the cache with the outer checkout.
+        let outer_info = cache
+            .get_or_probe(
+                outer.to_str().unwrap(),
+                || t0,
+                crate::git::worktree_root,
+                crate::git::probe,
+            )
+            .expect("outer checkout status");
+        assert_eq!(outer_info.branch, "main");
+
+        // A sibling subdir in the outer checkout hits the warm cache without spawning git::probe.
+        let mut sub_probed = false;
+        let sub_info = cache
+            .get_or_probe(
+                sub.to_str().unwrap(),
+                || t0 + Duration::from_millis(100),
+                crate::git::worktree_root,
+                |cwd| {
+                    sub_probed = true;
+                    crate::git::probe(cwd)
+                },
+            )
+            .expect("outer subdir hits warm cache");
+        assert_eq!(sub_info, outer_info);
+        assert!(!sub_probed);
+
+        // Nested bare repository (and its subdirs) must return None even while outer is warm.
+        assert_eq!(
+            cache.get_or_probe(
+                bare.to_str().unwrap(),
+                || t0 + Duration::from_millis(200),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+        assert_eq!(
+            cache.get_or_probe(
+                bare.join("objects").to_str().unwrap(),
+                || t0 + Duration::from_millis(250),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+
+        // Nested repo configured with `core.bare = true` must also return None.
+        assert_eq!(
+            cache.get_or_probe(
+                marked_bare.to_str().unwrap(),
+                || t0 + Duration::from_millis(300),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1980,13 +1980,22 @@ mod proc_tests {
         assert_eq!(cyc, vec![30, 31]);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn process_identity_matches_own_process_and_rejects_invalid_pids() {
         let me = std::process::id();
         let id = process_identity(me).expect("own process identity");
         assert_eq!(process_identity(me), Some(id));
         assert_eq!(id.birth, process_birth(me).unwrap());
+        assert!(process_identity(0).is_none());
+        assert!(process_identity(u32::MAX).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn process_identity_returns_none_without_exec_generation() {
+        let me = std::process::id();
+        assert!(process_identity(me).is_none());
         assert!(process_identity(0).is_none());
         assert!(process_identity(u32::MAX).is_none());
     }
@@ -2877,10 +2886,6 @@ mod proc_tests {
         assert_eq!(line.trim(), "BEFORE");
 
         let before = process_identity(pid).expect("identity before exec");
-        assert!(
-            before.exec_gen.is_some(),
-            "macOS identity should populate exec_gen"
-        );
 
         stdin.write_all(b"go\n").unwrap();
         stdin.flush().unwrap();
@@ -2895,27 +2900,6 @@ mod proc_tests {
             "same-name exec must advance exec_gen"
         );
         assert_ne!(before, after);
-    }
-
-    #[test]
-    fn parse_linux_process_identity_extracts_birth_and_comm_without_allocating_fields() {
-        // /proc/<pid>/stat with parens and spaces inside comm; field 19 after `)` is starttime.
-        let stat = b"1234 (my (node) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 5 2 0 0 20 0 4 0 987654321 1000 50";
-        let id = parse_linux_process_identity(stat, || false).expect("live stat");
-        assert_eq!(id.birth, 987654321);
-        assert_eq!(id.exec_gen, None);
-        let comm_str = std::str::from_utf8(
-            &id.comm[..id.comm.iter().position(|&b| b == 0).unwrap_or(id.comm.len())],
-        )
-        .unwrap();
-        assert_eq!(comm_str, "my (node) proc");
-
-        // Zombie leader with no live peer threads returns None.
-        let zombie = b"1234 (node) Z 1 1234 1234 0 -1 4194304 100 0 0 0 5 2 0 0 20 0 4 0 987654321 1000 50";
-        assert!(parse_linux_process_identity(zombie, || false).is_none());
-        // Zombie leader with another live thread is still accepted.
-        let live_peer = parse_linux_process_identity(zombie, || true).expect("live peer thread");
-        assert_eq!(live_peer.birth, 987654321);
     }
 
     #[test]
@@ -3113,51 +3097,17 @@ pub fn process_uids(pid: u32) -> Option<(u32, u32)> {
     status_uids(&std::fs::read(format!("/proc/{pid}/status")).ok()?)
 }
 
-/// Lightweight process identity used to cache [`process_info`] across monitor ticks without
-/// missing PID reuse or `exec()` transitions.
+/// Lightweight exec-sensitive process identity used to cache [`process_info`] across monitor
+/// ticks without missing PID reuse or same-name `exec()` transitions.
+///
+/// Only platforms whose kernel exposes a per-exec generation counter (macOS
+/// `PROC_PIDT_BSDINFOWITHUNIQID.p_idversion`) return `Some` from [`process_identity`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub birth: u64,
     pub comm: [u8; 32],
-    /// Monotonic per-exec generation when the OS exposes one (macOS `p_idversion`). When `None`
-    /// (Linux, where `/proc/<pid>/stat` preserves PID, birth, and `comm` across same-name
-    /// `execve`), callers must not reuse cached `argv` for argv-sensitive classification.
-    pub exec_gen: Option<u32>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_process_identity(
-    raw: &[u8],
-    other_thread_live: impl FnOnce() -> bool,
-) -> Option<ProcessIdentity> {
-    let open = raw.iter().position(|&b| b == b'(')?;
-    let close = raw.iter().rposition(|&b| b == b')')?;
-    if close <= open {
-        return None;
-    }
-    let tail = std::str::from_utf8(&raw[close + 1..]).ok()?;
-    let mut fields = tail.split_ascii_whitespace();
-    let state = fields.next();
-    if !stat_state_is_live(state) && !other_thread_live() {
-        return None;
-    }
-    // Field 0 (`state`) was consumed above, so field 19 (`starttime`) is index 18 remaining.
-    let birth = fields.nth(18)?.parse().ok()?;
-    let mut comm = [0u8; 32];
-    let name = &raw[open + 1..close];
-    let len = name.len().min(comm.len());
-    comm[..len].copy_from_slice(&name[..len]);
-    Some(ProcessIdentity {
-        birth,
-        comm,
-        exec_gen: None,
-    })
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
-    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_linux_process_identity(&raw, || other_thread_live(pid))
+    /// Monotonic per-exec generation from the OS (macOS `p_idversion`).
+    pub exec_gen: u32,
 }
 
 #[cfg(target_os = "macos")]
@@ -3207,25 +3157,10 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
             full_size,
         )
     };
-    let (info, exec_gen) = if n == full_size {
-        (full.pbsd, Some(full.p_uniqidentifier.p_idversion as u32))
-    } else {
-        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let bsd_size = std::mem::size_of_val(&bsd) as i32;
-        let m = unsafe {
-            libc::proc_pidinfo(
-                pid as i32,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut bsd as *mut libc::proc_bsdinfo).cast(),
-                bsd_size,
-            )
-        };
-        if m != bsd_size {
-            return None;
-        }
-        (bsd, None)
-    };
+    if n != full_size {
+        return None;
+    }
+    let info = full.pbsd;
     if info.pbi_status == libc::SZOMB {
         return None;
     }
@@ -3248,11 +3183,14 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     Some(ProcessIdentity {
         birth,
         comm,
-        exec_gen,
+        exec_gen: full.p_uniqidentifier.p_idversion as u32,
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Non-macOS platforms (including Linux, where `/proc/<pid>/stat` keeps PID, birth time, and
+/// `comm` unchanged across same-name `execve`) return `None` so callers read fresh `argv` from
+/// procfs instead of reusing cached arguments across an `exec`.
+#[cfg(not(target_os = "macos"))]
 pub fn process_identity(_pid: u32) -> Option<ProcessIdentity> {
     None
 }
