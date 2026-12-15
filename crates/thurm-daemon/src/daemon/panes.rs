@@ -774,7 +774,6 @@ impl Daemon {
                 };
                 let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
                     && st.term.has_kitty_graphics();
-                let same_carry = st.carry == st.forwarded_carry && data.as_slice() == slice;
                 update_carry(&mut st.forwarded_carry, &data);
                 if !data.is_empty() {
                     st.ring.push_output(&data);
@@ -787,12 +786,7 @@ impl Daemon {
                     None
                 };
                 let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
-                if same_carry {
-                    let pane_st = &mut *st;
-                    pane_st.carry.clone_from(&pane_st.forwarded_carry);
-                } else {
-                    update_carry(&mut st.carry, slice);
-                }
+                update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
                 (
                     st.term.drain_events(),

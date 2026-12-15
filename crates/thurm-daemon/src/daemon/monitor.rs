@@ -99,7 +99,10 @@ impl ScreenTextCache {
                 },
             );
         }
-        let entry = self.entries.get(&pane_id).expect("just inserted");
+        let entry = self.entries.get_mut(&pane_id).expect("just inserted");
+        if !need_full_screen {
+            entry.screen = None;
+        }
         (
             entry.screen.as_deref().unwrap_or(""),
             entry.tail.as_str(),
@@ -796,6 +799,94 @@ mod monitor_cache_tests {
     }
 
     #[test]
+    fn fg_cache_evicts_on_none_identify_or_fetch_and_enforces_capacity_and_retain() {
+        let mut cache = FgProcessCache::default();
+        let t0 = Instant::now();
+        let mut fetches = 0usize;
+
+        // Populate entry for pid 10.
+        let initial = cache.get_or_fetch(
+            10,
+            t0,
+            |_| Some(id(100, "zsh")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "zsh"))
+            },
+        );
+        assert_eq!(initial.as_ref().map(|p| p.name.as_str()), Some("zsh"));
+        assert!(cache.entries.contains_key(&10));
+        assert_eq!(fetches, 1);
+
+        // identify(pid) == None evicts stale entry and runs uncached fetch.
+        let uncached = cache.get_or_fetch(
+            10,
+            t0 + Duration::from_millis(100),
+            |_| None,
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "fallback"))
+            },
+        );
+        assert_eq!(uncached.as_ref().map(|p| p.name.as_str()), Some("fallback"));
+        assert!(!cache.entries.contains_key(&10));
+        assert_eq!(fetches, 2);
+
+        // Re-populate pid 10, then simulate fetch(pid) == None on identity change: evicts stale entry.
+        cache.get_or_fetch(10, t0, |_| Some(id(100, "zsh")), |pid| Some(pinfo(pid, "zsh")));
+        assert!(cache.entries.contains_key(&10));
+        let gone = cache.get_or_fetch(
+            10,
+            t0 + Duration::from_millis(200),
+            |_| Some(id(200, "exited")),
+            |_| None,
+        );
+        assert_eq!(gone, None);
+        assert!(!cache.entries.contains_key(&10));
+
+        // retain_active drops inactive entries and expired active entries.
+        cache.get_or_fetch(1, t0, |_| Some(id(1, "a")), |pid| Some(pinfo(pid, "a")));
+        cache.get_or_fetch(
+            2,
+            t0 + Duration::from_secs(3),
+            |_| Some(id(2, "b")),
+            |pid| Some(pinfo(pid, "b")),
+        );
+        cache.get_or_fetch(
+            3,
+            t0 + Duration::from_secs(3),
+            |_| Some(id(3, "c")),
+            |pid| Some(pinfo(pid, "c")),
+        );
+        let active: HashSet<u32> = [1, 2].into_iter().collect();
+        cache.retain_active(&active, t0 + FG_CACHE_TTL);
+        assert!(!cache.entries.contains_key(&1), "expired active pid dropped");
+        assert!(cache.entries.contains_key(&2), "fresh active pid retained");
+        assert!(!cache.entries.contains_key(&3), "inactive pid dropped");
+
+        // Capacity eviction at FG_CACHE_MAX_ENTRIES keeps map bounded.
+        let mut bounded = FgProcessCache::default();
+        for pid in 1..=(FG_CACHE_MAX_ENTRIES as u32) {
+            bounded.get_or_fetch(
+                pid,
+                t0,
+                |p| Some(id(p as u64, "proc")),
+                |p| Some(pinfo(p, "proc")),
+            );
+        }
+        assert_eq!(bounded.entries.len(), FG_CACHE_MAX_ENTRIES);
+        // Inserting one more fresh entry triggers clear + insert.
+        bounded.get_or_fetch(
+            (FG_CACHE_MAX_ENTRIES + 1) as u32,
+            t0,
+            |p| Some(id(p as u64, "new")),
+            |p| Some(pinfo(p, "new")),
+        );
+        assert_eq!(bounded.entries.len(), 1);
+        assert!(bounded.entries.contains_key(&((FG_CACHE_MAX_ENTRIES + 1) as u32)));
+    }
+
+    #[test]
     fn screen_cache_reuses_same_generation_and_upgrades_for_ai() {
         let mut cache = ScreenTextCache::default();
         let mut extracts = 0usize;
@@ -826,6 +917,26 @@ mod monitor_cache_tests {
         assert_eq!(t3, "line1\nline2");
         assert_eq!(extracts, 2);
 
+        // Same generation, AI disabled (need_full_screen true -> false): hits without re-extracting,
+        // clears cached full screen, and returns ("", tail).
+        let (s3_down, t3_down) = cache.get_or_extract(1, 10, false, || {
+            extracts += 1;
+            "should not run".into()
+        });
+        assert_eq!(s3_down, "");
+        assert_eq!(t3_down, "line1\nline2");
+        assert_eq!(extracts, 2);
+        assert!(cache.entries.get(&1).unwrap().screen.is_none());
+
+        // Re-enabling AI on the same generation re-extracts because cached full screen was cleared.
+        let (s3_up, t3_up) = cache.get_or_extract(1, 10, true, || {
+            extracts += 1;
+            "line1\nline2\n".into()
+        });
+        assert_eq!(s3_up, "line1\nline2\n");
+        assert_eq!(t3_up, "line1\nline2");
+        assert_eq!(extracts, 3);
+
         // Generation advances: re-extracts.
         let (s4, t4) = cache.get_or_extract(1, 11, false, || {
             extracts += 1;
@@ -833,6 +944,19 @@ mod monitor_cache_tests {
         });
         assert_eq!(s4, "");
         assert_eq!(t4, "updated");
-        assert_eq!(extracts, 3);
+        assert_eq!(extracts, 4);
+
+        // remove() and retain_panes() drop only targeted panes.
+        cache.get_or_extract(2, 1, false, || "pane2\n".into());
+        cache.get_or_extract(3, 1, false, || "pane3\n".into());
+        cache.remove(2);
+        assert!(!cache.entries.contains_key(&2));
+        assert!(cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
+
+        let live: HashSet<PaneId> = [3].into_iter().collect();
+        cache.retain_panes(&live);
+        assert!(!cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
     }
 }

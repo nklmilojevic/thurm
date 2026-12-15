@@ -6089,5 +6089,30 @@ mod tests {
         assert_eq!(map.pop_oldest(), Some(("c".into(), 3)));
         assert_eq!(map.pop_oldest(), Some(("a".into(), 1)));
         assert_eq!(map.pop_oldest(), None);
+
+        // Duplicate-key insert overwrites value and promotes key to MRU for both into_ordered()
+        // and pop_oldest().
+        let mut dup = RecencyMap::new();
+        dup.insert("a", 1u32);
+        dup.insert("b", 2u32);
+        dup.insert("c", 3u32);
+        dup.insert("a", 10u32);
+        assert_eq!(dup.len(), 3);
+        assert_eq!(dup.get("a"), Some(&10));
+        assert_eq!(
+            dup.into_ordered(),
+            vec![("b".into(), 2), ("c".into(), 3), ("a".into(), 10)]
+        );
+
+        let mut dup_pop = RecencyMap::new();
+        dup_pop.insert("a", 1u32);
+        dup_pop.insert("b", 2u32);
+        dup_pop.insert("c", 3u32);
+        dup_pop.insert("a", 10u32);
+        dup_pop.insert("b", 20u32);
+        assert_eq!(dup_pop.pop_oldest(), Some(("c".into(), 3)));
+        assert_eq!(dup_pop.pop_oldest(), Some(("a".into(), 10)));
+        assert_eq!(dup_pop.pop_oldest(), Some(("b".into(), 20)));
+        assert_eq!(dup_pop.pop_oldest(), None);
     }
 }

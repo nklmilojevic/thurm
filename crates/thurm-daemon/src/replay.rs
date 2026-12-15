@@ -1091,5 +1091,19 @@ mod tests {
         // Split 4-byte UTF-8 sequence across chunks plus invalid byte.
         assert_eq!(ring.decode_utf8_stream(b"a\xffb\xf0\x9f".to_vec()), "a\u{FFFD}b");
         assert_eq!(ring.decode_utf8_stream(b"\x9a\x80!".to_vec()), "🚀!");
+
+        // 4-byte UTF-8 sequence split across three chunks.
+        assert_eq!(ring.decode_utf8_stream(&b"\xf0"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"\x9f"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"\x9a\x80"[..]), "🚀");
+
+        // Carried incomplete sequence followed by an invalid continuation byte.
+        assert_eq!(ring.decode_utf8_stream(&b"\xf0\x9f"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"X"[..]), "\u{FFFD}X");
+
+        // Cow::Borrowed slice containing invalid and incomplete UTF-8.
+        let borrowed_lossy = ring.decode_utf8_stream(&b"hi\xff\xf0\x9f"[..]);
+        assert!(matches!(borrowed_lossy, Cow::Owned(ref s) if s == "hi\u{FFFD}"));
+        assert_eq!(ring.decode_utf8_stream(&b"\x9a\x80"[..]), "🚀");
     }
 }

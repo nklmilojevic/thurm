@@ -1051,16 +1051,65 @@ fn listener_from_socket_fdinfo(si: &SocketFdInfo) -> Option<Listener> {
     Some(Listener { port, address })
 }
 
-/// The TCP sockets each of `pids` listens on, with their addresses, directly via macOS `libproc`
-/// (`PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO`, no `/usr/sbin/lsof` subprocess).
 #[cfg(target_os = "macos")]
-pub fn listeners(pids: &[u32]) -> Option<Listening> {
-    const MAX_FDS_PER_PID: usize = 262_144;
+const MAX_FDS_PER_PID: usize = 262_144;
+
+#[cfg(target_os = "macos")]
+struct FdListResult {
+    count: usize,
+    unread: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_pid_fds_with(
+    needed_bytes: usize,
+    max_fds: usize,
+    fds: &mut Vec<libc::proc_fdinfo>,
+    mut read_once: impl FnMut(&mut [libc::proc_fdinfo]) -> (i32, Option<i32>),
+) -> FdListResult {
+    let fdinfo_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut cap = (needed_bytes / fdinfo_size)
+        .saturating_add(16)
+        .min(max_fds)
+        .max(1);
+    for attempt in 0..3 {
+        fds.resize(cap, unsafe { std::mem::zeroed() });
+        let buf_bytes = cap.saturating_mul(fdinfo_size).min(i32::MAX as usize);
+        let (got, errno) = read_once(&mut fds[..cap]);
+        if got <= 0 {
+            let benign = matches!(errno, Some(libc::ESRCH))
+                || (got == 0 && matches!(errno, Some(0) | None));
+            return FdListResult {
+                count: 0,
+                unread: !benign,
+            };
+        }
+        let truncated = (got as usize) >= buf_bytes;
+        if truncated && attempt + 1 < 3 && cap < max_fds {
+            cap = cap.saturating_mul(2).min(max_fds);
+            continue;
+        }
+        let count = ((got as usize) / fdinfo_size).min(cap);
+        return FdListResult {
+            count,
+            unread: truncated,
+        };
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+#[cfg(target_os = "macos")]
+fn listeners_macos_with(
+    pids: &[u32],
+    max_fds: usize,
+    mut probe_needed: impl FnMut(u32) -> (i32, Option<i32>),
+    mut list_fds: impl FnMut(u32, &mut [libc::proc_fdinfo]) -> (i32, Option<i32>),
+    mut read_socket: impl FnMut(u32, i32, &mut SocketFdInfo) -> (i32, Option<i32>),
+) -> Listening {
     let mut out = Listening::default();
     if pids.is_empty() {
-        return Some(out);
+        return out;
     }
-    let fdinfo_size = std::mem::size_of::<libc::proc_fdinfo>();
     let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
     let mut seen_pids = std::collections::HashSet::with_capacity(pids.len());
     let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
@@ -1068,86 +1117,34 @@ pub fn listeners(pids: &[u32]) -> Option<Listening> {
         if pid == 0 || pid > i32::MAX as u32 || !seen_pids.insert(pid) {
             continue;
         }
-        let needed = unsafe {
-            *libc::__error() = 0;
-            libc::proc_pidinfo(
-                pid as i32,
-                libc::PROC_PIDLISTFDS,
-                0,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
+        let (needed, errno) = probe_needed(pid);
         if needed <= 0 {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => {}
-                Some(0) | None if needed == 0 => {}
-                _ => {
-                    out.unread.insert(pid);
-                }
+            let benign = matches!(errno, Some(libc::ESRCH))
+                || (needed == 0 && matches!(errno, Some(0) | None));
+            if !benign {
+                out.unread.insert(pid);
             }
             continue;
         }
-        let mut cap = ((needed as usize) / fdinfo_size)
-            .saturating_add(16)
-            .min(MAX_FDS_PER_PID);
-        let mut got_bytes = 0i32;
-        let mut ok = false;
-        for _ in 0..3 {
-            fds.resize(cap, unsafe { std::mem::zeroed() });
-            let buf_bytes = (cap * fdinfo_size).min(i32::MAX as usize) as i32;
-            let got = unsafe {
-                *libc::__error() = 0;
-                libc::proc_pidinfo(
-                    pid as i32,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast(),
-                    buf_bytes,
-                )
-            };
-            if got <= 0 {
-                match std::io::Error::last_os_error().raw_os_error() {
-                    Some(libc::ESRCH) => {}
-                    Some(0) | None if got == 0 => {}
-                    _ => {
-                        out.unread.insert(pid);
-                    }
-                }
-                break;
-            }
-            if (got as usize) >= cap * fdinfo_size && cap < MAX_FDS_PER_PID {
-                cap = cap.saturating_mul(2).min(MAX_FDS_PER_PID);
-                continue;
-            }
-            got_bytes = got;
-            ok = true;
-            break;
+        let res = fetch_pid_fds_with(needed as usize, max_fds, &mut fds, |buf| {
+            list_fds(pid, buf)
+        });
+        if res.unread {
+            out.unread.insert(pid);
         }
-        if !ok {
-            continue;
-        }
-        let count = ((got_bytes as usize) / fdinfo_size).min(fds.len());
-        for fd in &fds[..count] {
+        for fd in &fds[..res.count] {
             if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
                 continue;
             }
             let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
-            let sz = unsafe {
-                *libc::__error() = 0;
-                libc::proc_pidfdinfo(
-                    pid as i32,
-                    fd.proc_fd,
-                    PROC_PIDFDSOCKETINFO,
-                    (&mut si as *mut SocketFdInfo).cast(),
-                    sockinfo_size,
-                )
-            };
+            let (sz, errno) = read_socket(pid, fd.proc_fd, &mut si);
             if sz != sockinfo_size {
-                if matches!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EPERM | libc::EACCES)
-                ) {
+                let benign = sz <= 0
+                    && matches!(
+                        errno,
+                        Some(libc::EBADF | libc::ENOTSOCK | libc::ESRCH | libc::ENOENT)
+                    );
+                if !benign {
                     out.unread.insert(pid);
                 }
                 continue;
@@ -1160,7 +1157,58 @@ pub fn listeners(pids: &[u32]) -> Option<Listening> {
             }
         }
     }
-    Some(out)
+    out
+}
+
+/// The TCP sockets each of `pids` listens on, with their addresses, directly via macOS `libproc`
+/// (`PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO`, no `/usr/sbin/lsof` subprocess).
+#[cfg(target_os = "macos")]
+pub fn listeners(pids: &[u32]) -> Option<Listening> {
+    let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+    Some(listeners_macos_with(
+        pids,
+        MAX_FDS_PER_PID,
+        |pid| {
+            let needed = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (needed, std::io::Error::last_os_error().raw_os_error())
+        },
+        |pid, buf| {
+            let buf_bytes = std::mem::size_of_val(buf).min(i32::MAX as usize) as i32;
+            let got = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                )
+            };
+            (got, std::io::Error::last_os_error().raw_os_error())
+        },
+        |pid, fd, si| {
+            let sz = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidfdinfo(
+                    pid as i32,
+                    fd,
+                    PROC_PIDFDSOCKETINFO,
+                    (si as *mut SocketFdInfo).cast(),
+                    sockinfo_size,
+                )
+            };
+            (sz, std::io::Error::last_os_error().raw_os_error())
+        },
+    ))
 }
 
 /// The TCP sockets each of `pids` listens on, with their addresses (one `lsof` call); `None`
@@ -2011,6 +2059,309 @@ mod proc_tests {
         assert!(found.unread.contains(&1), "{found:?}");
         assert!(!found.unread.contains(&me));
         assert!(found.by_pid[&me].iter().any(|l| l.port == port));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn listener_from_socket_fdinfo_handles_families_flags_and_states() {
+        let make_si = |family: i32, kind: i32, state: i32, port: u16, vflag: u8, addr: [u8; 16]| {
+            let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+            si.soi_family = family;
+            si.soi_kind = kind;
+            si.tcpsi_state = state;
+            si.insi_lport = u16::to_be(port) as i32;
+            si.insi_vflag = vflag;
+            si.insi_laddr = addr;
+            si
+        };
+        let v4_bytes = |a: [u8; 4]| {
+            let mut b = [0u8; 16];
+            b[12..16].copy_from_slice(&a);
+            b
+        };
+
+        // IPv4 wildcard 0.0.0.0.
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            8080,
+            INI_IPV4,
+            v4_bytes([0, 0, 0, 0]),
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 8080,
+                address: "0.0.0.0".into(),
+            })
+        );
+
+        // Dual-stack [::] with both INI_IPV6 | INI_IPV4 set.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            3000,
+            INI_IPV6 | INI_IPV4,
+            [0u8; 16],
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 3000,
+                address: "::".into(),
+            })
+        );
+
+        // IPv4-mapped ::ffff:127.0.0.1 with AF_INET6 + INI_IPV6.
+        let mapped = std::net::Ipv4Addr::new(127, 0, 0, 1)
+            .to_ipv6_mapped()
+            .octets();
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            5173,
+            INI_IPV6,
+            mapped,
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 5173,
+                address: "127.0.0.1".into(),
+            })
+        );
+
+        // IPv4-mapped ::ffff:127.0.0.1 on AF_INET6 socket with only INI_IPV4 flag.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            5174,
+            INI_IPV4,
+            mapped,
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 5174,
+                address: "127.0.0.1".into(),
+            })
+        );
+
+        // Non-LISTEN (TSI_S_ESTABLISHED = 4).
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            4,
+            8080,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Non-TCP socket (SOCKINFO_IN = 1).
+        let si = make_si(
+            libc::AF_INET,
+            1,
+            TSI_S_LISTEN,
+            8080,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Port 0.
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            0,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Missing vflag.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            8080,
+            0,
+            [0u8; 16],
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_listeners_marks_unread_on_truncation_cap_and_non_benign_fdinfo_errors() {
+        let fdinfo_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+        let sock_fd = |fd: i32| libc::proc_fdinfo {
+            proc_fd: fd,
+            proc_fdtype: PROX_FDTYPE_SOCKET,
+        };
+        let fill_listener = |si: &mut SocketFdInfo, port: u16| {
+            si.soi_family = libc::AF_INET;
+            si.soi_kind = SOCKINFO_TCP;
+            si.tcpsi_state = TSI_S_LISTEN;
+            si.insi_lport = u16::to_be(port) as i32;
+            si.insi_vflag = INI_IPV4;
+            si.insi_laddr[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        };
+
+        // 1. Retry succeeds on second attempt after truncation: complete, not unread.
+        let mut caps = Vec::new();
+        let mut fds = Vec::new();
+        let res = fetch_pid_fds_with(fdinfo_size, 100, &mut fds, |buf| {
+            caps.push(buf.len());
+            if caps.len() == 1 {
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            } else {
+                buf[0] = sock_fd(3);
+                (fdinfo_size as i32, Some(0))
+            }
+        });
+        assert_eq!(caps, vec![17, 34]);
+        assert!(!res.unread);
+        assert_eq!(res.count, 1);
+
+        // 2. Cap truncation (cap == max_fds still full): marks unread AND still scans partial fds.
+        let mut cap_attempts = 0usize;
+        let found = listeners_macos_with(
+            &[10],
+            4,
+            |_| ((4 * fdinfo_size) as i32, Some(0)),
+            |_, buf| {
+                cap_attempts += 1;
+                assert_eq!(buf.len(), 4);
+                buf[0] = sock_fd(7);
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            },
+            |_, fd, si| {
+                if fd == 7 {
+                    fill_listener(si, 8001);
+                    (sockinfo_size, Some(0))
+                } else {
+                    (0, Some(libc::EBADF))
+                }
+            },
+        );
+        assert_eq!(cap_attempts, 1);
+        assert!(found.unread.contains(&10));
+        assert_eq!(
+            found.by_pid.get(&10),
+            Some(&vec![Listener {
+                port: 8001,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 3. Retry exhaustion (all 3 attempts fill buffer while cap < max_fds): marks unread AND
+        //    still scans partial fds from the final attempt.
+        let mut exhausted_caps = Vec::new();
+        let found = listeners_macos_with(
+            &[20],
+            200,
+            |_| (fdinfo_size as i32, Some(0)),
+            |_, buf| {
+                exhausted_caps.push(buf.len());
+                buf[0] = sock_fd(9);
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            },
+            |_, fd, si| {
+                if fd == 9 {
+                    fill_listener(si, 8002);
+                    (sockinfo_size, Some(0))
+                } else {
+                    (0, Some(libc::ENOTSOCK))
+                }
+            },
+        );
+        assert_eq!(exhausted_caps, vec![17, 34, 68]);
+        assert!(found.unread.contains(&20));
+        assert_eq!(
+            found.by_pid.get(&20),
+            Some(&vec![Listener {
+                port: 8002,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 4. Benign proc_pidfdinfo errors (EBADF, ENOTSOCK, ESRCH, ENOENT) do not mark unread.
+        let found = listeners_macos_with(
+            &[30],
+            64,
+            |_| ((5 * fdinfo_size) as i32, Some(0)),
+            |_, buf| {
+                for (i, fd_num) in [10, 11, 12, 13, 14].into_iter().enumerate() {
+                    buf[i] = sock_fd(fd_num);
+                }
+                ((5 * fdinfo_size) as i32, Some(0))
+            },
+            |_, fd, si| match fd {
+                10 => (0, Some(libc::EBADF)),
+                11 => (0, Some(libc::ENOTSOCK)),
+                12 => (0, Some(libc::ESRCH)),
+                13 => (0, Some(libc::ENOENT)),
+                14 => {
+                    fill_listener(si, 8003);
+                    (sockinfo_size, Some(0))
+                }
+                _ => unreachable!(),
+            },
+        );
+        assert!(!found.unread.contains(&30));
+        assert_eq!(
+            found.by_pid.get(&30),
+            Some(&vec![Listener {
+                port: 8003,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 5. Non-benign proc_pidfdinfo errors (EPERM, ENOMEM, unexpected short read, zero with no
+        //    errno) fail closed into unread while still keeping listeners from other readable FDs.
+        for (pid, err_resp) in [
+            (41, (0, Some(libc::EPERM))),
+            (42, (0, Some(libc::ENOMEM))),
+            (43, (sockinfo_size / 2, Some(0))),
+            (44, (0, Some(0))),
+        ] {
+            let found = listeners_macos_with(
+                &[pid],
+                64,
+                |_| ((2 * fdinfo_size) as i32, Some(0)),
+                |_, buf| {
+                    buf[0] = sock_fd(20);
+                    buf[1] = sock_fd(21);
+                    ((2 * fdinfo_size) as i32, Some(0))
+                },
+                |_, fd, si| {
+                    if fd == 20 {
+                        err_resp
+                    } else {
+                        fill_listener(si, 8010);
+                        (sockinfo_size, Some(0))
+                    }
+                },
+            );
+            assert!(
+                found.unread.contains(&pid),
+                "pid {pid} with response {err_resp:?} must be marked unread"
+            );
+            assert_eq!(
+                found.by_pid.get(&pid),
+                Some(&vec![Listener {
+                    port: 8010,
+                    address: "127.0.0.1".into(),
+                }])
+            );
+        }
     }
 
     #[test]

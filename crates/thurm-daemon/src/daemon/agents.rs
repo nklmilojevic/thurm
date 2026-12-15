@@ -41,23 +41,27 @@ impl GitProbeCache {
     fn get_or_probe(
         &mut self,
         cwd: &str,
-        now: Instant,
+        mut now: impl FnMut() -> Instant,
         probe: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
     ) -> Option<thurm_proto::GitInfo> {
+        let started = now();
         if let Some((at, info)) = self.entries.get(cwd)
-            && now.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
+            && started.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
         {
             return info.clone();
         }
         let info = probe(cwd);
-        if self.entries.len() >= GIT_PROBE_CACHE_MAX {
-            self.entries
-                .retain(|_, (at, _)| now.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL);
+        let finished = now();
+        if self.entries.len() >= GIT_PROBE_CACHE_MAX && !self.entries.contains_key(cwd) {
+            self.entries.retain(|_, (at, _)| {
+                finished.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
+            });
             if self.entries.len() >= GIT_PROBE_CACHE_MAX {
                 self.entries.clear();
             }
         }
-        self.entries.insert(cwd.to_owned(), (now, info.clone()));
+        self.entries
+            .insert(cwd.to_owned(), (finished, info.clone()));
         info
     }
 }
@@ -99,7 +103,7 @@ impl Daemon {
                     continue;
                 }
             }
-            let info = cache.get_or_probe(&cwd, Instant::now(), crate::git::probe);
+            let info = cache.get_or_probe(&cwd, Instant::now, crate::git::probe);
             let mut st = pane.state.lock();
             if st.is_hidden() {
                 continue;
@@ -1531,36 +1535,109 @@ mod git_probe_cache_tests {
         let t0 = Instant::now();
         let mut calls = 0usize;
 
-        let first = cache.get_or_probe("/repo", t0, |_| {
-            calls += 1;
-            Some(fake_git("main"))
-        });
+        let first = cache.get_or_probe(
+            "/repo",
+            || t0,
+            |_| {
+                calls += 1;
+                Some(fake_git("main"))
+            },
+        );
         assert_eq!(first, Some(fake_git("main")));
         assert_eq!(calls, 1);
 
         // Same cwd within TTL hits cache without re-running probe.
-        let second = cache.get_or_probe("/repo", t0 + Duration::from_millis(500), |_| {
-            calls += 1;
-            Some(fake_git("stale"))
-        });
+        let second = cache.get_or_probe(
+            "/repo",
+            || t0 + Duration::from_millis(500),
+            |_| {
+                calls += 1;
+                Some(fake_git("stale"))
+            },
+        );
         assert_eq!(second, Some(fake_git("main")));
         assert_eq!(calls, 1);
 
         // Different cwd probes independently.
-        let other = cache.get_or_probe("/other", t0 + Duration::from_millis(500), |_| {
-            calls += 1;
-            None
-        });
+        let other = cache.get_or_probe(
+            "/other",
+            || t0 + Duration::from_millis(500),
+            |_| {
+                calls += 1;
+                None
+            },
+        );
         assert_eq!(other, None);
         assert_eq!(calls, 2);
 
         // After TTL expires, probes again.
-        let refreshed = cache.get_or_probe("/repo", t0 + GIT_PROBE_DEDUP_TTL, |_| {
-            calls += 1;
-            Some(fake_git("feat"))
-        });
+        let refreshed = cache.get_or_probe(
+            "/repo",
+            || t0 + GIT_PROBE_DEDUP_TTL,
+            |_| {
+                calls += 1;
+                Some(fake_git("feat"))
+            },
+        );
         assert_eq!(refreshed, Some(fake_git("feat")));
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn slow_probe_uses_completion_timestamp_for_ttl() {
+        let mut cache = GitProbeCache::new();
+        let clock = std::cell::Cell::new(Instant::now());
+        let mut calls = 0usize;
+
+        let first = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |_| {
+                calls += 1;
+                clock.set(clock.get() + GIT_PROBE_DEDUP_TTL + Duration::from_millis(250));
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(first, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Immediate follow-up after a probe slower than TTL must still hit cache.
+        let immediate = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(immediate, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Follow-up within TTL after completion also hits cache.
+        clock.set(clock.get() + Duration::from_millis(500));
+        let within_ttl = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(within_ttl, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Once TTL elapses from completion time, probes again.
+        clock.set(clock.get() + GIT_PROBE_DEDUP_TTL);
+        let refreshed = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |_| {
+                calls += 1;
+                Some(fake_git("next"))
+            },
+        );
+        assert_eq!(refreshed, Some(fake_git("next")));
+        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -1568,7 +1645,7 @@ mod git_probe_cache_tests {
         let mut cache = GitProbeCache::new();
         let t0 = Instant::now();
         for i in 0..(GIT_PROBE_CACHE_MAX + 32) {
-            cache.get_or_probe(&format!("/repo/{i}"), t0, |_| None);
+            cache.get_or_probe(&format!("/repo/{i}"), || t0, |_| None);
         }
         assert!(cache.entries.len() <= GIT_PROBE_CACHE_MAX);
     }
