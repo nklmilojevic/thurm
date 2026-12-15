@@ -1073,9 +1073,9 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
     }
 
     let firstSeq: UInt64
-    let steps: [Step]
-    let startedAtMs: UInt64?
-    let endedAtMs: UInt64?
+    private(set) var steps: [Step]
+    private(set) var startedAtMs: UInt64?
+    private(set) var endedAtMs: UInt64?
 
     init(
         firstSeq: UInt64,
@@ -1091,6 +1091,37 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
         }
         self.startedAtMs = startedAtMs ?? toolTimestamps.min()
         self.endedAtMs = endedAtMs ?? toolTimestamps.max()
+    }
+
+    fileprivate init(
+        firstSeq: UInt64,
+        steps: [Step],
+        precomputedStartedAtMs: UInt64?,
+        precomputedEndedAtMs: UInt64?
+    ) {
+        self.firstSeq = firstSeq
+        self.steps = steps
+        self.startedAtMs = precomputedStartedAtMs
+        self.endedAtMs = precomputedEndedAtMs
+    }
+
+    fileprivate mutating func appendStep(_ step: Step, toolTimestampMs: UInt64?) -> Int {
+        let stepIdx = steps.count
+        steps.append(step)
+        if let ts = toolTimestampMs {
+            startedAtMs = startedAtMs.map { min($0, ts) } ?? ts
+            endedAtMs = endedAtMs.map { max($0, ts) } ?? ts
+        }
+        return stepIdx
+    }
+
+    fileprivate mutating func updateTool(at stepIdx: Int, run: AgentToolRun, addedTimestampMs: UInt64?) {
+        guard stepIdx < steps.count else { return }
+        steps[stepIdx] = .tool(run)
+        if let ts = addedTimestampMs {
+            startedAtMs = startedAtMs.map { min($0, ts) } ?? ts
+            endedAtMs = endedAtMs.map { max($0, ts) } ?? ts
+        }
     }
 
     var id: String { "activity-\(firstSeq)" }
@@ -1382,6 +1413,11 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
         }
     }
 
+    fileprivate var isActivity: Bool {
+        if case .activity = self { return true }
+        return false
+    }
+
     static func group(from timeline: [AgentTimelineEntry]) -> [AgentChatDisplayItem] {
         var result: [AgentChatDisplayItem] = []
         var pendingSteps: [AgentChatActivityGroup.Step] = []
@@ -1416,12 +1452,9 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
         return result
     }
 
-    /// Computes turn summaries keyed by the terminating assistant `id` in `displayItems`.
-    static func turnSummaries(
-        in displayItems: [AgentChatDisplayItem],
-        gitRoot: String? = nil,
-        cwd: String? = nil
-    ) -> [String: AgentTurnSummary] {
+    /// Fold state for `AgentChatDisplayItem.turnSummaries`, enabling O(tail) incremental updates
+    /// when only trailing items of `displayItems` change during live streaming.
+    struct TurnSummaryFoldState: Sendable {
         var summaries: [String: AgentTurnSummary] = [:]
         var turnStartMs: UInt64?
         var turnSteps = 0
@@ -1431,7 +1464,7 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
         var lastGroupEndMs: UInt64?
         var turnTokenSummary: String?
 
-        func resetTurn(startMs: UInt64?) {
+        private mutating func resetTurn(startMs: UInt64?) {
             turnStartMs = startMs
             turnSteps = 0
             turnFiles.removeAll(keepingCapacity: true)
@@ -1441,7 +1474,11 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
             turnTokenSummary = nil
         }
 
-        for item in displayItems {
+        mutating func consume(
+            _ item: AgentChatDisplayItem,
+            gitRoot: String?,
+            cwd: String?
+        ) {
             switch item {
             case .user(_, _, let ts):
                 resetTurn(startMs: ts)
@@ -1461,7 +1498,7 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
                     turnTokenSummary = trimmedText
                 }
             case .assistant(_, _, let assistantTs):
-                guard turnSteps > 0 || !turnFiles.isEmpty || turnTokenSummary != nil else { continue }
+                guard turnSteps > 0 || !turnFiles.isEmpty || turnTokenSummary != nil else { return }
                 let start = turnStartMs ?? lastGroupStartMs
                 let end = assistantTs ?? lastGroupEndMs
                 let elapsed: TimeInterval? = {
@@ -1479,7 +1516,19 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
                 break
             }
         }
-        return summaries
+    }
+
+    /// Computes turn summaries keyed by the terminating assistant `id` in `displayItems`.
+    static func turnSummaries(
+        in displayItems: [AgentChatDisplayItem],
+        gitRoot: String? = nil,
+        cwd: String? = nil
+    ) -> [String: AgentTurnSummary] {
+        var state = TurnSummaryFoldState()
+        for item in displayItems {
+            state.consume(item, gitRoot: gitRoot, cwd: cwd)
+        }
+        return state.summaries
     }
 }
 
@@ -2338,17 +2387,52 @@ final class PaneAgentStream: ObservableObject {
     /// initial/resync snapshot racing with earlier live deltas from a true same-session truncation.
     private var lastSnapshotMaxSeq: UInt64 = 0
 
+    private struct DerivedToolLocation {
+        let timelineIdx: Int
+        let displayIdx: Int
+        let stepIdx: Int
+    }
+
+    /// Auxiliary indexes mirroring `AgentTimelineEntry.build` + `AgentChatDisplayItem.group`
+    /// so tail-only live deltas update `timeline`, `displayItems`, and `attachmentsBySeq` in O(k).
+    private var derivedToolLocByCallId: [String: DerivedToolLocation] = [:]
+    private var derivedOpenTools: [DerivedToolLocation] = []
+    /// Recent `(revision, minMutatedDisplayIndex)` log for incremental `AgentTurnSummaryCache`.
+    private var displayMutationLog: [(revision: UInt64, minIndex: Int)] = []
+    private static let maxDisplayMutationLog = 64
+
     @Published private(set) var supportState: SupportState = .unknown
     @Published private(set) var supported: Bool? = nil
     @Published private(set) var agentKind: String? = nil
     @Published private(set) var sessionId: String? = nil
-    @Published private(set) var items: [AgentItem] = []
-    @Published private(set) var timeline: [AgentTimelineEntry] = []
-    @Published private(set) var displayItems: [AgentChatDisplayItem] = []
+    private(set) var items: [AgentItem] = []
+    private(set) var timeline: [AgentTimelineEntry] = []
+    private(set) var displayItems: [AgentChatDisplayItem] = []
+    /// Monotonic counter bumped whenever `displayItems` changes so caches (`AgentTurnSummaryCache`)
+    /// can check staleness in O(1) without deep array comparison.
+    private(set) var displayItemsRevision: UInt64 = 0
+    /// Monotonic counter bumped only on full `rebuildDerivedViews` (snapshot, reset, or trim).
+    private(set) var displayItemsRebuildGeneration: UInt64 = 0
+
+    /// Returns the smallest `displayItems` index mutated strictly after `revision` within the
+    /// current `displayItemsRebuildGeneration`, or `nil` if the caller must perform a full scan.
+    func earliestMutatedDisplayIndex(after revision: UInt64, rebuildGeneration: UInt64) -> Int? {
+        guard rebuildGeneration == displayItemsRebuildGeneration else { return nil }
+        guard revision <= displayItemsRevision else { return nil }
+        if revision == displayItemsRevision { return displayItems.count }
+        guard let oldest = displayMutationLog.first, oldest.revision <= revision + 1 else {
+            return nil
+        }
+        var minIdx = Int.max
+        for entry in displayMutationLog where entry.revision > revision {
+            if entry.minIndex < minIdx { minIdx = entry.minIndex }
+        }
+        return minIdx == Int.max ? displayItems.count : minIdx
+    }
     #if os(macOS)
     @Published private(set) var cachedTranscriptPlan: [AgentPlanStep]? = nil
     #endif
-    @Published private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
+    private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
     @Published private(set) var hasMore = false
     @Published private(set) var totalItems: UInt64 = 0
     @Published private(set) var liveUpdateRevision: UInt64 = 0
@@ -2396,23 +2480,235 @@ final class PaneAgentStream: ObservableObject {
             .sorted { $0.seq < $1.seq }
     }
 
-    private static func indexAttachments(_ list: [AgentItem]) -> [UInt64: [AgentMediaRef]] {
-        var map: [UInt64: [AgentMediaRef]] = [:]
-        for item in list where !item.attachments.isEmpty {
-            map[item.seq] = item.attachments
+    private nonisolated static func strictlyIncreasingAfter(
+        _ list: [AgentItem],
+        lastSeq: UInt64
+    ) -> Bool {
+        var prev = lastSeq
+        for item in list {
+            if item.seq <= prev { return false }
+            prev = item.seq
         }
-        return map
+        return true
+    }
+
+    @discardableResult
+    private static func applyItems(
+        _ newItems: [AgentItem],
+        toTimeline entries: inout [AgentTimelineEntry],
+        toDisplayItems display: inout [AgentChatDisplayItem],
+        toAttachments attachments: inout [UInt64: [AgentMediaRef]],
+        toolLocByCallId: inout [String: DerivedToolLocation],
+        openTools: inout [DerivedToolLocation]
+    ) -> Int {
+        var minMutatedDisplayIdx = display.count
+
+        func noteDisplayMutation(_ idx: Int) {
+            if idx < minMutatedDisplayIdx { minMutatedDisplayIdx = idx }
+        }
+
+        func appendActivityStep(
+            _ step: AgentChatActivityGroup.Step,
+            toolTimestampMs: UInt64?
+        ) -> (displayIdx: Int, stepIdx: Int) {
+            if !display.isEmpty, display[display.count - 1].isActivity {
+                var removed = display.removeLast()
+                if case .activity(var group) = removed {
+                    removed = .notice(seq: 0, text: "", isError: false)
+                    let stepIdx = group.appendStep(step, toolTimestampMs: toolTimestampMs)
+                    let displayIdx = display.count
+                    noteDisplayMutation(displayIdx)
+                    display.append(.activity(group))
+                    return (displayIdx, stepIdx)
+                }
+                display.append(removed)
+            }
+            let displayIdx = display.count
+            noteDisplayMutation(displayIdx)
+            display.append(.activity(AgentChatActivityGroup(
+                firstSeq: step.seq,
+                steps: [step],
+                precomputedStartedAtMs: toolTimestampMs,
+                precomputedEndedAtMs: toolTimestampMs
+            )))
+            return (displayIdx, 0)
+        }
+
+        func updateToolInDisplay(
+            at loc: DerivedToolLocation,
+            run: AgentToolRun,
+            addedTimestampMs: UInt64?
+        ) {
+            guard loc.displayIdx < display.count,
+                  display[loc.displayIdx].isActivity else { return }
+            let placeholder: AgentChatDisplayItem = .notice(seq: 0, text: "", isError: false)
+            var slot = placeholder
+            swap(&display[loc.displayIdx], &slot)
+            if case .activity(var group) = slot {
+                slot = placeholder
+                if loc.stepIdx < group.steps.count {
+                    noteDisplayMutation(loc.displayIdx)
+                    group.updateTool(at: loc.stepIdx, run: run, addedTimestampMs: addedTimestampMs)
+                }
+                display[loc.displayIdx] = .activity(group)
+            } else {
+                display[loc.displayIdx] = slot
+            }
+        }
+
+        func settleOpenTools() {
+            guard !openTools.isEmpty else { return }
+            for loc in openTools {
+                if loc.timelineIdx < entries.count,
+                   case .tool(var run) = entries[loc.timelineIdx],
+                   !run.completed {
+                    run.completed = true
+                    entries[loc.timelineIdx] = .tool(run)
+                    updateToolInDisplay(at: loc, run: run, addedTimestampMs: nil)
+                }
+            }
+            openTools.removeAll(keepingCapacity: true)
+        }
+
+        for item in newItems {
+            if !item.attachments.isEmpty {
+                attachments[item.seq] = item.attachments
+            }
+            switch item.kind {
+            case .user(let text):
+                settleOpenTools()
+                noteDisplayMutation(display.count)
+                entries.append(.user(seq: item.seq, text: text, timestampMs: item.timestampMs))
+                display.append(.user(seq: item.seq, text: text, timestampMs: item.timestampMs))
+            case .assistant(let text):
+                noteDisplayMutation(display.count)
+                entries.append(.assistant(seq: item.seq, text: text, timestampMs: item.timestampMs))
+                display.append(.assistant(seq: item.seq, text: text, timestampMs: item.timestampMs))
+            case .thinking(let text):
+                entries.append(.thinking(seq: item.seq, text: text))
+                _ = appendActivityStep(.thinking(seq: item.seq, text: text), toolTimestampMs: nil)
+            case .toolCall(let callId, let name, let summary, let detail, let isDiff):
+                let run = AgentToolRun(
+                    seq: item.seq,
+                    callId: callId,
+                    name: name,
+                    summary: summary,
+                    detail: detail,
+                    isDiff: isDiff,
+                    output: nil,
+                    isError: false,
+                    truncated: false,
+                    completed: false,
+                    timestampMs: item.timestampMs
+                )
+                let timelineIdx = entries.count
+                entries.append(.tool(run))
+                let (displayIdx, stepIdx) = appendActivityStep(.tool(run), toolTimestampMs: run.timestampMs)
+                let loc = DerivedToolLocation(timelineIdx: timelineIdx, displayIdx: displayIdx, stepIdx: stepIdx)
+                if !callId.isEmpty {
+                    toolLocByCallId[callId] = loc
+                }
+                openTools.append(loc)
+            case .toolResult(let callId, let name, let output, let isError, let truncated):
+                if !callId.isEmpty, let loc = toolLocByCallId[callId],
+                   loc.timelineIdx < entries.count,
+                   case .tool(var run) = entries[loc.timelineIdx] {
+                    run.output = output
+                    run.isError = isError
+                    run.truncated = truncated
+                    run.completed = true
+                    if run.name.isEmpty, let name { run.name = name }
+                    var addedTs: UInt64? = nil
+                    if run.timestampMs == nil, let ts = item.timestampMs {
+                        run.timestampMs = ts
+                        addedTs = ts
+                    }
+                    entries[loc.timelineIdx] = .tool(run)
+                    updateToolInDisplay(at: loc, run: run, addedTimestampMs: addedTs)
+                    openTools.removeAll { $0.timelineIdx == loc.timelineIdx }
+                } else {
+                    let run = AgentToolRun(
+                        seq: item.seq,
+                        callId: callId,
+                        name: name ?? "Tool",
+                        summary: isError ? "Failed" : "Result",
+                        detail: nil,
+                        isDiff: false,
+                        output: output,
+                        isError: isError,
+                        truncated: truncated,
+                        completed: true,
+                        timestampMs: item.timestampMs
+                    )
+                    entries.append(.tool(run))
+                    _ = appendActivityStep(.tool(run), toolTimestampMs: run.timestampMs)
+                }
+            case .notice(let text, let isError):
+                noteDisplayMutation(display.count)
+                entries.append(.notice(seq: item.seq, text: text, isError: isError))
+                display.append(.notice(seq: item.seq, text: text, isError: isError))
+            case .other(let label, let text):
+                noteDisplayMutation(display.count)
+                entries.append(.other(seq: item.seq, label: label, text: text))
+                display.append(.other(seq: item.seq, label: label, text: text))
+            }
+        }
+        return minMutatedDisplayIdx
     }
 
     private func rebuildDerivedViews(from nextItems: [AgentItem]) {
-        attachmentsBySeq = Self.indexAttachments(nextItems)
-        let built = AgentTimelineEntry.build(from: nextItems)
-        timeline = built
-        displayItems = AgentChatDisplayItem.group(from: built)
+        var nextTimeline: [AgentTimelineEntry] = []
+        nextTimeline.reserveCapacity(nextItems.count)
+        var nextDisplay: [AgentChatDisplayItem] = []
+        nextDisplay.reserveCapacity(nextItems.count / 2 + 1)
+        var nextAttachments: [UInt64: [AgentMediaRef]] = [:]
+        var nextToolLocByCallId: [String: DerivedToolLocation] = [:]
+        var nextOpenTools: [DerivedToolLocation] = []
+
+        Self.applyItems(
+            nextItems,
+            toTimeline: &nextTimeline,
+            toDisplayItems: &nextDisplay,
+            toAttachments: &nextAttachments,
+            toolLocByCallId: &nextToolLocByCallId,
+            openTools: &nextOpenTools
+        )
+
+        derivedToolLocByCallId = nextToolLocByCallId
+        derivedOpenTools = nextOpenTools
+        attachmentsBySeq = nextAttachments
+        timeline = nextTimeline
+        displayItems = nextDisplay
+        displayItemsRevision &+= 1
+        displayItemsRebuildGeneration &+= 1
+        displayMutationLog.removeAll(keepingCapacity: true)
         #if os(macOS)
         let nextPlan = AgentPlanCardModel.parseLatestTranscriptPlan(in: nextItems)
         if cachedTranscriptPlan != nextPlan {
             cachedTranscriptPlan = nextPlan
+        }
+        #endif
+    }
+
+    private func appendDerivedViews(_ fresh: [AgentItem]) {
+        let minMutated = Self.applyItems(
+            fresh,
+            toTimeline: &timeline,
+            toDisplayItems: &displayItems,
+            toAttachments: &attachmentsBySeq,
+            toolLocByCallId: &derivedToolLocByCallId,
+            openTools: &derivedOpenTools
+        )
+        displayItemsRevision &+= 1
+        if displayMutationLog.count >= Self.maxDisplayMutationLog {
+            displayMutationLog.removeFirst(displayMutationLog.count - Self.maxDisplayMutationLog + 1)
+        }
+        displayMutationLog.append((revision: displayItemsRevision, minIndex: minMutated))
+        #if os(macOS)
+        if let updatedPlan = AgentPlanCardModel.parseLatestTranscriptPlan(in: fresh) {
+            if cachedTranscriptPlan != updatedPlan {
+                cachedTranscriptPlan = updatedPlan
+            }
         }
         #endif
     }
@@ -2549,6 +2845,7 @@ final class PaneAgentStream: ObservableObject {
         if hasMore != nextHasMore { hasMore = nextHasMore }
         if totalItems != nextTotal { totalItems = nextTotal }
         if items != nextItems {
+            objectWillChange.send()
             items = nextItems
             rebuildDerivedViews(from: nextItems)
             if !prepend {
@@ -2572,6 +2869,7 @@ final class PaneAgentStream: ObservableObject {
         if sessionId != delta.sessionId { sessionId = delta.sessionId }
 
         var itemsChanged = false
+        var incrementalAppended: [AgentItem]? = nil
         var nextHasMore = hasMore
 
         if delta.reset {
@@ -2582,6 +2880,7 @@ final class PaneAgentStream: ObservableObject {
                 nextHasMore = true
             }
             if items != next || (timeline.isEmpty && !next.isEmpty) {
+                objectWillChange.send()
                 if items != next {
                     items = next
                 }
@@ -2593,16 +2892,25 @@ final class PaneAgentStream: ObservableObject {
                 lastSnapshotMaxSeq = 0
             }
             let lastSeq = items.last?.seq ?? 0
-            let fresh = Self.dedupSorted(delta.items.filter { $0.seq > lastSeq })
+            let fresh: [AgentItem]
+            if Self.strictlyIncreasingAfter(delta.items, lastSeq: lastSeq) {
+                fresh = delta.items
+            } else {
+                fresh = Self.dedupSorted(delta.items.filter { $0.seq > lastSeq })
+            }
             if !fresh.isEmpty {
-                var next = items
-                next.append(contentsOf: fresh)
+                objectWillChange.send()
                 let deltaCeiling = retainHistoryCeilingDuringBackfill ? (maxItems * 3) : maxItems
-                if next.count > deltaCeiling {
+                if items.count + fresh.count <= deltaCeiling {
+                    items.append(contentsOf: fresh)
+                    incrementalAppended = fresh
+                } else {
+                    var next = items
+                    next.append(contentsOf: fresh)
                     next.removeFirst(next.count - deltaCeiling)
                     nextHasMore = true
+                    items = next
                 }
-                items = next
                 itemsChanged = true
             }
         }
@@ -2611,7 +2919,11 @@ final class PaneAgentStream: ObservableObject {
         if hasMore != nextHasMore { hasMore = nextHasMore }
         if totalItems != nextTotal { totalItems = nextTotal }
         if itemsChanged {
-            rebuildDerivedViews(from: items)
+            if let fresh = incrementalAppended {
+                appendDerivedViews(fresh)
+            } else {
+                rebuildDerivedViews(from: items)
+            }
             liveUpdateRevision &+= 1
         }
     }

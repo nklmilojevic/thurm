@@ -1096,4 +1096,706 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         ])
         window.orderOut(nil)
     }
+
+    func testIncrementalApplyDeltaMatchesFullRebuildAcrossStreamingLifecycle() throws {
+        let stream = PaneAgentStream(maxItems: 14)
+        var objectWillChangeCount = 0
+        let cancellable = stream.objectWillChange.sink { _ in
+            objectWillChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        func assertParity(context: String, file: StaticString = #filePath, line: UInt = #line) {
+            let expectedTimeline = AgentTimelineEntry.build(from: stream.items)
+            let expectedDisplay = AgentChatDisplayItem.group(from: expectedTimeline)
+            var expectedAttachments: [UInt64: [AgentMediaRef]] = [:]
+            for item in stream.items where !item.attachments.isEmpty {
+                expectedAttachments[item.seq] = item.attachments
+            }
+            let expectedPlan = AgentPlanCardModel.parseLatestTranscriptPlan(in: stream.items)
+
+            XCTAssertEqual(stream.timeline, expectedTimeline, "timeline mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.displayItems, expectedDisplay, "displayItems mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.attachmentsBySeq, expectedAttachments, "attachments mismatch at \(context)", file: file, line: line)
+            XCTAssertEqual(stream.cachedTranscriptPlan, expectedPlan, "plan mismatch at \(context)", file: file, line: line)
+        }
+
+        let attach1 = try XCTUnwrap(AgentMediaRef(json: [
+            "Path": [
+                "id": "aaaabbbbccccddddeeeeffff00001111",
+                "path": "artifacts/shot.png",
+            ],
+        ]))
+        let snap = AgentStreamSnapshot(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            items: [
+                AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Start"), attachments: [attach1]),
+                AgentItem(seq: 2, timestampMs: nil, kind: .toolCall(callId: "c1", name: "", summary: "run", detail: nil, isDiff: false)),
+            ],
+            hasMore: false,
+            totalItems: 2
+        )
+        stream.applySnapshot(snap, prepend: false)
+        assertParity(context: "initial snapshot")
+        let rev0 = stream.displayItemsRevision
+        let initialRebuildGen = stream.displayItemsRebuildGeneration
+
+        let deltaSteps: [(String, [AgentItem])] = [
+            // Tool result fills missing name & timestampMs on an existing activity group.
+            ("toolResult backfill", [
+                AgentItem(seq: 3, timestampMs: 1_500, kind: .toolResult(callId: "c1", name: "Bash", output: "ok", isError: false, truncated: false)),
+            ]),
+            // Thinking + open tool + plan tool update in one multi-item delta.
+            ("thinking + open tool + plan", [
+                AgentItem(seq: 4, timestampMs: 1_600, kind: .thinking(text: "Planning next step")),
+                AgentItem(seq: 5, timestampMs: 1_700, kind: .toolCall(callId: "c2", name: "Edit", summary: "/repo/a.swift", detail: nil, isDiff: true)),
+                AgentItem(seq: 6, timestampMs: 1_800, kind: .toolCall(callId: "c3", name: "TodoWrite", summary: "", detail: #"{"todos":[{"content":"Step A","status":"in_progress"},{"content":"Step B","status":"pending"}]}"#, isDiff: false)),
+            ]),
+            // Orphan toolResult (unknown callId) + assistant message + notice + other.
+            ("orphan + assistant + notice", [
+                AgentItem(seq: 7, timestampMs: 1_900, kind: .toolResult(callId: "orphan", name: nil, output: "err", isError: true, truncated: true)),
+                AgentItem(seq: 8, timestampMs: 2_000, kind: .assistant(text: "Halfway done."), attachments: [attach1]),
+                AgentItem(seq: 9, timestampMs: 2_100, kind: .notice(text: "Rate limit warning", isError: false)),
+                AgentItem(seq: 10, timestampMs: 2_200, kind: .other(label: "tokens", text: "1.2k")),
+            ]),
+            // Next user message settles still-open tools (c2, c3) in earlier activity group!
+            ("user settles open tools", [
+                AgentItem(seq: 11, timestampMs: 2_500, kind: .user(text: "Continue")),
+            ]),
+            // Out-of-order + duplicate seq delta (tests dedup fallback while staying incremental).
+            ("out-of-order + dup seq", [
+                AgentItem(seq: 11, timestampMs: 2_500, kind: .user(text: "Duplicate ignored")),
+                AgentItem(seq: 13, timestampMs: 2_700, kind: .assistant(text: "Cleared plan")),
+                AgentItem(seq: 12, timestampMs: 2_550, kind: .toolCall(callId: "c4-old", name: "TodoWrite", summary: "", detail: #"{"todos":[{"content":"Stale","status":"pending"}]}"#, isDiff: false)),
+                AgentItem(seq: 12, timestampMs: 2_600, kind: .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)),
+            ]),
+            // Exceeds maxItems (14) -> triggers front trim + full rebuild fallback, then next delta resumes incremental.
+            ("trim ceiling fallback", [
+                AgentItem(seq: 14, timestampMs: 2_800, kind: .thinking(text: "Checking")),
+                AgentItem(seq: 15, timestampMs: 2_900, kind: .toolCall(callId: "c5", name: "Read", summary: "/repo/b.swift", detail: nil, isDiff: false)),
+                AgentItem(seq: 16, timestampMs: 3_000, kind: .toolResult(callId: "c5", name: "Read", output: "done", isError: false, truncated: false)),
+            ]),
+        ]
+
+        let cache = AgentTurnSummaryCache()
+        var prevRev = rev0
+        for (stepIdx, (label, batch)) in deltaSteps.enumerated() {
+            let changesBefore = objectWillChangeCount
+            let delta = AgentStreamDelta(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s1",
+                reset: false,
+                items: batch,
+                hasMore: false,
+                totalItems: batch.map(\.seq).max() ?? 0
+            )
+            stream.applyDelta(delta)
+            XCTAssertGreaterThan(objectWillChangeCount, changesBefore, "objectWillChange must fire at \(label)")
+            XCTAssertGreaterThan(stream.displayItemsRevision, prevRev, "displayItemsRevision must advance at \(label)")
+            prevRev = stream.displayItemsRevision
+            if stepIdx < 5 {
+                XCTAssertEqual(
+                    stream.displayItemsRebuildGeneration,
+                    initialRebuildGen,
+                    "incremental step '\(label)' must not bump displayItemsRebuildGeneration"
+                )
+            } else {
+                XCTAssertEqual(
+                    stream.displayItemsRebuildGeneration,
+                    initialRebuildGen + 1,
+                    "trim ceiling fallback must increment displayItemsRebuildGeneration by 1"
+                )
+            }
+            if stepIdx == 4 {
+                XCTAssertEqual(stream.items.map(\.seq), Array(1...13))
+                let item11 = try XCTUnwrap(stream.items.first(where: { $0.seq == 11 }))
+                XCTAssertEqual(item11.kind, .user(text: "Continue"))
+                let item12 = try XCTUnwrap(stream.items.first(where: { $0.seq == 12 }))
+                XCTAssertEqual(
+                    item12.kind,
+                    .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)
+                )
+                let item13 = try XCTUnwrap(stream.items.first(where: { $0.seq == 13 }))
+                XCTAssertEqual(item13.kind, .assistant(text: "Cleared plan"))
+            }
+            assertParity(context: label)
+            XCTAssertEqual(
+                cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo"),
+                AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo"),
+                "turnSummaries cache mismatch at \(label)"
+            )
+        }
+
+        // Post-trim incremental delta (with raised backfill ceiling) must advance displayItemsRevision
+        // without bumping displayItemsRebuildGeneration.
+        stream.retainHistoryCeilingDuringBackfill = true
+        let changesBeforePostTrim = objectWillChangeCount
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            reset: false,
+            items: [
+                AgentItem(seq: 17, timestampMs: 3_100, kind: .toolCall(callId: "c6", name: "Edit", summary: "/repo/c.swift", detail: nil, isDiff: true)),
+                AgentItem(seq: 18, timestampMs: 3_200, kind: .assistant(text: "Post-trim incremental")),
+            ],
+            hasMore: true,
+            totalItems: 18
+        ))
+        XCTAssertGreaterThan(objectWillChangeCount, changesBeforePostTrim)
+        XCTAssertGreaterThan(stream.displayItemsRevision, prevRev)
+        XCTAssertEqual(stream.displayItemsRebuildGeneration, initialRebuildGen + 1)
+        assertParity(context: "post-trim incremental")
+        XCTAssertEqual(
+            cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo"),
+            AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo"),
+            "turnSummaries cache mismatch at post-trim incremental"
+        )
+
+        // Duplicate no-op delta with unchanged metadata must emit 0 objectWillChange notifications.
+        let changesBeforeDup = objectWillChangeCount
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            reset: false,
+            items: [
+                AgentItem(seq: 18, timestampMs: 3_200, kind: .assistant(text: "Duplicate ignored")),
+            ],
+            hasMore: true,
+            totalItems: 18
+        ))
+        XCTAssertEqual(objectWillChangeCount, changesBeforeDup, "duplicate no-op delta must not emit objectWillChange")
+
+        // Prepending older history with unchanged hasMore/totalItems/isLoading/isLoadingOlder
+        // must still emit objectWillChange via explicit send().
+        XCTAssertTrue(stream.hasMore)
+        XCTAssertEqual(stream.totalItems, 18)
+        XCTAssertFalse(stream.isLoading)
+        XCTAssertFalse(stream.isLoadingOlder)
+        let changesBeforePrepend = objectWillChangeCount
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s1",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Start"), attachments: [attach1]),
+                    AgentItem(seq: 2, timestampMs: 1_050, kind: .toolCall(callId: "c1", name: "Bash", summary: "run", detail: nil, isDiff: false)),
+                ],
+                hasMore: true,
+                totalItems: 18
+            ),
+            prepend: true
+        )
+        XCTAssertTrue(stream.hasMore)
+        XCTAssertEqual(stream.totalItems, 18)
+        XCTAssertFalse(stream.isLoading)
+        XCTAssertFalse(stream.isLoadingOlder)
+        XCTAssertGreaterThan(objectWillChangeCount, changesBeforePrepend, "prepend snapshot must emit objectWillChange")
+        assertParity(context: "prepend snapshot")
+
+        // delta.reset: true with unchanged metadata must emit objectWillChange before replacing
+        // `items` and rebuild cleanly.
+        let preResetSeqs = stream.items.map(\.seq)
+        var resetObservedSeqs: [[UInt64]] = []
+        let resetObserver = stream.objectWillChange.sink { _ in
+            resetObservedSeqs.append(stream.items.map(\.seq))
+        }
+        defer { resetObserver.cancel() }
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s1",
+            reset: true,
+            items: [
+                AgentItem(seq: 1, timestampMs: 4_000, kind: .user(text: "Fresh session")),
+                AgentItem(seq: 2, timestampMs: 4_100, kind: .assistant(text: "Reset complete")),
+            ],
+            hasMore: true,
+            totalItems: 18
+        ))
+        XCTAssertFalse(resetObservedSeqs.isEmpty, "delta.reset must emit objectWillChange")
+        XCTAssertEqual(
+            resetObservedSeqs.first,
+            preResetSeqs,
+            "first objectWillChange on delta.reset must fire before replacing items"
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+        assertParity(context: "delta reset")
+    }
+
+    func testTurnSummaryCacheUsesDisplayItemsRevisionAndStreamIdentity() {
+        let streamA = PaneAgentStream()
+        let streamB = PaneAgentStream()
+
+        streamA.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sA",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Edit A")),
+                    AgentItem(seq: 2, timestampMs: 2_000, kind: .toolCall(callId: "c1", name: "Edit", summary: "/repo/a.swift", detail: nil, isDiff: true)),
+                    AgentItem(seq: 3, timestampMs: 4_000, kind: .assistant(text: "Done A")),
+                ],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+        streamB.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 2,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sB",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Edit B")),
+                    AgentItem(seq: 2, timestampMs: 2_000, kind: .toolCall(callId: "c2", name: "Edit", summary: "/repo/b.swift", detail: nil, isDiff: true)),
+                    AgentItem(seq: 3, timestampMs: 5_000, kind: .assistant(text: "Done B")),
+                ],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(streamA.displayItemsRevision, streamB.displayItemsRevision)
+
+        let cache = AgentTurnSummaryCache()
+        let s1 = cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertEqual(cache.fullRecomputeCount, 1)
+        XCTAssertEqual(s1["a-3"]?.editedFiles, ["a.swift"])
+
+        // Repeated calls with same stream & revision hit O(1) cache.
+        for _ in 0..<5 {
+            XCTAssertEqual(cache.summaries(for: streamA, gitRoot: "/repo", cwd: "/repo"), s1)
+        }
+        XCTAssertEqual(cache.recomputeCount, 1)
+        XCTAssertEqual(cache.fullRecomputeCount, 1)
+
+        // Switching to a different stream instance with the same revision number must NOT collide.
+        let s2 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 2)
+        XCTAssertEqual(cache.fullRecomputeCount, 2)
+        XCTAssertEqual(s2["a-3"]?.editedFiles, ["b.swift"])
+
+        // Tail-only streaming delta on streamB uses the O(tail) fast path: bumps recomputeCount
+        // without incrementing fullRecomputeCount.
+        let revBeforeTail = streamB.displayItemsRevision
+        let genBeforeTail = streamB.displayItemsRebuildGeneration
+        XCTAssertEqual(
+            streamB.earliestMutatedDisplayIndex(after: revBeforeTail, rebuildGeneration: genBeforeTail),
+            streamB.displayItems.count
+        )
+        streamB.applyDelta(AgentStreamDelta(
+            pane: 2,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "sB",
+            reset: false,
+            items: [
+                AgentItem(seq: 4, timestampMs: 6_000, kind: .toolCall(callId: "c3", name: "Edit", summary: "/repo/c.swift", detail: nil, isDiff: true)),
+                AgentItem(seq: 5, timestampMs: 7_000, kind: .assistant(text: "Done C")),
+            ],
+            hasMore: false,
+            totalItems: 5
+        ))
+        XCTAssertEqual(
+            streamB.earliestMutatedDisplayIndex(after: revBeforeTail, rebuildGeneration: genBeforeTail),
+            3
+        )
+        let s3 = cache.summaries(for: streamB, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(cache.recomputeCount, 3)
+        XCTAssertEqual(cache.fullRecomputeCount, 2)
+        XCTAssertEqual(s3["a-5"]?.editedFiles, ["c.swift"])
+    }
+
+    func testTurnSummaryCacheHandlesSettledPrefixBackfillLogOverflowRebuildMismatchAndStreamDealloc() {
+        // (a) Late `.toolResult` backfilling `name: "Edit"` into an activity group before a
+        // finalized `.assistant` turn (`minMutated < settledPrefixCount`) must recompute settled turns.
+        do {
+            let stream = PaneAgentStream()
+            stream.applySnapshot(
+                AgentStreamSnapshot(
+                    pane: 10,
+                    supported: true,
+                    agentKind: "claude",
+                    sessionId: "s-late",
+                    items: [
+                        AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Patch file")),
+                        AgentItem(seq: 2, timestampMs: 1_100, kind: .toolCall(callId: "late1", name: "", summary: "/repo/late.swift", detail: nil, isDiff: false)),
+                        AgentItem(seq: 3, timestampMs: 1_200, kind: .assistant(text: "Finished")),
+                    ],
+                    hasMore: false,
+                    totalItems: 3
+                ),
+                prepend: false
+            )
+            let cache = AgentTurnSummaryCache()
+            let before = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(before["a-3"]?.editedFiles, [])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
+            let genBefore = stream.displayItemsRebuildGeneration
+
+            stream.applyDelta(AgentStreamDelta(
+                pane: 10,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-late",
+                reset: false,
+                items: [
+                    AgentItem(seq: 4, timestampMs: 1_300, kind: .toolResult(callId: "late1", name: "Edit", output: "ok", isError: false, truncated: false)),
+                ],
+                hasMore: false,
+                totalItems: 4
+            ))
+            XCTAssertEqual(
+                stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore),
+                1
+            )
+            let after = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
+            XCTAssertEqual(after["a-3"]?.editedFiles, ["late.swift"])
+            XCTAssertEqual(
+                after,
+                AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo")
+            )
+        }
+
+        // (b) >64 incremental deltas overflowing `displayMutationLog` must fall back to full scan
+        // and reflect earlier settled mutations evicted from the ring buffer.
+        do {
+            let stream = PaneAgentStream()
+            stream.applySnapshot(
+                AgentStreamSnapshot(
+                    pane: 11,
+                    supported: true,
+                    agentKind: "claude",
+                    sessionId: "s-overflow",
+                    items: [
+                        AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Start")),
+                        AgentItem(seq: 2, timestampMs: 1_100, kind: .toolCall(callId: "old1", name: "", summary: "/repo/overflow.swift", detail: nil, isDiff: false)),
+                        AgentItem(seq: 3, timestampMs: 1_200, kind: .assistant(text: "Initial")),
+                    ],
+                    hasMore: false,
+                    totalItems: 3
+                ),
+                prepend: false
+            )
+            let cache = AgentTurnSummaryCache()
+            let initial = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(initial["a-3"]?.editedFiles, [])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
+            let genBefore = stream.displayItemsRebuildGeneration
+
+            // Delta 1 mutates before settledPrefixCount; 63 more thinking deltas fill the
+            // 64-entry ring buffer without overflowing, and the 65th mutation evicts delta 1.
+            stream.applyDelta(AgentStreamDelta(
+                pane: 11,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-overflow",
+                reset: false,
+                items: [
+                    AgentItem(seq: 4, timestampMs: 1_300, kind: .toolResult(callId: "old1", name: "Edit", output: "ok", isError: false, truncated: false)),
+                ],
+                hasMore: false,
+                totalItems: 4
+            ))
+            for idx in 0..<63 {
+                let seq = UInt64(5 + idx)
+                stream.applyDelta(AgentStreamDelta(
+                    pane: 11,
+                    supported: true,
+                    agentKind: "claude",
+                    sessionId: "s-overflow",
+                    reset: false,
+                    items: [
+                        AgentItem(seq: seq, timestampMs: 1_400 + seq, kind: .thinking(text: "step \(idx)")),
+                    ],
+                    hasMore: false,
+                    totalItems: seq
+                ))
+            }
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore)
+            XCTAssertEqual(
+                stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore),
+                1,
+                "at exactly 64 mutations, the original revision must still resolve to index 1"
+            )
+            // 65th mutation overflows the 64-entry ring buffer without triggering a full rebuild.
+            stream.applyDelta(AgentStreamDelta(
+                pane: 11,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-overflow",
+                reset: false,
+                items: [
+                    AgentItem(seq: 68, timestampMs: 1_468, kind: .thinking(text: "step 63")),
+                ],
+                hasMore: false,
+                totalItems: 68
+            ))
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore)
+            XCTAssertNil(stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore))
+            let afterOverflow = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
+            XCTAssertEqual(afterOverflow["a-3"]?.editedFiles, ["overflow.swift"])
+            XCTAssertEqual(
+                afterOverflow,
+                AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo")
+            )
+        }
+
+        // (c) `displayItemsRebuildGeneration` mismatch after snapshot/trim forces full rescan.
+        do {
+            let stream = PaneAgentStream(maxItems: 4)
+            stream.applySnapshot(
+                AgentStreamSnapshot(
+                    pane: 12,
+                    supported: true,
+                    agentKind: "claude",
+                    sessionId: "s-trim",
+                    items: [
+                        AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "First")),
+                        AgentItem(seq: 2, timestampMs: 1_100, kind: .toolCall(callId: "t1", name: "Edit", summary: "/repo/first.swift", detail: nil, isDiff: true)),
+                        AgentItem(seq: 3, timestampMs: 1_200, kind: .assistant(text: "Done 1")),
+                    ],
+                    hasMore: false,
+                    totalItems: 3
+                ),
+                prepend: false
+            )
+            let cache = AgentTurnSummaryCache()
+            let s1 = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(s1["a-3"]?.editedFiles, ["first.swift"])
+            XCTAssertEqual(cache.fullRecomputeCount, 1)
+            let revBefore = stream.displayItemsRevision
+            let genBefore = stream.displayItemsRebuildGeneration
+
+            stream.applyDelta(AgentStreamDelta(
+                pane: 12,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-trim",
+                reset: false,
+                items: [
+                    AgentItem(seq: 4, timestampMs: 1_300, kind: .user(text: "Second")),
+                    AgentItem(seq: 5, timestampMs: 1_400, kind: .toolCall(callId: "t2", name: "Edit", summary: "/repo/second.swift", detail: nil, isDiff: true)),
+                    AgentItem(seq: 6, timestampMs: 1_500, kind: .assistant(text: "Done 2")),
+                ],
+                hasMore: false,
+                totalItems: 6
+            ))
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore + 1)
+            XCTAssertNil(stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore))
+            let s2 = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            XCTAssertEqual(cache.fullRecomputeCount, 2)
+            XCTAssertNil(s2["a-3"])
+            XCTAssertEqual(s2["a-6"]?.editedFiles, ["second.swift"])
+            XCTAssertEqual(
+                s2,
+                AgentChatDisplayItem.turnSummaries(in: stream.displayItems, gitRoot: "/repo", cwd: "/repo")
+            )
+        }
+
+        // (d) Deallocating a cached `PaneAgentStream` must NOT falsely hit the `displayItems` overload.
+        do {
+            let cache = AgentTurnSummaryCache()
+            weak var weakStream: PaneAgentStream?
+            var savedDisplayItems: [AgentChatDisplayItem] = []
+
+            do {
+                let ephemeral = PaneAgentStream()
+                weakStream = ephemeral
+                ephemeral.applySnapshot(
+                    AgentStreamSnapshot(
+                        pane: 13,
+                        supported: true,
+                        agentKind: "claude",
+                        sessionId: "s-dealloc",
+                        items: [
+                            AgentItem(seq: 1, timestampMs: 1_000, kind: .user(text: "Ephemeral")),
+                            AgentItem(seq: 2, timestampMs: 1_100, kind: .toolCall(callId: "e1", name: "Edit", summary: "/repo/ephemeral.swift", detail: nil, isDiff: true)),
+                            AgentItem(seq: 3, timestampMs: 1_200, kind: .assistant(text: "Done")),
+                        ],
+                        hasMore: false,
+                        totalItems: 3
+                    ),
+                    prepend: false
+                )
+                let fromStream = cache.summaries(for: ephemeral, gitRoot: "/repo", cwd: "/repo")
+                XCTAssertEqual(fromStream["a-3"]?.editedFiles, ["ephemeral.swift"])
+                savedDisplayItems = ephemeral.displayItems
+            }
+
+            XCTAssertNil(weakStream, "ephemeral PaneAgentStream must deallocate before displayItems call")
+            let countBefore = cache.recomputeCount
+            let fullBefore = cache.fullRecomputeCount
+            let fromArray = cache.summaries(
+                for: savedDisplayItems,
+                gitRoot: "/repo",
+                cwd: "/repo"
+            )
+            XCTAssertEqual(cache.recomputeCount, countBefore + 1)
+            XCTAssertEqual(cache.fullRecomputeCount, fullBefore + 1)
+            XCTAssertEqual(fromArray["a-3"]?.editedFiles, ["ephemeral.swift"])
+            XCTAssertEqual(
+                fromArray,
+                AgentChatDisplayItem.turnSummaries(in: savedDisplayItems, gitRoot: "/repo", cwd: "/repo")
+            )
+        }
+    }
+
+    func testSteadyStatePerformanceAtDefaultHistoryCeilingSeparateFromAppendOnly() {
+        func makeTurnItems(startSeq: UInt64, count: Int) -> [AgentItem] {
+            var out: [AgentItem] = []
+            out.reserveCapacity(count)
+            for idx in 0..<count {
+                let seq = startSeq + UInt64(idx)
+                let ts = 1_000 + seq * 10
+                switch idx % 4 {
+                case 0:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .user(text: "Prompt \(seq)")))
+                case 1:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolCall(callId: "c\(seq)", name: "Edit", summary: "/repo/f\(seq % 20).swift", detail: nil, isDiff: true)))
+                case 2:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolResult(callId: "c\(seq - 1)", name: "Edit", output: "ok", isError: false, truncated: false)))
+                default:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .assistant(text: "Response \(seq)")))
+                }
+            }
+            return out
+        }
+
+        // 1. Append-only below the default 1,500-item ceiling (incremental path).
+        let appendOnlyStream = PaneAgentStream()
+        let appendOnlyCache = AgentTurnSummaryCache()
+        let seedBelowCeiling = makeTurnItems(startSeq: 1, count: 1_200)
+        appendOnlyStream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 20,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-append-only",
+                items: seedBelowCeiling,
+                hasMore: false,
+                totalItems: 1_200
+            ),
+            prepend: false
+        )
+        _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
+        let appendRebuildBefore = appendOnlyStream.displayItemsRebuildGeneration
+        let appendFullBefore = appendOnlyCache.fullRecomputeCount
+        let tAppend0 = CFAbsoluteTimeGetCurrent()
+        for step in 0..<40 {
+            let seq = UInt64(1_201 + step)
+            let item = makeTurnItems(startSeq: seq, count: 1)[0]
+            appendOnlyStream.applyDelta(AgentStreamDelta(
+                pane: 20,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-append-only",
+                reset: false,
+                items: [item],
+                hasMore: false,
+                totalItems: seq
+            ))
+            _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
+        }
+        let appendOnlyMs = (CFAbsoluteTimeGetCurrent() - tAppend0) * 1_000.0
+        XCTAssertEqual(appendOnlyStream.displayItemsRebuildGeneration, appendRebuildBefore)
+        XCTAssertEqual(appendOnlyCache.fullRecomputeCount, appendFullBefore)
+
+        // 2. Steady-state appends at the default 1,500-item ceiling (trim branch).
+        let ceilingStream = PaneAgentStream()
+        XCTAssertFalse(ceilingStream.retainHistoryCeilingDuringBackfill)
+        let ceilingCache = AgentTurnSummaryCache()
+        let seedAtCeiling = makeTurnItems(startSeq: 1, count: 1_500)
+        ceilingStream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 21,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-ceiling",
+                items: seedAtCeiling,
+                hasMore: false,
+                totalItems: 1_500
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(ceilingStream.items.count, 1_500)
+        _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
+        let ceilingRebuildBefore = ceilingStream.displayItemsRebuildGeneration
+        let ceilingFullBefore = ceilingCache.fullRecomputeCount
+        let tCeiling0 = CFAbsoluteTimeGetCurrent()
+        for step in 0..<40 {
+            let seq = UInt64(1_501 + step)
+            let item = makeTurnItems(startSeq: seq, count: 1)[0]
+            ceilingStream.applyDelta(AgentStreamDelta(
+                pane: 21,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-ceiling",
+                reset: false,
+                items: [item],
+                hasMore: false,
+                totalItems: seq
+            ))
+            _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
+        }
+        let ceilingTrimMs = (CFAbsoluteTimeGetCurrent() - tCeiling0) * 1_000.0
+        XCTAssertEqual(ceilingStream.items.count, 1_500)
+        XCTAssertTrue(ceilingStream.hasMore)
+        XCTAssertEqual(ceilingStream.displayItemsRebuildGeneration, ceilingRebuildBefore + 40)
+        XCTAssertEqual(ceilingCache.fullRecomputeCount, ceilingFullBefore + 40)
+        XCTAssertEqual(
+            ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo"),
+            AgentChatDisplayItem.turnSummaries(in: ceilingStream.displayItems, gitRoot: "/repo", cwd: "/repo")
+        )
+        // Report both regimes separately in test output for visibility.
+        print(
+            String(
+                format: "AgentChatPerf: append_only_40=%.2fms ceiling_trim_1500_40=%.2fms",
+                appendOnlyMs,
+                ceilingTrimMs
+            )
+        )
+    }
+
+    func testSyntaxHighlighterCoalescesLargePlainAndCommentBlocksLosslessly() throws {
+        let proseLine = "here are plain documentation words and identifiers like foo_bar across lines.\n"
+        let largeMarkdown = String(repeating: proseLine, count: 550)
+        XCTAssertLessThanOrEqual(largeMarkdown.utf8.count, SyntaxHighlighter.maxBlockBytes)
+
+        let mdTokens = SyntaxHighlighter.tokenize(largeMarkdown, language: .markdown)
+        XCTAssertEqual(mdTokens.count, 1)
+        XCTAssertEqual(mdTokens.first?.kind, .plain)
+        XCTAssertEqual(mdTokens.first?.text, largeMarkdown)
+
+        let commentBody = "/*\n" + String(repeating: "comment text line without closing stars\n", count: 800) + "*/\nlet x = 1"
+        XCTAssertLessThanOrEqual(commentBody.utf8.count, SyntaxHighlighter.maxBlockBytes)
+        let swiftTokens = SyntaxHighlighter.tokenize(commentBody, language: .swift)
+        XCTAssertEqual(swiftTokens.map(\.text).joined(), commentBody)
+        let commentTokens = swiftTokens.filter { $0.kind == .comment }
+        XCTAssertEqual(commentTokens.count, 1, "800-line block comment must coalesce into a single .comment token")
+        let commentToken = try XCTUnwrap(commentTokens.first)
+        XCTAssertTrue(commentToken.text.hasPrefix("/*\n"))
+        XCTAssertTrue(commentToken.text.hasSuffix("*/"))
+        XCTAssertTrue(swiftTokens.contains(where: { $0.kind == .keyword && $0.text == "let" }))
+    }
 }

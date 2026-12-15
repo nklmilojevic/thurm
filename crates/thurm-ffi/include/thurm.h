@@ -586,6 +586,13 @@ typedef struct {
     uint16_t scroll_hint_left;
     uint16_t scroll_hint_right;
     int16_t scroll_hint_delta;
+    /* Monotonic within a cached grid; reset cached keys when the grid or
+     * connection is replaced. Changes to command block state are published
+     * outside synchronized updates. Running duration_ms is computed on read
+     * and does not advance this counter. For viewport-relative block rows
+     * (thurm_pane_blocks_json), also key on display_offset and
+     * THURM_MODE_ALT_SCREEN. */
+    uint64_t blocks_generation;
 } thurm_grid_info;
 
 enum {
@@ -727,6 +734,27 @@ char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const c
  * Returns NULL if `client` is NULL, `pane` has no local terminal state, or the pane is on
  * the alternate screen. Free with `thurm_string_free()`. */
 char *thurm_pane_blocks_json(thurm_client *client, thurm_pane_id pane);
+
+/* Synchronized-output-aware variant of `thurm_pane_blocks_json` paired with the published
+ * grid for `pane` at `expected_blocks_generation`.
+ *
+ * When `allow_cached_snapshot` is true (generation/viewport-changed fetches), if background PTY
+ * output has already advanced live terminal state after the grid was locked, returns the paired
+ * block metadata captured under the same terminal lock as that grid snapshot so overlays and
+ * hit-testing stay matched to the displayed grid. When `allow_cached_snapshot` is false
+ * (elapsed-time-only refreshes on an unchanged key), requires live terminal state to still match
+ * the published grid outside synchronized updates.
+ *
+ * Returns:
+ *   1: fetched; `*out_json` receives a NUL-terminated JSON array (free with `thurm_string_free()`)
+ *   0: unavailable, evicted, alt-screen, or invalid arguments; `*out_json` is NULL
+ *  -1: deferred because no matching grid has been published yet, or `allow_cached_snapshot` is
+ *      false while the terminal is inside a synchronized update or live terminal block state
+ *      has moved ahead of the published grid at `expected_blocks_generation`; `*out_json` is
+ *      NULL and callers should preserve their existing cached blocks and fetch key. */
+int32_t thurm_pane_blocks_json_sync(thurm_client *client, thurm_pane_id pane,
+                                    uint64_t expected_blocks_generation,
+                                    bool allow_cached_snapshot, char **out_json);
 
 /* Toggle scrollback fold state for `block_id` on `pane`. Returns 1 if now folded, 0 if now
  * unfolded, or -1 if `client`/`pane`/`block_id` is invalid, on alternate screen, or the block

@@ -95,12 +95,17 @@ log "Thurm $VERSION ($BUILD_NUMBER), build $THURM_BUILD, channel $CHANNEL"
 # ---------------------------------------------------------------------------------------
 # 1. Rust (arm64).
 # ---------------------------------------------------------------------------------------
+HEADER_SRC="$ROOT/crates/thurm-ffi/include/thurm.h"
+HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
+HEADER_SHA="$(shasum -a 256 "$HEADER_SRC" | awk '{print $1}')"
+
 if [[ -z "${SKIP_RUST:-}" ]]; then
     if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
         die "Rust target $RUST_TARGET not installed (rustup target add $RUST_TARGET)"
     fi
     log "cargo build --release ($RUST_TARGET)"
     (cd "$ROOT" && cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
+    printf '%s\n' "$HEADER_SHA" > "$HEADER_STAMP"
 else
     log "SKIP_RUST set; using existing artifacts in $RUST_OUT"
 fi
@@ -108,6 +113,14 @@ fi
 for f in "$STATICLIB" "${BINARIES[@]}"; do
     [[ -f "$RUST_OUT/$f" ]] || die "missing $RUST_OUT/$f"
 done
+
+if [[ -n "${SKIP_RUST:-}" ]]; then
+    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB (thurm.h checksum); rebuild without SKIP_RUST"
+    RECORDED_SHA="$(cat "$HEADER_STAMP")"
+    if [[ "$RECORDED_SHA" != "$HEADER_SHA" ]]; then
+        die "stale $RUST_OUT/$STATICLIB: crates/thurm-ffi/include/thurm.h changed since the last Rust build; rebuild without SKIP_RUST"
+    fi
+fi
 
 # thurm-tailnet, the Go helper thurmd runs to serve over Tailscale ([tailscale]).
 TAILNET_BIN="$HERE/build/thurm-tailnet"

@@ -599,7 +599,7 @@ pub struct Terminal {
     zero_scrollback_ref: Option<(usize, vt::Tracked)>,
     /// Cumulative lines scrolled off top while `cfg.scrollback == 0`.
     zero_sb_scrolled_total: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     clock_override: Option<Instant>,
     #[cfg(test)]
     folded_row_rebuilds: usize,
@@ -973,7 +973,7 @@ impl Terminal {
             scrollback_top_pin: None,
             zero_scrollback_ref: None,
             zero_sb_scrolled_total: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             clock_override: None,
             #[cfg(test)]
             folded_row_rebuilds: 0,
@@ -1093,6 +1093,23 @@ impl Terminal {
 
     pub fn blocks_generation(&self) -> u64 {
         self.blocks_generation
+    }
+
+    /// Returns `(block_id, elapsed_ms)` for the currently running command block, if any, in O(1)
+    /// without scanning or cloning the block list.
+    pub fn running_block_duration_ms(&self) -> Option<(u64, u64)> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let block = self.blocks.back()?;
+        if block.phase != BlockPhase::Running {
+            return None;
+        }
+        let started = block.started_at?;
+        Some((
+            block.id,
+            self.now().saturating_duration_since(started).as_millis() as u64,
+        ))
     }
 
     fn bump_blocks_generation(&mut self) {
@@ -1345,7 +1362,7 @@ impl Terminal {
     pub fn advance(&mut self, bytes: &[u8]) {
         let title_only = self.titles.only_titles(bytes);
         if !title_only {
-            self.last_output = Instant::now();
+            self.last_output = self.now();
         }
         self.generation += 1;
         let pre_fold_pin = if self.fold_projection_active() {
@@ -1467,7 +1484,8 @@ impl Terminal {
         pre_fold_pin: Option<(usize, usize, Option<vt::Tracked>)>,
     ) {
         if self.vt.mode(M_SYNC) {
-            self.sync_since.get_or_insert_with(Instant::now);
+            let now = self.now();
+            self.sync_since.get_or_insert(now);
         } else {
             self.sync_since = None;
         }
@@ -1563,7 +1581,7 @@ impl Terminal {
 
     /// Finish whatever held frames and whose deadline expired.
     pub fn flush_sync(&mut self) {
-        let now = Instant::now();
+        let now = self.now();
         if self.resize_hold.is_some_and(|(_, end)| end <= now) {
             self.resize_hold = None;
         }
@@ -1691,7 +1709,7 @@ impl Terminal {
         // Resizing the grid precedes the program's SIGWINCH redraw. Keep the previous
         // image until that redraw settles, rather than publishing old-width content in a
         // new-width frame first. The deadline also releases silent programs and dead peers.
-        let latest = Instant::now() + RESIZE_HOLD;
+        let latest = self.now() + RESIZE_HOLD;
         self.resize_hold = Some((latest, latest));
         self.resize_redraw_ready = !prompt;
         self.sample_zero_sb_scroll();
@@ -2001,7 +2019,7 @@ impl Terminal {
         }
     }
 
-    fn display_offset(&self) -> usize {
+    pub fn display_offset(&self) -> usize {
         if self.fold_projection_active() {
             let raw = self.folded_display_offset.unwrap_or(0);
             if raw == 0 {
@@ -2027,20 +2045,22 @@ impl Terminal {
     }
 
     fn now(&self) -> Instant {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(t) = self.clock_override {
             return t;
         }
         Instant::now()
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_freeze_time(&mut self) {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_freeze_time(&mut self) {
         self.clock_override = Some(self.now());
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_advance_time(&mut self, delta: Duration) {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_advance_time(&mut self, delta: Duration) {
         let base = self.now();
         self.clock_override = Some(base + delta);
     }
@@ -3544,7 +3564,7 @@ impl Terminal {
     pub fn snapshot(&mut self, pane: proto::PaneId, view: &mut ClientView) -> Option<Snapshot> {
         // The renderer can poll for a frame independently of output notifications (a
         // resize or cursor blink). It must not expose a partially redrawn screen then.
-        if self.sync_deadline().is_some_and(|d| d <= Instant::now()) {
+        if self.sync_deadline().is_some_and(|d| d <= self.now()) {
             self.flush_sync();
         }
         if self.in_sync() {

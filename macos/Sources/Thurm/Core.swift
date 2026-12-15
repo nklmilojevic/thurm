@@ -1493,6 +1493,38 @@ final class Core {
 
     // MARK: Semantic Command Blocks
 
+    enum CommandBlocksFetchResult: Equatable {
+        case blocks([CommandBlockInfo])
+        case deferred
+    }
+
+    func commandBlocksResult(
+        _ pane: PaneKey,
+        expectedBlocksGeneration: UInt64,
+        allowCachedSnapshot: Bool = true
+    ) -> CommandBlocksFetchResult {
+        guard let c = clients[pane.host] else { return .blocks([]) }
+        var raw: UnsafeMutablePointer<CChar>?
+        let status = thurm_pane_blocks_json_sync(
+            c,
+            pane.id,
+            expectedBlocksGeneration,
+            allowCachedSnapshot,
+            &raw
+        )
+        if status < 0 {
+            if let raw { thurm_string_free(raw) }
+            return .deferred
+        }
+        guard status > 0, let raw else {
+            if let raw { thurm_string_free(raw) }
+            return .blocks([])
+        }
+        defer { thurm_string_free(raw) }
+        guard let data = String(cString: raw).data(using: .utf8) else { return .blocks([]) }
+        return .blocks((try? JSONDecoder().decode([CommandBlockInfo].self, from: data)) ?? [])
+    }
+
     func commandBlocks(_ pane: PaneKey) -> [CommandBlockInfo] {
         guard let c = clients[pane.host],
               let raw = thurm_pane_blocks_json(c, pane.id)

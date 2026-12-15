@@ -39,4 +39,5 @@ mobile = ["dep:thurm-tailnet-client"]
 
 [dev-dependencies]
 thurm-ssh = { workspace = true, features = ["testing"] }
+thurm-term = { workspace = true, features = ["testing"] }
 thurm-wg = { workspace = true, features = ["testing"] }

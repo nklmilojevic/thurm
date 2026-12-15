@@ -204,8 +204,7 @@ enum CommandBlockTextSanitizer {
 struct CommandBlockRefreshKey: Equatable, Sendable {
     let paneKey: PaneKey
     let snapshotValid: Bool
-    let generation: UInt64
-    let snapshotRevision: UInt64
+    let blocksGeneration: UInt64
     let displayOffset: UInt32
     let altScreen: Bool
 
@@ -1066,6 +1065,7 @@ final class CommandBlockActionRouter {
     }
     var showToast: ((String, TerminalView?) -> Void)?
     var pinCard: ((PinnedOutputCardModel, TerminalView?) -> Bool)?
+    var fetchBlocks: ((PaneKey) -> [CommandBlockInfo])?
 
     nonisolated static func formatFailurePrompt(_ context: CommandBlockFailureContext) -> String {
         let cmd = CommandBlockTextSanitizer.sanitizeSingleLine(context.command, maxLength: 1024)
@@ -1135,6 +1135,20 @@ final class CommandBlockActionRouter {
 
     @discardableResult
     func pinOutput(pane: PaneKey, block: CommandBlockInfo, in view: TerminalView?) -> Bool {
+        var resolvedBlock = block
+        if block.phase == .running {
+            let blocks: [CommandBlockInfo]
+            if let fetchBlocks {
+                blocks = fetchBlocks(pane)
+            } else if let fetcher = view?.commandBlocksFetcherForTesting {
+                blocks = fetcher(pane)
+            } else {
+                blocks = Core.shared.commandBlocks(pane)
+            }
+            if let fresh = blocks.first(where: { $0.id == block.id }) {
+                resolvedBlock = fresh
+            }
+        }
         let raw = fetchOutputText(pane, block.id, 512 * 1024)
             ?? fetchFailureContext(pane, block.id)?.outputTail
             ?? ""
@@ -1142,9 +1156,9 @@ final class CommandBlockActionRouter {
         let index = view?.container?.pinnedOutputCards.count ?? 0
         let model = PinnedOutputCardModel(
             sourcePane: pane,
-            command: block.command,
-            exitCode: block.exitCode,
-            durationMs: block.durationMs,
+            command: resolvedBlock.command,
+            exitCode: resolvedBlock.exitCode,
+            durationMs: resolvedBlock.durationMs,
             outputText: clean,
             fractionRect: PinnedOutputCardModel.defaultFraction(index: index)
         )

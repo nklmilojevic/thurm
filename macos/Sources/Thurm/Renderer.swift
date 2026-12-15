@@ -3669,38 +3669,59 @@ final class TerminalRenderer: MacOSMainActor {
 
         // Procedural box drawing / block elements, and decorations.
         let thickness = Float(shaper.lineThickness)
+        let underlineFlags: UInt16 = CellFlag.underline | CellFlag.undercurl
+            | CellFlag.doubleUnderline | CellFlag.dottedUnderline | CellFlag.dashedUnderline
+        let rowHoverSpan = hoverSpan.flatMap { $0.row == r ? $0 : nil }
         for c in 0..<cols {
             let cell = rowCells[c]
             let f = cell.flags
             if f & CellFlag.wideSpacer != 0 { continue }
             if cell.link != 0 { hasLink = true }
-            let x = padX + Float(c) * fcw
-            var fg = foregroundColor(cell, info)
-            if blockCursor && r == cursorRow && c == cursorCol {
-                fg = (info.cursor_text_color & kNoColor) != 0 ? info.background : info.cursor_text_color
+            let isProcedural = f & CellFlag.hidden == 0
+                && BoxDrawing.isProcedural(cell.ch)
+                && clusters[c] == nil
+            var style = 0
+            if f & underlineFlags != 0 {
+                if f & CellFlag.undercurl != 0 { style = 3 }
+                else if f & CellFlag.doubleUnderline != 0 { style = 2 }
+                else if f & CellFlag.dottedUnderline != 0 { style = 4 }
+                else if f & CellFlag.dashedUnderline != 0 { style = 5 }
+                else if f & CellFlag.underline != 0 { style = 1 }
             }
-            if f & CellFlag.hidden == 0 && BoxDrawing.isProcedural(cell.ch) && clusters[c] == nil {
+            if style == 0 {
+                if hoverLink != 0 && cell.link == hoverLink { style = 1 }
+                else if let span = rowHoverSpan, c >= span.start, c <= span.end { style = 1 }
+            }
+            let hasStrikeout = (f & CellFlag.strikeout) != 0
+            if !isProcedural && style == 0 && !hasStrikeout { continue }
+
+            let x = padX + Float(c) * fcw
+            var resolvedFgCache: UInt32? = nil
+            func resolvedFg() -> UInt32 {
+                if let cached = resolvedFgCache { return cached }
+                let value: UInt32
+                if blockCursor && r == cursorRow && c == cursorCol {
+                    value = (info.cursor_text_color & kNoColor) != 0 ? info.background : info.cursor_text_color
+                } else {
+                    value = foregroundColor(cell, info)
+                }
+                resolvedFgCache = value
+                return value
+            }
+
+            if isProcedural {
+                let procFg = resolvedFg()
                 for b in shaper.boxRects(for: cell.ch) {
                     rowGlyphs.append(QuadInstance(
                         rect: SIMD4<Float>(x + Float(b.x), y + Float(b.y), Float(b.w), Float(b.h)),
                         uv: b.arc ?? SIMD4<Float>(0, 0, 0, 0),
-                        color: rgba(fg, b.alpha), kind: b.arc == nil ? QuadKind.solid : QuadKind.arc))
+                        color: rgba(procFg, b.alpha), kind: b.arc == nil ? QuadKind.solid : QuadKind.arc))
                 }
             }
 
             let width = (f & CellFlag.wide) != 0 ? fcw * 2 : fcw
-            var style = 0
-            if f & CellFlag.undercurl != 0 { style = 3 }
-            else if f & CellFlag.doubleUnderline != 0 { style = 2 }
-            else if f & CellFlag.dottedUnderline != 0 { style = 4 }
-            else if f & CellFlag.dashedUnderline != 0 { style = 5 }
-            else if f & CellFlag.underline != 0 { style = 1 }
-            if style == 0 {
-                if hoverLink != 0 && cell.link == hoverLink { style = 1 }
-                if let span = hoverSpan, span.row == r, c >= span.start, c <= span.end { style = 1 }
-            }
             if style != 0 {
-                let ulColor = (cell.ul & kNoColor) != 0 ? fg : cell.ul
+                let ulColor = (cell.ul & kNoColor) != 0 ? resolvedFg() : cell.ul
                 let color = rgba(ulColor)
                 let uy = min(baselineY + Float(shaper.underlineOffset), y + fch - thickness)
                 switch style {
@@ -3730,10 +3751,10 @@ final class TerminalRenderer: MacOSMainActor {
                                                        color: color, kind: QuadKind.dashed))
                 }
             }
-            if f & CellFlag.strikeout != 0 {
+            if hasStrikeout {
                 let sy = baselineY - Float(shaper.strikeOffset) - thickness / 2
                 rowDecorations.append(QuadInstance(rect: SIMD4<Float>(x, sy.rounded(), width, thickness),
-                                                   color: rgba(fg), kind: QuadKind.solid))
+                                                   color: rgba(resolvedFg()), kind: QuadKind.solid))
             }
         }
         return (hasLink, hasSelection, hadRetryFailure)

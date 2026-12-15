@@ -299,10 +299,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var hasPermissionStoreObserverForTesting: Bool { permissionStoreObserver != nil }
     var commandBlocks: [CommandBlockInfo] = []
     var lastCommandBlocksFetchKey: CommandBlockRefreshKey?
+    var lastRunningStickyRefreshTime: CFTimeInterval = 0
+    var runningStickyDeferredUntil: CFTimeInterval = 0
     var hoveredBlockId: UInt64?
     var stickyCommandHeader: StickyCommandHeaderView?
     var commandBlockActionRouter = CommandBlockActionRouter()
     var commandBlocksFetcherForTesting: ((PaneKey) -> [CommandBlockInfo])?
+    var commandBlocksResultFetcherForTesting: ((PaneKey) -> Core.CommandBlocksFetchResult)?
+    var commandBlocksSyncFetcherForTesting: ((PaneKey, UInt64, Bool) -> Core.CommandBlocksFetchResult)?
+    var commandBlocksNowProviderForTesting: (() -> CFTimeInterval)?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))
@@ -653,6 +658,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         stickyCommandHeader = nil
         commandBlocks = []
         lastCommandBlocksFetchKey = nil
+        lastRunningStickyRefreshTime = 0
+        runningStickyDeferredUntil = 0
         hoveredBlockId = nil
         restoredBannerView?.removeFromSuperview()
         restoredBannerView = nil
@@ -706,6 +713,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     func visibilityChanged() {
         refreshSubscription()
         updatePermissionDockOverlay()
+        updateStickyCommandHeader()
     }
 
     /// After reconnecting to the daemon: subscribe and report the size again.
@@ -715,6 +723,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         reportedFocus = nil
         lastDrawnStamp = nil
         lastCommandBlocksFetchKey = nil
+        lastRunningStickyRefreshTime = 0
+        runningStickyDeferredUntil = 0
         renderer.snapshot.invalidateGeneration()
         renderer.resetImages()
         updateSubscription()
@@ -877,6 +887,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         if visible && !subscribed {
             subscribed = true
+            lastCommandBlocksFetchKey = nil
             Core.shared.subscribe(pane)
             reportedSize = nil
             if shaper == nil { updateScale() }
@@ -894,6 +905,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         } else if !visible && subscribed {
             subscribed = false
+            lastCommandBlocksFetchKey = nil
             smoothResizeStart = 0
             renderer.clearResizeTransition()
             Core.shared.unsubscribe(pane)
@@ -1028,10 +1040,30 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             || !dimTween.isFinished(at: CACurrentMediaTime())
     }
 
+    /// True when the sticky command header is unhidden and laid out with a nonempty frame
+    /// (narrow panes or an overlapping Find bar collapse it to `.zero` without setting `isHidden`).
+    var isStickyCommandHeaderEffectivelyVisible: Bool {
+        guard let header = stickyCommandHeader, !header.isHidden else { return false }
+        return !header.frame.isEmpty
+    }
+
+    /// Remaining delay until the next 1 Hz elapsed-time refresh for a visible running sticky
+    /// command header, or `nil` when no running header is shown.
+    var runningStickyHeaderNextRefreshDelay: TimeInterval? {
+        guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor,
+              isStickyCommandHeaderEffectivelyVisible,
+              stickyCommandHeader?.currentBlock?.phase == .running
+        else { return nil }
+        let now = commandBlocksNowProviderForTesting?() ?? CACurrentMediaTime()
+        let dueAt = max(lastRunningStickyRefreshTime + 1.0, runningStickyDeferredUntil)
+        return max(0, dueAt - now)
+    }
+
     /// Pauses the display link when nothing animates, so an idle pane costs no wakeups. New
     /// output is drawn by `frameArrived`; input, focus and visibility changes wake the link;
-    /// a one-shot timer wakes it for the next cursor blink or allocation retry.
-    private func updateLinkState() {
+    /// a one-shot timer wakes it for the next cursor blink, allocation retry, or running
+    /// command-header elapsed-time tick.
+    func updateLinkState() {
         guard let link = frameLink else { return }
         guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor else {
             link.isPaused = true
@@ -1051,6 +1083,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             let blinkAt = now + TerminalRenderPolicy.nextBlinkDelay(elapsed: now - blinkEpoch)
             wakeAt = min(wakeAt ?? blinkAt, blinkAt)
         }
+        if let headerDelay = runningStickyHeaderNextRefreshDelay {
+            let headerAt = now + headerDelay
+            wakeAt = min(wakeAt ?? headerAt, headerAt)
+        }
         guard let wakeAt else {
             invalidateWakeTimer()
             return
@@ -1061,13 +1097,33 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         invalidateWakeTimer()
         let timer = Timer(timeInterval: max(0, fireAt - now), repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.wakeTimerFireAt = .infinity
-                self?.wakeLink()
+                self?.handleWakeTimerFired()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         blinkTimer = timer
         wakeTimerFireAt = fireAt
+    }
+
+    func handleWakeTimerFired() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        wakeTimerFireAt = .infinity
+        guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor, !isDetached else {
+            return
+        }
+        if let delay = runningStickyHeaderNextRefreshDelay, delay <= 0.005 {
+            refreshCommandBlocks()
+        }
+        let blinking = config.cursorBlink || renderer.snapshot.info.cursor_blinking
+        let needsDisplayWake = wantsTick
+            || (blinking && isKeyFocused)
+            || renderer.retryAt != nil
+        if needsDisplayWake {
+            wakeLink()
+        } else {
+            updateLinkState()
+        }
     }
 
     fileprivate func displayTick(_ link: CADisplayLink) {
@@ -1113,7 +1169,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         if smoothResizeStart > 0 { render = true }
         if dimValue(at: now) != dimDrawn { render = true }
         if renderer.wantsAnotherFrame { render = true }
-        if render { renderNow() }
+        if render {
+            renderNow()
+        } else if let delay = runningStickyHeaderNextRefreshDelay, delay <= 0.005 {
+            refreshCommandBlocks()
+        }
     }
 
     /// Vertical offset in pixels applied when `terminal.terminal_anchor == "bottom"`.

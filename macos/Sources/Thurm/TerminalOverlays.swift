@@ -474,6 +474,7 @@ extension TerminalView {
     }
 
     func layoutOverlays() {
+        let wasStickyEffectivelyVisible = isStickyCommandHeaderEffectivelyVisible
         progressBar?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ProgressBarView.height)
         let hasProgress = progressBar != nil && progressBar?.isHidden == false
         if let sticky = stickyCommandHeader, !sticky.isHidden {
@@ -504,7 +505,7 @@ extension TerminalView {
             }
         }
         if let badge = lockBadge {
-            let stickyVisible = stickyCommandHeader.map { !$0.isHidden && !$0.frame.isEmpty } ?? false
+            let stickyVisible = isStickyCommandHeaderEffectivelyVisible
             let badgeY: CGFloat = stickyVisible
                 ? stickyCommandHeader!.frame.maxY + 6
                 : (hasProgress ? ProgressBarView.height + 6 : 6)
@@ -545,36 +546,78 @@ extension TerminalView {
             let size = toast.frame.size
             toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bottomY - size.height - 2))
         }
+        if wasStickyEffectivelyVisible != isStickyCommandHeaderEffectivelyVisible {
+            updateLinkState()
+        }
     }
 
     func refreshCommandBlocks(force: Bool = false) {
         let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
-        if isDetached || isOffline || altScreen {
+        if isDetached || isOffline || altScreen || !renderer.snapshot.valid {
             let hadState = !commandBlocks.isEmpty || hoveredBlockId != nil || lastCommandBlocksFetchKey != nil
             commandBlocks = []
             hoveredBlockId = nil
             lastCommandBlocksFetchKey = nil
+            lastRunningStickyRefreshTime = 0
+            runningStickyDeferredUntil = 0
             if hadState || stickyCommandHeader?.isHidden == false {
                 updateStickyCommandHeader()
+            } else {
+                updateLinkState()
             }
             return
         }
         let nextKey = CommandBlockRefreshKey(
             paneKey: pane,
             snapshotValid: renderer.snapshot.valid,
-            generation: renderer.snapshot.info.generation,
-            snapshotRevision: renderer.snapshot.revision,
+            blocksGeneration: renderer.snapshot.info.blocks_generation,
             displayOffset: renderer.snapshot.info.display_offset,
             altScreen: altScreen
         )
-        let didFetch = CommandBlockRefreshKey.shouldFetch(
+        let now = commandBlocksNowProviderForTesting?() ?? CACurrentMediaTime()
+        let keyChanged = CommandBlockRefreshKey.shouldFetch(
             lastKey: lastCommandBlocksFetchKey,
             nextKey: nextKey,
             force: force
         )
+        var didFetch = keyChanged
+        if !didFetch,
+           isStickyCommandHeaderEffectivelyVisible,
+           stickyCommandHeader?.currentBlock?.phase == .running,
+           now - lastRunningStickyRefreshTime >= 1.0,
+           now >= runningStickyDeferredUntil {
+            didFetch = true
+        }
         if didFetch {
-            commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
-            lastCommandBlocksFetchKey = nextKey
+            let fetchResult: Core.CommandBlocksFetchResult
+            if let syncFetcher = commandBlocksSyncFetcherForTesting {
+                fetchResult = syncFetcher(
+                    pane,
+                    renderer.snapshot.info.blocks_generation,
+                    keyChanged
+                )
+            } else if let resultFetcher = commandBlocksResultFetcherForTesting {
+                fetchResult = resultFetcher(pane)
+            } else if let fetcher = commandBlocksFetcherForTesting {
+                fetchResult = .blocks(fetcher(pane))
+            } else {
+                fetchResult = Core.shared.commandBlocksResult(
+                    pane,
+                    expectedBlocksGeneration: renderer.snapshot.info.blocks_generation,
+                    allowCachedSnapshot: keyChanged
+                )
+            }
+            switch fetchResult {
+            case .blocks(let blocks):
+                commandBlocks = blocks
+                lastCommandBlocksFetchKey = nextKey
+                lastRunningStickyRefreshTime = now
+                runningStickyDeferredUntil = 0
+            case .deferred:
+                runningStickyDeferredUntil = now + 0.05
+                didFetch = false
+                updateLinkState()
+            }
         }
         if isInCopyMode {
             hoveredBlockId = nil
@@ -603,6 +646,7 @@ extension TerminalView {
             if wasVisible {
                 layoutOverlays()
             }
+            updateLinkState()
             return
         }
 
@@ -643,6 +687,7 @@ extension TerminalView {
         header.update(block: stickyBlock, chrome: SessionManager.shared.config.chrome)
         header.isHidden = false
         layoutOverlays()
+        updateLinkState()
     }
 
     func updateCopyModeOverlay() {
