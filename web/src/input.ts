@@ -72,6 +72,9 @@ export class Input {
   private hovered: { pane: number; view: PaneView; clientX: number; clientY: number } | null = null;
   private pendingLinkClick: { pane: number; url: string } | null = null;
   private forwardedCopyKeys = new Set<string>();
+  private lastPlacedX = Number.NaN;
+  private lastPlacedY = Number.NaN;
+  private lastPlacedH = Number.NaN;
 
   constructor(
     private conn: Conn,
@@ -153,6 +156,10 @@ export class Input {
 
   /** Keeps the textarea (and so the IME's candidate window) at the cursor. */
   place(x: number, y: number, h: number) {
+    if (x === this.lastPlacedX && y === this.lastPlacedY && h === this.lastPlacedH) return;
+    this.lastPlacedX = x;
+    this.lastPlacedY = y;
+    this.lastPlacedH = h;
     this.area.style.left = `${x}px`;
     this.area.style.top = `${y}px`;
     this.area.style.height = `${h}px`;
