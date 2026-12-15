@@ -243,18 +243,105 @@ pub(crate) struct PathMediaEntry {
     pub(crate) mime: Option<String>,
 }
 
+#[derive(Debug)]
+struct RecencyEntry<V> {
+    value: V,
+    seq: u64,
+}
+
+/// Amortized O(1) recency-ordered map using sequence-stamped tombstones so hot touches and
+/// updates avoid O(N) `VecDeque::iter().position()` + `remove(pos)` scans.
+#[derive(Debug)]
+struct RecencyMap<V> {
+    entries: HashMap<String, RecencyEntry<V>>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+impl<V> RecencyMap<V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.next_seq = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn get(&self, id: &str) -> Option<&V> {
+        self.entries.get(id).map(|e| &e.value)
+    }
+
+    fn compact_if_needed(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.order.len() > limit {
+            self.order.retain(|(k, seq)| {
+                self.entries.get(k).is_some_and(|e| e.seq == *seq)
+            });
+        }
+    }
+
+    fn touch(&mut self, id: &str) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        entry.seq = seq;
+        self.order.push_back((id.to_owned(), seq));
+        self.compact_if_needed();
+    }
+
+    fn insert(&mut self, id: &str, value: V) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries
+            .insert(id.to_owned(), RecencyEntry { value, seq });
+        self.order.push_back((id.to_owned(), seq));
+        self.compact_if_needed();
+    }
+
+    fn pop_oldest(&mut self) -> Option<(String, V)> {
+        while let Some((oldest, seq)) = self.order.pop_front() {
+            if self.entries.get(&oldest).is_some_and(|e| e.seq == seq) {
+                let removed = self.entries.remove(&oldest)?;
+                return Some((oldest, removed.value));
+            }
+        }
+        None
+    }
+
+    fn into_ordered(mut self) -> Vec<(String, V)> {
+        let mut out = Vec::with_capacity(self.entries.len());
+        while let Some(pair) = self.pop_oldest() {
+            out.push(pair);
+        }
+        out
+    }
+}
+
 /// Bounded per-pane ephemeral media cache & lookup registry for [`thurm_proto::Request::ReadAgentMedia`].
 #[derive(Debug)]
 pub(crate) struct AgentMediaStore {
     retain_inline_bytes: bool,
-    inline_blobs: HashMap<String, InlineMediaBlob>,
-    inline_lru: VecDeque<String>,
+    inline_blobs: RecencyMap<InlineMediaBlob>,
     inline_bytes: usize,
-    inline_origins: HashMap<String, InlineOrigin>,
-    inline_origin_order: VecDeque<String>,
+    inline_origins: RecencyMap<InlineOrigin>,
     transcript_paths: Vec<PathBuf>,
-    path_entries: HashMap<String, PathMediaEntry>,
-    path_order: VecDeque<String>,
+    path_entries: RecencyMap<PathMediaEntry>,
 }
 
 impl Default for AgentMediaStore {
@@ -267,26 +354,20 @@ impl AgentMediaStore {
     fn new(retain_inline_bytes: bool) -> Self {
         Self {
             retain_inline_bytes,
-            inline_blobs: HashMap::new(),
-            inline_lru: VecDeque::new(),
+            inline_blobs: RecencyMap::new(),
             inline_bytes: 0,
-            inline_origins: HashMap::new(),
-            inline_origin_order: VecDeque::new(),
+            inline_origins: RecencyMap::new(),
             transcript_paths: Vec::new(),
-            path_entries: HashMap::new(),
-            path_order: VecDeque::new(),
+            path_entries: RecencyMap::new(),
         }
     }
 
     fn clear(&mut self) {
         self.inline_blobs.clear();
-        self.inline_lru.clear();
         self.inline_bytes = 0;
         self.inline_origins.clear();
-        self.inline_origin_order.clear();
         self.transcript_paths.clear();
         self.path_entries.clear();
-        self.path_order.clear();
     }
 
     fn intern_transcript_path(&mut self, path: &Path) -> usize {
@@ -299,10 +380,7 @@ impl AgentMediaStore {
     }
 
     fn touch_inline_lru(&mut self, id: &str) {
-        if let Some(pos) = self.inline_lru.iter().position(|k| k == id) {
-            self.inline_lru.remove(pos);
-        }
-        self.inline_lru.push_back(id.to_owned());
+        self.inline_blobs.touch(id);
     }
 
     fn insert_inline_bytes(&mut self, id: &str, mime: &str, data: Vec<u8>, max_entry_bytes: usize) {
@@ -314,53 +392,34 @@ impl AgentMediaStore {
             return;
         }
         while self.inline_bytes.saturating_add(data.len()) > AGENT_MEDIA_CACHE_MAX_BYTES {
-            let Some(oldest) = self.inline_lru.pop_front() else {
+            let Some((_, removed)) = self.inline_blobs.pop_oldest() else {
                 break;
             };
-            if let Some(removed) = self.inline_blobs.remove(&oldest) {
-                self.inline_bytes = self.inline_bytes.saturating_sub(removed.data.len());
-            }
+            self.inline_bytes = self.inline_bytes.saturating_sub(removed.data.len());
         }
         if self.inline_bytes.saturating_add(data.len()) <= AGENT_MEDIA_CACHE_MAX_BYTES {
             self.inline_bytes += data.len();
             self.inline_blobs.insert(
-                id.to_owned(),
+                id,
                 InlineMediaBlob {
                     mime: mime.to_owned(),
                     data,
                 },
             );
-            self.inline_lru.push_back(id.to_owned());
         }
     }
 
     fn record_inline_origin(&mut self, id: &str, path: &Path, line_offset: u64, mime: &str, byte_len: u32) {
         let idx = self.intern_transcript_path(path);
-        if self.inline_origins.contains_key(id) {
-            if let Some(pos) = self.inline_origin_order.iter().position(|k| k == id) {
-                self.inline_origin_order.remove(pos);
+        if !self.inline_origins.contains_key(id) {
+            while self.inline_origins.len() >= MAX_MEDIA_INDEX_ENTRIES {
+                if self.inline_origins.pop_oldest().is_none() {
+                    break;
+                }
             }
-            self.inline_origin_order.push_back(id.to_owned());
-            self.inline_origins.insert(
-                id.to_owned(),
-                InlineOrigin {
-                    transcript_path_index: idx,
-                    line_offset,
-                    mime: mime.to_owned(),
-                    byte_len,
-                },
-            );
-            return;
         }
-        while self.inline_origins.len() >= MAX_MEDIA_INDEX_ENTRIES {
-            let Some(oldest) = self.inline_origin_order.pop_front() else {
-                break;
-            };
-            self.inline_origins.remove(&oldest);
-        }
-        self.inline_origin_order.push_back(id.to_owned());
         self.inline_origins.insert(
-            id.to_owned(),
+            id,
             InlineOrigin {
                 transcript_path_index: idx,
                 line_offset,
@@ -393,34 +452,23 @@ impl AgentMediaStore {
     }
 
     fn register_path(&mut self, id: &str, entry: PathMediaEntry) {
-        if self.path_entries.contains_key(id) {
-            if let Some(pos) = self.path_order.iter().position(|k| k == id) {
-                self.path_order.remove(pos);
+        if !self.path_entries.contains_key(id) {
+            while self.path_entries.len() >= MAX_MEDIA_INDEX_ENTRIES {
+                if self.path_entries.pop_oldest().is_none() {
+                    break;
+                }
             }
-            self.path_order.push_back(id.to_owned());
-            self.path_entries.insert(id.to_owned(), entry);
-            return;
         }
-        while self.path_entries.len() >= MAX_MEDIA_INDEX_ENTRIES {
-            let Some(oldest) = self.path_order.pop_front() else {
-                break;
-            };
-            self.path_entries.remove(&oldest);
-        }
-        self.path_order.push_back(id.to_owned());
-        self.path_entries.insert(id.to_owned(), entry);
+        self.path_entries.insert(id, entry);
     }
 
     fn merge_from(&mut self, other: AgentMediaStore) {
-        for id in other.path_order {
-            if let Some(entry) = other.path_entries.get(&id) {
-                self.register_path(&id, entry.clone());
-            }
+        for (id, entry) in other.path_entries.into_ordered() {
+            self.register_path(&id, entry);
         }
-        for id in other.inline_origin_order {
-            if let Some(origin) = other.inline_origins.get(&id)
-                && let Some(path) = other.transcript_paths.get(origin.transcript_path_index)
-            {
+        let other_paths = other.transcript_paths;
+        for (id, origin) in other.inline_origins.into_ordered() {
+            if let Some(path) = other_paths.get(origin.transcript_path_index) {
                 self.record_inline_origin(
                     &id,
                     path,
@@ -3267,12 +3315,21 @@ fn decode_inline_base64_image(
         (None, None) => None,
     };
 
-    let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact.is_empty() || (compact.len() / 4) * 3 > AGENT_MEDIA_MAX_BYTES + 4 {
+    let owned_compact;
+    let compact_bytes: &[u8] = if !payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        payload.as_bytes()
+    } else {
+        owned_compact = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        &owned_compact
+    };
+    if compact_bytes.is_empty() || (compact_bytes.len() / 4) * 3 > AGENT_MEDIA_MAX_BYTES + 4 {
         return None;
     }
     let decoded = base64::engine::general_purpose::STANDARD
-        .decode(compact.as_bytes())
+        .decode(compact_bytes)
         .ok()?;
     if decoded.is_empty() || decoded.len() > AGENT_MEDIA_MAX_BYTES {
         return None;
@@ -5991,5 +6048,46 @@ mod tests {
         assert_eq!(delta.items[0].attachments.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_inline_base64_image_handles_compact_and_whitespace_wrapped_payloads() {
+        let png = minimal_png_2x3();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert!(!encoded.bytes().any(|b| b.is_ascii_whitespace()));
+
+        // Fast path: no whitespace, direct byte decode.
+        let (mime1, bytes1) =
+            decode_inline_base64_image(Some("image/png"), &encoded).expect("compact base64");
+        assert_eq!(mime1, "image/png");
+        assert_eq!(bytes1, png);
+
+        // Slow path: wrapped with newlines and spaces.
+        let wrapped = format!(
+            "  {}\r\n{}\t  ",
+            &encoded[..encoded.len() / 2],
+            &encoded[encoded.len() / 2..]
+        );
+        let (mime2, bytes2) =
+            decode_inline_base64_image(Some("image/png"), &wrapped).expect("wrapped base64");
+        assert_eq!(mime2, "image/png");
+        assert_eq!(bytes2, png);
+    }
+
+    #[test]
+    fn recency_map_preserves_lru_eviction_order_and_compacts_tombstones() {
+        let mut map = RecencyMap::new();
+        map.insert("a", 1u32);
+        map.insert("b", 2u32);
+        map.insert("c", 3u32);
+        // Repeatedly touch "a" to trigger tombstone compaction and move "a" to MRU.
+        for _ in 0..100 {
+            map.touch("a");
+        }
+        assert!(map.order.len() <= 64);
+        assert_eq!(map.pop_oldest(), Some(("b".into(), 2)));
+        assert_eq!(map.pop_oldest(), Some(("c".into(), 3)));
+        assert_eq!(map.pop_oldest(), Some(("a".into(), 1)));
+        assert_eq!(map.pop_oldest(), None);
     }
 }
