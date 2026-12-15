@@ -46,9 +46,10 @@ export type DrawMeta = {
   modes: number;
   colors: Colors;
   title: string;
+  shift?: number;
   dirty: number[];
   clusters: [number, number, string][];
-  links: string[];
+  links?: string[];
 };
 
 /** Cell geometry in device pixels, from the font. */
@@ -154,13 +155,30 @@ export class PaneView {
   text: string[] = [];
   meta: DrawMeta | null = null;
   focused = false;
+  private links: string[] = [];
   private rowBuffer = new Uint32Array(0);
   private clustersByRow = new Map<number, Map<number, string>>();
   private colOffsets: number[][] = [];
   private widthOffsets: number[][] = [];
   private hoveredLink: LinkHit | null = null;
+  private cachedFontKey = "";
+  private fontStrings: [string, string, string, string] = ["", "", "", ""];
 
   constructor(public metrics: Metrics) {}
+
+  private ensureFontCache() {
+    const { family, size, dpr } = this.metrics;
+    const key = `${family}|${size}|${dpr}`;
+    if (this.cachedFontKey === key) return;
+    this.cachedFontKey = key;
+    const px = size * dpr;
+    this.fontStrings = [
+      `${px}px ${family}`,
+      `bold ${px}px ${family}`,
+      `italic ${px}px ${family}`,
+      `italic bold ${px}px ${family}`,
+    ];
+  }
 
   /** Sizes the canvas for cols×rows; true when it changed (and everything must be redrawn). */
   size(cols: number, rows: number): boolean {
@@ -175,8 +193,58 @@ export class PaneView {
     return true;
   }
 
+  private blitShift(shift: number) {
+    const { cw, ch } = this.metrics;
+    const n = Math.abs(shift);
+    const keepRows = this.rows - n;
+    const w = this.cols * cw;
+    const keepH = keepRows * ch;
+    if (keepRows > 0 && w > 0 && typeof this.ctx.drawImage === "function") {
+      const sy = shift > 0 ? 0 : n * ch;
+      const dy = shift > 0 ? n * ch : 0;
+      this.ctx.globalAlpha = 1;
+      this.ctx.drawImage(this.canvas, 0, sy, w, keepH, 0, dy, w, keepH);
+    }
+    const rowWords = this.cols * CELL_WORDS;
+    const keepWords = keepRows * rowWords;
+    if (shift > 0) {
+      this.rowBuffer.copyWithin(n * rowWords, 0, keepWords);
+      this.rowBuffer.fill(0, 0, n * rowWords);
+      for (let r = this.rows - 1; r >= n; r--) {
+        this.text[r] = this.text[r - n];
+        this.colOffsets[r] = this.colOffsets[r - n];
+        this.widthOffsets[r] = this.widthOffsets[r - n];
+      }
+      for (let r = 0; r < n; r++) {
+        this.text[r] = "";
+        this.colOffsets[r] = [];
+        this.widthOffsets[r] = [];
+      }
+    } else {
+      this.rowBuffer.copyWithin(0, n * rowWords);
+      this.rowBuffer.fill(0, keepWords);
+      for (let r = 0; r < keepRows; r++) {
+        this.text[r] = this.text[r + n];
+        this.colOffsets[r] = this.colOffsets[r + n];
+        this.widthOffsets[r] = this.widthOffsets[r + n];
+      }
+      for (let r = keepRows; r < this.rows; r++) {
+        this.text[r] = "";
+        this.colOffsets[r] = [];
+        this.widthOffsets[r] = [];
+      }
+    }
+    const shiftedClusters = new Map<number, Map<number, string>>();
+    for (const [r, map] of this.clustersByRow) {
+      const to = r + shift;
+      if (to >= 0 && to < this.rows) shiftedClusters.set(to, map);
+    }
+    this.clustersByRow = shiftedClusters;
+  }
+
   paint(meta: DrawMeta, cells: Uint32Array) {
-    if (meta.cols !== this.cols || meta.rows !== this.rows) {
+    const dimsChanged = meta.cols !== this.cols || meta.rows !== this.rows;
+    if (dimsChanged) {
       this.cols = meta.cols;
       this.rows = meta.rows;
       this.text = Array.from({ length: meta.rows }, () => "");
@@ -186,7 +254,21 @@ export class PaneView {
       this.widthOffsets = Array.from({ length: meta.rows }, () => []);
       this.setHover(null);
     }
-    this.size(meta.cols, meta.rows);
+    const canvasResized = this.size(meta.cols, meta.rows);
+    const shift = meta.shift ?? 0;
+    const canBlit =
+      shift !== 0 &&
+      !dimsChanged &&
+      !canvasResized &&
+      Math.abs(shift) < this.rows &&
+      meta.dirty.length < this.rows;
+    if (canBlit) {
+      if (this.hoveredLink) this.setHover(null);
+      this.blitShift(shift);
+    }
+    if (meta.links !== undefined) {
+      this.links = meta.links;
+    }
     this.meta = meta;
     const clusters = new Map<number, string>();
     const clustersByRowNew = new Map<number, Map<number, string>>();
@@ -225,55 +307,131 @@ export class PaneView {
   }
 
   private paintRow(meta: DrawMeta, row: number, cells: Uint32Array, clusters: Map<number, string>) {
+    this.ensureFontCache();
     const { ctx } = this;
-    const { cw, ch, baseline, family, size, dpr } = this.metrics;
+    const { cw, ch, baseline, dpr } = this.metrics;
     const colors = meta.colors;
     const y = row * ch;
-    ctx.fillStyle = cssColor(colors.background);
+
+    let lastFill = colors.background;
+    ctx.fillStyle = cssColor(lastFill);
     ctx.fillRect(0, y, this.cols * cw, ch);
 
     const cursor = meta.cursor;
     const cursorHere = cursor.row === row && cursor.shape !== "Hidden";
-    let line = "";
-    const rowCols: number[] = [];
-    const rowWidths: number[] = [];
-    const hover = this.hoveredLink?.row === row ? this.hoveredLink : null;
 
+    // Pass 1: batch contiguous horizontal background runs of identical color.
+    let bgStartPx = 0;
+    let bgEndPx = 0;
+    let bgColor = -1;
+    const flushBg = () => {
+      if (bgColor !== -1) {
+        if (lastFill !== bgColor) {
+          ctx.fillStyle = cssColor(bgColor);
+          lastFill = bgColor;
+        }
+        ctx.fillRect(bgStartPx, y, bgEndPx - bgStartPx, ch);
+        bgColor = -1;
+      }
+    };
     for (let col = 0; col < this.cols; col++) {
       const o = col * CELL_WORDS;
       const flags = cells[o + 4] & 0xffff;
       const block = cursorHere && cursor.col === col && cursor.shape === "Block" && this.focused;
-      const { fg, bg, paintBg } = resolveCellColors(flags, cells[o + 1], cells[o + 2], colors, block);
-      const width = flags & WIDE ? 2 : 1;
-      if (paintBg) {
-        ctx.fillStyle = cssColor(bg);
-        ctx.fillRect(col * cw, y, cw * width, ch);
+      const { bg, paintBg } = resolveCellColors(flags, cells[o + 1], cells[o + 2], colors, block);
+      if (paintBg && bg !== colors.background) {
+        const width = flags & WIDE ? 2 : 1;
+        const x0 = col * cw;
+        const x1 = (col + width) * cw;
+        if (bgColor === bg && x0 <= bgEndPx) {
+          if (x1 > bgEndPx) bgEndPx = x1;
+        } else {
+          flushBg();
+          bgStartPx = x0;
+          bgEndPx = x1;
+          bgColor = bg;
+        }
+      } else if (bgColor !== -1 && col * cw >= bgEndPx) {
+        flushBg();
       }
+    }
+    flushBg();
+
+    // Pass 2: cell-by-cell glyphs with cached font/fill/alpha state (preserving exact cell origins
+    // and preventing cross-cell ligatures/contextual substitutions) + deferred decorations.
+    let line = "";
+    const rowCols: number[] = [];
+    const rowWidths: number[] = [];
+    const hover = this.hoveredLink?.row === row ? this.hoveredLink : null;
+    const rowClusterBase = row * 65536;
+
+    let curFontIdx = -1;
+    let curAlpha = 1;
+    let pendingDecors: Array<[number, number, number, number, number]> | null = null;
+
+    const applyTextState = (fontIdx: number, fg: number, dim: boolean) => {
+      if (curFontIdx !== fontIdx) {
+        ctx.font = this.fontStrings[fontIdx];
+        curFontIdx = fontIdx;
+      }
+      if (lastFill !== fg) {
+        ctx.fillStyle = cssColor(fg);
+        lastFill = fg;
+      }
+      const alpha = dim ? 0.6 : 1;
+      if (curAlpha !== alpha) {
+        ctx.globalAlpha = alpha;
+        curAlpha = alpha;
+      }
+    };
+
+    for (let col = 0; col < this.cols; col++) {
+      const o = col * CELL_WORDS;
+      const flags = cells[o + 4] & 0xffff;
       if (flags & WIDE_SPACER) continue;
+      const width = flags & WIDE ? 2 : 1;
       const code = cells[o];
-      const glyph = clusters.get(row * 65536 + col) ?? (code > 32 ? String.fromCodePoint(code) : " ");
+      const cluster = clusters.get(rowClusterBase + col);
+      const glyph = cluster ?? (code > 32 ? String.fromCodePoint(code) : " ");
       const visibleGlyph = flags & HIDDEN ? " " : glyph;
       for (let k = 0; k < visibleGlyph.length; k++) {
         rowCols.push(col);
         rowWidths.push(width);
       }
       line += visibleGlyph;
+
       const hoveredHere = hover !== null && col >= hover.startCol && col < hover.endCol;
-      if (visibleGlyph !== " ") {
-        ctx.font = `${flags & ITALIC ? "italic " : ""}${flags & BOLD ? "bold " : ""}${size * dpr}px ${family}`;
-        ctx.fillStyle = cssColor(fg);
-        ctx.globalAlpha = flags & DIM ? 0.6 : 1;
-        ctx.fillText(visibleGlyph, col * cw, y + baseline);
-        ctx.globalAlpha = 1;
-      }
       const decorations =
         flags & (UNDERLINE | DOUBLE_UNDERLINE | UNDERCURL | DOTTED_UNDERLINE | DASHED_UNDERLINE | STRIKEOUT);
+      const needsFg = visibleGlyph !== " " || (decorations !== 0 && !(flags & HIDDEN)) || hoveredHere;
+      if (!needsFg) continue;
+
+      const block = cursorHere && cursor.col === col && cursor.shape === "Block" && this.focused;
+      const { fg } = resolveCellColors(flags, cells[o + 1], cells[o + 2], colors, block);
+
+      if (visibleGlyph !== " ") {
+        const fontIdx = (flags & BOLD ? 1 : 0) | (flags & ITALIC ? 2 : 0);
+        const dim = (flags & DIM) !== 0;
+        applyTextState(fontIdx, fg, dim);
+        ctx.fillText(visibleGlyph, col * cw, y + baseline);
+      }
+
       if (decorations && !(flags & HIDDEN)) {
-        this.decorate(flags, cells[o + 3] === NO_COLOR ? fg : cells[o + 3], fg, col * cw, y, cw * width);
+        (pendingDecors ??= []).push([flags, cells[o + 3] === NO_COLOR ? fg : cells[o + 3], fg, col * cw, cw * width]);
       } else if (hoveredHere) {
-        this.decorate(UNDERLINE, fg, fg, col * cw, y, cw * width);
+        (pendingDecors ??= []).push([UNDERLINE, fg, fg, col * cw, cw * width]);
       }
     }
+    if (curAlpha !== 1) {
+      ctx.globalAlpha = 1;
+      curAlpha = 1;
+    }
+    if (pendingDecors) {
+      for (const [dFlags, dUl, dFg, dx, dw] of pendingDecors) {
+        this.decorate(dFlags, dUl, dFg, dx, y, dw);
+      }
+    }
+
     this.text[row] = line.trimEnd();
     this.colOffsets[row] = rowCols;
     this.widthOffsets[row] = rowWidths;
@@ -282,8 +440,9 @@ export class PaneView {
       const x = cursor.col * cw;
       const w = cursor.wide ? cw * 2 : cw;
       const t = Math.max(1, Math.round(dpr * (cursor.shape === "Beam" ? 2 : 1.5)));
-      ctx.fillStyle = cssColor(colors.cursor);
-      ctx.strokeStyle = cssColor(colors.cursor);
+      const cursorColor = cssColor(colors.cursor);
+      ctx.fillStyle = cursorColor;
+      ctx.strokeStyle = cursorColor;
       ctx.lineWidth = t;
       if (cursor.shape === "Beam") ctx.fillRect(x, y, t, ch);
       else if (cursor.shape === "Underline") ctx.fillRect(x, y + ch - t, w, t);
@@ -326,7 +485,7 @@ export class PaneView {
   /** Hit-tests OSC 8 (`DrawMeta.links`) and plain-text `http:`/`https:` URLs at `(col, row)`. */
   linkAt(col: number, row: number): LinkHit | null {
     if (!this.meta || row < 0 || row >= this.rows || col < 0 || col >= this.cols) return null;
-    const osc8 = osc8LinkAt(this.rowBuffer, this.meta.links, this.cols, this.rows, row, col);
+    const osc8 = osc8LinkAt(this.rowBuffer, this.links, this.cols, this.rows, row, col);
     if (osc8) return osc8;
     const plain = findPlainUrlAt(this.text[row] ?? "", col, this.colOffsets[row], this.widthOffsets[row]);
     return plain ? { ...plain, row, linkId: 0 } : null;

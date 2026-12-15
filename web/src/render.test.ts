@@ -3,7 +3,9 @@ import {
   CELL_WORDS,
   type Colors,
   DEFAULT_BG,
+  DIM,
   type DrawMeta,
+  HIDDEN,
   NO_COLOR,
   PaneView,
   SEARCH_FG,
@@ -12,6 +14,9 @@ import {
   SEARCH_MATCH,
   SEARCH_MATCH_BG,
   SELECTED,
+  UNDERLINE,
+  WIDE,
+  WIDE_SPACER,
   osc8LinkAt,
   resolveCellColors,
 } from "./render";
@@ -165,5 +170,438 @@ test("PaneView.paint clears stale hoveredLink underline when dirty row overwrite
     } else {
       (globalThis as { document?: unknown }).document = prevDoc;
     }
+  }
+});
+
+test("PaneView blits shifted rows, shifts rowBuffer/links, batches backgrounds, and paints glyphs cell-by-cell with cached state", () => {
+  type DrawEvent =
+    | { op: "fillText"; text: string; x: number; y: number }
+    | { op: "drawImage"; args: number[] }
+    | { op: "stroke" };
+  const events: DrawEvent[] = [];
+  const drawImageCalls: number[][] = [];
+  const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fill: string }> = [];
+  const fillTextCalls: Array<{ text: string; x: number; y: number; font: string; fill: string }> = [];
+  let fontAssigns = 0;
+  let fillStyleAssigns = 0;
+  let _font = "";
+  let _fillStyle = "";
+
+  const fakeCtx = {
+    get font() {
+      return _font;
+    },
+    set font(v: string) {
+      fontAssigns++;
+      _font = v;
+    },
+    get fillStyle() {
+      return _fillStyle;
+    },
+    set fillStyle(v: string) {
+      fillStyleAssigns++;
+      _fillStyle = v;
+    },
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    measureText: (s: string) => ({ width: s.length * 8 }),
+    drawImage: (_img: unknown, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number) => {
+      const args = [sx, sy, sw, sh, dx, dy, dw, dh];
+      drawImageCalls.push(args);
+      events.push({ op: "drawImage", args });
+    },
+    fillRect: (x: number, y: number, w: number, h: number) => {
+      fillRectCalls.push({ x, y, w, h, fill: _fillStyle });
+    },
+    fillText: (text: string, x: number, y: number) => {
+      fillTextCalls.push({ text, x, y, font: _font, fill: _fillStyle });
+      events.push({ op: "fillText", text, x, y });
+    },
+    beginPath: () => {},
+    setLineDash: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {
+      events.push({ op: "stroke" });
+    },
+    strokeRect: () => {},
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: { width: "", height: "", cursor: "" },
+    getContext: () => fakeCtx,
+  };
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { createElement: () => fakeCanvas };
+
+  try {
+    const view = new PaneView({ family: '"JetBrains Mono", monospace', size: 15, dpr: 1, cw: 8, ch: 16, baseline: 12 });
+    const cols = 16;
+    const rows = 4;
+    const makeRow = (text: string, bg = palette.background, flags = DEFAULT_BG, linkId = 0) => {
+      const buf = new Uint32Array(cols * CELL_WORDS);
+      for (let c = 0; c < cols; c++) {
+        const ch = c < text.length ? text.codePointAt(c)! : 32;
+        buf[c * CELL_WORDS] = ch;
+        buf[c * CELL_WORDS + 1] = palette.foreground;
+        buf[c * CELL_WORDS + 2] = bg;
+        buf[c * CELL_WORDS + 3] = NO_COLOR;
+        buf[c * CELL_WORDS + 4] = (flags | (linkId << 16)) >>> 0;
+      }
+      return buf;
+    };
+    const concatRows = (list: Uint32Array[]) => {
+      const out = new Uint32Array(list.length * cols * CELL_WORDS);
+      list.forEach((r, i) => out.set(r, i * cols * CELL_WORDS));
+      return out;
+    };
+    const makeMeta = (dirty: number[], shift = 0, links?: string[]): DrawMeta => ({
+      cols,
+      rows,
+      cursor: { col: 0, row: 0, shape: "Hidden", blinking: false, wide: false },
+      display_offset: 0,
+      history_size: 0,
+      modes: 0,
+      colors: palette,
+      title: "",
+      shift,
+      dirty,
+      clusters: [],
+      links,
+    });
+
+    // Initial full paint with an OSC 8 link on row 1 and contiguous non-default bg on row 0.
+    view.paint(
+      makeMeta([0, 1, 2, 3], 0, ["https://thurm.sh"]),
+      concatRows([
+        makeRow("a -> b", 0x223344, 0),
+        makeRow("hi", palette.background, DEFAULT_BG, 1),
+        makeRow("row two"),
+        makeRow("row three"),
+      ]),
+    );
+
+    // Row 0 had 16 cells of 0x223344 bg: batched into 1 row clear + 1 bg run fillRect.
+    const row0Rects = fillRectCalls.filter((r) => r.y === 0);
+    expect(row0Rects).toHaveLength(2);
+    expect(row0Rects[1]).toEqual({ x: 0, y: 0, w: 16 * 8, h: 16, fill: "#223344" });
+
+    // Even when measureText matches cell width, contextual operator runs like "->" paint cell-by-cell
+    // at exact cell origins so fonts with calt/ligatures (e.g. JetBrains Mono) never shape across cells.
+    const row0Texts = fillTextCalls.filter((t) => t.y === 12);
+    expect(row0Texts.map((t) => [t.text, t.x])).toEqual([
+      ["a", 0],
+      ["-", 16],
+      [">", 24],
+      ["b", 40],
+    ]);
+
+    // Hover link on row 1, then scroll up by 1 (shift = -1) with links omitted (unchanged).
+    const hit1 = view.linkAt(0, 1);
+    expect(hit1?.url).toBe("https://thurm.sh/");
+    expect(view.setHover(hit1)).toBe(true);
+
+    drawImageCalls.length = 0;
+    fillTextCalls.length = 0;
+    events.length = 0;
+    view.paint(makeMeta([3], -1), makeRow("ok"));
+
+    // Hover was cleared (repainting row 1 cleanly without underline) before blitting,
+    // drawImage copied rows 1..3 -> 0..2, and dirty row 3 was repainted after blitting.
+    expect(fakeCanvas.style.cursor).toBe("");
+    expect(events).toEqual([
+      { op: "fillText", text: "h", x: 0, y: 28 },
+      { op: "fillText", text: "i", x: 8, y: 28 },
+      { op: "drawImage", args: [0, 16, 16 * 8, 3 * 16, 0, 0, 16 * 8, 3 * 16] },
+      { op: "fillText", text: "o", x: 0, y: 60 },
+      { op: "fillText", text: "k", x: 8, y: 60 },
+    ]);
+    // Shifted text & cached OSC 8 link moved from row 1 -> row 0 cleanly even with meta.links omitted.
+    expect(view.text).toEqual(["hi", "row two", "row three", "ok"]);
+    expect(view.linkAt(0, 0)?.url).toBe("https://thurm.sh/");
+
+    // With no hover active, a subsequent shift = -1 repaints ONLY the single newly exposed row.
+    drawImageCalls.length = 0;
+    fillTextCalls.length = 0;
+    view.paint(makeMeta([3], -1), makeRow("xy"));
+    expect(drawImageCalls).toEqual([[0, 16, 16 * 8, 3 * 16, 0, 0, 16 * 8, 3 * 16]]);
+    expect(fillTextCalls.map((t) => [t.text, t.x])).toEqual([
+      ["x", 0],
+      ["y", 8],
+    ]);
+    expect(view.text).toEqual(["row two", "row three", "ok", "xy"]);
+
+    // State caching: painting a multi-cell row assigns ctx.font once and ctx.fillStyle twice (row bg + fg).
+    fillTextCalls.length = 0;
+    fontAssigns = 0;
+    fillStyleAssigns = 0;
+    view.paint(makeMeta([0]), makeRow("a !== b"));
+    expect(fillTextCalls.map((t) => [t.text, t.x])).toEqual([
+      ["a", 0],
+      ["!", 16],
+      ["=", 24],
+      ["=", 32],
+      ["b", 48],
+    ]);
+    expect(fontAssigns).toBe(1);
+    expect(fillStyleAssigns).toBe(2);
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  }
+});
+
+test("PaneView handles positive shift > 0 blits, shifted clusters on setHover repaint, and full-redraw shift fallback", () => {
+  const drawImageCalls: number[][] = [];
+  const fillTextCalls: Array<{ text: string; x: number; y: number }> = [];
+  const fakeCtx = {
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    measureText: (s: string) => ({ width: s.length * 8 }),
+    drawImage: (_img: unknown, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number) => {
+      drawImageCalls.push([sx, sy, sw, sh, dx, dy, dw, dh]);
+    },
+    fillRect: () => {},
+    fillText: (text: string, x: number, y: number) => {
+      fillTextCalls.push({ text, x, y });
+    },
+    beginPath: () => {},
+    setLineDash: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {},
+    strokeRect: () => {},
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: { width: "", height: "", cursor: "" },
+    getContext: () => fakeCtx,
+  };
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { createElement: () => fakeCanvas };
+
+  try {
+    const view = new PaneView({ family: "monospace", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 });
+    const cols = 12;
+    const rows = 4;
+    const makeRow = (text: string, linkId = 0) => {
+      const buf = new Uint32Array(cols * CELL_WORDS);
+      for (let c = 0; c < cols; c++) {
+        buf[c * CELL_WORDS] = c < text.length ? text.codePointAt(c)! : 32;
+        buf[c * CELL_WORDS + 1] = palette.foreground;
+        buf[c * CELL_WORDS + 2] = palette.background;
+        buf[c * CELL_WORDS + 3] = NO_COLOR;
+        buf[c * CELL_WORDS + 4] = (DEFAULT_BG | (linkId << 16)) >>> 0;
+      }
+      return buf;
+    };
+    const concatRows = (list: Uint32Array[]) => {
+      const out = new Uint32Array(list.length * cols * CELL_WORDS);
+      list.forEach((r, i) => out.set(r, i * cols * CELL_WORDS));
+      return out;
+    };
+    const makeMeta = (
+      dirty: number[],
+      shift = 0,
+      clusters: [number, number, string][] = [],
+      links?: string[],
+    ): DrawMeta => ({
+      cols,
+      rows,
+      cursor: { col: 0, row: 0, shape: "Hidden", blinking: false, wide: false },
+      display_offset: 0,
+      history_size: 0,
+      modes: 0,
+      colors: palette,
+      title: "",
+      shift,
+      dirty,
+      clusters,
+      links,
+    });
+
+    // Row 0 has a combining cluster at col 0 ("e\u0301") and an OSC 8 link.
+    view.paint(
+      makeMeta([0, 1, 2, 3], 0, [[0, 0, "e\u0301"]], ["https://thurm.sh"]),
+      concatRows([makeRow("e link", 1), makeRow("row one"), makeRow("row two"), makeRow("row three")]),
+    );
+
+    // Positive shift = +2 copies rows 0..2 down to rows 2..4; rows 0 and 1 are exposed.
+    drawImageCalls.length = 0;
+    fillTextCalls.length = 0;
+    view.paint(makeMeta([0, 1], 2), concatRows([makeRow("top zero"), makeRow("top one")]));
+    expect(drawImageCalls).toEqual([[0, 0, cols * 8, 2 * 16, 0, 2 * 16, cols * 8, 2 * 16]]);
+    expect(view.text).toEqual(["top zero", "top one", "e\u0301 link", "row one"]);
+    const shiftedHit = view.linkAt(0, 2);
+    expect(shiftedHit?.url).toBe("https://thurm.sh/");
+
+    // Hovering the shifted link repaints row 2 from rowBuffer + shifted clustersByRow.
+    fillTextCalls.length = 0;
+    expect(view.setHover(shiftedHit)).toBe(true);
+    expect(fillTextCalls.some((t) => t.text === "e\u0301" && t.x === 0 && t.y === 2 * 16 + 12)).toBe(true);
+    view.setHover(null);
+
+    // Oversized shift fallback models the WASM Frame-to-Draw contract: shift = 0, every row dirty,
+    // and replacement link table (empty) replaces all previous rows and clears the prior OSC 8 hit.
+    drawImageCalls.length = 0;
+    view.paint(
+      makeMeta([0, 1, 2, 3], 0, [], []),
+      concatRows([makeRow("fresh zero"), makeRow("fresh one"), makeRow("fresh two"), makeRow("fresh three")]),
+    );
+    expect(drawImageCalls).toEqual([]);
+    expect(view.text).toEqual(["fresh zero", "fresh one", "fresh two", "fresh three"]);
+    expect(view.linkAt(0, 2)).toBeNull();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+  }
+});
+
+test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, DIM+underline alpha reset, and segmented backgrounds", () => {
+  const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fill: string }> = [];
+  const fillTextCalls: Array<{ text: string; x: number; y: number; alpha: number }> = [];
+  const strokeAlphas: number[] = [];
+
+  const fakeCtx = {
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    measureText: (s: string) => ({ width: s.length * 8 }),
+    fillRect: (x: number, y: number, w: number, h: number) => {
+      fillRectCalls.push({ x, y, w, h, fill: fakeCtx.fillStyle });
+    },
+    fillText: (text: string, x: number, y: number) => {
+      fillTextCalls.push({ text, x, y, alpha: fakeCtx.globalAlpha });
+    },
+    beginPath: () => {},
+    setLineDash: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {
+      strokeAlphas.push(fakeCtx.globalAlpha);
+    },
+    strokeRect: () => {},
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: { width: "", height: "", cursor: "" },
+    getContext: () => fakeCtx,
+  };
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { createElement: () => fakeCanvas };
+
+  try {
+    const view = new PaneView({ family: "monospace", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 });
+    const cols = 12;
+    const rows = 4;
+    const makeEmptyRow = () => {
+      const buf = new Uint32Array(cols * CELL_WORDS);
+      for (let c = 0; c < cols; c++) {
+        buf[c * CELL_WORDS] = 32;
+        buf[c * CELL_WORDS + 1] = palette.foreground;
+        buf[c * CELL_WORDS + 2] = palette.background;
+        buf[c * CELL_WORDS + 3] = NO_COLOR;
+        buf[c * CELL_WORDS + 4] = DEFAULT_BG;
+      }
+      return buf;
+    };
+    const setCell = (
+      buf: Uint32Array,
+      col: number,
+      ch: string,
+      flags: number,
+      bg = palette.background,
+      fg = palette.foreground,
+    ) => {
+      const o = col * CELL_WORDS;
+      buf[o] = ch.codePointAt(0)!;
+      buf[o + 1] = fg;
+      buf[o + 2] = bg;
+      buf[o + 3] = NO_COLOR;
+      buf[o + 4] = flags;
+    };
+
+    // Row 0: HIDDEN + UNDERLINE ("secret") must emit neither glyphs nor underline strokes and blank view.text.
+    const row0 = makeEmptyRow();
+    for (let c = 0; c < 6; c++) setCell(row0, c, "secret"[c], DEFAULT_BG | HIDDEN | UNDERLINE);
+
+    // Row 1: WIDE ("漢") + WIDE_SPACER + ASCII ("!") with non-default bg on the wide cell.
+    const row1 = makeEmptyRow();
+    setCell(row1, 0, "漢", WIDE, 0x334455);
+    setCell(row1, 1, " ", WIDE_SPACER | DEFAULT_BG);
+    setCell(row1, 2, "!", DEFAULT_BG);
+
+    // Row 2: DIM + UNDERLINE -> fillText at alpha=0.6, decorate stroke at alpha=1.
+    const row2 = makeEmptyRow();
+    setCell(row2, 0, "x", DEFAULT_BG | DIM | UNDERLINE);
+
+    // Row 3: Segmented backgrounds: cols 0..2 color A, col 3 default bg, cols 4..5 color A, cols 6..7 color B.
+    const row3 = makeEmptyRow();
+    for (const c of [0, 1, 2]) setCell(row3, c, " ", 0, 0x112233);
+    for (const c of [4, 5]) setCell(row3, c, " ", 0, 0x112233);
+    for (const c of [6, 7]) setCell(row3, c, " ", 0, 0x445566);
+
+    const allRows = new Uint32Array(rows * cols * CELL_WORDS);
+    [row0, row1, row2, row3].forEach((r, i) => allRows.set(r, i * cols * CELL_WORDS));
+
+    const makeMeta = (dirty: number[]): DrawMeta => ({
+      cols,
+      rows,
+      cursor: { col: 0, row: 0, shape: "Hidden", blinking: false, wide: false },
+      display_offset: 0,
+      history_size: 0,
+      modes: 0,
+      colors: palette,
+      title: "",
+      dirty,
+      clusters: [],
+      links: [],
+    });
+
+    view.paint(makeMeta([0, 1, 2, 3]), allRows);
+
+    // Row 0 (HIDDEN): no fillText on y=12, blank view.text, and only row 2 emitted a stroke.
+    expect(fillTextCalls.filter((t) => t.y === 12)).toEqual([]);
+    expect(view.text[0]).toBe("");
+
+    // Row 1 (WIDE + WIDE_SPACER): single wide glyph at x=0, ASCII "!" at x=16, 2-cell bg rect, no spacer char in text.
+    expect(fillTextCalls.filter((t) => t.y === 16 + 12).map((t) => [t.text, t.x])).toEqual([
+      ["漢", 0],
+      ["!", 16],
+    ]);
+    expect(view.text[1]).toBe("漢!");
+    expect(fillRectCalls.filter((r) => r.y === 16)).toEqual([
+      { x: 0, y: 16, w: cols * 8, h: 16, fill: "#1e1e2e" },
+      { x: 0, y: 16, w: 16, h: 16, fill: "#334455" },
+    ]);
+
+    // Row 2 (DIM + UNDERLINE): text painted at alpha 0.6, stroke runs after resetting alpha to 1.
+    expect(fillTextCalls.filter((t) => t.y === 2 * 16 + 12)).toEqual([
+      { text: "x", x: 0, y: 2 * 16 + 12, alpha: 0.6 },
+    ]);
+    expect(strokeAlphas).toEqual([1]);
+
+    // Row 3 (segmented backgrounds): row clear + 3 separate non-default rects.
+    expect(fillRectCalls.filter((r) => r.y === 3 * 16)).toEqual([
+      { x: 0, y: 48, w: cols * 8, h: 16, fill: "#1e1e2e" },
+      { x: 0, y: 48, w: 3 * 8, h: 16, fill: "#112233" },
+      { x: 4 * 8, y: 48, w: 2 * 8, h: 16, fill: "#112233" },
+      { x: 6 * 8, y: 48, w: 2 * 8, h: 16, fill: "#445566" },
+    ]);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
   }
 });

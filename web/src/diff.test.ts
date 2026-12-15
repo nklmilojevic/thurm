@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AUTO_EXPAND_MAX_CHANGED_LINES,
+  AUTO_EXPAND_MAX_PATCH_BYTES,
   DIFF_PROMPT_TIMEOUT_MS,
   DiffSubmitGuard,
   MAX_QUEUED_PROMPTS,
@@ -8,6 +10,8 @@ import {
   buildGitCommitsRequest,
   buildGitDiffRequest,
   buildLineRangeTarget,
+  computeDiffCardKeys,
+  computeDiffSelectionDelta,
   diffRefreshKey,
   extractHunkTarget,
   fileStatusBadge,
@@ -16,8 +20,20 @@ import {
   formatRelativeTimestamp,
   formatTargetLabel,
   parseDiffPatch,
+  reconcileDiffExpandedFiles,
+  reconcileDiffReviewOnRefresh,
+  registerDiffCopyButton,
   sanitizeAgentPrompt,
+  selectAutoExpandedFiles,
+  setAllDiffFilesExpanded,
+  setDiffFileExpanded,
+  shouldSkipAutoExpand,
+  syncDiffCopyButtonLabels,
   validateCommitRef,
+  type DiffExpansionOverrides,
+  type DiffLineSelection,
+  type DiffReviewTarget,
+  type GitDiffFile,
 } from "./diff";
 
 const SAMPLE_PATCH = [
@@ -535,5 +551,441 @@ describe("PromptQueueManager", () => {
     expect(q3.getState(22).failedPrompt?.item.locationLabel).toBe("first:L1");
     expect(q3.getState(22).failedPrompt?.errorMessage).toBe("Review queue is full");
     expect(q3.getState(22).queued.length).toBe(MAX_QUEUED_PROMPTS);
+  });
+
+  test("auto-expand guard skips files over 128 KiB patch bytes or 2,000 changed lines", () => {
+    const mkFile = (path: string, patch: string, added: number, removed: number): GitDiffFile => ({
+      path,
+      status: "modified",
+      added,
+      removed,
+      patch,
+      binary: false,
+      truncated: false,
+    });
+
+    const small = mkFile("src/a.ts", "x".repeat(1024), 10, 5);
+    const atLimitBytes = mkFile("src/exact-bytes.ts", "a".repeat(AUTO_EXPAND_MAX_PATCH_BYTES), 100, 0);
+    const overBytesAscii = mkFile("src/big-ascii.ts", "a".repeat(AUTO_EXPAND_MAX_PATCH_BYTES + 1), 100, 0);
+    // Multi-byte UTF-8: 44,000 3-byte chars = 132,000 UTF-8 bytes > 131,072 bytes even though .length < 131,072!
+    const overBytesUtf8 = mkFile("src/big-utf8.ts", "€".repeat(44_000), 10, 0);
+    const atLimitLines = mkFile("src/exact-lines.ts", "+x", 1500, 500);
+    const overLines = mkFile("src/big-lines.ts", "+x", 1500, 501);
+
+    expect(shouldSkipAutoExpand(small)).toBe(false);
+    expect(shouldSkipAutoExpand(atLimitBytes)).toBe(false);
+    expect(shouldSkipAutoExpand(overBytesAscii)).toBe(true);
+    expect(shouldSkipAutoExpand(overBytesUtf8)).toBe(true);
+    expect(shouldSkipAutoExpand(atLimitLines)).toBe(false);
+    expect(shouldSkipAutoExpand(overLines)).toBe(true);
+    expect(AUTO_EXPAND_MAX_PATCH_BYTES).toBe(128 * 1024);
+    expect(AUTO_EXPAND_MAX_CHANGED_LINES).toBe(2_000);
+
+    // <= 5 files: expands only those passing the size/line guard.
+    const expandedSmallSet = selectAutoExpandedFiles([small, overBytesAscii, overBytesUtf8, overLines, atLimitLines]);
+    expect([...expandedSmallSet]).toEqual(["src/a.ts", "src/exact-lines.ts"]);
+
+    // > 5 files: considers only first 2 files, still enforcing the guard.
+    const expandedLargeSet = selectAutoExpandedFiles([
+      overLines,
+      small,
+      mkFile("src/c.ts", "+c", 1, 0),
+      mkFile("src/d.ts", "+d", 1, 0),
+      mkFile("src/e.ts", "+e", 1, 0),
+      mkFile("src/f.ts", "+f", 1, 0),
+    ]);
+    expect([...expandedLargeSet]).toEqual(["src/a.ts"]);
+  });
+
+  test("reconcileDiffExpandedFiles re-applies auto-expand limits on refresh while preserving manual overrides", () => {
+    const mkUntracked = (path: string, added: number): GitDiffFile => ({
+      path,
+      status: "untracked",
+      added,
+      removed: 0,
+      patch: "+line\n",
+      binary: false,
+      truncated: false,
+    });
+
+    const expanded = new Set<string>();
+    const overrides: DiffExpansionOverrides = { expanded: new Set(), collapsed: new Set() };
+
+    // Initial load: small untracked file is auto-expanded.
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 20)], expanded, overrides, true);
+    expect(expanded.has("new.log")).toBe(true);
+
+    // Same-scope refresh: patch grows past 2,000 changed lines -> collapses automatically unless manually expanded.
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_500)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(false);
+
+    // Explicit manual expand survives subsequent same-scope refreshes above the limit.
+    setDiffFileExpanded(expanded, overrides, "new.log", true);
+    expect(expanded.has("new.log")).toBe(true);
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_600)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(true);
+
+    // Removing the file prunes its manual override; if it reappears oversized, it starts collapsed again.
+    reconcileDiffExpandedFiles([], expanded, overrides, false);
+    expect(overrides.expanded.size).toBe(0);
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_600)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(false);
+
+    // Manual collapse-all keeps small files collapsed across same-scope refreshes, until scope resets.
+    const smallFiles = [mkUntracked("a.ts", 5), mkUntracked("b.ts", 5)];
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, true);
+    expect([...expanded]).toEqual(["a.ts", "b.ts"]);
+    setAllDiffFilesExpanded(expanded, overrides, smallFiles, false);
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, false);
+    expect([...expanded]).toEqual([]);
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, true);
+    expect([...expanded]).toEqual(["a.ts", "b.ts"]);
+  });
+
+  test("computeDiffCardKeys, computeDiffSelectionDelta, and syncDiffCopyButtonLabels handle same-path type-change cards and incremental range edits", () => {
+    // 1. Two same-path delete/add entries (file -> symlink type change) get distinct stable keys.
+    const delEntry = { path: "config.json", status: "deleted" as const };
+    const addEntry = { path: "config.json", status: "added" as const };
+    const [delKey, addKey] = computeDiffCardKeys([delEntry, addEntry]);
+    expect(delKey).not.toBe(addKey);
+    // Keys stay stable when an unrelated file is inserted ahead of them on refresh.
+    const [, delKeyAfter, addKeyAfter] = computeDiffCardKeys([
+      { path: "aaa.ts", status: "modified" },
+      delEntry,
+      addEntry,
+    ]);
+    expect(delKeyAfter).toBe(delKey);
+    expect(addKeyAfter).toBe(addKey);
+
+    // 2. Copy feedback updates BOTH same-path cards, and resets BOTH after a full rebuild + expiry.
+    const copyButtons = new Map<string, { textContent: string | null }[]>();
+    const btnA = { textContent: "Copy" as string | null };
+    const btnB = { textContent: "Copy" as string | null };
+    registerDiffCopyButton(copyButtons, "config.json", btnA);
+    registerDiffCopyButton(copyButtons, "config.json", btnB);
+    syncDiffCopyButtonLabels(copyButtons, null, "config.json");
+    expect(btnA.textContent).toBe("Copied");
+    expect(btnB.textContent).toBe("Copied");
+
+    // Simulate full renderDiffPanel rebuild during active timer: clear map, recreate both buttons as "Copied".
+    copyButtons.clear();
+    const rebuiltA = { textContent: "Copied" as string | null };
+    const rebuiltB = { textContent: "Copied" as string | null };
+    registerDiffCopyButton(copyButtons, "config.json", rebuiltA);
+    registerDiffCopyButton(copyButtons, "config.json", rebuiltB);
+    // Timer expires: both rebuilt buttons must reset to "Copy".
+    syncDiffCopyButtonLabels(copyButtons, "config.json", null);
+    expect(rebuiltA.textContent).toBe("Copy");
+    expect(rebuiltB.textContent).toBe("Copy");
+
+    // 3. Incremental selection delta touches only entering/leaving rows on same card, and full ranges on card switch/cancel.
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 1, hi: 1000 }, { cardKey: delKey, lo: 1, hi: 1001 }),
+    ).toEqual({
+      remove: [],
+      add: [{ cardKey: delKey, lo: 1001, hi: 1001 }],
+    });
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 1, hi: 1000 }, { cardKey: delKey, lo: 1, hi: 999 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 1000, hi: 1000 }],
+      add: [],
+    });
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 10, hi: 20 }, { cardKey: delKey, lo: 5, hi: 15 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 16, hi: 20 }],
+      add: [{ cardKey: delKey, lo: 5, hi: 9 }],
+    });
+    // Switching from the deleted card to the added card for the same path clears the first and selects the second.
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 2, hi: 4 }, { cardKey: addKey, lo: 2, hi: 4 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 2, hi: 4 }],
+      add: [{ cardKey: addKey, lo: 2, hi: 4 }],
+    });
+    // Canceling clears the old range.
+    expect(computeDiffSelectionDelta({ cardKey: addKey, lo: 2, hi: 4 }, null)).toEqual({
+      remove: [{ cardKey: addKey, lo: 2, hi: 4 }],
+      add: [],
+    });
+  });
+
+  test("reconcileDiffExpandedFiles keeps the active review card open as the diff grows from 5 to 6 files, then collapses it after review ends", () => {
+    const mkFile = (path: string): GitDiffFile => ({
+      path,
+      status: "modified",
+      added: 2,
+      removed: 1,
+      patch: "@@ -1 +1 @@\n-old\n+new\n",
+      binary: false,
+      truncated: false,
+    });
+
+    const fiveFiles = ["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts"].map(mkFile);
+    const sixFiles = [...fiveFiles, mkFile("f6.ts")];
+    const expanded = new Set<string>();
+    const overrides: DiffExpansionOverrides = { expanded: new Set(), collapsed: new Set() };
+
+    // Initial 5-file diff auto-expands all 5 cards (no manual overrides).
+    reconcileDiffExpandedFiles(fiveFiles, expanded, overrides, true);
+    expect([...expanded]).toEqual(["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts"]);
+
+    // While reviewing the 3rd file, adding a 6th file shrinks auto-expand to 2, but keeps f3.ts open
+    // without recording it as a manual override.
+    reconcileDiffExpandedFiles(sixFiles, expanded, overrides, false, "f3.ts");
+    expect([...expanded]).toEqual(["f1.ts", "f2.ts", "f3.ts"]);
+    expect(overrides.expanded.has("f3.ts")).toBe(false);
+
+    // Once the review ends, the next same-scope refresh returns f3.ts to normal auto-expansion.
+    reconcileDiffExpandedFiles(sixFiles, expanded, overrides, false, null);
+    expect([...expanded]).toEqual(["f1.ts", "f2.ts"]);
+
+    // Explicit collapse override still takes precedence even while f3.ts is the active review path.
+    reconcileDiffExpandedFiles(fiveFiles, expanded, overrides, true);
+    setDiffFileExpanded(expanded, overrides, "f3.ts", false);
+    reconcileDiffExpandedFiles(sixFiles, expanded, overrides, false, "f3.ts");
+    expect(expanded.has("f3.ts")).toBe(false);
+  });
+
+  test("reconcileDiffReviewOnRefresh remaps unique untracked->added transitions while keeping delete/add pairs distinct", () => {
+    const patchV1 = "@@ -0,0 +1,2 @@\n+const a = 1;\n+const b = 2;\n";
+    const patchV2 = "@@ -0,0 +1,2 @@\n+const a = 1;\n+const b = 3;\n";
+    const mk = (path: string, status: GitDiffFile["status"], patch = patchV1): GitDiffFile => ({
+      path,
+      status,
+      added: 2,
+      removed: 0,
+      patch,
+      binary: false,
+      truncated: false,
+    });
+
+    // 1. Unique untracked card staged without edits (untracked -> added, identical patch):
+    //    lineRange target and selection indices survive under the remapped card key.
+    const prevUntracked = [mk("new.ts", "untracked", patchV1)];
+    const nextAddedSame = [mk("new.ts", "added", patchV1)];
+    const [untrackedKey] = computeDiffCardKeys(prevUntracked);
+    const [addedKey] = computeDiffCardKeys(nextAddedSame);
+    const lineTarget: DiffReviewTarget = {
+      kind: "lineRange",
+      path: "new.ts",
+      startLine: 1,
+      endLine: 2,
+      side: "new",
+      snippet: "+const a = 1;\n+const b = 2;",
+    };
+    const selection: DiffLineSelection = { cardKey: untrackedKey, filePath: "new.ts", anchorIndex: 1, endIndex: 2 };
+
+    expect(
+      reconcileDiffReviewOnRefresh(prevUntracked, nextAddedSame, {
+        selection,
+        reviewTarget: lineTarget,
+        reviewCardKey: untrackedKey,
+      }),
+    ).toEqual({
+      selection: { cardKey: addedKey, filePath: "new.ts", anchorIndex: 1, endIndex: 2 },
+      reviewTarget: lineTarget,
+      reviewCardKey: addedKey,
+    });
+
+    // Hunk target also survives when the patch text is unchanged.
+    const hunkTarget: DiffReviewTarget = {
+      kind: "hunk",
+      path: "new.ts",
+      oldRange: null,
+      newRange: [1, 2],
+      header: "@@ -0,0 +1,2 @@",
+      patchSlice: patchV1,
+    };
+    expect(
+      reconcileDiffReviewOnRefresh(prevUntracked, nextAddedSame, {
+        selection: null,
+        reviewTarget: hunkTarget,
+        reviewCardKey: untrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: hunkTarget,
+      reviewCardKey: addedKey,
+    });
+
+    // 1b. One-line untracked file staged without edits: daemon untracked header `@@ -0,0 +1,1 @@`
+    //     vs git staged header `@@ -0,0 +1 @@` both retain line selection and hunk review,
+    //     while changed one-line content still clears them.
+    const oneLineUntracked = [mk("one.ts", "untracked", "@@ -0,0 +1,1 @@\n+export const x = 1;\n")];
+    const oneLineAdded = [mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 1;\n")];
+    const oneLineAddedEdited = [mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 2;\n")];
+    const [oneUntrackedKey] = computeDiffCardKeys(oneLineUntracked);
+    const [oneAddedKey] = computeDiffCardKeys(oneLineAdded);
+    const oneLineSel: DiffLineSelection = { cardKey: oneUntrackedKey, filePath: "one.ts", anchorIndex: 1, endIndex: 1 };
+    const oneLineTarget: DiffReviewTarget = {
+      kind: "lineRange",
+      path: "one.ts",
+      startLine: 1,
+      endLine: 1,
+      side: "new",
+      snippet: "+export const x = 1;",
+    };
+    const oneHunkTarget: DiffReviewTarget = {
+      kind: "hunk",
+      path: "one.ts",
+      oldRange: null,
+      newRange: [1, 1],
+      header: "@@ -0,0 +1,1 @@",
+      patchSlice: "@@ -0,0 +1,1 @@\n+export const x = 1;\n",
+    };
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneLineTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneHunkTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneHunkTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineAddedEdited, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
+
+    // Also handle one-line files without a trailing newline (git diff appends `\ No newline at end of file`).
+    const oneLineNoEofAdded = [
+      mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 1;\n\\ No newline at end of file\n"),
+    ];
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineNoEofAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneLineTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineNoEofAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneHunkTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneHunkTarget,
+      reviewCardKey: oneAddedKey,
+    });
+
+    // 2. Unique untracked -> added with CHANGED patch:
+    //    file target survives, while line/hunk targets and line selection are cleared.
+    const nextAddedChanged = [mk("new.ts", "added", patchV2)];
+    const fileTarget: DiffReviewTarget = { kind: "file", path: "new.ts" };
+    expect(
+      reconcileDiffReviewOnRefresh(prevUntracked, nextAddedChanged, {
+        selection: null,
+        reviewTarget: fileTarget,
+        reviewCardKey: untrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: fileTarget,
+      reviewCardKey: addedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(prevUntracked, nextAddedChanged, {
+        selection,
+        reviewTarget: lineTarget,
+        reviewCardKey: untrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(prevUntracked, nextAddedChanged, {
+        selection: null,
+        reviewTarget: hunkTarget,
+        reviewCardKey: untrackedKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
+
+    // 3. Delete/add pair (type change) stays distinct and is never ambiguously remapped.
+    const pair = [mk("link.json", "deleted", "-old\n"), mk("link.json", "added", "+new\n")];
+    const [delKey, addKeyPair] = computeDiffCardKeys(pair);
+    const pairFileTarget: DiffReviewTarget = { kind: "file", path: "link.json" };
+    // Both present -> each keeps its own card key.
+    expect(
+      reconcileDiffReviewOnRefresh(pair, pair, {
+        selection: null,
+        reviewTarget: pairFileTarget,
+        reviewCardKey: delKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: pairFileTarget,
+      reviewCardKey: delKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(pair, pair, {
+        selection: null,
+        reviewTarget: pairFileTarget,
+        reviewCardKey: addKeyPair,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: pairFileTarget,
+      reviewCardKey: addKeyPair,
+    });
+    // Deleted card disappears leaving only added card -> NOT remapped because path wasn't unique in prev.
+    expect(
+      reconcileDiffReviewOnRefresh(pair, [mk("link.json", "added", "+new\n")], {
+        selection: null,
+        reviewTarget: pairFileTarget,
+        reviewCardKey: delKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
+    // Single modified card splits into delete/add pair -> NOT remapped because path isn't unique in next.
+    const singleMod = [mk("link.json", "modified", "-old\n+new\n")];
+    const [modKey] = computeDiffCardKeys(singleMod);
+    expect(
+      reconcileDiffReviewOnRefresh(singleMod, pair, {
+        selection: null,
+        reviewTarget: pairFileTarget,
+        reviewCardKey: modKey,
+      }),
+    ).toEqual({
+      selection: null,
+      reviewTarget: null,
+      reviewCardKey: null,
+    });
   });
 });

@@ -568,3 +568,92 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test("Input.place writes styles on first call, skips duplicate coordinates, and writes again on x/y/h change", () => {
+  const writes: Array<[string, string]> = [];
+  let left = "";
+  let top = "";
+  let height = "";
+  const styleSpy = {
+    get left() {
+      return left;
+    },
+    set left(v: string) {
+      left = v;
+      writes.push(["left", v]);
+    },
+    get top() {
+      return top;
+    },
+    set top(v: string) {
+      top = v;
+      writes.push(["top", v]);
+    },
+    get height() {
+      return height;
+    },
+    set height(v: string) {
+      height = v;
+      writes.push(["height", v]);
+    },
+  };
+  const area = { ...makeTarget(), style: styleSpy };
+  const doc = makeTarget();
+  const win = makeTarget();
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { document?: unknown }).document = {
+    getElementById: () => area,
+    addEventListener: doc.addEventListener,
+  };
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: win.addEventListener,
+  };
+
+  try {
+    const conn = { client: null, with: () => undefined } as unknown as Conn;
+    const input = new Input(conn, {
+      target: () => null,
+      onActivity: () => {},
+      preedit: () => {},
+    });
+
+    // First call at (0, 0, 16) must write styles (sentinel initialized to NaN).
+    input.place(0, 0, 16);
+    expect(writes).toEqual([
+      ["left", "0px"],
+      ["top", "0px"],
+      ["height", "16px"],
+    ]);
+
+    // Duplicate call with identical coordinates skips style writes.
+    writes.length = 0;
+    input.place(0, 0, 16);
+    expect(writes).toEqual([]);
+
+    // Changing x writes only left.
+    input.place(8, 0, 16);
+    expect(writes).toEqual([["left", "8px"]]);
+
+    // Changing y writes only top.
+    writes.length = 0;
+    input.place(8, 32, 16);
+    expect(writes).toEqual([["top", "32px"]]);
+
+    // Changing h writes only height.
+    writes.length = 0;
+    input.place(8, 32, 20);
+    expect(writes).toEqual([["height", "20px"]]);
+
+    // Repeating new coordinates skips writes again.
+    writes.length = 0;
+    input.place(8, 32, 20);
+    expect(writes).toEqual([]);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});

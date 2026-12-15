@@ -787,6 +787,52 @@ export function parseInlineTokens(text: string): InlineToken[] {
       buf = "";
     }
   };
+
+  let noMoreBackticks = false;
+  let maxRunAfter: Int32Array | null = null;
+  let noStrong = false;
+  let noStrike = false;
+  let nextStarPos = -2;
+  let nextNlPos = -2;
+  let nextCloseBracket = -2;
+  let parenMatch: Map<number, number> | null = null;
+
+  const buildMaxBacktickRunAfter = (): Int32Array => {
+    const arr = new Int32Array(text.length + 1);
+    let curRun = 0;
+    let maxRun = 0;
+    for (let p = text.length - 1; p >= 0; p--) {
+      if (text[p] === "`") {
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        curRun = 0;
+      }
+      arr[p] = maxRun;
+    }
+    return arr;
+  };
+
+  const buildParenMatch = (from: number): Map<number, number> => {
+    const map = new Map<number, number>();
+    const stack: number[] = [];
+    let p = from;
+    while (p < text.length) {
+      const c = text[p];
+      if (c === "\\") {
+        p += 2;
+        continue;
+      }
+      if (c === "(") {
+        stack.push(p);
+      } else if (c === ")" && stack.length > 0) {
+        map.set(stack.pop()!, p);
+      }
+      p++;
+    }
+    return map;
+  };
+
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\\" && i + 1 < text.length) {
@@ -794,38 +840,64 @@ export function parseInlineTokens(text: string): InlineToken[] {
       i += 2;
       continue;
     }
-    if (text[i] === "`") {
+    if (text[i] === "`" && !noMoreBackticks) {
       let ticks = 0;
       while (text[i + ticks] === "`") ticks++;
-      const close = text.indexOf("`".repeat(ticks), i + ticks);
+      const close =
+        maxRunAfter !== null && (maxRunAfter[i + ticks] ?? 0) < ticks
+          ? -1
+          : text.indexOf(ticks === 1 ? "`" : "`".repeat(ticks), i + ticks);
       if (close > i + ticks) {
         flushText();
         tokens.push({ kind: "code", text: text.slice(i + ticks, close).trim() });
         i = close + ticks;
         continue;
       }
+      if (close === -1) {
+        if (ticks === 1) {
+          noMoreBackticks = true;
+        } else {
+          maxRunAfter ??= buildMaxBacktickRunAfter();
+          const maxRun = maxRunAfter[i + ticks] ?? 0;
+          if (maxRun === 0) noMoreBackticks = true;
+          const skip = ticks - maxRun;
+          buf += text.slice(i, i + skip);
+          i += skip;
+          continue;
+        }
+      }
     }
     if (text[i] === "[" && text[i - 1] !== "!") {
-      const closeBracket = text.indexOf("]", i + 1);
+      if (nextCloseBracket !== -1 && nextCloseBracket <= i) {
+        nextCloseBracket = text.indexOf("]", i + 1);
+      }
+      const closeBracket = nextCloseBracket;
       if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
-        let p = closeBracket + 2;
-        let depth = 1;
         let closeParen = -1;
-        while (p < text.length) {
-          const c = text[p];
-          if (c === "\\") {
-            p += 2;
-            continue;
-          }
-          if (c === "(") depth++;
-          else if (c === ")") {
-            depth--;
-            if (depth === 0) {
-              closeParen = p;
-              break;
+        if (parenMatch !== null) {
+          closeParen = parenMatch.get(closeBracket + 1) ?? -1;
+        } else {
+          let p = closeBracket + 2;
+          let depth = 1;
+          while (p < text.length) {
+            const c = text[p];
+            if (c === "\\") {
+              p += 2;
+              continue;
             }
+            if (c === "(") depth++;
+            else if (c === ")") {
+              depth--;
+              if (depth === 0) {
+                closeParen = p;
+                break;
+              }
+            }
+            p++;
           }
-          p++;
+          if (closeParen === -1) {
+            parenMatch = buildParenMatch(closeBracket + 1);
+          }
         }
         if (closeParen > closeBracket + 2) {
           const label = text.slice(i + 1, closeBracket);
@@ -842,7 +914,7 @@ export function parseInlineTokens(text: string): InlineToken[] {
         }
       }
     }
-    if (text.startsWith("**", i)) {
+    if (!noStrong && text.startsWith("**", i)) {
       const close = text.indexOf("**", i + 2);
       if (close > i + 2) {
         flushText();
@@ -850,8 +922,9 @@ export function parseInlineTokens(text: string): InlineToken[] {
         i = close + 2;
         continue;
       }
+      if (close === -1) noStrong = true;
     }
-    if (text.startsWith("~~", i)) {
+    if (!noStrike && text.startsWith("~~", i)) {
       const close = text.indexOf("~~", i + 2);
       if (close > i + 2) {
         flushText();
@@ -859,14 +932,23 @@ export function parseInlineTokens(text: string): InlineToken[] {
         i = close + 2;
         continue;
       }
+      if (close === -1) noStrike = true;
     }
     if (text[i] === "*" && text[i + 1] !== "*") {
-      const close = text.indexOf("*", i + 1);
-      if (close > i + 1 && !text.slice(i + 1, close).includes("\n")) {
-        flushText();
-        tokens.push({ kind: "em", text: text.slice(i + 1, close) });
-        i = close + 1;
-        continue;
+      if (nextStarPos !== -1 && nextStarPos <= i) {
+        nextStarPos = text.indexOf("*", i + 1);
+      }
+      const close = nextStarPos;
+      if (close > i + 1) {
+        if (nextNlPos !== -1 && nextNlPos <= i) {
+          nextNlPos = text.indexOf("\n", i + 1);
+        }
+        if (nextNlPos === -1 || nextNlPos > close) {
+          flushText();
+          tokens.push({ kind: "em", text: text.slice(i + 1, close) });
+          i = close + 1;
+          continue;
+        }
       }
     }
     buf += text[i];
@@ -1305,9 +1387,24 @@ export type CachedMediaEntry = {
   bytes: number;
 };
 
+export type MediaEvictionEvent = {
+  pane: number;
+  id: string;
+  evictedByPane: number;
+};
+
+export type MediaEvictionListener = (event: MediaEvictionEvent) => void;
+
+type StoredMediaEntry = {
+  pane: number;
+  id: string;
+  entry: CachedMediaEntry;
+};
+
 export class MediaBlobCache {
-  private entries = new Map<string, CachedMediaEntry>();
+  private entries = new Map<string, StoredMediaEntry>();
   private inflight = new Map<string, { promise: Promise<CachedMediaEntry>; abort: AbortController }>();
+  private evictionListeners = new Set<MediaEvictionListener>();
   private totalBytes = 0;
 
   constructor(
@@ -1316,8 +1413,19 @@ export class MediaBlobCache {
     private maxBytes = 64 * 1024 * 1024,
   ) {}
 
+  onEvict(listener: MediaEvictionListener): () => void {
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
+  }
+
   private key(pane: number, id: string): string {
     return `${pane}:${id}`;
+  }
+
+  peek(pane: number, id: string): CachedMediaEntry | undefined {
+    return this.entries.get(this.key(pane, id))?.entry;
   }
 
   get(pane: number, id: string): CachedMediaEntry | undefined {
@@ -1327,7 +1435,7 @@ export class MediaBlobCache {
     // Refresh LRU order.
     this.entries.delete(k);
     this.entries.set(k, hit);
-    return hit;
+    return hit.entry;
   }
 
   get size(): number {
@@ -1394,7 +1502,7 @@ export class MediaBlobCache {
           throw new Error("aborted");
         }
         const entry: CachedMediaEntry = { url, mime, bytes: offset };
-        this.insert(k, entry);
+        this.insert(pane, id, k, entry);
         return entry;
       } finally {
         const cur = this.inflight.get(k);
@@ -1406,22 +1514,32 @@ export class MediaBlobCache {
     return promise;
   }
 
-  private insert(k: string, entry: CachedMediaEntry) {
+  private insert(pane: number, id: string, k: string, entry: CachedMediaEntry) {
     const prev = this.entries.get(k);
     if (prev) {
-      this.totalBytes -= prev.bytes;
+      this.totalBytes -= prev.entry.bytes;
       this.entries.delete(k);
-      this.ops.revokeObjectURL(prev.url);
+      this.ops.revokeObjectURL(prev.entry.url);
     }
-    this.entries.set(k, entry);
+    this.entries.set(k, { pane, id, entry });
     this.totalBytes += entry.bytes;
     while (this.entries.size > this.maxEntries || this.totalBytes > this.maxBytes) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined || oldestKey === k) break;
       const oldest = this.entries.get(oldestKey)!;
       this.entries.delete(oldestKey);
-      this.totalBytes -= oldest.bytes;
-      this.ops.revokeObjectURL(oldest.url);
+      this.totalBytes -= oldest.entry.bytes;
+      this.ops.revokeObjectURL(oldest.entry.url);
+      if (this.evictionListeners.size > 0) {
+        const event: MediaEvictionEvent = {
+          pane: oldest.pane,
+          id: oldest.id,
+          evictedByPane: pane,
+        };
+        for (const listener of [...this.evictionListeners]) {
+          listener(event);
+        }
+      }
     }
   }
 
@@ -1433,11 +1551,11 @@ export class MediaBlobCache {
         this.inflight.delete(k);
       }
     }
-    for (const [k, entry] of this.entries) {
+    for (const [k, stored] of this.entries) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
-        this.totalBytes -= entry.bytes;
-        this.ops.revokeObjectURL(entry.url);
+        this.totalBytes -= stored.entry.bytes;
+        this.ops.revokeObjectURL(stored.entry.url);
       }
     }
   }
@@ -1445,10 +1563,22 @@ export class MediaBlobCache {
   revokeAll() {
     for (const pending of this.inflight.values()) pending.abort.abort();
     this.inflight.clear();
-    for (const entry of this.entries.values()) this.ops.revokeObjectURL(entry.url);
+    for (const stored of this.entries.values()) this.ops.revokeObjectURL(stored.entry.url);
     this.entries.clear();
     this.totalBytes = 0;
   }
+}
+
+function itemMediaIds(item: AgentItem): string[] {
+  const raw = item.attachments;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const ids: string[] = [];
+  for (const r of raw) {
+    const clean = sanitizeMediaRef(r);
+    if (!clean) continue;
+    ids.push("Inline" in clean ? clean.Inline.id : clean.Path.id);
+  }
+  return ids;
 }
 
 // MARK: - Pane Chat Stream State
@@ -1463,8 +1593,33 @@ export class PaneChatStream {
   loadingOlder = false;
   error: string | null = null;
   private itemIndex = new Map<number, number>();
+  private mediaRefCounts = new Map<string, number>();
 
   constructor(readonly pane: number) {}
+
+  hasMediaId(id: string): boolean {
+    return (this.mediaRefCounts.get(id) ?? 0) > 0;
+  }
+
+  private addItemMedia(item: AgentItem) {
+    for (const id of itemMediaIds(item)) {
+      this.mediaRefCounts.set(id, (this.mediaRefCounts.get(id) ?? 0) + 1);
+    }
+  }
+
+  private removeItemMedia(item: AgentItem): boolean {
+    let droppedAny = false;
+    for (const id of itemMediaIds(item)) {
+      const next = (this.mediaRefCounts.get(id) ?? 0) - 1;
+      if (next <= 0) {
+        this.mediaRefCounts.delete(id);
+        droppedAny = true;
+      } else {
+        this.mediaRefCounts.set(id, next);
+      }
+    }
+    return droppedAny;
+  }
 
   reset() {
     this.supported = null;
@@ -1476,61 +1631,95 @@ export class PaneChatStream {
     this.loadingOlder = false;
     this.error = null;
     this.itemIndex.clear();
+    this.mediaRefCounts.clear();
   }
 
-  applySnapshot(snap: AgentStreamSnapshot, prepend = false) {
+  applySnapshot(snap: AgentStreamSnapshot, prepend = false): boolean {
     this.supported = snap.supported;
     this.agentKind = snap.agent_kind ?? null;
     this.sessionId = snap.session_id ?? null;
     this.hasMore = snap.has_more;
     this.totalItems = snap.total_items;
     this.error = null;
+    let droppedMedia = false;
     if (!prepend) {
+      droppedMedia = this.mediaRefCounts.size > 0;
       this.items = [];
       this.itemIndex.clear();
+      this.mediaRefCounts.clear();
     }
-    this.mergeItems(snap.items, prepend);
+    if (this.mergeItems(snap.items, prepend).droppedMedia) droppedMedia = true;
+    return droppedMedia;
   }
 
-  applyDelta(delta: AgentStreamDelta) {
+  applyDelta(delta: AgentStreamDelta): boolean {
     this.supported = delta.supported;
     this.agentKind = delta.agent_kind ?? null;
     this.sessionId = delta.session_id ?? null;
     this.hasMore = delta.has_more;
     this.totalItems = delta.total_items;
     this.error = null;
+    let droppedMedia = false;
     if (delta.reset) {
+      droppedMedia = this.mediaRefCounts.size > 0;
       this.items = [];
       this.itemIndex.clear();
+      this.mediaRefCounts.clear();
     }
-    const trimmedFront = this.mergeItems(delta.items, false);
+    const { trimmedFront, droppedMedia: mergedDropped } = this.mergeItems(delta.items, false);
     if (trimmedFront) this.hasMore = true;
+    return droppedMedia || mergedDropped;
   }
 
-  private mergeItems(incoming: AgentItem[], prepend = false): boolean {
-    if (incoming.length === 0) return false;
+  private mergeItems(incoming: AgentItem[], prepend = false): { trimmedFront: boolean; droppedMedia: boolean } {
+    if (incoming.length === 0) return { trimmedFront: false, droppedMedia: false };
+    let needsSort = prepend;
+    let droppedMedia = false;
+    let lastSeq = this.items.length > 0 ? this.items[this.items.length - 1].seq : Number.NEGATIVE_INFINITY;
     for (const item of incoming) {
       const idx = this.itemIndex.get(item.seq);
       if (idx !== undefined) {
+        if (this.removeItemMedia(this.items[idx])) droppedMedia = true;
         this.items[idx] = item;
+        this.addItemMedia(item);
       } else {
+        if (!needsSort && item.seq > lastSeq) {
+          lastSeq = item.seq;
+        } else {
+          needsSort = true;
+        }
         this.itemIndex.set(item.seq, this.items.length);
         this.items.push(item);
+        this.addItemMedia(item);
       }
     }
-    this.items.sort((a, b) => a.seq - b.seq);
+    if (!needsSort && this.items.length <= MAX_CHAT_ITEMS) {
+      return { trimmedFront: false, droppedMedia };
+    }
+    if (needsSort) {
+      this.items.sort((a, b) => a.seq - b.seq);
+    }
     let trimmedFront = false;
     if (this.items.length > MAX_CHAT_ITEMS) {
+      let evictedItems: AgentItem[];
       if (prepend) {
+        evictedItems = this.items.slice(MAX_CHAT_ITEMS);
         this.items = this.items.slice(0, MAX_CHAT_ITEMS);
       } else {
-        this.items = this.items.slice(this.items.length - MAX_CHAT_ITEMS);
+        const cut = this.items.length - MAX_CHAT_ITEMS;
+        evictedItems = this.items.slice(0, cut);
+        this.items = this.items.slice(cut);
         trimmedFront = true;
+      }
+      for (const evicted of evictedItems) {
+        if (this.removeItemMedia(evicted)) droppedMedia = true;
       }
     }
     this.itemIndex.clear();
-    this.items.forEach((it, idx) => this.itemIndex.set(it.seq, idx));
-    return trimmedFront;
+    for (let i = 0; i < this.items.length; i++) {
+      this.itemIndex.set(this.items[i].seq, i);
+    }
+    return { trimmedFront, droppedMedia };
   }
 }
 
@@ -1801,10 +1990,112 @@ export type ChatPaneOptions = {
   onFocusPane: () => void;
 };
 
+type ActivityStepSnapshot =
+  | { kind: "thinking"; seq: number; text: string }
+  | {
+      kind: "tool";
+      callId: string;
+      name: string;
+      summary: string;
+      detail: string | null;
+      isDiff: boolean;
+      output: string | null;
+      isError: boolean;
+      truncated: boolean;
+      completed: boolean;
+      mediaSig: string;
+    };
+
+type TurnSnapshot =
+  | { kind: "user"; seq: number; text: string; expanded: boolean; mediaSig: string }
+  | { kind: "assistant"; seq: number; text: string; cwd: string; summaryKey: string | null; mediaSig: string }
+  | {
+      kind: "activity";
+      seq: number;
+      isLive: boolean;
+      gitRoot: string;
+      cwd: string;
+      steps: ActivityStepSnapshot[];
+    }
+  | { kind: "notice"; seq: number; text: string; isError: boolean }
+  | { kind: "other"; seq: number; label: string; text: string };
+
+type RenderedTurn = {
+  key: string;
+  kind: DisplayItem["kind"];
+  snapshot: TurnSnapshot;
+  el: HTMLElement;
+  parsedMarkdown?: { text: string; blocks: MarkdownBlock[] };
+};
+
+function turnSnapshotsEqual(a: TurnSnapshot, b: TurnSnapshot): boolean {
+  if (a.kind !== b.kind || a.seq !== b.seq) return false;
+  switch (a.kind) {
+    case "user":
+      return b.kind === "user" && a.text === b.text && a.expanded === b.expanded && a.mediaSig === b.mediaSig;
+    case "assistant":
+      return (
+        b.kind === "assistant" &&
+        a.text === b.text &&
+        a.cwd === b.cwd &&
+        a.summaryKey === b.summaryKey &&
+        a.mediaSig === b.mediaSig
+      );
+    case "activity": {
+      if (
+        b.kind !== "activity" ||
+        a.isLive !== b.isLive ||
+        a.gitRoot !== b.gitRoot ||
+        a.cwd !== b.cwd ||
+        a.steps.length !== b.steps.length
+      ) {
+        return false;
+      }
+      for (let i = 0; i < a.steps.length; i++) {
+        const sa = a.steps[i];
+        const sb = b.steps[i];
+        if (sa.kind !== sb.kind) return false;
+        if (sa.kind === "thinking") {
+          if (sb.kind !== "thinking" || sa.seq !== sb.seq || sa.text !== sb.text) return false;
+        } else {
+          if (
+            sb.kind !== "tool" ||
+            sa.callId !== sb.callId ||
+            sa.name !== sb.name ||
+            sa.summary !== sb.summary ||
+            sa.detail !== sb.detail ||
+            sa.isDiff !== sb.isDiff ||
+            sa.output !== sb.output ||
+            sa.isError !== sb.isError ||
+            sa.truncated !== sb.truncated ||
+            sa.completed !== sb.completed ||
+            sa.mediaSig !== sb.mediaSig
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    case "notice":
+      return b.kind === "notice" && a.text === b.text && a.isError === b.isError;
+    case "other":
+      return b.kind === "other" && a.label === b.label && a.text === b.text;
+  }
+}
+
 export class ChatPaneController {
   readonly root: HTMLElement;
   readonly stream: PaneChatStream;
   private timelineEl: HTMLElement;
+  private colEl: HTMLElement;
+  private olderBtnEl: HTMLButtonElement | null = null;
+  private errorEl: HTMLElement | null = null;
+  private emptyEl: HTMLElement | null = null;
+  private renderedTurns: RenderedTurn[] = [];
+  private hasRenderedOnce = false;
+  private renderRafId: number | null = null;
+  private renderDirty = false;
   private jumpBtn: HTMLButtonElement;
   private permDockEl: HTMLElement;
   private composerWrap: HTMLElement;
@@ -1814,6 +2105,10 @@ export class ChatPaneController {
   private acEl: HTMLElement;
   private headerTitleEl: HTMLElement;
   private headerDotEl: HTMLElement;
+  private lastHeaderTitle = "";
+  private lastHeaderDotClass = "agent";
+  private lastStopHidden = true;
+  private lastPermSig = "";
   private info: AgentPaneMeta | undefined;
   private pendingPrompt: PendingPromptInfo | null = null;
   private pendingPromptFetchedFor: number | null = null;
@@ -1823,6 +2118,9 @@ export class ChatPaneController {
   private disposed = false;
   private mediaErrors = new Map<string, string>();
   private mediaLoading = new Set<string>();
+  private mediaPendingPaint = new Set<string>();
+  private mediaEvicted = new Set<string>();
+  private unsubscribeMediaEvict: () => void;
   private lightbox = new MediaLightbox();
   private acMatches: PathSearchItem[] = [];
   private acIndex = 0;
@@ -1833,6 +2131,20 @@ export class ChatPaneController {
 
   constructor(private opts: ChatPaneOptions) {
     this.stream = new PaneChatStream(opts.pane);
+    this.unsubscribeMediaEvict = opts.mediaCache.onEvict((ev) => {
+      if (this.disposed || ev.pane !== this.opts.pane) return;
+      if (ev.evictedByPane === this.opts.pane) {
+        if (!this.mediaLoading.has(ev.id) && this.stream.hasMediaId(ev.id)) {
+          this.mediaPendingPaint.delete(ev.id);
+          this.mediaEvicted.add(ev.id);
+        }
+      } else if (this.mediaPendingPaint.has(ev.id)) {
+        this.mediaPendingPaint.delete(ev.id);
+        if (this.stream.hasMediaId(ev.id)) {
+          this.mediaEvicted.add(ev.id);
+        }
+      }
+    });
 
     this.root = document.createElement("div");
     this.root.className = "chat-pane";
@@ -1846,7 +2158,8 @@ export class ChatPaneController {
     this.headerDotEl.className = "agent";
     this.headerTitleEl = document.createElement("span");
     this.headerTitleEl.className = "pane-bar-title";
-    this.headerTitleEl.textContent = `Pane ${opts.pane}`;
+    this.lastHeaderTitle = `Pane ${opts.pane}`;
+    this.headerTitleEl.textContent = this.lastHeaderTitle;
     const termBtn = document.createElement("button");
     termBtn.type = "button";
     termBtn.className = "pane-bar-toggle active";
@@ -1864,6 +2177,9 @@ export class ChatPaneController {
     scrollWrap.className = "chat-scroll-wrap";
     this.timelineEl = document.createElement("div");
     this.timelineEl.className = "chat-scroll";
+    this.colEl = document.createElement("div");
+    this.colEl.className = "chat-column";
+    this.timelineEl.append(this.colEl);
     this.timelineEl.addEventListener("scroll", () => {
       const dist = this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight;
       this.stickToBottom = dist <= 32;
@@ -1943,9 +2259,12 @@ export class ChatPaneController {
     if (ro) {
       this.closeAutocomplete();
       this.stopBtn.hidden = true;
+      this.lastStopHidden = true;
     } else {
-      this.stopBtn.hidden =
+      const stopHidden =
         this.info?.agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
+      this.stopBtn.hidden = stopHidden;
+      this.lastStopHidden = stopHidden;
     }
     this.renderPermissionDock();
   }
@@ -1955,14 +2274,33 @@ export class ChatPaneController {
   }
 
   updatePaneInfo(info: AgentPaneMeta | undefined) {
+    const prevIsWorking = this.info?.agent?.status === "Working";
+    const prevGitRoot = this.info?.git?.root ?? null;
+    const prevCwd = this.info?.cwd ?? null;
     this.info = info;
+
     const agent = info?.agent;
-    this.headerTitleEl.textContent = agent ? `${agent.name} · ${info?.title || `Pane ${this.opts.pane}`}` : info?.title || `Pane ${this.opts.pane}`;
+    const nextTitle = agent
+      ? `${agent.name} · ${info?.title || `Pane ${this.opts.pane}`}`
+      : info?.title || `Pane ${this.opts.pane}`;
+    if (nextTitle !== this.lastHeaderTitle) {
+      this.lastHeaderTitle = nextTitle;
+      this.headerTitleEl.textContent = nextTitle;
+    }
     const status = agent?.status ?? "Idle";
     const statusCls = status.replace(/[A-Z]/g, (c, i) => (i ? "-" : "") + c.toLowerCase());
-    this.headerDotEl.className = `agent ${statusCls}`;
+    const nextDotClass = `agent ${statusCls}`;
+    if (nextDotClass !== this.lastHeaderDotClass) {
+      this.lastHeaderDotClass = nextDotClass;
+      this.headerDotEl.className = nextDotClass;
+    }
     const ro = Boolean(this.opts.readOnly?.());
-    this.stopBtn.hidden = ro || agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
+    const nextStopHidden =
+      ro || agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
+    if (nextStopHidden !== this.lastStopHidden) {
+      this.lastStopHidden = nextStopHidden;
+      this.stopBtn.hidden = nextStopHidden;
+    }
 
     const permId = agent?.permission ?? null;
     if (permId === null) {
@@ -1974,8 +2312,21 @@ export class ChatPaneController {
       this.pendingPromptFetchedFor = permId;
       this.renderPermissionDock();
       void this.fetchPendingPrompt(permId);
+    } else {
+      this.renderPermissionDock();
     }
-    this.renderTimeline();
+
+    const nextIsWorking = agent?.status === "Working";
+    const nextGitRoot = info?.git?.root ?? null;
+    const nextCwd = info?.cwd ?? null;
+    if (
+      !this.hasRenderedOnce ||
+      prevIsWorking !== nextIsWorking ||
+      prevGitRoot !== nextGitRoot ||
+      prevCwd !== nextCwd
+    ) {
+      this.scheduleRender();
+    }
   }
 
   private async fetchPendingPrompt(permId: number) {
@@ -2003,20 +2354,20 @@ export class ChatPaneController {
       if (this.disposed) return;
       const snap = unwrapAgentStreamResponse(resp);
       if (snap && snap.pane === this.opts.pane) {
-        this.stream.applySnapshot(snap);
-        this.renderTimeline();
+        if (this.stream.applySnapshot(snap)) this.pruneMediaTracking();
+        this.flushRender();
       }
     } catch (err) {
       if (this.disposed) return;
       this.stream.error = err instanceof Error ? err.message : String(err);
-      this.renderTimeline();
+      this.flushRender();
     }
   }
 
   async loadOlder() {
     if (this.stream.loadingOlder || !this.stream.hasMore || this.stream.items.length === 0) return;
     this.stream.loadingOlder = true;
-    this.renderTimeline();
+    this.flushRender();
     const beforeSeq = this.stream.items[0].seq;
     const prevHeight = this.timelineEl.scrollHeight;
     const prevTop = this.timelineEl.scrollTop;
@@ -2029,14 +2380,14 @@ export class ChatPaneController {
       if (this.disposed) return;
       const snap = unwrapAgentStreamResponse(resp);
       if (snap && snap.pane === this.opts.pane) {
-        this.stream.applySnapshot(snap, true);
+        if (this.stream.applySnapshot(snap, true)) this.pruneMediaTracking();
       }
     } catch {
       // Keep existing items.
     } finally {
       this.stream.loadingOlder = false;
       if (!this.disposed) {
-        this.renderTimeline();
+        this.flushRender();
         const delta = this.timelineEl.scrollHeight - prevHeight;
         if (delta > 0) this.timelineEl.scrollTop = prevTop + delta;
       }
@@ -2045,18 +2396,38 @@ export class ChatPaneController {
 
   applyDelta(delta: AgentStreamDelta) {
     if (delta.pane !== this.opts.pane) return;
-    this.stream.applyDelta(delta);
-    this.renderTimeline();
+    if (this.stream.applyDelta(delta)) this.pruneMediaTracking();
+    this.scheduleRender();
+  }
+
+  private pruneMediaTracking() {
+    for (const id of this.mediaEvicted) {
+      if (!this.stream.hasMediaId(id)) this.mediaEvicted.delete(id);
+    }
+    for (const id of this.mediaPendingPaint) {
+      if (!this.stream.hasMediaId(id)) this.mediaPendingPaint.delete(id);
+    }
+    for (const id of this.mediaErrors.keys()) {
+      if (!this.stream.hasMediaId(id)) this.mediaErrors.delete(id);
+    }
   }
 
   dispose(sendUnsubscribe: boolean) {
     if (this.disposed) return;
     this.disposed = true;
+    this.renderDirty = false;
+    if (this.renderRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = null;
+    }
     clearTimeout(this.acTimer);
     this.lightbox.dispose();
+    this.unsubscribeMediaEvict();
     this.opts.mediaCache.revokePane(this.opts.pane);
     this.mediaErrors.clear();
     this.mediaLoading.clear();
+    this.mediaPendingPaint.clear();
+    this.mediaEvicted.clear();
     if (sendUnsubscribe) {
       void this.opts.transport.request({ UnsubscribeAgent: { pane: this.opts.pane } }).catch(() => {});
     }
@@ -2198,7 +2569,7 @@ export class ChatPaneController {
     } catch (err) {
       if (!this.disposed) {
         this.stream.error = err instanceof Error ? err.message : String(err);
-        this.renderTimeline();
+        this.scheduleRender();
       }
     }
   }
@@ -2213,8 +2584,27 @@ export class ChatPaneController {
   }
 
   private renderPermissionDock() {
-    this.permDockEl.replaceChildren();
     const permId = this.info?.agent?.permission ?? null;
+    const ro = Boolean(this.opts.readOnly?.());
+    const supportsExt = this.opts.transport.capabilities().includes("permission-actions");
+    const sig =
+      permId === null
+        ? "none"
+        : JSON.stringify([
+            permId,
+            ro,
+            supportsExt,
+            this.denyReasonOpen,
+            this.pendingPrompt?.title ?? null,
+            this.pendingPrompt?.request ?? null,
+            this.pendingPrompt?.body ?? null,
+            this.info?.agent?.name ?? null,
+            this.info?.agent?.message ?? null,
+          ]);
+    if (sig === this.lastPermSig) return;
+    this.lastPermSig = sig;
+
+    this.permDockEl.replaceChildren();
     if (permId === null) {
       this.permDockEl.hidden = true;
       return;
@@ -2234,7 +2624,6 @@ export class ChatPaneController {
       this.permDockEl.append(pre);
     }
 
-    const ro = Boolean(this.opts.readOnly?.());
     if (ro) {
       const note = document.createElement("div");
       note.className = "notice-readonly-note";
@@ -2245,7 +2634,6 @@ export class ChatPaneController {
 
     const actions = document.createElement("div");
     actions.className = "chat-perm-actions";
-    const supportsExt = this.opts.transport.capabilities().includes("permission-actions");
 
     const answer = (payload: unknown) => {
       void this.opts.transport.request(payload).catch(() => {});
@@ -2320,67 +2708,325 @@ export class ChatPaneController {
     }
   }
 
+  private scheduleRender() {
+    if (this.disposed) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this.renderTimeline();
+      return;
+    }
+    this.renderDirty = true;
+    if (this.renderRafId !== null) return;
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = null;
+      if (this.disposed || !this.renderDirty) return;
+      this.renderDirty = false;
+      this.renderTimeline();
+    });
+  }
+
+  private flushRender() {
+    if (this.disposed) return;
+    if (this.renderRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = null;
+    }
+    this.renderDirty = false;
+    this.renderTimeline();
+  }
+
+  private mediaSignature(attachments: readonly AgentMediaRef[]): string {
+    if (attachments.length === 0) return "";
+    const entries: unknown[] = [];
+    for (const ref of attachments) {
+      const id = "Inline" in ref ? ref.Inline.id : ref.Path.id;
+      const cached = this.opts.mediaCache.peek(this.opts.pane, id);
+      const err = cached ? null : (this.mediaErrors.get(id) ?? null);
+      const evicted =
+        !cached &&
+        err === null &&
+        !this.mediaLoading.has(id) &&
+        (this.mediaEvicted.has(id) || this.mediaPendingPaint.has(id));
+      const state = cached ? "cached" : err !== null ? "error" : evicted ? "evicted" : "loading";
+      entries.push([ref, state, cached?.url ?? null, err]);
+    }
+    return JSON.stringify(entries);
+  }
+
+  private buildTurnSnapshot(item: DisplayItem, isLive: boolean): TurnSnapshot {
+    const gitRoot = this.info?.git?.root ?? "";
+    const cwd = this.info?.cwd ?? "";
+    switch (item.kind) {
+      case "user":
+        return {
+          kind: "user",
+          seq: item.seq,
+          text: item.text,
+          expanded: this.expandedPrompts.has(item.seq),
+          mediaSig: this.mediaSignature(item.attachments),
+        };
+      case "assistant":
+        return {
+          kind: "assistant",
+          seq: item.seq,
+          text: item.text,
+          cwd,
+          summaryKey: item.summary ? formatTurnSummary(item.summary) : null,
+          mediaSig: this.mediaSignature(item.attachments),
+        };
+      case "activity":
+        return {
+          kind: "activity",
+          seq: item.seq,
+          isLive,
+          gitRoot,
+          cwd,
+          steps: item.steps.map((step): ActivityStepSnapshot =>
+            step.kind === "thinking"
+              ? { kind: "thinking", seq: step.seq, text: step.text }
+              : {
+                  kind: "tool",
+                  callId: step.run.callId,
+                  name: step.run.name,
+                  summary: step.run.summary,
+                  detail: step.run.detail,
+                  isDiff: step.run.isDiff,
+                  output: step.run.output,
+                  isError: step.run.isError,
+                  truncated: step.run.truncated,
+                  completed: step.run.completed,
+                  mediaSig: this.mediaSignature(step.run.attachments),
+                },
+          ),
+        };
+      case "notice":
+        return { kind: "notice", seq: item.seq, text: item.text, isError: item.isError };
+      case "other":
+        return { kind: "other", seq: item.seq, label: item.label, text: item.text };
+    }
+  }
+
+  private renderDisplayItem(
+    item: DisplayItem,
+    isLive: boolean,
+    parsedMarkdown?: { text: string; blocks: MarkdownBlock[] },
+  ): { el: HTMLElement; parsedMarkdown?: { text: string; blocks: MarkdownBlock[] } } {
+    switch (item.kind) {
+      case "user": {
+        const el = document.createElement("section");
+        el.className = "chat-user";
+        this.populateUserTurn(el, item);
+        return { el };
+      }
+      case "assistant": {
+        const el = document.createElement("article");
+        el.className = "chat-assistant";
+        const nextParsed = this.populateAssistantTurn(el, item, parsedMarkdown);
+        return { el, parsedMarkdown: nextParsed };
+      }
+      case "activity": {
+        const el = document.createElement("details");
+        el.className = "chat-activity";
+        this.populateActivityGroup(el, item, isLive);
+        return { el };
+      }
+      case "notice": {
+        const el = document.createElement("div");
+        this.populateNoticeTurn(el, item);
+        return { el };
+      }
+      case "other": {
+        const el = document.createElement("div");
+        this.populateOtherTurn(el, item);
+        return { el };
+      }
+    }
+  }
+
+  private patchTurnInPlace(turn: RenderedTurn, item: DisplayItem, isLive: boolean) {
+    switch (item.kind) {
+      case "user":
+        this.populateUserTurn(turn.el, item);
+        break;
+      case "assistant":
+        turn.parsedMarkdown = this.populateAssistantTurn(turn.el, item, turn.parsedMarkdown);
+        break;
+      case "activity":
+        this.populateActivityGroup(turn.el as HTMLDetailsElement, item, isLive);
+        break;
+      case "notice":
+        this.populateNoticeTurn(turn.el, item);
+        break;
+      case "other":
+        this.populateOtherTurn(turn.el, item);
+        break;
+    }
+  }
+
+  private populateNoticeTurn(el: HTMLElement, item: Extract<DisplayItem, { kind: "notice" }>) {
+    el.className = `chat-notice${item.isError ? " error" : ""}`;
+    el.textContent = item.text;
+  }
+
+  private populateOtherTurn(el: HTMLElement, item: Extract<DisplayItem, { kind: "other" }>) {
+    el.className = "chat-notice";
+    el.textContent = item.label ? `${item.label}: ${item.text}` : item.text;
+  }
+
   private renderTimeline() {
-    const prevTop = this.timelineEl.scrollTop;
-    this.timelineEl.replaceChildren();
-
-    const col = document.createElement("div");
-    col.className = "chat-column";
-
-    if (this.stream.hasMore) {
-      const olderBtn = document.createElement("button");
-      olderBtn.type = "button";
-      olderBtn.className = "chat-load-older";
-      olderBtn.disabled = this.stream.loadingOlder;
-      olderBtn.textContent = this.stream.loadingOlder ? "Loading older…" : "Load older messages";
-      olderBtn.onclick = () => void this.loadOlder();
-      col.append(olderBtn);
-    }
-
-    if (this.stream.error) {
-      const err = document.createElement("div");
-      err.className = "chat-notice error";
-      err.textContent = this.stream.error;
-      col.append(err);
-    }
-
+    this.hasRenderedOnce = true;
     const entries = buildTimelineEntries(this.stream.items);
     const display = groupDisplayItems(entries, this.info?.git?.root, this.info?.cwd);
 
-    if (display.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "chat-empty";
-      empty.textContent =
-        this.stream.supported === false
-          ? "Structured transcript is not available for this session yet."
-          : "Waiting for agent activity…";
-      col.append(empty);
-    }
+    const wantOlder = this.stream.hasMore;
+    const wantError = Boolean(this.stream.error);
+    const wantEmpty = display.length === 0;
+    const headerChanged =
+      wantOlder !== (this.olderBtnEl !== null) ||
+      wantError !== (this.errorEl !== null) ||
+      wantEmpty !== (this.emptyEl !== null);
+
+    const syncTimelineControls = () => {
+      if (wantOlder && this.olderBtnEl) {
+        const nextDisabled = this.stream.loadingOlder;
+        const nextText = this.stream.loadingOlder ? "Loading older…" : "Load older messages";
+        if (this.olderBtnEl.disabled !== nextDisabled) this.olderBtnEl.disabled = nextDisabled;
+        if (this.olderBtnEl.textContent !== nextText) this.olderBtnEl.textContent = nextText;
+      }
+      if (wantError && this.errorEl) {
+        const nextError = this.stream.error!;
+        if (this.errorEl.textContent !== nextError) this.errorEl.textContent = nextError;
+      }
+      if (wantEmpty && this.emptyEl) {
+        const nextEmpty =
+          this.stream.supported === false
+            ? "Structured transcript is not available for this session yet."
+            : "Waiting for agent activity…";
+        if (this.emptyEl.textContent !== nextEmpty) this.emptyEl.textContent = nextEmpty;
+      }
+    };
 
     const isWorking = this.info?.agent?.status === "Working";
     const lastIdx = display.length - 1;
+    const nextKeys: string[] = new Array(display.length);
+    const nextSnapshots: TurnSnapshot[] = new Array(display.length);
+    for (let idx = 0; idx < display.length; idx++) {
+      const item = display[idx];
+      nextKeys[idx] = `${item.kind}:${item.id}`;
+      nextSnapshots[idx] = this.buildTurnSnapshot(item, isWorking && idx === lastIdx);
+    }
 
-    display.forEach((item, idx) => {
-      if (item.kind === "user") {
-        col.append(this.renderUserTurn(item));
-      } else if (item.kind === "assistant") {
-        col.append(this.renderAssistantTurn(item));
-      } else if (item.kind === "activity") {
-        col.append(this.renderActivityGroup(item, isWorking && idx === lastIdx));
-      } else if (item.kind === "notice") {
-        const n = document.createElement("div");
-        n.className = `chat-notice${item.isError ? " error" : ""}`;
-        n.textContent = item.text;
-        col.append(n);
-      } else if (item.kind === "other") {
-        const o = document.createElement("div");
-        o.className = "chat-notice";
-        o.textContent = item.label ? `${item.label}: ${item.text}` : item.text;
-        col.append(o);
+    let canIncremental = !headerChanged && display.length >= this.renderedTurns.length;
+    if (canIncremental) {
+      for (let i = 0; i < this.renderedTurns.length; i++) {
+        if (this.renderedTurns[i].key !== nextKeys[i]) {
+          canIncremental = false;
+          break;
+        }
       }
-    });
+    }
 
-    this.timelineEl.append(col);
+    if (canIncremental) {
+      syncTimelineControls();
+      for (let i = 0; i < this.renderedTurns.length; i++) {
+        const turn = this.renderedTurns[i];
+        const snap = nextSnapshots[i];
+        if (!turnSnapshotsEqual(turn.snapshot, snap)) {
+          this.patchTurnInPlace(turn, display[i], isWorking && i === lastIdx);
+          turn.snapshot = snap;
+        }
+      }
+      for (let i = this.renderedTurns.length; i < display.length; i++) {
+        const item = display[i];
+        const rendered = this.renderDisplayItem(item, isWorking && i === lastIdx);
+        this.colEl.append(rendered.el);
+        this.renderedTurns.push({
+          key: nextKeys[i],
+          kind: item.kind,
+          snapshot: nextSnapshots[i],
+          el: rendered.el,
+          parsedMarkdown: rendered.parsedMarkdown,
+        });
+      }
+      if (this.stickToBottom) {
+        this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
+        this.jumpBtn.hidden = true;
+      }
+      return;
+    }
+
+    const prevTop = this.stickToBottom ? 0 : this.timelineEl.scrollTop;
+    const prevByKey = new Map<string, RenderedTurn>();
+    for (const turn of this.renderedTurns) {
+      prevByKey.set(turn.key, turn);
+    }
+
+    const children: HTMLElement[] = [];
+    if (wantOlder) {
+      if (!this.olderBtnEl) {
+        const olderBtn = document.createElement("button");
+        olderBtn.type = "button";
+        olderBtn.className = "chat-load-older";
+        olderBtn.onclick = () => void this.loadOlder();
+        this.olderBtnEl = olderBtn;
+      }
+      children.push(this.olderBtnEl);
+    } else {
+      this.olderBtnEl = null;
+    }
+
+    if (wantError) {
+      if (!this.errorEl) {
+        const err = document.createElement("div");
+        err.className = "chat-notice error";
+        this.errorEl = err;
+      }
+      children.push(this.errorEl);
+    } else {
+      this.errorEl = null;
+    }
+
+    if (wantEmpty) {
+      if (!this.emptyEl) {
+        const empty = document.createElement("div");
+        empty.className = "chat-empty";
+        this.emptyEl = empty;
+      }
+      children.push(this.emptyEl);
+    } else {
+      this.emptyEl = null;
+    }
+
+    syncTimelineControls();
+
+    const nextTurns: RenderedTurn[] = [];
+    for (let idx = 0; idx < display.length; idx++) {
+      const item = display[idx];
+      const key = nextKeys[idx];
+      const snap = nextSnapshots[idx];
+      const isLive = isWorking && idx === lastIdx;
+      const prev = prevByKey.get(key);
+      if (prev && prev.kind === item.kind) {
+        if (!turnSnapshotsEqual(prev.snapshot, snap)) {
+          this.patchTurnInPlace(prev, item, isLive);
+          prev.snapshot = snap;
+        }
+        nextTurns.push(prev);
+        children.push(prev.el);
+      } else {
+        const rendered = this.renderDisplayItem(item, isLive);
+        nextTurns.push({
+          key,
+          kind: item.kind,
+          snapshot: snap,
+          el: rendered.el,
+          parsedMarkdown: rendered.parsedMarkdown,
+        });
+        children.push(rendered.el);
+      }
+    }
+
+    this.renderedTurns = nextTurns;
+    this.colEl.replaceChildren(...children);
     if (this.stickToBottom) {
       this.timelineEl.scrollTop = this.timelineEl.scrollHeight;
       this.jumpBtn.hidden = true;
@@ -2389,9 +3035,8 @@ export class ChatPaneController {
     }
   }
 
-  private renderUserTurn(item: Extract<DisplayItem, { kind: "user" }>): HTMLElement {
-    const wrap = document.createElement("section");
-    wrap.className = "chat-user";
+  private populateUserTurn(wrap: HTMLElement, item: Extract<DisplayItem, { kind: "user" }>) {
+    wrap.replaceChildren();
 
     const sources: ResolvedMediaSource[] = item.attachments.map(mediaRefToSource);
     if (sources.length > 0) {
@@ -2432,19 +3077,21 @@ export class ChatPaneController {
         toggle.onclick = () => {
           if (this.expandedPrompts.has(item.seq)) this.expandedPrompts.delete(item.seq);
           else this.expandedPrompts.add(item.seq);
-          this.renderTimeline();
+          this.flushRender();
         };
         wrap.append(toggle);
       }
     }
-    return wrap;
   }
 
-  private renderAssistantTurn(item: Extract<DisplayItem, { kind: "assistant" }>): HTMLElement {
-    const wrap = document.createElement("article");
-    wrap.className = "chat-assistant";
+  private populateAssistantTurn(
+    wrap: HTMLElement,
+    item: Extract<DisplayItem, { kind: "assistant" }>,
+    cached?: { text: string; blocks: MarkdownBlock[] },
+  ): { text: string; blocks: MarkdownBlock[] } {
+    wrap.replaceChildren();
 
-    const blocks = splitMarkdownBlocks(item.text);
+    const blocks = cached && cached.text === item.text ? cached.blocks : splitMarkdownBlocks(item.text);
     const renderedKeys = new Set<string>();
     const resolveImageSource = (alt: string, source: string): ResolvedMediaSource => {
       const matched = matchAttachmentForMarkdown(source, item.attachments, this.info?.cwd);
@@ -2483,7 +3130,7 @@ export class ChatPaneController {
       footer.textContent = formatTurnSummary(item.summary);
       wrap.append(footer);
     }
-    return wrap;
+    return { text: item.text, blocks };
   }
 
   private renderMarkdownBlock(
@@ -2648,9 +3295,7 @@ export class ChatPaneController {
     }
   }
 
-  private renderActivityGroup(group: ActivityGroup, isLive: boolean): HTMLElement {
-    const details = document.createElement("details");
-    details.className = "chat-activity";
+  private populateActivityGroup(details: HTMLDetailsElement, group: ActivityGroup, isLive: boolean) {
     details.open = this.openActivities.has(group.id);
     details.ontoggle = () => {
       if (details.open) this.openActivities.add(group.id);
@@ -2665,7 +3310,6 @@ export class ChatPaneController {
     label.className = "chat-activity-label";
     label.textContent = activityHeadline(group, isLive, this.info?.git?.root, this.info?.cwd);
     summary.append(dot, label);
-    details.append(summary);
 
     const rail = document.createElement("div");
     rail.className = "chat-rail";
@@ -2712,8 +3356,7 @@ export class ChatPaneController {
       rail.append(row);
     }
 
-    details.append(rail);
-    return details;
+    details.replaceChildren(summary, rail);
   }
 
   private renderCompactDiff(diff: string): HTMLElement {
@@ -2766,6 +3409,10 @@ export class ChatPaneController {
       const cached = id ? this.opts.mediaCache.get(this.opts.pane, id) : undefined;
 
       if (cached) {
+        if (id) {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.delete(id);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chat-media-btn";
@@ -2796,11 +3443,33 @@ export class ChatPaneController {
           retry.textContent = "Retry";
           retry.onclick = () => {
             this.mediaErrors.delete(id);
+            this.mediaEvicted.delete(id);
+            this.mediaPendingPaint.delete(id);
             this.ensureMediaLoaded(id);
-            this.renderTimeline();
+            this.flushRender();
           };
           errBox.append(txt, retry);
           card.append(errBox);
+        } else if ((this.mediaEvicted.has(id) || this.mediaPendingPaint.has(id)) && !this.mediaLoading.has(id)) {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.add(id);
+          const evictedBox = document.createElement("div");
+          evictedBox.className = "chat-media-fallback";
+          const txt = document.createElement("span");
+          txt.textContent = `${src.alt} (unloaded)`;
+          const reload = document.createElement("button");
+          reload.type = "button";
+          reload.className = "chat-media-reload";
+          reload.textContent = "Reload";
+          reload.onclick = () => {
+            this.mediaEvicted.delete(id);
+            this.mediaPendingPaint.delete(id);
+            this.mediaErrors.delete(id);
+            this.ensureMediaLoaded(id);
+            this.flushRender();
+          };
+          evictedBox.append(txt, reload);
+          card.append(evictedBox);
         } else {
           const skel = document.createElement("div");
           skel.className = "chat-media-skeleton";
@@ -2821,7 +3490,11 @@ export class ChatPaneController {
   }
 
   private ensureMediaLoaded(id: string) {
-    if (this.opts.mediaCache.get(this.opts.pane, id) || this.mediaLoading.has(id)) return;
+    if (this.opts.mediaCache.get(this.opts.pane, id)) {
+      this.mediaEvicted.delete(id);
+      return;
+    }
+    if (this.mediaLoading.has(id)) return;
     this.mediaLoading.add(id);
     const fetcher: MediaChunkFetcher = async (pane, mediaId, offset, maxBytes) => {
       const resp = (await this.opts.transport.request({
@@ -2835,13 +3508,29 @@ export class ChatPaneController {
       .then(() => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
-        this.renderTimeline();
+        if (!this.stream.hasMediaId(id)) {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.delete(id);
+          return;
+        }
+        if (this.opts.mediaCache.peek(this.opts.pane, id)) {
+          this.mediaPendingPaint.add(id);
+          this.mediaEvicted.delete(id);
+        } else {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.add(id);
+        }
+        this.scheduleRender();
       })
       .catch((err) => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
-        this.mediaErrors.set(id, err instanceof Error ? err.message : String(err));
-        this.renderTimeline();
+        this.mediaPendingPaint.delete(id);
+        this.mediaEvicted.delete(id);
+        if (this.stream.hasMediaId(id)) {
+          this.mediaErrors.set(id, err instanceof Error ? err.message : String(err));
+          this.scheduleRender();
+        }
       });
   }
 }

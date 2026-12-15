@@ -3,7 +3,7 @@
 //! Subscribed panes have a local copy, as in the apps (`thurm-ffi`): `Attach` and `Output`
 //! feed it, it answers viewport and selection locally, and encodes keys and mice into bytes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use serde_json::json;
@@ -56,6 +56,7 @@ pub struct Session {
     inbuf: Vec<u8>,
     out: Vec<u8>,
     events: Vec<serde_json::Value>,
+    pending_frame_panes: HashSet<PaneId>,
     next_id: u64,
     hello_id: u64,
     panes: HashMap<PaneId, LocalPane>,
@@ -147,6 +148,7 @@ impl Session {
             inbuf: Vec::new(),
             out: Vec::new(),
             events: Vec::new(),
+            pending_frame_panes: HashSet::new(),
             next_id: 1,
             hello_id: 0,
             panes: HashMap::new(),
@@ -305,6 +307,7 @@ impl Session {
 
     /// For the page, oldest first: `{"kind": "hello" | "response" | "event" | "frame", …}`.
     pub fn take_events(&mut self) -> Vec<serde_json::Value> {
+        self.pending_frame_panes.clear();
         std::mem::take(&mut self.events)
     }
 
@@ -627,6 +630,7 @@ impl Session {
             other => {
                 if let Event::PaneClosed { pane } = &other {
                     self.panes.remove(pane);
+                    self.clear_pending_frame(*pane);
                     self.pending_attach_chunks.remove(pane);
                     self.pending_subscribe_reqs.retain(|_, &mut p| p != *pane);
                     self.retained_pending.remove(pane);
@@ -646,9 +650,20 @@ impl Session {
     }
 
     /// A pane may have something new to draw: the page asks for [`Session::draw`] on its next
-    /// animation frame.
+    /// animation frame. Coalesced per pane until [`Session::take_events`] drains.
     fn frame_event(&mut self, pane: PaneId) {
-        self.events.push(json!({"kind": "frame", "pane": pane}));
+        if self.pending_frame_panes.insert(pane) {
+            self.events.push(json!({"kind": "frame", "pane": pane}));
+        }
+    }
+
+    fn clear_pending_frame(&mut self, pane: PaneId) {
+        if self.pending_frame_panes.remove(&pane) {
+            self.events.retain(|ev| {
+                !(ev.get("kind").and_then(|v| v.as_str()) == Some("frame")
+                    && ev.get("pane").and_then(|v| v.as_u64()) == Some(pane))
+            });
+        }
     }
 
     pub fn subscribe(&mut self, pane: PaneId, size: PaneSize) {
@@ -684,6 +699,7 @@ impl Session {
     }
 
     pub fn unsubscribe(&mut self, pane: PaneId) {
+        self.clear_pending_frame(pane);
         self.pending_attach_chunks.remove(&pane);
         self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
@@ -1311,11 +1327,55 @@ mod tests {
             .into_iter()
             .map(|e| e["kind"].clone())
             .collect();
-        assert_eq!(kinds, ["hello", "frame", "frame"]);
+        assert_eq!(kinds, ["hello", "frame"]);
         assert_eq!(screen(&mut s, 4), ["hello", "world", "", ""]);
         // A second Attach (the daemon resynced a client that fell behind) starts over.
         attach(&mut s, 4, b"again");
         assert_eq!(screen(&mut s, 4), ["again", "", "", ""]);
+    }
+
+    #[test]
+    fn frame_events_coalesce_per_pane_until_drained() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 4, b"a");
+        attach(&mut s, 9, b"b");
+        s.take_events();
+
+        for i in 0..50 {
+            s.receive(&server(&ServerMessage::Event(Event::Output {
+                pane: 4,
+                data: format!("line {i}\r\n").into_bytes(),
+            })))
+            .unwrap();
+        }
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 9,
+            data: b"other".to_vec(),
+        })))
+        .unwrap();
+
+        let frames: Vec<u64> = s
+            .take_events()
+            .into_iter()
+            .filter(|e| e["kind"] == "frame")
+            .map(|e| e["pane"].as_u64().unwrap())
+            .collect();
+        assert_eq!(frames, [4, 9]);
+
+        // After draining, the next output emits a fresh frame event.
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 4,
+            data: b"more".to_vec(),
+        })))
+        .unwrap();
+        let next_frames: Vec<u64> = s
+            .take_events()
+            .into_iter()
+            .filter(|e| e["kind"] == "frame")
+            .map(|e| e["pane"].as_u64().unwrap())
+            .collect();
+        assert_eq!(next_frames, [4]);
     }
 
     #[test]
@@ -1334,7 +1394,7 @@ mod tests {
             .into_iter()
             .map(|e| e["kind"].clone())
             .collect();
-        assert_eq!(kinds, ["hello", "frame", "frame"]);
+        assert_eq!(kinds, ["hello", "frame"]);
         // The output scrolled the attach's line off the top: what's left is the output.
         assert_eq!(screen(&mut s, 4)[0], "world");
     }
@@ -2808,5 +2868,61 @@ mod tests {
         assert!(evs.iter().any(|e| {
             e["kind"] == "event" && e["event"]["PanePresence"]["peers"][0]["label"] == "alice"
         }));
+    }
+
+    #[test]
+    fn multiple_wheel_inputs_before_draw_emit_combined_shift_and_exposed_rows() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        let lines: String = (0..12).map(|i| format!("line{i:02}\r\n")).collect();
+        attach(&mut s, 1, lines.as_bytes());
+        // Paint the scrollback baseline (4-row pane showing the bottom lines).
+        let base = s.draw(1).expect("baseline draw");
+        assert_eq!(base.shift, 0);
+        assert_eq!(base.dirty, [0, 1, 2, 3]);
+
+        // Queue two wheel-up inputs before the next Session::draw.
+        s.wheel(1, 1, 0, 0, 0);
+        s.wheel(1, 1, 0, 0, 0);
+        let d = s.draw(1).expect("scrolled draw");
+        assert_eq!(d.shift, 2);
+        assert_eq!(d.dirty, [0, 1]);
+        let row_text = |i: usize| -> String {
+            let cols = d.meta.cols as usize;
+            d.cells[i * cols * crate::grid::CELL_WORDS..(i + 1) * cols * crate::grid::CELL_WORDS]
+                .chunks(crate::grid::CELL_WORDS)
+                .map(|c| char::from_u32(c[0]).unwrap_or(' '))
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(row_text(0), "line07");
+        assert_eq!(row_text(1), "line08");
+    }
+
+    #[test]
+    fn unsubscribe_and_reattach_before_drain_emits_single_frame_event() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        s.take_events();
+
+        attach(&mut s, 1, b"first");
+        s.receive(&server(&ServerMessage::Event(Event::PaneRead { pane: 2 })))
+            .unwrap();
+        s.unsubscribe(1);
+        attach(&mut s, 1, b"second");
+
+        let evs = s.take_events();
+        let frames_for_1: Vec<_> = evs
+            .iter()
+            .filter(|e| e["kind"] == "frame" && e["pane"] == 1)
+            .collect();
+        assert_eq!(frames_for_1.len(), 1);
+        // Unrelated event is preserved in order before the fresh frame notification.
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["kind"], "event");
+        assert_eq!(evs[0]["event"]["PaneRead"]["pane"], 2);
+        assert_eq!(evs[1]["kind"], "frame");
+        assert_eq!(evs[1]["pane"], 1);
     }
 }

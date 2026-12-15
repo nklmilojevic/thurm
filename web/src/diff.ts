@@ -6,6 +6,8 @@ export const MAX_HUNK_SLICE_LINES = 60;
 export const MAX_LINE_RANGE_SNIPPET_LINES = 80;
 export const MAX_SNIPPET_BYTES = 8 * 1024;
 export const MAX_SINGLE_LINE_CHARS = 512;
+export const AUTO_EXPAND_MAX_PATCH_BYTES = 128 * 1024;
+export const AUTO_EXPAND_MAX_CHANGED_LINES = 2_000;
 
 export type GitDiffScope =
   | "working"
@@ -256,6 +258,284 @@ export function diffRefreshKey(
     caps.gitDiff ? "1" : "0",
     caps.gitDiffScopes ? "1" : "0",
   ].join("|");
+}
+
+/** Matches macOS GitDiffInspectorView auto-expand guard (128 KiB patch or >2,000 changed lines). */
+export function shouldSkipAutoExpand(file: Pick<GitDiffFile, "patch" | "added" | "removed">): boolean {
+  const patch = file.patch ?? "";
+  if (patch.length > AUTO_EXPAND_MAX_PATCH_BYTES) return true;
+  if (patch.length * 3 > AUTO_EXPAND_MAX_PATCH_BYTES && utf8Encoder.encode(patch).length > AUTO_EXPAND_MAX_PATCH_BYTES) {
+    return true;
+  }
+  return (file.added ?? 0) + (file.removed ?? 0) > AUTO_EXPAND_MAX_CHANGED_LINES;
+}
+
+export function selectAutoExpandedFiles(files: readonly GitDiffFile[]): Set<string> {
+  const expanded = new Set<string>();
+  const autoCount = files.length <= 5 ? files.length : 2;
+  for (let i = 0; i < autoCount; i++) {
+    const file = files[i];
+    if (!shouldSkipAutoExpand(file)) {
+      expanded.add(file.path);
+    }
+  }
+  return expanded;
+}
+
+export type DiffExpansionOverrides = {
+  expanded: Set<string>;
+  collapsed: Set<string>;
+};
+
+export type DiffHighlightRange = {
+  cardKey: string;
+  lo: number;
+  hi: number;
+};
+
+export type DiffLineSelection = {
+  cardKey: string;
+  filePath: string;
+  anchorIndex: number;
+  endIndex: number;
+};
+
+export type DiffReviewRefreshState = {
+  selection: DiffLineSelection | null;
+  reviewTarget: DiffReviewTarget | null;
+  reviewCardKey: string | null;
+};
+
+/** Computes a stable, unique UI key per diff entry (distinguishing same-path delete/add type changes). */
+export function computeDiffCardKeys(files: readonly Pick<GitDiffFile, "path" | "status">[]): string[] {
+  const seen = new Map<string, number>();
+  return files.map((file) => {
+    const base = JSON.stringify([file.path, file.status]);
+    const idx = seen.get(base) ?? 0;
+    seen.set(base, idx + 1);
+    return JSON.stringify([file.path, file.status, idx]);
+  });
+}
+
+/**
+ * Reconciles active review card key and line selection on a same-scope refresh.
+ * If a card key disappears because its status changed (e.g. `untracked` -> `added`),
+ * remaps it only when that path uniquely identifies one card in both old and new diffs.
+ * File targets survive patch changes; line/hunk targets and selection indices require
+ * an identical patch.
+ */
+export function reconcileDiffReviewOnRefresh(
+  prevFiles: readonly GitDiffFile[] | null,
+  nextFiles: readonly GitDiffFile[],
+  state: DiffReviewRefreshState,
+): DiffReviewRefreshState {
+  const nextCardKeys = computeDiffCardKeys(nextFiles);
+  const presentCardKeys = new Set(nextCardKeys);
+
+  let { selection, reviewTarget, reviewCardKey } = state;
+
+  let prevCardKeys: string[] | null = null;
+  const remapUniqueCard = (
+    oldCardKey: string,
+  ): { oldFile: GitDiffFile; newFile: GitDiffFile; newCardKey: string } | null => {
+    if (!prevFiles || prevFiles.length === 0) return null;
+    if (prevCardKeys === null) prevCardKeys = computeDiffCardKeys(prevFiles);
+    const oldIdx = prevCardKeys.indexOf(oldCardKey);
+    if (oldIdx < 0) return null;
+    const oldFile = prevFiles[oldIdx];
+    let prevPathCount = 0;
+    for (const f of prevFiles) {
+      if (f.path === oldFile.path && ++prevPathCount > 1) return null;
+    }
+    let nextIdx = -1;
+    for (let i = 0; i < nextFiles.length; i++) {
+      if (nextFiles[i].path === oldFile.path) {
+        if (nextIdx >= 0) return null;
+        nextIdx = i;
+      }
+    }
+    if (nextIdx < 0) return null;
+    return { oldFile, newFile: nextFiles[nextIdx], newCardKey: nextCardKeys[nextIdx] };
+  };
+
+  const normalizeUntrackedAddedPatch = (patch: string): string =>
+    patch
+      .replace(/\r\n/g, "\n")
+      .replace(
+        /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm,
+        (_m, oldStart: string, oldCount: string | undefined, newStart: string, newCount: string | undefined) =>
+          `@@ -${oldStart},${oldCount ?? "1"} +${newStart},${newCount ?? "1"} @@`,
+      )
+      .replace(/\n\\ No newline at end of file\n?$/m, "\n")
+      .replace(/\n$/, "");
+
+  const isEquivalentPatch = (oldFile: GitDiffFile, newFile: GitDiffFile): boolean => {
+    if (oldFile.patch === newFile.patch) return true;
+    const isUntrackedAddedSwap =
+      (oldFile.status === "untracked" && newFile.status === "added") ||
+      (oldFile.status === "added" && newFile.status === "untracked");
+    if (!isUntrackedAddedSwap) return false;
+    return normalizeUntrackedAddedPatch(oldFile.patch) === normalizeUntrackedAddedPatch(newFile.patch);
+  };
+
+  if (reviewCardKey !== null && !presentCardKeys.has(reviewCardKey)) {
+    const match = reviewTarget !== null ? remapUniqueCard(reviewCardKey) : null;
+    const samePatch = match !== null && isEquivalentPatch(match.oldFile, match.newFile);
+    if (match && reviewTarget && (reviewTarget.kind === "file" || samePatch)) {
+      const prevReviewKey = reviewCardKey;
+      reviewCardKey = match.newCardKey;
+      if (selection && selection.cardKey === prevReviewKey) {
+        selection = samePatch ? { ...selection, cardKey: match.newCardKey } : null;
+      }
+    } else {
+      if (selection && selection.cardKey === reviewCardKey) {
+        selection = null;
+      }
+      reviewTarget = null;
+      reviewCardKey = null;
+    }
+  }
+
+  if (selection !== null && !presentCardKeys.has(selection.cardKey)) {
+    const match = remapUniqueCard(selection.cardKey);
+    if (match && isEquivalentPatch(match.oldFile, match.newFile)) {
+      selection = { ...selection, cardKey: match.newCardKey };
+    } else {
+      selection = null;
+    }
+  }
+
+  return { selection, reviewTarget, reviewCardKey };
+}
+
+/**
+ * Recomputes automatic expansion for `files` and applies still-valid manual expand/collapse overrides.
+ * Clears overrides when `resetOverrides` is true (pane, scope, or repository change).
+ * When `resetOverrides` is false, preserves a previously expanded `activeReviewPath` if still
+ * present and not explicitly collapsed, without recording it as a manual override.
+ */
+export function reconcileDiffExpandedFiles(
+  files: readonly GitDiffFile[],
+  targetExpanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  resetOverrides: boolean,
+  activeReviewPath: string | null = null,
+): void {
+  const present = new Set(files.map((f) => f.path));
+  const keepReviewPath =
+    !resetOverrides &&
+    activeReviewPath !== null &&
+    targetExpanded.has(activeReviewPath) &&
+    present.has(activeReviewPath) &&
+    !overrides.collapsed.has(activeReviewPath);
+
+  if (resetOverrides) {
+    overrides.expanded.clear();
+    overrides.collapsed.clear();
+  } else {
+    for (const p of [...overrides.expanded]) {
+      if (!present.has(p)) overrides.expanded.delete(p);
+    }
+    for (const p of [...overrides.collapsed]) {
+      if (!present.has(p)) overrides.collapsed.delete(p);
+    }
+  }
+  targetExpanded.clear();
+  for (const p of selectAutoExpandedFiles(files)) {
+    if (!overrides.collapsed.has(p)) targetExpanded.add(p);
+  }
+  for (const p of overrides.expanded) {
+    targetExpanded.add(p);
+  }
+  if (keepReviewPath) {
+    targetExpanded.add(activeReviewPath);
+  }
+}
+
+export function setDiffFileExpanded(
+  expanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  path: string,
+  nextExpanded: boolean,
+): void {
+  if (nextExpanded) {
+    expanded.add(path);
+    overrides.collapsed.delete(path);
+    overrides.expanded.add(path);
+  } else {
+    expanded.delete(path);
+    overrides.expanded.delete(path);
+    overrides.collapsed.add(path);
+  }
+}
+
+export function setAllDiffFilesExpanded(
+  expanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  files: readonly Pick<GitDiffFile, "path">[],
+  expandAll: boolean,
+): void {
+  expanded.clear();
+  overrides.expanded.clear();
+  overrides.collapsed.clear();
+  for (const f of files) {
+    if (expandAll) {
+      expanded.add(f.path);
+      overrides.expanded.add(f.path);
+    } else {
+      overrides.collapsed.add(f.path);
+    }
+  }
+}
+
+/**
+ * Computes minimal row-index segments to remove/add when transitioning from `prev` to `next`.
+ * For overlapping ranges on the same card, leaves their intersection untouched.
+ */
+export function computeDiffSelectionDelta(
+  prev: DiffHighlightRange | null,
+  next: DiffHighlightRange | null,
+): { remove: DiffHighlightRange[]; add: DiffHighlightRange[] } {
+  const remove: DiffHighlightRange[] = [];
+  const add: DiffHighlightRange[] = [];
+  if (prev && next && prev.cardKey === next.cardKey) {
+    if (next.hi < prev.lo || next.lo > prev.hi) {
+      remove.push(prev);
+      add.push(next);
+    } else {
+      if (prev.lo < next.lo) remove.push({ cardKey: prev.cardKey, lo: prev.lo, hi: next.lo - 1 });
+      if (prev.hi > next.hi) remove.push({ cardKey: prev.cardKey, lo: next.hi + 1, hi: prev.hi });
+      if (next.lo < prev.lo) add.push({ cardKey: next.cardKey, lo: next.lo, hi: prev.lo - 1 });
+      if (next.hi > prev.hi) add.push({ cardKey: next.cardKey, lo: prev.hi + 1, hi: next.hi });
+    }
+  } else {
+    if (prev) remove.push(prev);
+    if (next) add.push(next);
+  }
+  return { remove, add };
+}
+
+export function registerDiffCopyButton<T>(map: Map<string, T[]>, path: string, btn: T): void {
+  const list = map.get(path);
+  if (list) list.push(btn);
+  else map.set(path, [btn]);
+}
+
+export function syncDiffCopyButtonLabels(
+  map: ReadonlyMap<string, readonly { textContent: string | null }[]>,
+  prevPath: string | null,
+  nextPath: string | null,
+): void {
+  if (prevPath !== null && prevPath !== nextPath) {
+    for (const btn of map.get(prevPath) ?? []) {
+      btn.textContent = "Copy";
+    }
+  }
+  if (nextPath !== null) {
+    for (const btn of map.get(nextPath) ?? []) {
+      btn.textContent = "Copied";
+    }
+  }
 }
 
 export function parseDiffPatch(patch: string): DiffLine[] {
