@@ -3197,9 +3197,9 @@ mod tests {
         assert_eq!(cm.snapshot(&grid).match_count, 1);
 
         // 2. Row iteration stops early once `MAX_SEARCH_MATCHES` is reached.
-        let cols = 20usize;
+        let cols = 21usize;
         let matches_per_row = cols;
-        let needed_rows = MAX_SEARCH_MATCHES / matches_per_row;
+        let needed_rows = MAX_SEARCH_MATCHES.div_ceil(matches_per_row);
         let total_rows = needed_rows + 100;
         let line = "a".repeat(cols);
         let line_refs: Vec<&str> = vec![line.as_str(); total_rows];

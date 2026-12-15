@@ -2,7 +2,9 @@
 //!
 //!   cargo test --release -p thurm-term --test throughput -- --ignored --nocapture
 //!
-//! `THURM_BENCH_FILE` picks the input (default: 11 MB of generated prose).
+//! `THURM_BENCH_FILE` overrides the input for `parser_throughput` and
+//! `parser_throughput_full_scrollback` (default: 11 MB of generated prose).
+//! The other benchmarks use fixed generated fixtures.
 
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -247,7 +249,6 @@ fn snapshot_styled_200x60() {
 
     let mut view = ClientView::default();
     let mut toggle = false;
-    let mut total_rows = 0usize;
     let mut run_20_frames = || {
         let mut elapsed = Duration::ZERO;
         for _ in 0..20 {
@@ -256,7 +257,7 @@ fn snapshot_styled_200x60() {
             let start = Instant::now();
             let snap = t.snapshot(1, &mut view).expect("snapshot");
             elapsed += start.elapsed();
-            total_rows += snap.frame.lines.len();
+            assert_eq!(snap.frame.lines.len(), usize::from(size.rows));
             std::hint::black_box(&snap);
         }
         elapsed
@@ -268,7 +269,6 @@ fn snapshot_styled_200x60() {
     let med = times[times.len() / 2];
     let min = times[0];
     let max = *times.last().unwrap();
-    assert!(total_rows > 0);
     println!(
         "snapshot (200x60 styled, 20 frames): median {:.3} ms ({:.3} ms/frame, range {:.3}..{:.3} ms, 15 runs)",
         med.as_secs_f64() * 1e3,
@@ -287,8 +287,20 @@ fn sgr8_stream_filter_throughput() {
     while sgr_heavy.len() < 11_000_000 {
         sgr_heavy.extend_from_slice(line);
     }
+    let mut sgr8_mixed = Vec::with_capacity(11_500_000);
+    let secret_line = b"\x1b[1;32mAUTH\x1b[0m user=alice token=\x1b[8mSUPER_SECRET_TOKEN\x1b[28m status=ok latency=1.2ms\r\n";
+    while sgr8_mixed.len() < 11_000_000 {
+        sgr8_mixed.extend_from_slice(secret_line);
+    }
 
     let mut filter = Sgr8StreamFilter::new();
+    {
+        filter.reset();
+        let check = filter.filter_cow(&sgr8_mixed);
+        assert!(matches!(check, Cow::Owned(_)));
+        assert_eq!(check.len(), sgr8_mixed.len());
+        assert!(!check.windows(18).any(|w| w == b"SUPER_SECRET_TOKEN"));
+    }
     let (pc_med, pc_min, pc_max) = measure_runs(7, || {
         filter.reset();
         let out = filter.filter_cow(&plain);
@@ -301,6 +313,13 @@ fn sgr8_stream_filter_throughput() {
         let out = filter.filter_cow(&sgr_heavy);
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(out.len(), sgr_heavy.len());
+        std::hint::black_box(out);
+    });
+    let (mc_med, mc_min, mc_max) = measure_runs(7, || {
+        filter.reset();
+        let out = filter.filter_cow(&sgr8_mixed);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(out.len(), sgr8_mixed.len());
         std::hint::black_box(out);
     });
     let (p_med, p_min, p_max) = measure_runs(7, || {
@@ -317,6 +336,7 @@ fn sgr8_stream_filter_throughput() {
     });
     let plain_mb = plain.len() as f64 / 1e6;
     let sgr_mb = sgr_heavy.len() as f64 / 1e6;
+    let mixed_mb = sgr8_mixed.len() as f64 / 1e6;
     println!(
         "Sgr8StreamFilter filter_cow plain ({plain_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
         pc_med.as_secs_f64() * 1e3,
@@ -330,6 +350,13 @@ fn sgr8_stream_filter_throughput() {
         sgr_mb / sc_med.as_secs_f64(),
         sc_min.as_secs_f64() * 1e3,
         sc_max.as_secs_f64() * 1e3,
+    );
+    println!(
+        "Sgr8StreamFilter filter_cow sgr8-concealed ({mixed_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
+        mc_med.as_secs_f64() * 1e3,
+        mixed_mb / mc_med.as_secs_f64(),
+        mc_min.as_secs_f64() * 1e3,
+        mc_max.as_secs_f64() * 1e3,
     );
     println!(
         "Sgr8StreamFilter filter plain ({plain_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",

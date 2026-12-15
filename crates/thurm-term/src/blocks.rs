@@ -38,6 +38,10 @@ pub struct CommandBlock {
     pub(crate) last_end_row: usize,
     pub(crate) end_col: usize,
     pub(crate) zero_sb_anchor_scroll: u64,
+    /// True once a finished block's anchors and wrap-extended end have all moved strictly into
+    /// scrollback (`< history`), so active-screen mutations cannot alter its layout. Reset on
+    /// resize/config changes that may reflow scrollback rows back onto the active screen.
+    pub(crate) fully_in_scrollback: bool,
     pub(crate) prompt_anchor: Option<vt::Tracked>,
     pub(crate) input_anchor: Option<vt::Tracked>,
     pub(crate) command_end_anchor: Option<vt::Tracked>,

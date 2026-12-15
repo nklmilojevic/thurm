@@ -130,6 +130,18 @@ impl Tracked {
             unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::PointTag::SCREEN, &mut out) };
         (r == ffi::Result::SUCCESS).then_some((out.x, out.y))
     }
+
+    /// (column, row within the active viewport area), or `None` if in scrollback or gone.
+    /// Does not traverse the scrollback page list.
+    pub fn active_point(&self) -> Option<(u16, u32)> {
+        if !self.has_value() {
+            return None;
+        }
+        let mut out = ffi::PointCoordinate::default();
+        let r =
+            unsafe { ffi::ghostty_tracked_grid_ref_point(self.0, ffi::PointTag::ACTIVE, &mut out) };
+        (r == ffi::Result::SUCCESS).then_some((out.x, out.y))
+    }
 }
 
 /// Minimal cell data needed for plain-text extraction and search (skips hyperlink & bg lookups).
@@ -1302,15 +1314,30 @@ impl Vt {
     /// `regex` or contain SGR 8 concealed text.
     ///
     /// Returns the starting indices in `refs` of candidate logical lines, or `None` if formatting
-    /// failed or line alignment could not be verified (caller falls back to exact cell scan).
+    /// failed, exceeded its byte budget, `scan_cols` differs from the VT's current width, or line
+    /// alignment could not be verified (caller falls back to exact cell scan).
     pub(crate) fn search_candidate_lines(
         &self,
         refs: &[GridRef],
         regex: &regex::Regex,
+        scan_cols: usize,
+    ) -> Option<Vec<usize>> {
+        self.search_candidate_lines_with_budget(refs, regex, scan_cols, SEARCH_PREFILTER_MAX_BYTES)
+    }
+
+    pub(crate) fn search_candidate_lines_with_budget(
+        &self,
+        refs: &[GridRef],
+        regex: &regex::Regex,
+        scan_cols: usize,
+        max_bytes: usize,
     ) -> Option<Vec<usize>> {
         let first = *refs.first()?;
         let last = *refs.last()?;
         let cols = usize::from(self.cols());
+        if scan_cols != cols {
+            return None;
+        }
         let sel = ffi::Selection {
             start: first,
             end: GridRef {
@@ -1320,199 +1347,217 @@ impl Vt {
             rectangle: false,
         };
         let row_count = refs.len();
-        let (sgr8_mask, vt_non_ascii_counts): (Option<Vec<bool>>, Option<Vec<usize>>) = self
-            .try_format_with(
-                ffi::FormatterFormat::VT,
-                false,
-                false,
-                ffi::FORMATTER_EXTRAS_NONE,
-                Some(&sel),
-                |vt_bytes| {
-                    let mask = crate::redact::Sgr8StreamFilter::concealed_lines(vt_bytes);
-                    let nl_count = memchr::memchr_iter(b'\n', vt_bytes).count();
-                    let has_trailing_terminator =
-                        vt_bytes.ends_with(b"\n") && nl_count == row_count;
-                    let line_count = if has_trailing_terminator {
-                        nl_count
-                    } else {
-                        nl_count + 1
-                    };
-                    if line_count != row_count {
-                        return Err(());
-                    }
-                    let non_ascii_counts = (!vt_bytes.is_ascii()).then(|| {
-                        let slice = if has_trailing_terminator {
-                            &vt_bytes[..vt_bytes.len() - 1]
-                        } else {
-                            vt_bytes
-                        };
-                        slice
-                            .split(|&b| b == b'\n')
-                            .map(|l| l.iter().filter(|&&b| b >= 0x80).count())
-                            .collect()
-                    });
-                    Ok((mask, non_ascii_counts))
-                },
-            )?
-            .ok()?;
+        let vt_bytes = self.try_format_bounded(
+            ffi::FormatterFormat::VT,
+            false,
+            false,
+            ffi::FORMATTER_EXTRAS_NONE,
+            Some(&sel),
+            max_bytes,
+        )?;
+        let sgr8_mask = crate::redact::Sgr8StreamFilter::concealed_lines(&vt_bytes);
+        let nl_count = memchr::memchr_iter(b'\n', &vt_bytes).count();
+        let has_trailing_terminator = vt_bytes.ends_with(b"\n") && nl_count == row_count;
+        let line_count = if has_trailing_terminator {
+            nl_count
+        } else {
+            nl_count + 1
+        };
+        if line_count != row_count {
+            return None;
+        }
+        let vt_non_ascii_counts: Option<Vec<usize>> = (!vt_bytes.is_ascii()).then(|| {
+            let slice = if has_trailing_terminator {
+                &vt_bytes[..vt_bytes.len() - 1]
+            } else {
+                &vt_bytes[..]
+            };
+            slice
+                .split(|&b| b == b'\n')
+                .map(|l| l.iter().filter(|&&b| b >= 0x80).count())
+                .collect()
+        });
+        drop(vt_bytes);
 
-        self.try_format_with(
+        let plain_bytes = self.try_format_bounded(
             ffi::FormatterFormat::PLAIN,
             false,
             false,
             ffi::FORMATTER_EXTRAS_NONE,
             Some(&sel),
-            |plain_bytes| {
-                let mut raw_lines: Vec<&[u8]> = plain_bytes.split(|&b| b == b'\n').collect();
-                if raw_lines.len() == row_count + 1 && raw_lines.last() == Some(&&b""[..]) {
-                    raw_lines.pop();
+            max_bytes,
+        )?;
+        let mut raw_lines: Vec<&[u8]> = plain_bytes.split(|&b| b == b'\n').collect();
+        if raw_lines.len() == row_count + 1 && raw_lines.last() == Some(&&b""[..]) {
+            raw_lines.pop();
+        }
+        if raw_lines.len() > row_count {
+            return None;
+        }
+        if raw_lines.len() < row_count {
+            raw_lines.resize(row_count, b"");
+        }
+        let anchored_eol = regex.as_str().contains('$') || regex.as_str().contains("\\z");
+        let spaces = " ".repeat(cols);
+        let mut scratch = String::with_capacity(cols.saturating_mul(2));
+        let mut candidates = Vec::new();
+        let mut idx = 0;
+        while idx < row_count {
+            let start_idx = idx;
+            let mut has_sgr8 = sgr8_mask
+                .as_ref()
+                .is_some_and(|m| m.get(idx).copied().unwrap_or(false));
+            while row_wrapped(&refs[idx]) && idx + 1 < row_count {
+                idx += 1;
+                if sgr8_mask
+                    .as_ref()
+                    .is_some_and(|m| m.get(idx).copied().unwrap_or(false))
+                {
+                    has_sgr8 = true;
                 }
-                if raw_lines.len() > row_count {
-                    return None;
-                }
-                if raw_lines.len() < row_count {
-                    raw_lines.resize(row_count, b"");
-                }
-                let anchored_eol = regex.as_str().contains('$') || regex.as_str().contains("\\z");
-                let spaces = " ".repeat(cols);
-                let mut scratch = String::with_capacity(cols.saturating_mul(2));
-                let mut candidates = Vec::new();
-                let mut idx = 0;
-                while idx < row_count {
-                    let start_idx = idx;
-                    let mut has_sgr8 = sgr8_mask
-                        .as_ref()
-                        .is_some_and(|m| m.get(idx).copied().unwrap_or(false));
-                    while row_wrapped(&refs[idx]) && idx + 1 < row_count {
-                        idx += 1;
-                        if sgr8_mask
-                            .as_ref()
-                            .is_some_and(|m| m.get(idx).copied().unwrap_or(false))
-                        {
-                            has_sgr8 = true;
-                        }
-                    }
-                    let end_idx = idx;
-                    let continues_past_end =
-                        end_idx + 1 == row_count && row_wrapped(&refs[end_idx]);
-                    idx = end_idx + 1;
+            }
+            let end_idx = idx;
+            let continues_past_end = end_idx + 1 == row_count && row_wrapped(&refs[end_idx]);
+            idx = end_idx + 1;
 
-                    if has_sgr8 || continues_past_end {
-                        candidates.push(start_idx);
-                        continue;
-                    }
+            if has_sgr8 || continues_past_end {
+                candidates.push(start_idx);
+                continue;
+            }
 
-                    if start_idx == end_idx {
-                        let Ok(s) = std::str::from_utf8(raw_lines[start_idx]) else {
-                            candidates.push(start_idx);
-                            continue;
-                        };
-                        let vt_non_ascii = vt_non_ascii_counts
-                            .as_ref()
-                            .and_then(|counts| counts.get(start_idx).copied())
-                            .unwrap_or(0);
-                        let plain_non_ascii = if s.is_ascii() {
-                            0
-                        } else {
-                            s.bytes().filter(|&b| b >= 0x80).count()
-                        };
-                        if plain_non_ascii != vt_non_ascii {
-                            candidates.push(start_idx);
-                        } else if s.is_ascii() {
-                            if s.len() < cols {
-                                scratch.clear();
-                                scratch.push_str(s);
-                                scratch.push_str(&spaces[..cols - s.len()]);
-                                if regex.is_match(&scratch) {
-                                    candidates.push(start_idx);
-                                }
-                            } else if regex.is_match(s) {
-                                candidates.push(start_idx);
-                            }
-                        } else if anchored_eol || regex.is_match(s) {
-                            candidates.push(start_idx);
-                        } else {
-                            scratch.clear();
-                            scratch.push_str(s);
-                            scratch.push_str(&spaces);
-                            if regex.is_match(&scratch) {
-                                candidates.push(start_idx);
-                            }
-                        }
-                    } else {
+            if start_idx == end_idx {
+                let raw = raw_lines[start_idx];
+                if memchr::memchr(0x7f, raw).is_some() {
+                    candidates.push(start_idx);
+                    continue;
+                }
+                let Ok(s) = std::str::from_utf8(raw) else {
+                    candidates.push(start_idx);
+                    continue;
+                };
+                let vt_non_ascii = vt_non_ascii_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get(start_idx).copied())
+                    .unwrap_or(0);
+                let plain_non_ascii = if s.is_ascii() {
+                    0
+                } else {
+                    s.bytes().filter(|&b| b >= 0x80).count()
+                };
+                if plain_non_ascii != vt_non_ascii {
+                    candidates.push(start_idx);
+                } else if s.is_ascii() {
+                    if s.len() < cols {
                         scratch.clear();
-                        let mut uncertain = false;
-                        for (k, raw) in raw_lines
-                            .iter()
-                            .enumerate()
-                            .take(end_idx + 1)
-                            .skip(start_idx)
-                        {
-                            let Ok(s) = std::str::from_utf8(raw) else {
-                                uncertain = true;
-                                break;
-                            };
-                            let vt_non_ascii = vt_non_ascii_counts
-                                .as_ref()
-                                .and_then(|counts| counts.get(k).copied())
-                                .unwrap_or(0);
-                            let plain_non_ascii = if s.is_ascii() {
-                                0
-                            } else {
-                                s.bytes().filter(|&b| b >= 0x80).count()
-                            };
-                            if plain_non_ascii != vt_non_ascii
-                                || (k < end_idx && (!s.is_ascii() || s.len() < cols))
-                            {
-                                uncertain = true;
-                                break;
-                            }
-                            scratch.push_str(s);
-                        }
-                        if uncertain {
+                        scratch.push_str(s);
+                        scratch.push_str(&spaces[..cols - s.len()]);
+                        if regex.is_match(&scratch) {
                             candidates.push(start_idx);
-                            continue;
                         }
-                        let last_raw = raw_lines[end_idx];
-                        let Ok(last_s) = std::str::from_utf8(last_raw) else {
-                            candidates.push(start_idx);
-                            continue;
-                        };
-                        if last_s.is_ascii() {
-                            if last_s.len() < cols {
-                                scratch.push_str(&spaces[..cols - last_s.len()]);
-                            }
-                            if regex.is_match(&scratch) {
-                                candidates.push(start_idx);
-                            }
-                        } else if anchored_eol || regex.is_match(&scratch) {
-                            candidates.push(start_idx);
-                        } else {
-                            scratch.push_str(&spaces);
-                            if regex.is_match(&scratch) {
-                                candidates.push(start_idx);
-                            }
-                        }
+                    } else if regex.is_match(s) {
+                        candidates.push(start_idx);
+                    }
+                } else if anchored_eol || regex.is_match(s) {
+                    candidates.push(start_idx);
+                } else {
+                    scratch.clear();
+                    scratch.push_str(s);
+                    scratch.push_str(&spaces);
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
                     }
                 }
-                Some(candidates)
-            },
-        )?
+            } else {
+                scratch.clear();
+                let mut uncertain = false;
+                for (k, raw) in raw_lines
+                    .iter()
+                    .enumerate()
+                    .take(end_idx + 1)
+                    .skip(start_idx)
+                {
+                    if memchr::memchr(0x7f, raw).is_some() {
+                        uncertain = true;
+                        break;
+                    }
+                    let Ok(s) = std::str::from_utf8(raw) else {
+                        uncertain = true;
+                        break;
+                    };
+                    let vt_non_ascii = vt_non_ascii_counts
+                        .as_ref()
+                        .and_then(|counts| counts.get(k).copied())
+                        .unwrap_or(0);
+                    let plain_non_ascii = if s.is_ascii() {
+                        0
+                    } else {
+                        s.bytes().filter(|&b| b >= 0x80).count()
+                    };
+                    if plain_non_ascii != vt_non_ascii
+                        || (k < end_idx && (!s.is_ascii() || s.len() < cols))
+                    {
+                        uncertain = true;
+                        break;
+                    }
+                    scratch.push_str(s);
+                }
+                if uncertain {
+                    candidates.push(start_idx);
+                    continue;
+                }
+                let last_raw = raw_lines[end_idx];
+                let Ok(last_s) = std::str::from_utf8(last_raw) else {
+                    candidates.push(start_idx);
+                    continue;
+                };
+                if last_s.is_ascii() {
+                    if last_s.len() < cols {
+                        scratch.push_str(&spaces[..cols - last_s.len()]);
+                    }
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
+                    }
+                } else if anchored_eol || regex.is_match(&scratch) {
+                    candidates.push(start_idx);
+                } else {
+                    scratch.push_str(&spaces);
+                    if regex.is_match(&scratch) {
+                        candidates.push(start_idx);
+                    }
+                }
+            }
+        }
+        Some(candidates)
     }
 
-    /// Grid references to the rows `sy..=ey` (column 0), in order. A lookup by row walks the
-    /// pages from the top of the scrollback, so rather than one per row, each page's run of
-    /// rows is found with a few (the rows of a page are consecutive) and stepped through.
+    /// Grid references to the screen rows `sy..=ey` (column 0), in order, via batched
+    /// page-boundary probes (`screen_ref`) stepped consecutively within each page. Because each
+    /// `screen_ref` probe walks from the top of scrollback, callers that may stop early should
+    /// request bounded chunks rather than an entire deep scrollback at once.
     pub(crate) fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+        self.row_refs_with(sy, ey, |y| self.screen_ref(0, y))
+    }
+
+    /// Grid references to the active-screen rows `sy..=ey` (column 0), in order, resolved via
+    /// active-relative lookups (`active_ref`) without traversing scrollback pages.
+    pub(crate) fn active_row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+        self.row_refs_with(sy, ey, |y| self.active_ref(0, y))
+    }
+
+    fn row_refs_with(
+        &self,
+        sy: u32,
+        ey: u32,
+        lookup: impl Fn(u32) -> Option<GridRef>,
+    ) -> Option<Vec<GridRef>> {
         let mut out = Vec::with_capacity((ey - sy + 1) as usize);
         let mut y = sy;
         while y <= ey {
-            let r = self.screen_ref(0, y)?;
+            let r = lookup(y)?;
             // Whether row `y + k` is on `r`'s page, `k` rows below it.
             let on_page = |k: u32| {
                 u16::try_from(u32::from(r.y) + k).is_ok_and(|py| {
-                    self.screen_ref(0, y + k)
-                        .is_some_and(|p| p.node == r.node && p.y == py)
+                    lookup(y + k).is_some_and(|p| p.node == r.node && p.y == py)
                 })
             };
             // `last`: a row on the page; `past`: the first row known not to be (or past `ey`).
@@ -1945,7 +1990,95 @@ impl Vt {
         unsafe { ffi::ghostty_formatter_free(f) };
         res
     }
+
+    /// Stream formatted output through `ghostty_formatter_format`, aborting if it would exceed
+    /// `max_bytes`. Returns `None` on setup/format failure or budget exhaustion.
+    fn try_format_bounded(
+        &self,
+        emit: ffi::FormatterFormat::Type,
+        unwrap: bool,
+        trim: bool,
+        extras: ffi::FormatterExtras,
+        sel: Option<&ffi::Selection>,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        struct BoundedWriter {
+            buf: Vec<u8>,
+            limit: usize,
+            exceeded: bool,
+        }
+
+        unsafe extern "C" fn write_cb(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
+            if userdata.is_null() {
+                return false;
+            }
+            let state = unsafe { &mut *userdata.cast::<BoundedWriter>() };
+            if len == 0 {
+                return true;
+            }
+            if data.is_null() {
+                state.exceeded = true;
+                return false;
+            }
+            let Some(new_len) = state.buf.len().checked_add(len) else {
+                state.exceeded = true;
+                return false;
+            };
+            if new_len > state.limit {
+                state.exceeded = true;
+                return false;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(data, len) };
+            state.buf.extend_from_slice(slice);
+            true
+        }
+
+        #[cfg(test)]
+        if FAIL_FORMAT.with(|f| f.get()) == Some(emit) {
+            return None;
+        }
+        let mut f: ffi::Formatter = ptr::null_mut();
+        if unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw) }
+            != ffi::Result::SUCCESS
+        {
+            return None;
+        }
+        fn set<T>(f: ffi::Formatter, opt: ffi::FormatterOption::Type, value: &T) -> bool {
+            let value = (value as *const T).cast();
+            unsafe { ffi::ghostty_formatter_set(f, opt, value) == ffi::Result::SUCCESS }
+        }
+        use ffi::FormatterOption as O;
+        let applied = set(f, O::EMIT, &emit)
+            && set(f, O::UNWRAP, &unwrap)
+            && set(f, O::TRIM, &trim)
+            && set(f, O::EXTRAS, &extras)
+            && sel.is_none_or(|s| set(f, O::SELECTION, s));
+        if !applied {
+            unsafe { ffi::ghostty_formatter_free(f) };
+            return None;
+        }
+        let mut state = BoundedWriter {
+            buf: Vec::new(),
+            limit: max_bytes,
+            exceeded: false,
+        };
+        let writer = ffi::Writer {
+            write: Some(write_cb),
+            userdata: (&mut state as *mut BoundedWriter).cast(),
+        };
+        let r = unsafe { ffi::ghostty_formatter_format(f, writer) };
+        unsafe { ffi::ghostty_formatter_free(f) };
+        (r == ffi::Result::SUCCESS && !state.exceeded).then_some(state.buf)
+    }
 }
+
+/// Hard cap on temporary formatted bytes per search prefilter chunk so pathological OSC 8 link
+/// transitions fall back to exact cell scanning instead of allocating unbounded memory.
+const SEARCH_PREFILTER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn empty_ref() -> GridRef {
     GridRef {
@@ -3243,6 +3376,7 @@ mod tests {
                 }
             },
         );
+        assert_eq!(fgs.len(), 90);
         for (i, &(r, g, b)) in fgs.iter().enumerate() {
             let i = i as u8;
             assert_eq!((r, g, b), (i, 255 - i, i.wrapping_mul(3)));
@@ -3289,14 +3423,14 @@ mod tests {
             .expect("row refs for full screen");
         let re = regex::Regex::new("FIND_ME_TARGET").unwrap();
         let candidates = vt
-            .search_candidate_lines(&refs, &re)
+            .search_candidate_lines(&refs, &re, usize::from(vt.cols()))
             .expect("trailing blank row must not force cell-scan fallback");
         assert_eq!(candidates, vec![5]);
 
         // Space regex also matches the padded trailing blank row.
         let spaces_re = regex::Regex::new("          ").unwrap();
         let space_candidates = vt
-            .search_candidate_lines(&refs, &spaces_re)
+            .search_candidate_lines(&refs, &spaces_re, usize::from(vt.cols()))
             .expect("space regex must succeed with trailing blank row");
         assert!(
             space_candidates.contains(&(total - 1)),
@@ -3318,12 +3452,89 @@ mod tests {
             .expect("sparse refs");
         let sparse_re = regex::Regex::new("SPARSE_HIT").unwrap();
         let sparse_cands = sparse
-            .search_candidate_lines(&sparse_refs, &sparse_re)
+            .search_candidate_lines(&sparse_refs, &sparse_re, usize::from(sparse.cols()))
             .expect("multiple trailing blank rows must be padded instead of falling back");
         assert_eq!(sparse_cands, vec![2]);
         let sparse_spaces = sparse
-            .search_candidate_lines(&sparse_refs, &spaces_re)
+            .search_candidate_lines(&sparse_refs, &spaces_re, usize::from(sparse.cols()))
             .expect("space regex must match padded sparse trailing rows");
         assert!(sparse_spaces.contains(&(sparse_total - 1)));
+    }
+
+    #[test]
+    fn search_candidate_lines_bounds_vt_output_and_keeps_concealed_del_eligible() {
+        // 1. Long OSC 8 URIs interleaved with unlinked text exceed a small byte budget, so
+        // search_candidate_lines_with_budget returns None and forces exact fallback.
+        let mut linked = Vt::new(80, 10, 200);
+        let uri = format!("https://example.invalid/{}", "a".repeat(256));
+        for row in 0..40 {
+            for col in 0..4 {
+                linked.write(
+                    format!("\x1b]8;;{uri}/{row}/{col}\x07L\x1b]8;;\x07 ").as_bytes(),
+                );
+            }
+            linked.write(b"\r\n");
+        }
+        let linked_total = linked.history() + usize::from(linked.rows());
+        let linked_refs = linked
+            .row_refs(0, (linked_total - 1) as u32)
+            .expect("linked refs");
+        let re_link = regex::Regex::new("L L").unwrap();
+        assert!(
+            linked
+                .search_candidate_lines_with_budget(
+                    &linked_refs,
+                    &re_link,
+                    usize::from(linked.cols()),
+                    4096,
+                )
+                .is_none(),
+            "exceeding the formatter byte budget must return None for exact fallback"
+        );
+        assert!(
+            linked
+                .search_candidate_lines_with_budget(
+                    &linked_refs,
+                    &re_link,
+                    usize::from(linked.cols()),
+                    SEARCH_PREFILTER_MAX_BYTES,
+                )
+                .is_some(),
+            "within budget the same batch must still prefilter"
+        );
+
+        // 2. Concealed DEL (0x7f under SGR 8) on both single-row and wrapped-row paths must keep
+        // the logical line eligible for the query with a space in place of DEL.
+        let mut del_vt = Vt::new(20, 10, 200);
+        for i in 0..40 {
+            if i == 10 {
+                del_vt.write(b"left\x1b[8m\x7f\x1b[28mright\r\n");
+            } else if i == 25 {
+                // Soft-wrapped logical line with SGR 8 DEL on the continuation row.
+                del_vt.write(b"0123456789abcdefghijwrap\x1b[8m\x7f\x1b[28mend\r\n");
+            } else {
+                del_vt.write(format!("row-{i:02} filler\r\n").as_bytes());
+            }
+        }
+        let del_total = del_vt.history() + usize::from(del_vt.rows());
+        let del_refs = del_vt
+            .row_refs(0, (del_total - 1) as u32)
+            .expect("del refs");
+        let re_single = regex::Regex::new("left right").unwrap();
+        let single_cands = del_vt
+            .search_candidate_lines(&del_refs, &re_single, usize::from(del_vt.cols()))
+            .expect("prefilter should succeed on concealed DEL batch");
+        assert!(
+            single_cands.contains(&10),
+            "single row with concealed DEL must remain a candidate: {single_cands:?}"
+        );
+        let re_wrapped = regex::Regex::new("ghijwrap end").unwrap();
+        let wrapped_cands = del_vt
+            .search_candidate_lines(&del_refs, &re_wrapped, usize::from(del_vt.cols()))
+            .expect("prefilter should succeed on wrapped concealed DEL batch");
+        assert!(
+            wrapped_cands.contains(&25),
+            "wrapped logical line with concealed DEL must remain a candidate: {wrapped_cands:?}"
+        );
     }
 }

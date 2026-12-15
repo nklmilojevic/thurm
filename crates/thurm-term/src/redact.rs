@@ -370,30 +370,36 @@ impl Sgr8StreamFilter {
         let mut out = Vec::with_capacity(input.len());
         out.extend_from_slice(&input[..i]);
         while i < input.len() {
-            if self.state == FilterState::Ground && !self.sgr8_active {
-                match memchr::memchr(0x1b, &input[i..]) {
-                    Some(off) => {
-                        out.extend_from_slice(&input[i..i + off + 1]);
-                        self.utf8_remaining = 0;
-                        i += off + 1;
-                        self.state = FilterState::Esc;
-                        continue;
-                    }
-                    None => {
-                        out.extend_from_slice(&input[i..]);
-                        self.utf8_remaining = 0;
-                        break;
+            if self.state == FilterState::Ground {
+                if !self.sgr8_active {
+                    match memchr::memchr(0x1b, &input[i..]) {
+                        Some(off) => {
+                            out.extend_from_slice(&input[i..i + off + 1]);
+                            self.utf8_remaining = 0;
+                            i += off + 1;
+                            self.state = FilterState::Esc;
+                            continue;
+                        }
+                        None => {
+                            out.extend_from_slice(&input[i..]);
+                            self.utf8_remaining = 0;
+                            break;
+                        }
                     }
                 }
+                self.step_ground(input[i], &mut out);
+                i += 1;
+            } else {
+                let next = self.advance_non_ground(input, i);
+                out.extend_from_slice(&input[i..next]);
+                i = next;
             }
-            self.step(input[i], &mut out);
-            i += 1;
         }
         Cow::Owned(out)
     }
 
-    /// Advances through `input` while output is byte-for-byte identical to `input`.
-    /// Returns `input.len()` if nothing is modified, or the index of the first concealed byte.
+    /// Advances the parser up to, but not past, the first byte subject to concealment,
+    /// even if it is already a space. Returns `input.len()` if no such byte is found.
     fn scan_unmodified(&mut self, input: &[u8]) -> usize {
         let mut i = 0;
         while i < input.len() {
@@ -522,70 +528,6 @@ impl Sgr8StreamFilter {
         i
     }
 
-    fn step(&mut self, b: u8, out: &mut Vec<u8>) {
-        match self.state {
-            FilterState::Ground => self.step_ground(b, out),
-            FilterState::Esc => self.step_esc(b, out, true),
-            FilterState::EscIntermediate => {
-                out.push(b);
-                if (0x30..=0x7e).contains(&b) || b == 0x18 || b == 0x1a {
-                    self.state = FilterState::Ground;
-                } else if b == 0x1b {
-                    self.state = FilterState::Esc;
-                }
-            }
-            FilterState::Csi => {
-                out.push(b);
-                if (0x40..=0x7e).contains(&b) {
-                    if b == b'm' && !self.csi_overflow {
-                        self.apply_sgr();
-                    }
-                    self.csi_buf.clear();
-                    self.csi_overflow = false;
-                    self.state = FilterState::Ground;
-                } else if b == 0x1b {
-                    self.csi_buf.clear();
-                    self.csi_overflow = false;
-                    self.state = FilterState::Esc;
-                } else if b == 0x18 || b == 0x1a {
-                    self.csi_buf.clear();
-                    self.csi_overflow = false;
-                    self.state = FilterState::Ground;
-                } else if (0x20..=0x3f).contains(&b) {
-                    if self.csi_buf.len() < MAX_CSI_BUF {
-                        self.csi_buf.push(b);
-                    } else {
-                        self.csi_overflow = true;
-                    }
-                }
-            }
-            FilterState::CtrlString => {
-                out.push(b);
-                self.ctrl_len = self.ctrl_len.saturating_add(1);
-                if b == 0x07 || b == 0x18 || b == 0x1a {
-                    self.ctrl_len = 0;
-                    self.state = FilterState::Ground;
-                } else if b == 0x1b {
-                    self.state = FilterState::CtrlStringEsc;
-                } else if self.ctrl_len >= MAX_CTRL_STRING_BYTES {
-                    self.ctrl_len = 0;
-                    self.state = FilterState::Ground;
-                }
-            }
-            FilterState::CtrlStringEsc => {
-                if b == b'\\' {
-                    out.push(b);
-                    self.ctrl_len = 0;
-                    self.state = FilterState::Ground;
-                } else {
-                    // The previous ESC aborted the control string and begins a new ESC sequence.
-                    self.ctrl_len = 0;
-                    self.step_esc(b, out, true);
-                }
-            }
-        }
-    }
-
     fn step_ground(&mut self, b: u8, out: &mut Vec<u8>) {
         if b == 0x1b {
             self.utf8_remaining = 0;
@@ -623,13 +565,6 @@ impl Sgr8StreamFilter {
             self.utf8_remaining = 0;
             out.push(b' ');
         }
-    }
-
-    fn step_esc(&mut self, b: u8, out: &mut Vec<u8>, emit_byte: bool) {
-        if emit_byte {
-            out.push(b);
-        }
-        self.step_esc_state(b);
     }
 
     fn step_esc_state(&mut self, b: u8) {
@@ -953,5 +888,65 @@ mod tests {
         .expect("expected concealed lines");
         assert_eq!(mask, vec![false, true, false, true, true]);
         assert!(!mask.get(5).copied().unwrap_or(false));
+    }
+
+    #[test]
+    fn sgr8_stream_filter_ctrl_string_byte_limit_boundaries() {
+        let mut f = Sgr8StreamFilter::new();
+
+        // Case 1: Ordinary payload byte at the exact MAX_CTRL_STRING_BYTES limit returns to
+        // Ground on that byte, so subsequent concealed text is masked while all control-string
+        // bytes are preserved verbatim.
+        let mut ordinary = Vec::with_capacity(MAX_CTRL_STRING_BYTES + 32);
+        ordinary.extend_from_slice(b"\x1b[8m\x1b]");
+        let osc_body_start = ordinary.len();
+        ordinary.resize(osc_body_start + MAX_CTRL_STRING_BYTES, b'x');
+        ordinary.extend_from_slice(b"SECRET\x1b[28mvis");
+
+        let mut expected_ordinary = Vec::with_capacity(ordinary.len());
+        expected_ordinary.extend_from_slice(&ordinary[..osc_body_start + MAX_CTRL_STRING_BYTES]);
+        expected_ordinary.extend_from_slice(b"      \x1b[28mvis");
+
+        f.reset();
+        let whole_ordinary = f.filter_cow(&ordinary).into_owned();
+        assert_eq!(whole_ordinary, expected_ordinary);
+        assert!(!f.is_sgr8_active());
+
+        let limit_idx = osc_body_start + MAX_CTRL_STRING_BYTES;
+        for split in [limit_idx - 2, limit_idx - 1, limit_idx, limit_idx + 1] {
+            f.reset();
+            let mut out = Vec::new();
+            out.extend_from_slice(&f.filter_cow(&ordinary[..split]));
+            out.extend_from_slice(&f.filter_cow(&ordinary[split..]));
+            assert_eq!(out, expected_ordinary, "ordinary limit split at {split}");
+            assert!(!f.is_sgr8_active());
+        }
+
+        // Case 2: ESC at the exact MAX_CTRL_STRING_BYTES limit followed by '\\' (ST) closes the
+        // control string cleanly (preserving '\\') before resuming concealed masking.
+        let mut esc_st = Vec::with_capacity(MAX_CTRL_STRING_BYTES + 32);
+        esc_st.extend_from_slice(b"\x1b[8m\x1b]");
+        let st_body_start = esc_st.len();
+        esc_st.resize(st_body_start + MAX_CTRL_STRING_BYTES - 1, b'x');
+        let esc_idx = esc_st.len();
+        esc_st.extend_from_slice(b"\x1b\\SECRET\x1b[28mvis");
+
+        let mut expected_esc_st = Vec::with_capacity(esc_st.len());
+        expected_esc_st.extend_from_slice(&esc_st[..esc_idx + 2]);
+        expected_esc_st.extend_from_slice(b"      \x1b[28mvis");
+
+        f.reset();
+        let whole_esc_st = f.filter_cow(&esc_st).into_owned();
+        assert_eq!(whole_esc_st, expected_esc_st);
+        assert!(!f.is_sgr8_active());
+
+        for split in [esc_idx - 1, esc_idx, esc_idx + 1, esc_idx + 2] {
+            f.reset();
+            let mut out = Vec::new();
+            out.extend_from_slice(&f.filter_cow(&esc_st[..split]));
+            out.extend_from_slice(&f.filter_cow(&esc_st[split..]));
+            assert_eq!(out, expected_esc_st, "esc+st limit split at {split}");
+            assert!(!f.is_sgr8_active());
+        }
     }
 }
