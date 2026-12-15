@@ -358,12 +358,16 @@ export function reconcileDiffReviewOnRefresh(
     return { oldFile, newFile: nextFiles[nextIdx], newCardKey: nextCardKeys[nextIdx] };
   };
 
-  const normalizeOneLineHunkHeaders = (patch: string): string =>
-    patch.replace(
-      /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm,
-      (_m, oldStart: string, oldCount: string | undefined, newStart: string, newCount: string | undefined) =>
-        `@@ -${oldStart},${oldCount ?? "1"} +${newStart},${newCount ?? "1"} @@`,
-    );
+  const normalizeUntrackedAddedPatch = (patch: string): string =>
+    patch
+      .replace(/\r\n/g, "\n")
+      .replace(
+        /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm,
+        (_m, oldStart: string, oldCount: string | undefined, newStart: string, newCount: string | undefined) =>
+          `@@ -${oldStart},${oldCount ?? "1"} +${newStart},${newCount ?? "1"} @@`,
+      )
+      .replace(/\n\\ No newline at end of file\n?$/m, "\n")
+      .replace(/\n$/, "");
 
   const isEquivalentPatch = (oldFile: GitDiffFile, newFile: GitDiffFile): boolean => {
     if (oldFile.patch === newFile.patch) return true;
@@ -371,7 +375,7 @@ export function reconcileDiffReviewOnRefresh(
       (oldFile.status === "untracked" && newFile.status === "added") ||
       (oldFile.status === "added" && newFile.status === "untracked");
     if (!isUntrackedAddedSwap) return false;
-    return normalizeOneLineHunkHeaders(oldFile.patch) === normalizeOneLineHunkHeaders(newFile.patch);
+    return normalizeUntrackedAddedPatch(oldFile.patch) === normalizeUntrackedAddedPatch(newFile.patch);
   };
 
   if (reviewCardKey !== null && !presentCardKeys.has(reviewCardKey)) {

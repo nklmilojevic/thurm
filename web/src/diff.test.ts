@@ -869,6 +869,33 @@ describe("PromptQueueManager", () => {
       reviewCardKey: null,
     });
 
+    // Also handle one-line files without a trailing newline (git diff appends `\ No newline at end of file`).
+    const oneLineNoEofAdded = [
+      mk("one.ts", "added", "@@ -0,0 +1 @@\n+export const x = 1;\n\\ No newline at end of file\n"),
+    ];
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineNoEofAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneLineTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneLineTarget,
+      reviewCardKey: oneAddedKey,
+    });
+    expect(
+      reconcileDiffReviewOnRefresh(oneLineUntracked, oneLineNoEofAdded, {
+        selection: oneLineSel,
+        reviewTarget: oneHunkTarget,
+        reviewCardKey: oneUntrackedKey,
+      }),
+    ).toEqual({
+      selection: { ...oneLineSel, cardKey: oneAddedKey },
+      reviewTarget: oneHunkTarget,
+      reviewCardKey: oneAddedKey,
+    });
+
     // 2. Unique untracked -> added with CHANGED patch:
     //    file target survives, while line/hunk targets and line selection are cleared.
     const nextAddedChanged = [mk("new.ts", "added", patchV2)];
