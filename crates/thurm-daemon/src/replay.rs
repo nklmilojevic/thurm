@@ -1,6 +1,7 @@
 //! Bounded per-pane asciicast v2 (`.cast`) replay ring buffer, SGR-8 / echo-off suppression,
 //! and secret-redacted export.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -100,7 +101,7 @@ impl ReplayRing {
                 self.password_suppressed = true;
                 self.utf8_carry.clear();
                 self.sgr8_filter.reset();
-                self.push_output_str(PASSWORD_MARKER, dt_us, true);
+                self.push_output_str(Cow::Borrowed(PASSWORD_MARKER), dt_us, true);
             }
             return;
         }
@@ -109,9 +110,9 @@ impl ReplayRing {
             return;
         }
         let filtered = self.sgr8_filter.filter(vt_bytes);
-        let text = self.decode_utf8_stream(&filtered);
+        let text = self.decode_utf8_stream(filtered);
         if !text.is_empty() {
-            self.push_output_str(&text, dt_us, false);
+            self.push_output_str(text, dt_us, false);
         }
     }
 
@@ -173,54 +174,96 @@ impl ReplayRing {
         self.truncated
     }
 
-    fn decode_utf8_stream(&mut self, bytes: &[u8]) -> String {
-        let combined;
-        let slice: &[u8] = if self.utf8_carry.is_empty() {
-            bytes
-        } else {
-            let mut buf = std::mem::take(&mut self.utf8_carry);
-            buf.extend_from_slice(bytes);
-            combined = buf;
-            &combined
-        };
+    fn decode_utf8_stream<'a>(&mut self, bytes: impl Into<Cow<'a, [u8]>>) -> Cow<'a, str> {
+        let input = bytes.into();
+        if self.utf8_carry.is_empty() {
+            match input {
+                Cow::Owned(vec) => match String::from_utf8(vec) {
+                    Ok(valid) => return Cow::Owned(valid),
+                    Err(err) => {
+                        let first_err = err.utf8_error();
+                        let slice = err.into_bytes();
+                        return Cow::Owned(Self::decode_utf8_lossy_with_carry(
+                            &mut self.utf8_carry,
+                            &slice,
+                            first_err,
+                        ));
+                    }
+                },
+                Cow::Borrowed(slice) => match std::str::from_utf8(slice) {
+                    Ok(valid) => return Cow::Borrowed(valid),
+                    Err(first_err) => {
+                        return Cow::Owned(Self::decode_utf8_lossy_with_carry(
+                            &mut self.utf8_carry,
+                            slice,
+                            first_err,
+                        ));
+                    }
+                },
+            }
+        }
+        let mut combined = std::mem::take(&mut self.utf8_carry);
+        combined.extend_from_slice(&input);
+        match String::from_utf8(combined) {
+            Ok(valid) => Cow::Owned(valid),
+            Err(err) => {
+                let first_err = err.utf8_error();
+                let slice = err.into_bytes();
+                Cow::Owned(Self::decode_utf8_lossy_with_carry(
+                    &mut self.utf8_carry,
+                    &slice,
+                    first_err,
+                ))
+            }
+        }
+    }
+
+    fn decode_utf8_lossy_with_carry(
+        utf8_carry: &mut Vec<u8>,
+        slice: &[u8],
+        first_err: std::str::Utf8Error,
+    ) -> String {
         let mut out = String::with_capacity(slice.len());
         let mut pos = 0;
+        let mut current_err = Some(first_err);
         while pos < slice.len() {
-            match std::str::from_utf8(&slice[pos..]) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        let valid = std::str::from_utf8(&slice[pos..pos + valid_up_to])
-                            .expect("valid_up_to is valid UTF-8");
+            let err = match current_err.take() {
+                Some(err) => err,
+                None => match std::str::from_utf8(&slice[pos..]) {
+                    Ok(valid) => {
                         out.push_str(valid);
-                        pos += valid_up_to;
+                        break;
                     }
-                    match err.error_len() {
-                        Some(bad_len) => {
-                            out.push('\u{FFFD}');
-                            pos += bad_len;
-                        }
-                        None => {
-                            let rem = &slice[pos..];
-                            if rem.len() <= 3 {
-                                self.utf8_carry.extend_from_slice(rem);
-                            } else {
-                                out.push('\u{FFFD}');
-                            }
-                            break;
-                        }
+                    Err(err) => err,
+                },
+            };
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to > 0 {
+                let valid = std::str::from_utf8(&slice[pos..pos + valid_up_to])
+                    .expect("valid_up_to is valid UTF-8");
+                out.push_str(valid);
+                pos += valid_up_to;
+            }
+            match err.error_len() {
+                Some(bad_len) => {
+                    out.push('\u{FFFD}');
+                    pos += bad_len;
+                }
+                None => {
+                    let rem = &slice[pos..];
+                    if rem.len() <= 3 {
+                        utf8_carry.extend_from_slice(rem);
+                    } else {
+                        out.push('\u{FFFD}');
                     }
+                    break;
                 }
             }
         }
         out
     }
 
-    fn push_output_str(&mut self, text: &str, dt_us: u64, suppressed: bool) {
+    fn push_output_str(&mut self, text: Cow<'_, str>, dt_us: u64, suppressed: bool) {
         if text.is_empty() {
             return;
         }
@@ -241,7 +284,7 @@ impl ReplayRing {
             return;
         }
         if text.len() > MAX_SINGLE_EVENT_BYTES {
-            self.push_chunked(text, dt_us, suppressed);
+            self.push_chunked(&text, dt_us, suppressed);
             self.evict_to_cap();
             return;
         }
@@ -254,17 +297,22 @@ impl ReplayRing {
             && dt_us.saturating_sub(*back_dt) <= COALESCE_WINDOW_US
             && data.len().saturating_add(text.len()) <= COALESCE_MAX_BYTES
         {
-            data.push_str(text);
+            data.push_str(&text);
             self.total_bytes = self.total_bytes.saturating_add(text.len());
             self.evict_to_cap();
             return;
         }
+        let len = text.len();
+        let mut owned = text.into_owned();
+        if owned.capacity() > len.saturating_mul(2) && owned.capacity().saturating_sub(len) > 256 {
+            owned.shrink_to_fit();
+        }
         self.events.push_back(ReplayEvent::Output {
             dt_us,
-            data: text.to_owned(),
+            data: owned,
             suppressed,
         });
-        self.total_bytes = self.total_bytes.saturating_add(text.len());
+        self.total_bytes = self.total_bytes.saturating_add(len);
         self.evict_to_cap();
     }
 
@@ -1023,5 +1071,73 @@ mod tests {
         let header: serde_json::Value = serde_json::from_str(first).unwrap();
         assert_eq!(header["width"], 140);
         assert_eq!(header["height"], 50);
+    }
+
+    #[test]
+    fn decode_utf8_stream_fast_path_and_carry_lossy_handling() {
+        let mut ring = ReplayRing::new(sz(80, 24));
+        // Borrowed valid UTF-8 returns Cow::Borrowed without allocation.
+        let borrowed = ring.decode_utf8_stream(&b"hello world"[..]);
+        assert!(matches!(borrowed, Cow::Borrowed("hello world")));
+
+        // Owned valid UTF-8 reuses the Vec buffer without copying.
+        let owned_bytes = b"owned utf-8 \xf0\x9f\x9a\x80".to_vec();
+        let ptr = owned_bytes.as_ptr();
+        let owned = ring.decode_utf8_stream(owned_bytes);
+        match owned {
+            Cow::Owned(s) => {
+                assert_eq!(s, "owned utf-8 🚀");
+                assert_eq!(s.as_ptr(), ptr);
+            }
+            Cow::Borrowed(_) => panic!("expected Cow::Owned"),
+        }
+
+        // Split 4-byte UTF-8 sequence across chunks plus invalid byte.
+        assert_eq!(ring.decode_utf8_stream(b"a\xffb\xf0\x9f".to_vec()), "a\u{FFFD}b");
+        assert_eq!(ring.decode_utf8_stream(b"\x9a\x80!".to_vec()), "🚀!");
+
+        // 4-byte UTF-8 sequence split across three chunks.
+        assert_eq!(ring.decode_utf8_stream(&b"\xf0"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"\x9f"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"\x9a\x80"[..]), "🚀");
+
+        // Carried incomplete sequence followed by an invalid continuation byte.
+        assert_eq!(ring.decode_utf8_stream(&b"\xf0\x9f"[..]), "");
+        assert_eq!(ring.decode_utf8_stream(&b"X"[..]), "\u{FFFD}X");
+
+        // Cow::Borrowed slice containing invalid and incomplete UTF-8.
+        let borrowed_lossy = ring.decode_utf8_stream(&b"hi\xff\xf0\x9f"[..]);
+        assert!(matches!(borrowed_lossy, Cow::Owned(ref s) if s == "hi\u{FFFD}"));
+        assert_eq!(ring.decode_utf8_stream(&b"\x9a\x80"[..]), "🚀");
+    }
+
+    #[test]
+    fn concealed_multibyte_output_does_not_retain_oversized_filter_capacity() {
+        let mut ring = ReplayRing::new(sz(80, 24));
+        // 4096 4-byte UTF-8 characters = 16 KiB raw input, filtered down to 4 KiB spaces.
+        let mut raw = Vec::with_capacity(16 * 1024 + 16);
+        raw.extend_from_slice(b"\x1b[8m");
+        for _ in 0..4096 {
+            raw.extend_from_slice("🚀".as_bytes());
+        }
+        raw.extend_from_slice(b"\x1b[28m");
+        ring.push_output_at(&raw, false, 1_000);
+
+        assert_eq!(ring.events.len(), 1);
+        let ReplayEvent::Output { data, .. } = &ring.events[0] else {
+            panic!("expected ReplayEvent::Output");
+        };
+        assert!(
+            data.len() < 4200,
+            "concealed emoji must collapse to spaces: len={}",
+            data.len()
+        );
+        assert!(
+            data.capacity() <= data.len().saturating_mul(2),
+            "retained event held oversized capacity {} for len {} (raw was {})",
+            data.capacity(),
+            data.len(),
+            raw.len()
+        );
     }
 }

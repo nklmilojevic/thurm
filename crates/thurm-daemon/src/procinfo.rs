@@ -514,12 +514,182 @@ mod tests {
         ]);
         assert_eq!(behind_proxy_in(400, &table), 400);
     }
+
+    #[test]
+    fn inner_foreground_skips_stdin_syscall_for_non_proxy_shell() {
+        struct CountingProcs {
+            inner: Table,
+            stdin_calls: std::cell::Cell<usize>,
+        }
+        impl Procs for CountingProcs {
+            fn name(&self, pid: u32) -> Option<String> {
+                self.inner.name(pid)
+            }
+            fn job(&self, pid: u32) -> Option<Job> {
+                self.inner.job(pid)
+            }
+            fn children(&self, pid: u32) -> Vec<u32> {
+                self.inner.children(pid)
+            }
+            fn stdin(&self, pid: u32) -> Option<u64> {
+                self.stdin_calls.set(self.stdin_calls.get() + 1);
+                self.inner.stdin(pid)
+            }
+            fn dev_tty(&self) -> Option<u64> {
+                self.inner.dev_tty()
+            }
+        }
+        let procs = CountingProcs {
+            inner: Table(vec![
+                (500, 1, "zsh", on(500, PANE, 500), Some(PANE)),
+                (501, 500, "vim", on(501, PANE, 501), Some(PANE)),
+            ]),
+            stdin_calls: std::cell::Cell::new(0),
+        };
+        assert_eq!(behind_proxy_in(500, &procs), 500);
+        assert_eq!(
+            procs.stdin_calls.get(),
+            0,
+            "non-proxy shells must not inspect stdin fd"
+        );
+    }
 }
 
 /// (pid, ppid, command line).
 pub type ProcRow = (u32, u32, String);
 
+fn is_disallowed_label_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escape terminal control characters and formatting/line-separator controls in process display
+/// labels while leaving printable ASCII and Unicode intact.
+pub fn sanitize_process_label(s: &str) -> String {
+    if !s.chars().any(is_disallowed_label_char) {
+        return s.to_owned();
+    }
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !is_disallowed_label_char(c) {
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) <= 0x7f => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+        }
+    }
+    out
+}
+
+/// Full command line (`argv` joined by spaces, with terminal control characters escaped) of
+/// `pid`, used on macOS to enrich matched rows from [`process_table`] without running
+/// `KERN_PROCARGS2` on every unrelated system process.
+#[cfg(target_os = "macos")]
+pub fn command_line(pid: u32) -> Option<String> {
+    let args = argv(pid)?;
+    if args.is_empty() {
+        return None;
+    }
+    Some(sanitize_process_label(&args.join(" ")))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn command_line(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Every process on macOS via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)` (one atomic kernel
+/// snapshot, no `/bin/ps` subprocess). Populates `(pid, ppid, comm)`; callers that display full
+/// command lines enrich only matched PIDs with [`command_line`].
+#[cfg(target_os = "macos")]
+pub fn process_table() -> Vec<ProcRow> {
+    const MAX_PROC_TABLE_BYTES: usize = 64 * 1024 * 1024;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut size: libc::size_t = 0;
+    unsafe {
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || size == 0
+        {
+            return Vec::new();
+        }
+    }
+    let entry_size = std::mem::size_of::<KinfoProc>();
+    let mut cap = size
+        .saturating_add(size / 4)
+        .saturating_add(entry_size * 64)
+        .min(MAX_PROC_TABLE_BYTES);
+    let mut buf: Vec<KinfoProc> = Vec::new();
+    let mut got_bytes = 0usize;
+    let mut ok = false;
+    for _ in 0..4 {
+        let cap_entries = (cap / entry_size).max(1);
+        buf.resize_with(cap_entries, || unsafe { std::mem::zeroed() });
+        let mut got = cap_entries * entry_size;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut got,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            got_bytes = got;
+            ok = true;
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM)
+            && cap < MAX_PROC_TABLE_BYTES
+        {
+            cap = cap.saturating_mul(2).min(MAX_PROC_TABLE_BYTES);
+            continue;
+        }
+        return Vec::new();
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let count = (got_bytes / entry_size).min(buf.len());
+    let mut out = Vec::with_capacity(count);
+    for kp in &buf[..count] {
+        if kp.p_pid <= 0 {
+            continue;
+        }
+        let comm_len = kp
+            .p_comm
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(kp.p_comm.len());
+        let comm = sanitize_process_label(&String::from_utf8_lossy(&kp.p_comm[..comm_len]));
+        out.push((kp.p_pid as u32, kp.e_ppid.max(0) as u32, comm));
+    }
+    out
+}
+
 /// Every process, from `ps`.
+#[cfg(not(target_os = "macos"))]
 pub fn process_table() -> Vec<ProcRow> {
     let Ok(out) = crate::pty::output_locked(
         std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,args="]),
@@ -542,16 +712,65 @@ pub fn process_table() -> Vec<ProcRow> {
         .collect()
 }
 
-/// `root` and all its descendants, parents before children.
-pub fn descendants(table: &[ProcRow], root: u32) -> Vec<ProcRow> {
-    let mut out: Vec<ProcRow> = table.iter().filter(|p| p.0 == root).cloned().collect();
-    let mut i = 0;
-    while i < out.len() {
-        let pid = out[i].0;
-        out.extend(table.iter().filter(|p| p.1 == pid && p.0 != pid).cloned());
-        i += 1;
+/// Adjacency index over a [`process_table`] snapshot so descendant queries across many pane
+/// roots run in `O(P_total + sum(D))` instead of `O(P_total * sum(D))`.
+pub struct ProcessTree<'a> {
+    table: &'a [ProcRow],
+    by_pid: std::collections::HashMap<u32, Vec<usize>>,
+    by_ppid: std::collections::HashMap<u32, Vec<usize>>,
+}
+
+impl<'a> ProcessTree<'a> {
+    pub fn new(table: &'a [ProcRow]) -> Self {
+        let mut by_pid: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::with_capacity(table.len());
+        let mut by_ppid: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::with_capacity(table.len());
+        for (idx, &(pid, ppid, _)) in table.iter().enumerate() {
+            by_pid.entry(pid).or_default().push(idx);
+            if pid != ppid {
+                by_ppid.entry(ppid).or_default().push(idx);
+            }
+        }
+        Self {
+            table,
+            by_pid,
+            by_ppid,
+        }
     }
-    out
+
+    /// `root` and all its descendants, parents before children.
+    pub fn descendants(&self, root: u32) -> Vec<ProcRow> {
+        let Some(roots) = self.by_pid.get(&root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &idx in roots {
+            if seen.insert(idx) {
+                out.push(self.table[idx].clone());
+            }
+        }
+        let mut i = 0;
+        while i < out.len() {
+            let pid = out[i].0;
+            if let Some(kids) = self.by_ppid.get(&pid) {
+                for &idx in kids {
+                    if seen.insert(idx) {
+                        out.push(self.table[idx].clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// `root` and all its descendants, parents before children.
+#[cfg(test)]
+pub fn descendants(table: &[ProcRow], root: u32) -> Vec<ProcRow> {
+    ProcessTree::new(table).descendants(root)
 }
 
 /// Listening TCP ports per pid (the Processes panel's view): what [`listeners`] finds, so the
@@ -786,9 +1005,407 @@ fn proc_net_address(hex: &str) -> Option<String> {
     }
 }
 
+/// Subset of macOS `<sys/proc_info.h>` `struct socket_fdinfo` (`sizeof` and field offsets
+/// verified against Darwin arm64 and x86_64 SDK headers), which `libc` does not expose.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SocketFdInfo {
+    _pad0: [u64; 22],
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    _pad1: [u32; 17],
+    soi_kind: i32,
+    _pad2: u32,
+    _insi_fport: i32,
+    insi_lport: i32,
+    _pad3: [u32; 4],
+    insi_vflag: u8,
+    _pad4: [u8; 23],
+    insi_laddr: [u8; 16],
+    _pad5: [u32; 4],
+    tcpsi_state: i32,
+    _pad6: [u32; 111],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<SocketFdInfo>() == 792);
+    assert!(std::mem::align_of::<SocketFdInfo>() == 8);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_type) == 176);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_protocol) == 180);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_family) == 184);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 256);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_lport) == 268);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_vflag) == 288);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_laddr) == 312);
+    assert!(std::mem::offset_of!(SocketFdInfo, tcpsi_state) == 344);
+};
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcFileportInfo {
+    proc_fileport: u32,
+    proc_fdtype: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<ProcFileportInfo>() == 8);
+    assert!(std::mem::offset_of!(ProcFileportInfo, proc_fileport) == 0);
+    assert!(std::mem::offset_of!(ProcFileportInfo, proc_fdtype) == 4);
+};
+
+#[cfg(target_os = "macos")]
+const PROC_PIDLISTFILEPORTS: libc::c_int = 14;
+#[cfg(target_os = "macos")]
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+#[cfg(target_os = "macos")]
+const PROC_PIDFILEPORTSOCKETINFO: libc::c_int = 3;
+#[cfg(target_os = "macos")]
+const PROX_FDTYPE_SOCKET: u32 = 2;
+#[cfg(target_os = "macos")]
+const SOCKINFO_TCP: i32 = 2;
+#[cfg(target_os = "macos")]
+const TSI_S_LISTEN: i32 = 1;
+#[cfg(target_os = "macos")]
+const INI_IPV4: u8 = 0x1;
+#[cfg(target_os = "macos")]
+const INI_IPV6: u8 = 0x2;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidfileportinfo(
+        pid: libc::c_int,
+        fileport: u32,
+        flavor: libc::c_int,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn listener_from_socket_fdinfo(si: &SocketFdInfo) -> Option<Listener> {
+    if si.soi_kind != SOCKINFO_TCP || si.tcpsi_state != TSI_S_LISTEN {
+        return None;
+    }
+    let port = u16::from_be(si.insi_lport as u16);
+    if port == 0 {
+        return None;
+    }
+    let v4 = || {
+        std::net::Ipv4Addr::from([
+            si.insi_laddr[12],
+            si.insi_laddr[13],
+            si.insi_laddr[14],
+            si.insi_laddr[15],
+        ])
+        .to_string()
+    };
+    let address = match si.soi_family {
+        libc::AF_INET if (si.insi_vflag & INI_IPV4) != 0 => v4(),
+        libc::AF_INET6 if (si.insi_vflag & INI_IPV6) != 0 => {
+            let v6 = std::net::Ipv6Addr::from(si.insi_laddr);
+            match v6.to_ipv4_mapped() {
+                Some(mapped) => mapped.to_string(),
+                None => v6.to_string(),
+            }
+        }
+        libc::AF_INET6 if (si.insi_vflag & INI_IPV4) != 0 => v4(),
+        _ => return None,
+    };
+    Some(Listener { port, address })
+}
+
+#[cfg(target_os = "macos")]
+const MAX_FDS_PER_PID: usize = 262_144;
+
+#[cfg(target_os = "macos")]
+struct FdListResult {
+    count: usize,
+    unread: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_pid_items_with<T: Copy>(
+    needed_bytes: usize,
+    max_items: usize,
+    items: &mut Vec<T>,
+    mut read_once: impl FnMut(&mut [T]) -> (i32, Option<i32>),
+) -> FdListResult {
+    let item_size = std::mem::size_of::<T>();
+    let mut cap = (needed_bytes / item_size)
+        .saturating_add(16)
+        .min(max_items)
+        .max(1);
+    for attempt in 0..3 {
+        items.resize(cap, unsafe { std::mem::zeroed() });
+        let buf_bytes = cap.saturating_mul(item_size).min(i32::MAX as usize);
+        let (got, errno) = read_once(&mut items[..cap]);
+        if got <= 0 {
+            let benign = matches!(errno, Some(libc::ESRCH))
+                || (got == 0 && matches!(errno, Some(0) | None));
+            return FdListResult {
+                count: 0,
+                unread: !benign,
+            };
+        }
+        let truncated = (got as usize) >= buf_bytes;
+        if truncated && attempt + 1 < 3 && cap < max_items {
+            cap = cap.saturating_mul(2).min(max_items);
+            continue;
+        }
+        let count = ((got as usize) / item_size).min(cap);
+        return FdListResult {
+            count,
+            unread: truncated,
+        };
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+#[cfg(target_os = "macos")]
+trait MacosSocketSource {
+    fn probe_fds_needed(&mut self, pid: u32) -> (i32, Option<i32>);
+    fn list_fds(&mut self, pid: u32, buf: &mut [libc::proc_fdinfo]) -> (i32, Option<i32>);
+    fn read_fd_socket(&mut self, pid: u32, fd: i32, si: &mut SocketFdInfo) -> (i32, Option<i32>);
+    fn probe_fileports_needed(&mut self, pid: u32) -> (i32, Option<i32>);
+    fn list_fileports(&mut self, pid: u32, buf: &mut [ProcFileportInfo]) -> (i32, Option<i32>);
+    fn read_fileport_socket(
+        &mut self,
+        pid: u32,
+        fileport: u32,
+        si: &mut SocketFdInfo,
+    ) -> (i32, Option<i32>);
+}
+
+#[cfg(target_os = "macos")]
+fn listeners_macos_with(
+    pids: &[u32],
+    max_fds: usize,
+    src: &mut impl MacosSocketSource,
+) -> Listening {
+    let mut out = Listening::default();
+    if pids.is_empty() {
+        return out;
+    }
+    let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+    let mut seen_pids = std::collections::HashSet::with_capacity(pids.len());
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut fileports: Vec<ProcFileportInfo> = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid > i32::MAX as u32 || !seen_pids.insert(pid) {
+            continue;
+        }
+        let (needed_fds, fd_errno) = src.probe_fds_needed(pid);
+        if needed_fds > 0 {
+            let res = fetch_pid_items_with(needed_fds as usize, max_fds, &mut fds, |buf| {
+                src.list_fds(pid, buf)
+            });
+            if res.unread {
+                out.unread.insert(pid);
+            }
+            for fd in &fds[..res.count] {
+                if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+                let (sz, errno) = src.read_fd_socket(pid, fd.proc_fd, &mut si);
+                if sz != sockinfo_size {
+                    let benign = sz <= 0
+                        && matches!(
+                            errno,
+                            Some(libc::EBADF | libc::ENOTSOCK | libc::ESRCH | libc::ENOENT)
+                        );
+                    if !benign {
+                        out.unread.insert(pid);
+                    }
+                    continue;
+                }
+                if let Some(l) = listener_from_socket_fdinfo(&si) {
+                    let list = out.by_pid.entry(pid).or_default();
+                    if !list.contains(&l) {
+                        list.push(l);
+                    }
+                }
+            }
+        } else if matches!(fd_errno, Some(libc::ESRCH)) {
+            continue;
+        } else if !(needed_fds == 0 && matches!(fd_errno, Some(0) | None)) {
+            out.unread.insert(pid);
+        }
+
+        // Listening sockets can also be held exclusively through Mach fileports (with no open fd).
+        let (needed_fps, fp_errno) = src.probe_fileports_needed(pid);
+        if needed_fps > 0 {
+            let res =
+                fetch_pid_items_with(needed_fps as usize, max_fds, &mut fileports, |buf| {
+                    src.list_fileports(pid, buf)
+                });
+            if res.unread {
+                out.unread.insert(pid);
+            }
+            for fp in &fileports[..res.count] {
+                if fp.proc_fdtype != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+                let (sz, errno) = src.read_fileport_socket(pid, fp.proc_fileport, &mut si);
+                if sz != sockinfo_size {
+                    let benign = sz <= 0
+                        && matches!(
+                            errno,
+                            Some(
+                                libc::EBADF
+                                    | libc::ENOTSOCK
+                                    | libc::ESRCH
+                                    | libc::ENOENT
+                                    | libc::EINVAL
+                            )
+                        );
+                    if !benign {
+                        out.unread.insert(pid);
+                    }
+                    continue;
+                }
+                if let Some(l) = listener_from_socket_fdinfo(&si) {
+                    let list = out.by_pid.entry(pid).or_default();
+                    if !list.contains(&l) {
+                        list.push(l);
+                    }
+                }
+            }
+        } else {
+            let benign = matches!(fp_errno, Some(libc::ESRCH))
+                || (needed_fps == 0 && matches!(fp_errno, Some(0) | None));
+            if !benign {
+                out.unread.insert(pid);
+            }
+        }
+    }
+    out
+}
+
+/// The TCP sockets each of `pids` listens on, with their addresses, directly via macOS `libproc`
+/// (`PROC_PIDLISTFDS`/`PROC_PIDFDSOCKETINFO` and `PROC_PIDLISTFILEPORTS`/
+/// `PROC_PIDFILEPORTSOCKETINFO`, no `/usr/sbin/lsof` subprocess).
+#[cfg(target_os = "macos")]
+pub fn listeners(pids: &[u32]) -> Option<Listening> {
+    struct LiveMacosSockets;
+    impl MacosSocketSource for LiveMacosSockets {
+        fn probe_fds_needed(&mut self, pid: u32) -> (i32, Option<i32>) {
+            let needed = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (needed, std::io::Error::last_os_error().raw_os_error())
+        }
+
+        fn list_fds(&mut self, pid: u32, buf: &mut [libc::proc_fdinfo]) -> (i32, Option<i32>) {
+            let buf_bytes = std::mem::size_of_val(buf).min(i32::MAX as usize) as i32;
+            let got = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                )
+            };
+            (got, std::io::Error::last_os_error().raw_os_error())
+        }
+
+        fn read_fd_socket(
+            &mut self,
+            pid: u32,
+            fd: i32,
+            si: &mut SocketFdInfo,
+        ) -> (i32, Option<i32>) {
+            let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+            let sz = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidfdinfo(
+                    pid as i32,
+                    fd,
+                    PROC_PIDFDSOCKETINFO,
+                    (si as *mut SocketFdInfo).cast(),
+                    sockinfo_size,
+                )
+            };
+            (sz, std::io::Error::last_os_error().raw_os_error())
+        }
+
+        fn probe_fileports_needed(&mut self, pid: u32) -> (i32, Option<i32>) {
+            let needed = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    PROC_PIDLISTFILEPORTS,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (needed, std::io::Error::last_os_error().raw_os_error())
+        }
+
+        fn list_fileports(
+            &mut self,
+            pid: u32,
+            buf: &mut [ProcFileportInfo],
+        ) -> (i32, Option<i32>) {
+            let buf_bytes = std::mem::size_of_val(buf).min(i32::MAX as usize) as i32;
+            let got = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    PROC_PIDLISTFILEPORTS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                )
+            };
+            (got, std::io::Error::last_os_error().raw_os_error())
+        }
+
+        fn read_fileport_socket(
+            &mut self,
+            pid: u32,
+            fileport: u32,
+            si: &mut SocketFdInfo,
+        ) -> (i32, Option<i32>) {
+            let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+            let sz = unsafe {
+                *libc::__error() = 0;
+                proc_pidfileportinfo(
+                    pid as i32,
+                    fileport,
+                    PROC_PIDFILEPORTSOCKETINFO,
+                    (si as *mut SocketFdInfo).cast(),
+                    sockinfo_size,
+                )
+            };
+            (sz, std::io::Error::last_os_error().raw_os_error())
+        }
+    }
+    Some(listeners_macos_with(
+        pids,
+        MAX_FDS_PER_PID,
+        &mut LiveMacosSockets,
+    ))
+}
+
 /// The TCP sockets each of `pids` listens on, with their addresses (one `lsof` call); `None`
 /// when `lsof` could not run.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn listeners(pids: &[u32]) -> Option<Listening> {
     let mut out = Listening::default();
     if pids.is_empty() {
@@ -824,7 +1441,10 @@ pub fn listeners(pids: &[u32]) -> Option<Listening> {
 }
 
 /// Whether this process may list `pid`'s descriptors.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    not(any(target_os = "linux", target_os = "macos")),
+    all(target_os = "macos", test)
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdAccess {
     Readable,
@@ -833,7 +1453,7 @@ pub enum FdAccess {
     Denied,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub fn fds_access(pid: u32) -> FdAccess {
     // With no buffer, the size the descriptor list needs: what fails `lsof` fails here too.
     let n = unsafe {
@@ -863,7 +1483,7 @@ pub fn fds_access(_pid: u32) -> FdAccess {
 }
 
 /// `lsof -Fpn` output: `p<pid>` lines, each followed by `n<address>:<port>` lines.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 fn parse_lsof_listeners(text: &str) -> std::collections::HashMap<u32, Vec<Listener>> {
     let mut map: std::collections::HashMap<u32, Vec<Listener>> = Default::default();
     let mut current = 0u32;
@@ -1315,8 +1935,10 @@ mod proc_tests {
     fn listeners_with_their_addresses() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let v6_listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_port = v6_listener.as_ref().map(|l| l.local_addr().unwrap().port());
         let me = std::process::id();
-        let found = listeners(&[me]).expect("a look");
+        let found = listeners(&[me, me]).expect("a look");
         let mine = found.by_pid.get(&me).cloned().unwrap_or_default();
         assert!(
             mine.contains(&Listener {
@@ -1325,7 +1947,57 @@ mod proc_tests {
             }),
             "{mine:?}"
         );
+        if let Some(p6) = v6_port {
+            assert!(
+                mine.contains(&Listener {
+                    port: p6,
+                    address: "::1".into()
+                }),
+                "{mine:?}"
+            );
+        }
         assert!(found.unread.is_empty(), "{:?}", found.unread);
+    }
+
+    #[test]
+    fn process_tree_descendants_preserves_bfs_order_and_guards_cycles() {
+        let table: Vec<ProcRow> = vec![
+            (10, 1, "sh".into()),
+            (11, 10, "node".into()),
+            (12, 10, "python".into()),
+            (13, 11, "worker".into()),
+            (20, 1, "other".into()),
+            // Synthetic cycle that must not loop forever.
+            (30, 31, "cycle-a".into()),
+            (31, 30, "cycle-b".into()),
+        ];
+        let tree = ProcessTree::new(&table);
+        let d10: Vec<u32> = tree.descendants(10).into_iter().map(|r| r.0).collect();
+        assert_eq!(d10, vec![10, 11, 12, 13]);
+        assert!(tree.descendants(999).is_empty());
+
+        let cyc: Vec<u32> = tree.descendants(30).into_iter().map(|r| r.0).collect();
+        assert_eq!(cyc, vec![30, 31]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identity_matches_own_process_and_rejects_invalid_pids() {
+        let me = std::process::id();
+        let id = process_identity(me).expect("own process identity");
+        assert_eq!(process_identity(me), Some(id));
+        assert_eq!(id.birth, process_birth(me).unwrap());
+        assert!(process_identity(0).is_none());
+        assert!(process_identity(u32::MAX).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn process_identity_returns_none_without_exec_generation() {
+        let me = std::process::id();
+        assert!(process_identity(me).is_none());
+        assert!(process_identity(0).is_none());
+        assert!(process_identity(u32::MAX).is_none());
     }
 
     #[test]
@@ -1589,6 +2261,647 @@ mod proc_tests {
         assert!(found.by_pid[&me].iter().any(|l| l.port == port));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn listener_from_socket_fdinfo_handles_families_flags_and_states() {
+        let make_si = |family: i32, kind: i32, state: i32, port: u16, vflag: u8, addr: [u8; 16]| {
+            let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+            si.soi_family = family;
+            si.soi_kind = kind;
+            si.tcpsi_state = state;
+            si.insi_lport = u16::to_be(port) as i32;
+            si.insi_vflag = vflag;
+            si.insi_laddr = addr;
+            si
+        };
+        let v4_bytes = |a: [u8; 4]| {
+            let mut b = [0u8; 16];
+            b[12..16].copy_from_slice(&a);
+            b
+        };
+
+        // IPv4 wildcard 0.0.0.0.
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            8080,
+            INI_IPV4,
+            v4_bytes([0, 0, 0, 0]),
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 8080,
+                address: "0.0.0.0".into(),
+            })
+        );
+
+        // Dual-stack [::] with both INI_IPV6 | INI_IPV4 set.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            3000,
+            INI_IPV6 | INI_IPV4,
+            [0u8; 16],
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 3000,
+                address: "::".into(),
+            })
+        );
+
+        // IPv4-mapped ::ffff:127.0.0.1 with AF_INET6 + INI_IPV6.
+        let mapped = std::net::Ipv4Addr::new(127, 0, 0, 1)
+            .to_ipv6_mapped()
+            .octets();
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            5173,
+            INI_IPV6,
+            mapped,
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 5173,
+                address: "127.0.0.1".into(),
+            })
+        );
+
+        // IPv4-mapped ::ffff:127.0.0.1 on AF_INET6 socket with only INI_IPV4 flag.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            5174,
+            INI_IPV4,
+            mapped,
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 5174,
+                address: "127.0.0.1".into(),
+            })
+        );
+
+        // Non-LISTEN (TSI_S_ESTABLISHED = 4).
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            4,
+            8080,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Non-TCP socket (SOCKINFO_IN = 1).
+        let si = make_si(
+            libc::AF_INET,
+            1,
+            TSI_S_LISTEN,
+            8080,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Port 0.
+        let si = make_si(
+            libc::AF_INET,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            0,
+            INI_IPV4,
+            v4_bytes([127, 0, 0, 1]),
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+
+        // Missing vflag.
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            8080,
+            0,
+            [0u8; 16],
+        );
+        assert_eq!(listener_from_socket_fdinfo(&si), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_listeners_marks_unread_on_truncation_cap_and_non_benign_fdinfo_errors() {
+        let fdinfo_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let fpinfo_size = std::mem::size_of::<ProcFileportInfo>();
+        let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+        let sock_fd = |fd: i32| libc::proc_fdinfo {
+            proc_fd: fd,
+            proc_fdtype: PROX_FDTYPE_SOCKET,
+        };
+        let sock_fp = |fp: u32| ProcFileportInfo {
+            proc_fileport: fp,
+            proc_fdtype: PROX_FDTYPE_SOCKET,
+        };
+        let fill_listener = |si: &mut SocketFdInfo, port: u16| {
+            si.soi_family = libc::AF_INET;
+            si.soi_kind = SOCKINFO_TCP;
+            si.tcpsi_state = TSI_S_LISTEN;
+            si.insi_lport = u16::to_be(port) as i32;
+            si.insi_vflag = INI_IPV4;
+            si.insi_laddr[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        };
+
+        struct MockSockets<F1, F2, F3, F4, F5, F6> {
+            probe_fds: F1,
+            list_fds: F2,
+            read_fd: F3,
+            probe_fps: F4,
+            list_fps: F5,
+            read_fp: F6,
+        }
+        impl<F1, F2, F3, F4, F5, F6> MacosSocketSource for MockSockets<F1, F2, F3, F4, F5, F6>
+        where
+            F1: FnMut(u32) -> (i32, Option<i32>),
+            F2: FnMut(u32, &mut [libc::proc_fdinfo]) -> (i32, Option<i32>),
+            F3: FnMut(u32, i32, &mut SocketFdInfo) -> (i32, Option<i32>),
+            F4: FnMut(u32) -> (i32, Option<i32>),
+            F5: FnMut(u32, &mut [ProcFileportInfo]) -> (i32, Option<i32>),
+            F6: FnMut(u32, u32, &mut SocketFdInfo) -> (i32, Option<i32>),
+        {
+            fn probe_fds_needed(&mut self, pid: u32) -> (i32, Option<i32>) {
+                (self.probe_fds)(pid)
+            }
+            fn list_fds(&mut self, pid: u32, buf: &mut [libc::proc_fdinfo]) -> (i32, Option<i32>) {
+                (self.list_fds)(pid, buf)
+            }
+            fn read_fd_socket(
+                &mut self,
+                pid: u32,
+                fd: i32,
+                si: &mut SocketFdInfo,
+            ) -> (i32, Option<i32>) {
+                (self.read_fd)(pid, fd, si)
+            }
+            fn probe_fileports_needed(&mut self, pid: u32) -> (i32, Option<i32>) {
+                (self.probe_fps)(pid)
+            }
+            fn list_fileports(
+                &mut self,
+                pid: u32,
+                buf: &mut [ProcFileportInfo],
+            ) -> (i32, Option<i32>) {
+                (self.list_fps)(pid, buf)
+            }
+            fn read_fileport_socket(
+                &mut self,
+                pid: u32,
+                fileport: u32,
+                si: &mut SocketFdInfo,
+            ) -> (i32, Option<i32>) {
+                (self.read_fp)(pid, fileport, si)
+            }
+        }
+        fn make_mock<F1, F2, F3, F4, F5, F6>(
+            probe_fds: F1,
+            list_fds: F2,
+            read_fd: F3,
+            probe_fps: F4,
+            list_fps: F5,
+            read_fp: F6,
+        ) -> MockSockets<F1, F2, F3, F4, F5, F6>
+        where
+            F1: FnMut(u32) -> (i32, Option<i32>),
+            F2: FnMut(u32, &mut [libc::proc_fdinfo]) -> (i32, Option<i32>),
+            F3: FnMut(u32, i32, &mut SocketFdInfo) -> (i32, Option<i32>),
+            F4: FnMut(u32) -> (i32, Option<i32>),
+            F5: FnMut(u32, &mut [ProcFileportInfo]) -> (i32, Option<i32>),
+            F6: FnMut(u32, u32, &mut SocketFdInfo) -> (i32, Option<i32>),
+        {
+            MockSockets {
+                probe_fds,
+                list_fds,
+                read_fd,
+                probe_fps,
+                list_fps,
+                read_fp,
+            }
+        }
+
+        // 1. Retry succeeds on second attempt after truncation: complete, not unread.
+        let mut caps = Vec::new();
+        let mut fds = Vec::new();
+        let res = fetch_pid_items_with(fdinfo_size, 100, &mut fds, |buf| {
+            caps.push(buf.len());
+            if caps.len() == 1 {
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            } else {
+                buf[0] = sock_fd(3);
+                (fdinfo_size as i32, Some(0))
+            }
+        });
+        assert_eq!(caps, vec![17, 34]);
+        assert!(!res.unread);
+        assert_eq!(res.count, 1);
+
+        // 2. Cap truncation (cap == max_fds still full): marks unread AND still scans partial fds.
+        let mut cap_attempts = 0usize;
+        let mut src = make_mock(
+            |_| ((4 * fdinfo_size) as i32, Some(0)),
+            |_, buf| {
+                cap_attempts += 1;
+                assert_eq!(buf.len(), 4);
+                buf[0] = sock_fd(7);
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            },
+            |_, fd, si| {
+                if fd == 7 {
+                    fill_listener(si, 8001);
+                    (sockinfo_size, Some(0))
+                } else {
+                    (0, Some(libc::EBADF))
+                }
+            },
+            |_| (0, Some(0)),
+            |_, _| (0, Some(0)),
+            |_, _, _| (0, Some(0)),
+        );
+        let found = listeners_macos_with(&[10], 4, &mut src);
+        assert_eq!(cap_attempts, 1);
+        assert!(found.unread.contains(&10));
+        assert_eq!(
+            found.by_pid.get(&10),
+            Some(&vec![Listener {
+                port: 8001,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 3. Retry exhaustion (all 3 attempts fill buffer while cap < max_fds): marks unread AND
+        //    still scans partial fds from the final attempt.
+        let mut exhausted_caps = Vec::new();
+        let mut src = make_mock(
+            |_| (fdinfo_size as i32, Some(0)),
+            |_, buf| {
+                exhausted_caps.push(buf.len());
+                buf[0] = sock_fd(9);
+                (std::mem::size_of_val(buf) as i32, Some(0))
+            },
+            |_, fd, si| {
+                if fd == 9 {
+                    fill_listener(si, 8002);
+                    (sockinfo_size, Some(0))
+                } else {
+                    (0, Some(libc::ENOTSOCK))
+                }
+            },
+            |_| (0, Some(0)),
+            |_, _| (0, Some(0)),
+            |_, _, _| (0, Some(0)),
+        );
+        let found = listeners_macos_with(&[20], 200, &mut src);
+        assert_eq!(exhausted_caps, vec![17, 34, 68]);
+        assert!(found.unread.contains(&20));
+        assert_eq!(
+            found.by_pid.get(&20),
+            Some(&vec![Listener {
+                port: 8002,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 4. Benign proc_pidfdinfo errors (EBADF, ENOTSOCK, ESRCH, ENOENT) do not mark unread.
+        let mut src = make_mock(
+            |_| ((5 * fdinfo_size) as i32, Some(0)),
+            |_, buf| {
+                for (i, fd_num) in [10, 11, 12, 13, 14].into_iter().enumerate() {
+                    buf[i] = sock_fd(fd_num);
+                }
+                ((5 * fdinfo_size) as i32, Some(0))
+            },
+            |_, fd, si| match fd {
+                10 => (0, Some(libc::EBADF)),
+                11 => (0, Some(libc::ENOTSOCK)),
+                12 => (0, Some(libc::ESRCH)),
+                13 => (0, Some(libc::ENOENT)),
+                14 => {
+                    fill_listener(si, 8003);
+                    (sockinfo_size, Some(0))
+                }
+                _ => unreachable!(),
+            },
+            |_| (0, Some(0)),
+            |_, _| (0, Some(0)),
+            |_, _, _| (0, Some(0)),
+        );
+        let found = listeners_macos_with(&[30], 64, &mut src);
+        assert!(!found.unread.contains(&30));
+        assert_eq!(
+            found.by_pid.get(&30),
+            Some(&vec![Listener {
+                port: 8003,
+                address: "127.0.0.1".into(),
+            }])
+        );
+
+        // 5. Non-benign proc_pidfdinfo errors (EPERM, ENOMEM, unexpected short read, zero with no
+        //    errno) fail closed into unread while still keeping listeners from other readable FDs.
+        for (pid, err_resp) in [
+            (41, (0, Some(libc::EPERM))),
+            (42, (0, Some(libc::ENOMEM))),
+            (43, (sockinfo_size / 2, Some(0))),
+            (44, (0, Some(0))),
+        ] {
+            let mut src = make_mock(
+                |_| ((2 * fdinfo_size) as i32, Some(0)),
+                |_, buf| {
+                    buf[0] = sock_fd(20);
+                    buf[1] = sock_fd(21);
+                    ((2 * fdinfo_size) as i32, Some(0))
+                },
+                |_, fd, si| {
+                    if fd == 20 {
+                        err_resp
+                    } else {
+                        fill_listener(si, 8010);
+                        (sockinfo_size, Some(0))
+                    }
+                },
+                |_| (0, Some(0)),
+                |_, _| (0, Some(0)),
+                |_, _, _| (0, Some(0)),
+            );
+            let found = listeners_macos_with(&[pid], 64, &mut src);
+            assert!(
+                found.unread.contains(&pid),
+                "pid {pid} with response {err_resp:?} must be marked unread"
+            );
+            assert_eq!(
+                found.by_pid.get(&pid),
+                Some(&vec![Listener {
+                    port: 8010,
+                    address: "127.0.0.1".into(),
+                }])
+            );
+        }
+
+        // 6. Fileports: discovers fileport-only sockets even when process has zero open fds,
+        //    deduplicates against fd listeners, tolerates benign EINVAL close race, and marks
+        //    unread on non-benign fileport probe/read errors or truncation.
+        let mut src = make_mock(
+            |_| (fdinfo_size as i32, Some(0)),
+            |_, buf| {
+                buf[0] = sock_fd(5);
+                (fdinfo_size as i32, Some(0))
+            },
+            |_, _, si| {
+                fill_listener(si, 8020);
+                (sockinfo_size, Some(0))
+            },
+            |_| ((3 * fpinfo_size) as i32, Some(0)),
+            |_, buf| {
+                buf[0] = sock_fp(100);
+                buf[1] = sock_fp(101);
+                buf[2] = sock_fp(102);
+                ((3 * fpinfo_size) as i32, Some(0))
+            },
+            |_, fp, si| match fp {
+                100 => {
+                    // Duplicate of fd listener: must deduplicate.
+                    fill_listener(si, 8020);
+                    (sockinfo_size, Some(0))
+                }
+                101 => {
+                    // Distinct fileport-only listener.
+                    fill_listener(si, 8021);
+                    (sockinfo_size, Some(0))
+                }
+                102 => (0, Some(libc::EINVAL)), // benign concurrent deallocation
+                _ => unreachable!(),
+            },
+        );
+        let found = listeners_macos_with(&[50], 64, &mut src);
+        assert!(!found.unread.contains(&50));
+        assert_eq!(
+            found.by_pid.get(&50),
+            Some(&vec![
+                Listener {
+                    port: 8020,
+                    address: "127.0.0.1".into(),
+                },
+                Listener {
+                    port: 8021,
+                    address: "127.0.0.1".into(),
+                },
+            ])
+        );
+
+        let mut src = make_mock(
+            |_| (0, Some(0)),
+            |_, _| (0, Some(0)),
+            |_, _, _| (0, Some(0)),
+            |_| (fpinfo_size as i32, Some(0)),
+            |_, buf| {
+                buf[0] = sock_fp(200);
+                (fpinfo_size as i32, Some(0))
+            },
+            |_, _, _| (0, Some(libc::EPERM)),
+        );
+        let found = listeners_macos_with(&[51], 64, &mut src);
+        assert!(
+            found.unread.contains(&51),
+            "non-benign fileport read failure must mark pid unread"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_listener_held_only_through_fileport_is_discovered() {
+        use std::os::fd::AsRawFd;
+
+        unsafe extern "C" {
+            fn fileport_makeport(fd: libc::c_int, portout: *mut u32) -> libc::c_int;
+            fn mach_task_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
+        }
+
+        struct FileportGuard(u32);
+        impl Drop for FileportGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    unsafe {
+                        mach_port_deallocate(mach_task_self(), self.0);
+                    }
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut fp: u32 = 0;
+        let rc = unsafe { fileport_makeport(listener.as_raw_fd(), &mut fp) };
+        assert_eq!(rc, 0, "fileport_makeport failed");
+        let _guard = FileportGuard(fp);
+        // Close the file descriptor so ONLY the Mach fileport retains the listening socket.
+        drop(listener);
+
+        let me = std::process::id();
+        let found = listeners(&[me]).expect("macos listeners");
+        assert!(found.unread.is_empty(), "{:?}", found.unread);
+        let mine = found.by_pid.get(&me).cloned().unwrap_or_default();
+        assert!(
+            mine.contains(&Listener {
+                port,
+                address: "127.0.0.1".into(),
+            }),
+            "fileport-only listener on port {port} missing from {mine:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_process_label_escapes_controls_and_preserves_unicode() {
+        assert_eq!(
+            sanitize_process_label("node /tmp/café/app.js --title 🚀日本語"),
+            "node /tmp/café/app.js --title 🚀日本語"
+        );
+        assert_eq!(
+            sanitize_process_label("cmd \x1b[31mred\x1b[0m\nline2\r\t\x07\x7f"),
+            "cmd \\x1b[31mred\\x1b[0m\\nline2\\r\\t\\x07\\x7f"
+        );
+        assert_eq!(
+            sanitize_process_label("c1\u{009b}31m bidi\u{202e}abc\u{2028}sep"),
+            "c1\\u{009b}31m bidi\\u{202e}abc\\u{2028}sep"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_command_line_escapes_control_characters_while_argv_stays_raw() {
+        struct ReapGuard(std::process::Child);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let payload = "café\x1b[31m\nnext";
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo ready; sleep 10", "sh", payload])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = ReapGuard(crate::pty::spawn_locked(&mut cmd).unwrap());
+        let mut line = String::new();
+        use std::io::BufRead;
+        std::io::BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid = child.0.id();
+
+        let raw_args = argv(pid).expect("child argv");
+        assert!(
+            raw_args.iter().any(|a| a == payload),
+            "underlying argv API must stay unmodified: {raw_args:?}"
+        );
+        let display = command_line(pid).expect("child command_line");
+        assert!(
+            display.contains("café\\x1b[31m\\nnext"),
+            "command_line must escape controls while preserving Unicode: {display:?}"
+        );
+        assert!(!display.chars().any(char::is_control), "{display:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_table_reports_live_child_ppid_and_tree_descendant() {
+        struct ReapGuard(std::process::Child);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo ready; sleep 10"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = ReapGuard(crate::pty::spawn_locked(&mut cmd).unwrap());
+        let mut line = String::new();
+        use std::io::BufRead;
+        std::io::BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+
+        let me = std::process::id();
+        let child_pid = child.0.id();
+        let table = process_table();
+        let row = table
+            .iter()
+            .find(|r| r.0 == child_pid)
+            .expect("live child must appear in process_table");
+        assert_eq!(row.1, me, "KinfoProc e_ppid must match parent PID");
+
+        let tree = ProcessTree::new(&table);
+        let desc = tree.descendants(me);
+        assert!(
+            desc.iter().any(|r| r.0 == child_pid),
+            "ProcessTree must find live child {child_pid} under parent {me}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_identity_changes_exec_gen_across_same_name_exec() {
+        struct ReapGuard(std::process::Child);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo BEFORE; read _; exec /bin/sh -c 'echo AFTER; sleep 10' sh arg2",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        let mut child = ReapGuard(crate::pty::spawn_locked(&mut cmd).unwrap());
+        let pid = child.0.id();
+        let mut reader = std::io::BufReader::new(child.0.stdout.take().unwrap());
+        let mut stdin = child.0.stdin.take().unwrap();
+        let mut line = String::new();
+        use std::io::{BufRead, Write};
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "BEFORE");
+
+        let before = process_identity(pid).expect("identity before exec");
+
+        stdin.write_all(b"go\n").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "AFTER");
+
+        let after = process_identity(pid).expect("identity after same-name exec");
+        assert_eq!(before.comm, after.comm);
+        assert_ne!(
+            before.exec_gen, after.exec_gen,
+            "same-name exec must advance exec_gen"
+        );
+        assert_ne!(before, after);
+    }
+
     #[test]
     fn listener_addresses_from_lsof() {
         let out = "p100\nf3\ntIPv4\nn127.0.0.1:5173\nf4\ntIPv6\nn[::1]:5173\n\
@@ -1784,24 +3097,131 @@ pub fn process_uids(pid: u32) -> Option<(u32, u32)> {
     status_uids(&std::fs::read(format!("/proc/{pid}/status")).ok()?)
 }
 
+/// Lightweight exec-sensitive process identity used to cache [`process_info`] across monitor
+/// ticks without missing PID reuse or same-name `exec()` transitions.
+///
+/// Only platforms whose kernel exposes a per-exec generation counter (macOS
+/// `PROC_PIDT_BSDINFOWITHUNIQID.p_idversion`) return `Some` from [`process_identity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub birth: u64,
+    pub comm: [u8; 32],
+    /// Monotonic per-exec generation from the OS (macOS `p_idversion`).
+    pub exec_gen: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcUniqIdentifierInfo {
+    p_uuid: [u8; 16],
+    p_uniqueid: u64,
+    p_puniqueid: u64,
+    p_idversion: i32,
+    p_reserve2: u32,
+    p_reserve3: u64,
+    p_reserve4: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcBsdInfoWithUniqId {
+    pbsd: libc::proc_bsdinfo,
+    p_uniqidentifier: ProcUniqIdentifierInfo,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<ProcUniqIdentifierInfo>() == 56);
+    assert!(std::mem::offset_of!(ProcUniqIdentifierInfo, p_idversion) == 32);
+    assert!(std::mem::size_of::<ProcBsdInfoWithUniqId>() == 192);
+    assert!(std::mem::offset_of!(ProcBsdInfoWithUniqId, pbsd) == 0);
+    assert!(std::mem::offset_of!(ProcBsdInfoWithUniqId, p_uniqidentifier) == 136);
+};
+
+#[cfg(target_os = "macos")]
+const PROC_PIDT_BSDINFOWITHUNIQID: libc::c_int = 18;
+
+#[cfg(target_os = "macos")]
+pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut full: ProcBsdInfoWithUniqId = unsafe { std::mem::zeroed() };
+    let full_size = std::mem::size_of_val(&full) as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            PROC_PIDT_BSDINFOWITHUNIQID,
+            0,
+            (&mut full as *mut ProcBsdInfoWithUniqId).cast(),
+            full_size,
+        )
+    };
+    if n != full_size {
+        return None;
+    }
+    let info = full.pbsd;
+    if info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let birth = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    let mut comm = [0u8; 32];
+    let src: &[libc::c_char] = if info.pbi_name[0] != 0 {
+        &info.pbi_name
+    } else {
+        &info.pbi_comm
+    };
+    for (dst, &c) in comm.iter_mut().zip(src.iter()) {
+        if c == 0 {
+            break;
+        }
+        *dst = c as u8;
+    }
+    Some(ProcessIdentity {
+        birth,
+        comm,
+        exec_gen: full.p_uniqidentifier.p_idversion as u32,
+    })
+}
+
+/// Non-macOS platforms (including Linux, where `/proc/<pid>/stat` keeps PID, birth time, and
+/// `comm` unchanged across same-name `execve`) return `None` so callers read fresh `argv` from
+/// procfs instead of reusing cached arguments across an `exec`.
+#[cfg(not(target_os = "macos"))]
+pub fn process_identity(_pid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
 /// Subset of macOS `<sys/sysctl.h>` `struct kinfo_proc` (`sizeof` and field offsets verified
 /// for 64-bit Darwin on both arm64 and x86_64), which `libc` does not expose.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct KinfoProc {
-    _pad0: [u64; 49],
+    _pad0: [u64; 5],
+    p_pid: libc::pid_t,
+    _pad1: [u8; 199],
+    p_comm: [u8; 17],
+    _pad2: [u8; 132],
     p_ruid: libc::uid_t,
-    _pad1: [u32; 6],
+    _pad3: [u32; 6],
     cr_uid: libc::uid_t,
-    _pad2: [u32; 56],
+    _pad4: [u32; 34],
+    e_ppid: libc::pid_t,
+    _pad5: [u32; 21],
 }
 
 #[cfg(target_os = "macos")]
 const _: () = {
     assert!(std::mem::size_of::<KinfoProc>() == 648);
     assert!(std::mem::align_of::<KinfoProc>() == 8);
+    assert!(std::mem::offset_of!(KinfoProc, p_pid) == 40);
+    assert!(std::mem::offset_of!(KinfoProc, p_comm) == 243);
     assert!(std::mem::offset_of!(KinfoProc, p_ruid) == 392);
     assert!(std::mem::offset_of!(KinfoProc, cr_uid) == 420);
+    assert!(std::mem::offset_of!(KinfoProc, e_ppid) == 560);
 };
 
 #[cfg(target_os = "macos")]
@@ -2194,8 +3614,11 @@ fn inner_foreground(pgrp: u32, procs: &impl Procs) -> Option<u32> {
         // own children on other terminals, or a proxy left running in the background without
         // its input, are not what is in front. Its input may be /dev/tty, its controlling
         // terminal, which is the pane's (`atuin init` runs it so when its input isn't one).
+        if !proxy || tty.is_none() {
+            continue;
+        }
         let input = procs.stdin(pid);
-        if !proxy || tty.is_none() || (input != tty && input != procs.dev_tty()) {
+        if input != tty && input != procs.dev_tty() {
             continue;
         }
         for (_, j) in others {

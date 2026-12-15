@@ -958,9 +958,10 @@ impl Daemon {
                     .filter_map(|p| Some((p.id, p.state.lock().info.pid?)))
                     .collect();
                 let table = procinfo::process_table();
+                let proc_tree = procinfo::ProcessTree::new(&table);
                 let trees: Vec<(PaneId, Vec<procinfo::ProcRow>)> = roots
                     .iter()
-                    .map(|&(id, pid)| (id, procinfo::descendants(&table, pid)))
+                    .map(|&(id, pid)| (id, proc_tree.descendants(pid)))
                     .collect();
                 let pids: Vec<u32> = trees
                     .iter()
@@ -977,7 +978,10 @@ impl Daemon {
                                 .map(|(pid, ppid, command)| thurm_proto::ProcEntry {
                                     pid,
                                     ppid,
-                                    command,
+                                    command: format_proc_command(
+                                        procinfo::command_line(pid),
+                                        command,
+                                    ),
                                     ports: ports.get(&pid).cloned().unwrap_or_default(),
                                 })
                                 .collect(),
@@ -3207,6 +3211,10 @@ impl Daemon {
     }
 }
 
+fn format_proc_command(command_line: Option<String>, fallback_comm: String) -> String {
+    procinfo::sanitize_process_label(&command_line.unwrap_or(fallback_comm))
+}
+
 pub(super) fn validate_browser_ui_cmd(cmd: &mut thurm_proto::UiCommand) -> Result<(), String> {
     match cmd {
         thurm_proto::UiCommand::BrowserOpen { id, url, place, .. } => {
@@ -3235,4 +3243,23 @@ pub(super) fn validate_browser_ui_cmd(cmd: &mut thurm_proto::UiCommand) -> Resul
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod process_command_tests {
+    use super::format_proc_command;
+
+    #[test]
+    fn processes_command_escapes_terminal_controls_in_argv_and_comm_fallback() {
+        let from_argv = format_proc_command(
+            Some("node \x1b]0;pwned\x07 café\nnext".into()),
+            "node".into(),
+        );
+        assert_eq!(from_argv, "node \\x1b]0;pwned\\x07 café\\nnext");
+        assert!(!from_argv.chars().any(char::is_control));
+
+        let from_fallback = format_proc_command(None, "evil\x1b[31m\r\t🚀".into());
+        assert_eq!(from_fallback, "evil\\x1b[31m\\r\\t🚀");
+        assert!(!from_fallback.chars().any(char::is_control));
+    }
 }

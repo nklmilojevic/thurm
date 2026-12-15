@@ -3,10 +3,127 @@
 use super::panes::raw_shell_title;
 use super::*;
 
+const FG_CACHE_MAX_ENTRIES: usize = 256;
+const FG_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedFgProcess {
+    identity: procinfo::ProcessIdentity,
+    info: thurm_proto::ProcessInfo,
+    refreshed_at: Instant,
+}
+
+#[derive(Default)]
+struct FgProcessCache {
+    entries: HashMap<u32, CachedFgProcess>,
+}
+
+impl FgProcessCache {
+    fn get_or_fetch(
+        &mut self,
+        pid: u32,
+        now: Instant,
+        identify: impl FnOnce(u32) -> Option<procinfo::ProcessIdentity>,
+        fetch: impl FnOnce(u32) -> Option<thurm_proto::ProcessInfo>,
+    ) -> Option<thurm_proto::ProcessInfo> {
+        let Some(identity) = identify(pid) else {
+            self.entries.remove(&pid);
+            return fetch(pid);
+        };
+        if let Some(cached) = self.entries.get(&pid)
+            && cached.identity == identity
+            && now.saturating_duration_since(cached.refreshed_at) < FG_CACHE_TTL
+        {
+            return Some(cached.info.clone());
+        }
+        let Some(info) = fetch(pid) else {
+            self.entries.remove(&pid);
+            return None;
+        };
+        if self.entries.len() >= FG_CACHE_MAX_ENTRIES && !self.entries.contains_key(&pid) {
+            self.entries
+                .retain(|_, v| now.saturating_duration_since(v.refreshed_at) < FG_CACHE_TTL);
+            if self.entries.len() >= FG_CACHE_MAX_ENTRIES {
+                return Some(info);
+            }
+        }
+        self.entries.insert(
+            pid,
+            CachedFgProcess {
+                identity,
+                info: info.clone(),
+                refreshed_at: now,
+            },
+        );
+        Some(info)
+    }
+
+    fn retain_active(&mut self, active_pids: &HashSet<u32>, now: Instant) {
+        self.entries.retain(|pid, v| {
+            active_pids.contains(pid)
+                && now.saturating_duration_since(v.refreshed_at) < FG_CACHE_TTL
+        });
+    }
+}
+
+struct CachedScreenText {
+    generation: u64,
+    tail: String,
+    screen: Option<String>,
+}
+
+#[derive(Default)]
+struct ScreenTextCache {
+    entries: HashMap<PaneId, CachedScreenText>,
+}
+
+impl ScreenTextCache {
+    fn get_or_extract(
+        &mut self,
+        pane_id: PaneId,
+        generation: u64,
+        need_full_screen: bool,
+        extract: impl FnOnce() -> String,
+    ) -> (&str, &str) {
+        let hit = self.entries.get(&pane_id).is_some_and(|e| {
+            e.generation == generation && (!need_full_screen || e.screen.is_some())
+        });
+        if !hit {
+            let screen = extract();
+            let tail = crate::agents::tail(&screen, 20);
+            self.entries.insert(
+                pane_id,
+                CachedScreenText {
+                    generation,
+                    tail,
+                    screen: need_full_screen.then_some(screen),
+                },
+            );
+        }
+        let entry = self.entries.get_mut(&pane_id).expect("just inserted");
+        if !need_full_screen {
+            entry.screen = None;
+        }
+        (
+            entry.screen.as_deref().unwrap_or(""),
+            entry.tail.as_str(),
+        )
+    }
+
+    fn remove(&mut self, pane_id: PaneId) {
+        self.entries.remove(&pane_id);
+    }
+
+    fn retain_panes(&mut self, live_panes: &HashSet<PaneId>) {
+        self.entries.retain(|id, _| live_panes.contains(id));
+    }
+}
+
 impl Daemon {
     pub fn monitor(self: Arc<Self>) {
         let mut last_save = Instant::now();
         let mut tick: u64 = 0;
+        let mut fg_cache = FgProcessCache::default();
+        let mut screen_cache = ScreenTextCache::default();
         loop {
             {
                 let mut stop = self.shutdown_wake.0.lock();
@@ -70,11 +187,16 @@ impl Daemon {
             let mut resume_expired = false;
             let resume_now_ms = program_resume::monotonic_ms();
             let daemon_stopping = self.stopping.load(Ordering::Relaxed);
-            for pane in self.all_panes() {
+            let tick_now = Instant::now();
+            let panes = self.all_panes();
+            let mut seen_fg_pids: HashSet<u32> = HashSet::with_capacity(panes.len());
+            let mut live_pane_ids: HashSet<PaneId> = HashSet::with_capacity(panes.len());
+            for pane in panes {
                 let mut events: Vec<Outgoing> = Vec::new();
                 let (poll_agent_stream, transcript_poll, should_notify, recover_attach) = {
                     let mut st = pane.state.lock();
                     if st.is_hidden() {
+                        screen_cache.remove(pane.id);
                         continue;
                     }
                     self.flush_pending_meta(&pane, &mut st);
@@ -83,6 +205,7 @@ impl Daemon {
                         resume_expired = true;
                     }
                     if !st.info.alive {
+                        screen_cache.remove(pane.id);
                         let recover_attach = self.recover_subscribers(&pane, &mut st);
                         drop(st);
                         if let Some(pending) = recover_attach {
@@ -94,6 +217,7 @@ impl Daemon {
                         }
                         continue;
                     }
+                    live_pane_ids.insert(pane.id);
                     if (matches!(st.suspend, suspend::SuspendState::Active)
                         || (matches!(st.suspend, suspend::SuspendState::Suspended(_))
                             && st.term.scrollback_rows() > 0))
@@ -132,7 +256,15 @@ impl Daemon {
                         st.info.agent = st.agent.state().cloned();
                     }
                     let fg_pgrp = st.pty.foreground_pgrp();
-                    let fg = fg_pgrp.and_then(procinfo::process_info);
+                    let fg = fg_pgrp.and_then(|pid| {
+                        seen_fg_pids.insert(pid);
+                        fg_cache.get_or_fetch(
+                            pid,
+                            tick_now,
+                            procinfo::process_identity,
+                            procinfo::process_info,
+                        )
+                    });
                     st.info.password_input = st.pty.password_mode();
                     if (st.osc_cwd.is_none() || !st.shell_integration_seen)
                         && let Some(pid) = st.info.pid
@@ -150,18 +282,24 @@ impl Daemon {
                         let is_agent = fg
                             .as_ref()
                             .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
-                        let screen = if is_agent || st.agent.state().is_some() {
-                            st.term.screen_text()
+                        let (screen, tail) = if is_agent || st.agent.state().is_some() {
+                            let generation = st.term.generation();
+                            screen_cache.get_or_extract(
+                                pane.id,
+                                generation,
+                                ai_cfg.enabled,
+                                || st.term.screen_text(),
+                            )
                         } else {
-                            String::new()
+                            screen_cache.remove(pane.id);
+                            ("", "")
                         };
-                        let tail = crate::agents::tail(&screen, 20);
                         let pane_st = &mut *st;
                         pane_st.agent.saw_title(pane_st.term.title());
                         if let Some(new) = st.agent.update_without_transcript_io(
                             &defs,
                             fg.as_ref(),
-                            &tail,
+                            tail,
                             idle,
                             idle_after,
                         ) {
@@ -175,16 +313,18 @@ impl Daemon {
                             agent_changed = true;
                         }
                         if ai_cfg.enabled {
-                            self.queue_ai(pane.id, &mut st, &ai_cfg, &screen);
+                            self.queue_ai(pane.id, &mut st, &ai_cfg, screen);
                         }
                         st.agent.snapshot_transcript_for_poll()
                     } else if !detect {
+                        screen_cache.remove(pane.id);
                         if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
                             st.info.agent = new;
                             agent_changed = true;
                         }
                         None
                     } else {
+                        screen_cache.remove(pane.id);
                         None
                     };
                     if let Some(p) = &fg {
@@ -351,6 +491,8 @@ impl Daemon {
                 }
                 self.try_queue_idle_suspend(&pane, idle_suspend_secs);
             }
+            fg_cache.retain_active(&seen_fg_pids, tick_now);
+            screen_cache.retain_panes(&live_pane_ids);
             let mut resume_detected_changed = false;
             if !fg_probes.is_empty() {
                 let trusted_shells =
@@ -562,5 +704,421 @@ impl Daemon {
             }
             self.state_notify.wait_until(seen, wake_at);
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_cache_tests {
+    use super::*;
+
+    fn id(birth: u64, name: &str) -> procinfo::ProcessIdentity {
+        id_with_gen(birth, name, 1)
+    }
+
+    fn id_with_gen(birth: u64, name: &str, exec_gen: u32) -> procinfo::ProcessIdentity {
+        let mut comm = [0u8; 32];
+        let b = name.as_bytes();
+        let n = b.len().min(comm.len());
+        comm[..n].copy_from_slice(&b[..n]);
+        procinfo::ProcessIdentity {
+            birth,
+            comm,
+            exec_gen,
+        }
+    }
+
+    fn pinfo(pid: u32, name: &str) -> thurm_proto::ProcessInfo {
+        thurm_proto::ProcessInfo {
+            pid,
+            name: name.into(),
+            argv: vec![name.into()],
+        }
+    }
+
+    #[test]
+    fn fg_cache_hits_on_same_identity_and_invalidates_on_birth_or_exec_change() {
+        let mut cache = FgProcessCache::default();
+        let t0 = Instant::now();
+        let mut fetches = 0usize;
+
+        let first = cache.get_or_fetch(
+            42,
+            t0,
+            |_| Some(id(100, "zsh")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "zsh"))
+            },
+        );
+        assert_eq!(first.as_ref().map(|p| p.name.as_str()), Some("zsh"));
+        assert_eq!(fetches, 1);
+
+        // Same pid, birth, comm within TTL: cache hit.
+        let second = cache.get_or_fetch(
+            42,
+            t0 + Duration::from_millis(500),
+            |_| Some(id(100, "zsh")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "wrong"))
+            },
+        );
+        assert_eq!(second.as_ref().map(|p| p.name.as_str()), Some("zsh"));
+        assert_eq!(fetches, 1);
+
+        // PID reuse (different birth): cache miss.
+        let reused = cache.get_or_fetch(
+            42,
+            t0 + Duration::from_millis(1000),
+            |_| Some(id(200, "zsh")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "bash"))
+            },
+        );
+        assert_eq!(reused.as_ref().map(|p| p.name.as_str()), Some("bash"));
+        assert_eq!(fetches, 2);
+
+        // In-place exec (same birth, new comm): cache miss.
+        let execed = cache.get_or_fetch(
+            42,
+            t0 + Duration::from_millis(1500),
+            |_| Some(id(200, "claude")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "claude"))
+            },
+        );
+        assert_eq!(execed.as_ref().map(|p| p.name.as_str()), Some("claude"));
+        assert_eq!(fetches, 3);
+
+        // TTL expiry: cache miss.
+        let expired = cache.get_or_fetch(
+            42,
+            t0 + Duration::from_millis(1500) + FG_CACHE_TTL,
+            |_| Some(id(200, "claude")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "claude"))
+            },
+        );
+        assert_eq!(expired.as_ref().map(|p| p.name.as_str()), Some("claude"));
+        assert_eq!(fetches, 4);
+    }
+
+    #[test]
+    fn fg_cache_refreshes_argv_across_same_name_exec() {
+        let defs = thurm_config::builtin_agents();
+        let claude = defs.iter().find(|d| d.kind == "claude").expect("claude def");
+
+        // 1. Platform without exec generation (Linux, where `process_identity` returns `None`):
+        //    never caches argv, so same-name execs (both interpreters and short-named native
+        //    binaries) refresh immediately on the next tick.
+        let mut cache = FgProcessCache::default();
+        let t0 = Instant::now();
+        let mut fetches = 0usize;
+
+        let before = cache
+            .get_or_fetch(
+                77,
+                t0,
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "node".into(),
+                        argv: vec!["node".into(), "server.js".into()],
+                    })
+                },
+            )
+            .unwrap();
+        assert!(!claude.matches(&before.name, &before.argv));
+        assert_eq!(fetches, 1);
+
+        let after = cache
+            .get_or_fetch(
+                77,
+                t0 + Duration::from_millis(500),
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "node".into(),
+                        argv: vec![
+                            "node".into(),
+                            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                        ],
+                    })
+                },
+            )
+            .unwrap();
+        assert!(
+            claude.matches(&after.name, &after.argv),
+            "same-name interpreter exec must refresh argv without waiting for TTL"
+        );
+        assert_eq!(fetches, 2);
+
+        // Short-named native process changing argv also refreshes without caching.
+        let native1 = cache
+            .get_or_fetch(
+                78,
+                t0,
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "sh".into(),
+                        argv: vec!["sh".into(), "-c".into(), "sleep 1".into()],
+                    })
+                },
+            )
+            .unwrap();
+        let native2 = cache
+            .get_or_fetch(
+                78,
+                t0 + Duration::from_millis(500),
+                |_| None,
+                |pid| {
+                    fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "sh".into(),
+                        argv: vec!["sh".into(), "-c".into(), "claude".into()],
+                    })
+                },
+            )
+            .unwrap();
+        assert_ne!(native1.argv, native2.argv);
+        assert_eq!(fetches, 4);
+        assert!(cache.entries.is_empty());
+
+        // 2. Platform with exec generation (macOS): hits cache while exec_gen is unchanged and
+        //    refreshes immediately when exec_gen advances on a same-name exec.
+        let mut mac_cache = FgProcessCache::default();
+        let mut mac_fetches = 0usize;
+        let m1 = mac_cache
+            .get_or_fetch(
+                88,
+                t0,
+                |_| Some(id_with_gen(600, "node", 10)),
+                |pid| {
+                    mac_fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "node".into(),
+                        argv: vec!["node".into(), "server.js".into()],
+                    })
+                },
+            )
+            .unwrap();
+        assert!(!claude.matches(&m1.name, &m1.argv));
+        assert_eq!(mac_fetches, 1);
+
+        // Unchanged exec_gen: cache hit even for an interpreter.
+        let m2 = mac_cache
+            .get_or_fetch(
+                88,
+                t0 + Duration::from_millis(500),
+                |_| Some(id_with_gen(600, "node", 10)),
+                |_| {
+                    mac_fetches += 1;
+                    unreachable!("unchanged exec_gen should hit cache")
+                },
+            )
+            .unwrap();
+        assert_eq!(m2, m1);
+        assert_eq!(mac_fetches, 1);
+
+        // Incremented exec_gen (same PID, birth, comm): immediate refresh.
+        let m3 = mac_cache
+            .get_or_fetch(
+                88,
+                t0 + Duration::from_millis(1000),
+                |_| Some(id_with_gen(600, "node", 11)),
+                |pid| {
+                    mac_fetches += 1;
+                    Some(thurm_proto::ProcessInfo {
+                        pid,
+                        name: "node".into(),
+                        argv: vec![
+                            "node".into(),
+                            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                        ],
+                    })
+                },
+            )
+            .unwrap();
+        assert!(claude.matches(&m3.name, &m3.argv));
+        assert_eq!(mac_fetches, 2);
+    }
+
+    #[test]
+    fn fg_cache_evicts_on_none_identify_or_fetch_and_enforces_capacity_and_retain() {
+        let mut cache = FgProcessCache::default();
+        let t0 = Instant::now();
+        let mut fetches = 0usize;
+
+        // Populate entry for pid 10.
+        let initial = cache.get_or_fetch(
+            10,
+            t0,
+            |_| Some(id(100, "zsh")),
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "zsh"))
+            },
+        );
+        assert_eq!(initial.as_ref().map(|p| p.name.as_str()), Some("zsh"));
+        assert!(cache.entries.contains_key(&10));
+        assert_eq!(fetches, 1);
+
+        // identify(pid) == None evicts stale entry and runs uncached fetch.
+        let uncached = cache.get_or_fetch(
+            10,
+            t0 + Duration::from_millis(100),
+            |_| None,
+            |pid| {
+                fetches += 1;
+                Some(pinfo(pid, "fallback"))
+            },
+        );
+        assert_eq!(uncached.as_ref().map(|p| p.name.as_str()), Some("fallback"));
+        assert!(!cache.entries.contains_key(&10));
+        assert_eq!(fetches, 2);
+
+        // Re-populate pid 10, then simulate fetch(pid) == None on identity change: evicts stale entry.
+        cache.get_or_fetch(10, t0, |_| Some(id(100, "zsh")), |pid| Some(pinfo(pid, "zsh")));
+        assert!(cache.entries.contains_key(&10));
+        let gone = cache.get_or_fetch(
+            10,
+            t0 + Duration::from_millis(200),
+            |_| Some(id(200, "exited")),
+            |_| None,
+        );
+        assert_eq!(gone, None);
+        assert!(!cache.entries.contains_key(&10));
+
+        // retain_active drops inactive entries and expired active entries.
+        cache.get_or_fetch(1, t0, |_| Some(id(1, "a")), |pid| Some(pinfo(pid, "a")));
+        cache.get_or_fetch(
+            2,
+            t0 + Duration::from_secs(3),
+            |_| Some(id(2, "b")),
+            |pid| Some(pinfo(pid, "b")),
+        );
+        cache.get_or_fetch(
+            3,
+            t0 + Duration::from_secs(3),
+            |_| Some(id(3, "c")),
+            |pid| Some(pinfo(pid, "c")),
+        );
+        let active: HashSet<u32> = [1, 2].into_iter().collect();
+        cache.retain_active(&active, t0 + FG_CACHE_TTL);
+        assert!(!cache.entries.contains_key(&1), "expired active pid dropped");
+        assert!(cache.entries.contains_key(&2), "fresh active pid retained");
+        assert!(!cache.entries.contains_key(&3), "inactive pid dropped");
+
+        // Capacity eviction at FG_CACHE_MAX_ENTRIES keeps map bounded.
+        let mut bounded = FgProcessCache::default();
+        for pid in 1..=(FG_CACHE_MAX_ENTRIES as u32) {
+            bounded.get_or_fetch(
+                pid,
+                t0,
+                |p| Some(id(p as u64, "proc")),
+                |p| Some(pinfo(p, "proc")),
+            );
+        }
+        assert_eq!(bounded.entries.len(), FG_CACHE_MAX_ENTRIES);
+        // Inserting one more fresh entry at cap leaves the 256 warm entries intact (no thrash).
+        let overflow = bounded.get_or_fetch(
+            (FG_CACHE_MAX_ENTRIES + 1) as u32,
+            t0,
+            |p| Some(id(p as u64, "new")),
+            |p| Some(pinfo(p, "new")),
+        );
+        assert_eq!(
+            overflow.as_ref().map(|p| p.pid),
+            Some((FG_CACHE_MAX_ENTRIES + 1) as u32)
+        );
+        assert_eq!(bounded.entries.len(), FG_CACHE_MAX_ENTRIES);
+        assert!(bounded.entries.contains_key(&1));
+        assert!(!bounded.entries.contains_key(&((FG_CACHE_MAX_ENTRIES + 1) as u32)));
+    }
+
+    #[test]
+    fn screen_cache_reuses_same_generation_and_upgrades_for_ai() {
+        let mut cache = ScreenTextCache::default();
+        let mut extracts = 0usize;
+
+        let (s1, t1) = cache.get_or_extract(1, 10, false, || {
+            extracts += 1;
+            "line1\nline2\n".into()
+        });
+        assert_eq!(s1, "");
+        assert_eq!(t1, "line1\nline2");
+        assert_eq!(extracts, 1);
+
+        // Same generation, still no full screen needed: cache hit.
+        let (s2, t2) = cache.get_or_extract(1, 10, false, || {
+            extracts += 1;
+            "should not run".into()
+        });
+        assert_eq!(s2, "");
+        assert_eq!(t2, "line1\nline2");
+        assert_eq!(extracts, 1);
+
+        // Same generation, AI enabled (needs full screen): upgrades cleanly.
+        let (s3, t3) = cache.get_or_extract(1, 10, true, || {
+            extracts += 1;
+            "line1\nline2\n".into()
+        });
+        assert_eq!(s3, "line1\nline2\n");
+        assert_eq!(t3, "line1\nline2");
+        assert_eq!(extracts, 2);
+
+        // Same generation, AI disabled (need_full_screen true -> false): hits without re-extracting,
+        // clears cached full screen, and returns ("", tail).
+        let (s3_down, t3_down) = cache.get_or_extract(1, 10, false, || {
+            extracts += 1;
+            "should not run".into()
+        });
+        assert_eq!(s3_down, "");
+        assert_eq!(t3_down, "line1\nline2");
+        assert_eq!(extracts, 2);
+        assert!(cache.entries.get(&1).unwrap().screen.is_none());
+
+        // Re-enabling AI on the same generation re-extracts because cached full screen was cleared.
+        let (s3_up, t3_up) = cache.get_or_extract(1, 10, true, || {
+            extracts += 1;
+            "line1\nline2\n".into()
+        });
+        assert_eq!(s3_up, "line1\nline2\n");
+        assert_eq!(t3_up, "line1\nline2");
+        assert_eq!(extracts, 3);
+
+        // Generation advances: re-extracts.
+        let (s4, t4) = cache.get_or_extract(1, 11, false, || {
+            extracts += 1;
+            "updated\n".into()
+        });
+        assert_eq!(s4, "");
+        assert_eq!(t4, "updated");
+        assert_eq!(extracts, 4);
+
+        // remove() and retain_panes() drop only targeted panes.
+        cache.get_or_extract(2, 1, false, || "pane2\n".into());
+        cache.get_or_extract(3, 1, false, || "pane3\n".into());
+        cache.remove(2);
+        assert!(!cache.entries.contains_key(&2));
+        assert!(cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
+
+        let live: HashSet<PaneId> = [3].into_iter().collect();
+        cache.retain_panes(&live);
+        assert!(!cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
     }
 }

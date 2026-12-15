@@ -24,9 +24,69 @@ pub(super) fn update_pane_cwd(st: &mut PaneState, next: String) -> bool {
     true
 }
 
+const GIT_PROBE_DEDUP_TTL: Duration = Duration::from_millis(1500);
+const GIT_PROBE_CACHE_MAX: usize = 128;
+
+struct GitProbeCache {
+    entries: HashMap<String, (Instant, thurm_proto::GitInfo)>,
+}
+
+impl GitProbeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_probe<K: Into<crate::git::WorktreeCacheKey>>(
+        &mut self,
+        cwd: &str,
+        mut now: impl FnMut() -> Instant,
+        resolve_root: impl FnOnce(&str) -> K,
+        probe_cwd: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
+    ) -> Option<thurm_proto::GitInfo> {
+        let root = match resolve_root(cwd).into() {
+            crate::git::WorktreeCacheKey::NotInRepo => return None,
+            crate::git::WorktreeCacheKey::BypassCache => return probe_cwd(cwd),
+            crate::git::WorktreeCacheKey::Key(key) => key,
+        };
+        let started = now();
+        if let Some((at, info)) = self.entries.get(&root)
+            && started.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
+        {
+            return Some(info.clone());
+        }
+        let Some(info) = probe_cwd(cwd) else {
+            // Do not cache negative results: a newly opened pane after `git init` must
+            // discover the repository on its first probe instead of waiting 30 s.
+            self.entries.remove(&root);
+            return None;
+        };
+        let finished = now();
+        if self.entries.len() >= GIT_PROBE_CACHE_MAX && !self.entries.contains_key(&root) {
+            self.entries.retain(|_, (at, _)| {
+                finished.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
+            });
+            if self.entries.len() >= GIT_PROBE_CACHE_MAX
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(root, (finished, info.clone()));
+        Some(info)
+    }
+}
+
 impl Daemon {
-    /// Runs the git probes requested by the monitor, one at a time.
+    /// Runs the git probes requested by the monitor, one at a time, deduplicating bursts of
+    /// probes for the same worktree across panes within a short TTL window.
     pub fn git_worker(self: Arc<Self>) {
+        let mut cache = GitProbeCache::new();
         loop {
             if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
                 break;
@@ -41,8 +101,30 @@ impl Daemon {
             if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
+            {
+                let mut st = pane.state.lock();
+                if st.is_hidden() {
+                    continue;
+                }
+                if st.info.cwd.as_deref() != Some(cwd.as_str()) {
+                    st.git_pending = false;
+                    st.git_probe = None;
+                    if let Some(current_cwd) = st.info.cwd.clone()
+                        && self.git_tx.try_send((id, current_cwd.clone())).is_ok()
+                    {
+                        st.git_pending = true;
+                        st.git_probe = Some((Instant::now(), current_cwd));
+                    }
+                    continue;
+                }
+            }
+            let info = cache.get_or_probe(
+                &cwd,
+                Instant::now,
+                crate::git::worktree_cache_key,
+                crate::git::probe,
+            );
             let mut st = pane.state.lock();
             if st.is_hidden() {
                 continue;
@@ -1453,4 +1535,584 @@ pub(super) fn pid_home_dir(pid: Option<u32>) -> Option<PathBuf> {
     pid.and_then(|pid| procinfo::env_var(pid, "HOME"))
         .or_else(|| std::env::var("HOME").ok())
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod git_probe_cache_tests {
+    use super::*;
+
+    fn fake_git(branch: &str) -> thurm_proto::GitInfo {
+        thurm_proto::GitInfo {
+            root: "/repo".into(),
+            branch: branch.into(),
+            added: 1,
+            removed: 0,
+        }
+    }
+
+    #[test]
+    fn deduplicates_within_ttl_and_refreshes_after_expiry() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let first = cache.get_or_probe(
+            "/repo",
+            || t0,
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(first, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Same worktree within TTL hits cache without re-running probe.
+        let second = cache.get_or_probe(
+            "/repo",
+            || t0 + Duration::from_millis(500),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("stale"))
+            },
+        );
+        assert_eq!(second, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Different worktree probes independently.
+        let other = cache.get_or_probe(
+            "/other",
+            || t0 + Duration::from_millis(500),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(other, None);
+        assert_eq!(calls, 2);
+
+        // After TTL expires, probes again.
+        let refreshed = cache.get_or_probe(
+            "/repo",
+            || t0 + GIT_PROBE_DEDUP_TTL,
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("feat"))
+            },
+        );
+        assert_eq!(refreshed, Some(fake_git("feat")));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn shares_status_probe_across_subdirs_and_separates_nested_or_distinct_worktrees() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut probed_cwds: Vec<String> = Vec::new();
+        let resolve = |cwd: &str| -> Option<String> {
+            if cwd.starts_with("/repo/nested") {
+                Some("/repo/nested".into())
+            } else if cwd.starts_with("/repo") {
+                Some("/repo".into())
+            } else if cwd.starts_with("/wt2") {
+                Some("/wt2".into())
+            } else {
+                None
+            }
+        };
+
+        let sub1 = cache.get_or_probe(
+            "/repo/src/a",
+            || t0,
+            resolve,
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(sub1, Some(fake_git("main")));
+        assert_eq!(probed_cwds, vec!["/repo/src/a"]);
+
+        // Sibling subdirectory in the same worktree reuses the cached status probe.
+        let sub2 = cache.get_or_probe(
+            "/repo/tests/b",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(sub2, Some(fake_git("main")));
+        assert_eq!(probed_cwds, vec!["/repo/src/a"]);
+
+        // Nested repository and distinct worktree each probe independently from their own cwd.
+        let nested = cache.get_or_probe(
+            "/repo/nested/pkg",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
+                Some(fake_git("nested-branch"))
+            },
+        );
+        assert_eq!(nested, Some(fake_git("nested-branch")));
+
+        let wt2 = cache.get_or_probe(
+            "/wt2/src",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |cwd| {
+                probed_cwds.push(cwd.to_owned());
+                Some(fake_git("wt2-branch"))
+            },
+        );
+        assert_eq!(wt2, Some(fake_git("wt2-branch")));
+        assert_eq!(
+            probed_cwds,
+            vec!["/repo/src/a", "/repo/nested/pkg", "/wt2/src"]
+        );
+    }
+
+    #[test]
+    fn nested_bare_repo_never_reuses_warm_outer_checkout_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-agents-nested-bare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outer = base.join("outer");
+        let sub = outer.join("sub");
+        let bare = outer.join("bare.git");
+        let marked_bare = outer.join("marked-bare");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&marked_bare).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args);
+            let status = crate::pty::status_locked(&mut cmd).expect("spawn git");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        };
+        run_git(&outer, &["init", "-q", "-b", "main"]);
+        std::fs::write(outer.join("a.txt"), "hello\n").unwrap();
+        run_git(&outer, &["add", "a.txt"]);
+        run_git(&outer, &["commit", "-q", "-m", "init"]);
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&marked_bare, &["init", "-q", "-b", "other"]);
+        run_git(&marked_bare, &["config", "core.bare", "true"]);
+
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+
+        // Warm the cache with the outer checkout.
+        let outer_info = cache
+            .get_or_probe(
+                outer.to_str().unwrap(),
+                || t0,
+                crate::git::worktree_root,
+                crate::git::probe,
+            )
+            .expect("outer checkout status");
+        assert_eq!(outer_info.branch, "main");
+
+        // A sibling subdir in the outer checkout hits the warm cache without spawning git::probe.
+        let mut sub_probed = false;
+        let sub_info = cache
+            .get_or_probe(
+                sub.to_str().unwrap(),
+                || t0 + Duration::from_millis(100),
+                crate::git::worktree_root,
+                |cwd| {
+                    sub_probed = true;
+                    crate::git::probe(cwd)
+                },
+            )
+            .expect("outer subdir hits warm cache");
+        assert_eq!(sub_info, outer_info);
+        assert!(!sub_probed);
+
+        // Nested bare repository (and its subdirs) must return None even while outer is warm.
+        assert_eq!(
+            cache.get_or_probe(
+                bare.to_str().unwrap(),
+                || t0 + Duration::from_millis(200),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+        assert_eq!(
+            cache.get_or_probe(
+                bare.join("objects").to_str().unwrap(),
+                || t0 + Duration::from_millis(250),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+
+        // Nested repo configured with `core.bare = true` must also return None.
+        assert_eq!(
+            cache.get_or_probe(
+                marked_bare.to_str().unwrap(),
+                || t0 + Duration::from_millis(300),
+                crate::git::worktree_root,
+                crate::git::probe,
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn negative_miss_is_not_cached_within_ttl() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // First probe returns None (e.g. just before `git init`).
+        let miss = cache.get_or_probe(
+            "/new-repo",
+            || t0,
+            |_| None,
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(miss, None);
+        assert_eq!(calls, 0);
+
+        // Even when root resolution succeeds but probe returns None, the miss is not cached.
+        let probe_miss = cache.get_or_probe(
+            "/new-repo",
+            || t0 + Duration::from_millis(50),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(probe_miss, None);
+        assert_eq!(calls, 1);
+
+        // A second pane arriving within the TTL still probes and sees the newly created repo.
+        let found = cache.get_or_probe(
+            "/new-repo",
+            || t0 + Duration::from_millis(100),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(found, Some(fake_git("main")));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn slow_probe_uses_completion_timestamp_for_ttl() {
+        let mut cache = GitProbeCache::new();
+        let clock = std::cell::Cell::new(Instant::now());
+        let mut calls = 0usize;
+
+        let first = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                clock.set(clock.get() + GIT_PROBE_DEDUP_TTL + Duration::from_millis(250));
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(first, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Immediate follow-up after a probe slower than TTL must still hit cache.
+        let immediate = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(immediate, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Follow-up within TTL after completion also hits cache.
+        clock.set(clock.get() + Duration::from_millis(500));
+        let within_ttl = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(within_ttl, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Once TTL elapses from completion time, probes again.
+        clock.set(clock.get() + GIT_PROBE_DEDUP_TTL);
+        let refreshed = cache.get_or_probe(
+            "/slow-repo",
+            || clock.get(),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("next"))
+            },
+        );
+        assert_eq!(refreshed, Some(fake_git("next")));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn cache_remains_bounded_at_cap() {
+        // Fill with live fresh entries having increasing timestamps; inserting one more evicts
+        // only the oldest entry and keeps all other fresh entries warm.
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        for i in 0..GIT_PROBE_CACHE_MAX {
+            let ti = t0 + Duration::from_millis(i as u64);
+            cache.get_or_probe(
+                &format!("/repo/{i}"),
+                || ti,
+                |d| Some(d.to_owned()),
+                |_| Some(fake_git(&format!("b{i}"))),
+            );
+        }
+        assert_eq!(cache.entries.len(), GIT_PROBE_CACHE_MAX);
+
+        let t_extra = t0 + Duration::from_millis(GIT_PROBE_CACHE_MAX as u64);
+        cache.get_or_probe(
+            "/repo/extra",
+            || t_extra,
+            |d| Some(d.to_owned()),
+            |_| Some(fake_git("extra")),
+        );
+        assert_eq!(cache.entries.len(), GIT_PROBE_CACHE_MAX);
+        assert!(
+            !cache.entries.contains_key("/repo/0"),
+            "oldest entry must be evicted"
+        );
+        let mut probes = 0usize;
+        let hit = cache.get_or_probe(
+            "/repo/1",
+            || t_extra,
+            |d| Some(d.to_owned()),
+            |_| {
+                probes += 1;
+                Some(fake_git("miss"))
+            },
+        );
+        assert_eq!(hit, Some(fake_git("b1")));
+        assert_eq!(probes, 0, "non-evicted fresh entry must still hit");
+
+        // At capacity with mixed expired and fresh entries, selective TTL pruning evicts
+        // only expired keys and preserves fresh siblings.
+        let mut mixed = GitProbeCache::new();
+        let half = GIT_PROBE_CACHE_MAX / 2;
+        for i in 0..half {
+            mixed.get_or_probe(
+                &format!("/expired/{i}"),
+                || t0,
+                |d| Some(d.to_owned()),
+                |_| Some(fake_git("old")),
+            );
+        }
+        let t_fresh = t0 + GIT_PROBE_DEDUP_TTL / 2;
+        for i in 0..(GIT_PROBE_CACHE_MAX - half) {
+            mixed.get_or_probe(
+                &format!("/fresh/{i}"),
+                || t_fresh,
+                |d| Some(d.to_owned()),
+                |_| Some(fake_git("fresh")),
+            );
+        }
+        assert_eq!(mixed.entries.len(), GIT_PROBE_CACHE_MAX);
+        let t_now = t0 + GIT_PROBE_DEDUP_TTL;
+        mixed.get_or_probe(
+            "/trigger",
+            || t_now,
+            |d| Some(d.to_owned()),
+            |_| Some(fake_git("new")),
+        );
+        assert_eq!(mixed.entries.len(), (GIT_PROBE_CACHE_MAX - half) + 1);
+        let mut fresh_probes = 0usize;
+        let hit = mixed.get_or_probe(
+            "/fresh/0",
+            || t_now,
+            |d| Some(d.to_owned()),
+            |_| {
+                fresh_probes += 1;
+                Some(fake_git("miss"))
+            },
+        );
+        assert_eq!(hit, Some(fake_git("fresh")));
+        assert_eq!(fresh_probes, 0);
+    }
+
+    #[test]
+    fn cached_checkout_flipped_to_bare_invalidates_cache_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-git-cache-bare-flip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let status = crate::pty::status_locked(&mut cmd).unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let t0 = Instant::now();
+        let mut cache = GitProbeCache::new();
+        let warm = cache.get_or_probe(
+            &cwd,
+            || t0,
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(warm.as_ref().map(|g| g.branch.as_str()), Some("main"));
+
+        // Flip the cached checkout to bare within the TTL window.
+        run_git(&["config", "core.bare", "true"]);
+        let after_bare = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(100),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(
+            after_bare, None,
+            "flipping core.bare=true on a cached checkout must invalidate cache immediately"
+        );
+
+        // Also cover per-worktree config (`extensions.worktreeConfig` + `config.worktree`).
+        run_git(&["config", "--unset", "core.bare"]);
+        run_git(&["config", "extensions.worktreeConfig", "true"]);
+        let warm_wt = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(200),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(warm_wt.as_ref().map(|g| g.branch.as_str()), Some("main"));
+
+        run_git(&["config", "--worktree", "core.bare", "true"]);
+        let after_wt_bare = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(300),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(
+            after_wt_bare, None,
+            "flipping core.bare=true via git config --worktree must invalidate cache immediately"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bypass_cache_probes_directly_without_reusing_stale_entry() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut probes = 0usize;
+        let first = cache.get_or_probe(
+            "/bypass",
+            || t0,
+            |_| crate::git::WorktreeCacheKey::BypassCache,
+            |_| {
+                probes += 1;
+                Some(fake_git("live-1"))
+            },
+        );
+        let second = cache.get_or_probe(
+            "/bypass",
+            || t0 + Duration::from_millis(100),
+            |_| crate::git::WorktreeCacheKey::BypassCache,
+            |_| {
+                probes += 1;
+                Some(fake_git("live-2"))
+            },
+        );
+        assert_eq!(first, Some(fake_git("live-1")));
+        assert_eq!(second, Some(fake_git("live-2")));
+        assert_eq!(probes, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_bare_repo_with_dangling_symlink_head_returns_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-git-dangling-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested_bare = dir.join("nested.git");
+        std::fs::create_dir_all(&nested_bare).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(cwd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let status = crate::pty::status_locked(&mut cmd).unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&dir, &["init", "-b", "main"]);
+        run_git(&nested_bare, &["init", "--bare"]);
+        let head = nested_bare.join("HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/nonexistent-target", &head).unwrap();
+
+        assert_eq!(
+            crate::git::worktree_root(&nested_bare.to_string_lossy()),
+            None,
+            "nested bare repo with dangling symlink HEAD must not walk up to outer worktree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

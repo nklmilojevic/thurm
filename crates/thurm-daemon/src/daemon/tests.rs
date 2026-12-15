@@ -18371,4 +18371,61 @@ mod ai_and_replay_tests {
         daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn filtered_only_pty_output_preserves_replay_password_transitions() {
+        let dir = test_dir("replay-filtered-only-password");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sleep".into(), "30".into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+
+        // A private Thurm OSC is stripped by `advance_forward` (returns empty forwarded bytes).
+        let filtered_only = b"\x1b]7501;state=working:app=x\x1b\\";
+
+        // Episode 1: filtered-only PTY slice while password mode is active must still record a
+        // password suppression marker in the replay ring.
+        pane.state.lock().info.password_input = true;
+        daemon.parse_output(&pane, filtered_only, None);
+        assert_eq!(
+            pane.state.lock().replay.event_count(),
+            1,
+            "filtered-only slice in password mode must emit password marker"
+        );
+
+        // Echo back on with a filtered-only slice ends the first suppressed episode so a
+        // subsequent password episode is recorded distinctly rather than merged.
+        pane.state.lock().info.password_input = false;
+        daemon.parse_output(&pane, filtered_only, None);
+
+        // Episode 2: second password-mode filtered-only slice emits a second marker.
+        pane.state.lock().info.password_input = true;
+        daemon.parse_output(&pane, filtered_only, None);
+        assert_eq!(
+            pane.state.lock().replay.event_count(),
+            2,
+            "empty echo-on update must separate two password episodes"
+        );
+
+        daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

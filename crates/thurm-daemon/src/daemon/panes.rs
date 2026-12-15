@@ -775,8 +775,10 @@ impl Daemon {
                 let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
                     && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
-                st.ring.push_output(&data);
-                let password_mode = st.pty.password_mode() || st.info.password_input;
+                if !data.is_empty() {
+                    st.ring.push_output(&data);
+                }
+                let password_mode = st.info.password_input || st.pty.password_mode();
                 st.replay.push_output(&data, password_mode);
                 let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
