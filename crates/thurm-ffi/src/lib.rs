@@ -747,6 +747,76 @@ struct PendingReplay {
 }
 
 #[derive(Clone, Debug)]
+enum PublishedBlocksPayload {
+    Static(Arc<String>),
+    /// Pre-serialized JSON array split around the running block's `"duration_ms":` value
+    /// (`prefix + duration_ms + suffix`) so both key-change warm-resubscribes and 1 Hz elapsed
+    /// refreshes splice a fresh live duration in O(1) without re-collecting or re-serializing
+    /// the entire block list.
+    WithRunning {
+        prefix: Arc<String>,
+        suffix: Arc<String>,
+        block_id: u64,
+        captured_duration_ms: u64,
+    },
+}
+
+impl PublishedBlocksPayload {
+    fn from_blocks(blocks: &[CommandBlockView]) -> Self {
+        if let Some((last, init)) = blocks.split_last()
+            && last.phase == BlockPhase::Running
+            && let Some(captured_duration_ms) = last.duration_ms
+            && let serde_json::Value::Object(mut obj) = command_block_view_json(last)
+        {
+            obj.remove("duration_ms");
+            let mut last_without_dur = serde_json::Value::Object(obj).to_string();
+            if last_without_dur.pop() == Some('}') {
+                let mut prefix = String::from("[");
+                for (i, b) in init.iter().enumerate() {
+                    if i > 0 {
+                        prefix.push(',');
+                    }
+                    prefix.push_str(&command_block_view_json(b).to_string());
+                }
+                if !init.is_empty() {
+                    prefix.push(',');
+                }
+                prefix.push_str(&last_without_dur);
+                prefix.push_str(",\"duration_ms\":");
+                return Self::WithRunning {
+                    prefix: Arc::new(prefix),
+                    suffix: Arc::new("}]".to_owned()),
+                    block_id: last.id,
+                    captured_duration_ms,
+                };
+            }
+        }
+        let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+        Self::Static(Arc::new(serde_json::Value::Array(arr).to_string()))
+    }
+
+    fn render(&self, live_running: Option<(u64, u64)>) -> String {
+        match self {
+            Self::Static(json) => json.as_str().to_owned(),
+            Self::WithRunning {
+                prefix,
+                suffix,
+                block_id,
+                captured_duration_ms,
+            } => {
+                let dur = match live_running {
+                    Some((live_id, live_dur)) if live_id == *block_id => {
+                        live_dur.max(*captured_duration_ms)
+                    }
+                    _ => *captured_duration_ms,
+                };
+                format!("{prefix}{dur}{suffix}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct PublishedBlocksState {
     local_id: u64,
     term_blocks_gen: u64,
@@ -754,7 +824,7 @@ struct PublishedBlocksState {
     grid_blocks_gen: u64,
     alt_screen: bool,
     sync_held: bool,
-    blocks_json: Option<Arc<String>>,
+    payload: Option<PublishedBlocksPayload>,
 }
 
 struct Shared {
@@ -5707,20 +5777,15 @@ unsafe fn grid_lock_inner(
                 guard.info.generation = guard.info.generation.saturating_add(1);
             }
             if guard.has_frame {
-                let serialized = captured_blocks.map(|opt| {
-                    opt.map(|blocks| {
-                        let arr: Vec<serde_json::Value> =
-                            blocks.iter().map(command_block_view_json).collect();
-                        Arc::new(serde_json::Value::Array(arr).to_string())
-                    })
-                });
+                let serialized = captured_blocks
+                    .map(|opt| opt.map(|blocks| PublishedBlocksPayload::from_blocks(&blocks)));
                 // Coordinate with `locals` so a concurrent eviction (`evict_warm_overflow`,
                 // `evict_excess`, `stash_retained`, `thurm_evict_pane`) cannot be overwritten by
                 // an in-flight grid lock for the evicted `LocalEntry`.
                 let locals = c.shared.locals.lock();
                 if locals.get(&pane).is_some_and(|cur| cur.id == local_id) {
                     let mut published = c.shared.published_blocks.lock();
-                    let blocks_json = match serialized {
+                    let payload = match serialized {
                         Some(fresh) => {
                             guard.last_captured_blocks_key =
                                 Some((local_id, term_blocks_gen, display_offset, alt_screen));
@@ -5734,7 +5799,7 @@ unsafe fn grid_lock_inner(
                                     && prev.display_offset == display_offset
                                     && prev.alt_screen == alt_screen
                             })
-                            .and_then(|prev| prev.blocks_json.clone()),
+                            .and_then(|prev| prev.payload.clone()),
                     };
                     published.insert(
                         pane,
@@ -5745,7 +5810,7 @@ unsafe fn grid_lock_inner(
                             grid_blocks_gen: guard.info.blocks_generation,
                             alt_screen,
                             sync_held: false,
-                            blocks_json,
+                            payload,
                         },
                     );
                 } else {
@@ -6385,10 +6450,30 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
         if published.alt_screen {
             return 0;
         }
-        let Some(cached) = published.blocks_json else {
+        let Some(payload) = published.payload else {
             return -1;
         };
-        let ptr = into_c(cached.as_str().to_owned());
+        let live_running = match &payload {
+            PublishedBlocksPayload::Static(_) => None,
+            PublishedBlocksPayload::WithRunning { .. } => {
+                let guard = local.pane.lock();
+                let Some(l) = guard.as_ref() else {
+                    return 0;
+                };
+                let live_matches = !published.sync_held
+                    && !l.term.in_sync()
+                    && published.local_id == local.id
+                    && published.term_blocks_gen == l.term.blocks_generation()
+                    && published.display_offset == l.term.display_offset()
+                    && published.alt_screen == l.term.is_alt_screen();
+                if live_matches {
+                    l.term.running_block_duration_ms()
+                } else {
+                    None
+                }
+            }
+        };
+        let ptr = into_c(payload.render(live_running));
         if ptr.is_null() {
             return 0;
         }
@@ -6396,7 +6481,7 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
         return 1;
     }
 
-    let blocks = {
+    let live_running = {
         let guard = local.pane.lock();
         let Some(l) = guard.as_ref() else {
             return 0;
@@ -6413,10 +6498,12 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
         if l.term.is_alt_screen() {
             return 0;
         }
-        l.term.command_blocks()
+        l.term.running_block_duration_ms()
     };
-    let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
-    let ptr = into_c(serde_json::Value::Array(arr).to_string());
+    let Some(payload) = published.payload else {
+        return -1;
+    };
+    let ptr = into_c(payload.render(live_running));
     if ptr.is_null() {
         return 0;
     }
@@ -14650,9 +14737,11 @@ command_glob = "sudo *"
         let running_grid = lock_since(after_sync.generation);
         assert!(running_grid.blocks_generation > after_sync.blocks_generation);
 
-        // Advance the frozen clock by 5 s without changing blocks_generation: `allow_cached_snapshot = true`
-        // must reuse the capture from `running_grid` (duration_ms == 0), while `allow_cached_snapshot = false`
-        // must compute the fresh live elapsed duration (>= 5000 ms).
+        // Advance the frozen clock by 5 s without changing blocks_generation: an elapsed-only
+        // refresh (`allow_cached_snapshot = false`) splices the fresh live duration (>= 5000 ms),
+        // and a subsequent key-change fetch (`allow_cached_snapshot = true`, as after returning to
+        // a warm pane with unchanged layout/viewport) also splices the live duration (>= 7000 ms)
+        // so the running timer never jumps backward, without re-collecting the block list.
         {
             let local = c.shared.local_entry(1).unwrap();
             let mut guard = local.pane.lock();
@@ -14662,37 +14751,6 @@ command_glob = "sudo *"
                 .term
                 .test_advance_time(Duration::from_secs(5));
         }
-        let mut cached_running_json: *mut c_char = std::ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                thurm_pane_blocks_json_sync(
-                    client,
-                    1,
-                    running_grid.blocks_generation,
-                    true,
-                    &mut cached_running_json,
-                )
-            },
-            1
-        );
-        let cached_running_vals: Vec<serde_json::Value> = serde_json::from_str(
-            unsafe { CStr::from_ptr(cached_running_json) }
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
-        unsafe { thurm_string_free(cached_running_json) };
-        let cached_running_dur = cached_running_vals
-            .iter()
-            .find(|v| v["command"] == "bg-finish")
-            .unwrap()["duration_ms"]
-            .as_u64()
-            .unwrap();
-        assert_eq!(
-            cached_running_dur, 0,
-            "key-changed fetch must reuse the captured snapshot without recomputing live duration"
-        );
-
         let mut live_elapsed_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -14721,7 +14779,49 @@ command_glob = "sudo *"
             .unwrap();
         assert!(
             live_elapsed_dur >= 5_000,
-            "elapsed-only refresh must recompute fresh live duration (got {live_elapsed_dur} ms)"
+            "elapsed-only refresh must splice fresh live duration (got {live_elapsed_dur} ms)"
+        );
+
+        // Simulate returning to a warm pane 2 s later with no block/viewport change: the first
+        // key-changed fetch (`allow_cached_snapshot = true`) must not jump backward to 0 ms.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .term
+                .test_advance_time(Duration::from_secs(2));
+        }
+        let mut resub_running_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    true,
+                    &mut resub_running_json,
+                )
+            },
+            1
+        );
+        let resub_running_vals: Vec<serde_json::Value> = serde_json::from_str(
+            unsafe { CStr::from_ptr(resub_running_json) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { thurm_string_free(resub_running_json) };
+        let resub_running_dur = resub_running_vals
+            .iter()
+            .find(|v| v["command"] == "bg-finish")
+            .unwrap()["duration_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            resub_running_dur >= 7_000,
+            "warm resubscribe key-change fetch must keep running timer monotonic (got {resub_running_dur} ms)"
         );
 
         // Background PTY finishes `bg-finish` and scrolls a second command onto screen BEFORE

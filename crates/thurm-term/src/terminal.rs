@@ -1095,6 +1095,23 @@ impl Terminal {
         self.blocks_generation
     }
 
+    /// Returns `(block_id, elapsed_ms)` for the currently running command block, if any, in O(1)
+    /// without scanning or cloning the block list.
+    pub fn running_block_duration_ms(&self) -> Option<(u64, u64)> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let block = self.blocks.back()?;
+        if block.phase != BlockPhase::Running {
+            return None;
+        }
+        let started = block.started_at?;
+        Some((
+            block.id,
+            self.now().saturating_duration_since(started).as_millis() as u64,
+        ))
+    }
+
     fn bump_blocks_generation(&mut self) {
         self.blocks_generation = self.blocks_generation.wrapping_add(1);
     }
