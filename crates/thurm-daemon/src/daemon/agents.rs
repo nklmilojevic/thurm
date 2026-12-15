@@ -28,7 +28,7 @@ const GIT_PROBE_DEDUP_TTL: Duration = Duration::from_millis(1500);
 const GIT_PROBE_CACHE_MAX: usize = 128;
 
 struct GitProbeCache {
-    entries: HashMap<String, (Instant, Option<thurm_proto::GitInfo>)>,
+    entries: HashMap<String, (Instant, thurm_proto::GitInfo)>,
 }
 
 impl GitProbeCache {
@@ -42,33 +42,45 @@ impl GitProbeCache {
         &mut self,
         cwd: &str,
         mut now: impl FnMut() -> Instant,
-        probe: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
+        resolve_root: impl FnOnce(&str) -> Option<String>,
+        probe_root: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
     ) -> Option<thurm_proto::GitInfo> {
+        let root = resolve_root(cwd)?;
         let started = now();
-        if let Some((at, info)) = self.entries.get(cwd)
+        if let Some((at, info)) = self.entries.get(&root)
             && started.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
         {
-            return info.clone();
+            return Some(info.clone());
         }
-        let info = probe(cwd);
+        let Some(info) = probe_root(&root) else {
+            // Do not cache negative results: a newly opened pane after `git init` must
+            // discover the repository on its first probe instead of waiting 30 s.
+            self.entries.remove(&root);
+            return None;
+        };
         let finished = now();
-        if self.entries.len() >= GIT_PROBE_CACHE_MAX && !self.entries.contains_key(cwd) {
+        if self.entries.len() >= GIT_PROBE_CACHE_MAX && !self.entries.contains_key(&root) {
             self.entries.retain(|_, (at, _)| {
                 finished.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
             });
-            if self.entries.len() >= GIT_PROBE_CACHE_MAX {
-                self.entries.clear();
+            if self.entries.len() >= GIT_PROBE_CACHE_MAX
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
             }
         }
-        self.entries
-            .insert(cwd.to_owned(), (finished, info.clone()));
-        info
+        self.entries.insert(root, (finished, info.clone()));
+        Some(info)
     }
 }
 
 impl Daemon {
     /// Runs the git probes requested by the monitor, one at a time, deduplicating bursts of
-    /// probes for the same `cwd` across panes within a short TTL window.
+    /// probes for the same worktree across panes within a short TTL window.
     pub fn git_worker(self: Arc<Self>) {
         let mut cache = GitProbeCache::new();
         loop {
@@ -103,7 +115,12 @@ impl Daemon {
                     continue;
                 }
             }
-            let info = cache.get_or_probe(&cwd, Instant::now, crate::git::probe);
+            let info = cache.get_or_probe(
+                &cwd,
+                Instant::now,
+                crate::git::worktree_root,
+                crate::git::probe,
+            );
             let mut st = pane.state.lock();
             if st.is_hidden() {
                 continue;
@@ -1538,6 +1555,7 @@ mod git_probe_cache_tests {
         let first = cache.get_or_probe(
             "/repo",
             || t0,
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("main"))
@@ -1546,10 +1564,11 @@ mod git_probe_cache_tests {
         assert_eq!(first, Some(fake_git("main")));
         assert_eq!(calls, 1);
 
-        // Same cwd within TTL hits cache without re-running probe.
+        // Same worktree within TTL hits cache without re-running probe.
         let second = cache.get_or_probe(
             "/repo",
             || t0 + Duration::from_millis(500),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("stale"))
@@ -1558,10 +1577,11 @@ mod git_probe_cache_tests {
         assert_eq!(second, Some(fake_git("main")));
         assert_eq!(calls, 1);
 
-        // Different cwd probes independently.
+        // Different worktree probes independently.
         let other = cache.get_or_probe(
             "/other",
             || t0 + Duration::from_millis(500),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 None
@@ -1574,6 +1594,7 @@ mod git_probe_cache_tests {
         let refreshed = cache.get_or_probe(
             "/repo",
             || t0 + GIT_PROBE_DEDUP_TTL,
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("feat"))
@@ -1581,6 +1602,119 @@ mod git_probe_cache_tests {
         );
         assert_eq!(refreshed, Some(fake_git("feat")));
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn shares_status_probe_across_subdirs_and_separates_nested_or_distinct_worktrees() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut probed_roots: Vec<String> = Vec::new();
+        let resolve = |cwd: &str| -> Option<String> {
+            if cwd.starts_with("/repo/nested") {
+                Some("/repo/nested".into())
+            } else if cwd.starts_with("/repo") {
+                Some("/repo".into())
+            } else if cwd.starts_with("/wt2") {
+                Some("/wt2".into())
+            } else {
+                None
+            }
+        };
+
+        let sub1 = cache.get_or_probe(
+            "/repo/src/a",
+            || t0,
+            resolve,
+            |root| {
+                probed_roots.push(root.to_owned());
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(sub1, Some(fake_git("main")));
+        assert_eq!(probed_roots, vec!["/repo"]);
+
+        // Sibling subdirectory in the same worktree reuses the cached status probe.
+        let sub2 = cache.get_or_probe(
+            "/repo/tests/b",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |root| {
+                probed_roots.push(root.to_owned());
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(sub2, Some(fake_git("main")));
+        assert_eq!(probed_roots, vec!["/repo"]);
+
+        // Nested repository and distinct worktree each probe independently.
+        let nested = cache.get_or_probe(
+            "/repo/nested/pkg",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |root| {
+                probed_roots.push(root.to_owned());
+                Some(fake_git("nested-branch"))
+            },
+        );
+        assert_eq!(nested, Some(fake_git("nested-branch")));
+
+        let wt2 = cache.get_or_probe(
+            "/wt2/src",
+            || t0 + Duration::from_millis(200),
+            resolve,
+            |root| {
+                probed_roots.push(root.to_owned());
+                Some(fake_git("wt2-branch"))
+            },
+        );
+        assert_eq!(wt2, Some(fake_git("wt2-branch")));
+        assert_eq!(probed_roots, vec!["/repo", "/repo/nested", "/wt2"]);
+    }
+
+    #[test]
+    fn negative_miss_is_not_cached_within_ttl() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // First probe returns None (e.g. just before `git init`).
+        let miss = cache.get_or_probe(
+            "/new-repo",
+            || t0,
+            |_| None,
+            |_| {
+                calls += 1;
+                Some(fake_git("unexpected"))
+            },
+        );
+        assert_eq!(miss, None);
+        assert_eq!(calls, 0);
+
+        // Even when root resolution succeeds but probe returns None, the miss is not cached.
+        let probe_miss = cache.get_or_probe(
+            "/new-repo",
+            || t0 + Duration::from_millis(50),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(probe_miss, None);
+        assert_eq!(calls, 1);
+
+        // A second pane arriving within the TTL still probes and sees the newly created repo.
+        let found = cache.get_or_probe(
+            "/new-repo",
+            || t0 + Duration::from_millis(100),
+            |d| Some(d.to_owned()),
+            |_| {
+                calls += 1;
+                Some(fake_git("main"))
+            },
+        );
+        assert_eq!(found, Some(fake_git("main")));
+        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -1592,6 +1726,7 @@ mod git_probe_cache_tests {
         let first = cache.get_or_probe(
             "/slow-repo",
             || clock.get(),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 clock.set(clock.get() + GIT_PROBE_DEDUP_TTL + Duration::from_millis(250));
@@ -1605,6 +1740,7 @@ mod git_probe_cache_tests {
         let immediate = cache.get_or_probe(
             "/slow-repo",
             || clock.get(),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("unexpected"))
@@ -1618,6 +1754,7 @@ mod git_probe_cache_tests {
         let within_ttl = cache.get_or_probe(
             "/slow-repo",
             || clock.get(),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("unexpected"))
@@ -1631,6 +1768,7 @@ mod git_probe_cache_tests {
         let refreshed = cache.get_or_probe(
             "/slow-repo",
             || clock.get(),
+            |d| Some(d.to_owned()),
             |_| {
                 calls += 1;
                 Some(fake_git("next"))
@@ -1642,12 +1780,45 @@ mod git_probe_cache_tests {
 
     #[test]
     fn cache_remains_bounded_at_cap() {
+        // Fill with live fresh entries having increasing timestamps; inserting one more evicts
+        // only the oldest entry and keeps all other fresh entries warm.
         let mut cache = GitProbeCache::new();
         let t0 = Instant::now();
-        for i in 0..(GIT_PROBE_CACHE_MAX + 32) {
-            cache.get_or_probe(&format!("/repo/{i}"), || t0, |_| None);
+        for i in 0..GIT_PROBE_CACHE_MAX {
+            let ti = t0 + Duration::from_millis(i as u64);
+            cache.get_or_probe(
+                &format!("/repo/{i}"),
+                || ti,
+                |d| Some(d.to_owned()),
+                |_| Some(fake_git(&format!("b{i}"))),
+            );
         }
-        assert!(cache.entries.len() <= GIT_PROBE_CACHE_MAX);
+        assert_eq!(cache.entries.len(), GIT_PROBE_CACHE_MAX);
+
+        let t_extra = t0 + Duration::from_millis(GIT_PROBE_CACHE_MAX as u64);
+        cache.get_or_probe(
+            "/repo/extra",
+            || t_extra,
+            |d| Some(d.to_owned()),
+            |_| Some(fake_git("extra")),
+        );
+        assert_eq!(cache.entries.len(), GIT_PROBE_CACHE_MAX);
+        assert!(
+            !cache.entries.contains_key("/repo/0"),
+            "oldest entry must be evicted"
+        );
+        let mut probes = 0usize;
+        let hit = cache.get_or_probe(
+            "/repo/1",
+            || t_extra,
+            |d| Some(d.to_owned()),
+            |_| {
+                probes += 1;
+                Some(fake_git("miss"))
+            },
+        );
+        assert_eq!(hit, Some(fake_git("b1")));
+        assert_eq!(probes, 0, "non-evicted fresh entry must still hit");
 
         // At capacity with mixed expired and fresh entries, selective TTL pruning evicts
         // only expired keys and preserves fresh siblings.
@@ -1657,6 +1828,7 @@ mod git_probe_cache_tests {
             mixed.get_or_probe(
                 &format!("/expired/{i}"),
                 || t0,
+                |d| Some(d.to_owned()),
                 |_| Some(fake_git("old")),
             );
         }
@@ -1665,17 +1837,24 @@ mod git_probe_cache_tests {
             mixed.get_or_probe(
                 &format!("/fresh/{i}"),
                 || t_fresh,
+                |d| Some(d.to_owned()),
                 |_| Some(fake_git("fresh")),
             );
         }
         assert_eq!(mixed.entries.len(), GIT_PROBE_CACHE_MAX);
         let t_now = t0 + GIT_PROBE_DEDUP_TTL;
-        mixed.get_or_probe("/trigger", || t_now, |_| Some(fake_git("new")));
+        mixed.get_or_probe(
+            "/trigger",
+            || t_now,
+            |d| Some(d.to_owned()),
+            |_| Some(fake_git("new")),
+        );
         assert_eq!(mixed.entries.len(), (GIT_PROBE_CACHE_MAX - half) + 1);
         let mut fresh_probes = 0usize;
         let hit = mixed.get_or_probe(
             "/fresh/0",
             || t_now,
+            |d| Some(d.to_owned()),
             |_| {
                 fresh_probes += 1;
                 Some(fake_git("miss"))

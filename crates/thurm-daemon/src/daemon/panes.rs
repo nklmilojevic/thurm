@@ -777,9 +777,9 @@ impl Daemon {
                 update_carry(&mut st.forwarded_carry, &data);
                 if !data.is_empty() {
                     st.ring.push_output(&data);
-                    let password_mode = st.info.password_input || st.pty.password_mode();
-                    st.replay.push_output(&data, password_mode);
                 }
+                let password_mode = st.info.password_input || st.pty.password_mode();
+                st.replay.push_output(&data, password_mode);
                 let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {

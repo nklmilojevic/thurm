@@ -218,7 +218,9 @@ fn seen_in(tree: &[procinfo::ProcRow], found: &procinfo::Listening) -> Seen {
         if listeners.is_empty() {
             continue;
         }
-        let full_command = procinfo::command_line(*pid).unwrap_or_else(|| command.clone());
+        let full_command = procinfo::sanitize_process_label(
+            &procinfo::command_line(*pid).unwrap_or_else(|| command.clone()),
+        );
         for l in listeners {
             ports.push(PortEntry {
                 port: l.port,

@@ -324,12 +324,8 @@ impl<V> RecencyMap<V> {
         None
     }
 
-    fn into_ordered(mut self) -> Vec<(String, V)> {
-        let mut out = Vec::with_capacity(self.entries.len());
-        while let Some(pair) = self.pop_oldest() {
-            out.push(pair);
-        }
-        out
+    fn into_ordered(mut self) -> impl Iterator<Item = (String, V)> {
+        std::iter::from_fn(move || self.pop_oldest())
     }
 }
 
@@ -6100,7 +6096,7 @@ mod tests {
         assert_eq!(dup.len(), 3);
         assert_eq!(dup.get("a"), Some(&10));
         assert_eq!(
-            dup.into_ordered(),
+            dup.into_ordered().collect::<Vec<_>>(),
             vec![("b".into(), 2), ("c".into(), 3), ("a".into(), 10)]
         );
 

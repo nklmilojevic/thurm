@@ -303,9 +303,13 @@ impl ReplayRing {
             return;
         }
         let len = text.len();
+        let mut owned = text.into_owned();
+        if owned.capacity() > len.saturating_mul(2) && owned.capacity().saturating_sub(len) > 256 {
+            owned.shrink_to_fit();
+        }
         self.events.push_back(ReplayEvent::Output {
             dt_us,
-            data: text.into_owned(),
+            data: owned,
             suppressed,
         });
         self.total_bytes = self.total_bytes.saturating_add(len);
@@ -1105,5 +1109,35 @@ mod tests {
         let borrowed_lossy = ring.decode_utf8_stream(&b"hi\xff\xf0\x9f"[..]);
         assert!(matches!(borrowed_lossy, Cow::Owned(ref s) if s == "hi\u{FFFD}"));
         assert_eq!(ring.decode_utf8_stream(&b"\x9a\x80"[..]), "🚀");
+    }
+
+    #[test]
+    fn concealed_multibyte_output_does_not_retain_oversized_filter_capacity() {
+        let mut ring = ReplayRing::new(sz(80, 24));
+        // 4096 4-byte UTF-8 characters = 16 KiB raw input, filtered down to 4 KiB spaces.
+        let mut raw = Vec::with_capacity(16 * 1024 + 16);
+        raw.extend_from_slice(b"\x1b[8m");
+        for _ in 0..4096 {
+            raw.extend_from_slice("🚀".as_bytes());
+        }
+        raw.extend_from_slice(b"\x1b[28m");
+        ring.push_output_at(&raw, false, 1_000);
+
+        assert_eq!(ring.events.len(), 1);
+        let ReplayEvent::Output { data, .. } = &ring.events[0] else {
+            panic!("expected ReplayEvent::Output");
+        };
+        assert!(
+            data.len() < 4200,
+            "concealed emoji must collapse to spaces: len={}",
+            data.len()
+        );
+        assert!(
+            data.capacity() <= data.len().saturating_mul(2),
+            "retained event held oversized capacity {} for len {} (raw was {})",
+            data.capacity(),
+            data.len(),
+            raw.len()
+        );
     }
 }

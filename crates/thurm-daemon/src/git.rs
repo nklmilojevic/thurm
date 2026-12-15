@@ -30,39 +30,125 @@ const MAX_DIFF_FILES: usize = 200;
 use thurm_proto::{GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo};
 
 /// Resolves the repository work-tree root and branch in a single `git rev-parse` call,
-/// falling back only on detached `HEAD` (`--short HEAD`) or unborn repositories (`--show-toplevel`).
-/// Returns `(root, branch, has_head)`.
+/// falling back only on detached `HEAD` (`--short HEAD^{commit}`), unborn repositories, or
+/// ambiguous `HEAD` refs. Returns `(root, branch, has_head)`.
 fn probe_repo_and_branch(cwd: &str) -> Option<(String, String, bool)> {
-    let (code, out) = run_git(cwd, &["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])?;
+    let (code, out) = run_git(
+        cwd,
+        &["rev-parse", "--show-toplevel", "--abbrev-ref", "--verify", "HEAD"],
+    )?;
     if code == Some(0) {
         let trimmed = out.strip_suffix('\n').unwrap_or(&out);
         // Git branch names cannot contain `\n`, whereas the work-tree path can, so split on
-        // the last newline to separate `<toplevel>` from `<branch>`.
-        let (root_str, branch_str) = trimmed.rsplit_once('\n')?;
-        if root_str.is_empty() {
-            return None;
+        // the last newline to separate `<toplevel>` from `<branch>`. Guard against root-only
+        // output (e.g. an ambiguous `HEAD` ref where Git exits 0 after printing only the
+        // work-tree path, which itself may contain `\n`).
+        if !Path::new(trimmed).is_dir()
+            && let Some((root_str, branch_str)) = trimmed.rsplit_once('\n')
+            && !root_str.is_empty()
+            && !branch_str.trim().is_empty()
+        {
+            let root = root_str.to_owned();
+            let mut branch = branch_str.trim().to_owned();
+            if branch == "HEAD" {
+                // Detached: show the short commit instead.
+                branch = git(&root, &["rev-parse", "--verify", "--short", "HEAD^{commit}"])
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
+            }
+            return Some((root, branch, true));
         }
-        let root = root_str.to_owned();
-        let mut branch = branch_str.trim().to_owned();
-        if branch == "HEAD" {
-            // Detached: show the short commit instead.
-            branch = git(cwd, &["rev-parse", "--short", "HEAD"])
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default();
-        }
-        return Some((root, branch, true));
-    }
-    // Non-repo, bare repo, and `.git` directories emit nothing on stdout before exiting 128.
-    // An unborn repository emits `<toplevel>\nHEAD\n` before failing to resolve `HEAD`.
-    if out.is_empty() {
+    } else if out.is_empty() {
+        // Non-repo, bare repo, and `.git` directories emit nothing on stdout before exiting 128.
         return None;
     }
+
+    // Fallback for unborn repositories (`--verify HEAD` exited 128 after printing `<toplevel>`)
+    // and ambiguous `HEAD` refs (exited 0 without a branch line): resolve the work-tree root
+    // independently, then verify `HEAD` as a commit.
     let raw_root = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let root = raw_root.strip_suffix('\n').unwrap_or(&raw_root).to_owned();
     if root.is_empty() {
         return None;
     }
-    Some((root, String::new(), false))
+    if let Some(short_sha) = git(&root, &["rev-parse", "--verify", "--short", "HEAD^{commit}"]) {
+        let branch = git(&root, &["symbolic-ref", "--short", "HEAD"])
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| short_sha.trim().to_owned());
+        Some((root, branch, true))
+    } else {
+        Some((root, String::new(), false))
+    }
+}
+
+/// Fast worktree root resolution for probe deduplication, walking ancestors for a `.git`
+/// directory (containing `HEAD`) or `gitdir:` link file without spawning `git`.
+///
+/// Keeps separate worktrees, submodules, and nested repositories distinct, respects filesystem
+/// boundaries (`st_dev`), and returns `None` inside `.git` metadata directories. Falls back to
+/// `git rev-parse --show-toplevel` when `GIT_DIR` or `GIT_WORK_TREE` is set in the environment.
+pub fn worktree_root(cwd: &str) -> Option<String> {
+    let path = Path::new(cwd);
+    if !path.is_dir() {
+        return None;
+    }
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        let raw = git(cwd, &["rev-parse", "--show-toplevel"])?;
+        let root = raw.strip_suffix('\n').unwrap_or(&raw);
+        return (!root.is_empty()).then(|| root.to_owned());
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if canonical
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".git"))
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    let cross_fs = std::env::var("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+    #[cfg(unix)]
+    let start_dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&canonical).ok()?.dev()
+    };
+    let mut cur: Option<&Path> = Some(canonical.as_path());
+    while let Some(dir) = cur {
+        #[cfg(unix)]
+        if !cross_fs {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(dir)
+                && meta.dev() != start_dev
+            {
+                break;
+            }
+        }
+        if is_dot_git_entry(&dir.join(".git")) {
+            return dir.to_str().map(str::to_owned);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn is_dot_git_entry(dot_git: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dot_git) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return std::fs::metadata(dot_git.join("HEAD")).is_ok_and(|m| m.is_file());
+    }
+    if meta.is_file() {
+        use std::io::Read;
+        let Some((mut f, _)) = crate::transcript::open_regular_file(dot_git) else {
+            return false;
+        };
+        let mut buf = [0u8; 7];
+        return f.read_exact(&mut buf).is_ok() && &buf == b"gitdir:";
+    }
+    false
 }
 
 /// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
@@ -1144,6 +1230,20 @@ fn run_git_bounded_with_git_and_env(
     remove_env: &[&str],
     max_bytes: usize,
 ) -> Option<(Option<i32>, String, bool)> {
+    run_git_bounded_with_git_env_and_timeout(
+        git_bin, dir, args, extra_env, remove_env, max_bytes, TIMEOUT,
+    )
+}
+
+fn run_git_bounded_with_git_env_and_timeout(
+    git_bin: &std::ffi::OsStr,
+    dir: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    remove_env: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<(Option<i32>, String, bool)> {
     use std::io::Read;
 
     let mut cmd = Command::new(git_bin);
@@ -1200,7 +1300,7 @@ fn run_git_bounded_with_git_and_env(
         let _ = child.wait();
         return None;
     };
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     // Wait directly on stdout EOF or cap hit instead of polling with 10 ms sleeps.
     let (out, capped) = match done_rx.recv_deadline(deadline) {
         Ok(res) => res,
@@ -1987,5 +2087,209 @@ mod tests {
         assert!(detached.branch.chars().all(|c| c.is_ascii_hexdigit()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unborn_repo_with_staged_file_named_head_still_diffs_staged() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-unborn-head-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        run(&base, &["init", "-q", "-b", "main"]);
+        std::fs::write(base.join("HEAD"), "not a ref\n").unwrap();
+        run(&base, &["add", "HEAD"]);
+
+        let (root, branch, has_head) =
+            probe_repo_and_branch(base.to_str().unwrap()).expect("unborn repo with HEAD file");
+        assert_eq!(
+            Path::new(&root).canonicalize().unwrap(),
+            base.canonicalize().unwrap()
+        );
+        assert!(!has_head, "file named HEAD must not be treated as a commit");
+        assert!(branch.is_empty());
+
+        let staged =
+            diff_scoped(base.to_str().unwrap(), GitDiffScope::Staged).expect("staged diff");
+        assert_eq!(staged.files.len(), 1);
+        assert_eq!(staged.files[0].path, "HEAD");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ambiguous_head_ref_preserves_worktree_and_branch() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-ambiguous-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        run(&base, &["init", "-q", "-b", "main"]);
+        std::fs::write(base.join("a.txt"), "one\n").unwrap();
+        run(&base, &["add", "."]);
+        run(&base, &["commit", "-q", "-m", "init"]);
+        // Creating `refs/HEAD` makes `rev-parse --abbrev-ref --verify HEAD` emit only the
+        // work-tree root on stdout (no branch line) while exiting 0.
+        run(&base, &["update-ref", "refs/HEAD", "HEAD"]);
+        std::fs::write(base.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let info = probe(base.to_str().unwrap()).expect("worktree preserved on ambiguous HEAD");
+        assert_eq!(
+            Path::new(&info.root).canonicalize().unwrap(),
+            base.canonicalize().unwrap()
+        );
+        assert_eq!(info.branch, "main");
+        assert_eq!((info.added, info.removed), (1, 0));
+
+        let working = diff(base.to_str().unwrap()).expect("diff works on ambiguous HEAD");
+        assert_eq!(working.branch, "main");
+        assert_eq!(working.files.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_root_shares_subdirs_and_separates_nested_repos_and_worktrees() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-wt-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_repo = base.join("main-repo");
+        let sub_a = main_repo.join("a/deep");
+        let sub_b = main_repo.join("b");
+        let nested = main_repo.join("nested");
+        let nested_sub = nested.join("sub");
+        let linked_wt = base.join("linked-wt");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&nested_sub).unwrap();
+
+        run(&main_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(main_repo.join("f.txt"), "init\n").unwrap();
+        run(&main_repo, &["add", "f.txt"]);
+        run(&main_repo, &["commit", "-q", "-m", "init"]);
+        run(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                linked_wt.to_str().unwrap(),
+            ],
+        );
+        let linked_sub = linked_wt.join("dir");
+        std::fs::create_dir_all(&linked_sub).unwrap();
+
+        run(&nested, &["init", "-q", "-b", "nested-main"]);
+
+        let canon_main = std::fs::canonicalize(&main_repo).unwrap();
+        let canon_nested = std::fs::canonicalize(&nested).unwrap();
+        let canon_linked = std::fs::canonicalize(&linked_wt).unwrap();
+
+        assert_eq!(
+            worktree_root(sub_a.to_str().unwrap()).as_deref(),
+            canon_main.to_str()
+        );
+        assert_eq!(
+            worktree_root(sub_b.to_str().unwrap()).as_deref(),
+            canon_main.to_str()
+        );
+        assert_eq!(
+            worktree_root(nested_sub.to_str().unwrap()).as_deref(),
+            canon_nested.to_str()
+        );
+        assert_eq!(
+            worktree_root(linked_sub.to_str().unwrap()).as_deref(),
+            canon_linked.to_str()
+        );
+        assert!(worktree_root(main_repo.join(".git").to_str().unwrap()).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_triggers_when_git_exits_but_descendant_holds_stdout_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Cleanup {
+            base: std::path::PathBuf,
+            pidfile: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(raw) = std::fs::read_to_string(&self.pidfile)
+                    && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-stdout-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let pidfile = base.join("helper.pid");
+        let _guard = Cleanup {
+            base: base.clone(),
+            pidfile: pidfile.clone(),
+        };
+
+        let fake_git = base.join("fake-git.sh");
+        std::fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nsleep 3 &\necho $! > '{}'\nexit 0\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_git).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_git, perms).unwrap();
+
+        let start = Instant::now();
+        let res = run_git_bounded_with_git_env_and_timeout(
+            fake_git.as_os_str(),
+            base.to_str().unwrap(),
+            &[],
+            &[],
+            &[],
+            usize::MAX,
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            res.is_none(),
+            "runner must time out even after fake git exits if a descendant keeps stdout open"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout returned too late ({elapsed:?}); waited for descendant to close stdout"
+        );
     }
 }

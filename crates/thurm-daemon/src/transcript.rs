@@ -204,12 +204,15 @@ impl TitleReader {
         }
     }
 
+    fn may_contain_entry(line: &[u8]) -> bool {
+        TITLE_NEEDLE.find(line).is_some()
+            || SESSION_INFO_NEEDLE.find(line).is_some()
+            || INTERRUPTED_NEEDLE.find(line).is_some()
+    }
+
     fn consume(&mut self, line: &[u8]) {
         // Most lines are large messages; only parse the ones that can be titles or interrupts.
-        if TITLE_NEEDLE.find(line).is_none()
-            && SESSION_INFO_NEEDLE.find(line).is_none()
-            && INTERRUPTED_NEEDLE.find(line).is_none()
-        {
+        if !Self::may_contain_entry(line) {
             return;
         }
         match serde_json::from_slice::<Entry>(line) {
@@ -559,17 +562,28 @@ mod tests {
         big.extend_from_slice(br#"{"type":"assistant","text":""#);
         big.extend_from_slice(&filler);
         big.extend_from_slice(br#""}"#);
+        assert!(
+            !TitleReader::may_contain_entry(&big),
+            "prefilter must reject large unrelated assistant lines before JSON parsing"
+        );
         r.consume(&big);
         assert_eq!(r.title(), None);
         assert!(!r.take_interrupted());
 
-        r.consume(br#"{"type":"ai-title","aiTitle":"Generated"}"#);
+        let ai_line = br#"{"type":"ai-title","aiTitle":"Generated"}"#;
+        assert!(TitleReader::may_contain_entry(ai_line));
+        r.consume(ai_line);
         assert_eq!(r.title(), Some("Generated"));
 
-        r.consume(br#"{"type":"session_info","name":"Named"}"#);
+        let session_line = br#"{"type":"session_info","name":"Named"}"#;
+        assert!(TitleReader::may_contain_entry(session_line));
+        r.consume(session_line);
         assert_eq!(r.title(), Some("Named"));
 
-        r.consume(br#"{"type":"user","interruptedMessageId":"m1","isSidechain":false}"#);
+        let interrupted_line =
+            br#"{"type":"user","interruptedMessageId":"m1","isSidechain":false}"#;
+        assert!(TitleReader::may_contain_entry(interrupted_line));
+        r.consume(interrupted_line);
         assert!(r.take_interrupted());
     }
 }
