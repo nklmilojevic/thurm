@@ -4774,6 +4774,73 @@ fn reconcile_blocks_scrollback_top_pin_and_zero_scrollback_stacking() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].command, "cmd2");
 
+    // 1b. set_config shrinking scrollback invalidates scrollback_top_pin, evicts/unfolds,
+    // and bumps blocks_generation.
+    let mut shrink_t = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 5,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 1_000,
+            ..Default::default()
+        },
+    );
+    // Block 1: fully pushed past the post-shrink scrollback window (will be evicted).
+    shrink_t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07old_cmd\r\n\x1b]133;C\x07old_out\r\n\x1b]133;D;0\x07",
+    );
+    let old_id = shrink_t.command_blocks()[0].id;
+    assert_eq!(shrink_t.toggle_block_fold(old_id), Some(true));
+    // Block 2: prompt starts near top of scrollback, output spans > 700 lines so shrinking
+    // scrollback prunes its prompt while keeping its tail (auto-unfolds).
+    shrink_t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07span_cmd\r\n\x1b]133;C\x07");
+    for i in 0..800 {
+        shrink_t.advance(format!("span-line-{i}\r\n").as_bytes());
+    }
+    shrink_t.advance(b"\x1b]133;D;0\x07");
+    let span_id = shrink_t.command_blocks()[1].id;
+    assert_eq!(shrink_t.toggle_block_fold(span_id), Some(true));
+    assert!(shrink_t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value));
+
+    let g_before_shrink = shrink_t.blocks_generation();
+    shrink_t.set_config(EngineConfig {
+        scrollback: 10,
+        ..Default::default()
+    });
+    assert!(
+        shrink_t.blocks_generation() > g_before_shrink,
+        "shrinking scrollback must bump blocks_generation"
+    );
+    let after_shrink = shrink_t.command_blocks();
+    assert!(
+        !after_shrink.iter().any(|b| b.id == old_id),
+        "old block must be evicted on scrollback shrink: {after_shrink:?}"
+    );
+    let span_block = after_shrink
+        .iter()
+        .find(|b| b.id == span_id)
+        .expect("spanning block tail must survive");
+    assert!(
+        !span_block.folded,
+        "spanning block whose prompt was pruned must auto-unfold"
+    );
+
+    // 1c. RIS (\x1bc) evicts blocks and bumps blocks_generation.
+    let g_before_ris = shrink_t.blocks_generation();
+    shrink_t.advance(b"\x1bc");
+    assert!(
+        shrink_t.blocks_generation() > g_before_ris,
+        "RIS must bump blocks_generation"
+    );
+    assert!(
+        shrink_t.command_blocks().is_empty(),
+        "RIS must evict prior blocks: {:?}",
+        shrink_t.command_blocks()
+    );
+
     // 2. scrollback == 0: O(B) stacked clamping evicts older finished blocks clamped to row 0
     // while keeping the newest block at row 0.
     let mut z = Terminal::new(
@@ -4801,6 +4868,38 @@ fn reconcile_blocks_scrollback_top_pin_and_zero_scrollback_stacking() {
         "older clamped row-0 blocks must be evicted: {zblocks:?}"
     );
     assert_eq!(zblocks.last().unwrap().command, "zcmd7");
+
+    // 2b. Zero-scrollback Pass 2 clamping: two finished blocks with no output (end_col == 0)
+    // placed on the bottom row survive Pass 1 when bulk-scrolled in one advance(), then Pass 2
+    // evicts the older row-0 block, keeps the newest row-0 block, and bumps blocks_generation.
+    let mut z2 = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    // Move to the bottom row (row 3) and create two finished no-output blocks on row 3.
+    z2.advance(
+        b"\r\n\r\n\r\n\x1b]133;A\x07$ \x1b]133;B\x07empty1\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07empty2\x1b]133;C\x07\x1b]133;D;0\x07",
+    );
+    assert_eq!(z2.command_blocks().len(), 2);
+    let g_before_bulk = z2.blocks_generation();
+    // Bulk-scroll 3 lines in one advance(): delta == 3 == last_end_row, so both blocks pass
+    // Pass 1 while both clamped at row 0; Pass 2 must evict empty1 and keep empty2.
+    z2.advance(b"\r\n\r\n\r\n");
+    assert!(
+        z2.blocks_generation() > g_before_bulk,
+        "Pass 2 row-0 eviction must bump blocks_generation"
+    );
+    let z2_blocks = z2.command_blocks();
+    assert_eq!(z2_blocks.len(), 1, "Pass 2 must evict older row-0 block: {z2_blocks:?}");
+    assert_eq!(z2_blocks[0].command, "empty2");
 }
 
 #[test]
@@ -4952,6 +5051,9 @@ fn scrollback_scans_strictly_blank_sgr8_concealed_text() {
     let block_text = t.block_output_text(block_id, 0).expect("block output");
     assert!(!block_text.contains("TOP_SECRET_TOKEN"), "{block_text:?}");
     assert!(block_text.contains("VISIBLE_MARKER"), "{block_text:?}");
+    let fail = t.block_failure_context(block_id).expect("failure context");
+    assert!(!fail.output_tail.contains("TOP_SECRET_TOKEN"), "{:?}", fail.output_tail);
+    assert!(fail.output_tail.contains("VISIBLE_MARKER"), "{:?}", fail.output_tail);
 
     // 4. last_command (prompt_lines + export_lines(..., false)) must blank SGR 8.
     let last_cmd = t.last_command(120).expect("last command");
@@ -4963,4 +5065,362 @@ fn scrollback_scans_strictly_blank_sgr8_concealed_text() {
     small.advance(b"open \x1b[8mSMALL_SECRET\x1b[28m end\r\n");
     assert!(!small.search(Some("SMALL_SECRET"), SearchDirection::Backward));
     assert!(small.search(Some("open              end"), SearchDirection::Backward));
+
+    // 6. Multi-page SGR 8 fixture: style_id values are per-page in libghostty-vt, so page 0's
+    // visible `\x1b[32m` style_id collides numerically with page 1's first `\x1b[8m` style_id.
+    // All five extraction/search paths must reset their per-page style cache and blank page 1.
+    let mut mp = Terminal::new(
+        PaneSize {
+            cols: 200,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 2_000,
+            ..Default::default()
+        },
+    );
+    mp.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07mp-secret\r\n\x1b]133;C\x07");
+    let page0_node = mp.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut page1_y = None;
+    for i in 0..500 {
+        let cur_y = mp.vt.history() + mp.vt.cursor().1 as usize;
+        if let Some(r) = mp.vt.screen_ref(0, cur_y as u32)
+            && r.node != page0_node
+        {
+            page1_y = Some((cur_y, r.node));
+            break;
+        }
+        mp.advance(format!("\x1b[32mpage0-visible-line-{i:04}\x1b[0m\r\n").as_bytes());
+    }
+    let (p1_y, page1_node) = page1_y.expect("expected output to spill onto a second Ghostty page");
+    assert_ne!(page0_node, page1_node);
+    // Write SGR 8 as the very first styled content on page 1.
+    mp.advance(b"p1pre \x1b[8mPAGE1_SECRET_VALUE\x1b[28m p1post PAGE1_VISIBLE\r\n");
+    mp.advance(b"\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(
+        mp.vt.screen_ref(0, p1_y as u32).expect("page 1 line ref").node,
+        page1_node
+    );
+
+    assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Backward));
+    assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Forward));
+    assert!(mp.search(Some("PAGE1_VISIBLE"), SearchDirection::Backward));
+
+    mp.enter_copy_mode();
+    mp.copy_mode_key(CopyKey::Char('/'));
+    for ch in "PAGE1_SECRET_VALUE".chars() {
+        mp.copy_mode_key(CopyKey::Char(ch));
+    }
+    mp.copy_mode_key(CopyKey::Enter);
+    assert_eq!(mp.copy_mode_snapshot().unwrap().match_count, 0);
+    mp.copy_mode_key(CopyKey::Char('/'));
+    for ch in "PAGE1_VISIBLE".chars() {
+        mp.copy_mode_key(CopyKey::Char(ch));
+    }
+    mp.copy_mode_key(CopyKey::Enter);
+    assert_eq!(mp.copy_mode_snapshot().unwrap().match_count, 1);
+    mp.exit_copy_mode();
+
+    let mp_block_id = mp.command_blocks()[0].id;
+    let mp_out = mp.block_output_text(mp_block_id, 0).expect("mp block output");
+    assert!(!mp_out.contains("PAGE1_SECRET_VALUE"), "{mp_out:?}");
+    assert!(mp_out.contains("PAGE1_VISIBLE"), "{mp_out:?}");
+
+    let mp_fail = mp.block_failure_context(mp_block_id).expect("mp failure context");
+    assert!(!mp_fail.output_tail.contains("PAGE1_SECRET_VALUE"), "{:?}", mp_fail.output_tail);
+    assert!(mp_fail.output_tail.contains("PAGE1_VISIBLE"), "{:?}", mp_fail.output_tail);
+
+    let mp_last = mp.last_command(120).expect("mp last command");
+    assert!(!mp_last.contains("PAGE1_SECRET_VALUE"), "{mp_last:?}");
+    assert!(mp_last.contains("PAGE1_VISIBLE"), "{mp_last:?}");
+}
+
+#[test]
+fn blocks_generation_bumps_on_full_scrollback_prune_clear_screen_and_viewport_scroll() {
+    // 1. Full-scrollback page prune invalidates scrollback_top_pin and bumps blocks_generation
+    // even when surviving active-screen blocks are not evicted.
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 200,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 1,
+            ..Default::default()
+        },
+    );
+    // Advance onto a second Ghostty page so `keep_id` lives on page 1+ while `scrollback_top_pin`
+    // pins page 0. When page 0 is pruned, `keep_id` survives while shifting up.
+    let page0_node = t.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    for i in 0..500 {
+        let cur_y = t.vt.history() + t.vt.cursor().1 as usize;
+        if t.vt
+            .screen_ref(0, cur_y as u32)
+            .is_some_and(|r| r.node != page0_node)
+        {
+            break;
+        }
+        t.advance(format!("warm-{i}\r\n").as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+    let keep_id = t.command_blocks()[0].id;
+    assert!(t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value));
+
+    // Write enough lines to force page 0 to prune while keeping `keep_id` alive, and verify
+    // `blocks_generation` bumps on the exact write where `scrollback_top_pin` is lost.
+    let mut observed_prune_bump = false;
+    for i in 0..1_200 {
+        let prev_hist = t.vt.history();
+        let prev_gen = t.blocks_generation();
+        let prev_blocks = t.command_blocks();
+        t.advance(format!("tick-{i}\r\n").as_bytes());
+        let now_hist = t.vt.history();
+        let now_blocks = t.command_blocks();
+        if now_hist <= prev_hist && now_blocks.iter().any(|b| b.id == keep_id) {
+            assert!(
+                t.blocks_generation() > prev_gen,
+                "page prune with surviving blocks must bump blocks_generation even when history <= prev_hist"
+            );
+            assert_ne!(
+                prev_blocks[0].prompt_abs_row, now_blocks[0].prompt_abs_row,
+                "surviving block prompt_abs_row shifted on prune"
+            );
+            observed_prune_bump = true;
+            break;
+        }
+        if !now_blocks.iter().any(|b| b.id == keep_id) {
+            break;
+        }
+    }
+    assert!(
+        observed_prune_bump,
+        "expected to observe a scrollback page prune while block remained alive"
+    );
+
+    // 2. clear_screen() with top > 0 and history == 0 shifts active blocks up to row 0 and
+    // bumps blocks_generation.
+    let mut cs = term(40, 6);
+    cs.advance(b"above0\r\nabove1\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(cs.vt.history(), 0);
+    assert_eq!(cs.command_blocks()[0].prompt_abs_row, 2);
+    let g_before_cs = cs.blocks_generation();
+    cs.clear_screen();
+    assert!(
+        cs.blocks_generation() > g_before_cs,
+        "clear_screen with top > 0 and live blocks must bump blocks_generation"
+    );
+    assert_eq!(cs.command_blocks()[0].prompt_abs_row, 0);
+
+    // 3. Viewport scroll stays flat on blocks_generation when blocks are empty, and bumps
+    // blocks_generation across all scroll paths when blocks exist.
+    let mut empty = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    for i in 0..20 {
+        empty.advance(format!("plain-{i}\r\n").as_bytes());
+    }
+    let g_empty = empty.blocks_generation();
+    empty.scroll(ScrollCmd::PageUp);
+    empty.scroll(ScrollCmd::Top);
+    empty.scroll(ScrollCmd::Bottom);
+    empty.wheel(3, 0, 0, 0);
+    empty.scroll_to_bottom_if_needed();
+    assert_eq!(
+        empty.blocks_generation(),
+        g_empty,
+        "viewport scroll without blocks must not bump blocks_generation"
+    );
+
+    let mut sb = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    sb.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07first\r\n\x1b]133;C\x07FIND_TOP\r\n\x1b]133;D;0\x07");
+    for i in 0..15 {
+        sb.advance(format!("pad-{i}\r\n").as_bytes());
+    }
+    sb.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07out2\r\n\x1b]133;D;0\x07");
+
+    let g0 = sb.blocks_generation();
+    sb.scroll(ScrollCmd::Lines(3));
+    let g1 = sb.blocks_generation();
+    assert!(g1 > g0);
+
+    sb.scroll(ScrollCmd::Top);
+    let g2 = sb.blocks_generation();
+    assert!(g2 > g1);
+
+    sb.scroll(ScrollCmd::Bottom);
+    let g3 = sb.blocks_generation();
+    assert!(g3 > g2);
+
+    sb.wheel(2, 0, 0, 0);
+    let g4 = sb.blocks_generation();
+    assert!(g4 > g3);
+
+    assert!(sb.scroll_to_bottom_if_needed());
+    let g5 = sb.blocks_generation();
+    assert!(g5 > g4);
+
+    // No-op scroll_to_bottom_if_needed at bottom does not bump.
+    assert!(!sb.scroll_to_bottom_if_needed());
+    assert_eq!(sb.blocks_generation(), g5);
+
+    // PrevPrompt / NextPrompt (jump_prompt) bump blocks_generation.
+    sb.scroll(ScrollCmd::PrevPrompt);
+    let g6 = sb.blocks_generation();
+    assert!(g6 > g5);
+    sb.scroll(ScrollCmd::NextPrompt);
+    let g7 = sb.blocks_generation();
+    assert!(g7 > g6);
+
+    // search -> scroll_to_point bumps blocks_generation when scrolling to a match off-screen.
+    assert!(sb.search(Some("FIND_TOP"), SearchDirection::Backward));
+    let g8 = sb.blocks_generation();
+    assert!(g8 > g7);
+}
+
+#[test]
+fn extract_row_plain_preserves_styled_trailing_spaces_before_concealed_blanks() {
+    let mut t = term(30, 4);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+    // Line 0: "foo" + two green-bg trailing spaces + three concealed blank cells.
+    // The concealed blanks are past `last_non_blank_len` and must NOT strip the styled spaces.
+    t.advance(b"foo\x1b[42m  \x1b[0m\x1b[8m   \x1b[28m\r\n");
+    // Line 1: "bar" + concealed non-space secret at end -> must be blanked and trimmed to "bar".
+    t.advance(b"bar\x1b[8mSECRET\x1b[28m\r\n");
+    t.advance(b"\x1b]133;D;0\x07");
+
+    let block_id = t.command_blocks()[0].id;
+    let out = t.block_output_text(block_id, 0).expect("block output");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "foo  ", "styled trailing spaces must be preserved: {lines:?}");
+    assert_eq!(lines[1], "bar", "trailing concealed secret must be blanked and trimmed: {lines:?}");
+}
+
+#[test]
+fn scrollback_search_finds_soft_wrapped_non_ascii_ech_and_space_combining_marks() {
+    // 1. Soft-wrapped non-ASCII row with trailing blank cells on >= 32-row scrollback must not
+    // be skipped by search_candidate_lines (PLAIN trims trailing spaces, yet the remaining
+    // multi-byte UTF-8 byte length is still >= cols).
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    for i in 0..40 {
+        t.advance(format!("pad-{i:02}\r\n").as_bytes());
+    }
+    // 18 columns of 2-byte UTF-8 (`é` x 18 = 36 UTF-8 bytes >= 20 cols) + 2 spaces + "NEXT"
+    // soft-wraps onto the next row while ending in 2 trailing spaces that PLAIN trims.
+    let mut seq = String::new();
+    for _ in 0..18 {
+        seq.push('é');
+    }
+    seq.push_str("  NEXT\r\n");
+    t.advance(seq.as_bytes());
+    // Also verify overwriting a non-blank cell near the right margin with space on a wrapped
+    // non-ASCII row preserves the wrap and matches across the resulting 3 spaces.
+    let mut ov_seq = String::new();
+    for _ in 0..17 {
+        ov_seq.push('é');
+    }
+    ov_seq.push_str("X  CONT");
+    t.advance(ov_seq.as_bytes());
+    t.advance(b"\x1b[1A\x1b[18G \x1b[1B\r\n");
+    for i in 0..10 {
+        t.advance(format!("after-{i:02}\r\n").as_bytes());
+    }
+    let total1 = t.vt.history() + t.rows;
+    let refs1 = t
+        .vt
+        .row_refs(0, (total1 - 1) as u32)
+        .expect("row refs for wrapped non-ASCII test");
+    let re1 = regex::Regex::new("é  NEXT").unwrap();
+    assert!(
+        t.vt.search_candidate_lines(&refs1, &re1).is_some(),
+        "formatter prefilter must stay active (not fall back) for wrapped non-ASCII test"
+    );
+    assert!(
+        t.search(Some("é  NEXT"), SearchDirection::Backward),
+        "search must find match spanning trailing spaces on soft-wrapped non-ASCII row"
+    );
+    assert!(
+        t.search(Some("é   CONT"), SearchDirection::Backward),
+        "search must find match spanning space-erased trailing cells on soft-wrapped non-ASCII row"
+    );
+
+    // 2. Combining mark attached to a space-base cell (`' '` + U+0301) on >= 32-row scrollback
+    // must be found by Terminal::search even when PLAIN formatting strips it.
+    let mut t2 = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    t2.advance(b"\x1b[?2027h");
+    for i in 0..40 {
+        if i == 15 {
+            // Trailing space + combining acute accent (U+0301).
+            t2.advance("prefix \u{0301}\r\n".as_bytes());
+        } else {
+            t2.advance(format!("row-{i:02} ordinary ascii\r\n").as_bytes());
+        }
+    }
+    let total2 = t2.vt.history() + t2.rows;
+    let refs2 = t2
+        .vt
+        .row_refs(0, (total2 - 1) as u32)
+        .expect("row refs for combining-mark test");
+    let re2 = regex::Regex::new(" \u{0301}").unwrap();
+    let cands2 = t2
+        .vt
+        .search_candidate_lines(&refs2, &re2)
+        .expect("formatter prefilter must stay active for combining-mark test");
+    assert!(
+        cands2.contains(&15),
+        "row 15 with space + combining mark must be a candidate: {cands2:?}"
+    );
+    assert!(
+        t2.search(Some(" \u{0301}"), SearchDirection::Backward),
+        "search must find combining mark attached to space-base cell on >= 32-row scrollback"
+    );
+    assert!(
+        t2.search(Some(" \u{0301}"), SearchDirection::Forward),
+        "forward search must also find space + combining mark"
+    );
 }

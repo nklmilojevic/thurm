@@ -3131,4 +3131,89 @@ mod tests {
         };
         assert_eq!(CopyKey::from_key_event(&ctrl_shift_c), None);
     }
+
+    #[test]
+    fn default_for_each_copy_row_handles_trailing_wrap_and_stops_at_max_matches() {
+        use std::cell::Cell;
+
+        struct CountingGrid {
+            inner: MockGrid,
+            visited: Cell<usize>,
+        }
+
+        impl CopyGrid for CountingGrid {
+            fn cols(&self) -> usize {
+                self.inner.cols()
+            }
+
+            fn viewport_rows(&self) -> usize {
+                self.inner.viewport_rows()
+            }
+
+            fn total_rows(&self) -> usize {
+                self.inner.total_rows()
+            }
+
+            fn copy_row(&self, abs_row: usize) -> CopyRow {
+                self.visited.set(self.visited.get() + 1);
+                self.inner.copy_row(abs_row)
+            }
+        }
+
+        // 1. Default `for_each_copy_row` joins soft-wrapped rows and flushes a trailing
+        // `wrapped: true` last row cleanly.
+        let mut inner = MockGrid::from_lines(10, 4, &["prefixWRAP", "SPLIT mid ", "tail_wrap!"]);
+        inner.rows[0].wrapped = true;
+        inner.rows[2].wrapped = true;
+        let grid = CountingGrid {
+            inner,
+            visited: Cell::new(0),
+        };
+        let re_wrap = build_search_regex("WRAPSPLIT").unwrap();
+        let wrap_matches = find_grid_matches_with_regex(&grid, &re_wrap);
+        assert_eq!(wrap_matches.len(), 1);
+        assert_eq!(wrap_matches[0].start, CopyPoint::new(0, 6));
+        assert_eq!(wrap_matches[0].end, CopyPoint::new(1, 4));
+        assert_eq!(grid.visited.get(), 3);
+
+        // Trailing `wrapped: true` final row is still matched through CopyMode search.
+        let mut cm = CopyMode::new(&grid, CopyPoint::new(0, 0), 0);
+        for k in [
+            CopyKey::Char('/'),
+            CopyKey::Char('t'),
+            CopyKey::Char('a'),
+            CopyKey::Char('i'),
+            CopyKey::Char('l'),
+            CopyKey::Char('_'),
+            CopyKey::Char('w'),
+            CopyKey::Char('r'),
+            CopyKey::Char('a'),
+            CopyKey::Char('p'),
+            CopyKey::Char('!'),
+            CopyKey::Enter,
+        ] {
+            cm.handle_key(&grid, k);
+        }
+        assert_eq!(cm.snapshot(&grid).match_count, 1);
+
+        // 2. Row iteration stops early once `MAX_SEARCH_MATCHES` is reached.
+        let cols = 20usize;
+        let matches_per_row = cols;
+        let needed_rows = MAX_SEARCH_MATCHES / matches_per_row;
+        let total_rows = needed_rows + 100;
+        let line = "a".repeat(cols);
+        let line_refs: Vec<&str> = vec![line.as_str(); total_rows];
+        let big = CountingGrid {
+            inner: MockGrid::from_lines(cols, 10, &line_refs),
+            visited: Cell::new(0),
+        };
+        let re = build_search_regex("a").unwrap();
+        let found = find_grid_matches_with_regex(&big, &re);
+        assert_eq!(found.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(
+            big.visited.get(),
+            needed_rows,
+            "default for_each_copy_row must stop iterating once MAX_SEARCH_MATCHES is hit"
+        );
+    }
 }

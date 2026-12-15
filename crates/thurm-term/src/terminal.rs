@@ -581,8 +581,9 @@ pub struct Terminal {
     /// Bumped whenever command block fold state or fold visibility changes.
     fold_generation: u64,
     /// Monotonic counter bumped whenever `command_blocks()` output can change (block lifecycle,
-    /// folding, eviction, reflow, alt-screen/copy-mode fold toggle, scrollback shift, or a
-    /// running block's cursor row changing).
+    /// folding, eviction, reflow, alt-screen/copy-mode fold toggle, scrollback shift, viewport
+    /// scroll, or a running block's cursor row changing). Note: a running block's `duration_ms`
+    /// is wall-clock time computed on read and does not bump this counter.
     blocks_generation: u64,
     /// Last observed `(history, zero_sb_scrolled_total, rows, running_cursor_key)` for detecting
     /// block-coordinate shifts without scanning blocks.
@@ -1789,6 +1790,9 @@ impl Terminal {
         let target = offset.clamp(0, self.vt.history() as i64);
         if target != current {
             self.vt.scroll_delta((current - target) as isize);
+            if !self.blocks.is_empty() && !self.is_alt_screen() {
+                self.bump_blocks_generation();
+            }
         }
     }
 
@@ -1808,8 +1812,12 @@ impl Terminal {
     fn set_display_offset_with(&mut self, proj: Option<&FoldProjection>, offset: i64) {
         if let Some(p) = proj {
             let max_off = p.projected_history(self.rows) as i64;
+            let current = self.display_offset_with(Some(p));
             let target = offset.clamp(0, max_off) as usize;
             self.folded_display_offset = Some(target);
+            if target != current && !self.blocks.is_empty() && !self.is_alt_screen() {
+                self.bump_blocks_generation();
+            }
         } else {
             self.set_vt_display_offset(offset);
         }
@@ -2315,6 +2323,10 @@ impl Terminal {
         let zero_scrollback = self.cfg.scrollback == 0;
 
         if !zero_scrollback {
+            let pin_lost = self
+                .scrollback_top_pin
+                .as_ref()
+                .is_some_and(|p| !p.has_value());
             if self.blocks.len() <= MAX_COMMAND_BLOCKS
                 && self
                     .scrollback_top_pin
@@ -2322,6 +2334,9 @@ impl Terminal {
                     .is_some_and(vt::Tracked::has_value)
             {
                 return false;
+            }
+            if pin_lost {
+                blocks_changed = true;
             }
             self.blocks.retain_mut(|block| {
                 let (evicted, prompt_lost) = match block.phase {
@@ -2868,7 +2883,7 @@ impl Terminal {
     ) -> (String, bool) {
         let wrapped = vt::row_wrapped(r0);
         let mut text = String::new();
-        let mut blanked = false;
+        let mut first_hidden_start: Option<usize> = None;
         let mut last_non_blank_len = 0usize;
         let mut last_raw = None;
         for x in start_col..self.cols {
@@ -2906,8 +2921,8 @@ impl Terminal {
                 || c.tag == vt::TAG_BG_PALETTE
                 || c.tag == vt::TAG_BG_RGB;
             let raw_ch = if style_info.hidden {
+                first_hidden_start.get_or_insert(text.len());
                 text.push_str(if c.wide == vt::WIDE { "  " } else { " " });
-                blanked = true;
                 if c.codepoint == 0 {
                     ' '
                 } else {
@@ -2930,6 +2945,7 @@ impl Terminal {
         }
         if !wrapped {
             text.truncate(last_non_blank_len);
+            let blanked = first_hidden_start.is_some_and(|pos| pos < last_non_blank_len);
             if blanked {
                 let kept = text.trim_end_matches(' ').len();
                 text.truncate(kept);
@@ -4261,6 +4277,9 @@ impl Terminal {
                 self.folded_display_offset = Some(0);
             }
             self.vt.scroll_bottom();
+            if !self.blocks.is_empty() && !self.is_alt_screen() {
+                self.bump_blocks_generation();
+            }
             self.sync_copy_mode_viewport_from_vt();
             self.generation += 1;
             true
@@ -4376,14 +4395,25 @@ impl Terminal {
                     let max_off = proj.projected_history(self.rows) as i64;
                     self.set_display_offset_with(Some(&proj), max_off);
                 } else {
+                    let before = self.vt_display_offset();
                     self.vt.scroll_top();
+                    if self.vt_display_offset() != before
+                        && !self.blocks.is_empty()
+                        && !self.is_alt_screen()
+                    {
+                        self.bump_blocks_generation();
+                    }
                 }
             }
             ScrollCmd::Bottom => {
+                let before = self.display_offset();
                 if self.fold_projection_active() {
                     self.folded_display_offset = Some(0);
                 }
                 self.vt.scroll_bottom();
+                if before != 0 && !self.blocks.is_empty() && !self.is_alt_screen() {
+                    self.bump_blocks_generation();
+                }
             }
             ScrollCmd::PrevPrompt => self.jump_prompt(true),
             ScrollCmd::NextPrompt => self.jump_prompt(false),
@@ -4469,6 +4499,9 @@ impl Terminal {
                 self.folded_display_offset = Some(0);
             }
             self.vt.scroll_bottom();
+            if offset != 0 && !self.blocks.is_empty() && !self.is_alt_screen() {
+                self.bump_blocks_generation();
+            }
         }
     }
 
@@ -4849,6 +4882,9 @@ impl Terminal {
                 // Scroll the rows above into history (cleared below), cursor along with them.
                 let seq = format!("\x1b[{top}S\x1b[{top}A");
                 self.vt.write(seq.as_bytes());
+                if !self.blocks.is_empty() {
+                    self.bump_blocks_generation();
+                }
             }
         }
         self.clear_scrollback();

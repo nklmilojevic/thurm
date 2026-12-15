@@ -4,6 +4,7 @@
 //!
 //! `THURM_BENCH_FILE` picks the input (default: 11 MB of generated prose).
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use thurm_proto::{PaneSize, SearchDirection};
@@ -14,10 +15,7 @@ use thurm_term::vt::Vt;
 const COLS: u16 = 79;
 const ROWS: u16 = 33;
 
-fn corpus() -> Vec<u8> {
-    if let Some(p) = std::env::var_os("THURM_BENCH_FILE") {
-        return std::fs::read(p).expect("THURM_BENCH_FILE");
-    }
+fn plain_prose_corpus() -> Vec<u8> {
     let words = [
         "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "to", "be", "or", "not",
         "that", "is", "question", "whether", "nobler", "mind", "suffer",
@@ -36,6 +34,13 @@ fn corpus() -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+fn corpus() -> Vec<u8> {
+    if let Some(p) = std::env::var_os("THURM_BENCH_FILE") {
+        return std::fs::read(p).expect("THURM_BENCH_FILE");
+    }
+    plain_prose_corpus()
 }
 
 fn best_of<F: FnMut()>(runs: usize, mut f: F) -> Duration {
@@ -265,7 +270,7 @@ fn snapshot_styled_200x60() {
 #[test]
 #[ignore]
 fn sgr8_stream_filter_throughput() {
-    let plain = corpus();
+    let plain = plain_prose_corpus();
     let mut sgr_heavy = Vec::with_capacity(11_500_000);
     let line = b"\x1b[1;32mINFO\x1b[0m \x1b[38;5;244m2026-12-15\x1b[0m \x1b[38;2;100;180;255mworker\x1b[0m processed 42 items in 1.2ms\r\n";
     while sgr_heavy.len() < 11_000_000 {
@@ -273,6 +278,20 @@ fn sgr8_stream_filter_throughput() {
     }
 
     let mut filter = Sgr8StreamFilter::new();
+    let (pc_med, pc_min, pc_max) = measure_runs(7, || {
+        filter.reset();
+        let out = filter.filter_cow(&plain);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.len(), plain.len());
+        std::hint::black_box(out);
+    });
+    let (sc_med, sc_min, sc_max) = measure_runs(7, || {
+        filter.reset();
+        let out = filter.filter_cow(&sgr_heavy);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.len(), sgr_heavy.len());
+        std::hint::black_box(out);
+    });
     let (p_med, p_min, p_max) = measure_runs(7, || {
         filter.reset();
         let out = filter.filter(&plain);
@@ -288,14 +307,28 @@ fn sgr8_stream_filter_throughput() {
     let plain_mb = plain.len() as f64 / 1e6;
     let sgr_mb = sgr_heavy.len() as f64 / 1e6;
     println!(
-        "Sgr8StreamFilter plain ({plain_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
+        "Sgr8StreamFilter filter_cow plain ({plain_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
+        pc_med.as_secs_f64() * 1e3,
+        plain_mb / pc_med.as_secs_f64(),
+        pc_min.as_secs_f64() * 1e3,
+        pc_max.as_secs_f64() * 1e3,
+    );
+    println!(
+        "Sgr8StreamFilter filter_cow sgr-heavy ({sgr_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
+        sc_med.as_secs_f64() * 1e3,
+        sgr_mb / sc_med.as_secs_f64(),
+        sc_min.as_secs_f64() * 1e3,
+        sc_max.as_secs_f64() * 1e3,
+    );
+    println!(
+        "Sgr8StreamFilter filter plain ({plain_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
         p_med.as_secs_f64() * 1e3,
         plain_mb / p_med.as_secs_f64(),
         p_min.as_secs_f64() * 1e3,
         p_max.as_secs_f64() * 1e3,
     );
     println!(
-        "Sgr8StreamFilter sgr-heavy ({sgr_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
+        "Sgr8StreamFilter filter sgr-heavy ({sgr_mb:.1} MB): median {:.3} ms ({:.0} MB/s, range {:.3}..{:.3} ms, 7 runs)",
         s_med.as_secs_f64() * 1e3,
         sgr_mb / s_med.as_secs_f64(),
         s_min.as_secs_f64() * 1e3,

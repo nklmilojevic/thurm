@@ -1320,7 +1320,7 @@ impl Vt {
             rectangle: false,
         };
         let row_count = refs.len();
-        let sgr8_mask: Option<Vec<bool>> = self
+        let (sgr8_mask, vt_non_ascii): (Option<Vec<bool>>, Option<Vec<bool>>) = self
             .try_format_with(
                 ffi::FormatterFormat::VT,
                 false,
@@ -1328,10 +1328,11 @@ impl Vt {
                 ffi::FORMATTER_EXTRAS_NONE,
                 Some(&sel),
                 |vt_bytes| {
-                    let mut f = crate::redact::Sgr8StreamFilter::new();
-                    let mask = f.concealed_lines(vt_bytes);
+                    let mask = crate::redact::Sgr8StreamFilter::concealed_lines(vt_bytes);
                     let nl_count = memchr::memchr_iter(b'\n', vt_bytes).count();
-                    let line_count = if vt_bytes.ends_with(b"\n") {
+                    let has_trailing_terminator =
+                        vt_bytes.ends_with(b"\n") && nl_count == row_count;
+                    let line_count = if has_trailing_terminator {
                         nl_count
                     } else {
                         nl_count + 1
@@ -1339,7 +1340,15 @@ impl Vt {
                     if line_count != row_count {
                         return Err(());
                     }
-                    Ok(mask)
+                    let non_ascii = (!vt_bytes.is_ascii()).then(|| {
+                        let slice = if has_trailing_terminator {
+                            &vt_bytes[..vt_bytes.len() - 1]
+                        } else {
+                            vt_bytes
+                        };
+                        slice.split(|&b| b == b'\n').map(|l| !l.is_ascii()).collect()
+                    });
+                    Ok((mask, non_ascii))
                 },
             )?
             .ok()?;
@@ -1355,8 +1364,11 @@ impl Vt {
                 if raw_lines.len() == row_count + 1 && raw_lines.last() == Some(&&b""[..]) {
                     raw_lines.pop();
                 }
-                if raw_lines.len() != row_count {
+                if raw_lines.len() > row_count {
                     return None;
+                }
+                if raw_lines.len() < row_count {
+                    raw_lines.resize(row_count, b"");
                 }
                 let anchored_eol = regex.as_str().contains('$') || regex.as_str().contains("\\z");
                 let spaces = " ".repeat(cols);
@@ -1392,7 +1404,12 @@ impl Vt {
                             candidates.push(start_idx);
                             continue;
                         };
-                        if s.is_ascii() {
+                        let vt_has_non_ascii = vt_non_ascii
+                            .as_ref()
+                            .is_some_and(|na| na.get(start_idx).copied().unwrap_or(false));
+                        if s.is_ascii() && vt_has_non_ascii {
+                            candidates.push(start_idx);
+                        } else if s.is_ascii() {
                             if s.len() < cols {
                                 scratch.clear();
                                 scratch.push_str(s);
@@ -1426,7 +1443,12 @@ impl Vt {
                                 uncertain = true;
                                 break;
                             };
-                            if k < end_idx && s.is_ascii() && s.len() < cols {
+                            let vt_has_non_ascii = vt_non_ascii
+                                .as_ref()
+                                .is_some_and(|na| na.get(k).copied().unwrap_or(false));
+                            if (s.is_ascii() && vt_has_non_ascii)
+                                || (k < end_idx && (!s.is_ascii() || s.len() < cols))
+                            {
                                 uncertain = true;
                                 break;
                             }
@@ -2057,11 +2079,6 @@ pub fn decode_plain_cell(raw: ffi::Cell) -> PlainCell {
     c
 }
 
-/// Minimal cell data at `r` for plain-text scans (no hyperlink or cell-bg lookups).
-pub fn plain_cell(r: &GridRef) -> PlainCell {
-    raw_cell(r).map_or_else(PlainCell::default, decode_plain_cell)
-}
-
 fn decode_cell(raw: ffi::Cell) -> RawCell {
     let mut c = RawCell::default();
     let keys = [
@@ -2109,6 +2126,15 @@ fn decode_cell(raw: ffi::Cell) -> RawCell {
     c
 }
 
+const RENDER_STYLE_CACHE_LEN: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RenderStyleSlot {
+    epoch: u32,
+    id: u16,
+    style: Style,
+}
+
 /// libghostty-vt's render state of a terminal's viewport: rows it rebuilds only where they
 /// changed, and marks dirty until [`Render::clean`].
 pub struct Render {
@@ -2116,7 +2142,8 @@ pub struct Render {
     rows: ffi::RenderStateRowIterator,
     cells: ffi::RenderStateRowCells,
     row_buf: Vec<RenderCell>,
-    style_cache: Vec<(u16, Style)>,
+    style_cache: Box<[RenderStyleSlot; RENDER_STYLE_CACHE_LEN]>,
+    style_cache_epoch: u32,
     grapheme_buf: Vec<u32>,
 }
 
@@ -2143,7 +2170,8 @@ impl Render {
             rows: ptr::null_mut(),
             cells: ptr::null_mut(),
             row_buf: Vec::new(),
-            style_cache: Vec::new(),
+            style_cache: Box::new([RenderStyleSlot::default(); RENDER_STYLE_CACHE_LEN]),
+            style_cache_epoch: 0,
             grapheme_buf: Vec::new(),
         };
         unsafe {
@@ -2206,8 +2234,9 @@ impl Render {
         use ffi::RenderStateRowCellsData as C;
         use ffi::RenderStateRowData as R;
         let mut row_buf = std::mem::take(&mut self.row_buf);
-        let mut style_cache = std::mem::take(&mut self.style_cache);
         let mut grapheme_buf = std::mem::take(&mut self.grapheme_buf);
+        let style_cache = &mut *self.style_cache;
+        let mut style_cache_epoch = self.style_cache_epoch;
         unsafe {
             let mut cols = 0u16;
             ffi::ghostty_render_state_get(
@@ -2225,7 +2254,7 @@ impl Render {
             ) != ffi::Result::SUCCESS
             {
                 self.row_buf = row_buf;
-                self.style_cache = style_cache;
+                self.style_cache_epoch = style_cache_epoch;
                 self.grapheme_buf = grapheme_buf;
                 return;
             }
@@ -2243,7 +2272,13 @@ impl Render {
                     if row_buf.capacity() < cols {
                         row_buf.reserve(cols - row_buf.len());
                     }
-                    style_cache.clear();
+                    style_cache_epoch = style_cache_epoch.wrapping_add(1);
+                    if style_cache_epoch == 0 {
+                        for slot in style_cache.iter_mut() {
+                            slot.epoch = 0;
+                        }
+                        style_cache_epoch = 1;
+                    }
                     let mut last_raw: Option<(ffi::Cell, RawCell)> = None;
                     let mut last_style: Option<(u16, Style)> = None;
                     let mut c = self.cells;
@@ -2273,21 +2308,25 @@ impl Render {
                                     && id == cell.style_id
                                 {
                                     Some(st)
-                                } else if let Some(&(_, st)) =
-                                    style_cache.iter().find(|(id, _)| *id == cell.style_id)
-                                {
-                                    last_style = Some((cell.style_id, st));
-                                    Some(st)
                                 } else {
-                                    let mut st = Style::default();
-                                    ffi::ghostty_render_state_row_cells_get(
-                                        c,
-                                        C::STYLE,
-                                        (&mut st as *mut Style).cast(),
-                                    );
-                                    style_cache.push((cell.style_id, st));
-                                    last_style = Some((cell.style_id, st));
-                                    Some(st)
+                                    let slot = &mut style_cache
+                                        [(cell.style_id as usize) & (RENDER_STYLE_CACHE_LEN - 1)];
+                                    if slot.epoch == style_cache_epoch && slot.id == cell.style_id {
+                                        last_style = Some((cell.style_id, slot.style));
+                                        Some(slot.style)
+                                    } else {
+                                        let mut st = Style::default();
+                                        ffi::ghostty_render_state_row_cells_get(
+                                            c,
+                                            C::STYLE,
+                                            (&mut st as *mut Style).cast(),
+                                        );
+                                        slot.epoch = style_cache_epoch;
+                                        slot.id = cell.style_id;
+                                        slot.style = st;
+                                        last_style = Some((cell.style_id, st));
+                                        Some(st)
+                                    }
                                 }
                             } else {
                                 let mut st = Style::default();
@@ -2368,7 +2407,7 @@ impl Render {
             );
         }
         self.row_buf = row_buf;
-        self.style_cache = style_cache;
+        self.style_cache_epoch = style_cache_epoch;
         self.grapheme_buf = grapheme_buf;
     }
 }
@@ -3119,5 +3158,158 @@ mod tests {
         let ok_b64 = base64::engine::general_purpose::STANDARD.encode("hello");
         vt.write(format!("\x1b]52;c;{ok_b64}\x07").as_bytes());
         assert_eq!(vt.effects().clipboard, vec!["hello"]);
+    }
+
+    #[test]
+    fn grapheme_clusters_over_16_codepoints_and_tracked_has_value_eviction() {
+        // 1. > 16-codepoint grapheme cluster exercises OUT_OF_SPACE retry in both
+        // Render::for_each_row_with and vt::push_graphemes.
+        let mut vt = Vt::new(20, 4, 100);
+        vt.write(b"\x1b[?2027h");
+        let mut cluster = String::from("e");
+        for _ in 0..20 {
+            cluster.push('\u{0301}');
+        }
+        vt.write(cluster.as_bytes());
+        vt.write(b"X");
+
+        let mut render = Render::new();
+        render.update(&vt);
+        let mut got_graphemes = Vec::new();
+        let mut got_next_cp = 0u32;
+        render.for_each_row_with(
+            &mut (),
+            |_, y, _| y == 0,
+            |_, y, _, _, cells| {
+                if y == 0
+                    && let Some(cells) = cells
+                {
+                    got_graphemes = cells[0].graphemes.clone();
+                    got_next_cp = cells[1].raw.codepoint;
+                }
+            },
+        );
+        let expected_chars: Vec<char> = cluster.chars().collect();
+        assert_eq!(got_graphemes.len(), 21);
+        assert_eq!(got_graphemes, expected_chars);
+        assert_eq!(got_next_cp, 'X' as u32);
+
+        let r0 = vt.screen_ref(0, 0).expect("row 0 col 0 ref");
+        let plain_c = decode_plain_cell(raw_cell(&r0).expect("raw cell"));
+        assert_eq!(plain_c.tag, TAG_GRAPHEME);
+        let mut pushed = String::new();
+        let base = push_graphemes(&r0, plain_c.codepoint, &mut pushed);
+        assert_eq!(base, 'e');
+        assert_eq!(pushed, cluster);
+
+        // 2. Direct-mapped Render style cache handles > 64 distinct truecolor styles on one row
+        // (exercising slot collisions on the 64-entry table).
+        let mut grad = Vt::new(100, 2, 10);
+        let mut line = String::new();
+        for i in 0..90u8 {
+            line.push_str(&format!("\x1b[38;2;{};{};{}mA", i, 255 - i, i.wrapping_mul(3)));
+        }
+        grad.write(line.as_bytes());
+        let mut grad_render = Render::new();
+        grad_render.update(&grad);
+        let mut fgs = Vec::new();
+        grad_render.for_each_row_with(
+            &mut (),
+            |_, y, _| y == 0,
+            |_, y, _, _, cells| {
+                if y == 0
+                    && let Some(cells) = cells
+                {
+                    for cell in &cells[..90] {
+                        let st = cell.style.expect("styled cell");
+                        assert_eq!(u32::from(st.fg_color.tag), ffi::StyleColorTag::RGB);
+                        let rgb = unsafe { st.fg_color.value.rgb };
+                        fgs.push((rgb.r, rgb.g, rgb.b));
+                    }
+                }
+            },
+        );
+        for (i, &(r, g, b)) in fgs.iter().enumerate() {
+            let i = i as u8;
+            assert_eq!((r, g, b), (i, 255 - i, i.wrapping_mul(3)));
+        }
+
+        // 3. Tracked::has_value transitions from true to false on scrollback page eviction and ED 3.
+        let mut evict_vt = Vt::new(40, 4, 1);
+        evict_vt.write(b"first-row\r\n");
+        let pin = evict_vt.track(0, 0).expect("track (0,0)");
+        assert!(pin.has_value());
+        assert_eq!(pin.screen_point(), Some((0, 0)));
+
+        // Write enough lines to exceed SCROLLBACK_MAX_LINES (1 + 512) and prune the first page.
+        let mut bulk = String::new();
+        for i in 0..1_200 {
+            bulk.push_str(&format!("line-{i}\r\n"));
+        }
+        evict_vt.write(bulk.as_bytes());
+        assert!(!pin.has_value());
+        assert_eq!(pin.screen_point(), None);
+
+        // Fresh pin on current top of scrollback is invalidated by ED 3 (`\x1b[3J`).
+        let pin2 = evict_vt.track(0, 0).expect("track new (0,0)");
+        assert!(pin2.has_value());
+        evict_vt.write(b"\x1b[3J");
+        assert!(!pin2.has_value());
+        assert_eq!(pin2.screen_point(), None);
+    }
+
+    #[test]
+    fn search_candidate_lines_pads_omitted_trailing_blank_rows() {
+        // Case 1: Active screen with 1 trailing blank row (cursor row after final `\r\n`).
+        let mut vt = Vt::new(40, 20, 200);
+        for i in 0..30 {
+            if i == 5 {
+                vt.write(b"row-05 FIND_ME_TARGET\r\n");
+            } else {
+                vt.write(format!("row-{i:02} filler text\r\n").as_bytes());
+            }
+        }
+        let total = vt.history() + usize::from(vt.rows());
+        let refs = vt
+            .row_refs(0, (total - 1) as u32)
+            .expect("row refs for full screen");
+        let re = regex::Regex::new("FIND_ME_TARGET").unwrap();
+        let candidates = vt
+            .search_candidate_lines(&refs, &re)
+            .expect("trailing blank row must not force cell-scan fallback");
+        assert_eq!(candidates, vec![5]);
+
+        // Space regex also matches the padded trailing blank row.
+        let spaces_re = regex::Regex::new("          ").unwrap();
+        let space_candidates = vt
+            .search_candidate_lines(&refs, &spaces_re)
+            .expect("space regex must succeed with trailing blank row");
+        assert!(
+            space_candidates.contains(&(total - 1)),
+            "trailing blank row must be padded and match spaces: {space_candidates:?}"
+        );
+
+        // Case 2: Many trailing blank rows (35 blank rows at the bottom of a 40-row screen).
+        let mut sparse = Vt::new(40, 40, 200);
+        for i in 0..5 {
+            if i == 2 {
+                sparse.write(b"sparse-02 SPARSE_HIT\r\n");
+            } else {
+                sparse.write(format!("sparse-{i:02}\r\n").as_bytes());
+            }
+        }
+        let sparse_total = sparse.history() + usize::from(sparse.rows());
+        let sparse_refs = sparse
+            .row_refs(0, (sparse_total - 1) as u32)
+            .expect("sparse refs");
+        let sparse_re = regex::Regex::new("SPARSE_HIT").unwrap();
+        let sparse_cands = sparse
+            .search_candidate_lines(&sparse_refs, &sparse_re)
+            .expect("multiple trailing blank rows must be padded instead of falling back");
+        assert_eq!(sparse_cands, vec![2]);
+        let sparse_spaces = sparse
+            .search_candidate_lines(&sparse_refs, &spaces_re)
+            .expect("space regex must match padded sparse trailing rows");
+        assert!(sparse_spaces.contains(&(sparse_total - 1)));
     }
 }

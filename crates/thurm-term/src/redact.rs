@@ -301,11 +301,16 @@ impl Sgr8StreamFilter {
         self.filter_cow(input).into_owned()
     }
 
-    /// Scans `input` (assumed to start at line 0) and returns `None` if no byte would be
-    /// concealed under SGR 8, or `Some(mask)` where `mask[line]` is `true` for every
-    /// `\n`-delimited line that contains at least one concealed byte.
-    pub fn concealed_lines(&mut self, input: &[u8]) -> Option<Vec<bool>> {
-        let mut i = self.scan_unmodified(input);
+    /// Scans `input` from a fresh parser state (assumed to start at line 0) and returns `None` if
+    /// no byte would be concealed under SGR 8, or `Some(mask)` where `mask[line]` is `true` for
+    /// every `\n`-delimited line that contains at least one concealed byte.
+    ///
+    /// Note that `mask` may be shorter than the total number of lines in `input`: lines at or past
+    /// `mask.len()` are implicitly `false`, so callers must query it with
+    /// `mask.get(line).copied().unwrap_or(false)`.
+    pub fn concealed_lines(input: &[u8]) -> Option<Vec<bool>> {
+        let mut filter = Self::new();
+        let mut i = filter.scan_unmodified(input);
         if i == input.len() {
             return None;
         }
@@ -313,17 +318,17 @@ impl Sgr8StreamFilter {
         let mut lines = vec![false; line_idx + 1];
         lines[line_idx] = true;
         while i < input.len() {
-            match self.state {
-                FilterState::Ground if !self.sgr8_active => {
+            match filter.state {
+                FilterState::Ground if !filter.sgr8_active => {
                     match memchr::memchr(0x1b, &input[i..]) {
                         Some(off) => {
                             line_idx += memchr::memchr_iter(b'\n', &input[i..i + off]).count();
-                            self.utf8_remaining = 0;
+                            filter.utf8_remaining = 0;
                             i += off + 1;
-                            self.state = FilterState::Esc;
+                            filter.state = FilterState::Esc;
                         }
                         None => {
-                            self.utf8_remaining = 0;
+                            filter.utf8_remaining = 0;
                             break;
                         }
                     }
@@ -332,13 +337,13 @@ impl Sgr8StreamFilter {
                     let b = input[i];
                     i += 1;
                     if b == 0x1b {
-                        self.utf8_remaining = 0;
-                        self.state = FilterState::Esc;
+                        filter.utf8_remaining = 0;
+                        filter.state = FilterState::Esc;
                     } else if b == b'\n' {
-                        self.utf8_remaining = 0;
+                        filter.utf8_remaining = 0;
                         line_idx += 1;
                     } else if b < 0x20 || b == 0x7f {
-                        self.utf8_remaining = 0;
+                        filter.utf8_remaining = 0;
                     } else {
                         if lines.len() <= line_idx {
                             lines.resize(line_idx + 1, false);
@@ -348,7 +353,7 @@ impl Sgr8StreamFilter {
                 }
                 _ => {
                     let start = i;
-                    i = self.advance_non_ground(input, i);
+                    i = filter.advance_non_ground(input, i);
                     line_idx += memchr::memchr_iter(b'\n', &input[start..i]).count();
                 }
             }
@@ -880,13 +885,73 @@ mod tests {
             assert_eq!(chunked, whole, "mismatch at chunk size {step}");
         }
 
-        // concealed_lines returns None when nothing is concealed, and exact line mask otherwise.
+        // EscIntermediate, CtrlString aborts, CSI aborts, and u32-overflowing SGR params:
+        // verify zero-copy fast path when unconcealed, exact masking when concealed, and
+        // chunked equivalence across 1/2/3/7-byte slices.
         f.reset();
-        assert!(f.concealed_lines(b"line0\n\x1b[32mline1\x1b[0m\nline2\n").is_none());
-        f.reset();
-        let mask = f
-            .concealed_lines(b"line0\n\x1b[8msecret1\x1b[28m\nvisible\n\x1b[8msecret3\nsecret4\x1b[0m\nend")
-            .expect("expected concealed lines");
+        let esc_and_aborts_unconcealed =
+            b"ok\x1b(Bplain\x1b]0;osc\x18after-can\x1b]0;osc2\x1aafter-sub\x1b[8\x18not-sgr8\x1b[8\x1astill-vis\x1b[99999999999999;32mgreen\x1b[0m";
+        assert!(matches!(
+            f.filter_cow(esc_and_aborts_unconcealed),
+            Cow::Borrowed(b) if b == esc_and_aborts_unconcealed
+        ));
+        assert!(!f.is_sgr8_active());
+
+        let edge_cases: &[(&str, &[u8], &str)] = &[
+            (
+                "esc_intermediate_normal",
+                b"a\x1b(Bb\x1b[8msec\x1b[28mc",
+                "a\x1b(Bb\x1b[8m   \x1b[28mc",
+            ),
+            (
+                "esc_intermediate_reenter_esc",
+                b"a\x1b(\x1b[8mhidden\x1b[28mb",
+                "a\x1b(\x1b[8m      \x1b[28mb",
+            ),
+            (
+                "ctrl_string_abort_can_sub_and_esc_without_st",
+                b"\x1b]0;t1\x18vis1\x1b]0;t2\x1avis2\x1b]0;t3\x1b[8msec\x1b[0mend",
+                "\x1b]0;t1\x18vis1\x1b]0;t2\x1avis2\x1b]0;t3\x1b[8m   \x1b[0mend",
+            ),
+            (
+                "csi_aborts_can_sub_esc",
+                b"\x1b[8\x18vis1\x1b[8\x1avis2\x1b[31;\x1b[8msec\x1b[28mend",
+                "\x1b[8\x18vis1\x1b[8\x1avis2\x1b[31;\x1b[8m   \x1b[28mend",
+            ),
+            (
+                "u32_overflow_sgr_param",
+                b"pre\x1b[99999999999999;8mhidden\x1b[99999999999999;28mpost",
+                "pre\x1b[99999999999999;8m      \x1b[99999999999999;28mpost",
+            ),
+        ];
+        for &(name, input, expected) in edge_cases {
+            f.reset();
+            let whole = f.filter_cow(input).into_owned();
+            assert_eq!(
+                String::from_utf8(whole.clone()).unwrap(),
+                expected,
+                "whole-buffer mismatch for {name}"
+            );
+            assert!(!f.is_sgr8_active(), "sgr8 leaked for {name}");
+            for step in [1usize, 2, 3, 7] {
+                f.reset();
+                let mut chunked = Vec::new();
+                for c in input.chunks(step) {
+                    chunked.extend_from_slice(&f.filter_cow(c));
+                }
+                assert_eq!(chunked, whole, "chunked mismatch for {name} at step {step}");
+                assert!(!f.is_sgr8_active(), "chunked sgr8 leaked for {name} at step {step}");
+            }
+        }
+
+        // concealed_lines is stateless, returns None when nothing is concealed, and returns a
+        // mask whose trailing unconcealed lines may be omitted (implicitly false).
+        assert!(Sgr8StreamFilter::concealed_lines(b"line0\n\x1b[32mline1\x1b[0m\nline2\n").is_none());
+        let mask = Sgr8StreamFilter::concealed_lines(
+            b"line0\n\x1b[8msecret1\x1b[28m\nvisible\n\x1b[8msecret3\nsecret4\x1b[0m\nend",
+        )
+        .expect("expected concealed lines");
         assert_eq!(mask, vec![false, true, false, true, true]);
+        assert!(!mask.get(5).copied().unwrap_or(false));
     }
 }
