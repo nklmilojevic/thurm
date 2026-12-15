@@ -2002,7 +2002,7 @@ impl Terminal {
         }
     }
 
-    fn display_offset(&self) -> usize {
+    pub fn display_offset(&self) -> usize {
         if self.fold_projection_active() {
             let raw = self.folded_display_offset.unwrap_or(0);
             if raw == 0 {

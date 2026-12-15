@@ -162,6 +162,9 @@ struct Grid {
     peek_clusters: HashMap<u16, CString>,
     /// Last `(local_entry_id, term_blocks_generation)` observed while `!in_sync()`.
     last_blocks_source: Option<(u64, u64)>,
+    /// Last `(local_entry_id, term_blocks_generation, display_offset, alt_screen)` whose
+    /// paired command-block JSON was captured alongside a published grid snapshot.
+    last_captured_blocks_key: Option<(u64, u64, usize, bool)>,
 }
 
 /// Moves the rows of a `cols`×`rows` grid down by `shift` (up when negative), in place.
@@ -738,13 +741,15 @@ struct PendingReplay {
     overflowed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct PublishedBlocksState {
     local_id: u64,
     term_blocks_gen: u64,
+    display_offset: usize,
     grid_blocks_gen: u64,
     alt_screen: bool,
     sync_held: bool,
+    blocks_json: Option<Arc<String>>,
 }
 
 struct Shared {
@@ -5571,11 +5576,22 @@ unsafe fn grid_lock_inner(
         Live {
             local_id: u64,
             term_blocks_gen: u64,
+            display_offset: usize,
             alt_screen: bool,
+            captured_blocks: Option<Option<Vec<thurm_term::CommandBlockView>>>,
         },
         Held,
         Missing,
     }
+
+    let prev_captured_key = c
+        .shared
+        .published_blocks
+        .lock()
+        .contains_key(&pane)
+        .then_some(guard.last_captured_blocks_key)
+        .flatten();
+    let grid_had_frame = guard.has_frame;
 
     let (had_snap, blocks_source) = if let Some(local) = c.shared.local_entry(pane) {
         let local_id = local.id;
@@ -5587,10 +5603,27 @@ unsafe fn grid_lock_inner(
                     let blocks_source = if snap.is_none() && l.term.in_sync() {
                         BlocksSourceState::Held
                     } else {
+                        let term_blocks_gen = l.term.blocks_generation();
+                        let display_offset = l.term.display_offset();
+                        let alt_screen = l.term.is_alt_screen();
+                        let key = (local_id, term_blocks_gen, display_offset, alt_screen);
+                        let captured_blocks = if (snap.is_some() || grid_had_frame)
+                            && prev_captured_key != Some(key)
+                        {
+                            Some(if alt_screen {
+                                None
+                            } else {
+                                Some(l.term.command_blocks())
+                            })
+                        } else {
+                            None
+                        };
                         BlocksSourceState::Live {
                             local_id,
-                            term_blocks_gen: l.term.blocks_generation(),
-                            alt_screen: l.term.is_alt_screen(),
+                            term_blocks_gen,
+                            display_offset,
+                            alt_screen,
+                            captured_blocks,
                         }
                     };
                     (snap, blocks_source)
@@ -5626,7 +5659,9 @@ unsafe fn grid_lock_inner(
         BlocksSourceState::Live {
             local_id,
             term_blocks_gen,
+            display_offset,
             alt_screen,
+            captured_blocks,
         } => {
             let source = (local_id, term_blocks_gen);
             let blocks_changed = match guard.last_blocks_source {
@@ -5651,19 +5686,46 @@ unsafe fn grid_lock_inner(
                 guard.info.generation = guard.info.generation.saturating_add(1);
             }
             if guard.has_frame {
-                c.shared.published_blocks.lock().insert(
+                let serialized = captured_blocks.map(|opt| {
+                    opt.map(|blocks| {
+                        let arr: Vec<serde_json::Value> =
+                            blocks.iter().map(command_block_view_json).collect();
+                        Arc::new(serde_json::Value::Array(arr).to_string())
+                    })
+                });
+                let mut published = c.shared.published_blocks.lock();
+                let blocks_json = match serialized {
+                    Some(fresh) => {
+                        guard.last_captured_blocks_key =
+                            Some((local_id, term_blocks_gen, display_offset, alt_screen));
+                        fresh
+                    }
+                    None => published
+                        .get(&pane)
+                        .filter(|prev| {
+                            prev.local_id == local_id
+                                && prev.term_blocks_gen == term_blocks_gen
+                                && prev.display_offset == display_offset
+                                && prev.alt_screen == alt_screen
+                        })
+                        .and_then(|prev| prev.blocks_json.clone()),
+                };
+                published.insert(
                     pane,
                     PublishedBlocksState {
                         local_id,
                         term_blocks_gen,
+                        display_offset,
                         grid_blocks_gen: guard.info.blocks_generation,
                         alt_screen,
                         sync_held: false,
+                        blocks_json,
                     },
                 );
             }
         }
         BlocksSourceState::Missing => {
+            guard.last_captured_blocks_key = None;
             c.shared.published_blocks.lock().remove(&pane);
             if guard.last_blocks_source.take().is_some() {
                 guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
@@ -6271,6 +6333,7 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
     client: *mut thurm_client,
     pane: u64,
     expected_blocks_generation: u64,
+    allow_cached_snapshot: bool,
     out_json: *mut *mut c_char,
 ) -> i32 {
     if out_json.is_null() {
@@ -6283,32 +6346,55 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
     let Some(local) = c.shared.local_entry(pane) else {
         return 0;
     };
-    let blocks = {
+    let Some(published) = c.shared.published_blocks.lock().get(&pane).cloned() else {
+        return -1;
+    };
+    if published.grid_blocks_gen != expected_blocks_generation {
+        return -1;
+    }
+    enum FetchOutcome {
+        Live(Vec<thurm_term::CommandBlockView>),
+        Paired(Option<Arc<String>>),
+        Empty,
+        Defer,
+    }
+    let outcome = {
         let guard = local.pane.lock();
         let Some(l) = guard.as_ref() else {
             return 0;
         };
-        if l.term.in_sync() {
-            return -1;
+        let live_matches = !published.sync_held
+            && !l.term.in_sync()
+            && published.local_id == local.id
+            && published.term_blocks_gen == l.term.blocks_generation()
+            && published.display_offset == l.term.display_offset()
+            && published.alt_screen == l.term.is_alt_screen();
+        if live_matches {
+            if l.term.is_alt_screen() {
+                FetchOutcome::Empty
+            } else {
+                FetchOutcome::Live(l.term.command_blocks())
+            }
+        } else if allow_cached_snapshot {
+            if published.alt_screen {
+                FetchOutcome::Empty
+            } else {
+                FetchOutcome::Paired(published.blocks_json)
+            }
+        } else {
+            FetchOutcome::Defer
         }
-        let Some(published) = c.shared.published_blocks.lock().get(&pane).copied() else {
-            return -1;
-        };
-        if published.sync_held
-            || published.grid_blocks_gen != expected_blocks_generation
-            || published.local_id != local.id
-            || published.term_blocks_gen != l.term.blocks_generation()
-            || published.alt_screen != l.term.is_alt_screen()
-        {
-            return -1;
-        }
-        if l.term.is_alt_screen() {
-            return 0;
-        }
-        l.term.command_blocks()
     };
-    let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
-    let ptr = into_c(serde_json::Value::Array(arr).to_string());
+    let json = match outcome {
+        FetchOutcome::Live(blocks) => {
+            let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+            serde_json::Value::Array(arr).to_string()
+        }
+        FetchOutcome::Paired(Some(cached)) => cached.as_str().to_owned(),
+        FetchOutcome::Paired(None) | FetchOutcome::Defer => return -1,
+        FetchOutcome::Empty => return 0,
+    };
+    let ptr = into_c(json);
     if ptr.is_null() {
         return 0;
     }
@@ -14429,7 +14515,13 @@ command_glob = "sudo *"
         let mut sync_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
             unsafe {
-                thurm_pane_blocks_json_sync(client, 1, after_d.blocks_generation, &mut sync_json)
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    false,
+                    &mut sync_json,
+                )
             },
             -1
         );
@@ -14446,8 +14538,9 @@ command_glob = "sudo *"
         unsafe { thurm_string_free(live_during_sync) };
         assert!(live_text.contains("echo sync"));
 
-        // Ending sync in the background without locking the grid yet must still defer sync fetches
-        // so overlays never leap ahead of the displayed grid.
+        // Ending sync in the background without locking the grid yet must still defer elapsed-only
+        // fetches so overlays never leap ahead of the displayed grid, while a paired-snapshot
+        // fetch for `after_d.blocks_generation` still returns `after_d`'s pre-sync blocks.
         advance(b"\x1b[?2026l");
         let mut pre_publish_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
@@ -14456,12 +14549,32 @@ command_glob = "sudo *"
                     client,
                     1,
                     after_d.blocks_generation,
+                    false,
                     &mut pre_publish_json,
                 )
             },
             -1
         );
         assert!(pre_publish_json.is_null());
+        let mut pre_publish_paired_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    true,
+                    &mut pre_publish_paired_json,
+                )
+            },
+            1
+        );
+        let pre_publish_paired_text = unsafe { CStr::from_ptr(pre_publish_paired_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(pre_publish_paired_json) };
+        assert!(!pre_publish_paired_text.contains("echo sync"));
 
         let after_sync = lock_since(after_d.generation);
         assert!(after_sync.blocks_generation > after_d.blocks_generation);
@@ -14474,6 +14587,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     after_d.blocks_generation,
+                    true,
                     &mut stale_gen_json,
                 )
             },
@@ -14487,6 +14601,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     after_sync.blocks_generation,
+                    true,
                     &mut after_sync_json,
                 )
             },
@@ -14495,44 +14610,60 @@ command_glob = "sudo *"
         assert!(!after_sync_json.is_null());
         unsafe { thurm_string_free(after_sync_json) };
 
-        // 2b. Background blocks_generation advance outside in_sync() after a grid lock must defer
-        // until the grid advances to publish the new block state.
+        // 2b. Background blocks_generation advance (and row shift) outside in_sync() after a grid
+        // lock: a key-changed paired fetch (`allow_cached_snapshot = true`) still returns the
+        // exact blocks and viewport rows captured with `running_grid`, while an elapsed-only
+        // refresh (`allow_cached_snapshot = false`) defers until the grid publishes the new state.
         advance(b"\x1b]133;A\x07$ \x1b]133;B\x07bg-finish\r\n\x1b]133;C\x07running\r\n");
         let running_grid = lock_since(after_sync.generation);
         assert!(running_grid.blocks_generation > after_sync.blocks_generation);
-        let mut running_json: *mut c_char = std::ptr::null_mut();
+
+        // Background PTY finishes `bg-finish` and scrolls a second command onto screen BEFORE
+        // the caller consumes the blocks for `running_grid`.
+        advance(
+            b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07shifted-later\r\n\x1b]133;C\x07r1\r\nr2\r\nr3\r\n\x1b]133;D;0\x07",
+        );
+        let mut paired_running_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
             unsafe {
                 thurm_pane_blocks_json_sync(
                     client,
                     1,
                     running_grid.blocks_generation,
-                    &mut running_json,
+                    true,
+                    &mut paired_running_json,
                 )
             },
             1
         );
-        let running_text = unsafe { CStr::from_ptr(running_json) }
+        let paired_running_text = unsafe { CStr::from_ptr(paired_running_json) }
             .to_str()
             .unwrap()
             .to_owned();
-        unsafe { thurm_string_free(running_json) };
-        assert!(running_text.contains("\"phase\":\"running\""));
+        unsafe { thurm_string_free(paired_running_json) };
+        assert!(
+            paired_running_text.contains("\"phase\":\"running\""),
+            "paired fetch must return running_grid's captured running block"
+        );
+        assert!(
+            !paired_running_text.contains("shifted-later"),
+            "paired fetch must not leak background blocks published after running_grid"
+        );
 
-        advance(b"\x1b]133;D;0\x07");
-        let mut bg_advance_json: *mut c_char = std::ptr::null_mut();
+        let mut bg_elapsed_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
             unsafe {
                 thurm_pane_blocks_json_sync(
                     client,
                     1,
                     running_grid.blocks_generation,
-                    &mut bg_advance_json,
+                    false,
+                    &mut bg_elapsed_json,
                 )
             },
             -1
         );
-        assert!(bg_advance_json.is_null());
+        assert!(bg_elapsed_json.is_null());
 
         let finished_grid = lock_since(running_grid.generation);
         assert!(finished_grid.blocks_generation > running_grid.blocks_generation);
@@ -14543,6 +14674,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     finished_grid.blocks_generation,
+                    true,
                     &mut finished_json,
                 )
             },
@@ -14554,6 +14686,7 @@ command_glob = "sudo *"
             .to_owned();
         unsafe { thurm_string_free(finished_json) };
         assert!(!finished_text.contains("\"phase\":\"running\""));
+        assert!(finished_text.contains("shifted-later"));
 
         // 2c. Synchronized-update timeout (>150 ms) publishes the timed-out frame on the next
         // grid lock and allows thurm_pane_blocks_json_sync to refresh to match it.
@@ -14569,6 +14702,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     before_timeout.blocks_generation,
+                    false,
                     &mut held_json,
                 )
             },
@@ -14593,6 +14727,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     before_timeout.blocks_generation,
+                    false,
                     &mut expired_before_lock_json,
                 )
             },
@@ -14609,6 +14744,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     after_timeout.blocks_generation,
+                    true,
                     &mut after_timeout_json,
                 )
             },
@@ -14642,6 +14778,7 @@ command_glob = "sudo *"
                     client,
                     1,
                     after_evict.blocks_generation,
+                    true,
                     &mut evict_json,
                 )
             },

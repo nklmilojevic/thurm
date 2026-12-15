@@ -306,6 +306,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var commandBlockActionRouter = CommandBlockActionRouter()
     var commandBlocksFetcherForTesting: ((PaneKey) -> [CommandBlockInfo])?
     var commandBlocksResultFetcherForTesting: ((PaneKey) -> Core.CommandBlocksFetchResult)?
+    var commandBlocksSyncFetcherForTesting: ((PaneKey, UInt64, Bool) -> Core.CommandBlocksFetchResult)?
     var commandBlocksNowProviderForTesting: (() -> CFTimeInterval)?
 
     private func syncTeardownTransfers() {

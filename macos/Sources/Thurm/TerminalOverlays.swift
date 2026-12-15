@@ -575,11 +575,12 @@ extension TerminalView {
             altScreen: altScreen
         )
         let now = commandBlocksNowProviderForTesting?() ?? CACurrentMediaTime()
-        var didFetch = CommandBlockRefreshKey.shouldFetch(
+        let keyChanged = CommandBlockRefreshKey.shouldFetch(
             lastKey: lastCommandBlocksFetchKey,
             nextKey: nextKey,
             force: force
         )
+        var didFetch = keyChanged
         if !didFetch,
            isStickyCommandHeaderEffectivelyVisible,
            stickyCommandHeader?.currentBlock?.phase == .running,
@@ -589,14 +590,21 @@ extension TerminalView {
         }
         if didFetch {
             let fetchResult: Core.CommandBlocksFetchResult
-            if let resultFetcher = commandBlocksResultFetcherForTesting {
+            if let syncFetcher = commandBlocksSyncFetcherForTesting {
+                fetchResult = syncFetcher(
+                    pane,
+                    renderer.snapshot.info.blocks_generation,
+                    keyChanged
+                )
+            } else if let resultFetcher = commandBlocksResultFetcherForTesting {
                 fetchResult = resultFetcher(pane)
             } else if let fetcher = commandBlocksFetcherForTesting {
                 fetchResult = .blocks(fetcher(pane))
             } else {
                 fetchResult = Core.shared.commandBlocksResult(
                     pane,
-                    expectedBlocksGeneration: renderer.snapshot.info.blocks_generation
+                    expectedBlocksGeneration: renderer.snapshot.info.blocks_generation,
+                    allowCachedSnapshot: keyChanged
                 )
             }
             switch fetchResult {

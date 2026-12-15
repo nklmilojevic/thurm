@@ -1706,4 +1706,131 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
         XCTAssertNil(tv.hoveredBlockId)
     }
+
+    func testChangedGridUsesPairedSnapshotBlocksForOverlaysAndHitTestingWhenLiveStateAdvances() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let prevGutter = SessionManager.shared.config.commandBlocksGutter
+        let prevSticky = SessionManager.shared.config.commandBlocksStickyHeader
+        SessionManager.shared.config.commandBlocksGutter = .quiet
+        SessionManager.shared.config.commandBlocksStickyHeader = .always
+        defer {
+            SessionManager.shared.config.commandBlocksGutter = prevGutter
+            SessionManager.shared.config.commandBlocksStickyHeader = prevSticky
+        }
+
+        let shaper = try makeShaper()
+        let pane = PaneKey("test-unconnected-paired-blocks", 72)
+        let content = TabContentView(root: .leaf(pane), focused: pane, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+
+        let tv = try XCTUnwrap(content.views[pane])
+        tv.shaper = shaper
+        tv.setOffline(nil)
+        let scale = tv.backingScale
+        let cellH = CGFloat(shaper.cellHeight) / scale
+        let padY = CGFloat(tv.padYPixels) / scale
+
+        // Frame 1 (blocksGeneration 1): block 10 occupies rows 0...2.
+        let frame1Blocks = [
+            makeBlock(
+                id: 10,
+                phase: .finished,
+                command: "echo one",
+                exitCode: 0,
+                viewportPromptRow: 0,
+                viewportEndRow: 2
+            )
+        ]
+        // Frame 2 (blocksGeneration 2): block 10 scrolled above the viewport (-4...-2) and running
+        // block 20 spans viewport rows -1...5 (prompt scrolled off-top so the sticky header shows
+        // it while rows 0...5 belong to block 20 in the gutter), while live terminal state has
+        // already moved ahead to blocksGeneration 3.
+        let frame2PairedBlocks = [
+            makeBlock(
+                id: 10,
+                phase: .finished,
+                command: "echo one",
+                exitCode: 0,
+                viewportPromptRow: -4,
+                viewportEndRow: -2
+            ),
+            makeBlock(
+                id: 20,
+                phase: .running,
+                command: "cargo test",
+                exitCode: nil,
+                durationMs: 1_500,
+                viewportPromptRow: -1,
+                viewportEndRow: 5
+            ),
+        ]
+
+        var now: CFTimeInterval = 100.0
+        var calls: [(expectedGen: UInt64, allowCachedSnapshot: Bool)] = []
+        var liveGen: UInt64 = 1
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksSyncFetcherForTesting = { _, expectedGen, allowCachedSnapshot in
+            calls.append((expectedGen, allowCachedSnapshot))
+            if expectedGen == 1 {
+                return .blocks(frame1Blocks)
+            }
+            // Simulate background PTY advancing live state past frame 2 (`liveGen == 3`) before
+            // `refreshCommandBlocks()` consumes frame 2's blocks: paired snapshot fetch succeeds
+            // for `allowCachedSnapshot == true`, whereas elapsed-only refresh (`false`) defers.
+            if expectedGen == 2 {
+                if allowCachedSnapshot {
+                    return .blocks(frame2PairedBlocks)
+                }
+                return liveGen == expectedGen ? .blocks(frame2PairedBlocks) : .deferred
+            }
+            return .deferred
+        }
+
+        applySnapshot(to: tv, displayOffset: 0, lines: ["$ echo one", "one", "$ "], cols: 40, generation: 1, blocksGeneration: 1)
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(tv.commandBlocks.map(\.id), [10])
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].expectedGen, 1)
+        XCTAssertTrue(calls[0].allowCachedSnapshot)
+
+        // Frame 2 copied at blocksGeneration 2, then background PTY advances live state to 3
+        // before refreshCommandBlocks runs. Overlays and gutter hit-testing must reflect frame 2
+        // (block 20 on row 3), NOT stale frame 1 (block 10).
+        liveGen = 3
+        applySnapshot(
+            to: tv,
+            displayOffset: 2,
+            lines: ["$ echo one", "one", "$ cargo test", "running...", "ok", ""],
+            cols: 40,
+            generation: 2,
+            blocksGeneration: 2
+        )
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[1].expectedGen, 2)
+        XCTAssertTrue(calls[1].allowCachedSnapshot)
+        XCTAssertEqual(tv.commandBlocks.map(\.id), [10, 20])
+        XCTAssertEqual(tv.commandBlocks.last?.viewportPromptRow, -1)
+        XCTAssertEqual(tv.commandBlocks.last?.viewportEndRow, 5)
+
+        let row3GutterPoint = NSPoint(x: 2, y: padY + cellH * 3.5)
+        tv.lastMouseLocation = row3GutterPoint
+        tv.updateHover(modifiers: [])
+        XCTAssertEqual(
+            tv.hoveredBlockId,
+            20,
+            "gutter hit-testing must target frame 2's moved block rows instead of stale frame 1 rows"
+        )
+
+        // An elapsed-time-only refresh on unchanged frame 2 while liveGen is ahead must pass
+        // `allowCachedSnapshot == false`, defer cleanly, and keep frame 2's overlays intact.
+        tv.layoutOverlays()
+        now = 102.0
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(calls[2].expectedGen, 2)
+        XCTAssertFalse(calls[2].allowCachedSnapshot)
+        XCTAssertEqual(tv.commandBlocks.map(\.id), [10, 20])
+    }
 }
