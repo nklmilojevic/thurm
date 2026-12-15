@@ -32,7 +32,14 @@ final class FontShaperFastPathTests: XCTestCase {
         cfg.fontFamily = family
         cfg.fontFeatures = features
         cfg.nerdFontSymbols = true
-        return try XCTUnwrap(FontShaper(config: cfg, fontSize: 14, scale: 2, device: device))
+        let shaper = try XCTUnwrap(FontShaper(config: cfg, fontSize: 14, scale: 2, device: device))
+        let resolvedFamily = CTFontCopyFamilyName(shaper.styleFonts[0]) as String
+        XCTAssertEqual(
+            resolvedFamily.caseInsensitiveCompare(family),
+            .orderedSame,
+            "Expected font family '\(family)' to resolve, got '\(resolvedFamily)'"
+        )
+        return shaper
     }
 
     private func makeCells(
@@ -79,7 +86,8 @@ final class FontShaperFastPathTests: XCTestCase {
             "func compute(a: Int, b: Int) -> Int { return a != b && a <= b || a >= 0 ? a + b : 0 }",
             "x === y; a !== b; foo::bar; // comment /* block */ |> pipe <| back << >>",
             "Timestamp 12:30:45 hex 0xDEADBEEF 0XFF res 1920x1080 www.example.com",
-            "Uppercase grave A` B` Z` and lowercase a` and fi fl ff ffi ffl",
+            "A:B HTTP:80 TODO:1 A:0 0:A",
+            "Uppercase grave A` B` Z` and lowercase a` and fi fl ff ffi ffl fb fh fk fj ft st ct",
             "   leading and   multiple   spaces   trailing   ",
             "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
             "Mixed ASCII ✓ check and emoji 🚀 plus 中文 CJK and trailing plain ascii",
@@ -88,15 +96,20 @@ final class FontShaperFastPathTests: XCTestCase {
         let configs: [(String, [String])] = [
             ("Menlo", []),
             ("Menlo", ["-calt", "-liga", "-dlig"]),
+            ("Menlo", ["-calt", "-liga", "-dlig", "-clig"]),
             ("JetBrains Mono", []),
             ("JetBrains Mono", ["-calt", "-liga", "-dlig"]),
+            ("JetBrains Mono", ["-calt", "-liga", "-dlig", "-clig"]),
             ("JetBrains Mono", ["zero"]),
             ("JetBrains Mono", ["-calt", "-liga", "-dlig", "zero"]),
+            ("JetBrains Mono", ["-calt", "-liga", "-dlig", "-clig", "zero"]),
             ("Helvetica Neue", []),
+            ("Hoefler Text", []),
         ]
 
         for (family, features) in configs {
             let shaper = try makeShaper(family: family, features: features)
+            shaper.resetFastPathCountersForTesting()
             for sample in samples {
                 // Single regular style
                 assertFastMatchesCoreText(shaper: shaper, cells: makeCells(sample))
@@ -104,6 +117,18 @@ final class FontShaperFastPathTests: XCTestCase {
                 assertFastMatchesCoreText(
                     shaper: shaper,
                     cells: makeCells(sample, styleForCol: { UInt16(($0 / 5) % 4) })
+                )
+            }
+            if family == "Menlo" || family == "JetBrains Mono" {
+                XCTAssertGreaterThan(
+                    shaper.asciiRowFastPathHitsForTesting,
+                    0,
+                    "Expected tryShapeASCIIRow fast-path hits for \(family) \(features)"
+                )
+                XCTAssertGreaterThan(
+                    shaper.asciiRunFastPathHitsForTesting,
+                    0,
+                    "Expected tryShapeASCIIRun fast-path hits for \(family) \(features)"
                 )
             }
             // Cross-style punctuation boundary (`-` regular, `>` bold) must match CoreText.
@@ -119,26 +144,74 @@ final class FontShaperFastPathTests: XCTestCase {
         }
     }
 
+    func testASCIIFastPathBypassesNonAllowlistedOpenTypeFeatures() throws {
+        let cases: [(family: String, features: [String], text: String)] = [
+            ("Helvetica Neue", ["-calt", "-liga", "-dlig", "frac"], "1/2 3/4 5/8"),
+            ("Helvetica Neue", ["-calt", "-liga", "-dlig", "ordn"], "1a 2o 1st 2nd"),
+            ("Hoefler Text", ["-calt", "-liga", "-dlig", "frac"], "1/2 3/4"),
+            ("Hoefler Text", ["-calt", "-liga", "-dlig", "ordn"], "1a 2o"),
+            ("JetBrains Mono", ["-calt", "-liga", "-dlig", "frac"], "1/2 3/4"),
+            ("JetBrains Mono", ["-calt", "-liga", "-dlig", "ordn"], "1a 2o"),
+        ]
+
+        for testCase in cases {
+            let shaper = try makeShaper(family: testCase.family, features: testCase.features)
+            shaper.resetFastPathCountersForTesting()
+            assertFastMatchesCoreText(shaper: shaper, cells: makeCells(testCase.text))
+            XCTAssertEqual(
+                shaper.asciiRowFastPathHitsForTesting,
+                0,
+                "Unsafe enabled feature \(testCase.features) must bypass tryShapeASCIIRow"
+            )
+            XCTAssertEqual(
+                shaper.asciiRunFastPathHitsForTesting,
+                0,
+                "Unsafe enabled feature \(testCase.features) must bypass tryShapeASCIIRun"
+            )
+        }
+    }
+
     func testASCIIFastPathMatchesCoreTextWithClustersWideAndNerdFontIcons() throws {
         let shaper = try makeShaper(family: "JetBrains Mono")
+        shaper.resetFastPathCountersForTesting()
 
-        // Combining cluster on col 4 with ASCII before & after.
-        let clusterCells = makeCells("cafe e test")
+        // Combining cluster on col 5 with distinct styles on prefix (regular), cluster run (bold,
+        // including ASCII prefix before non-ASCII/cluster so startCount > 0 rollback executes), and suffix (italic).
+        let clusterCells = makeCells("cafe e test", styleForCol: { col in
+            if col < 4 { return 0 }
+            if col < 7 { return CellFlag.bold }
+            return CellFlag.italic
+        })
         assertFastMatchesCoreText(shaper: shaper, cells: clusterCells, clusters: [5: "e\u{0301}"])
+        XCTAssertGreaterThan(shaper.asciiRunFastPathHitsForTesting, 0)
 
-        // Wide cell + wideSpacer alongside ASCII.
-        var wideCells = makeCells("hi  end")
-        wideCells[2].ch = 0x4E2D // 中
-        wideCells[2].flags |= CellFlag.wide
-        wideCells[3].ch = 32
-        wideCells[3].flags |= CellFlag.wideSpacer
+        // Wide cell + wideSpacer alongside distinct-style ASCII runs, including a bold run that starts
+        // with ASCII ("ok") and then hits a wide CJK glyph so tryShapeASCIIRun rolls back from startCount > 0.
+        let beforeWideHits = shaper.asciiRunFastPathHitsForTesting
+        var wideCells = makeCells("hi ok  end", styleForCol: { col in
+            if col < 3 { return 0 }
+            if col < 7 { return CellFlag.bold }
+            return CellFlag.italic
+        })
+        wideCells[5].ch = 0x4E2D // 中
+        wideCells[5].flags |= CellFlag.wide
+        wideCells[6].ch = 32
+        wideCells[6].flags |= CellFlag.wideSpacer
         assertFastMatchesCoreText(shaper: shaper, cells: wideCells)
+        XCTAssertGreaterThan(shaper.asciiRunFastPathHitsForTesting, beforeWideHits)
 
-        // Nerd Font icon followed by space (span 2) and followed by text (span 1).
-        var iconCells = makeCells("x  y z")
-        iconCells[1].ch = 0xF015 // Nerd Font home icon
-        iconCells[4].ch = 0xF015
+        // Nerd Font icon followed by space (span 2) and followed by text (span 1), with distinct styles
+        // so pure ASCII prefix/suffix hit tryShapeASCIIRun while the icon run rolls back to CoreText.
+        let beforeIconHits = shaper.asciiRunFastPathHitsForTesting
+        var iconCells = makeCells("pre ab  cd y end", styleForCol: { col in
+            if col < 4 { return 0 }
+            if col < 12 { return CellFlag.bold }
+            return CellFlag.italic
+        })
+        iconCells[6].ch = 0xF015 // Nerd Font home icon followed by space (span 2)
+        iconCells[10].ch = 0xF015 // Nerd Font home icon followed by text (span 1)
         assertFastMatchesCoreText(shaper: shaper, cells: iconCells)
+        XCTAssertGreaterThan(shaper.asciiRunFastPathHitsForTesting, beforeIconHits)
     }
 
     func testFontIdCacheReturnsConsistentIdsForStyleFonts() throws {
@@ -149,5 +222,28 @@ final class FontShaperFastPathTests: XCTestCase {
             XCTAssertEqual(shaper.fontId(font), ids[idx])
             XCTAssertEqual(shaper.font(ids[idx]) as AnyObject === font as AnyObject, true)
         }
+
+        // Register a non-primary fallback CTFont and verify repeated lookups hit `fontPtrIndex`.
+        let fallback1 = CTFontCreateWithName("Menlo-Regular" as CFString, 28, nil)
+        let fallbackId1 = shaper.fontId(fallback1)
+        XCTAssertFalse(ids.contains(fallbackId1))
+        XCTAssertEqual(shaper.fontId(fallback1), fallbackId1)
+        XCTAssertTrue(shaper.font(fallbackId1) as AnyObject === fallback1 as AnyObject)
+
+        // Create a distinct CTFont instance with the exact same PostScript name and size
+        // (differing only in cascade metadata so CoreText does not intern the pointer)
+        // and verify `fontIndex` resolves it to the same fontId.
+        let cascade = [
+            CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute as String: "Helvetica"] as CFDictionary),
+        ]
+        let distinctDesc = CTFontDescriptorCreateWithAttributes([
+            kCTFontNameAttribute as String: CTFontCopyPostScriptName(fallback1) as String,
+            kCTFontCascadeListAttribute as String: cascade,
+        ] as CFDictionary)
+        let fallback2 = CTFontCreateWithFontDescriptor(distinctDesc, CTFontGetSize(fallback1), nil)
+        XCTAssertEqual(CTFontCopyPostScriptName(fallback2) as String, CTFontCopyPostScriptName(fallback1) as String)
+        XCTAssertEqual(CTFontGetSize(fallback2), CTFontGetSize(fallback1))
+        XCTAssertNotEqual(ObjectIdentifier(fallback2), ObjectIdentifier(fallback1))
+        XCTAssertEqual(shaper.fontId(fallback2), fallbackId1)
     }
 }

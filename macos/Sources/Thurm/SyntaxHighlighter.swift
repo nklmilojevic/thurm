@@ -137,7 +137,7 @@ enum SyntaxHighlighter: Sendable {
 
         for (lineIndex, line) in lines.enumerated() {
             if lineIndex > 0 {
-                appendToken(Token(kind: .plain, text: "\n"), into: &tokens)
+                appendToken(Token(kind: inBlockComment ? .comment : .plain, text: "\n"), into: &tokens)
             }
             if line.isEmpty { continue }
             if line.count > maxLineLength {

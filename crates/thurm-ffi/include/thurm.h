@@ -586,7 +586,10 @@ typedef struct {
     uint16_t scroll_hint_left;
     uint16_t scroll_hint_right;
     int16_t scroll_hint_delta;
-    /* Incremented whenever command block state or viewport-relative block rows change. */
+    /* Monotonically incremented whenever command block state or terminal-driven
+     * block layout shifts change. Callers caching viewport-relative block rows
+     * (`thurm_pane_blocks_json`) must also key on `display_offset` and
+     * `THURM_MODE_ALT_SCREEN`. */
     uint64_t blocks_generation;
 } thurm_grid_info;
 

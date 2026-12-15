@@ -1073,9 +1073,9 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
     }
 
     let firstSeq: UInt64
-    let steps: [Step]
-    let startedAtMs: UInt64?
-    let endedAtMs: UInt64?
+    private(set) var steps: [Step]
+    private(set) var startedAtMs: UInt64?
+    private(set) var endedAtMs: UInt64?
 
     init(
         firstSeq: UInt64,
@@ -1103,6 +1103,25 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
         self.steps = steps
         self.startedAtMs = precomputedStartedAtMs
         self.endedAtMs = precomputedEndedAtMs
+    }
+
+    fileprivate mutating func appendStep(_ step: Step, toolTimestampMs: UInt64?) -> Int {
+        let stepIdx = steps.count
+        steps.append(step)
+        if let ts = toolTimestampMs {
+            startedAtMs = startedAtMs.map { min($0, ts) } ?? ts
+            endedAtMs = endedAtMs.map { max($0, ts) } ?? ts
+        }
+        return stepIdx
+    }
+
+    fileprivate mutating func updateTool(at stepIdx: Int, run: AgentToolRun, addedTimestampMs: UInt64?) {
+        guard stepIdx < steps.count else { return }
+        steps[stepIdx] = .tool(run)
+        if let ts = addedTimestampMs {
+            startedAtMs = startedAtMs.map { min($0, ts) } ?? ts
+            endedAtMs = endedAtMs.map { max($0, ts) } ?? ts
+        }
     }
 
     var id: String { "activity-\(firstSeq)" }
@@ -1392,6 +1411,11 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
         case .notice(let s, _, _): s
         case .other(let s, _, _): s
         }
+    }
+
+    fileprivate var isActivity: Bool {
+        if case .activity = self { return true }
+        return false
     }
 
     static func group(from timeline: [AgentTimelineEntry]) -> [AgentChatDisplayItem] {
@@ -2381,9 +2405,9 @@ final class PaneAgentStream: ObservableObject {
     @Published private(set) var supported: Bool? = nil
     @Published private(set) var agentKind: String? = nil
     @Published private(set) var sessionId: String? = nil
-    @Published private(set) var items: [AgentItem] = []
-    @Published private(set) var timeline: [AgentTimelineEntry] = []
-    @Published private(set) var displayItems: [AgentChatDisplayItem] = []
+    private(set) var items: [AgentItem] = []
+    private(set) var timeline: [AgentTimelineEntry] = []
+    private(set) var displayItems: [AgentChatDisplayItem] = []
     /// Monotonic counter bumped whenever `displayItems` changes so caches (`AgentTurnSummaryCache`)
     /// can check staleness in O(1) without deep array comparison.
     private(set) var displayItemsRevision: UInt64 = 0
@@ -2408,7 +2432,7 @@ final class PaneAgentStream: ObservableObject {
     #if os(macOS)
     @Published private(set) var cachedTranscriptPlan: [AgentPlanStep]? = nil
     #endif
-    @Published private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
+    private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
     @Published private(set) var hasMore = false
     @Published private(set) var totalItems: UInt64 = 0
     @Published private(set) var liveUpdateRevision: UInt64 = 0
@@ -2487,30 +2511,17 @@ final class PaneAgentStream: ObservableObject {
             _ step: AgentChatActivityGroup.Step,
             toolTimestampMs: UInt64?
         ) -> (displayIdx: Int, stepIdx: Int) {
-            if let last = display.last, case .activity = last {
-                if case .activity(let existing) = display.removeLast() {
-                    var steps = existing.steps
-                    let stepIdx = steps.count
-                    steps.append(step)
-                    let nextStart: UInt64?
-                    let nextEnd: UInt64?
-                    if let ts = toolTimestampMs {
-                        nextStart = existing.startedAtMs.map { min($0, ts) } ?? ts
-                        nextEnd = existing.endedAtMs.map { max($0, ts) } ?? ts
-                    } else {
-                        nextStart = existing.startedAtMs
-                        nextEnd = existing.endedAtMs
-                    }
+            if !display.isEmpty, display[display.count - 1].isActivity {
+                var removed = display.removeLast()
+                if case .activity(var group) = removed {
+                    removed = .notice(seq: 0, text: "", isError: false)
+                    let stepIdx = group.appendStep(step, toolTimestampMs: toolTimestampMs)
                     let displayIdx = display.count
                     noteDisplayMutation(displayIdx)
-                    display.append(.activity(AgentChatActivityGroup(
-                        firstSeq: existing.firstSeq,
-                        steps: steps,
-                        precomputedStartedAtMs: nextStart,
-                        precomputedEndedAtMs: nextEnd
-                    )))
+                    display.append(.activity(group))
                     return (displayIdx, stepIdx)
                 }
+                display.append(removed)
             }
             let displayIdx = display.count
             noteDisplayMutation(displayIdx)
@@ -2529,26 +2540,20 @@ final class PaneAgentStream: ObservableObject {
             addedTimestampMs: UInt64?
         ) {
             guard loc.displayIdx < display.count,
-                  case .activity(let existing) = display[loc.displayIdx],
-                  loc.stepIdx < existing.steps.count else { return }
-            noteDisplayMutation(loc.displayIdx)
-            var steps = existing.steps
-            steps[loc.stepIdx] = .tool(run)
-            let nextStart: UInt64?
-            let nextEnd: UInt64?
-            if let ts = addedTimestampMs {
-                nextStart = existing.startedAtMs.map { min($0, ts) } ?? ts
-                nextEnd = existing.endedAtMs.map { max($0, ts) } ?? ts
+                  display[loc.displayIdx].isActivity else { return }
+            let placeholder: AgentChatDisplayItem = .notice(seq: 0, text: "", isError: false)
+            var slot = placeholder
+            swap(&display[loc.displayIdx], &slot)
+            if case .activity(var group) = slot {
+                slot = placeholder
+                if loc.stepIdx < group.steps.count {
+                    noteDisplayMutation(loc.displayIdx)
+                    group.updateTool(at: loc.stepIdx, run: run, addedTimestampMs: addedTimestampMs)
+                }
+                display[loc.displayIdx] = .activity(group)
             } else {
-                nextStart = existing.startedAtMs
-                nextEnd = existing.endedAtMs
+                display[loc.displayIdx] = slot
             }
-            display[loc.displayIdx] = .activity(AgentChatActivityGroup(
-                firstSeq: existing.firstSeq,
-                steps: steps,
-                precomputedStartedAtMs: nextStart,
-                precomputedEndedAtMs: nextEnd
-            ))
         }
 
         func settleOpenTools() {
@@ -2840,6 +2845,7 @@ final class PaneAgentStream: ObservableObject {
         if hasMore != nextHasMore { hasMore = nextHasMore }
         if totalItems != nextTotal { totalItems = nextTotal }
         if items != nextItems {
+            objectWillChange.send()
             items = nextItems
             rebuildDerivedViews(from: nextItems)
             if !prepend {
@@ -2874,6 +2880,7 @@ final class PaneAgentStream: ObservableObject {
                 nextHasMore = true
             }
             if items != next || (timeline.isEmpty && !next.isEmpty) {
+                objectWillChange.send()
                 if items != next {
                     items = next
                 }
@@ -2892,6 +2899,7 @@ final class PaneAgentStream: ObservableObject {
                 fresh = Self.dedupSorted(delta.items.filter { $0.seq > lastSeq })
             }
             if !fresh.isEmpty {
+                objectWillChange.send()
                 let deltaCeiling = retainHistoryCeilingDuringBackfill ? (maxItems * 3) : maxItems
                 if items.count + fresh.count <= deltaCeiling {
                     items.append(contentsOf: fresh)

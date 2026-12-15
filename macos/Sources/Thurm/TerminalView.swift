@@ -877,6 +877,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         if visible && !subscribed {
             subscribed = true
+            lastCommandBlocksFetchKey = nil
             Core.shared.subscribe(pane)
             reportedSize = nil
             if shaper == nil { updateScale() }
@@ -894,6 +895,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         } else if !visible && subscribed {
             subscribed = false
+            lastCommandBlocksFetchKey = nil
             smoothResizeStart = 0
             renderer.clearResizeTransition()
             Core.shared.unsubscribe(pane)

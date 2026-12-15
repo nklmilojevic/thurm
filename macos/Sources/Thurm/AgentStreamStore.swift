@@ -360,13 +360,19 @@ final class AgentPaneLiveState {
 /// and avoid retaining an extra reference that would trigger CoW copies on `displayItems`.
 @MainActor
 final class AgentTurnSummaryCache {
+    private enum CacheSource {
+        case none
+        case stream
+        case displayItems
+    }
+
+    private var cacheSource: CacheSource = .none
     private weak var lastStream: PaneAgentStream? = nil
     private var lastDisplayItems: [AgentChatDisplayItem] = []
     private var lastRevision: UInt64? = nil
     private var lastRebuildGeneration: UInt64 = 0
     private var lastGitRoot: String? = nil
     private var lastCwd: String? = nil
-    private var hasCachedValue = false
     private var cachedSummaries: [String: AgentTurnSummary] = [:]
     /// Fold checkpoint immediately after the last finalized turn boundary (`.user` or `.assistant`)
     /// so live streaming deltas touching only the trailing open turn fold in O(tail) instead of O(N).
@@ -381,7 +387,7 @@ final class AgentTurnSummaryCache {
     ) -> [String: AgentTurnSummary] {
         let rev = stream.displayItemsRevision
         let rebuildGen = stream.displayItemsRebuildGeneration
-        if hasCachedValue,
+        if cacheSource == .stream,
            lastStream === stream,
            lastRebuildGeneration == rebuildGen,
            lastGitRoot == gitRoot,
@@ -437,13 +443,13 @@ final class AgentTurnSummaryCache {
         settledFoldState = state
         settledPrefixCount = lastBoundary
         cachedSummaries = [:]
+        cacheSource = .stream
         lastStream = stream
         lastDisplayItems = []
         lastRevision = rev
         lastRebuildGeneration = rebuildGen
         lastGitRoot = gitRoot
         lastCwd = cwd
-        hasCachedValue = true
         recomputeCount += 1
         return settledFoldState.summaries
     }
@@ -454,7 +460,7 @@ final class AgentTurnSummaryCache {
         gitRoot: String?,
         cwd: String?
     ) -> [String: AgentTurnSummary] {
-        if hasCachedValue, lastStream == nil, lastGitRoot == gitRoot, lastCwd == cwd {
+        if cacheSource == .displayItems, lastGitRoot == gitRoot, lastCwd == cwd {
             if let revision, let lastRevision {
                 if revision == lastRevision {
                     return cachedSummaries
@@ -479,6 +485,7 @@ final class AgentTurnSummaryCache {
             gitRoot: gitRoot,
             cwd: cwd
         )
+        cacheSource = .displayItems
         lastStream = nil
         lastDisplayItems = revision == nil ? displayItems : []
         lastRevision = revision
@@ -488,12 +495,12 @@ final class AgentTurnSummaryCache {
         lastGitRoot = gitRoot
         lastCwd = cwd
         cachedSummaries = computed
-        hasCachedValue = true
         recomputeCount += 1
         return computed
     }
 
     func reset() {
+        cacheSource = .none
         lastStream = nil
         lastDisplayItems = []
         lastRevision = nil
@@ -503,7 +510,6 @@ final class AgentTurnSummaryCache {
         lastGitRoot = nil
         lastCwd = nil
         cachedSummaries = [:]
-        hasCachedValue = false
     }
 }
 
