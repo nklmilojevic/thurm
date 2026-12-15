@@ -958,9 +958,10 @@ impl Daemon {
                     .filter_map(|p| Some((p.id, p.state.lock().info.pid?)))
                     .collect();
                 let table = procinfo::process_table();
+                let proc_tree = procinfo::ProcessTree::new(&table);
                 let trees: Vec<(PaneId, Vec<procinfo::ProcRow>)> = roots
                     .iter()
-                    .map(|&(id, pid)| (id, procinfo::descendants(&table, pid)))
+                    .map(|&(id, pid)| (id, proc_tree.descendants(pid)))
                     .collect();
                 let pids: Vec<u32> = trees
                     .iter()
@@ -977,7 +978,7 @@ impl Daemon {
                                 .map(|(pid, ppid, command)| thurm_proto::ProcEntry {
                                     pid,
                                     ppid,
-                                    command,
+                                    command: procinfo::command_line(pid).unwrap_or(command),
                                     ports: ports.get(&pid).cloned().unwrap_or_default(),
                                 })
                                 .collect(),

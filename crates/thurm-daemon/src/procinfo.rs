@@ -514,12 +514,145 @@ mod tests {
         ]);
         assert_eq!(behind_proxy_in(400, &table), 400);
     }
+
+    #[test]
+    fn inner_foreground_skips_stdin_syscall_for_non_proxy_shell() {
+        struct CountingProcs {
+            inner: Table,
+            stdin_calls: std::cell::Cell<usize>,
+        }
+        impl Procs for CountingProcs {
+            fn name(&self, pid: u32) -> Option<String> {
+                self.inner.name(pid)
+            }
+            fn job(&self, pid: u32) -> Option<Job> {
+                self.inner.job(pid)
+            }
+            fn children(&self, pid: u32) -> Vec<u32> {
+                self.inner.children(pid)
+            }
+            fn stdin(&self, pid: u32) -> Option<u64> {
+                self.stdin_calls.set(self.stdin_calls.get() + 1);
+                self.inner.stdin(pid)
+            }
+            fn dev_tty(&self) -> Option<u64> {
+                self.inner.dev_tty()
+            }
+        }
+        let procs = CountingProcs {
+            inner: Table(vec![
+                (500, 1, "zsh", on(500, PANE, 500), Some(PANE)),
+                (501, 500, "vim", on(501, PANE, 501), Some(PANE)),
+            ]),
+            stdin_calls: std::cell::Cell::new(0),
+        };
+        assert_eq!(behind_proxy_in(500, &procs), 500);
+        assert_eq!(
+            procs.stdin_calls.get(),
+            0,
+            "non-proxy shells must not inspect stdin fd"
+        );
+    }
 }
 
 /// (pid, ppid, command line).
 pub type ProcRow = (u32, u32, String);
 
+/// Full command line (`argv` joined by spaces) of `pid`, used on macOS to enrich matched rows
+/// from [`process_table`] without running `KERN_PROCARGS2` on every unrelated system process.
+#[cfg(target_os = "macos")]
+pub fn command_line(pid: u32) -> Option<String> {
+    let args = argv(pid)?;
+    if args.is_empty() {
+        return None;
+    }
+    Some(args.join(" "))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn command_line(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Every process on macOS via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)` (one atomic kernel
+/// snapshot, no `/bin/ps` subprocess). Populates `(pid, ppid, comm)`; callers that display full
+/// command lines enrich only matched PIDs with [`command_line`].
+#[cfg(target_os = "macos")]
+pub fn process_table() -> Vec<ProcRow> {
+    const MAX_PROC_TABLE_BYTES: usize = 64 * 1024 * 1024;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut size: libc::size_t = 0;
+    unsafe {
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || size == 0
+        {
+            return Vec::new();
+        }
+    }
+    let entry_size = std::mem::size_of::<KinfoProc>();
+    let mut cap = size
+        .saturating_add(size / 4)
+        .saturating_add(entry_size * 64)
+        .min(MAX_PROC_TABLE_BYTES);
+    let mut buf: Vec<KinfoProc> = Vec::new();
+    let mut got_bytes = 0usize;
+    let mut ok = false;
+    for _ in 0..4 {
+        let cap_entries = (cap / entry_size).max(1);
+        buf.resize_with(cap_entries, || unsafe { std::mem::zeroed() });
+        let mut got = cap_entries * entry_size;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut got,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            got_bytes = got;
+            ok = true;
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM)
+            && cap < MAX_PROC_TABLE_BYTES
+        {
+            cap = cap.saturating_mul(2).min(MAX_PROC_TABLE_BYTES);
+            continue;
+        }
+        return Vec::new();
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let count = (got_bytes / entry_size).min(buf.len());
+    let mut out = Vec::with_capacity(count);
+    for kp in &buf[..count] {
+        if kp.p_pid <= 0 {
+            continue;
+        }
+        let comm_len = kp
+            .p_comm
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(kp.p_comm.len());
+        let comm = String::from_utf8_lossy(&kp.p_comm[..comm_len]).into_owned();
+        out.push((kp.p_pid as u32, kp.e_ppid.max(0) as u32, comm));
+    }
+    out
+}
+
 /// Every process, from `ps`.
+#[cfg(not(target_os = "macos"))]
 pub fn process_table() -> Vec<ProcRow> {
     let Ok(out) = crate::pty::output_locked(
         std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,args="]),
@@ -542,16 +675,65 @@ pub fn process_table() -> Vec<ProcRow> {
         .collect()
 }
 
-/// `root` and all its descendants, parents before children.
-pub fn descendants(table: &[ProcRow], root: u32) -> Vec<ProcRow> {
-    let mut out: Vec<ProcRow> = table.iter().filter(|p| p.0 == root).cloned().collect();
-    let mut i = 0;
-    while i < out.len() {
-        let pid = out[i].0;
-        out.extend(table.iter().filter(|p| p.1 == pid && p.0 != pid).cloned());
-        i += 1;
+/// Adjacency index over a [`process_table`] snapshot so descendant queries across many pane
+/// roots run in `O(P_total + sum(D))` instead of `O(P_total * sum(D))`.
+pub struct ProcessTree<'a> {
+    table: &'a [ProcRow],
+    by_pid: std::collections::HashMap<u32, Vec<usize>>,
+    by_ppid: std::collections::HashMap<u32, Vec<usize>>,
+}
+
+impl<'a> ProcessTree<'a> {
+    pub fn new(table: &'a [ProcRow]) -> Self {
+        let mut by_pid: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::with_capacity(table.len());
+        let mut by_ppid: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::with_capacity(table.len());
+        for (idx, &(pid, ppid, _)) in table.iter().enumerate() {
+            by_pid.entry(pid).or_default().push(idx);
+            if pid != ppid {
+                by_ppid.entry(ppid).or_default().push(idx);
+            }
+        }
+        Self {
+            table,
+            by_pid,
+            by_ppid,
+        }
     }
-    out
+
+    /// `root` and all its descendants, parents before children.
+    pub fn descendants(&self, root: u32) -> Vec<ProcRow> {
+        let Some(roots) = self.by_pid.get(&root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &idx in roots {
+            if seen.insert(idx) {
+                out.push(self.table[idx].clone());
+            }
+        }
+        let mut i = 0;
+        while i < out.len() {
+            let pid = out[i].0;
+            if let Some(kids) = self.by_ppid.get(&pid) {
+                for &idx in kids {
+                    if seen.insert(idx) {
+                        out.push(self.table[idx].clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// `root` and all its descendants, parents before children.
+#[cfg(test)]
+pub fn descendants(table: &[ProcRow], root: u32) -> Vec<ProcRow> {
+    ProcessTree::new(table).descendants(root)
 }
 
 /// Listening TCP ports per pid (the Processes panel's view): what [`listeners`] finds, so the
@@ -786,9 +968,204 @@ fn proc_net_address(hex: &str) -> Option<String> {
     }
 }
 
+/// Subset of macOS `<sys/proc_info.h>` `struct socket_fdinfo` (`sizeof` and field offsets
+/// verified against Darwin arm64 and x86_64 SDK headers), which `libc` does not expose.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SocketFdInfo {
+    _pad0: [u64; 22],
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    _pad1: [u32; 17],
+    soi_kind: i32,
+    _pad2: u32,
+    _insi_fport: i32,
+    insi_lport: i32,
+    _pad3: [u32; 4],
+    insi_vflag: u8,
+    _pad4: [u8; 23],
+    insi_laddr: [u8; 16],
+    _pad5: [u32; 4],
+    tcpsi_state: i32,
+    _pad6: [u32; 111],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<SocketFdInfo>() == 792);
+    assert!(std::mem::align_of::<SocketFdInfo>() == 8);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_type) == 176);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_protocol) == 180);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_family) == 184);
+    assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 256);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_lport) == 268);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_vflag) == 288);
+    assert!(std::mem::offset_of!(SocketFdInfo, insi_laddr) == 312);
+    assert!(std::mem::offset_of!(SocketFdInfo, tcpsi_state) == 344);
+};
+
+#[cfg(target_os = "macos")]
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+#[cfg(target_os = "macos")]
+const PROX_FDTYPE_SOCKET: u32 = 2;
+#[cfg(target_os = "macos")]
+const SOCKINFO_TCP: i32 = 2;
+#[cfg(target_os = "macos")]
+const TSI_S_LISTEN: i32 = 1;
+#[cfg(target_os = "macos")]
+const INI_IPV4: u8 = 0x1;
+#[cfg(target_os = "macos")]
+const INI_IPV6: u8 = 0x2;
+
+#[cfg(target_os = "macos")]
+fn listener_from_socket_fdinfo(si: &SocketFdInfo) -> Option<Listener> {
+    if si.soi_kind != SOCKINFO_TCP || si.tcpsi_state != TSI_S_LISTEN {
+        return None;
+    }
+    let port = u16::from_be(si.insi_lport as u16);
+    if port == 0 {
+        return None;
+    }
+    let v4 = || {
+        std::net::Ipv4Addr::from([
+            si.insi_laddr[12],
+            si.insi_laddr[13],
+            si.insi_laddr[14],
+            si.insi_laddr[15],
+        ])
+        .to_string()
+    };
+    let address = match si.soi_family {
+        libc::AF_INET if (si.insi_vflag & INI_IPV4) != 0 => v4(),
+        libc::AF_INET6 if (si.insi_vflag & INI_IPV6) != 0 => {
+            let v6 = std::net::Ipv6Addr::from(si.insi_laddr);
+            match v6.to_ipv4_mapped() {
+                Some(mapped) => mapped.to_string(),
+                None => v6.to_string(),
+            }
+        }
+        libc::AF_INET6 if (si.insi_vflag & INI_IPV4) != 0 => v4(),
+        _ => return None,
+    };
+    Some(Listener { port, address })
+}
+
+/// The TCP sockets each of `pids` listens on, with their addresses, directly via macOS `libproc`
+/// (`PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO`, no `/usr/sbin/lsof` subprocess).
+#[cfg(target_os = "macos")]
+pub fn listeners(pids: &[u32]) -> Option<Listening> {
+    const MAX_FDS_PER_PID: usize = 262_144;
+    let mut out = Listening::default();
+    if pids.is_empty() {
+        return Some(out);
+    }
+    let fdinfo_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let sockinfo_size = std::mem::size_of::<SocketFdInfo>() as i32;
+    let mut seen_pids = std::collections::HashSet::with_capacity(pids.len());
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid > i32::MAX as u32 || !seen_pids.insert(pid) {
+            continue;
+        }
+        let needed = unsafe {
+            *libc::__error() = 0;
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed <= 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => {}
+                Some(0) | None if needed == 0 => {}
+                _ => {
+                    out.unread.insert(pid);
+                }
+            }
+            continue;
+        }
+        let mut cap = ((needed as usize) / fdinfo_size)
+            .saturating_add(16)
+            .min(MAX_FDS_PER_PID);
+        let mut got_bytes = 0i32;
+        let mut ok = false;
+        for _ in 0..3 {
+            fds.resize(cap, unsafe { std::mem::zeroed() });
+            let buf_bytes = (cap * fdinfo_size).min(i32::MAX as usize) as i32;
+            let got = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    buf_bytes,
+                )
+            };
+            if got <= 0 {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ESRCH) => {}
+                    Some(0) | None if got == 0 => {}
+                    _ => {
+                        out.unread.insert(pid);
+                    }
+                }
+                break;
+            }
+            if (got as usize) >= cap * fdinfo_size && cap < MAX_FDS_PER_PID {
+                cap = cap.saturating_mul(2).min(MAX_FDS_PER_PID);
+                continue;
+            }
+            got_bytes = got;
+            ok = true;
+            break;
+        }
+        if !ok {
+            continue;
+        }
+        let count = ((got_bytes as usize) / fdinfo_size).min(fds.len());
+        for fd in &fds[..count] {
+            if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                continue;
+            }
+            let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+            let sz = unsafe {
+                *libc::__error() = 0;
+                libc::proc_pidfdinfo(
+                    pid as i32,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    (&mut si as *mut SocketFdInfo).cast(),
+                    sockinfo_size,
+                )
+            };
+            if sz != sockinfo_size {
+                if matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES)
+                ) {
+                    out.unread.insert(pid);
+                }
+                continue;
+            }
+            if let Some(l) = listener_from_socket_fdinfo(&si) {
+                let list = out.by_pid.entry(pid).or_default();
+                if !list.contains(&l) {
+                    list.push(l);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The TCP sockets each of `pids` listens on, with their addresses (one `lsof` call); `None`
 /// when `lsof` could not run.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn listeners(pids: &[u32]) -> Option<Listening> {
     let mut out = Listening::default();
     if pids.is_empty() {
@@ -824,7 +1201,10 @@ pub fn listeners(pids: &[u32]) -> Option<Listening> {
 }
 
 /// Whether this process may list `pid`'s descriptors.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    not(any(target_os = "linux", target_os = "macos")),
+    all(target_os = "macos", test)
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdAccess {
     Readable,
@@ -833,7 +1213,7 @@ pub enum FdAccess {
     Denied,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub fn fds_access(pid: u32) -> FdAccess {
     // With no buffer, the size the descriptor list needs: what fails `lsof` fails here too.
     let n = unsafe {
@@ -863,7 +1243,7 @@ pub fn fds_access(_pid: u32) -> FdAccess {
 }
 
 /// `lsof -Fpn` output: `p<pid>` lines, each followed by `n<address>:<port>` lines.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 fn parse_lsof_listeners(text: &str) -> std::collections::HashMap<u32, Vec<Listener>> {
     let mut map: std::collections::HashMap<u32, Vec<Listener>> = Default::default();
     let mut current = 0u32;
@@ -1315,8 +1695,10 @@ mod proc_tests {
     fn listeners_with_their_addresses() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let v6_listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_port = v6_listener.as_ref().map(|l| l.local_addr().unwrap().port());
         let me = std::process::id();
-        let found = listeners(&[me]).expect("a look");
+        let found = listeners(&[me, me]).expect("a look");
         let mine = found.by_pid.get(&me).cloned().unwrap_or_default();
         assert!(
             mine.contains(&Listener {
@@ -1325,7 +1707,49 @@ mod proc_tests {
             }),
             "{mine:?}"
         );
+        if let Some(p6) = v6_port {
+            assert!(
+                mine.contains(&Listener {
+                    port: p6,
+                    address: "::1".into()
+                }),
+                "{mine:?}"
+            );
+        }
         assert!(found.unread.is_empty(), "{:?}", found.unread);
+    }
+
+    #[test]
+    fn process_tree_descendants_preserves_bfs_order_and_guards_cycles() {
+        let table: Vec<ProcRow> = vec![
+            (10, 1, "sh".into()),
+            (11, 10, "node".into()),
+            (12, 10, "python".into()),
+            (13, 11, "worker".into()),
+            (20, 1, "other".into()),
+            // Synthetic cycle that must not loop forever.
+            (30, 31, "cycle-a".into()),
+            (31, 30, "cycle-b".into()),
+        ];
+        let tree = ProcessTree::new(&table);
+        let d10: Vec<u32> = tree.descendants(10).into_iter().map(|r| r.0).collect();
+        assert_eq!(d10, vec![10, 11, 12, 13]);
+        assert_eq!(descendants(&table, 10), tree.descendants(10));
+        assert!(tree.descendants(999).is_empty());
+
+        let cyc: Vec<u32> = tree.descendants(30).into_iter().map(|r| r.0).collect();
+        assert_eq!(cyc, vec![30, 31]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_identity_matches_own_process_and_rejects_invalid_pids() {
+        let me = std::process::id();
+        let id = process_identity(me).expect("own process identity");
+        assert_eq!(process_identity(me), Some(id));
+        assert_eq!(id.birth, process_birth(me).unwrap());
+        assert!(process_identity(0).is_none());
+        assert!(process_identity(u32::MAX).is_none());
     }
 
     #[test]
@@ -1784,24 +2208,104 @@ pub fn process_uids(pid: u32) -> Option<(u32, u32)> {
     status_uids(&std::fs::read(format!("/proc/{pid}/status")).ok()?)
 }
 
+/// Lightweight process identity (birth timestamp + short command name) used to cache
+/// [`process_info`] across monitor ticks without missing PID reuse or `exec()` transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub birth: u64,
+    pub comm: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let open = raw.iter().position(|&b| b == b'(')?;
+    let close = raw.iter().rposition(|&b| b == b')')?;
+    if close <= open {
+        return None;
+    }
+    let fields = stat_fields(&raw)?;
+    if !stat_state_is_live(fields.first().map(String::as_str)) && !other_thread_live(pid) {
+        return None;
+    }
+    let birth = fields.get(19)?.parse().ok()?;
+    let mut comm = [0u8; 32];
+    let name = &raw[open + 1..close];
+    let len = name.len().min(comm.len());
+    comm[..len].copy_from_slice(&name[..len]);
+    Some(ProcessIdentity { birth, comm })
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n != size || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let birth = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    let mut comm = [0u8; 32];
+    let src: &[libc::c_char] = if info.pbi_name[0] != 0 {
+        &info.pbi_name
+    } else {
+        &info.pbi_comm
+    };
+    for (dst, &c) in comm.iter_mut().zip(src.iter()) {
+        if c == 0 {
+            break;
+        }
+        *dst = c as u8;
+    }
+    Some(ProcessIdentity { birth, comm })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_identity(_pid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
 /// Subset of macOS `<sys/sysctl.h>` `struct kinfo_proc` (`sizeof` and field offsets verified
 /// for 64-bit Darwin on both arm64 and x86_64), which `libc` does not expose.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct KinfoProc {
-    _pad0: [u64; 49],
+    _pad0: [u64; 5],
+    p_pid: libc::pid_t,
+    _pad1: [u8; 199],
+    p_comm: [u8; 17],
+    _pad2: [u8; 132],
     p_ruid: libc::uid_t,
-    _pad1: [u32; 6],
+    _pad3: [u32; 6],
     cr_uid: libc::uid_t,
-    _pad2: [u32; 56],
+    _pad4: [u32; 34],
+    e_ppid: libc::pid_t,
+    _pad5: [u32; 21],
 }
 
 #[cfg(target_os = "macos")]
 const _: () = {
     assert!(std::mem::size_of::<KinfoProc>() == 648);
     assert!(std::mem::align_of::<KinfoProc>() == 8);
+    assert!(std::mem::offset_of!(KinfoProc, p_pid) == 40);
+    assert!(std::mem::offset_of!(KinfoProc, p_comm) == 243);
     assert!(std::mem::offset_of!(KinfoProc, p_ruid) == 392);
     assert!(std::mem::offset_of!(KinfoProc, cr_uid) == 420);
+    assert!(std::mem::offset_of!(KinfoProc, e_ppid) == 560);
 };
 
 #[cfg(target_os = "macos")]
@@ -2194,8 +2698,11 @@ fn inner_foreground(pgrp: u32, procs: &impl Procs) -> Option<u32> {
         // own children on other terminals, or a proxy left running in the background without
         // its input, are not what is in front. Its input may be /dev/tty, its controlling
         // terminal, which is the pane's (`atuin init` runs it so when its input isn't one).
+        if !proxy || tty.is_none() {
+            continue;
+        }
         let input = procs.stdin(pid);
-        if !proxy || tty.is_none() || (input != tty && input != procs.dev_tty()) {
+        if input != tty && input != procs.dev_tty() {
             continue;
         }
         for (_, j) in others {

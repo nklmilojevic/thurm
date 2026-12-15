@@ -191,9 +191,10 @@ pub fn look(roots: &[(PaneId, u32)]) -> Option<HashMap<PaneId, Seen>> {
     if table.is_empty() {
         return None;
     }
+    let proc_tree = procinfo::ProcessTree::new(&table);
     let trees: Vec<(PaneId, Vec<procinfo::ProcRow>)> = roots
         .iter()
-        .map(|&(id, pid)| (id, procinfo::descendants(&table, pid)))
+        .map(|&(id, pid)| (id, proc_tree.descendants(pid)))
         .collect();
     let pids: Vec<u32> = trees
         .iter()
@@ -211,12 +212,19 @@ pub fn look(roots: &[(PaneId, u32)]) -> Option<HashMap<PaneId, Seen>> {
 fn seen_in(tree: &[procinfo::ProcRow], found: &procinfo::Listening) -> Seen {
     let mut ports = Vec::new();
     for (pid, _, command) in tree {
-        for l in found.by_pid.get(pid).into_iter().flatten() {
+        let Some(listeners) = found.by_pid.get(pid) else {
+            continue;
+        };
+        if listeners.is_empty() {
+            continue;
+        }
+        let full_command = procinfo::command_line(*pid).unwrap_or_else(|| command.clone());
+        for l in listeners {
             ports.push(PortEntry {
                 port: l.port,
                 address: l.address.clone(),
                 pid: *pid,
-                command: command.clone(),
+                command: full_command.clone(),
             });
         }
     }
