@@ -24,9 +24,49 @@ pub(super) fn update_pane_cwd(st: &mut PaneState, next: String) -> bool {
     true
 }
 
+const GIT_PROBE_DEDUP_TTL: Duration = Duration::from_millis(1500);
+const GIT_PROBE_CACHE_MAX: usize = 128;
+
+struct GitProbeCache {
+    entries: HashMap<String, (Instant, Option<thurm_proto::GitInfo>)>,
+}
+
+impl GitProbeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_probe(
+        &mut self,
+        cwd: &str,
+        now: Instant,
+        probe: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
+    ) -> Option<thurm_proto::GitInfo> {
+        if let Some((at, info)) = self.entries.get(cwd)
+            && now.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
+        {
+            return info.clone();
+        }
+        let info = probe(cwd);
+        if self.entries.len() >= GIT_PROBE_CACHE_MAX {
+            self.entries
+                .retain(|_, (at, _)| now.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL);
+            if self.entries.len() >= GIT_PROBE_CACHE_MAX {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(cwd.to_owned(), (now, info.clone()));
+        info
+    }
+}
+
 impl Daemon {
-    /// Runs the git probes requested by the monitor, one at a time.
+    /// Runs the git probes requested by the monitor, one at a time, deduplicating bursts of
+    /// probes for the same `cwd` across panes within a short TTL window.
     pub fn git_worker(self: Arc<Self>) {
+        let mut cache = GitProbeCache::new();
         loop {
             if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
                 break;
@@ -41,8 +81,25 @@ impl Daemon {
             if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
+            {
+                let mut st = pane.state.lock();
+                if st.is_hidden() {
+                    continue;
+                }
+                if st.info.cwd.as_deref() != Some(cwd.as_str()) {
+                    st.git_pending = false;
+                    st.git_probe = None;
+                    if let Some(current_cwd) = st.info.cwd.clone()
+                        && self.git_tx.try_send((id, current_cwd.clone())).is_ok()
+                    {
+                        st.git_pending = true;
+                        st.git_probe = Some((Instant::now(), current_cwd));
+                    }
+                    continue;
+                }
+            }
+            let info = cache.get_or_probe(&cwd, Instant::now(), crate::git::probe);
             let mut st = pane.state.lock();
             if st.is_hidden() {
                 continue;
@@ -1453,4 +1510,66 @@ pub(super) fn pid_home_dir(pid: Option<u32>) -> Option<PathBuf> {
     pid.and_then(|pid| procinfo::env_var(pid, "HOME"))
         .or_else(|| std::env::var("HOME").ok())
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod git_probe_cache_tests {
+    use super::*;
+
+    fn fake_git(branch: &str) -> thurm_proto::GitInfo {
+        thurm_proto::GitInfo {
+            root: "/repo".into(),
+            branch: branch.into(),
+            added: 1,
+            removed: 0,
+        }
+    }
+
+    #[test]
+    fn deduplicates_within_ttl_and_refreshes_after_expiry() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let first = cache.get_or_probe("/repo", t0, |_| {
+            calls += 1;
+            Some(fake_git("main"))
+        });
+        assert_eq!(first, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Same cwd within TTL hits cache without re-running probe.
+        let second = cache.get_or_probe("/repo", t0 + Duration::from_millis(500), |_| {
+            calls += 1;
+            Some(fake_git("stale"))
+        });
+        assert_eq!(second, Some(fake_git("main")));
+        assert_eq!(calls, 1);
+
+        // Different cwd probes independently.
+        let other = cache.get_or_probe("/other", t0 + Duration::from_millis(500), |_| {
+            calls += 1;
+            None
+        });
+        assert_eq!(other, None);
+        assert_eq!(calls, 2);
+
+        // After TTL expires, probes again.
+        let refreshed = cache.get_or_probe("/repo", t0 + GIT_PROBE_DEDUP_TTL, |_| {
+            calls += 1;
+            Some(fake_git("feat"))
+        });
+        assert_eq!(refreshed, Some(fake_git("feat")));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn cache_remains_bounded_at_cap() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        for i in 0..(GIT_PROBE_CACHE_MAX + 32) {
+            cache.get_or_probe(&format!("/repo/{i}"), t0, |_| None);
+        }
+        assert!(cache.entries.len() <= GIT_PROBE_CACHE_MAX);
+    }
 }

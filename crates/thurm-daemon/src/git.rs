@@ -29,9 +29,32 @@ const MAX_DIFF_FILES: usize = 200;
 
 use thurm_proto::{GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo};
 
-/// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
-pub fn probe(cwd: &str) -> Option<GitInfo> {
-    if !Path::new(cwd).is_dir() {
+/// Resolves the repository work-tree root and branch in a single `git rev-parse` call,
+/// falling back only on detached `HEAD` (`--short HEAD`) or unborn repositories (`--show-toplevel`).
+/// Returns `(root, branch, has_head)`.
+fn probe_repo_and_branch(cwd: &str) -> Option<(String, String, bool)> {
+    let (code, out) = run_git(cwd, &["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])?;
+    if code == Some(0) {
+        let trimmed = out.strip_suffix('\n').unwrap_or(&out);
+        // Git branch names cannot contain `\n`, whereas the work-tree path can, so split on
+        // the last newline to separate `<toplevel>` from `<branch>`.
+        let (root_str, branch_str) = trimmed.rsplit_once('\n')?;
+        if root_str.is_empty() {
+            return None;
+        }
+        let root = root_str.to_owned();
+        let mut branch = branch_str.trim().to_owned();
+        if branch == "HEAD" {
+            // Detached: show the short commit instead.
+            branch = git(cwd, &["rev-parse", "--short", "HEAD"])
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+        }
+        return Some((root, branch, true));
+    }
+    // Non-repo, bare repo, and `.git` directories emit nothing on stdout before exiting 128.
+    // An unborn repository emits `<toplevel>\nHEAD\n` before failing to resolve `HEAD`.
+    if out.is_empty() {
         return None;
     }
     let raw_root = git(cwd, &["rev-parse", "--show-toplevel"])?;
@@ -39,41 +62,42 @@ pub fn probe(cwd: &str) -> Option<GitInfo> {
     if root.is_empty() {
         return None;
     }
-    let mut branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-    if branch == "HEAD" {
-        // Detached: show the short commit instead.
-        branch = git(cwd, &["rev-parse", "--short", "HEAD"])
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
+    Some((root, String::new(), false))
+}
+
+/// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
+pub fn probe(cwd: &str) -> Option<GitInfo> {
+    if !Path::new(cwd).is_dir() {
+        return None;
     }
+    let (root, branch, has_head) = probe_repo_and_branch(cwd)?;
     let (mut added, mut removed) = (0u32, 0u32);
-    // Diffing the work tree runs the clean filter of files whose attributes name one; a
-    // repository that defines local/worktree filter drivers, includes, or worktreeConfig gets no
-    // counts. Reading config runs nothing.
-    let own_filters = repo_has_unsafe_filters(&root);
-    // `HEAD` fails in a repository without commits; then everything is untracked anyway.
-    let numstat = (!own_filters)
-        .then(|| {
-            git(
-                &root,
-                &[
-                    "diff",
-                    "--numstat",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "HEAD",
-                ],
-            )
-        })
-        .flatten();
-    if let Some(numstat) = numstat {
-        for line in numstat.lines() {
-            let mut f = line.split('\t');
-            // Binary files show "-".
-            added += f.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-            removed += f.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    if has_head {
+        // Diffing the work tree runs the clean filter of files whose attributes name one; a
+        // repository that defines local/worktree filter drivers, includes, or worktreeConfig gets
+        // no counts. Reading config runs nothing.
+        let own_filters = repo_has_unsafe_filters(&root);
+        let numstat = (!own_filters)
+            .then(|| {
+                git(
+                    &root,
+                    &[
+                        "diff",
+                        "--numstat",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "HEAD",
+                    ],
+                )
+            })
+            .flatten();
+        if let Some(numstat) = numstat {
+            for line in numstat.lines() {
+                let mut f = line.split('\t');
+                // Binary files show "-".
+                added += f.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                removed += f.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+            }
         }
     }
     Some(GitInfo {
@@ -88,21 +112,9 @@ fn resolve_repo_and_branch(cwd: &str) -> Result<(String, String, bool), String> 
     if !Path::new(cwd).is_dir() {
         return Err("The pane's working directory does not exist.".into());
     }
-    let root = git(cwd, &["rev-parse", "--show-toplevel"])
-        .map(|s| s.strip_suffix('\n').unwrap_or(&s).to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Not inside a git repository.".to_owned())?;
-
-    let mut branch = git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-    let has_head = !branch.is_empty();
-    if branch == "HEAD" {
-        branch = git(&root, &["rev-parse", "--short", "HEAD"])
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-    }
-    if branch.is_empty() {
+    let (root, mut branch, has_head) =
+        probe_repo_and_branch(cwd).ok_or_else(|| "Not inside a git repository.".to_owned())?;
+    if !has_head || branch.is_empty() {
         // Unborn repo (no commits yet): read symbolic HEAD name if present.
         branch = git(&root, &["symbolic-ref", "--short", "HEAD"])
             .map(|s| s.trim().to_owned())
@@ -1133,8 +1145,6 @@ fn run_git_bounded_with_git_and_env(
     max_bytes: usize,
 ) -> Option<(Option<i32>, String, bool)> {
     use std::io::Read;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut cmd = Command::new(git_bin);
     thurm_config::configure_command_path(&mut cmd);
@@ -1163,44 +1173,73 @@ fn run_git_bounded_with_git_and_env(
     }
     let mut child = crate::pty::spawn_locked(&mut cmd).ok()?;
     let stdout = child.stdout.take()?;
-    let hit_cap = Arc::new(AtomicBool::new(false));
-    let hit_cap_reader = hit_cap.clone();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if max_bytes == usize::MAX {
-            let mut stdout = stdout;
-            let _ = stdout.read_to_end(&mut out);
-            return out;
-        }
-        let read_limit = (max_bytes as u64).saturating_add(1);
-        let _ = stdout.take(read_limit).read_to_end(&mut out);
-        if out.len() > max_bytes {
-            out.truncate(max_bytes);
-            hit_cap_reader.store(true, Ordering::Release);
-        }
-        out
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if hit_cap.load(Ordering::Acquire) => {
-                let _ = child.kill();
-                match child.wait() {
-                    Ok(status) => break status,
-                    Err(_) => return None,
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<(Vec<u8>, bool)>(1);
+    let Ok(reader) = std::thread::Builder::new()
+        .name("thurm-git-read".into())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let capped = if max_bytes == usize::MAX {
+                let mut stdout = stdout;
+                let _ = stdout.read_to_end(&mut out);
+                drop(stdout);
+                false
+            } else {
+                let read_limit = (max_bytes as u64).saturating_add(1);
+                let _ = stdout.take(read_limit).read_to_end(&mut out);
+                if out.len() > max_bytes {
+                    out.truncate(max_bytes);
+                    true
+                } else {
+                    false
                 }
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+            };
+            let _ = done_tx.send((out, capped));
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    // Wait directly on stdout EOF or cap hit instead of polling with 10 ms sleeps.
+    let (out, capped) = match done_rx.recv_deadline(deadline) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let status = if capped {
+        let _ = child.kill();
+        match child.wait() {
+            Ok(status) => status,
+            Err(_) => return None,
+        }
+    } else {
+        let mut backoff = Duration::from_micros(200);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(backoff.min(deadline - now));
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
             }
         }
     };
-    let out = reader.join().ok()?;
-    let capped = hit_cap.load(Ordering::Acquire);
+    let _ = reader.join();
     Some((
         status.code(),
         String::from_utf8_lossy(&out).into_owned(),
@@ -1903,6 +1942,49 @@ mod tests {
             canon_lf.as_path(),
             "probe must strip only Git's single trailing newline from GitInfo.root"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_handles_unborn_detached_bare_and_dot_git() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-probe-states-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unborn = base.join("unborn");
+        let bare = base.join("bare.git");
+        std::fs::create_dir_all(&unborn).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        run(&unborn, &["init", "-q", "-b", "main"]);
+        run(&bare, &["init", "--bare", "-q"]);
+
+        // Unborn repo (no commits yet): root present, empty branch, zero counts.
+        let g = probe(unborn.to_str().unwrap()).expect("unborn repo");
+        assert_eq!(
+            Path::new(&g.root).canonicalize().unwrap(),
+            unborn.canonicalize().unwrap()
+        );
+        assert_eq!(g.branch, "");
+        assert_eq!((g.added, g.removed), (0, 0));
+
+        // Bare repo and `.git` dir return None.
+        assert!(probe(bare.to_str().unwrap()).is_none());
+        assert!(probe(unborn.join(".git").to_str().unwrap()).is_none());
+
+        // Detached HEAD returns short commit SHA.
+        std::fs::write(unborn.join("a.txt"), "hello\n").unwrap();
+        run(&unborn, &["add", "."]);
+        run(&unborn, &["commit", "-q", "-m", "init"]);
+        run(&unborn, &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = probe(unborn.to_str().unwrap()).expect("detached repo");
+        assert!(!detached.branch.is_empty());
+        assert_ne!(detached.branch, "HEAD");
+        assert!(detached.branch.chars().all(|c| c.is_ascii_hexdigit()));
 
         let _ = std::fs::remove_dir_all(&base);
     }
