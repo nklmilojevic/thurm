@@ -916,6 +916,8 @@ describe("chat performance optimizations", () => {
     const unclosedLinks = "[a](".repeat(n) + ")";
     const unclosedStrike = "~~".repeat(n) + "tail";
     const longTicksWithTrailing = "`".repeat(n) + "a".repeat(n) + "`";
+    const unclosedBrackets = "[".repeat(n) + "tail";
+    const unclosedBracketsWithLink = "[".repeat(n) + " [ok](https://thurm.sh)";
 
     const start = performance.now();
     expect(parseInlineTokens("**unclosed bold")).toEqual([{ kind: "text", text: "**unclosed bold" }]);
@@ -940,6 +942,10 @@ describe("chat performance optimizations", () => {
     expect(parseInlineTokens(longTicksWithTrailing)).toEqual([
       { kind: "text", text: "`".repeat(n - 1) },
       { kind: "code", text: "a".repeat(n) },
+    ]);
+    expect(parseInlineTokens(unclosedBrackets)).toEqual([{ kind: "text", text: unclosedBrackets }]);
+    expect(parseInlineTokens(unclosedBracketsWithLink)).toEqual([
+      { kind: "link", label: "[".repeat(n - 1) + " [ok", url: "https://thurm.sh/" },
     ]);
     const elapsedMs = performance.now() - start;
     // Generous ceiling to avoid CI flakiness; O(L^2) on n=10_000 takes many seconds.
@@ -999,6 +1005,16 @@ describe("chat performance optimizations", () => {
           title: "Claude",
           cwd: "/repo/sub",
           git: { root: "/repo", branch: "main" },
+          agent: { status: "Idle", name: "Claude", kind: "claude" },
+        });
+        expect(rafQueue.size).toBe(1);
+        flushRaf();
+
+        ctrl.updatePaneInfo({
+          id: 4,
+          title: "Claude",
+          cwd: "/repo/sub",
+          git: { root: "/other", branch: "main" },
           agent: { status: "Idle", name: "Claude", kind: "claude" },
         });
         expect(rafQueue.size).toBe(1);

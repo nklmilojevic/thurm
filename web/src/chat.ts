@@ -1402,6 +1402,10 @@ export class MediaBlobCache {
     return `${pane}:${id}`;
   }
 
+  peek(pane: number, id: string): CachedMediaEntry | undefined {
+    return this.entries.get(this.key(pane, id));
+  }
+
   get(pane: number, id: string): CachedMediaEntry | undefined {
     const k = this.key(pane, id);
     const hit = this.entries.get(k);
@@ -2614,7 +2618,7 @@ export class ChatPaneController {
     const parts: string[] = [];
     for (const ref of attachments) {
       const id = "Inline" in ref ? ref.Inline.id : ref.Path.id;
-      const cached = this.opts.mediaCache.get(this.opts.pane, id);
+      const cached = this.opts.mediaCache.peek(this.opts.pane, id);
       const err = cached ? "" : (this.mediaErrors.get(id) ?? "");
       parts.push(`${id}:${cached?.url ?? ""}:${err}`);
     }

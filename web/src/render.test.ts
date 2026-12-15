@@ -443,11 +443,18 @@ test("PaneView handles positive shift > 0 blits, shifted clusters on setHover re
     expect(fillTextCalls.some((t) => t.text === "e\u0301" && t.x === 0 && t.y === 2 * 16 + 12)).toBe(true);
     view.setHover(null);
 
-    // |shift| >= rows must bail out of blitting even when dirty.length < rows.
+    // |shift| >= rows (including > rows) must bail out of blitting without clearing un-dirtied rows.
     drawImageCalls.length = 0;
     view.paint(makeMeta([0], rows), makeRow("bail pos"));
     view.paint(makeMeta([3], -rows), makeRow("bail neg"));
     expect(drawImageCalls).toEqual([]);
+    expect(view.text).toEqual(["bail pos", "top one", "e\u0301 link", "bail neg"]);
+    expect(view.linkAt(0, 2)?.url).toBe("https://thurm.sh/");
+    view.paint(makeMeta([0], rows + 1), makeRow("bail >pos"));
+    view.paint(makeMeta([3], -(rows + 1)), makeRow("bail >neg"));
+    expect(drawImageCalls).toEqual([]);
+    expect(view.text).toEqual(["bail >pos", "top one", "e\u0301 link", "bail >neg"]);
+    expect(view.linkAt(0, 2)?.url).toBe("https://thurm.sh/");
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
     else (globalThis as { document?: unknown }).document = prevDoc;
