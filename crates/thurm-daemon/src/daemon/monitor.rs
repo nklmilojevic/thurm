@@ -43,7 +43,7 @@ impl FgProcessCache {
             self.entries
                 .retain(|_, v| now.saturating_duration_since(v.refreshed_at) < FG_CACHE_TTL);
             if self.entries.len() >= FG_CACHE_MAX_ENTRIES {
-                self.entries.clear();
+                return Some(info);
             }
         }
         self.entries.insert(
@@ -875,15 +875,20 @@ mod monitor_cache_tests {
             );
         }
         assert_eq!(bounded.entries.len(), FG_CACHE_MAX_ENTRIES);
-        // Inserting one more fresh entry triggers clear + insert.
-        bounded.get_or_fetch(
+        // Inserting one more fresh entry at cap leaves the 256 warm entries intact (no thrash).
+        let overflow = bounded.get_or_fetch(
             (FG_CACHE_MAX_ENTRIES + 1) as u32,
             t0,
             |p| Some(id(p as u64, "new")),
             |p| Some(pinfo(p, "new")),
         );
-        assert_eq!(bounded.entries.len(), 1);
-        assert!(bounded.entries.contains_key(&((FG_CACHE_MAX_ENTRIES + 1) as u32)));
+        assert_eq!(
+            overflow.as_ref().map(|p| p.pid),
+            Some((FG_CACHE_MAX_ENTRIES + 1) as u32)
+        );
+        assert_eq!(bounded.entries.len(), FG_CACHE_MAX_ENTRIES);
+        assert!(bounded.entries.contains_key(&1));
+        assert!(!bounded.entries.contains_key(&((FG_CACHE_MAX_ENTRIES + 1) as u32)));
     }
 
     #[test]

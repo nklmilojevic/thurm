@@ -1648,5 +1648,40 @@ mod git_probe_cache_tests {
             cache.get_or_probe(&format!("/repo/{i}"), || t0, |_| None);
         }
         assert!(cache.entries.len() <= GIT_PROBE_CACHE_MAX);
+
+        // At capacity with mixed expired and fresh entries, selective TTL pruning evicts
+        // only expired keys and preserves fresh siblings.
+        let mut mixed = GitProbeCache::new();
+        let half = GIT_PROBE_CACHE_MAX / 2;
+        for i in 0..half {
+            mixed.get_or_probe(
+                &format!("/expired/{i}"),
+                || t0,
+                |_| Some(fake_git("old")),
+            );
+        }
+        let t_fresh = t0 + GIT_PROBE_DEDUP_TTL / 2;
+        for i in 0..(GIT_PROBE_CACHE_MAX - half) {
+            mixed.get_or_probe(
+                &format!("/fresh/{i}"),
+                || t_fresh,
+                |_| Some(fake_git("fresh")),
+            );
+        }
+        assert_eq!(mixed.entries.len(), GIT_PROBE_CACHE_MAX);
+        let t_now = t0 + GIT_PROBE_DEDUP_TTL;
+        mixed.get_or_probe("/trigger", || t_now, |_| Some(fake_git("new")));
+        assert_eq!(mixed.entries.len(), (GIT_PROBE_CACHE_MAX - half) + 1);
+        let mut fresh_probes = 0usize;
+        let hit = mixed.get_or_probe(
+            "/fresh/0",
+            || t_now,
+            |_| {
+                fresh_probes += 1;
+                Some(fake_git("miss"))
+            },
+        );
+        assert_eq!(hit, Some(fake_git("fresh")));
+        assert_eq!(fresh_probes, 0);
     }
 }
