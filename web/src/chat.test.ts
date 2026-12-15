@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   AGENT_MEDIA_MAX_BYTES,
   ChatPaneController,
@@ -45,6 +45,7 @@ type StubEl = {
   isConnected: boolean;
   src: string;
   alt: string;
+  title: string;
   loading: string;
   href: string;
   download: string;
@@ -58,6 +59,7 @@ type StubEl = {
   draggable: boolean;
   returnValue: string;
   replaceChildrenCount: number;
+  textContentWrites: number;
   onclick: (() => void) | null;
   setAttribute: (k: string, v: string) => void;
   addEventListener: () => void;
@@ -89,6 +91,7 @@ function makeStubEl(tag: string): StubEl {
     isConnected: true,
     src: "",
     alt: "",
+    title: "",
     loading: "",
     href: "",
     download: "",
@@ -102,6 +105,7 @@ function makeStubEl(tag: string): StubEl {
     draggable: false,
     returnValue: "",
     replaceChildrenCount: 0,
+    textContentWrites: 0,
     onclick: null,
     setAttribute: (k, v) => {
       el.attributes[k] = v;
@@ -140,6 +144,7 @@ function makeStubEl(tag: string): StubEl {
       return el.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join("");
     },
     set textContent(v: string) {
+      el.textContentWrites++;
       el.children = [];
       el.childNodes = v ? [v] : [];
     },
@@ -824,51 +829,60 @@ describe("prompt submission timeout & newline normalization", () => {
 describe("chat performance optimizations", () => {
   test("PaneChatStream.mergeItems fast path handles monotonic appends, tail updates, out-of-order inserts, and cap trims", () => {
     const stream = new PaneChatStream(3);
-    for (let seq = 1; seq <= 20; seq++) {
+    const sortSpy = spyOn(stream.items, "sort");
+    try {
+      for (let seq = 1; seq <= 20; seq++) {
+        stream.applyDelta({
+          pane: 3,
+          supported: true,
+          reset: false,
+          items: [{ seq, kind: { Assistant: { text: `turn ${seq}` } } }],
+          has_more: false,
+          total_items: seq,
+        });
+      }
+      expect(stream.items.map((i) => i.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+      expect(sortSpy).not.toHaveBeenCalled();
+
+      // In-place tail update preserves order without duplicating or sorting.
       stream.applyDelta({
         pane: 3,
         supported: true,
         reset: false,
-        items: [{ seq, kind: { Assistant: { text: `turn ${seq}` } } }],
+        items: [{ seq: 20, kind: { Assistant: { text: "turn 20 updated" } } }],
         has_more: false,
-        total_items: seq,
+        total_items: 20,
       });
+      expect(stream.items).toHaveLength(20);
+      expect(stream.items[19].kind).toEqual({ Assistant: { text: "turn 20 updated" } });
+      expect(sortSpy).not.toHaveBeenCalled();
+
+      // Out-of-order insert falls back to sorting once and maintains index integrity.
+      stream.applyDelta({
+        pane: 3,
+        supported: true,
+        reset: false,
+        items: [{ seq: 15.5, kind: { Assistant: { text: "inserted" } } }],
+        has_more: false,
+        total_items: 21,
+      });
+      expect(stream.items[15].seq).toBe(15.5);
+      expect(sortSpy).toHaveBeenCalledTimes(1);
+
+      // Updating an item after out-of-order sort hits the right index without sorting again.
+      stream.applyDelta({
+        pane: 3,
+        supported: true,
+        reset: false,
+        items: [{ seq: 15.5, kind: { Assistant: { text: "inserted v2" } } }],
+        has_more: false,
+        total_items: 21,
+      });
+      expect(stream.items[15].kind).toEqual({ Assistant: { text: "inserted v2" } });
+      expect(sortSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      sortSpy.mockRestore();
     }
-    expect(stream.items.map((i) => i.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
-
-    // In-place tail update preserves order without duplicating.
-    stream.applyDelta({
-      pane: 3,
-      supported: true,
-      reset: false,
-      items: [{ seq: 20, kind: { Assistant: { text: "turn 20 updated" } } }],
-      has_more: false,
-      total_items: 20,
-    });
-    expect(stream.items).toHaveLength(20);
-    expect(stream.items[19].kind).toEqual({ Assistant: { text: "turn 20 updated" } });
-
-    // Out-of-order insert falls back to sorting and maintains index integrity.
-    stream.applyDelta({
-      pane: 3,
-      supported: true,
-      reset: false,
-      items: [{ seq: 15.5, kind: { Assistant: { text: "inserted" } } }],
-      has_more: false,
-      total_items: 21,
-    });
-    expect(stream.items[15].seq).toBe(15.5);
-
-    // Updating an item after out-of-order sort still hits the right index.
-    stream.applyDelta({
-      pane: 3,
-      supported: true,
-      reset: false,
-      items: [{ seq: 15.5, kind: { Assistant: { text: "inserted v2" } } }],
-      has_more: false,
-      total_items: 21,
-    });
-    expect(stream.items[15].kind).toEqual({ Assistant: { text: "inserted v2" } });
 
     // Monotonically append past MAX_CHAT_ITEMS (1500): trims oldest items and sets hasMore.
     const finalSeq = MAX_CHAT_ITEMS + 10;
@@ -1099,11 +1113,26 @@ describe("chat performance optimizations", () => {
         expect(col.replaceChildrenCount).toBe(colReplacesBeforeStream + 1);
         expect(col.children).toHaveLength(4);
         expect(col.children[0].className).toBe("chat-load-older");
+        const olderBtn = col.children[0];
+        const olderWritesAfterCreate = olderBtn.textContentWrites;
         expect(col.children[1]).toBe(userEl);
         expect(col.children[2]).toBe(assistantEl);
         expect(col.children[3]).toBe(followUpEl);
         expect(userEl.replaceChildrenCount).toBe(1);
         expect(assistantEl.replaceChildrenCount).toBe(2);
+
+        // Unchanged streaming delta must not rewrite textContent on the existing Load older button.
+        ctrl.applyDelta({
+          pane: 4,
+          supported: true,
+          reset: false,
+          has_more: true,
+          total_items: 10,
+          items: [{ seq: 2, kind: { Assistant: { text: "Part 22" } } }],
+        });
+        flushRaf();
+        expect(olderBtn.textContentWrites).toBe(olderWritesAfterCreate);
+        expect(assistantEl.textContent).toBe("Part 22");
 
         // Removing the header again still reuses the exact same turn elements via prevByKey.
         ctrl.applyDelta({
@@ -1118,7 +1147,7 @@ describe("chat performance optimizations", () => {
         expect(col.replaceChildrenCount).toBe(colReplacesBeforeStream + 2);
         expect(col.children).toEqual([userEl, assistantEl, followUpEl]);
         expect(userEl.replaceChildrenCount).toBe(1);
-        expect(assistantEl.replaceChildrenCount).toBe(2);
+        expect(assistantEl.replaceChildrenCount).toBe(3);
 
         // Disposing cancels any queued rAF.
         ctrl.applyDelta({
@@ -1132,6 +1161,216 @@ describe("chat performance optimizations", () => {
         expect(rafQueue.size).toBe(1);
         ctrl.dispose(false);
         expect(rafQueue.size).toBe(0);
+      },
+      { fakeRaf: true },
+    );
+  });
+
+  test("turn snapshots detect attachment alt changes and comma-containing edited filename splits", async () => {
+    await withDomStub(
+      async ({ flushRaf }) => {
+        let nextBlob = 0;
+        const cache = new MediaBlobCache({
+          createObjectURL: () => `blob:${++nextBlob}`,
+          revokeObjectURL: () => {},
+        });
+        const imgId = "a".repeat(64);
+        await cache.load(5, imgId, async () => ({
+          mime: "image/png",
+          total_bytes: 3,
+          data: [1, 2, 3],
+          eof: true,
+        }));
+
+        const ctrl = new ChatPaneController({
+          pane: 5,
+          transport: { request: async () => ({}), capabilities: () => ["agent-stream", "agent-media"] },
+          mediaCache: cache,
+          onToggleTerminal: () => {},
+          onFocusPane: () => {},
+        });
+        const root = ctrl.root as unknown as StubEl;
+        const col = findByClass(root, "chat-column")!;
+
+        // 1. Attachment metadata change: same seq, text, and cached media ID, but updated alt text.
+        ctrl.applyDelta({
+          pane: 5,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 1,
+          items: [
+            {
+              seq: 1,
+              kind: { User: { text: "see image" } },
+              attachments: [{ Inline: { id: imgId, mime: "image/png", byte_len: 3, alt: "before caption" } }],
+            },
+          ],
+        });
+        flushRaf();
+        expect(findByClass(col, "chat-media-btn")?.title).toBe("before caption");
+        expect(findByClass(col, "chat-media-img")?.alt).toBe("before caption");
+
+        ctrl.applyDelta({
+          pane: 5,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 1,
+          items: [
+            {
+              seq: 1,
+              kind: { User: { text: "see image" } },
+              attachments: [{ Inline: { id: imgId, mime: "image/png", byte_len: 3, alt: "after caption" } }],
+            },
+          ],
+        });
+        flushRaf();
+        expect(findByClass(col, "chat-media-btn")?.title).toBe("after caption");
+        expect(findByClass(col, "chat-media-img")?.alt).toBe("after caption");
+
+        // 2. Summary footer: one comma-containing filename ("a,b") vs two filenames ("a", "b")
+        // with equal step count (2) and equal elapsed time (4s).
+        ctrl.applyDelta({
+          pane: 5,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 4,
+          items: [
+            { seq: 1, timestamp_ms: 1000, kind: { User: { text: "edit" } } },
+            { seq: 2, timestamp_ms: 2000, kind: { ToolCall: { call_id: "c1", name: "edit", summary: "a,b", is_diff: true } } },
+            { seq: 3, timestamp_ms: 3000, kind: { ToolCall: { call_id: "c2", name: "edit", summary: "a,b", is_diff: true } } },
+            { seq: 4, timestamp_ms: 5000, kind: { Assistant: { text: "done" } } },
+          ],
+        });
+        flushRaf();
+        expect(findByClass(col, "chat-turn-footer")?.textContent).toBe("2 steps · 4s · 1 file");
+
+        ctrl.applyDelta({
+          pane: 5,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 4,
+          items: [
+            { seq: 1, timestamp_ms: 1000, kind: { User: { text: "edit" } } },
+            { seq: 2, timestamp_ms: 2000, kind: { ToolCall: { call_id: "c1", name: "edit", summary: "a", is_diff: true } } },
+            { seq: 3, timestamp_ms: 3000, kind: { ToolCall: { call_id: "c2", name: "edit", summary: "b", is_diff: true } } },
+            { seq: 4, timestamp_ms: 5000, kind: { Assistant: { text: "done" } } },
+          ],
+        });
+        flushRaf();
+        expect(findByClass(col, "chat-turn-footer")?.textContent).toBe("2 steps · 4s · 2 files");
+
+        ctrl.dispose(false);
+      },
+      { fakeRaf: true },
+    );
+  });
+
+  test("media evicted before the queued rAF shows a Reload control instead of staying on Loading", async () => {
+    await withDomStub(
+      async ({ flushRaf }) => {
+        let nextBlob = 0;
+        // Cache holds at most 1 entry so completing the second load evicts the first.
+        const cache = new MediaBlobCache(
+          {
+            createObjectURL: () => `blob:${++nextBlob}`,
+            revokeObjectURL: () => {},
+          },
+          1,
+          1024,
+        );
+        const idA = "a".repeat(64);
+        const idB = "b".repeat(64);
+        const fetchedIds: string[] = [];
+        const resolvers = new Map<string, () => void>();
+
+        const ctrl = new ChatPaneController({
+          pane: 6,
+          transport: {
+            request: async (payload) => {
+              const req = payload as { ReadAgentMedia?: { id: string } };
+              const id = req.ReadAgentMedia?.id ?? "";
+              fetchedIds.push(id);
+              await new Promise<void>((resolve) => resolvers.set(id, resolve));
+              return {
+                AgentMediaChunk: {
+                  mime: "image/png",
+                  total_bytes: 4,
+                  data: [1, 2, 3, 4],
+                  eof: true,
+                },
+              };
+            },
+            capabilities: () => ["agent-stream", "agent-media"],
+          },
+          mediaCache: cache,
+          onToggleTerminal: () => {},
+          onFocusPane: () => {},
+        });
+        const root = ctrl.root as unknown as StubEl;
+        const col = findByClass(root, "chat-column")!;
+
+        ctrl.applyDelta({
+          pane: 6,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 2,
+          items: [
+            {
+              seq: 1,
+              kind: { User: { text: "first" } },
+              attachments: [{ Inline: { id: idA, mime: "image/png", byte_len: 4, alt: "img-a" } }],
+            },
+            {
+              seq: 2,
+              kind: { User: { text: "second" } },
+              attachments: [{ Inline: { id: idB, mime: "image/png", byte_len: 4, alt: "img-b" } }],
+            },
+          ],
+        });
+        // First render displays loading skeletons and starts both fetches.
+        flushRaf();
+        expect(countClass(col.children[0], "chat-media-skeleton")).toBe(1);
+        expect(countClass(col.children[1], "chat-media-skeleton")).toBe(1);
+        expect(fetchedIds).toEqual([idA, idB]);
+
+        // Finish both loads BEFORE flushing the queued rAF: B evicts A from the 1-entry cache.
+        resolvers.get(idA)!();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        resolvers.get(idB)!();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Flush the queued frame: A was evicted so it must show Reload (no skeleton, no refetch loop).
+        flushRaf();
+        expect(countClass(col.children[0], "chat-media-skeleton")).toBe(0);
+        const reloadBtn = findByClass(col.children[0], "chat-media-reload");
+        expect(reloadBtn).not.toBeNull();
+        expect(reloadBtn!.textContent).toBe("Reload");
+        expect(findByClass(col.children[1], "chat-media-img")?.alt).toBe("img-b");
+        expect(fetchedIds).toEqual([idA, idB]);
+
+        // Clicking Reload retries fetching A on demand; completing it evicts B into Reload without looping.
+        reloadBtn!.onclick?.();
+        expect(fetchedIds).toEqual([idA, idB, idA]);
+        expect(countClass(col.children[0], "chat-media-skeleton")).toBe(1);
+        resolvers.get(idA)!();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        flushRaf();
+        expect(findByClass(col.children[0], "chat-media-img")?.alt).toBe("img-a");
+        expect(findByClass(col.children[1], "chat-media-reload")?.textContent).toBe("Reload");
+        expect(fetchedIds).toEqual([idA, idB, idA]);
+
+        ctrl.dispose(false);
       },
       { fakeRaf: true },
     );

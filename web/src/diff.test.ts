@@ -10,6 +10,8 @@ import {
   buildGitCommitsRequest,
   buildGitDiffRequest,
   buildLineRangeTarget,
+  computeDiffCardKeys,
+  computeDiffSelectionDelta,
   diffRefreshKey,
   extractHunkTarget,
   fileStatusBadge,
@@ -18,10 +20,16 @@ import {
   formatRelativeTimestamp,
   formatTargetLabel,
   parseDiffPatch,
+  reconcileDiffExpandedFiles,
+  registerDiffCopyButton,
   sanitizeAgentPrompt,
   selectAutoExpandedFiles,
+  setAllDiffFilesExpanded,
+  setDiffFileExpanded,
   shouldSkipAutoExpand,
+  syncDiffCopyButtonLabels,
   validateCommitRef,
+  type DiffExpansionOverrides,
   type GitDiffFile,
 } from "./diff";
 
@@ -584,5 +592,119 @@ describe("PromptQueueManager", () => {
       mkFile("src/f.ts", "+f", 1, 0),
     ]);
     expect([...expandedLargeSet]).toEqual(["src/a.ts"]);
+  });
+
+  test("reconcileDiffExpandedFiles re-applies auto-expand limits on refresh while preserving manual overrides", () => {
+    const mkUntracked = (path: string, added: number): GitDiffFile => ({
+      path,
+      status: "untracked",
+      added,
+      removed: 0,
+      patch: "+line\n",
+      binary: false,
+      truncated: false,
+    });
+
+    const expanded = new Set<string>();
+    const overrides: DiffExpansionOverrides = { expanded: new Set(), collapsed: new Set() };
+
+    // Initial load: small untracked file is auto-expanded.
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 20)], expanded, overrides, true);
+    expect(expanded.has("new.log")).toBe(true);
+
+    // Same-scope refresh: patch grows past 2,000 changed lines -> collapses automatically unless manually expanded.
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_500)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(false);
+
+    // Explicit manual expand survives subsequent same-scope refreshes above the limit.
+    setDiffFileExpanded(expanded, overrides, "new.log", true);
+    expect(expanded.has("new.log")).toBe(true);
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_600)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(true);
+
+    // Removing the file prunes its manual override; if it reappears oversized, it starts collapsed again.
+    reconcileDiffExpandedFiles([], expanded, overrides, false);
+    expect(overrides.expanded.size).toBe(0);
+    reconcileDiffExpandedFiles([mkUntracked("new.log", 2_600)], expanded, overrides, false);
+    expect(expanded.has("new.log")).toBe(false);
+
+    // Manual collapse-all keeps small files collapsed across same-scope refreshes, until scope resets.
+    const smallFiles = [mkUntracked("a.ts", 5), mkUntracked("b.ts", 5)];
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, true);
+    expect([...expanded]).toEqual(["a.ts", "b.ts"]);
+    setAllDiffFilesExpanded(expanded, overrides, smallFiles, false);
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, false);
+    expect([...expanded]).toEqual([]);
+    reconcileDiffExpandedFiles(smallFiles, expanded, overrides, true);
+    expect([...expanded]).toEqual(["a.ts", "b.ts"]);
+  });
+
+  test("computeDiffCardKeys, computeDiffSelectionDelta, and syncDiffCopyButtonLabels handle same-path type-change cards and incremental range edits", () => {
+    // 1. Two same-path delete/add entries (file -> symlink type change) get distinct stable keys.
+    const delEntry = { path: "config.json", status: "deleted" as const };
+    const addEntry = { path: "config.json", status: "added" as const };
+    const [delKey, addKey] = computeDiffCardKeys([delEntry, addEntry]);
+    expect(delKey).not.toBe(addKey);
+    // Keys stay stable when an unrelated file is inserted ahead of them on refresh.
+    const [, delKeyAfter, addKeyAfter] = computeDiffCardKeys([
+      { path: "aaa.ts", status: "modified" },
+      delEntry,
+      addEntry,
+    ]);
+    expect(delKeyAfter).toBe(delKey);
+    expect(addKeyAfter).toBe(addKey);
+
+    // 2. Copy feedback updates BOTH same-path cards, and resets BOTH after a full rebuild + expiry.
+    const copyButtons = new Map<string, { textContent: string | null }[]>();
+    const btnA = { textContent: "Copy" as string | null };
+    const btnB = { textContent: "Copy" as string | null };
+    registerDiffCopyButton(copyButtons, "config.json", btnA);
+    registerDiffCopyButton(copyButtons, "config.json", btnB);
+    syncDiffCopyButtonLabels(copyButtons, null, "config.json");
+    expect(btnA.textContent).toBe("Copied");
+    expect(btnB.textContent).toBe("Copied");
+
+    // Simulate full renderDiffPanel rebuild during active timer: clear map, recreate both buttons as "Copied".
+    copyButtons.clear();
+    const rebuiltA = { textContent: "Copied" as string | null };
+    const rebuiltB = { textContent: "Copied" as string | null };
+    registerDiffCopyButton(copyButtons, "config.json", rebuiltA);
+    registerDiffCopyButton(copyButtons, "config.json", rebuiltB);
+    // Timer expires: both rebuilt buttons must reset to "Copy".
+    syncDiffCopyButtonLabels(copyButtons, "config.json", null);
+    expect(rebuiltA.textContent).toBe("Copy");
+    expect(rebuiltB.textContent).toBe("Copy");
+
+    // 3. Incremental selection delta touches only entering/leaving rows on same card, and full ranges on card switch/cancel.
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 1, hi: 1000 }, { cardKey: delKey, lo: 1, hi: 1001 }),
+    ).toEqual({
+      remove: [],
+      add: [{ cardKey: delKey, lo: 1001, hi: 1001 }],
+    });
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 1, hi: 1000 }, { cardKey: delKey, lo: 1, hi: 999 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 1000, hi: 1000 }],
+      add: [],
+    });
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 10, hi: 20 }, { cardKey: delKey, lo: 5, hi: 15 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 16, hi: 20 }],
+      add: [{ cardKey: delKey, lo: 5, hi: 9 }],
+    });
+    // Switching from the deleted card to the added card for the same path clears the first and selects the second.
+    expect(
+      computeDiffSelectionDelta({ cardKey: delKey, lo: 2, hi: 4 }, { cardKey: addKey, lo: 2, hi: 4 }),
+    ).toEqual({
+      remove: [{ cardKey: delKey, lo: 2, hi: 4 }],
+      add: [{ cardKey: addKey, lo: 2, hi: 4 }],
+    });
+    // Canceling clears the old range.
+    expect(computeDiffSelectionDelta({ cardKey: addKey, lo: 2, hi: 4 }, null)).toEqual({
+      remove: [{ cardKey: addKey, lo: 2, hi: 4 }],
+      add: [],
+    });
   });
 });

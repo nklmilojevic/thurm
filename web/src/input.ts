@@ -156,13 +156,18 @@ export class Input {
 
   /** Keeps the textarea (and so the IME's candidate window) at the cursor. */
   place(x: number, y: number, h: number) {
-    if (x === this.lastPlacedX && y === this.lastPlacedY && h === this.lastPlacedH) return;
-    this.lastPlacedX = x;
-    this.lastPlacedY = y;
-    this.lastPlacedH = h;
-    this.area.style.left = `${x}px`;
-    this.area.style.top = `${y}px`;
-    this.area.style.height = `${h}px`;
+    if (x !== this.lastPlacedX) {
+      this.lastPlacedX = x;
+      this.area.style.left = `${x}px`;
+    }
+    if (y !== this.lastPlacedY) {
+      this.lastPlacedY = y;
+      this.area.style.top = `${y}px`;
+    }
+    if (h !== this.lastPlacedH) {
+      this.lastPlacedH = h;
+      this.area.style.height = `${h}px`;
+    }
   }
 
   private clearHover() {

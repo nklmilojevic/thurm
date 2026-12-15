@@ -1919,7 +1919,7 @@ type ActivityStepSnapshot =
 
 type TurnSnapshot =
   | { kind: "user"; seq: number; text: string; expanded: boolean; mediaSig: string }
-  | { kind: "assistant"; seq: number; text: string; cwd: string; summaryKey: string; mediaSig: string }
+  | { kind: "assistant"; seq: number; text: string; cwd: string; summaryKey: string | null; mediaSig: string }
   | {
       kind: "activity";
       seq: number;
@@ -2029,6 +2029,9 @@ export class ChatPaneController {
   private disposed = false;
   private mediaErrors = new Map<string, string>();
   private mediaLoading = new Set<string>();
+  private mediaLoaded = new Set<string>();
+  private mediaPendingPaint = new Set<string>();
+  private mediaEvicted = new Set<string>();
   private lightbox = new MediaLightbox();
   private acMatches: PathSearchItem[] = [];
   private acIndex = 0;
@@ -2307,6 +2310,9 @@ export class ChatPaneController {
     this.opts.mediaCache.revokePane(this.opts.pane);
     this.mediaErrors.clear();
     this.mediaLoading.clear();
+    this.mediaLoaded.clear();
+    this.mediaPendingPaint.clear();
+    this.mediaEvicted.clear();
     if (sendUnsubscribe) {
       void this.opts.transport.request({ UnsubscribeAgent: { pane: this.opts.pane } }).catch(() => {});
     }
@@ -2469,17 +2475,17 @@ export class ChatPaneController {
     const sig =
       permId === null
         ? "none"
-        : [
+        : JSON.stringify([
             permId,
-            ro ? "1" : "0",
-            supportsExt ? "1" : "0",
-            this.denyReasonOpen ? "1" : "0",
-            this.pendingPrompt?.title ?? "",
-            this.pendingPrompt?.request ?? "",
-            this.pendingPrompt?.body ?? "",
-            this.info?.agent?.name ?? "",
-            this.info?.agent?.message ?? "",
-          ].join("\0");
+            ro,
+            supportsExt,
+            this.denyReasonOpen,
+            this.pendingPrompt?.title ?? null,
+            this.pendingPrompt?.request ?? null,
+            this.pendingPrompt?.body ?? null,
+            this.info?.agent?.name ?? null,
+            this.info?.agent?.message ?? null,
+          ]);
     if (sig === this.lastPermSig) return;
     this.lastPermSig = sig;
 
@@ -2615,14 +2621,20 @@ export class ChatPaneController {
 
   private mediaSignature(attachments: readonly AgentMediaRef[]): string {
     if (attachments.length === 0) return "";
-    const parts: string[] = [];
+    const entries: unknown[] = [];
     for (const ref of attachments) {
       const id = "Inline" in ref ? ref.Inline.id : ref.Path.id;
       const cached = this.opts.mediaCache.peek(this.opts.pane, id);
-      const err = cached ? "" : (this.mediaErrors.get(id) ?? "");
-      parts.push(`${id}:${cached?.url ?? ""}:${err}`);
+      const err = cached ? null : (this.mediaErrors.get(id) ?? null);
+      const evicted =
+        !cached &&
+        err === null &&
+        !this.mediaLoading.has(id) &&
+        (this.mediaEvicted.has(id) || this.mediaPendingPaint.has(id));
+      const state = cached ? "cached" : err !== null ? "error" : evicted ? "evicted" : "loading";
+      entries.push([ref, state, cached?.url ?? null, err]);
     }
-    return parts.join("|");
+    return JSON.stringify(entries);
   }
 
   private buildTurnSnapshot(item: DisplayItem, isLive: boolean): TurnSnapshot {
@@ -2643,9 +2655,7 @@ export class ChatPaneController {
           seq: item.seq,
           text: item.text,
           cwd,
-          summaryKey: item.summary
-            ? `${item.summary.stepCount}|${item.summary.elapsedMs ?? ""}|${item.summary.editedFiles.join(",")}`
-            : "",
+          summaryKey: item.summary ? formatTurnSummary(item.summary) : null,
           mediaSig: this.mediaSignature(item.attachments),
         };
       case "activity":
@@ -2760,19 +2770,25 @@ export class ChatPaneController {
       wantError !== (this.errorEl !== null) ||
       wantEmpty !== (this.emptyEl !== null);
 
-    if (wantOlder && this.olderBtnEl) {
-      this.olderBtnEl.disabled = this.stream.loadingOlder;
-      this.olderBtnEl.textContent = this.stream.loadingOlder ? "Loading older…" : "Load older messages";
-    }
-    if (wantError && this.errorEl) {
-      this.errorEl.textContent = this.stream.error!;
-    }
-    if (wantEmpty && this.emptyEl) {
-      this.emptyEl.textContent =
-        this.stream.supported === false
-          ? "Structured transcript is not available for this session yet."
-          : "Waiting for agent activity…";
-    }
+    const syncTimelineControls = () => {
+      if (wantOlder && this.olderBtnEl) {
+        const nextDisabled = this.stream.loadingOlder;
+        const nextText = this.stream.loadingOlder ? "Loading older…" : "Load older messages";
+        if (this.olderBtnEl.disabled !== nextDisabled) this.olderBtnEl.disabled = nextDisabled;
+        if (this.olderBtnEl.textContent !== nextText) this.olderBtnEl.textContent = nextText;
+      }
+      if (wantError && this.errorEl) {
+        const nextError = this.stream.error!;
+        if (this.errorEl.textContent !== nextError) this.errorEl.textContent = nextError;
+      }
+      if (wantEmpty && this.emptyEl) {
+        const nextEmpty =
+          this.stream.supported === false
+            ? "Structured transcript is not available for this session yet."
+            : "Waiting for agent activity…";
+        if (this.emptyEl.textContent !== nextEmpty) this.emptyEl.textContent = nextEmpty;
+      }
+    };
 
     const isWorking = this.info?.agent?.status === "Working";
     const lastIdx = display.length - 1;
@@ -2795,6 +2811,7 @@ export class ChatPaneController {
     }
 
     if (canIncremental) {
+      syncTimelineControls();
       for (let i = 0; i < this.renderedTurns.length; i++) {
         const turn = this.renderedTurns[i];
         const snap = nextSnapshots[i];
@@ -2837,8 +2854,6 @@ export class ChatPaneController {
         olderBtn.onclick = () => void this.loadOlder();
         this.olderBtnEl = olderBtn;
       }
-      this.olderBtnEl.disabled = this.stream.loadingOlder;
-      this.olderBtnEl.textContent = this.stream.loadingOlder ? "Loading older…" : "Load older messages";
       children.push(this.olderBtnEl);
     } else {
       this.olderBtnEl = null;
@@ -2850,7 +2865,6 @@ export class ChatPaneController {
         err.className = "chat-notice error";
         this.errorEl = err;
       }
-      this.errorEl.textContent = this.stream.error!;
       children.push(this.errorEl);
     } else {
       this.errorEl = null;
@@ -2862,14 +2876,12 @@ export class ChatPaneController {
         empty.className = "chat-empty";
         this.emptyEl = empty;
       }
-      this.emptyEl.textContent =
-        this.stream.supported === false
-          ? "Structured transcript is not available for this session yet."
-          : "Waiting for agent activity…";
       children.push(this.emptyEl);
     } else {
       this.emptyEl = null;
     }
+
+    syncTimelineControls();
 
     const nextTurns: RenderedTurn[] = [];
     for (let idx = 0; idx < display.length; idx++) {
@@ -3282,6 +3294,11 @@ export class ChatPaneController {
       const cached = id ? this.opts.mediaCache.get(this.opts.pane, id) : undefined;
 
       if (cached) {
+        if (id) {
+          this.mediaLoaded.add(id);
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.delete(id);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chat-media-btn";
@@ -3312,11 +3329,33 @@ export class ChatPaneController {
           retry.textContent = "Retry";
           retry.onclick = () => {
             this.mediaErrors.delete(id);
+            this.mediaEvicted.delete(id);
+            this.mediaPendingPaint.delete(id);
             this.ensureMediaLoaded(id);
             this.flushRender();
           };
           errBox.append(txt, retry);
           card.append(errBox);
+        } else if ((this.mediaEvicted.has(id) || this.mediaPendingPaint.has(id)) && !this.mediaLoading.has(id)) {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.add(id);
+          const evictedBox = document.createElement("div");
+          evictedBox.className = "chat-media-fallback";
+          const txt = document.createElement("span");
+          txt.textContent = `${src.alt} (unloaded)`;
+          const reload = document.createElement("button");
+          reload.type = "button";
+          reload.className = "chat-media-reload";
+          reload.textContent = "Reload";
+          reload.onclick = () => {
+            this.mediaEvicted.delete(id);
+            this.mediaPendingPaint.delete(id);
+            this.mediaErrors.delete(id);
+            this.ensureMediaLoaded(id);
+            this.flushRender();
+          };
+          evictedBox.append(txt, reload);
+          card.append(evictedBox);
         } else {
           const skel = document.createElement("div");
           skel.className = "chat-media-skeleton";
@@ -3337,7 +3376,12 @@ export class ChatPaneController {
   }
 
   private ensureMediaLoaded(id: string) {
-    if (this.opts.mediaCache.get(this.opts.pane, id) || this.mediaLoading.has(id)) return;
+    if (this.opts.mediaCache.get(this.opts.pane, id)) {
+      this.mediaLoaded.add(id);
+      this.mediaEvicted.delete(id);
+      return;
+    }
+    if (this.mediaLoading.has(id)) return;
     this.mediaLoading.add(id);
     const fetcher: MediaChunkFetcher = async (pane, mediaId, offset, maxBytes) => {
       const resp = (await this.opts.transport.request({
@@ -3351,11 +3395,21 @@ export class ChatPaneController {
       .then(() => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
+        this.mediaLoaded.add(id);
+        this.mediaPendingPaint.add(id);
+        this.mediaEvicted.delete(id);
+        for (const loadedId of this.mediaLoaded) {
+          if (!this.mediaLoading.has(loadedId) && !this.opts.mediaCache.peek(this.opts.pane, loadedId)) {
+            this.mediaEvicted.add(loadedId);
+          }
+        }
         this.scheduleRender();
       })
       .catch((err) => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
+        this.mediaPendingPaint.delete(id);
+        this.mediaEvicted.delete(id);
         this.mediaErrors.set(id, err instanceof Error ? err.message : String(err));
         this.scheduleRender();
       });

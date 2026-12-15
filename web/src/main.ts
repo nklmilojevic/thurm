@@ -17,6 +17,8 @@ import {
   buildGitCommitsRequest,
   buildGitDiffRequest,
   buildLineRangeTarget,
+  computeDiffCardKeys,
+  computeDiffSelectionDelta,
   diffRefreshKey,
   extractHunkTarget,
   fileStatusBadge,
@@ -28,8 +30,14 @@ import {
   isAgentBusyStatus,
   isSelectableDiffLine,
   parseDiffPatch,
+  reconcileDiffExpandedFiles,
+  registerDiffCopyButton,
   scopeKey,
-  selectAutoExpandedFiles,
+  setAllDiffFilesExpanded,
+  setDiffFileExpanded,
+  syncDiffCopyButtonLabels,
+  type DiffExpansionOverrides,
+  type DiffHighlightRange,
   type DiffLine,
   type DiffReviewTarget,
   type GitCommitInfo,
@@ -410,19 +418,21 @@ let diffLastKey = "";
 let diffKnownFilesKey = "";
 let diffRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 const diffExpandedFiles = new Set<string>();
+const diffManualOverrides: DiffExpansionOverrides = { expanded: new Set(), collapsed: new Set() };
 let diffCommitsOpen = false;
 let diffCommitsLoading = false;
 let diffCommitsError: string | null = null;
 let diffCommits: GitCommitInfo[] = [];
 let diffCommitsGeneration = 0;
 let diffCommitsPane: number | null = null;
-let diffSelection: { filePath: string; anchorIndex: number; endIndex: number } | null = null;
+let diffSelection: { cardKey: string; filePath: string; anchorIndex: number; endIndex: number } | null = null;
 let diffReviewTarget: DiffReviewTarget | null = null;
+let diffReviewCardKey: string | null = null;
 let diffReviewDraft = "";
 let diffReviewNotice: string | null = null;
 let diffCopiedPath: string | null = null;
 let diffCopiedTimer: ReturnType<typeof setTimeout> | undefined;
-const diffCopyButtons = new Map<string, HTMLButtonElement>();
+const diffCopyButtons = new Map<string, HTMLButtonElement[]>();
 const diffFileCards = new Map<string, { card: HTMLElement; lineRows: Map<number, HTMLElement> }>();
 type DiffComposerElements = {
   el: HTMLElement;
@@ -431,8 +441,8 @@ type DiffComposerElements = {
   hint: HTMLElement;
   sendBtn: HTMLButtonElement;
 };
-let diffActiveComposer: (DiffComposerElements & { path: string }) | null = null;
-let diffHighlightedRange: { path: string; lo: number; hi: number } | null = null;
+let diffActiveComposer: (DiffComposerElements & { cardKey: string }) | null = null;
+let diffHighlightedRange: DiffHighlightRange | null = null;
 const diffParsedCache = new Map<string, { patch: string; lines: DiffLine[] }>();
 let lastTabsSignature: string | null = null;
 let lastWorkingAgentsSignature: string | null = null;
@@ -1891,15 +1901,15 @@ function renderTodoDrawer() {
   }
 }
 
-function getParsedDiffLines(file: GitDiffFile): DiffLine[] {
-  const cached = diffParsedCache.get(file.path);
+function getParsedDiffLines(file: GitDiffFile, cacheKey: string): DiffLine[] {
+  const cached = diffParsedCache.get(cacheKey);
   if (cached && cached.patch === file.patch) return cached.lines;
   const lines = parseDiffPatch(file.patch);
   if (diffParsedCache.size >= 200) {
     const firstKey = diffParsedCache.keys().next().value;
     if (firstKey !== undefined) diffParsedCache.delete(firstKey);
   }
-  diffParsedCache.set(file.path, { patch: file.patch, lines });
+  diffParsedCache.set(cacheKey, { patch: file.patch, lines });
   return lines;
 }
 
@@ -1915,14 +1925,7 @@ async function sendAgentPromptToDaemon(pane: number, text: string): Promise<void
 }
 
 function syncDiffCopyButtons(prevPath: string | null, nextPath: string | null) {
-  if (prevPath !== null && prevPath !== nextPath) {
-    const prevBtn = diffCopyButtons.get(prevPath);
-    if (prevBtn) prevBtn.textContent = "Copy";
-  }
-  if (nextPath !== null) {
-    const nextBtn = diffCopyButtons.get(nextPath);
-    if (nextBtn) nextBtn.textContent = "Copied";
-  }
+  syncDiffCopyButtonLabels(diffCopyButtons, prevPath, nextPath);
 }
 
 function copyDiffText(text: string, markPath?: string) {
@@ -1988,22 +1991,21 @@ async function fetchDiffNow(force = false) {
     diffLastKey = key;
     const scopeId = `${pane}|${scopeKey(scope)}|${next?.root ?? ""}`;
     if (next) {
-      if (diffKnownFilesKey !== scopeId) {
+      const scopeChanged = diffKnownFilesKey !== scopeId;
+      if (scopeChanged) {
         diffKnownFilesKey = scopeId;
-        diffExpandedFiles.clear();
-        for (const path of selectAutoExpandedFiles(next.files)) {
-          diffExpandedFiles.add(path);
-        }
         diffSelection = null;
         diffReviewTarget = null;
+        diffReviewCardKey = null;
       } else {
-        const present = new Set(next.files.map((f) => f.path));
-        for (const p of [...diffExpandedFiles]) {
-          if (!present.has(p)) diffExpandedFiles.delete(p);
+        const presentCardKeys = new Set(computeDiffCardKeys(next.files));
+        if (diffSelection && !presentCardKeys.has(diffSelection.cardKey)) diffSelection = null;
+        if (diffReviewCardKey && !presentCardKeys.has(diffReviewCardKey)) {
+          diffReviewTarget = null;
+          diffReviewCardKey = null;
         }
-        if (diffSelection && !present.has(diffSelection.filePath)) diffSelection = null;
-        if (diffReviewTarget && !present.has(diffReviewTarget.path)) diffReviewTarget = null;
       }
+      reconcileDiffExpandedFiles(next.files, diffExpandedFiles, diffManualOverrides, scopeChanged);
     }
     renderDiffPanel();
   } catch (err) {
@@ -2068,6 +2070,7 @@ async function submitDiffReview() {
     if (diffReviewTarget === target) {
       diffReviewDraft = "";
       diffReviewTarget = null;
+      diffReviewCardKey = null;
       diffSelection = null;
     }
     diffReviewNotice = null;
@@ -2116,6 +2119,7 @@ function buildDiffComposer(target: DiffReviewTarget): DiffComposerElements {
   cancelBtn.onclick = () => {
     const hadNotice = diffReviewNotice !== null;
     diffReviewTarget = null;
+    diffReviewCardKey = null;
     diffSelection = null;
     diffReviewNotice = null;
     if (hadNotice) renderDiffPanel();
@@ -2136,6 +2140,7 @@ function buildDiffComposer(target: DiffReviewTarget): DiffComposerElements {
       e.preventDefault();
       const hadNotice = diffReviewNotice !== null;
       diffReviewTarget = null;
+      diffReviewCardKey = null;
       diffSelection = null;
       diffReviewNotice = null;
       if (hadNotice) renderDiffPanel();
@@ -2164,38 +2169,41 @@ function buildDiffComposer(target: DiffReviewTarget): DiffComposerElements {
 }
 
 function syncDiffSelectionUi() {
-  if (diffHighlightedRange) {
-    const prevCard = diffFileCards.get(diffHighlightedRange.path);
-    if (prevCard) {
-      for (let i = diffHighlightedRange.lo; i <= diffHighlightedRange.hi; i++) {
-        prevCard.lineRows.get(i)?.classList.remove("selected");
+  const nextRange: DiffHighlightRange | null = diffSelection
+    ? {
+        cardKey: diffSelection.cardKey,
+        lo: Math.min(diffSelection.anchorIndex, diffSelection.endIndex),
+        hi: Math.max(diffSelection.anchorIndex, diffSelection.endIndex),
       }
+    : null;
+  const delta = computeDiffSelectionDelta(diffHighlightedRange, nextRange);
+  for (const seg of delta.remove) {
+    const prevCard = diffFileCards.get(seg.cardKey);
+    if (!prevCard) continue;
+    for (let i = seg.lo; i <= seg.hi; i++) {
+      prevCard.lineRows.get(i)?.classList.remove("selected");
     }
-    diffHighlightedRange = null;
   }
-  if (diffSelection) {
-    const lo = Math.min(diffSelection.anchorIndex, diffSelection.endIndex);
-    const hi = Math.max(diffSelection.anchorIndex, diffSelection.endIndex);
-    const nextCard = diffFileCards.get(diffSelection.filePath);
-    if (nextCard) {
-      for (let i = lo; i <= hi; i++) {
-        nextCard.lineRows.get(i)?.classList.add("selected");
-      }
+  for (const seg of delta.add) {
+    const nextCard = diffFileCards.get(seg.cardKey);
+    if (!nextCard) continue;
+    for (let i = seg.lo; i <= seg.hi; i++) {
+      nextCard.lineRows.get(i)?.classList.add("selected");
     }
-    diffHighlightedRange = { path: diffSelection.filePath, lo, hi };
   }
+  diffHighlightedRange = nextRange;
 
-  if (!isSessionReadOnly() && diffReviewTarget) {
-    if (diffActiveComposer && diffActiveComposer.path === diffReviewTarget.path) {
+  if (!isSessionReadOnly() && diffReviewTarget && diffReviewCardKey !== null) {
+    if (diffActiveComposer && diffActiveComposer.cardKey === diffReviewCardKey) {
       syncDiffComposerState(diffActiveComposer, diffReviewTarget);
     } else {
       diffActiveComposer?.el.remove();
       diffActiveComposer = null;
-      const targetCard = diffFileCards.get(diffReviewTarget.path);
+      const targetCard = diffFileCards.get(diffReviewCardKey);
       if (targetCard) {
         const built = buildDiffComposer(diffReviewTarget);
         targetCard.card.append(built.el);
-        diffActiveComposer = { path: diffReviewTarget.path, ...built };
+        diffActiveComposer = { cardKey: diffReviewCardKey, ...built };
       }
     }
   } else if (diffActiveComposer) {
@@ -2256,8 +2264,7 @@ function renderDiffPanel() {
     toggleAllBtn.title = allExpanded ? "Collapse all files" : "Expand all files";
     toggleAllBtn.onclick = () => {
       if (!diffData) return;
-      if (allExpanded) diffExpandedFiles.clear();
-      else for (const f of diffData.files) diffExpandedFiles.add(f.path);
+      setAllDiffFilesExpanded(diffExpandedFiles, diffManualOverrides, diffData.files, !allExpanded);
       renderDiffPanel();
     };
     headActions.append(toggleAllBtn);
@@ -2282,6 +2289,7 @@ function renderDiffPanel() {
     diffCommitsOpen = false;
     diffSelection = null;
     diffReviewTarget = null;
+    diffReviewCardKey = null;
     void fetchDiffNow(true);
   };
   const scopeButtons: Array<{ label: string; scope: "working" | "staged" | "unstaged"; needsScopes: boolean }> = [
@@ -2577,12 +2585,15 @@ function renderDiffPanel() {
         body.append(warn);
       }
 
-      for (const file of diffData.files) {
+      const cardKeys = computeDiffCardKeys(diffData.files);
+      for (let fileIdx = 0; fileIdx < diffData.files.length; fileIdx++) {
+        const file = diffData.files[fileIdx];
+        const cardKey = cardKeys[fileIdx];
         const expanded = diffExpandedFiles.has(file.path);
         const card = document.createElement("section");
         card.className = `diff-file${expanded ? " expanded" : ""}`;
         const lineRows = new Map<number, HTMLElement>();
-        diffFileCards.set(file.path, { card, lineRows });
+        diffFileCards.set(cardKey, { card, lineRows });
 
         const fHead = document.createElement("div");
         fHead.className = "diff-file-head";
@@ -2592,8 +2603,7 @@ function renderDiffPanel() {
         toggle.className = "diff-file-toggle";
         toggle.setAttribute("aria-expanded", String(expanded));
         toggle.onclick = () => {
-          if (expanded) diffExpandedFiles.delete(file.path);
-          else diffExpandedFiles.add(file.path);
+          setDiffFileExpanded(diffExpandedFiles, diffManualOverrides, file.path, !expanded);
           renderDiffPanel();
         };
 
@@ -2640,7 +2650,7 @@ function renderDiffPanel() {
         copyBtn.textContent = diffCopiedPath === file.path ? "Copied" : "Copy";
         copyBtn.title = "Copy relative file path";
         copyBtn.onclick = () => copyDiffText(file.path, file.path);
-        diffCopyButtons.set(file.path, copyBtn);
+        registerDiffCopyButton(diffCopyButtons, file.path, copyBtn);
 
         const reviewBtn = document.createElement("button");
         reviewBtn.type = "button";
@@ -2654,8 +2664,9 @@ function renderDiffPanel() {
           const wasExpanded = diffExpandedFiles.has(file.path);
           diffSelection = null;
           diffReviewTarget = { kind: "file", path: file.path };
+          diffReviewCardKey = cardKey;
           diffReviewNotice = null;
-          if (!wasExpanded) diffExpandedFiles.add(file.path);
+          if (!wasExpanded) setDiffFileExpanded(diffExpandedFiles, diffManualOverrides, file.path, true);
           if (!wasExpanded || hadNotice) renderDiffPanel();
           else syncDiffSelectionUi();
           document.getElementById("diff-review-input")?.focus();
@@ -2683,19 +2694,19 @@ function renderDiffPanel() {
             note.textContent = "No text changes.";
             card.append(note);
           } else {
-            const lines = getParsedDiffLines(file);
+            const lines = getParsedDiffLines(file, cardKey);
             const wrap = document.createElement("div");
             wrap.className = "diff-patch-wrap";
             const selLo =
-              diffSelection?.filePath === file.path
+              diffSelection?.cardKey === cardKey
                 ? Math.min(diffSelection.anchorIndex, diffSelection.endIndex)
                 : -1;
             const selHi =
-              diffSelection?.filePath === file.path
+              diffSelection?.cardKey === cardKey
                 ? Math.max(diffSelection.anchorIndex, diffSelection.endIndex)
                 : -1;
             if (selLo >= 0 && selHi >= 0) {
-              diffHighlightedRange = { path: file.path, lo: selLo, hi: selHi };
+              diffHighlightedRange = { cardKey, lo: selLo, hi: selHi };
             }
 
             for (const line of lines) {
@@ -2721,6 +2732,7 @@ function renderDiffPanel() {
                   const hadNotice = diffReviewNotice !== null;
                   diffSelection = null;
                   diffReviewTarget = target;
+                  diffReviewCardKey = cardKey;
                   diffReviewNotice = null;
                   if (hadNotice) renderDiffPanel();
                   else syncDiffSelectionUi();
@@ -2746,25 +2758,29 @@ function renderDiffPanel() {
                 row.append(oldEl, newEl, codeEl);
                 if (isSelectableDiffLine(line) && !isSessionReadOnly()) {
                   row.onclick = (e) => {
-                    if (e.shiftKey && diffSelection && diffSelection.filePath === file.path) {
+                    if (e.shiftKey && diffSelection && diffSelection.cardKey === cardKey) {
                       diffSelection = {
+                        cardKey,
                         filePath: file.path,
                         anchorIndex: diffSelection.anchorIndex,
                         endIndex: line.index,
                       };
                     } else if (
                       diffSelection &&
-                      diffSelection.filePath === file.path &&
+                      diffSelection.cardKey === cardKey &&
                       diffSelection.anchorIndex === line.index &&
                       diffSelection.endIndex === line.index &&
-                      diffReviewTarget?.kind === "lineRange"
+                      diffReviewTarget?.kind === "lineRange" &&
+                      diffReviewCardKey === cardKey
                     ) {
                       diffSelection = null;
                       diffReviewTarget = null;
+                      diffReviewCardKey = null;
                       syncDiffSelectionUi();
                       return;
                     } else {
                       diffSelection = {
+                        cardKey,
                         filePath: file.path,
                         anchorIndex: line.index,
                         endIndex: line.index,
@@ -2777,6 +2793,7 @@ function renderDiffPanel() {
                       diffSelection.anchorIndex,
                       diffSelection.endIndex,
                     );
+                    diffReviewCardKey = cardKey;
                     diffReviewNotice = null;
                     if (hadNotice) renderDiffPanel();
                     else syncDiffSelectionUi();
@@ -2790,10 +2807,10 @@ function renderDiffPanel() {
           }
         }
 
-        if (!isSessionReadOnly() && diffReviewTarget && diffReviewTarget.path === file.path) {
+        if (!isSessionReadOnly() && diffReviewTarget && diffReviewCardKey === cardKey) {
           const built = buildDiffComposer(diffReviewTarget);
           card.append(built.el);
-          diffActiveComposer = { path: file.path, ...built };
+          diffActiveComposer = { cardKey, ...built };
         }
 
         body.append(card);
@@ -2952,7 +2969,7 @@ export function tabsRenderSignature(
   todos: TodoClientStore = todoStore,
   widgets: WidgetClientStore = widgetStore,
 ): string {
-  const parts: string[] = [String(selectedIdx)];
+  const rows: unknown[] = [selectedIdx];
   for (let i = 0; i < tabList.length; i++) {
     const t = tabList[i];
     const paneIds = leaves(t.root);
@@ -2972,22 +2989,16 @@ export function tabsRenderSignature(
       if (todo && todo.total > 0) metaText = `✓ ${todo.done}/${todo.total}`;
     }
     const badges = widgets.badgesForTab(paneIds, "sidebar");
-    const badgeSig =
-      badges.length === 0
-        ? ""
-        : badges.map((b) => `${b.plugin}\x1f${b.id}\x1f${b.tone}\x1f${b.icon ?? ""}\x1f${b.text}\x1f${b.tooltip ?? ""}`).join("\x1e");
-    parts.push(
-      [
-        t.workspace,
-        tabTitleFor(t, infoMap),
-        tabDotClassName(state),
-        metaText,
-        state.tooltip,
-        badgeSig,
-      ].join("\x1d"),
-    );
+    rows.push([
+      t.workspace,
+      tabTitleFor(t, infoMap),
+      tabDotClassName(state),
+      metaText,
+      state.tooltip,
+      badges.map((b) => [b.plugin, b.id, b.tone, b.icon ?? null, b.text, b.tooltip ?? null]),
+    ]);
   }
-  return parts.join("\x1c");
+  return JSON.stringify(rows);
 }
 
 export function workingAgentsRenderSignature(
@@ -2998,24 +3009,22 @@ export function workingAgentsRenderSignature(
   errors: ReadonlyMap<number, string>,
 ): string {
   if (!interruptCap) return "off";
-  const parts: string[] = [readOnly ? "ro" : "rw"];
+  const rows: unknown[] = [readOnly];
   for (const p of infoMap.values()) {
     if (!isPaneAlive(p)) continue;
     const isWorking = p.agent?.status === "Working";
     const err = errors.get(p.id) ?? "";
     if (!isWorking && !err) continue;
-    parts.push(
-      [
-        String(p.id),
-        p.agent?.name ?? "",
-        p.agent?.status ?? "",
-        p.title ?? "",
-        busyPanes.has(p.id) ? "1" : "0",
-        err,
-      ].join("\x1d"),
-    );
+    rows.push([
+      p.id,
+      p.agent?.name ?? null,
+      p.agent?.status ?? null,
+      p.title ?? null,
+      busyPanes.has(p.id),
+      err,
+    ]);
   }
-  return parts.length === 1 ? "empty" : parts.join("\x1c");
+  return rows.length === 1 ? "empty" : JSON.stringify(rows);
 }
 
 function renderTabs() {
@@ -3095,18 +3104,17 @@ function renderProgramStatus() {
   const sig =
     records.length === 0
       ? "empty"
-      : `${focusedPane ?? "none"}\x1c${records
-          .map((r) =>
-            [
-              r.id,
-              r.app ?? "",
-              r.state,
-              r.kind ?? "",
-              clampProgress(r.progress) ?? "",
-              programDisplayText(r) ?? "",
-            ].join("\x1d"),
-          )
-          .join("\x1c")}`;
+      : JSON.stringify([
+          focusedPane,
+          records.map((r) => [
+            r.id,
+            r.app ?? null,
+            r.state,
+            r.kind ?? null,
+            clampProgress(r.progress),
+            programDisplayText(r) ?? null,
+          ]),
+        ]);
   if (sig === lastProgramStatusSignature) return;
   lastProgramStatusSignature = sig;
   if (records.length === 0) {
@@ -3536,6 +3544,7 @@ function focusPane(pane: number) {
       diffCommitsOpen = false;
       diffSelection = null;
       diffReviewTarget = null;
+      diffReviewCardKey = null;
       diffReviewNotice = null;
       renderDiffPanel();
       scheduleDiffRefresh(0, true);
@@ -3901,6 +3910,7 @@ function event(ev: Record<string, any> | string) {
       diffError = null;
       diffSelection = null;
       diffReviewTarget = null;
+      diffReviewCardKey = null;
       syncDiffToggle();
       if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
     }

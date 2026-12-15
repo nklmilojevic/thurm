@@ -632,31 +632,19 @@ test("Input.place writes styles on first call, skips duplicate coordinates, and 
     input.place(0, 0, 16);
     expect(writes).toEqual([]);
 
-    // Changing x writes again.
+    // Changing x writes only left.
     input.place(8, 0, 16);
-    expect(writes).toEqual([
-      ["left", "8px"],
-      ["top", "0px"],
-      ["height", "16px"],
-    ]);
+    expect(writes).toEqual([["left", "8px"]]);
 
-    // Changing y writes again.
+    // Changing y writes only top.
     writes.length = 0;
     input.place(8, 32, 16);
-    expect(writes).toEqual([
-      ["left", "8px"],
-      ["top", "32px"],
-      ["height", "16px"],
-    ]);
+    expect(writes).toEqual([["top", "32px"]]);
 
-    // Changing h writes again.
+    // Changing h writes only height.
     writes.length = 0;
     input.place(8, 32, 20);
-    expect(writes).toEqual([
-      ["left", "8px"],
-      ["top", "32px"],
-      ["height", "20px"],
-    ]);
+    expect(writes).toEqual([["height", "20px"]]);
 
     // Repeating new coordinates skips writes again.
     writes.length = 0;

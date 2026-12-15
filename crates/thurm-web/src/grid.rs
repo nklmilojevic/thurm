@@ -47,7 +47,8 @@ pub struct Draw {
     pub dirty: Vec<u16>,
     /// `(row, col, text)` for cells of dirty rows whose grapheme is more than one `char`.
     pub clusters: Vec<(u16, u16, String)>,
-    /// Present only when the hyperlink table changed since the last draw.
+    /// The replacement hyperlink table, sent on change, full frames, or invalidation.
+    /// `None` means the page should keep its current table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<String>>,
     #[serde(skip)]
@@ -89,14 +90,10 @@ impl Grid {
                 })
                 .collect();
 
-            let same_dir = self.pending_shift == 0
-                || (self.pending_shift > 0 && f.shift > 0)
-                || (self.pending_shift < 0 && f.shift < 0);
-            let combined = self.pending_shift.checked_add(f.shift);
             let can_blit = !self.full_pending
+                && self.pending_shift == 0
                 && f.images.is_empty()
-                && same_dir
-                && combined.is_some_and(|c| (c.unsigned_abs() as usize) < rows);
+                && (f.shift.unsigned_abs() as usize) < rows;
 
             if can_blit {
                 // Mark the previous cursor row before rotating so its blitted destination is
@@ -118,14 +115,14 @@ impl Grid {
                 {
                     *d = true;
                 }
-                self.pending_shift = combined.unwrap();
+                self.pending_shift = f.shift;
                 blitted_shift = true;
             } else {
                 self.dirty.fill(true);
                 self.pending_shift = 0;
                 self.full_pending = true;
             }
-        } else if !f.images.is_empty() && self.pending_shift != 0 {
+        } else if self.pending_shift != 0 {
             self.dirty.fill(true);
             self.pending_shift = 0;
             self.full_pending = true;
@@ -401,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn shifts_coalesce_in_same_direction_and_fallback_on_flip_overflow_or_images() {
+    fn shifts_fallback_on_invalidate_overflow_or_images() {
         let make_full = || {
             let mut f = Frame {
                 cols: 3,
@@ -432,33 +429,33 @@ mod tests {
             f
         };
 
-        // Coalesce two negative shifts (-1 then -2 => -3).
+        // Invalidated baseline cannot blit: falls back to full dirty, shift = 0.
         let mut g = Grid::default();
         g.apply(make_full());
         g.take_draw();
+        g.invalidate();
         g.apply(make_shift(-1, vec![row(4, "r05")]));
-        g.apply(make_shift(-2, vec![row(3, "r06"), row(4, "r07")]));
-        let d = g.take_draw();
-        assert_eq!(d.shift, -3);
-        assert_eq!(d.dirty, [2, 3, 4]);
-        assert_eq!(
-            (text(&d, 0), text(&d, 1), text(&d, 2)),
-            ("r05".into(), "r06".into(), "r07".into())
-        );
-
-        // Direction flip (-1 then +1) falls back to full dirty, shift = 0.
-        g.apply(make_shift(-1, vec![row(4, "r08")]));
-        g.apply(make_shift(1, vec![row(0, "top")]));
         let d = g.take_draw();
         assert_eq!(d.shift, 0);
         assert_eq!(d.dirty, [0, 1, 2, 3, 4]);
+        assert_eq!(text(&d, 4), "r05");
 
-        // Overflow (|combined| >= rows) falls back to full dirty, shift = 0.
-        g.apply(make_shift(-3, vec![row(2, "a  "), row(3, "b  "), row(4, "c  ")]));
-        g.apply(make_shift(-2, vec![row(3, "d  "), row(4, "e  ")]));
+        // Oversized shift (|shift| >= rows) falls back to full dirty, shift = 0.
+        g.apply(make_shift(
+            -5,
+            vec![
+                row(0, "a  "),
+                row(1, "b  "),
+                row(2, "c  "),
+                row(3, "d  "),
+                row(4, "e  "),
+            ],
+        ));
         let d = g.take_draw();
         assert_eq!(d.shift, 0);
         assert_eq!(d.dirty, [0, 1, 2, 3, 4]);
+        assert_eq!(text(&d, 0), "a  ");
+        assert_eq!(text(&d, 4), "e  ");
 
         // Non-empty images falls back to full dirty, shift = 0.
         let mut img_frame = make_shift(-1, vec![row(4, "img")]);
@@ -494,12 +491,19 @@ mod tests {
         let d0 = g.take_draw();
         assert_eq!(d0.links.as_deref(), Some(&["https://thurm.sh".to_string()][..]));
 
-        // Subsequent frame with no link changes omits `links` from Draw and JSON.
+        // Subsequent partial frame with omitted (empty) links omits `links` from Draw and JSON.
         g.apply(frame(false, 0, vec![row(1, "xyz")]));
         let d1 = g.take_draw();
         assert!(d1.links.is_none());
         let json = serde_json::to_value(&d1).unwrap();
         assert!(json.get("links").is_none());
+
+        // Partial frame repeating the same nonempty link table also omits `links`.
+        let mut f_same = frame(false, 0, vec![row(0, "qrs")]);
+        f_same.links = vec!["https://thurm.sh".into()];
+        g.apply(f_same);
+        let d_same = g.take_draw();
+        assert!(d_same.links.is_none());
 
         // Updated links table is emitted.
         let mut f2 = frame(false, 0, vec![row(2, "url")]);

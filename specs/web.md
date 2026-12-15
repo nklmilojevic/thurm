@@ -17,7 +17,9 @@ Where the build differs from the design below:
   keydown has to know at once whether the terminal took it (to prevent the browser's default),
   and the worker's ticks still reach a hidden tab.
 - Events and requests cross into the page as serde JSON; only cells are a `Uint32Array`, and
-  only the rows that changed. A row shift repaints every row.
+  only the rows that changed. On a scroll shift, the canvas copies reusable rows via `drawImage`
+  before painting dirty rows, falling back to a full repaint when the previous canvas cannot be
+  reused (size/background change, full frame, images, or a shift reaching the viewport height).
 - The reload rule compares the page's own script URL with the one the node's `index.html` names
   now, rather than `Hello`'s `build`.
 - ghostty has no kitty graphics on freestanding targets (it needs a clock), so `thurm-term`

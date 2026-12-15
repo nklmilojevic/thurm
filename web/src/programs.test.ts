@@ -239,4 +239,19 @@ test("tabsRenderSignature and workingAgentsRenderSignature ignore non-displayed 
   expect(workingAgentsRenderSignature(mapA, true, false, emptyBusy, emptyErr)).not.toBe(
     workingAgentsRenderSignature(statusChanged, true, false, emptyBusy, emptyErr),
   );
+
+  // Delimiter characters (U+001D / U+001C) inside workspace names, titles, or agent fields must not collide.
+  const tabDelimA: Tab = { workspace: "A\x1dB", title: "C", root: { type: "pane", id: 1 }, focused: 1 };
+  const tabDelimB: Tab = { workspace: "A", title: "B\x1dC", root: { type: "pane", id: 1 }, focused: 1 };
+  expect(tabsRenderSignature([tabDelimA], 0, mapA)).not.toBe(tabsRenderSignature([tabDelimB], 0, mapA));
+
+  const mapDelimA = new Map<number, PaneInfo>([
+    [1, { ...baseInfo, title: "C", agent: { status: "Working", name: "A\x1dB", kind: "claude", permission: null } }],
+  ]);
+  const mapDelimB = new Map<number, PaneInfo>([
+    [1, { ...baseInfo, title: "B\x1dC", agent: { status: "Working", name: "A", kind: "claude", permission: null } }],
+  ]);
+  expect(workingAgentsRenderSignature(mapDelimA, true, false, emptyBusy, emptyErr)).not.toBe(
+    workingAgentsRenderSignature(mapDelimB, true, false, emptyBusy, emptyErr),
+  );
 });

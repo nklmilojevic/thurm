@@ -282,6 +282,145 @@ export function selectAutoExpandedFiles(files: readonly GitDiffFile[]): Set<stri
   return expanded;
 }
 
+export type DiffExpansionOverrides = {
+  expanded: Set<string>;
+  collapsed: Set<string>;
+};
+
+export type DiffHighlightRange = {
+  cardKey: string;
+  lo: number;
+  hi: number;
+};
+
+/** Computes a stable, unique UI key per diff entry (distinguishing same-path delete/add type changes). */
+export function computeDiffCardKeys(files: readonly Pick<GitDiffFile, "path" | "status">[]): string[] {
+  const seen = new Map<string, number>();
+  return files.map((file) => {
+    const base = JSON.stringify([file.path, file.status]);
+    const idx = seen.get(base) ?? 0;
+    seen.set(base, idx + 1);
+    return JSON.stringify([file.path, file.status, idx]);
+  });
+}
+
+/**
+ * Recomputes automatic expansion for `files` and applies still-valid manual expand/collapse overrides.
+ * Clears overrides when `resetOverrides` is true (pane, scope, or repository change).
+ */
+export function reconcileDiffExpandedFiles(
+  files: readonly GitDiffFile[],
+  targetExpanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  resetOverrides: boolean,
+): void {
+  if (resetOverrides) {
+    overrides.expanded.clear();
+    overrides.collapsed.clear();
+  } else {
+    const present = new Set(files.map((f) => f.path));
+    for (const p of [...overrides.expanded]) {
+      if (!present.has(p)) overrides.expanded.delete(p);
+    }
+    for (const p of [...overrides.collapsed]) {
+      if (!present.has(p)) overrides.collapsed.delete(p);
+    }
+  }
+  targetExpanded.clear();
+  for (const p of selectAutoExpandedFiles(files)) {
+    if (!overrides.collapsed.has(p)) targetExpanded.add(p);
+  }
+  for (const p of overrides.expanded) {
+    targetExpanded.add(p);
+  }
+}
+
+export function setDiffFileExpanded(
+  expanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  path: string,
+  nextExpanded: boolean,
+): void {
+  if (nextExpanded) {
+    expanded.add(path);
+    overrides.collapsed.delete(path);
+    overrides.expanded.add(path);
+  } else {
+    expanded.delete(path);
+    overrides.expanded.delete(path);
+    overrides.collapsed.add(path);
+  }
+}
+
+export function setAllDiffFilesExpanded(
+  expanded: Set<string>,
+  overrides: DiffExpansionOverrides,
+  files: readonly Pick<GitDiffFile, "path">[],
+  expandAll: boolean,
+): void {
+  expanded.clear();
+  overrides.expanded.clear();
+  overrides.collapsed.clear();
+  for (const f of files) {
+    if (expandAll) {
+      expanded.add(f.path);
+      overrides.expanded.add(f.path);
+    } else {
+      overrides.collapsed.add(f.path);
+    }
+  }
+}
+
+/**
+ * Computes minimal row-index segments to remove/add when transitioning from `prev` to `next`.
+ * For overlapping ranges on the same card, leaves their intersection untouched.
+ */
+export function computeDiffSelectionDelta(
+  prev: DiffHighlightRange | null,
+  next: DiffHighlightRange | null,
+): { remove: DiffHighlightRange[]; add: DiffHighlightRange[] } {
+  const remove: DiffHighlightRange[] = [];
+  const add: DiffHighlightRange[] = [];
+  if (prev && next && prev.cardKey === next.cardKey) {
+    if (next.hi < prev.lo || next.lo > prev.hi) {
+      remove.push(prev);
+      add.push(next);
+    } else {
+      if (prev.lo < next.lo) remove.push({ cardKey: prev.cardKey, lo: prev.lo, hi: next.lo - 1 });
+      if (prev.hi > next.hi) remove.push({ cardKey: prev.cardKey, lo: next.hi + 1, hi: prev.hi });
+      if (next.lo < prev.lo) add.push({ cardKey: next.cardKey, lo: next.lo, hi: prev.lo - 1 });
+      if (next.hi > prev.hi) add.push({ cardKey: next.cardKey, lo: prev.hi + 1, hi: next.hi });
+    }
+  } else {
+    if (prev) remove.push(prev);
+    if (next) add.push(next);
+  }
+  return { remove, add };
+}
+
+export function registerDiffCopyButton<T>(map: Map<string, T[]>, path: string, btn: T): void {
+  const list = map.get(path);
+  if (list) list.push(btn);
+  else map.set(path, [btn]);
+}
+
+export function syncDiffCopyButtonLabels(
+  map: ReadonlyMap<string, readonly { textContent: string | null }[]>,
+  prevPath: string | null,
+  nextPath: string | null,
+): void {
+  if (prevPath !== null && prevPath !== nextPath) {
+    for (const btn of map.get(prevPath) ?? []) {
+      btn.textContent = "Copy";
+    }
+  }
+  if (nextPath !== null) {
+    for (const btn of map.get(nextPath) ?? []) {
+      btn.textContent = "Copied";
+    }
+  }
+}
+
 export function parseDiffPatch(patch: string): DiffLine[] {
   if (!patch) return [];
   const rawLines = patch.replace(/\r\n?/g, "\n").split("\n");

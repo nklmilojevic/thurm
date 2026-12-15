@@ -163,14 +163,12 @@ export class PaneView {
   private hoveredLink: LinkHit | null = null;
   private cachedFontKey = "";
   private fontStrings: [string, string, string, string] = ["", "", "", ""];
-  private canBatchAscii: [boolean, boolean, boolean, boolean] = [false, false, false, false];
-  private canBatchSpace: [boolean, boolean, boolean, boolean] = [false, false, false, false];
 
   constructor(public metrics: Metrics) {}
 
   private ensureFontCache() {
-    const { family, size, dpr, cw } = this.metrics;
-    const key = `${family}|${size}|${dpr}|${cw}`;
+    const { family, size, dpr } = this.metrics;
+    const key = `${family}|${size}|${dpr}`;
     if (this.cachedFontKey === key) return;
     this.cachedFontKey = key;
     const px = size * dpr;
@@ -180,22 +178,6 @@ export class PaneView {
       `italic ${px}px ${family}`,
       `italic bold ${px}px ${family}`,
     ];
-    const probe = typeof this.ctx.measureText === "function";
-    for (let s = 0; s < 4; s++) {
-      if (!probe) {
-        this.canBatchAscii[s] = false;
-        this.canBatchSpace[s] = false;
-        continue;
-      }
-      this.ctx.font = this.fontStrings[s];
-      const target = 10 * cw;
-      const exact =
-        Math.abs(this.ctx.measureText("MMMMMMMMMM").width - target) < 0.02 &&
-        Math.abs(this.ctx.measureText("iiiiiiiiii").width - target) < 0.02 &&
-        Math.abs(this.ctx.measureText("WWWWWWWWWW").width - target) < 0.02;
-      this.canBatchAscii[s] = exact;
-      this.canBatchSpace[s] = exact && Math.abs(this.ctx.measureText("          ").width - target) < 0.02;
-    }
   }
 
   /** Sizes the canvas for cols×rows; true when it changed (and everything must be redrawn). */
@@ -375,7 +357,8 @@ export class PaneView {
     }
     flushBg();
 
-    // Pass 2: glyphs (batched ASCII runs when exact monospace advance is verified) + decorations.
+    // Pass 2: cell-by-cell glyphs with cached font/fill/alpha state (preserving exact cell origins
+    // and preventing cross-cell ligatures/contextual substitutions) + deferred decorations.
     let line = "";
     const rowCols: number[] = [];
     const rowWidths: number[] = [];
@@ -384,12 +367,6 @@ export class PaneView {
 
     let curFontIdx = -1;
     let curAlpha = 1;
-    let runText = "";
-    let runStartCol = 0;
-    let runFontIdx = -1;
-    let runFg = -1;
-    let runDim = false;
-    let runPendingSpaces = 0;
     let pendingDecors: Array<[number, number, number, number, number]> | null = null;
 
     const applyTextState = (fontIdx: number, fg: number, dim: boolean) => {
@@ -406,15 +383,6 @@ export class PaneView {
         ctx.globalAlpha = alpha;
         curAlpha = alpha;
       }
-    };
-
-    const flushTextRun = () => {
-      if (runText.length > 0) {
-        applyTextState(runFontIdx, runFg, runDim);
-        ctx.fillText(runText, runStartCol * cw, y + baseline);
-        runText = "";
-      }
-      runPendingSpaces = 0;
     };
 
     for (let col = 0; col < this.cols; col++) {
@@ -436,16 +404,7 @@ export class PaneView {
       const decorations =
         flags & (UNDERLINE | DOUBLE_UNDERLINE | UNDERCURL | DOTTED_UNDERLINE | DASHED_UNDERLINE | STRIKEOUT);
       const needsFg = visibleGlyph !== " " || (decorations !== 0 && !(flags & HIDDEN)) || hoveredHere;
-      if (!needsFg) {
-        if (runText.length > 0) {
-          if (this.canBatchSpace[runFontIdx] && runText.length + runPendingSpaces + 1 < 64) {
-            runPendingSpaces++;
-          } else {
-            flushTextRun();
-          }
-        }
-        continue;
-      }
+      if (!needsFg) continue;
 
       const block = cursorHere && cursor.col === col && cursor.shape === "Block" && this.focused;
       const { fg } = resolveCellColors(flags, cells[o + 1], cells[o + 2], colors, block);
@@ -453,42 +412,8 @@ export class PaneView {
       if (visibleGlyph !== " ") {
         const fontIdx = (flags & BOLD ? 1 : 0) | (flags & ITALIC ? 2 : 0);
         const dim = (flags & DIM) !== 0;
-        const batchable =
-          this.canBatchAscii[fontIdx] && cluster === undefined && width === 1 && code >= 0x21 && code <= 0x7e;
-        if (batchable) {
-          if (
-            runText.length > 0 &&
-            runFontIdx === fontIdx &&
-            runFg === fg &&
-            runDim === dim &&
-            runStartCol + runText.length + runPendingSpaces === col &&
-            runText.length + runPendingSpaces + 1 <= 64
-          ) {
-            if (runPendingSpaces > 0) {
-              runText += " ".repeat(runPendingSpaces);
-              runPendingSpaces = 0;
-            }
-            runText += visibleGlyph;
-          } else {
-            flushTextRun();
-            runStartCol = col;
-            runFontIdx = fontIdx;
-            runFg = fg;
-            runDim = dim;
-            runText = visibleGlyph;
-            runPendingSpaces = 0;
-          }
-        } else {
-          flushTextRun();
-          applyTextState(fontIdx, fg, dim);
-          ctx.fillText(visibleGlyph, col * cw, y + baseline);
-        }
-      } else if (runText.length > 0) {
-        if (this.canBatchSpace[runFontIdx] && runText.length + runPendingSpaces + 1 < 64) {
-          runPendingSpaces++;
-        } else {
-          flushTextRun();
-        }
+        applyTextState(fontIdx, fg, dim);
+        ctx.fillText(visibleGlyph, col * cw, y + baseline);
       }
 
       if (decorations && !(flags & HIDDEN)) {
@@ -497,7 +422,6 @@ export class PaneView {
         (pendingDecors ??= []).push([UNDERLINE, fg, fg, col * cw, cw * width]);
       }
     }
-    flushTextRun();
     if (curAlpha !== 1) {
       ctx.globalAlpha = 1;
       curAlpha = 1;

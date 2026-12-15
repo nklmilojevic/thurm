@@ -173,7 +173,7 @@ test("PaneView.paint clears stale hoveredLink underline when dirty row overwrite
   }
 });
 
-test("PaneView blits shifted rows, shifts rowBuffer/links, and batches background and ASCII runs", () => {
+test("PaneView blits shifted rows, shifts rowBuffer/links, batches backgrounds, and paints glyphs cell-by-cell with cached state", () => {
   type DrawEvent =
     | { op: "fillText"; text: string; x: number; y: number }
     | { op: "drawImage"; args: number[] }
@@ -186,7 +186,6 @@ test("PaneView blits shifted rows, shifts rowBuffer/links, and batches backgroun
   let fillStyleAssigns = 0;
   let _font = "";
   let _fillStyle = "";
-  let measureCharWidth = 8;
 
   const fakeCtx = {
     get font() {
@@ -206,7 +205,7 @@ test("PaneView blits shifted rows, shifts rowBuffer/links, and batches backgroun
     strokeStyle: "",
     lineWidth: 1,
     globalAlpha: 1,
-    measureText: (s: string) => ({ width: s.length * measureCharWidth }),
+    measureText: (s: string) => ({ width: s.length * 8 }),
     drawImage: (_img: unknown, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number) => {
       const args = [sx, sy, sw, sh, dx, dy, dw, dh];
       drawImageCalls.push(args);
@@ -238,7 +237,7 @@ test("PaneView blits shifted rows, shifts rowBuffer/links, and batches backgroun
   (globalThis as { document?: unknown }).document = { createElement: () => fakeCanvas };
 
   try {
-    const view = new PaneView({ family: "monospace", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 });
+    const view = new PaneView({ family: '"JetBrains Mono", monospace', size: 15, dpr: 1, cw: 8, ch: 16, baseline: 12 });
     const cols = 16;
     const rows = 4;
     const makeRow = (text: string, bg = palette.background, flags = DEFAULT_BG, linkId = 0) => {
@@ -277,68 +276,76 @@ test("PaneView blits shifted rows, shifts rowBuffer/links, and batches backgroun
     view.paint(
       makeMeta([0, 1, 2, 3], 0, ["https://thurm.sh"]),
       concatRows([
-        makeRow("hello world", 0x223344, 0),
-        makeRow("click link", palette.background, DEFAULT_BG, 1),
+        makeRow("a -> b", 0x223344, 0),
+        makeRow("hi", palette.background, DEFAULT_BG, 1),
         makeRow("row two"),
         makeRow("row three"),
       ]),
     );
 
-    // Row 0 had 16 cells of 0x223344 bg: should be batched into 1 row clear + 1 bg run fillRect!
+    // Row 0 had 16 cells of 0x223344 bg: batched into 1 row clear + 1 bg run fillRect.
     const row0Rects = fillRectCalls.filter((r) => r.y === 0);
     expect(row0Rects).toHaveLength(2);
     expect(row0Rects[1]).toEqual({ x: 0, y: 0, w: 16 * 8, h: 16, fill: "#223344" });
 
-    // Exact monospace advance (8 === cw) batches "hello world" into a single fillText call!
+    // Even when measureText matches cell width, contextual operator runs like "->" paint cell-by-cell
+    // at exact cell origins so fonts with calt/ligatures (e.g. JetBrains Mono) never shape across cells.
     const row0Texts = fillTextCalls.filter((t) => t.y === 12);
-    expect(row0Texts.map((t) => [t.text, t.x])).toEqual([["hello world", 0]]);
+    expect(row0Texts.map((t) => [t.text, t.x])).toEqual([
+      ["a", 0],
+      ["-", 16],
+      [">", 24],
+      ["b", 40],
+    ]);
 
     // Hover link on row 1, then scroll up by 1 (shift = -1) with links omitted (unchanged).
-    const hit1 = view.linkAt(2, 1);
+    const hit1 = view.linkAt(0, 1);
     expect(hit1?.url).toBe("https://thurm.sh/");
     expect(view.setHover(hit1)).toBe(true);
 
     drawImageCalls.length = 0;
     fillTextCalls.length = 0;
     events.length = 0;
-    view.paint(makeMeta([3], -1), makeRow("row four"));
+    view.paint(makeMeta([3], -1), makeRow("ok"));
 
     // Hover was cleared (repainting row 1 cleanly without underline) before blitting,
     // drawImage copied rows 1..3 -> 0..2, and dirty row 3 was repainted after blitting.
     expect(fakeCanvas.style.cursor).toBe("");
     expect(events).toEqual([
-      { op: "fillText", text: "click link", x: 0, y: 28 },
+      { op: "fillText", text: "h", x: 0, y: 28 },
+      { op: "fillText", text: "i", x: 8, y: 28 },
       { op: "drawImage", args: [0, 16, 16 * 8, 3 * 16, 0, 0, 16 * 8, 3 * 16] },
-      { op: "fillText", text: "row four", x: 0, y: 60 },
+      { op: "fillText", text: "o", x: 0, y: 60 },
+      { op: "fillText", text: "k", x: 8, y: 60 },
     ]);
-    // Shifted text & cached OSC 8 link moved from row 1 -> row 0 cleanly even with meta.links omitted!
-    expect(view.text).toEqual(["click link", "row two", "row three", "row four"]);
-    expect(view.linkAt(2, 0)?.url).toBe("https://thurm.sh/");
+    // Shifted text & cached OSC 8 link moved from row 1 -> row 0 cleanly even with meta.links omitted.
+    expect(view.text).toEqual(["hi", "row two", "row three", "ok"]);
+    expect(view.linkAt(0, 0)?.url).toBe("https://thurm.sh/");
 
     // With no hover active, a subsequent shift = -1 repaints ONLY the single newly exposed row.
     drawImageCalls.length = 0;
     fillTextCalls.length = 0;
-    view.paint(makeMeta([3], -1), makeRow("row five"));
+    view.paint(makeMeta([3], -1), makeRow("xy"));
     expect(drawImageCalls).toEqual([[0, 16, 16 * 8, 3 * 16, 0, 0, 16 * 8, 3 * 16]]);
-    expect(fillTextCalls.map((t) => t.text)).toEqual(["row five"]);
-    expect(view.text).toEqual(["row two", "row three", "row four", "row five"]);
+    expect(fillTextCalls.map((t) => [t.text, t.x])).toEqual([
+      ["x", 0],
+      ["y", 8],
+    ]);
+    expect(view.text).toEqual(["row two", "row three", "ok", "xy"]);
 
-    // Non-exact font advance falls back to per-cell fillText while still caching ctx.font & ctx.fillStyle.
-    measureCharWidth = 7.7;
-    view.metrics = { family: "fractional-mono", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 };
+    // State caching: painting a multi-cell row assigns ctx.font once and ctx.fillStyle twice (row bg + fg).
     fillTextCalls.length = 0;
     fontAssigns = 0;
     fillStyleAssigns = 0;
-    view.paint(makeMeta([0]), makeRow("abcd"));
+    view.paint(makeMeta([0]), makeRow("a !== b"));
     expect(fillTextCalls.map((t) => [t.text, t.x])).toEqual([
       ["a", 0],
-      ["b", 8],
-      ["c", 16],
-      ["d", 24],
+      ["!", 16],
+      ["=", 24],
+      ["=", 32],
+      ["b", 48],
     ]);
-    // 4 probe assigns during ensureFontCache + 1 text font assign (not 4 per-cell assigns).
-    expect(fontAssigns).toBe(5);
-    // 1 row bg fillStyle + 1 fg fillStyle (not 4 per-cell assigns).
+    expect(fontAssigns).toBe(1);
     expect(fillStyleAssigns).toBe(2);
   } finally {
     if (prevDoc === undefined) {
@@ -349,7 +356,7 @@ test("PaneView blits shifted rows, shifts rowBuffer/links, and batches backgroun
   }
 });
 
-test("PaneView handles positive shift > 0 blits, shifted clusters on setHover repaint, and |shift| >= rows bailout", () => {
+test("PaneView handles positive shift > 0 blits, shifted clusters on setHover repaint, and full-redraw shift fallback", () => {
   const drawImageCalls: number[][] = [];
   const fillTextCalls: Array<{ text: string; x: number; y: number }> = [];
   const fakeCtx = {
@@ -443,29 +450,26 @@ test("PaneView handles positive shift > 0 blits, shifted clusters on setHover re
     expect(fillTextCalls.some((t) => t.text === "e\u0301" && t.x === 0 && t.y === 2 * 16 + 12)).toBe(true);
     view.setHover(null);
 
-    // |shift| >= rows (including > rows) must bail out of blitting without clearing un-dirtied rows.
+    // Oversized shift fallback models the WASM Frame-to-Draw contract: shift = 0, every row dirty,
+    // and replacement link table (empty) replaces all previous rows and clears the prior OSC 8 hit.
     drawImageCalls.length = 0;
-    view.paint(makeMeta([0], rows), makeRow("bail pos"));
-    view.paint(makeMeta([3], -rows), makeRow("bail neg"));
+    view.paint(
+      makeMeta([0, 1, 2, 3], 0, [], []),
+      concatRows([makeRow("fresh zero"), makeRow("fresh one"), makeRow("fresh two"), makeRow("fresh three")]),
+    );
     expect(drawImageCalls).toEqual([]);
-    expect(view.text).toEqual(["bail pos", "top one", "e\u0301 link", "bail neg"]);
-    expect(view.linkAt(0, 2)?.url).toBe("https://thurm.sh/");
-    view.paint(makeMeta([0], rows + 1), makeRow("bail >pos"));
-    view.paint(makeMeta([3], -(rows + 1)), makeRow("bail >neg"));
-    expect(drawImageCalls).toEqual([]);
-    expect(view.text).toEqual(["bail >pos", "top one", "e\u0301 link", "bail >neg"]);
-    expect(view.linkAt(0, 2)?.url).toBe("https://thurm.sh/");
+    expect(view.text).toEqual(["fresh zero", "fresh one", "fresh two", "fresh three"]);
+    expect(view.linkAt(0, 2)).toBeNull();
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
     else (globalThis as { document?: unknown }).document = prevDoc;
   }
 });
 
-test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, DIM+underline alpha reset, segmented backgrounds, and canBatchSpace=false", () => {
+test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, DIM+underline alpha reset, and segmented backgrounds", () => {
   const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fill: string }> = [];
   const fillTextCalls: Array<{ text: string; x: number; y: number; alpha: number }> = [];
   const strokeAlphas: number[] = [];
-  let spaceWidthDelta = 0;
 
   const fakeCtx = {
     font: "",
@@ -473,9 +477,7 @@ test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, 
     strokeStyle: "",
     lineWidth: 1,
     globalAlpha: 1,
-    measureText: (s: string) => ({
-      width: s.length * (s.trim() === "" ? 8 + spaceWidthDelta : 8),
-    }),
+    measureText: (s: string) => ({ width: s.length * 8 }),
     fillRect: (x: number, y: number, w: number, h: number) => {
       fillRectCalls.push({ x, y, w, h, fill: fakeCtx.fillStyle });
     },
@@ -502,8 +504,8 @@ test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, 
 
   try {
     const view = new PaneView({ family: "monospace", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 });
-    const cols = 70;
-    const rows = 5;
+    const cols = 12;
+    const rows = 4;
     const makeEmptyRow = () => {
       const buf = new Uint32Array(cols * CELL_WORDS);
       for (let c = 0; c < cols; c++) {
@@ -541,22 +543,18 @@ test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, 
     setCell(row1, 1, " ", WIDE_SPACER | DEFAULT_BG);
     setCell(row1, 2, "!", DEFAULT_BG);
 
-    // Row 2: 70-char contiguous printable ASCII run -> splits at 64 chars.
+    // Row 2: DIM + UNDERLINE -> fillText at alpha=0.6, decorate stroke at alpha=1.
     const row2 = makeEmptyRow();
-    for (let c = 0; c < 70; c++) setCell(row2, c, "a", DEFAULT_BG);
+    setCell(row2, 0, "x", DEFAULT_BG | DIM | UNDERLINE);
 
-    // Row 3: DIM + UNDERLINE -> fillText at alpha=0.6, decorate stroke at alpha=1.
+    // Row 3: Segmented backgrounds: cols 0..2 color A, col 3 default bg, cols 4..5 color A, cols 6..7 color B.
     const row3 = makeEmptyRow();
-    setCell(row3, 0, "x", DEFAULT_BG | DIM | UNDERLINE);
-
-    // Row 4: Segmented backgrounds: cols 0..2 color A, col 3 default bg, cols 4..5 color A, cols 6..7 color B.
-    const row4 = makeEmptyRow();
-    for (const c of [0, 1, 2]) setCell(row4, c, " ", 0, 0x112233);
-    for (const c of [4, 5]) setCell(row4, c, " ", 0, 0x112233);
-    for (const c of [6, 7]) setCell(row4, c, " ", 0, 0x445566);
+    for (const c of [0, 1, 2]) setCell(row3, c, " ", 0, 0x112233);
+    for (const c of [4, 5]) setCell(row3, c, " ", 0, 0x112233);
+    for (const c of [6, 7]) setCell(row3, c, " ", 0, 0x445566);
 
     const allRows = new Uint32Array(rows * cols * CELL_WORDS);
-    [row0, row1, row2, row3, row4].forEach((r, i) => allRows.set(r, i * cols * CELL_WORDS));
+    [row0, row1, row2, row3].forEach((r, i) => allRows.set(r, i * cols * CELL_WORDS));
 
     const makeMeta = (dirty: number[]): DrawMeta => ({
       cols,
@@ -572,9 +570,9 @@ test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, 
       links: [],
     });
 
-    view.paint(makeMeta([0, 1, 2, 3, 4]), allRows);
+    view.paint(makeMeta([0, 1, 2, 3]), allRows);
 
-    // Row 0 (HIDDEN): no fillText on y=12, blank view.text, and only row 3 emitted a stroke.
+    // Row 0 (HIDDEN): no fillText on y=12, blank view.text, and only row 2 emitted a stroke.
     expect(fillTextCalls.filter((t) => t.y === 12)).toEqual([]);
     expect(view.text[0]).toBe("");
 
@@ -589,36 +587,18 @@ test("PaneView.paintRow handles HIDDEN, WIDE/WIDE_SPACER, >64-char ASCII split, 
       { x: 0, y: 16, w: 16, h: 16, fill: "#334455" },
     ]);
 
-    // Row 2 (>64-char ASCII run): split into 64 + 6.
-    expect(fillTextCalls.filter((t) => t.y === 2 * 16 + 12).map((t) => [t.text.length, t.x])).toEqual([
-      [64, 0],
-      [6, 64 * 8],
-    ]);
-
-    // Row 3 (DIM + UNDERLINE): text painted at alpha 0.6, stroke runs after resetting alpha to 1.
-    expect(fillTextCalls.filter((t) => t.y === 3 * 16 + 12)).toEqual([
-      { text: "x", x: 0, y: 3 * 16 + 12, alpha: 0.6 },
+    // Row 2 (DIM + UNDERLINE): text painted at alpha 0.6, stroke runs after resetting alpha to 1.
+    expect(fillTextCalls.filter((t) => t.y === 2 * 16 + 12)).toEqual([
+      { text: "x", x: 0, y: 2 * 16 + 12, alpha: 0.6 },
     ]);
     expect(strokeAlphas).toEqual([1]);
 
-    // Row 4 (segmented backgrounds): row clear + 3 separate non-default rects.
-    expect(fillRectCalls.filter((r) => r.y === 4 * 16)).toEqual([
-      { x: 0, y: 64, w: cols * 8, h: 16, fill: "#1e1e2e" },
-      { x: 0, y: 64, w: 3 * 8, h: 16, fill: "#112233" },
-      { x: 4 * 8, y: 64, w: 2 * 8, h: 16, fill: "#112233" },
-      { x: 6 * 8, y: 64, w: 2 * 8, h: 16, fill: "#445566" },
-    ]);
-
-    // canBatchSpace === false: exact ASCII width, mismatched space width -> splits across spaces while batching words.
-    spaceWidthDelta = -0.5;
-    view.metrics = { family: "narrow-space-mono", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 };
-    const rowSpace = makeEmptyRow();
-    "ab cd".split("").forEach((ch, idx) => setCell(rowSpace, idx, ch, DEFAULT_BG));
-    fillTextCalls.length = 0;
-    view.paint(makeMeta([0]), rowSpace);
-    expect(fillTextCalls.map((t) => [t.text, t.x])).toEqual([
-      ["ab", 0],
-      ["cd", 3 * 8],
+    // Row 3 (segmented backgrounds): row clear + 3 separate non-default rects.
+    expect(fillRectCalls.filter((r) => r.y === 3 * 16)).toEqual([
+      { x: 0, y: 48, w: cols * 8, h: 16, fill: "#1e1e2e" },
+      { x: 0, y: 48, w: 3 * 8, h: 16, fill: "#112233" },
+      { x: 4 * 8, y: 48, w: 2 * 8, h: 16, fill: "#112233" },
+      { x: 6 * 8, y: 48, w: 2 * 8, h: 16, fill: "#445566" },
     ]);
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
