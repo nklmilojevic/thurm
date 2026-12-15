@@ -563,6 +563,17 @@ final class FontShaper: MacOSMainActor {
         "zero", "tnum", "lnum", "onum", "pnum",
     ]
 
+    /// Font families whose OpenType ASCII substitutions are verified to be covered by
+    /// `triggersLigatureContext`, `asciiSafeEnabledFeatures`, and the startup probes below.
+    /// Other user-selected faces (such as Fira Code, which applies contextual `calt` rules like
+    /// `plus.lc` in `a+b`) remain on CoreText for both row and run shaping.
+    nonisolated private static let verifiedASCIIFastPathFamilies: Set<String> = [
+        "jetbrains mono",
+        "menlo",
+        "sf mono",
+        ".sf ns mono",
+    ]
+
     nonisolated private static func areLigaturesDisabled(_ list: [String]) -> Bool {
         var values: [String: Int] = [:]
         for entry in featureSettings(list) {
@@ -618,6 +629,11 @@ final class FontShaper: MacOSMainActor {
 
         for style in 0..<styleFonts.count {
             let baseFont = styleFonts[style]
+            let familyName = (CTFontCopyFamilyName(baseFont) as String).lowercased()
+            guard FontShaper.verifiedASCIIFastPathFamilies.contains(familyName) else {
+                styleASCIIFastPathEnabled[style] = false
+                continue
+            }
             let expectedFid = styleFontIds[style]
             let attr = NSAttributedString(string: spacedString, attributes: [fontAttributeKey: baseFont])
             let line = CTLineCreateWithAttributedString(attr as CFAttributedString)
@@ -707,7 +723,7 @@ final class FontShaper: MacOSMainActor {
             if !probeMatchesIsolated("fi fl ff fb fh fk fj ft") {
                 styleHasFLigatures[style] = true
             }
-            if !probeMatchesIsolated("st ct Th Qu ae oe im mi il li rn wm mw av va To We 'a' \"a\" Hello world [TODO]") {
+            if !probeMatchesIsolated("st ct Th Qu ae oe im mi il li rn wm mw av va To We 'a' \"a\" a+b A+B a-b a*b Hello world [TODO]") {
                 styleASCIIFastPathEnabled[style] = false
             }
             if ligaturesDisabled,
@@ -769,7 +785,7 @@ final class FontShaper: MacOSMainActor {
         let cols = cells.count
         scratchKey.removeAll(keepingCapacity: true)
         if scratchKey.capacity < cols { scratchKey.reserveCapacity(cols) }
-        var anyText = !clusters.isEmpty
+        var drawableCount = 0
         for c in 0..<cols {
             let cell = cells[c]
             if cell.flags & CellFlag.wideSpacer != 0 {
@@ -777,12 +793,12 @@ final class FontShaper: MacOSMainActor {
                 continue
             }
             let scalar = FontShaper.shapedScalar(cell)
-            if scalar != 32 { anyText = true }
+            if scalar != 32 { drawableCount += 1 }
             let style = UInt32(cell.flags & 3)
             let wide: UInt32 = (cell.flags & CellFlag.wide) != 0 ? (1 << 23) : 0
             scratchKey.append(scalar | (style << 21) | wide)
         }
-        if !anyText { return [] }
+        if drawableCount == 0 && clusters.isEmpty { return [] }
 
         let hash = ShapeKey.contentHash(cells: scratchKey, clusters: clusters)
         if let cached = rowCache.lookup(hash: hash, cells: scratchKey, clusters: clusters) {
@@ -790,9 +806,9 @@ final class FontShaper: MacOSMainActor {
         }
 
         var out: [ShapedGlyph] = []
-        if clusters.isEmpty, tryShapeASCIIRow(cells, into: &out) {
+        if clusters.isEmpty, tryShapeASCIIRow(cells, expectedGlyphCount: drawableCount, into: &out) {
             let keyCopy = Array(scratchKey)
-            let bytes = keyCopy.count * 4 + out.count * MemoryLayout<ShapedGlyph>.stride + 96
+            let bytes = keyCopy.capacity * 4 + out.capacity * MemoryLayout<ShapedGlyph>.stride + 96
             rowCache.store(hash: hash, key: ShapeKey(cells: keyCopy, clusters: clusters), glyphs: out, bytes: bytes)
             return out
         }
@@ -859,8 +875,8 @@ final class FontShaper: MacOSMainActor {
         }
 
         let keyCopy = Array(scratchKey)
-        let bytes = keyCopy.count * 4 + clusters.count * 32
-            + out.count * MemoryLayout<ShapedGlyph>.stride + 96
+        let bytes = keyCopy.capacity * 4 + clusters.count * 32
+            + out.capacity * MemoryLayout<ShapedGlyph>.stride + 96
         rowCache.store(hash: hash, key: ShapeKey(cells: keyCopy, clusters: clusters), glyphs: out, bytes: bytes)
         return out
     }
@@ -897,10 +913,12 @@ final class FontShaper: MacOSMainActor {
         return false
     }
 
-    private func tryShapeASCIIRow(_ cells: UnsafeBufferPointer<thurm_cell>, into out: inout [ShapedGlyph]) -> Bool {
+    private func tryShapeASCIIRow(_ cells: UnsafeBufferPointer<thurm_cell>,
+                                  expectedGlyphCount: Int,
+                                  into out: inout [ShapedGlyph]) -> Bool {
         if asciiFastPathDisabledByFeatures || bypassASCIIFastPathForTesting { return false }
         let cols = cells.count
-        out.reserveCapacity(cols)
+        out.reserveCapacity(expectedGlyphCount)
         var activeStyle = -1
         var prevPrev: UInt32 = 0
         var prev: UInt32 = 0

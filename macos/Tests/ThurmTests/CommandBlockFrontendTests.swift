@@ -630,8 +630,9 @@ final class CommandBlockFrontendTests: XCTestCase {
     }
 
     func testRefreshCommandBlocksCacheKeySkipsUnchangedFramesAndRefetchesOnInvalidation() {
-        let paneA = PaneKey.local(11)
-        let paneB = PaneKey.local(12)
+        let testHost: HostId = "test-unconnected-blocks-host"
+        let paneA = PaneKey(testHost, 11)
+        let paneB = PaneKey(testHost, 12)
         let baseKey = CommandBlockRefreshKey(
             paneKey: paneA,
             snapshotValid: true,
@@ -660,6 +661,7 @@ final class CommandBlockFrontendTests: XCTestCase {
             defer: false
         )
         let tv = TerminalView(pane: paneA)
+        tv.setOffline(nil)
         tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
         tv.assumeVisibleForTesting = true
         window.contentView = tv
@@ -847,10 +849,19 @@ final class CommandBlockFrontendTests: XCTestCase {
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 2)
 
-        // Once the sticky block finishes, subsequent elapsed time no longer triggers 1 Hz refreshes.
+        // Completion advances blocks_generation before the 1.0s throttle expires: must fetch
+        // immediately on a sub-second tick and transition to `.finished`, with no timer polls after.
         phase = .finished
-        durationMs = 4_000
-        now = 102.0
+        durationMs = 3_700
+        now = 101.7
+        applySnapshot(
+            to: tv,
+            displayOffset: 2,
+            lines: ["prompt$ long-build", "done"],
+            cols: 40,
+            generation: 8,
+            blocksGeneration: 5
+        )
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 3)
         XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .finished)
@@ -858,6 +869,294 @@ final class CommandBlockFrontendTests: XCTestCase {
         now = 110.0
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 3)
+    }
+
+    func testHiddenRunningStickyHeaderDoesNotPollAtOneHertz() {
+        let prevMode = SessionManager.shared.config.commandBlocksStickyHeader
+        defer { SessionManager.shared.config.commandBlocksStickyHeader = prevMode }
+
+        let pane = PaneKey("test-unconnected-hidden-header", 14)
+        let tv = TerminalView(pane: pane)
+        tv.setOffline(nil)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ watch", "tick"], cols: 40, generation: 1, blocksGeneration: 4)
+
+        var now: CFTimeInterval = 200.0
+        var fetches = 0
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksFetcherForTesting = { _ in
+            fetches += 1
+            return [
+                self.makeBlock(
+                    id: 21,
+                    phase: .running,
+                    command: "watch",
+                    exitCode: nil,
+                    durationMs: 2_500,
+                    totalOutputLines: 4,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ]
+        }
+
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+
+        // Hide the sticky header through config `.off` and verify elapsed time without a key
+        // change no longer triggers 1 Hz polling.
+        SessionManager.shared.config.commandBlocksStickyHeader = .off
+        tv.updateStickyCommandHeader()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, true)
+
+        now = 205.0
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+    }
+
+    func testPinOutputSamplesFreshDurationForRunningBlockWithoutBlocksGenerationBump() throws {
+        let prevMode = SessionManager.shared.config.commandBlocksStickyHeader
+        SessionManager.shared.config.commandBlocksStickyHeader = .off
+        defer { SessionManager.shared.config.commandBlocksStickyHeader = prevMode }
+
+        let pane = PaneKey("test-unconnected-pin-running", 15)
+        let tv = TerminalView(pane: pane)
+        tv.setOffline(nil)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 0, lines: ["prompt$ cargo bench", "10%"], cols: 40, generation: 1, blocksGeneration: 7)
+
+        var currentDurationMs: UInt64 = 120
+        var blockFetches = 0
+        tv.commandBlocksFetcherForTesting = { _ in
+            blockFetches += 1
+            return [
+                self.makeBlock(
+                    id: 31,
+                    phase: .running,
+                    command: "cargo bench",
+                    exitCode: nil,
+                    durationMs: currentDurationMs,
+                    totalOutputLines: 1,
+                    viewportPromptRow: 0,
+                    viewportEndRow: 1
+                ),
+            ]
+        }
+
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(blockFetches, 1)
+        XCTAssertEqual(tv.commandBlocks.first?.durationMs, 120)
+
+        // Same-line output advances time without advancing blocksGeneration; cached block stays stale.
+        currentDurationMs = 8_400
+        applySnapshot(to: tv, displayOffset: 0, lines: ["prompt$ cargo bench", "90%"], cols: 40, generation: 2, blocksGeneration: 7)
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(blockFetches, 1)
+        XCTAssertEqual(tv.commandBlocks.first?.durationMs, 120)
+
+        // Pinning the running block samples fresh metadata by ID for durationMs.
+        let router = CommandBlockActionRouter()
+        var pinnedModels: [PinnedOutputCardModel] = []
+        router.fetchOutputText = { _, _, _ in "90%" }
+        router.pinCard = { model, _ in
+            pinnedModels.append(model)
+            return true
+        }
+        let cachedRunning = try XCTUnwrap(tv.commandBlocks.first)
+        XCTAssertTrue(router.pinOutput(pane: pane, block: cachedRunning, in: tv))
+        XCTAssertEqual(blockFetches, 2)
+        XCTAssertEqual(pinnedModels.last?.durationMs, 8_400)
+
+        // Pinning a finished block preserves existing behavior without refetching blocks.
+        let finished = makeBlock(
+            id: 32,
+            phase: .finished,
+            command: "echo ok",
+            exitCode: 0,
+            durationMs: 420,
+            totalOutputLines: 1,
+            viewportPromptRow: 2,
+            viewportEndRow: 3
+        )
+        XCTAssertTrue(router.pinOutput(pane: pane, block: finished, in: tv))
+        XCTAssertEqual(blockFetches, 2)
+        XCTAssertEqual(pinnedModels.last?.durationMs, 420)
+    }
+
+    func testQuietRunningStickyHeaderSchedulesAndCancelsOneShotWakeWithoutNewFrames() throws {
+        let prevBlink = SessionManager.shared.config.cursorBlink
+        let prevMode = SessionManager.shared.config.commandBlocksStickyHeader
+        SessionManager.shared.config.cursorBlink = false
+        SessionManager.shared.config.commandBlocksStickyHeader = .scrollback
+        defer {
+            SessionManager.shared.config.cursorBlink = prevBlink
+            SessionManager.shared.config.commandBlocksStickyHeader = prevMode
+        }
+
+        let pane = PaneKey("test-unconnected-quiet-wake", 16)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let tv = TerminalView(pane: pane)
+        tv.setOffline(nil)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        tv.assumeVisibleForTesting = true
+        window.contentView = tv
+        defer {
+            tv.detach()
+            tv.assumeVisibleForTesting = false
+            window.contentView = nil
+            window.orderOut(nil)
+        }
+
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ sleep 60", "waiting..."], cols: 40, generation: 1, blocksGeneration: 3)
+        tv.needsRender = false
+        tv.updateLinkState()
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        var now: CFTimeInterval = 300.0
+        var phase: CommandBlockPhase = .running
+        var durationMs: UInt64 = 1_000
+        var fetches = 0
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksFetcherForTesting = { _ in
+            fetches += 1
+            return [
+                self.makeBlock(
+                    id: 41,
+                    phase: phase,
+                    command: "sleep 60",
+                    exitCode: phase == .running ? nil : 0,
+                    durationMs: durationMs,
+                    totalOutputLines: 4,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ]
+        }
+
+        // Initial fetch displays the running header and schedules a one-shot wake while link stays paused.
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        // Advance time with NO new terminal frames (`needsRender == false`) and fire the wake timer.
+        now = 301.0
+        durationMs = 2_000
+        XCTAssertFalse(tv.needsRender)
+        tv.handleWakeTimerFired()
+        XCTAssertEqual(fetches, 2)
+        let updated = try XCTUnwrap(tv.stickyCommandHeader?.currentBlock)
+        XCTAssertEqual(updated.durationMs, 2_000)
+        XCTAssertEqual(StickyCommandHeaderView.statusBadgeText(for: updated), "running · 2.0s")
+        XCTAssertNotNil(tv.linkWakeAtForTesting, "running header must re-arm its next 1s wake")
+
+        // Hiding cancels the wake timer; unhiding (once its repaint settles) re-arms it.
+        tv.isHidden = true
+        tv.visibilityChanged()
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        tv.isHidden = false
+        tv.visibilityChanged()
+        tv.needsRender = false
+        tv.updateLinkState()
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        // Transitioning to finished cancels the wake timer.
+        now = 302.0
+        phase = .finished
+        durationMs = 3_000
+        tv.handleWakeTimerFired()
+        XCTAssertEqual(fetches, 3)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .finished)
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        // Detaching cancels any active running-header wake timer.
+        phase = .running
+        durationMs = 4_000
+        now = 303.0
+        tv.refreshCommandBlocks(force: true)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+        tv.detach()
+        XCTAssertNil(tv.linkWakeAtForTesting)
+    }
+
+    func testDeferredBlockRefreshDuringSynchronizedUpdatePreservesCachedBlocksAndKey() throws {
+        let pane = PaneKey("test-unconnected-sync-defer", 17)
+        let tv = TerminalView(pane: pane)
+        tv.setOffline(nil)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ make", "building"], cols: 40, generation: 1, blocksGeneration: 4)
+
+        var now: CFTimeInterval = 400.0
+        var deferred = true
+        var phase: CommandBlockPhase = .running
+        var durationMs: UInt64 = 2_000
+        var calls = 0
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksResultFetcherForTesting = { _ in
+            calls += 1
+            if deferred { return .deferred }
+            return .blocks([
+                self.makeBlock(
+                    id: 51,
+                    phase: phase,
+                    command: "make",
+                    exitCode: phase == .running ? nil : 0,
+                    durationMs: durationMs,
+                    totalOutputLines: 6,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ])
+        }
+
+        // Initial refresh while in_sync() must defer without caching an empty key.
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(tv.commandBlocks.isEmpty)
+        XCTAssertNil(tv.lastCommandBlocksFetchKey)
+
+        // Sync ends: refresh fetches and caches the running block.
+        deferred = false
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .running)
+        let cachedKey = try XCTUnwrap(tv.lastCommandBlocksFetchKey)
+
+        // Synchronized update starts and holds an OSC finish marker; timer deadline arrives
+        // before DECRST ends the sync block. Existing blocks & key must stay intact.
+        deferred = true
+        phase = .finished
+        durationMs = 3_000
+        now = 401.0
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(tv.lastCommandBlocksFetchKey, cachedKey)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .running)
+        XCTAssertEqual(tv.commandBlocks.first?.phase, .running)
+
+        // Forced refresh during sync must also defer without replacing published blocks.
+        tv.refreshCommandBlocks(force: true)
+        XCTAssertEqual(calls, 4)
+        XCTAssertEqual(tv.lastCommandBlocksFetchKey, cachedKey)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .running)
+
+        // Sync ends and grid publishes the new blocksGeneration: refresh updates to `.finished`.
+        deferred = false
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ make", "done"], cols: 40, generation: 2, blocksGeneration: 5)
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(calls, 5)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.phase, .finished)
+        XCTAssertEqual(tv.commandBlocks.first?.phase, .finished)
     }
 
     func testStickyHeaderModesScrollbackAlwaysAndOff() {

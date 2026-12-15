@@ -1169,6 +1169,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             ("out-of-order + dup seq", [
                 AgentItem(seq: 11, timestampMs: 2_500, kind: .user(text: "Duplicate ignored")),
                 AgentItem(seq: 13, timestampMs: 2_700, kind: .assistant(text: "Cleared plan")),
+                AgentItem(seq: 12, timestampMs: 2_550, kind: .toolCall(callId: "c4-old", name: "TodoWrite", summary: "", detail: #"{"todos":[{"content":"Stale","status":"pending"}]}"#, isDiff: false)),
                 AgentItem(seq: 12, timestampMs: 2_600, kind: .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)),
             ]),
             // Exceeds maxItems (14) -> triggers front trim + full rebuild fallback, then next delta resumes incremental.
@@ -1209,6 +1210,18 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                     initialRebuildGen + 1,
                     "trim ceiling fallback must increment displayItemsRebuildGeneration by 1"
                 )
+            }
+            if stepIdx == 4 {
+                XCTAssertEqual(stream.items.map(\.seq), Array(1...13))
+                let item11 = try XCTUnwrap(stream.items.first(where: { $0.seq == 11 }))
+                XCTAssertEqual(item11.kind, .user(text: "Continue"))
+                let item12 = try XCTUnwrap(stream.items.first(where: { $0.seq == 12 }))
+                XCTAssertEqual(
+                    item12.kind,
+                    .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)
+                )
+                let item13 = try XCTUnwrap(stream.items.first(where: { $0.seq == 13 }))
+                XCTAssertEqual(item13.kind, .assistant(text: "Cleared plan"))
             }
             assertParity(context: label)
             XCTAssertEqual(
@@ -1290,8 +1303,14 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertGreaterThan(objectWillChangeCount, changesBeforePrepend, "prepend snapshot must emit objectWillChange")
         assertParity(context: "prepend snapshot")
 
-        // delta.reset: true with unchanged metadata must emit objectWillChange and rebuild cleanly.
-        let changesBeforeReset = objectWillChangeCount
+        // delta.reset: true with unchanged metadata must emit objectWillChange before replacing
+        // `items` and rebuild cleanly.
+        let preResetSeqs = stream.items.map(\.seq)
+        var resetObservedSeqs: [[UInt64]] = []
+        let resetObserver = stream.objectWillChange.sink { _ in
+            resetObservedSeqs.append(stream.items.map(\.seq))
+        }
+        defer { resetObserver.cancel() }
         stream.applyDelta(AgentStreamDelta(
             pane: 1,
             supported: true,
@@ -1305,7 +1324,13 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             hasMore: true,
             totalItems: 18
         ))
-        XCTAssertGreaterThan(objectWillChangeCount, changesBeforeReset, "delta.reset must emit objectWillChange")
+        XCTAssertFalse(resetObservedSeqs.isEmpty, "delta.reset must emit objectWillChange")
+        XCTAssertEqual(
+            resetObservedSeqs.first,
+            preResetSeqs,
+            "first objectWillChange on delta.reset must fire before replacing items"
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
         assertParity(context: "delta reset")
     }
 
@@ -1477,7 +1502,8 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let revBefore = stream.displayItemsRevision
             let genBefore = stream.displayItemsRebuildGeneration
 
-            // Delta 1 mutates before settledPrefixCount; deltas 2..70 push delta 1 off the 64-entry log.
+            // Delta 1 mutates before settledPrefixCount; 63 more thinking deltas fill the
+            // 64-entry ring buffer without overflowing, and the 65th mutation evicts delta 1.
             stream.applyDelta(AgentStreamDelta(
                 pane: 11,
                 supported: true,
@@ -1490,7 +1516,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 hasMore: false,
                 totalItems: 4
             ))
-            for idx in 0..<70 {
+            for idx in 0..<63 {
                 let seq = UInt64(5 + idx)
                 stream.applyDelta(AgentStreamDelta(
                     pane: 11,
@@ -1505,6 +1531,26 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                     totalItems: seq
                 ))
             }
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore)
+            XCTAssertEqual(
+                stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore),
+                1,
+                "at exactly 64 mutations, the original revision must still resolve to index 1"
+            )
+            // 65th mutation overflows the 64-entry ring buffer without triggering a full rebuild.
+            stream.applyDelta(AgentStreamDelta(
+                pane: 11,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-overflow",
+                reset: false,
+                items: [
+                    AgentItem(seq: 68, timestampMs: 1_468, kind: .thinking(text: "step 63")),
+                ],
+                hasMore: false,
+                totalItems: 68
+            ))
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, genBefore)
             XCTAssertNil(stream.earliestMutatedDisplayIndex(after: revBefore, rebuildGeneration: genBefore))
             let afterOverflow = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
             XCTAssertEqual(cache.fullRecomputeCount, 2)
@@ -1572,7 +1618,6 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let cache = AgentTurnSummaryCache()
             weak var weakStream: PaneAgentStream?
             var savedDisplayItems: [AgentChatDisplayItem] = []
-            var savedRev: UInt64 = 0
 
             do {
                 let ephemeral = PaneAgentStream()
@@ -1596,7 +1641,6 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 let fromStream = cache.summaries(for: ephemeral, gitRoot: "/repo", cwd: "/repo")
                 XCTAssertEqual(fromStream["a-3"]?.editedFiles, ["ephemeral.swift"])
                 savedDisplayItems = ephemeral.displayItems
-                savedRev = ephemeral.displayItemsRevision
             }
 
             XCTAssertNil(weakStream, "ephemeral PaneAgentStream must deallocate before displayItems call")
@@ -1604,7 +1648,6 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             let fullBefore = cache.fullRecomputeCount
             let fromArray = cache.summaries(
                 for: savedDisplayItems,
-                revision: savedRev,
                 gitRoot: "/repo",
                 cwd: "/repo"
             )
@@ -1618,7 +1661,123 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         }
     }
 
-    func testSyntaxHighlighterCoalescesLargePlainAndCommentBlocksLosslessly() {
+    func testSteadyStatePerformanceAtDefaultHistoryCeilingSeparateFromAppendOnly() {
+        func makeTurnItems(startSeq: UInt64, count: Int) -> [AgentItem] {
+            var out: [AgentItem] = []
+            out.reserveCapacity(count)
+            for idx in 0..<count {
+                let seq = startSeq + UInt64(idx)
+                let ts = 1_000 + seq * 10
+                switch idx % 4 {
+                case 0:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .user(text: "Prompt \(seq)")))
+                case 1:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolCall(callId: "c\(seq)", name: "Edit", summary: "/repo/f\(seq % 20).swift", detail: nil, isDiff: true)))
+                case 2:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolResult(callId: "c\(seq - 1)", name: "Edit", output: "ok", isError: false, truncated: false)))
+                default:
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .assistant(text: "Response \(seq)")))
+                }
+            }
+            return out
+        }
+
+        // 1. Append-only below the default 1,500-item ceiling (incremental path).
+        let appendOnlyStream = PaneAgentStream()
+        let appendOnlyCache = AgentTurnSummaryCache()
+        let seedBelowCeiling = makeTurnItems(startSeq: 1, count: 1_200)
+        appendOnlyStream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 20,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-append-only",
+                items: seedBelowCeiling,
+                hasMore: false,
+                totalItems: 1_200
+            ),
+            prepend: false
+        )
+        _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
+        let appendRebuildBefore = appendOnlyStream.displayItemsRebuildGeneration
+        let appendFullBefore = appendOnlyCache.fullRecomputeCount
+        let tAppend0 = CFAbsoluteTimeGetCurrent()
+        for step in 0..<40 {
+            let seq = UInt64(1_201 + step)
+            let item = makeTurnItems(startSeq: seq, count: 1)[0]
+            appendOnlyStream.applyDelta(AgentStreamDelta(
+                pane: 20,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-append-only",
+                reset: false,
+                items: [item],
+                hasMore: false,
+                totalItems: seq
+            ))
+            _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
+        }
+        let appendOnlyMs = (CFAbsoluteTimeGetCurrent() - tAppend0) * 1_000.0
+        XCTAssertEqual(appendOnlyStream.displayItemsRebuildGeneration, appendRebuildBefore)
+        XCTAssertEqual(appendOnlyCache.fullRecomputeCount, appendFullBefore)
+
+        // 2. Steady-state appends at the default 1,500-item ceiling (trim branch).
+        let ceilingStream = PaneAgentStream()
+        XCTAssertFalse(ceilingStream.retainHistoryCeilingDuringBackfill)
+        let ceilingCache = AgentTurnSummaryCache()
+        let seedAtCeiling = makeTurnItems(startSeq: 1, count: 1_500)
+        ceilingStream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 21,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-ceiling",
+                items: seedAtCeiling,
+                hasMore: false,
+                totalItems: 1_500
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(ceilingStream.items.count, 1_500)
+        _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
+        let ceilingRebuildBefore = ceilingStream.displayItemsRebuildGeneration
+        let ceilingFullBefore = ceilingCache.fullRecomputeCount
+        let tCeiling0 = CFAbsoluteTimeGetCurrent()
+        for step in 0..<40 {
+            let seq = UInt64(1_501 + step)
+            let item = makeTurnItems(startSeq: seq, count: 1)[0]
+            ceilingStream.applyDelta(AgentStreamDelta(
+                pane: 21,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-ceiling",
+                reset: false,
+                items: [item],
+                hasMore: false,
+                totalItems: seq
+            ))
+            _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
+        }
+        let ceilingTrimMs = (CFAbsoluteTimeGetCurrent() - tCeiling0) * 1_000.0
+        XCTAssertEqual(ceilingStream.items.count, 1_500)
+        XCTAssertTrue(ceilingStream.hasMore)
+        XCTAssertEqual(ceilingStream.displayItemsRebuildGeneration, ceilingRebuildBefore + 40)
+        XCTAssertEqual(ceilingCache.fullRecomputeCount, ceilingFullBefore + 40)
+        XCTAssertEqual(
+            ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo"),
+            AgentChatDisplayItem.turnSummaries(in: ceilingStream.displayItems, gitRoot: "/repo", cwd: "/repo")
+        )
+        // Report both regimes separately in test output for visibility.
+        print(
+            String(
+                format: "AgentChatPerf: append_only_40=%.2fms ceiling_trim_1500_40=%.2fms",
+                appendOnlyMs,
+                ceilingTrimMs
+            )
+        )
+    }
+
+    func testSyntaxHighlighterCoalescesLargePlainAndCommentBlocksLosslessly() throws {
         let proseLine = "here are plain documentation words and identifiers like foo_bar across lines.\n"
         let largeMarkdown = String(repeating: proseLine, count: 550)
         XCTAssertLessThanOrEqual(largeMarkdown.utf8.count, SyntaxHighlighter.maxBlockBytes)
@@ -1634,8 +1793,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertEqual(swiftTokens.map(\.text).joined(), commentBody)
         let commentTokens = swiftTokens.filter { $0.kind == .comment }
         XCTAssertEqual(commentTokens.count, 1, "800-line block comment must coalesce into a single .comment token")
-        XCTAssertTrue(commentTokens[0].text.hasPrefix("/*\n"))
-        XCTAssertTrue(commentTokens[0].text.hasSuffix("*/"))
+        let commentToken = try XCTUnwrap(commentTokens.first)
+        XCTAssertTrue(commentToken.text.hasPrefix("/*\n"))
+        XCTAssertTrue(commentToken.text.hasSuffix("*/"))
         XCTAssertTrue(swiftTokens.contains(where: { $0.kind == .keyword && $0.text == "let" }))
     }
 }

@@ -586,10 +586,12 @@ typedef struct {
     uint16_t scroll_hint_left;
     uint16_t scroll_hint_right;
     int16_t scroll_hint_delta;
-    /* Monotonically incremented whenever command block state or terminal-driven
-     * block layout shifts change. Callers caching viewport-relative block rows
-     * (`thurm_pane_blocks_json`) must also key on `display_offset` and
-     * `THURM_MODE_ALT_SCREEN`. */
+    /* Monotonic within a cached grid; reset cached keys when the grid or
+     * connection is replaced. Changes to command block state are published
+     * outside synchronized updates. Running duration_ms is computed on read
+     * and does not advance this counter. For viewport-relative block rows
+     * (thurm_pane_blocks_json), also key on display_offset and
+     * THURM_MODE_ALT_SCREEN. */
     uint64_t blocks_generation;
 } thurm_grid_info;
 
@@ -732,6 +734,14 @@ char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const c
  * Returns NULL if `client` is NULL, `pane` has no local terminal state, or the pane is on
  * the alternate screen. Free with `thurm_string_free()`. */
 char *thurm_pane_blocks_json(thurm_client *client, thurm_pane_id pane);
+
+/* Like `thurm_pane_blocks_json`, except it distinguishes an active synchronized
+ * update (DEC mode 2026 or resize hold) from an unavailable/empty pane:
+ *   1: fetched; `*out_json` receives a NUL-terminated JSON array (free with `thurm_string_free()`)
+ *   0: unavailable, evicted, alt-screen, or invalid arguments; `*out_json` is NULL
+ *  -1: deferred because the terminal is inside a synchronized update; `*out_json` is NULL
+ *      and callers should preserve their existing cached blocks and fetch key. */
+int32_t thurm_pane_blocks_json_sync(thurm_client *client, thurm_pane_id pane, char **out_json);
 
 /* Toggle scrollback fold state for `block_id` on `pane`. Returns 1 if now folded, 0 if now
  * unfolded, or -1 if `client`/`pane`/`block_id` is invalid, on alternate screen, or the block

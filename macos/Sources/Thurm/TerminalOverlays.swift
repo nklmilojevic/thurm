@@ -555,8 +555,11 @@ extension TerminalView {
             hoveredBlockId = nil
             lastCommandBlocksFetchKey = nil
             lastRunningStickyRefreshTime = 0
+            runningStickyDeferredUntil = 0
             if hadState || stickyCommandHeader?.isHidden == false {
                 updateStickyCommandHeader()
+            } else {
+                updateLinkState()
             }
             return
         }
@@ -576,13 +579,30 @@ extension TerminalView {
         if !didFetch,
            stickyCommandHeader?.isHidden == false,
            stickyCommandHeader?.currentBlock?.phase == .running,
-           now - lastRunningStickyRefreshTime >= 1.0 {
+           now - lastRunningStickyRefreshTime >= 1.0,
+           now >= runningStickyDeferredUntil {
             didFetch = true
         }
         if didFetch {
-            commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
-            lastCommandBlocksFetchKey = nextKey
-            lastRunningStickyRefreshTime = now
+            let fetchResult: Core.CommandBlocksFetchResult
+            if let resultFetcher = commandBlocksResultFetcherForTesting {
+                fetchResult = resultFetcher(pane)
+            } else if let fetcher = commandBlocksFetcherForTesting {
+                fetchResult = .blocks(fetcher(pane))
+            } else {
+                fetchResult = Core.shared.commandBlocksResult(pane)
+            }
+            switch fetchResult {
+            case .blocks(let blocks):
+                commandBlocks = blocks
+                lastCommandBlocksFetchKey = nextKey
+                lastRunningStickyRefreshTime = now
+                runningStickyDeferredUntil = 0
+            case .deferred:
+                runningStickyDeferredUntil = now + 0.05
+                didFetch = false
+                updateLinkState()
+            }
         }
         if isInCopyMode {
             hoveredBlockId = nil
@@ -611,6 +631,7 @@ extension TerminalView {
             if wasVisible {
                 layoutOverlays()
             }
+            updateLinkState()
             return
         }
 
@@ -651,6 +672,7 @@ extension TerminalView {
         header.update(block: stickyBlock, chrome: SessionManager.shared.config.chrome)
         header.isHidden = false
         layoutOverlays()
+        updateLinkState()
     }
 
     func updateCopyModeOverlay() {

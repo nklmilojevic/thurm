@@ -458,28 +458,21 @@ final class AgentTurnSummaryCache {
 
     func summaries(
         for displayItems: [AgentChatDisplayItem],
-        revision: UInt64? = nil,
         gitRoot: String?,
         cwd: String?
     ) -> [String: AgentTurnSummary] {
         if cacheSource == .displayItems, lastGitRoot == gitRoot, lastCwd == cwd {
-            if let revision, let lastRevision {
-                if revision == lastRevision {
-                    return cachedSummaries
+            let sameStorage = lastDisplayItems.withUnsafeBufferPointer { prev in
+                displayItems.withUnsafeBufferPointer { curr in
+                    prev.count == curr.count && prev.baseAddress == curr.baseAddress
                 }
-            } else if revision == nil, lastRevision == nil {
-                let sameStorage = lastDisplayItems.withUnsafeBufferPointer { prev in
-                    displayItems.withUnsafeBufferPointer { curr in
-                        prev.count == curr.count && prev.baseAddress == curr.baseAddress
-                    }
-                }
-                if sameStorage {
-                    return cachedSummaries
-                }
-                if lastDisplayItems == displayItems {
-                    lastDisplayItems = displayItems
-                    return cachedSummaries
-                }
+            }
+            if sameStorage {
+                return cachedSummaries
+            }
+            if lastDisplayItems == displayItems {
+                lastDisplayItems = displayItems
+                return cachedSummaries
             }
         }
         let computed = AgentChatDisplayItem.turnSummaries(
@@ -489,8 +482,8 @@ final class AgentTurnSummaryCache {
         )
         cacheSource = .displayItems
         lastStream = nil
-        lastDisplayItems = revision == nil ? displayItems : []
-        lastRevision = revision
+        lastDisplayItems = displayItems
+        lastRevision = nil
         lastRebuildGeneration = 0
         settledPrefixCount = 0
         settledFoldState = AgentChatDisplayItem.TurnSummaryFoldState()

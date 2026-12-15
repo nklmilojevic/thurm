@@ -5552,17 +5552,27 @@ unsafe fn grid_lock_inner(
     };
     let slot = c.shared.grids.lock().entry(pane).or_default().clone();
     let mut guard = slot.lock_arc();
-    if let Some(local) = c.shared.local_entry(pane) {
+    enum BlocksSourceState {
+        Live(u64, u64),
+        Held,
+        Missing,
+    }
+
+    let (had_snap, blocks_source) = if let Some(local) = c.shared.local_entry(pane) {
         let local_id = local.id;
-        let (snap, blocks_gen) = {
+        let (snap, blocks_source) = {
             let mut guard = local.pane.lock();
             match guard.as_mut() {
                 Some(l) => {
                     let snap = l.term.snapshot(pane, &mut l.view);
-                    let blocks_gen = (!l.term.in_sync()).then(|| l.term.blocks_generation());
-                    (snap, blocks_gen)
+                    let blocks_source = if l.term.in_sync() {
+                        BlocksSourceState::Held
+                    } else {
+                        BlocksSourceState::Live(local_id, l.term.blocks_generation())
+                    };
+                    (snap, blocks_source)
                 }
-                None => (None, None),
+                None => (None, BlocksSourceState::Missing),
             }
         };
         let had_snap = snap.is_some();
@@ -5584,7 +5594,13 @@ unsafe fn grid_lock_inner(
             guard.apply(snap.frame);
             guard.apply_scroll_hint(snap.scroll_hint, had_unconsumed);
         }
-        if let Some(term_blocks_gen) = blocks_gen {
+        (had_snap, blocks_source)
+    } else {
+        (false, BlocksSourceState::Missing)
+    };
+
+    match blocks_source {
+        BlocksSourceState::Live(local_id, term_blocks_gen) => {
             let source = (local_id, term_blocks_gen);
             let blocks_changed = match guard.last_blocks_source {
                 None => {
@@ -5608,6 +5624,15 @@ unsafe fn grid_lock_inner(
                 guard.info.generation = guard.info.generation.saturating_add(1);
             }
         }
+        BlocksSourceState::Missing => {
+            if guard.last_blocks_source.take().is_some() {
+                guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
+                if !had_snap && guard.has_frame {
+                    guard.info.generation = guard.info.generation.saturating_add(1);
+                }
+            }
+        }
+        BlocksSourceState::Held => {}
     }
     if !guard.has_frame {
         return false;
@@ -6195,6 +6220,44 @@ pub unsafe extern "C" fn thurm_pane_blocks_json(
     };
     let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
     into_c(serde_json::Value::Array(arr).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
+    client: *mut thurm_client,
+    pane: u64,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return 0;
+    }
+    unsafe { *out_json = std::ptr::null_mut() };
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return 0;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return 0;
+    };
+    let blocks = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return 0;
+        };
+        if l.term.in_sync() {
+            return -1;
+        }
+        if l.term.is_alt_screen() {
+            return 0;
+        }
+        l.term.command_blocks()
+    };
+    let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+    let ptr = into_c(serde_json::Value::Array(arr).to_string());
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { *out_json = ptr };
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -14292,19 +14355,86 @@ command_glob = "sudo *"
         assert_eq!(after_d.shift, 0);
 
         // 2. Block mutations inside synchronized update (DECSET ?2026h) must NOT advance
-        // blocks_generation or generation until DECRST ?2026l ends the sync block.
-        advance(b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07echo sync\r\n\x1b]133;C\x07line\r\n\x1b]133;D;0\x07");
-        let during_sync = lock_since(after_d.generation);
-        assert_eq!(during_sync.blocks_generation, after_d.blocks_generation);
-        assert_eq!(during_sync.generation, after_d.generation);
+        // blocks_generation or generation, and thurm_pane_blocks_json_sync must defer (-1),
+        // until DECRST ?2026l ends the sync block. Guard against a >150ms OS preemption expiring
+        // SYNC_TIMEOUT between advance and lock by retrying if in_sync() expired before inspection.
+        let mut baseline = after_d;
+        let mut verified_sync_hold = false;
+        for _ in 0..5 {
+            advance(
+                b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07echo sync\r\n\x1b]133;C\x07line\r\n\x1b]133;D;0\x07",
+            );
+            let during_sync = lock_since(baseline.generation);
+            let mut sync_json: *mut c_char = std::ptr::null_mut();
+            let sync_status = unsafe { thurm_pane_blocks_json_sync(client, 1, &mut sync_json) };
+            let still_in_sync = {
+                let local = c.shared.local_entry(1).unwrap();
+                let guard = local.pane.lock();
+                guard.as_ref().is_some_and(|l| l.term.in_sync())
+            };
+            if still_in_sync {
+                assert_eq!(during_sync.blocks_generation, baseline.blocks_generation);
+                assert_eq!(during_sync.generation, baseline.generation);
+                assert_eq!(sync_status, -1);
+                assert!(sync_json.is_null());
+                verified_sync_hold = true;
+                break;
+            }
+            if !sync_json.is_null() {
+                unsafe { thurm_string_free(sync_json) };
+            }
+            advance(b"\x1b[?2026l");
+            baseline = lock_since(during_sync.generation);
+        }
+        assert!(verified_sync_hold, "failed to observe unexpired in_sync() window");
 
         advance(b"\x1b[?2026l");
-        let after_sync = lock_since(during_sync.generation);
-        assert!(after_sync.blocks_generation > after_d.blocks_generation);
-        assert!(after_sync.generation > after_d.generation);
+        let after_sync = lock_since(baseline.generation);
+        assert!(after_sync.blocks_generation > baseline.blocks_generation);
+        assert!(after_sync.generation > baseline.generation);
+        let mut after_sync_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { thurm_pane_blocks_json_sync(client, 1, &mut after_sync_json) },
+            1
+        );
+        assert!(!after_sync_json.is_null());
+        unsafe { thurm_string_free(after_sync_json) };
 
-        // 3. Replacing LocalEntry with a fresh Terminal (whose internal blocks_generation starts
-        // at 0) must keep info.blocks_generation strictly monotonic.
+        // 3. Evicting a pane with cached blocks must invalidate blocks_generation and generation
+        // once without dirtying rows, while returning NULL / 0 for block JSON before any
+        // replacement attaches.
+        unsafe { thurm_evict_pane(client, 1) };
+        let after_evict = lock_since(after_sync.generation);
+        assert_eq!(after_evict.blocks_generation, after_sync.blocks_generation + 1);
+        assert_eq!(after_evict.generation, after_sync.generation + 1);
+        assert_eq!(after_evict.dirty_rows, 0);
+        assert_eq!(after_evict.shift, 0);
+        assert!(unsafe { thurm_pane_blocks_json(client, 1) }.is_null());
+        let mut evict_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { thurm_pane_blocks_json_sync(client, 1, &mut evict_json) },
+            0
+        );
+        assert!(evict_json.is_null());
+
+        // Subsequent locks while still evicted must not keep bumping counters.
+        let still_evicted = lock_since(after_evict.generation);
+        assert_eq!(still_evicted.blocks_generation, after_evict.blocks_generation);
+        assert_eq!(still_evicted.generation, after_evict.generation);
+
+        // 4. Reattaching a fresh LocalEntry with pre-existing blocks bumps blocks_generation
+        // monotonically, and replacing a live LocalEntry with a plain Terminal also bumps it.
+        let mut preloaded = Terminal::new(size, EngineConfig::default());
+        preloaded.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07file\r\n\x1b]133;D;0\x07");
+        let entry_reattach = LocalEntry::new(LocalPane {
+            term: preloaded,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry_reattach);
+        let after_reattach = lock_since(still_evicted.generation);
+        assert!(after_reattach.blocks_generation > still_evicted.blocks_generation);
+
         let entry2 = LocalEntry::new(LocalPane {
             term: Terminal::new(size, EngineConfig::default()),
             view: ClientView::new(),
@@ -14312,12 +14442,119 @@ command_glob = "sudo *"
         });
         c.shared.locals.lock().insert(1, entry2);
         advance(b"reconnected plain prompt");
-        let after_replace = lock_since(after_sync.generation);
+        let after_replace = lock_since(after_reattach.generation);
         assert!(
-            after_replace.blocks_generation > after_sync.blocks_generation,
+            after_replace.blocks_generation > after_reattach.blocks_generation,
             "expected strictly monotonic blocks_generation after LocalEntry replacement: {} vs {}",
             after_replace.blocks_generation,
-            after_sync.blocks_generation
+            after_reattach.blocks_generation
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_blocks_generation_tracks_inline_tail_and_finished_wrap_extents() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-inline-wrap", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let c = unsafe { client_ref(client) }.unwrap();
+
+        let size = PaneSize {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let advance = |bytes: &[u8]| {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(bytes);
+        };
+        let lock_info = || -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let ok = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(ok);
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+        let blocks_json = || -> serde_json::Value {
+            let ptr = unsafe { thurm_pane_blocks_json(client, 1) };
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+
+        // 1. Inline OSC 133;C on the prompt row, move to col 0 of the next row, lock.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07\r\n");
+        let before_inline = lock_info();
+        let b0 = blocks_json();
+        assert_eq!(b0[0]["total_output_lines"].as_u64(), Some(0));
+
+        // Save cursor, move up to previous row past inline output col, write text, restore cursor.
+        advance(b"\x1b7\x1b[1A\x1b[6Gtail\x1b8");
+        let after_inline = lock_info();
+        let b1 = blocks_json();
+        assert_eq!(b1[0]["total_output_lines"].as_u64(), Some(1));
+        assert!(
+            after_inline.blocks_generation > before_inline.blocks_generation,
+            "inline tail write behind restored cursor must bump blocks_generation"
+        );
+
+        // 2. Finish the block, then emit background output that wraps the finished block's
+        // last row inside the viewport without scrolling or an OSC lifecycle change.
+        advance(b"1234567890\x1b]133;D;0\x07");
+        let before_wrap = lock_info();
+        let b2 = blocks_json();
+        let end_before = b2[0]["viewport_end_row"].as_i64().unwrap();
+
+        advance(b"ABCDEFGHIJKLMNOP");
+        let after_wrap = lock_info();
+        let b3 = blocks_json();
+        let end_after = b3[0]["viewport_end_row"].as_i64().unwrap();
+        assert!(
+            end_after > end_before,
+            "expected finished block viewport_end_row to extend across wrap: {end_before} -> {end_after}"
+        );
+        assert!(
+            after_wrap.blocks_generation > before_wrap.blocks_generation,
+            "wrapped finished block extent must bump blocks_generation"
         );
 
         unsafe { thurm_disconnect(client) };
