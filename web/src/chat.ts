@@ -1387,9 +1387,24 @@ export type CachedMediaEntry = {
   bytes: number;
 };
 
+export type MediaEvictionEvent = {
+  pane: number;
+  id: string;
+  evictedByPane: number;
+};
+
+export type MediaEvictionListener = (event: MediaEvictionEvent) => void;
+
+type StoredMediaEntry = {
+  pane: number;
+  id: string;
+  entry: CachedMediaEntry;
+};
+
 export class MediaBlobCache {
-  private entries = new Map<string, CachedMediaEntry>();
+  private entries = new Map<string, StoredMediaEntry>();
   private inflight = new Map<string, { promise: Promise<CachedMediaEntry>; abort: AbortController }>();
+  private evictionListeners = new Set<MediaEvictionListener>();
   private totalBytes = 0;
 
   constructor(
@@ -1398,12 +1413,19 @@ export class MediaBlobCache {
     private maxBytes = 64 * 1024 * 1024,
   ) {}
 
+  onEvict(listener: MediaEvictionListener): () => void {
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
+  }
+
   private key(pane: number, id: string): string {
     return `${pane}:${id}`;
   }
 
   peek(pane: number, id: string): CachedMediaEntry | undefined {
-    return this.entries.get(this.key(pane, id));
+    return this.entries.get(this.key(pane, id))?.entry;
   }
 
   get(pane: number, id: string): CachedMediaEntry | undefined {
@@ -1413,7 +1435,7 @@ export class MediaBlobCache {
     // Refresh LRU order.
     this.entries.delete(k);
     this.entries.set(k, hit);
-    return hit;
+    return hit.entry;
   }
 
   get size(): number {
@@ -1480,7 +1502,7 @@ export class MediaBlobCache {
           throw new Error("aborted");
         }
         const entry: CachedMediaEntry = { url, mime, bytes: offset };
-        this.insert(k, entry);
+        this.insert(pane, id, k, entry);
         return entry;
       } finally {
         const cur = this.inflight.get(k);
@@ -1492,22 +1514,32 @@ export class MediaBlobCache {
     return promise;
   }
 
-  private insert(k: string, entry: CachedMediaEntry) {
+  private insert(pane: number, id: string, k: string, entry: CachedMediaEntry) {
     const prev = this.entries.get(k);
     if (prev) {
-      this.totalBytes -= prev.bytes;
+      this.totalBytes -= prev.entry.bytes;
       this.entries.delete(k);
-      this.ops.revokeObjectURL(prev.url);
+      this.ops.revokeObjectURL(prev.entry.url);
     }
-    this.entries.set(k, entry);
+    this.entries.set(k, { pane, id, entry });
     this.totalBytes += entry.bytes;
     while (this.entries.size > this.maxEntries || this.totalBytes > this.maxBytes) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined || oldestKey === k) break;
       const oldest = this.entries.get(oldestKey)!;
       this.entries.delete(oldestKey);
-      this.totalBytes -= oldest.bytes;
-      this.ops.revokeObjectURL(oldest.url);
+      this.totalBytes -= oldest.entry.bytes;
+      this.ops.revokeObjectURL(oldest.entry.url);
+      if (this.evictionListeners.size > 0) {
+        const event: MediaEvictionEvent = {
+          pane: oldest.pane,
+          id: oldest.id,
+          evictedByPane: pane,
+        };
+        for (const listener of [...this.evictionListeners]) {
+          listener(event);
+        }
+      }
     }
   }
 
@@ -1519,11 +1551,11 @@ export class MediaBlobCache {
         this.inflight.delete(k);
       }
     }
-    for (const [k, entry] of this.entries) {
+    for (const [k, stored] of this.entries) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
-        this.totalBytes -= entry.bytes;
-        this.ops.revokeObjectURL(entry.url);
+        this.totalBytes -= stored.entry.bytes;
+        this.ops.revokeObjectURL(stored.entry.url);
       }
     }
   }
@@ -1531,10 +1563,22 @@ export class MediaBlobCache {
   revokeAll() {
     for (const pending of this.inflight.values()) pending.abort.abort();
     this.inflight.clear();
-    for (const entry of this.entries.values()) this.ops.revokeObjectURL(entry.url);
+    for (const stored of this.entries.values()) this.ops.revokeObjectURL(stored.entry.url);
     this.entries.clear();
     this.totalBytes = 0;
   }
+}
+
+function itemMediaIds(item: AgentItem): string[] {
+  const raw = item.attachments;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const ids: string[] = [];
+  for (const r of raw) {
+    const clean = sanitizeMediaRef(r);
+    if (!clean) continue;
+    ids.push("Inline" in clean ? clean.Inline.id : clean.Path.id);
+  }
+  return ids;
 }
 
 // MARK: - Pane Chat Stream State
@@ -1549,8 +1593,33 @@ export class PaneChatStream {
   loadingOlder = false;
   error: string | null = null;
   private itemIndex = new Map<number, number>();
+  private mediaRefCounts = new Map<string, number>();
 
   constructor(readonly pane: number) {}
+
+  hasMediaId(id: string): boolean {
+    return (this.mediaRefCounts.get(id) ?? 0) > 0;
+  }
+
+  private addItemMedia(item: AgentItem) {
+    for (const id of itemMediaIds(item)) {
+      this.mediaRefCounts.set(id, (this.mediaRefCounts.get(id) ?? 0) + 1);
+    }
+  }
+
+  private removeItemMedia(item: AgentItem): boolean {
+    let droppedAny = false;
+    for (const id of itemMediaIds(item)) {
+      const next = (this.mediaRefCounts.get(id) ?? 0) - 1;
+      if (next <= 0) {
+        this.mediaRefCounts.delete(id);
+        droppedAny = true;
+      } else {
+        this.mediaRefCounts.set(id, next);
+      }
+    }
+    return droppedAny;
+  }
 
   reset() {
     this.supported = null;
@@ -1562,45 +1631,57 @@ export class PaneChatStream {
     this.loadingOlder = false;
     this.error = null;
     this.itemIndex.clear();
+    this.mediaRefCounts.clear();
   }
 
-  applySnapshot(snap: AgentStreamSnapshot, prepend = false) {
+  applySnapshot(snap: AgentStreamSnapshot, prepend = false): boolean {
     this.supported = snap.supported;
     this.agentKind = snap.agent_kind ?? null;
     this.sessionId = snap.session_id ?? null;
     this.hasMore = snap.has_more;
     this.totalItems = snap.total_items;
     this.error = null;
+    let droppedMedia = false;
     if (!prepend) {
+      droppedMedia = this.mediaRefCounts.size > 0;
       this.items = [];
       this.itemIndex.clear();
+      this.mediaRefCounts.clear();
     }
-    this.mergeItems(snap.items, prepend);
+    if (this.mergeItems(snap.items, prepend).droppedMedia) droppedMedia = true;
+    return droppedMedia;
   }
 
-  applyDelta(delta: AgentStreamDelta) {
+  applyDelta(delta: AgentStreamDelta): boolean {
     this.supported = delta.supported;
     this.agentKind = delta.agent_kind ?? null;
     this.sessionId = delta.session_id ?? null;
     this.hasMore = delta.has_more;
     this.totalItems = delta.total_items;
     this.error = null;
+    let droppedMedia = false;
     if (delta.reset) {
+      droppedMedia = this.mediaRefCounts.size > 0;
       this.items = [];
       this.itemIndex.clear();
+      this.mediaRefCounts.clear();
     }
-    const trimmedFront = this.mergeItems(delta.items, false);
+    const { trimmedFront, droppedMedia: mergedDropped } = this.mergeItems(delta.items, false);
     if (trimmedFront) this.hasMore = true;
+    return droppedMedia || mergedDropped;
   }
 
-  private mergeItems(incoming: AgentItem[], prepend = false): boolean {
-    if (incoming.length === 0) return false;
+  private mergeItems(incoming: AgentItem[], prepend = false): { trimmedFront: boolean; droppedMedia: boolean } {
+    if (incoming.length === 0) return { trimmedFront: false, droppedMedia: false };
     let needsSort = prepend;
+    let droppedMedia = false;
     let lastSeq = this.items.length > 0 ? this.items[this.items.length - 1].seq : Number.NEGATIVE_INFINITY;
     for (const item of incoming) {
       const idx = this.itemIndex.get(item.seq);
       if (idx !== undefined) {
+        if (this.removeItemMedia(this.items[idx])) droppedMedia = true;
         this.items[idx] = item;
+        this.addItemMedia(item);
       } else {
         if (!needsSort && item.seq > lastSeq) {
           lastSeq = item.seq;
@@ -1609,28 +1690,36 @@ export class PaneChatStream {
         }
         this.itemIndex.set(item.seq, this.items.length);
         this.items.push(item);
+        this.addItemMedia(item);
       }
     }
     if (!needsSort && this.items.length <= MAX_CHAT_ITEMS) {
-      return false;
+      return { trimmedFront: false, droppedMedia };
     }
     if (needsSort) {
       this.items.sort((a, b) => a.seq - b.seq);
     }
     let trimmedFront = false;
     if (this.items.length > MAX_CHAT_ITEMS) {
+      let evictedItems: AgentItem[];
       if (prepend) {
+        evictedItems = this.items.slice(MAX_CHAT_ITEMS);
         this.items = this.items.slice(0, MAX_CHAT_ITEMS);
       } else {
-        this.items = this.items.slice(this.items.length - MAX_CHAT_ITEMS);
+        const cut = this.items.length - MAX_CHAT_ITEMS;
+        evictedItems = this.items.slice(0, cut);
+        this.items = this.items.slice(cut);
         trimmedFront = true;
+      }
+      for (const evicted of evictedItems) {
+        if (this.removeItemMedia(evicted)) droppedMedia = true;
       }
     }
     this.itemIndex.clear();
     for (let i = 0; i < this.items.length; i++) {
       this.itemIndex.set(this.items[i].seq, i);
     }
-    return trimmedFront;
+    return { trimmedFront, droppedMedia };
   }
 }
 
@@ -2029,9 +2118,9 @@ export class ChatPaneController {
   private disposed = false;
   private mediaErrors = new Map<string, string>();
   private mediaLoading = new Set<string>();
-  private mediaLoaded = new Set<string>();
   private mediaPendingPaint = new Set<string>();
   private mediaEvicted = new Set<string>();
+  private unsubscribeMediaEvict: () => void;
   private lightbox = new MediaLightbox();
   private acMatches: PathSearchItem[] = [];
   private acIndex = 0;
@@ -2042,6 +2131,20 @@ export class ChatPaneController {
 
   constructor(private opts: ChatPaneOptions) {
     this.stream = new PaneChatStream(opts.pane);
+    this.unsubscribeMediaEvict = opts.mediaCache.onEvict((ev) => {
+      if (this.disposed || ev.pane !== this.opts.pane) return;
+      if (ev.evictedByPane === this.opts.pane) {
+        if (!this.mediaLoading.has(ev.id) && this.stream.hasMediaId(ev.id)) {
+          this.mediaPendingPaint.delete(ev.id);
+          this.mediaEvicted.add(ev.id);
+        }
+      } else if (this.mediaPendingPaint.has(ev.id)) {
+        this.mediaPendingPaint.delete(ev.id);
+        if (this.stream.hasMediaId(ev.id)) {
+          this.mediaEvicted.add(ev.id);
+        }
+      }
+    });
 
     this.root = document.createElement("div");
     this.root.className = "chat-pane";
@@ -2251,7 +2354,7 @@ export class ChatPaneController {
       if (this.disposed) return;
       const snap = unwrapAgentStreamResponse(resp);
       if (snap && snap.pane === this.opts.pane) {
-        this.stream.applySnapshot(snap);
+        if (this.stream.applySnapshot(snap)) this.pruneMediaTracking();
         this.flushRender();
       }
     } catch (err) {
@@ -2277,7 +2380,7 @@ export class ChatPaneController {
       if (this.disposed) return;
       const snap = unwrapAgentStreamResponse(resp);
       if (snap && snap.pane === this.opts.pane) {
-        this.stream.applySnapshot(snap, true);
+        if (this.stream.applySnapshot(snap, true)) this.pruneMediaTracking();
       }
     } catch {
       // Keep existing items.
@@ -2293,8 +2396,20 @@ export class ChatPaneController {
 
   applyDelta(delta: AgentStreamDelta) {
     if (delta.pane !== this.opts.pane) return;
-    this.stream.applyDelta(delta);
+    if (this.stream.applyDelta(delta)) this.pruneMediaTracking();
     this.scheduleRender();
+  }
+
+  private pruneMediaTracking() {
+    for (const id of this.mediaEvicted) {
+      if (!this.stream.hasMediaId(id)) this.mediaEvicted.delete(id);
+    }
+    for (const id of this.mediaPendingPaint) {
+      if (!this.stream.hasMediaId(id)) this.mediaPendingPaint.delete(id);
+    }
+    for (const id of this.mediaErrors.keys()) {
+      if (!this.stream.hasMediaId(id)) this.mediaErrors.delete(id);
+    }
   }
 
   dispose(sendUnsubscribe: boolean) {
@@ -2307,10 +2422,10 @@ export class ChatPaneController {
     }
     clearTimeout(this.acTimer);
     this.lightbox.dispose();
+    this.unsubscribeMediaEvict();
     this.opts.mediaCache.revokePane(this.opts.pane);
     this.mediaErrors.clear();
     this.mediaLoading.clear();
-    this.mediaLoaded.clear();
     this.mediaPendingPaint.clear();
     this.mediaEvicted.clear();
     if (sendUnsubscribe) {
@@ -3295,7 +3410,6 @@ export class ChatPaneController {
 
       if (cached) {
         if (id) {
-          this.mediaLoaded.add(id);
           this.mediaPendingPaint.delete(id);
           this.mediaEvicted.delete(id);
         }
@@ -3377,7 +3491,6 @@ export class ChatPaneController {
 
   private ensureMediaLoaded(id: string) {
     if (this.opts.mediaCache.get(this.opts.pane, id)) {
-      this.mediaLoaded.add(id);
       this.mediaEvicted.delete(id);
       return;
     }
@@ -3395,13 +3508,17 @@ export class ChatPaneController {
       .then(() => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
-        this.mediaLoaded.add(id);
-        this.mediaPendingPaint.add(id);
-        this.mediaEvicted.delete(id);
-        for (const loadedId of this.mediaLoaded) {
-          if (!this.mediaLoading.has(loadedId) && !this.opts.mediaCache.peek(this.opts.pane, loadedId)) {
-            this.mediaEvicted.add(loadedId);
-          }
+        if (!this.stream.hasMediaId(id)) {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.delete(id);
+          return;
+        }
+        if (this.opts.mediaCache.peek(this.opts.pane, id)) {
+          this.mediaPendingPaint.add(id);
+          this.mediaEvicted.delete(id);
+        } else {
+          this.mediaPendingPaint.delete(id);
+          this.mediaEvicted.add(id);
         }
         this.scheduleRender();
       })
@@ -3410,8 +3527,10 @@ export class ChatPaneController {
         this.mediaLoading.delete(id);
         this.mediaPendingPaint.delete(id);
         this.mediaEvicted.delete(id);
-        this.mediaErrors.set(id, err instanceof Error ? err.message : String(err));
-        this.scheduleRender();
+        if (this.stream.hasMediaId(id)) {
+          this.mediaErrors.set(id, err instanceof Error ? err.message : String(err));
+          this.scheduleRender();
+        }
       });
   }
 }

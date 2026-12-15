@@ -293,6 +293,19 @@ export type DiffHighlightRange = {
   hi: number;
 };
 
+export type DiffLineSelection = {
+  cardKey: string;
+  filePath: string;
+  anchorIndex: number;
+  endIndex: number;
+};
+
+export type DiffReviewRefreshState = {
+  selection: DiffLineSelection | null;
+  reviewTarget: DiffReviewTarget | null;
+  reviewCardKey: string | null;
+};
+
 /** Computes a stable, unique UI key per diff entry (distinguishing same-path delete/add type changes). */
 export function computeDiffCardKeys(files: readonly Pick<GitDiffFile, "path" | "status">[]): string[] {
   const seen = new Map<string, number>();
@@ -305,20 +318,101 @@ export function computeDiffCardKeys(files: readonly Pick<GitDiffFile, "path" | "
 }
 
 /**
+ * Reconciles active review card key and line selection on a same-scope refresh.
+ * If a card key disappears because its status changed (e.g. `untracked` -> `added`),
+ * remaps it only when that path uniquely identifies one card in both old and new diffs.
+ * File targets survive patch changes; line/hunk targets and selection indices require
+ * an identical patch.
+ */
+export function reconcileDiffReviewOnRefresh(
+  prevFiles: readonly GitDiffFile[] | null,
+  nextFiles: readonly GitDiffFile[],
+  state: DiffReviewRefreshState,
+): DiffReviewRefreshState {
+  const nextCardKeys = computeDiffCardKeys(nextFiles);
+  const presentCardKeys = new Set(nextCardKeys);
+
+  let { selection, reviewTarget, reviewCardKey } = state;
+
+  let prevCardKeys: string[] | null = null;
+  const remapUniqueCard = (
+    oldCardKey: string,
+  ): { oldFile: GitDiffFile; newFile: GitDiffFile; newCardKey: string } | null => {
+    if (!prevFiles || prevFiles.length === 0) return null;
+    if (prevCardKeys === null) prevCardKeys = computeDiffCardKeys(prevFiles);
+    const oldIdx = prevCardKeys.indexOf(oldCardKey);
+    if (oldIdx < 0) return null;
+    const oldFile = prevFiles[oldIdx];
+    let prevPathCount = 0;
+    for (const f of prevFiles) {
+      if (f.path === oldFile.path && ++prevPathCount > 1) return null;
+    }
+    let nextIdx = -1;
+    for (let i = 0; i < nextFiles.length; i++) {
+      if (nextFiles[i].path === oldFile.path) {
+        if (nextIdx >= 0) return null;
+        nextIdx = i;
+      }
+    }
+    if (nextIdx < 0) return null;
+    return { oldFile, newFile: nextFiles[nextIdx], newCardKey: nextCardKeys[nextIdx] };
+  };
+
+  if (reviewCardKey !== null && !presentCardKeys.has(reviewCardKey)) {
+    const match = reviewTarget !== null ? remapUniqueCard(reviewCardKey) : null;
+    const samePatch = match !== null && match.oldFile.patch === match.newFile.patch;
+    if (match && reviewTarget && (reviewTarget.kind === "file" || samePatch)) {
+      const prevReviewKey = reviewCardKey;
+      reviewCardKey = match.newCardKey;
+      if (selection && selection.cardKey === prevReviewKey) {
+        selection = samePatch ? { ...selection, cardKey: match.newCardKey } : null;
+      }
+    } else {
+      if (selection && selection.cardKey === reviewCardKey) {
+        selection = null;
+      }
+      reviewTarget = null;
+      reviewCardKey = null;
+    }
+  }
+
+  if (selection !== null && !presentCardKeys.has(selection.cardKey)) {
+    const match = remapUniqueCard(selection.cardKey);
+    if (match && match.oldFile.patch === match.newFile.patch) {
+      selection = { ...selection, cardKey: match.newCardKey };
+    } else {
+      selection = null;
+    }
+  }
+
+  return { selection, reviewTarget, reviewCardKey };
+}
+
+/**
  * Recomputes automatic expansion for `files` and applies still-valid manual expand/collapse overrides.
  * Clears overrides when `resetOverrides` is true (pane, scope, or repository change).
+ * When `resetOverrides` is false, preserves a previously expanded `activeReviewPath` if still
+ * present and not explicitly collapsed, without recording it as a manual override.
  */
 export function reconcileDiffExpandedFiles(
   files: readonly GitDiffFile[],
   targetExpanded: Set<string>,
   overrides: DiffExpansionOverrides,
   resetOverrides: boolean,
+  activeReviewPath: string | null = null,
 ): void {
+  const present = new Set(files.map((f) => f.path));
+  const keepReviewPath =
+    !resetOverrides &&
+    activeReviewPath !== null &&
+    targetExpanded.has(activeReviewPath) &&
+    present.has(activeReviewPath) &&
+    !overrides.collapsed.has(activeReviewPath);
+
   if (resetOverrides) {
     overrides.expanded.clear();
     overrides.collapsed.clear();
   } else {
-    const present = new Set(files.map((f) => f.path));
     for (const p of [...overrides.expanded]) {
       if (!present.has(p)) overrides.expanded.delete(p);
     }
@@ -332,6 +426,9 @@ export function reconcileDiffExpandedFiles(
   }
   for (const p of overrides.expanded) {
     targetExpanded.add(p);
+  }
+  if (keepReviewPath) {
+    targetExpanded.add(activeReviewPath);
   }
 }
 

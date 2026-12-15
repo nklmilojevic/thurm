@@ -31,6 +31,7 @@ import {
   isSelectableDiffLine,
   parseDiffPatch,
   reconcileDiffExpandedFiles,
+  reconcileDiffReviewOnRefresh,
   registerDiffCopyButton,
   scopeKey,
   setAllDiffFilesExpanded,
@@ -39,6 +40,7 @@ import {
   type DiffExpansionOverrides,
   type DiffHighlightRange,
   type DiffLine,
+  type DiffLineSelection,
   type DiffReviewTarget,
   type GitCommitInfo,
   type GitDiff,
@@ -425,7 +427,7 @@ let diffCommitsError: string | null = null;
 let diffCommits: GitCommitInfo[] = [];
 let diffCommitsGeneration = 0;
 let diffCommitsPane: number | null = null;
-let diffSelection: { cardKey: string; filePath: string; anchorIndex: number; endIndex: number } | null = null;
+let diffSelection: DiffLineSelection | null = null;
 let diffReviewTarget: DiffReviewTarget | null = null;
 let diffReviewCardKey: string | null = null;
 let diffReviewDraft = "";
@@ -1985,6 +1987,7 @@ async function fetchDiffNow(force = false) {
   try {
     const r = (await conn.request(built.request)) as { GitDiff?: GitDiff };
     if (connEpoch !== epoch || gen !== diffGeneration || pane !== focusedPane) return;
+    const prevDiff = diffData;
     const next = r?.GitDiff ?? null;
     diffLoading = false;
     diffData = next;
@@ -1998,14 +2001,17 @@ async function fetchDiffNow(force = false) {
         diffReviewTarget = null;
         diffReviewCardKey = null;
       } else {
-        const presentCardKeys = new Set(computeDiffCardKeys(next.files));
-        if (diffSelection && !presentCardKeys.has(diffSelection.cardKey)) diffSelection = null;
-        if (diffReviewCardKey && !presentCardKeys.has(diffReviewCardKey)) {
-          diffReviewTarget = null;
-          diffReviewCardKey = null;
-        }
+        const reconciled = reconcileDiffReviewOnRefresh(prevDiff?.files ?? null, next.files, {
+          selection: diffSelection,
+          reviewTarget: diffReviewTarget,
+          reviewCardKey: diffReviewCardKey,
+        });
+        diffSelection = reconciled.selection;
+        diffReviewTarget = reconciled.reviewTarget;
+        diffReviewCardKey = reconciled.reviewCardKey;
       }
-      reconcileDiffExpandedFiles(next.files, diffExpandedFiles, diffManualOverrides, scopeChanged);
+      const activeReviewPath = diffReviewCardKey !== null ? (diffReviewTarget?.path ?? null) : null;
+      reconcileDiffExpandedFiles(next.files, diffExpandedFiles, diffManualOverrides, scopeChanged, activeReviewPath);
     }
     renderDiffPanel();
   } catch (err) {

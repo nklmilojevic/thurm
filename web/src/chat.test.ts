@@ -609,95 +609,101 @@ describe("MediaBlobCache chunk assembly & Blob URL lifecycle", () => {
   });
 
   test("ChatPaneController drops stale URLs after LRU eviction and re-fetches via ReadAgentMedia", async () => {
-    await withDomStub(async () => {
-      let nextBlob = 1;
-      const revoked: string[] = [];
-      const cache = new MediaBlobCache(
-        {
-          createObjectURL: () => `blob:test/${nextBlob++}`,
-          revokeObjectURL: (url) => revoked.push(url),
-        },
-        1,
-        1024 * 1024,
-      );
-
-      const id1 = "d".repeat(64);
-      const id2 = "e".repeat(64);
-      const mediaReads: string[] = [];
-
-      const ctrl = new ChatPaneController({
-        pane: 7,
-        transport: {
-          capabilities: () => ["agent-stream", "agent-media"],
-          request: async (rawReq: unknown) => {
-            const req = rawReq as Record<string, Record<string, unknown>>;
-            if (req.SubscribeAgentV2) {
-              return {
-                AgentStreamV2: {
-                  pane: 7,
-                  supported: true,
-                  agent_kind: "claude",
-                  session_id: "s1",
-                  items: [
-                    {
-                      seq: 1,
-                      kind: { User: { text: "see image" } },
-                      attachments: [{ Inline: { id: id1, mime: "image/png", byte_len: 4, alt: "shot" } }],
-                    },
-                  ],
-                  has_more: false,
-                  total_items: 1,
-                },
-              };
-            }
-            if (req.ReadAgentMedia) {
-              const id = String(req.ReadAgentMedia.id);
-              mediaReads.push(id);
-              return {
-                AgentMediaChunk: { mime: "image/png", data: [137, 80, 78, 71], total_bytes: 4, eof: true },
-              };
-            }
-            return {};
+    await withDomStub(
+      async ({ flushRaf }) => {
+        let nextBlob = 1;
+        const revoked: string[] = [];
+        const cache = new MediaBlobCache(
+          {
+            createObjectURL: () => `blob:test/${nextBlob++}`,
+            revokeObjectURL: (url) => revoked.push(url),
           },
-        },
-        mediaCache: cache,
-        onToggleTerminal: () => {},
-        onFocusPane: () => {},
-      });
+          1,
+          1024 * 1024,
+        );
 
-      await ctrl.subscribe();
-      await new Promise((r) => setTimeout(r, 0));
+        const id1 = "d".repeat(64);
+        const id2 = "e".repeat(64);
+        const mediaReads: string[] = [];
 
-      expect(mediaReads).toEqual([id1]);
-      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/1"]);
+        const ctrl = new ChatPaneController({
+          pane: 7,
+          transport: {
+            capabilities: () => ["agent-stream", "agent-media"],
+            request: async (rawReq: unknown) => {
+              const req = rawReq as Record<string, Record<string, unknown>>;
+              if (req.SubscribeAgentV2) {
+                return {
+                  AgentStreamV2: {
+                    pane: 7,
+                    supported: true,
+                    agent_kind: "claude",
+                    session_id: "s1",
+                    items: [
+                      {
+                        seq: 1,
+                        kind: { User: { text: "see image" } },
+                        attachments: [{ Inline: { id: id1, mime: "image/png", byte_len: 4, alt: "shot" } }],
+                      },
+                    ],
+                    has_more: false,
+                    total_items: 1,
+                  },
+                };
+              }
+              if (req.ReadAgentMedia) {
+                const id = String(req.ReadAgentMedia.id);
+                mediaReads.push(id);
+                return {
+                  AgentMediaChunk: { mime: "image/png", data: [137, 80, 78, 71], total_bytes: 4, eof: true },
+                };
+              }
+              return {};
+            },
+          },
+          mediaCache: cache,
+          onToggleTerminal: () => {},
+          onFocusPane: () => {},
+        });
 
-      // Loading another entry into the maxEntries=1 cache evicts and revokes blob:test/1.
-      await cache.load(9, id2, async () => ({
-        mime: "image/png",
-        data: [137, 80, 78, 71],
-        total_bytes: 4,
-        eof: true,
-      }));
-      expect(revoked).toEqual(["blob:test/1"]);
+        await ctrl.subscribe();
+        await new Promise((r) => setTimeout(r, 0));
+        flushRaf();
 
-      // Re-rendering after eviction must NOT reuse revoked blob:test/1; it must re-fetch id1.
-      ctrl.applyDelta({
-        pane: 7,
-        supported: true,
-        reset: false,
-        items: [{ seq: 2, kind: { Assistant: { text: "done" } } }],
-        has_more: false,
-        total_items: 2,
-      });
-      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual([]);
+        expect(mediaReads).toEqual([id1]);
+        expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/1"]);
 
-      await new Promise((r) => setTimeout(r, 0));
+        // Loading another entry into the maxEntries=1 cache evicts and revokes blob:test/1.
+        await cache.load(9, id2, async () => ({
+          mime: "image/png",
+          data: [137, 80, 78, 71],
+          total_bytes: 4,
+          eof: true,
+        }));
+        expect(revoked).toEqual(["blob:test/1"]);
 
-      expect(mediaReads).toEqual([id1, id1]);
-      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/3"]);
+        // Re-rendering after eviction must NOT reuse revoked blob:test/1; it must re-fetch id1.
+        ctrl.applyDelta({
+          pane: 7,
+          supported: true,
+          reset: false,
+          items: [{ seq: 2, kind: { Assistant: { text: "done" } } }],
+          has_more: false,
+          total_items: 2,
+        });
+        flushRaf();
+        expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual([]);
 
-      ctrl.dispose(false);
-    });
+        await new Promise((r) => setTimeout(r, 0));
+        flushRaf();
+
+        expect(mediaReads).toEqual([id1, id1]);
+        expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/3"]);
+
+        ctrl.dispose(false);
+      },
+      { fakeRaf: true },
+    );
   });
 });
 
@@ -1371,6 +1377,193 @@ describe("chat performance optimizations", () => {
         expect(fetchedIds).toEqual([idA, idB, idA]);
 
         ctrl.dispose(false);
+      },
+      { fakeRaf: true },
+    );
+  });
+
+  test("obsolete media eviction tracking is pruned after transcript reset and trim, and unsubscribed on dispose", async () => {
+    await withDomStub(
+      async ({ flushRaf }) => {
+        let nextBlob = 0;
+        const cache = new MediaBlobCache(
+          {
+            createObjectURL: () => `blob:${++nextBlob}`,
+            revokeObjectURL: () => {},
+          },
+          1,
+          1024,
+        );
+        let unsubscribedCount = 0;
+        const origOnEvict = cache.onEvict.bind(cache);
+        spyOn(cache, "onEvict").mockImplementation((listener) => {
+          const unsub = origOnEvict(listener);
+          return () => {
+            unsubscribedCount++;
+            unsub();
+          };
+        });
+
+        const idA = "1".repeat(64);
+        const idB = "2".repeat(64);
+        const idC = "3".repeat(64);
+        const fetchedIds: string[] = [];
+        const resolvers = new Map<string, Array<() => void>>();
+
+        const resolveNext = async (id: string) => {
+          const queue = resolvers.get(id);
+          const fn = queue?.shift();
+          expect(fn).toBeDefined();
+          fn!();
+          await new Promise((r) => setTimeout(r, 0));
+        };
+
+        const ctrl = new ChatPaneController({
+          pane: 8,
+          transport: {
+            request: async (payload) => {
+              const req = payload as { ReadAgentMedia?: { id: string } };
+              const id = req.ReadAgentMedia?.id ?? "";
+              fetchedIds.push(id);
+              await new Promise<void>((resolve) => {
+                const q = resolvers.get(id) ?? [];
+                q.push(resolve);
+                resolvers.set(id, q);
+              });
+              return {
+                AgentMediaChunk: { mime: "image/png", total_bytes: 4, data: [1, 2, 3, 4], eof: true },
+              };
+            },
+            capabilities: () => ["agent-stream", "agent-media"],
+          },
+          mediaCache: cache,
+          onToggleTerminal: () => {},
+          onFocusPane: () => {},
+        });
+        const root = ctrl.root as unknown as StubEl;
+        const col = findByClass(root, "chat-column")!;
+
+        // 1. Reset pruning: load A then B so B evicts A into Reload before first paint.
+        ctrl.applyDelta({
+          pane: 8,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 2,
+          items: [
+            {
+              seq: 1,
+              kind: { User: { text: "first" } },
+              attachments: [{ Inline: { id: idA, mime: "image/png", byte_len: 4, alt: "img-a" } }],
+            },
+            {
+              seq: 2,
+              kind: { User: { text: "second" } },
+              attachments: [{ Inline: { id: idB, mime: "image/png", byte_len: 4, alt: "img-b" } }],
+            },
+          ],
+        });
+        flushRaf();
+        await resolveNext(idA);
+        await resolveNext(idB);
+        flushRaf();
+        expect(findByClass(col.children[0], "chat-media-reload")?.textContent).toBe("Reload");
+        expect(findByClass(col.children[1], "chat-media-img")?.alt).toBe("img-b");
+
+        // Reset the transcript so neither A nor B is referenced, then evict B from cache via C.
+        ctrl.applyDelta({
+          pane: 8,
+          supported: true,
+          reset: true,
+          has_more: false,
+          total_items: 1,
+          items: [{ seq: 10, kind: { User: { text: "reset" } } }],
+        });
+        flushRaf();
+        expect(ctrl.stream.hasMediaId(idA)).toBe(false);
+        expect(ctrl.stream.hasMediaId(idB)).toBe(false);
+        await cache.load(8, idC, async () => ({
+          mime: "image/png",
+          total_bytes: 4,
+          data: [1, 2, 3, 4],
+          eof: true,
+        }));
+
+        // Re-introducing A and B after reset must fetch both fresh (neither stuck in stale Reload).
+        fetchedIds.length = 0;
+        ctrl.applyDelta({
+          pane: 8,
+          supported: true,
+          reset: false,
+          has_more: false,
+          total_items: 3,
+          items: [
+            {
+              seq: 11,
+              kind: { User: { text: "a again" } },
+              attachments: [{ Inline: { id: idA, mime: "image/png", byte_len: 4, alt: "img-a" } }],
+            },
+            {
+              seq: 12,
+              kind: { User: { text: "b again" } },
+              attachments: [{ Inline: { id: idB, mime: "image/png", byte_len: 4, alt: "img-b" } }],
+            },
+          ],
+        });
+        flushRaf();
+        expect(fetchedIds).toEqual([idA, idB]);
+        expect(countClass(col, "chat-media-reload")).toBe(0);
+
+        // Complete A then B so A is evicted into Reload again before trimming.
+        await resolveNext(idA);
+        await resolveNext(idB);
+        flushRaf();
+        expect(findByClass(col, "chat-media-reload")?.textContent).toBe("Reload");
+
+        // 2. Trim pruning: push MAX_CHAT_ITEMS text items so turns 11 and 12 are trimmed out.
+        const filler: AgentItem[] = [];
+        for (let i = 0; i < MAX_CHAT_ITEMS; i++) {
+          filler.push({ seq: 20 + i, kind: { User: { text: `msg-${i}` } } });
+        }
+        ctrl.applyDelta({
+          pane: 8,
+          supported: true,
+          reset: false,
+          has_more: true,
+          total_items: 20 + MAX_CHAT_ITEMS,
+          items: filler,
+        });
+        flushRaf();
+        expect(ctrl.stream.hasMediaId(idA)).toBe(false);
+        expect(ctrl.stream.hasMediaId(idB)).toBe(false);
+
+        // Appending A again after trim must fetch it fresh instead of showing stale Reload.
+        fetchedIds.length = 0;
+        ctrl.applyDelta({
+          pane: 8,
+          supported: true,
+          reset: false,
+          has_more: true,
+          total_items: 21 + MAX_CHAT_ITEMS,
+          items: [
+            {
+              seq: 20 + MAX_CHAT_ITEMS,
+              kind: { User: { text: "reappear" } },
+              attachments: [{ Inline: { id: idA, mime: "image/png", byte_len: 4, alt: "img-a" } }],
+            },
+          ],
+        });
+        flushRaf();
+        expect(fetchedIds).toEqual([idA]);
+        expect(countClass(col, "chat-media-reload")).toBe(0);
+        await resolveNext(idA);
+        flushRaf();
+        expect(findByClass(col, "chat-media-img")?.alt).toBe("img-a");
+
+        // 3. Dispose unsubscribes from MediaBlobCache eviction notifications.
+        expect(unsubscribedCount).toBe(0);
+        ctrl.dispose(false);
+        expect(unsubscribedCount).toBe(1);
       },
       { fakeRaf: true },
     );
