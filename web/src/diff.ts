@@ -6,6 +6,8 @@ export const MAX_HUNK_SLICE_LINES = 60;
 export const MAX_LINE_RANGE_SNIPPET_LINES = 80;
 export const MAX_SNIPPET_BYTES = 8 * 1024;
 export const MAX_SINGLE_LINE_CHARS = 512;
+export const AUTO_EXPAND_MAX_PATCH_BYTES = 128 * 1024;
+export const AUTO_EXPAND_MAX_CHANGED_LINES = 2_000;
 
 export type GitDiffScope =
   | "working"
@@ -256,6 +258,28 @@ export function diffRefreshKey(
     caps.gitDiff ? "1" : "0",
     caps.gitDiffScopes ? "1" : "0",
   ].join("|");
+}
+
+/** Matches macOS GitDiffInspectorView auto-expand guard (128 KiB patch or >2,000 changed lines). */
+export function shouldSkipAutoExpand(file: Pick<GitDiffFile, "patch" | "added" | "removed">): boolean {
+  const patch = file.patch ?? "";
+  if (patch.length > AUTO_EXPAND_MAX_PATCH_BYTES) return true;
+  if (patch.length * 3 > AUTO_EXPAND_MAX_PATCH_BYTES && utf8Encoder.encode(patch).length > AUTO_EXPAND_MAX_PATCH_BYTES) {
+    return true;
+  }
+  return (file.added ?? 0) + (file.removed ?? 0) > AUTO_EXPAND_MAX_CHANGED_LINES;
+}
+
+export function selectAutoExpandedFiles(files: readonly GitDiffFile[]): Set<string> {
+  const expanded = new Set<string>();
+  const autoCount = files.length <= 5 ? files.length : 2;
+  for (let i = 0; i < autoCount; i++) {
+    const file = files[i];
+    if (!shouldSkipAutoExpand(file)) {
+      expanded.add(file.path);
+    }
+  }
+  return expanded;
 }
 
 export function parseDiffPatch(patch: string): DiffLine[] {

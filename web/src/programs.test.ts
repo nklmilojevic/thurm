@@ -11,6 +11,8 @@ import {
   programBlockedKind,
   tabAgentState,
   tabDotClassName,
+  tabsRenderSignature,
+  workingAgentsRenderSignature,
 } from "./main";
 
 test("leadProgram skips seen records, ranks blocked > error > working > done > idle, and breaks ties by latest", () => {
@@ -195,4 +197,46 @@ test("tabDotClassName and style.css surface blockedKind even when agent status i
   expect(css).toContain(".agent.blocked-auth");
   expect(css).not.toContain(".agent.needs-input.blocked-");
   expect(css.indexOf(".agent.done, .agent.idle")).toBeLessThan(css.indexOf(".agent.blocked-permission"));
+});
+
+test("tabsRenderSignature and workingAgentsRenderSignature ignore non-displayed PaneInfo churn", () => {
+  const tab: Tab = { workspace: "Main", root: { type: "pane", id: 1 }, focused: 1 };
+  const baseInfo: PaneInfo & { idle_ms?: number } = {
+    id: 1,
+    title: "Claude",
+    alive: true,
+    cwd: "/repo",
+    idle_ms: 2000,
+    agent: { status: "Working", name: "Claude", kind: "claude", permission: null },
+  };
+  const tickedInfo: PaneInfo & { idle_ms?: number } = {
+    ...baseInfo,
+    idle_ms: 4000,
+    git: { root: "/repo", branch: "main", added: 10, removed: 2 },
+  };
+
+  const mapA = new Map<number, PaneInfo>([[1, baseInfo]]);
+  const mapB = new Map<number, PaneInfo>([[1, tickedInfo]]);
+  const emptyBusy = new Set<number>();
+  const emptyErr = new Map<number, string>();
+
+  // Non-displayed field updates (idle_ms / git stats) produce identical signatures -> zero DOM rebuilds.
+  expect(tabsRenderSignature([tab], 0, mapA)).toBe(tabsRenderSignature([tab], 0, mapB));
+  expect(workingAgentsRenderSignature(mapA, true, false, emptyBusy, emptyErr)).toBe(
+    workingAgentsRenderSignature(mapB, true, false, emptyBusy, emptyErr),
+  );
+
+  // Displayed field updates (title / status / busy) change the signatures.
+  const titleChanged = new Map<number, PaneInfo>([[1, { ...baseInfo, title: "Codex" }]]);
+  const statusChanged = new Map<number, PaneInfo>([
+    [1, { ...baseInfo, agent: { status: "Done", name: "Claude", kind: "claude", permission: null } }],
+  ]);
+  expect(tabsRenderSignature([tab], 0, mapA)).not.toBe(tabsRenderSignature([tab], 0, titleChanged));
+  expect(tabsRenderSignature([tab], 0, mapA)).not.toBe(tabsRenderSignature([tab], 0, statusChanged));
+  expect(workingAgentsRenderSignature(mapA, true, false, emptyBusy, emptyErr)).not.toBe(
+    workingAgentsRenderSignature(mapA, true, false, new Set([1]), emptyErr),
+  );
+  expect(workingAgentsRenderSignature(mapA, true, false, emptyBusy, emptyErr)).not.toBe(
+    workingAgentsRenderSignature(statusChanged, true, false, emptyBusy, emptyErr),
+  );
 });

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AUTO_EXPAND_MAX_CHANGED_LINES,
+  AUTO_EXPAND_MAX_PATCH_BYTES,
   DIFF_PROMPT_TIMEOUT_MS,
   DiffSubmitGuard,
   MAX_QUEUED_PROMPTS,
@@ -17,7 +19,10 @@ import {
   formatTargetLabel,
   parseDiffPatch,
   sanitizeAgentPrompt,
+  selectAutoExpandedFiles,
+  shouldSkipAutoExpand,
   validateCommitRef,
+  type GitDiffFile,
 } from "./diff";
 
 const SAMPLE_PATCH = [
@@ -535,5 +540,49 @@ describe("PromptQueueManager", () => {
     expect(q3.getState(22).failedPrompt?.item.locationLabel).toBe("first:L1");
     expect(q3.getState(22).failedPrompt?.errorMessage).toBe("Review queue is full");
     expect(q3.getState(22).queued.length).toBe(MAX_QUEUED_PROMPTS);
+  });
+
+  test("auto-expand guard skips files over 128 KiB patch bytes or 2,000 changed lines", () => {
+    const mkFile = (path: string, patch: string, added: number, removed: number): GitDiffFile => ({
+      path,
+      status: "modified",
+      added,
+      removed,
+      patch,
+      binary: false,
+      truncated: false,
+    });
+
+    const small = mkFile("src/a.ts", "x".repeat(1024), 10, 5);
+    const atLimitBytes = mkFile("src/exact-bytes.ts", "a".repeat(AUTO_EXPAND_MAX_PATCH_BYTES), 100, 0);
+    const overBytesAscii = mkFile("src/big-ascii.ts", "a".repeat(AUTO_EXPAND_MAX_PATCH_BYTES + 1), 100, 0);
+    // Multi-byte UTF-8: 44,000 3-byte chars = 132,000 UTF-8 bytes > 131,072 bytes even though .length < 131,072!
+    const overBytesUtf8 = mkFile("src/big-utf8.ts", "€".repeat(44_000), 10, 0);
+    const atLimitLines = mkFile("src/exact-lines.ts", "+x", 1500, 500);
+    const overLines = mkFile("src/big-lines.ts", "+x", 1500, 501);
+
+    expect(shouldSkipAutoExpand(small)).toBe(false);
+    expect(shouldSkipAutoExpand(atLimitBytes)).toBe(false);
+    expect(shouldSkipAutoExpand(overBytesAscii)).toBe(true);
+    expect(shouldSkipAutoExpand(overBytesUtf8)).toBe(true);
+    expect(shouldSkipAutoExpand(atLimitLines)).toBe(false);
+    expect(shouldSkipAutoExpand(overLines)).toBe(true);
+    expect(AUTO_EXPAND_MAX_PATCH_BYTES).toBe(128 * 1024);
+    expect(AUTO_EXPAND_MAX_CHANGED_LINES).toBe(2_000);
+
+    // <= 5 files: expands only those passing the size/line guard.
+    const expandedSmallSet = selectAutoExpandedFiles([small, overBytesAscii, overBytesUtf8, overLines, atLimitLines]);
+    expect([...expandedSmallSet]).toEqual(["src/a.ts", "src/exact-lines.ts"]);
+
+    // > 5 files: considers only first 2 files, still enforcing the guard.
+    const expandedLargeSet = selectAutoExpandedFiles([
+      overLines,
+      small,
+      mkFile("src/c.ts", "+c", 1, 0),
+      mkFile("src/d.ts", "+d", 1, 0),
+      mkFile("src/e.ts", "+e", 1, 0),
+      mkFile("src/f.ts", "+f", 1, 0),
+    ]);
+    expect([...expandedLargeSet]).toEqual(["src/a.ts"]);
   });
 });

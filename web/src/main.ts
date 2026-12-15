@@ -29,6 +29,7 @@ import {
   isSelectableDiffLine,
   parseDiffPatch,
   scopeKey,
+  selectAutoExpandedFiles,
   type DiffLine,
   type DiffReviewTarget,
   type GitCommitInfo,
@@ -319,7 +320,10 @@ let metrics: Metrics;
 let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
-const views = new Map<number, { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean }>();
+const views = new Map<
+  number,
+  { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean; lastBg?: number }
+>();
 const chatPanes = new Set<number>();
 const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
 const mediaBlobCache = new MediaBlobCache();
@@ -418,7 +422,14 @@ let diffReviewDraft = "";
 let diffReviewNotice: string | null = null;
 let diffCopiedPath: string | null = null;
 let diffCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+const diffCopyButtons = new Map<string, HTMLButtonElement>();
+const diffFileCards = new Map<string, { card: HTMLElement; lineRows: Map<number, HTMLElement> }>();
+let diffActiveComposer: { path: string; el: HTMLElement; targetChip: HTMLElement } | null = null;
+let diffHighlightedRange: { path: string; lo: number; hi: number } | null = null;
 const diffParsedCache = new Map<string, { patch: string; lines: DiffLine[] }>();
+let lastTabsSignature: string | null = null;
+let lastWorkingAgentsSignature: string | null = null;
+let lastProgramStatusSignature: string | null = null;
 const diffQueue = new PromptQueueManager(() => {
   if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
 });
@@ -1896,19 +1907,32 @@ async function sendAgentPromptToDaemon(pane: number, text: string): Promise<void
   });
 }
 
+function syncDiffCopyButtons(prevPath: string | null, nextPath: string | null) {
+  if (prevPath !== null && prevPath !== nextPath) {
+    const prevBtn = diffCopyButtons.get(prevPath);
+    if (prevBtn) prevBtn.textContent = "Copy";
+  }
+  if (nextPath !== null) {
+    const nextBtn = diffCopyButtons.get(nextPath);
+    if (nextBtn) nextBtn.textContent = "Copied";
+  }
+}
+
 function copyDiffText(text: string, markPath?: string) {
   if (!navigator.clipboard?.writeText) return;
   void navigator.clipboard
     .writeText(text)
     .then(() => {
       if (!markPath) return;
+      const prev = diffCopiedPath;
       diffCopiedPath = markPath;
+      syncDiffCopyButtons(prev, markPath);
       clearTimeout(diffCopiedTimer);
       diffCopiedTimer = setTimeout(() => {
+        const old = diffCopiedPath;
         diffCopiedPath = null;
-        if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+        syncDiffCopyButtons(old, null);
       }, 1500);
-      if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
     })
     .catch(() => {});
 }
@@ -1960,9 +1984,8 @@ async function fetchDiffNow(force = false) {
       if (diffKnownFilesKey !== scopeId) {
         diffKnownFilesKey = scopeId;
         diffExpandedFiles.clear();
-        const autoCount = next.files.length <= 5 ? next.files.length : 2;
-        for (let i = 0; i < autoCount; i++) {
-          diffExpandedFiles.add(next.files[i].path);
+        for (const path of selectAutoExpandedFiles(next.files)) {
+          diffExpandedFiles.add(path);
         }
         diffSelection = null;
         diffReviewTarget = null;
@@ -2047,6 +2070,131 @@ async function submitDiffReview() {
   renderDiffPanel();
 }
 
+function buildDiffComposer(
+  target: DiffReviewTarget,
+): { el: HTMLElement; targetChip: HTMLElement } {
+  const pane = focusedPane;
+  const paneInfo = pane !== null ? infos.get(pane) : undefined;
+  const qState = pane !== null ? diffQueue.getState(pane) : undefined;
+
+  const composer = document.createElement("div");
+  composer.className = "diff-composer";
+
+  const cHead = document.createElement("div");
+  cHead.className = "diff-composer-head";
+  const targetChip = document.createElement("span");
+  targetChip.className = "diff-composer-target";
+  targetChip.textContent = formatTargetLabel(target);
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "diff-mini-btn";
+  cancelBtn.textContent = "×";
+  cancelBtn.title = "Cancel review comment (Escape)";
+  cancelBtn.onclick = () => {
+    const hadNotice = diffReviewNotice !== null;
+    diffReviewTarget = null;
+    diffSelection = null;
+    diffReviewNotice = null;
+    if (hadNotice) renderDiffPanel();
+    else syncDiffSelectionUi();
+  };
+  cHead.append(targetChip, cancelBtn);
+
+  const ta = document.createElement("textarea");
+  ta.id = "diff-review-input";
+  ta.className = "diff-composer-input";
+  ta.placeholder = "Write review comment… (Enter sends, Shift+Enter newline)";
+  ta.value = diffReviewDraft;
+  ta.disabled = diffSubmitGuard.inFlight;
+  ta.oninput = () => {
+    diffReviewDraft = ta.value;
+  };
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      const hadNotice = diffReviewNotice !== null;
+      diffReviewTarget = null;
+      diffSelection = null;
+      diffReviewNotice = null;
+      if (hadNotice) renderDiffPanel();
+      else syncDiffSelectionUi();
+    } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void submitDiffReview();
+    }
+  });
+
+  const cFoot = document.createElement("div");
+  cFoot.className = "diff-composer-foot";
+  const hasAgent = Boolean(paneInfo?.agent);
+  const busyOrSending = Boolean(
+    qState?.isSending || (qState && qState.queued.length > 0) || isAgentBusyStatus(paneInfo?.agent?.status),
+  );
+  const hint = document.createElement("span");
+  hint.className = "diff-composer-hint";
+  hint.textContent = !hasAgent
+    ? "Start a coding agent in this pane to send review comments."
+    : busyOrSending
+      ? "Agent is busy — review will be queued."
+      : "Shift+Click lines for range · Enter to send";
+
+  const sendBtn = document.createElement("button");
+  sendBtn.type = "button";
+  sendBtn.className = "diff-composer-send";
+  sendBtn.disabled = !hasAgent || diffSubmitGuard.inFlight;
+  sendBtn.textContent = diffSubmitGuard.inFlight
+    ? "Sending…"
+    : busyOrSending
+      ? "Queue Review"
+      : "Send Review";
+  sendBtn.onclick = () => void submitDiffReview();
+
+  cFoot.append(hint, sendBtn);
+  composer.append(cHead, ta, cFoot);
+  return { el: composer, targetChip };
+}
+
+function syncDiffSelectionUi() {
+  if (diffHighlightedRange) {
+    const prevCard = diffFileCards.get(diffHighlightedRange.path);
+    if (prevCard) {
+      for (let i = diffHighlightedRange.lo; i <= diffHighlightedRange.hi; i++) {
+        prevCard.lineRows.get(i)?.classList.remove("selected");
+      }
+    }
+    diffHighlightedRange = null;
+  }
+  if (diffSelection) {
+    const lo = Math.min(diffSelection.anchorIndex, diffSelection.endIndex);
+    const hi = Math.max(diffSelection.anchorIndex, diffSelection.endIndex);
+    const nextCard = diffFileCards.get(diffSelection.filePath);
+    if (nextCard) {
+      for (let i = lo; i <= hi; i++) {
+        nextCard.lineRows.get(i)?.classList.add("selected");
+      }
+    }
+    diffHighlightedRange = { path: diffSelection.filePath, lo, hi };
+  }
+
+  if (!isSessionReadOnly() && diffReviewTarget) {
+    if (diffActiveComposer && diffActiveComposer.path === diffReviewTarget.path) {
+      diffActiveComposer.targetChip.textContent = formatTargetLabel(diffReviewTarget);
+    } else {
+      diffActiveComposer?.el.remove();
+      diffActiveComposer = null;
+      const targetCard = diffFileCards.get(diffReviewTarget.path);
+      if (targetCard) {
+        const built = buildDiffComposer(diffReviewTarget);
+        targetCard.card.append(built.el);
+        diffActiveComposer = { path: diffReviewTarget.path, el: built.el, targetChip: built.targetChip };
+      }
+    }
+  } else if (diffActiveComposer) {
+    diffActiveComposer.el.remove();
+    diffActiveComposer = null;
+  }
+}
+
 function renderDiffPanel() {
   const panel = document.getElementById("diff-panel");
   if (!panel || !todoDrawerOpen || inspectorTab !== "diff") return;
@@ -2057,6 +2205,10 @@ function renderDiffPanel() {
     const ta = activeEl as HTMLTextAreaElement;
     restoreReviewInput = { start: ta.selectionStart, end: ta.selectionEnd };
   }
+  diffCopyButtons.clear();
+  diffFileCards.clear();
+  diffActiveComposer = null;
+  diffHighlightedRange = null;
   panel.replaceChildren();
 
   const pane = focusedPane;
@@ -2420,6 +2572,8 @@ function renderDiffPanel() {
         const expanded = diffExpandedFiles.has(file.path);
         const card = document.createElement("section");
         card.className = `diff-file${expanded ? " expanded" : ""}`;
+        const lineRows = new Map<number, HTMLElement>();
+        diffFileCards.set(file.path, { card, lineRows });
 
         const fHead = document.createElement("div");
         fHead.className = "diff-file-head";
@@ -2477,6 +2631,7 @@ function renderDiffPanel() {
         copyBtn.textContent = diffCopiedPath === file.path ? "Copied" : "Copy";
         copyBtn.title = "Copy relative file path";
         copyBtn.onclick = () => copyDiffText(file.path, file.path);
+        diffCopyButtons.set(file.path, copyBtn);
 
         const reviewBtn = document.createElement("button");
         reviewBtn.type = "button";
@@ -2486,11 +2641,14 @@ function renderDiffPanel() {
         reviewBtn.hidden = isSessionReadOnly();
         reviewBtn.onclick = () => {
           if (isSessionReadOnly()) return;
+          const hadNotice = diffReviewNotice !== null;
+          const wasExpanded = diffExpandedFiles.has(file.path);
           diffSelection = null;
           diffReviewTarget = { kind: "file", path: file.path };
           diffReviewNotice = null;
-          if (!diffExpandedFiles.has(file.path)) diffExpandedFiles.add(file.path);
-          renderDiffPanel();
+          if (!wasExpanded) diffExpandedFiles.add(file.path);
+          if (!wasExpanded || hadNotice) renderDiffPanel();
+          else syncDiffSelectionUi();
           document.getElementById("diff-review-input")?.focus();
         };
 
@@ -2527,6 +2685,9 @@ function renderDiffPanel() {
               diffSelection?.filePath === file.path
                 ? Math.max(diffSelection.anchorIndex, diffSelection.endIndex)
                 : -1;
+            if (selLo >= 0 && selHi >= 0) {
+              diffHighlightedRange = { path: file.path, lo: selLo, hi: selHi };
+            }
 
             for (const line of lines) {
               if (line.kind === "meta") {
@@ -2548,10 +2709,12 @@ function renderDiffPanel() {
                   if (isSessionReadOnly() || line.hunkIndex === null) return;
                   const target = extractHunkTarget(file.path, lines, line.hunkIndex);
                   if (!target) return;
+                  const hadNotice = diffReviewNotice !== null;
                   diffSelection = null;
                   diffReviewTarget = target;
                   diffReviewNotice = null;
-                  renderDiffPanel();
+                  if (hadNotice) renderDiffPanel();
+                  else syncDiffSelectionUi();
                   document.getElementById("diff-review-input")?.focus();
                 };
                 row.append(hText);
@@ -2561,6 +2724,7 @@ function renderDiffPanel() {
                 const isSelected = selLo >= 0 && line.index >= selLo && line.index <= selHi;
                 const row = document.createElement("div");
                 row.className = `diff-line ${line.kind}${isSelected ? " selected" : ""}`;
+                lineRows.set(line.index, row);
                 const oldEl = document.createElement("span");
                 oldEl.className = "diff-ln-num";
                 oldEl.textContent = line.oldLine !== null ? String(line.oldLine) : "";
@@ -2588,7 +2752,7 @@ function renderDiffPanel() {
                     ) {
                       diffSelection = null;
                       diffReviewTarget = null;
-                      renderDiffPanel();
+                      syncDiffSelectionUi();
                       return;
                     } else {
                       diffSelection = {
@@ -2597,6 +2761,7 @@ function renderDiffPanel() {
                         endIndex: line.index,
                       };
                     }
+                    const hadNotice = diffReviewNotice !== null;
                     diffReviewTarget = buildLineRangeTarget(
                       file.path,
                       lines,
@@ -2604,7 +2769,8 @@ function renderDiffPanel() {
                       diffSelection.endIndex,
                     );
                     diffReviewNotice = null;
-                    renderDiffPanel();
+                    if (hadNotice) renderDiffPanel();
+                    else syncDiffSelectionUi();
                     document.getElementById("diff-review-input")?.focus();
                   };
                 }
@@ -2616,77 +2782,9 @@ function renderDiffPanel() {
         }
 
         if (!isSessionReadOnly() && diffReviewTarget && diffReviewTarget.path === file.path) {
-          const composer = document.createElement("div");
-          composer.className = "diff-composer";
-
-          const cHead = document.createElement("div");
-          cHead.className = "diff-composer-head";
-          const targetChip = document.createElement("span");
-          targetChip.className = "diff-composer-target";
-          targetChip.textContent = formatTargetLabel(diffReviewTarget);
-          const cancelBtn = document.createElement("button");
-          cancelBtn.type = "button";
-          cancelBtn.className = "diff-mini-btn";
-          cancelBtn.textContent = "×";
-          cancelBtn.title = "Cancel review comment (Escape)";
-          cancelBtn.onclick = () => {
-            diffReviewTarget = null;
-            diffSelection = null;
-            diffReviewNotice = null;
-            renderDiffPanel();
-          };
-          cHead.append(targetChip, cancelBtn);
-
-          const ta = document.createElement("textarea");
-          ta.id = "diff-review-input";
-          ta.className = "diff-composer-input";
-          ta.placeholder = "Write review comment… (Enter sends, Shift+Enter newline)";
-          ta.value = diffReviewDraft;
-          ta.disabled = diffSubmitGuard.inFlight;
-          ta.oninput = () => {
-            diffReviewDraft = ta.value;
-          };
-          ta.addEventListener("keydown", (e) => {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              diffReviewTarget = null;
-              diffSelection = null;
-              diffReviewNotice = null;
-              renderDiffPanel();
-            } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-              e.preventDefault();
-              void submitDiffReview();
-            }
-          });
-
-          const cFoot = document.createElement("div");
-          cFoot.className = "diff-composer-foot";
-          const hasAgent = Boolean(paneInfo?.agent);
-          const busyOrSending = Boolean(
-            qState?.isSending || (qState && qState.queued.length > 0) || isAgentBusyStatus(paneInfo?.agent?.status),
-          );
-          const hint = document.createElement("span");
-          hint.className = "diff-composer-hint";
-          hint.textContent = !hasAgent
-            ? "Start a coding agent in this pane to send review comments."
-            : busyOrSending
-              ? "Agent is busy — review will be queued."
-              : "Shift+Click lines for range · Enter to send";
-
-          const sendBtn = document.createElement("button");
-          sendBtn.type = "button";
-          sendBtn.className = "diff-composer-send";
-          sendBtn.disabled = !hasAgent || diffSubmitGuard.inFlight;
-          sendBtn.textContent = diffSubmitGuard.inFlight
-            ? "Sending…"
-            : busyOrSending
-              ? "Queue Review"
-              : "Send Review";
-          sendBtn.onclick = () => void submitDiffReview();
-
-          cFoot.append(hint, sendBtn);
-          composer.append(cHead, ta, cFoot);
-          card.append(composer);
+          const built = buildDiffComposer(diffReviewTarget);
+          card.append(built.el);
+          diffActiveComposer = { path: file.path, el: built.el, targetChip: built.targetChip };
         }
 
         body.append(card);
@@ -2830,11 +2928,91 @@ async function loadLayout() {
 const STATUS_RANK: Record<string, number> = { NeedsInput: 4, Error: 3, Working: 2, Done: 1, Idle: 0 };
 const statusClass = (s: string) => s.replace(/[A-Z]/g, (c, i) => (i ? "-" : "") + c.toLowerCase());
 
+function tabTitleFor(t: Tab, infoMap: Map<number, PaneInfo>): string {
+  return t.title || infoMap.get(t.focused)?.title || infoMap.get(leaves(t.root)[0])?.title || "Terminal";
+}
+
 function tabTitle(t: Tab): string {
-  return t.title || infos.get(t.focused)?.title || infos.get(leaves(t.root)[0])?.title || "Terminal";
+  return tabTitleFor(t, infos);
+}
+
+export function tabsRenderSignature(
+  tabList: readonly Tab[],
+  selectedIdx: number,
+  infoMap: Map<number, PaneInfo>,
+  todos: TodoClientStore = todoStore,
+  widgets: WidgetClientStore = widgetStore,
+): string {
+  const parts: string[] = [String(selectedIdx)];
+  for (let i = 0; i < tabList.length; i++) {
+    const t = tabList[i];
+    const paneIds = leaves(t.root);
+    const state = tabAgentState(t, infoMap);
+    let metaText = "";
+    if (state.lead) {
+      const metaParts: string[] = [];
+      if (state.blockedKind) {
+        const label = blockedKindLabel(state.blockedKind);
+        if (label) metaParts.push(label);
+      }
+      const pct = clampProgress(state.lead.progress);
+      if (pct !== null) metaParts.push(`${pct}%`);
+      metaText = metaParts.join(" · ");
+    } else {
+      const todo = todos.summaryForPanes(paneIds);
+      if (todo && todo.total > 0) metaText = `✓ ${todo.done}/${todo.total}`;
+    }
+    const badges = widgets.badgesForTab(paneIds, "sidebar");
+    const badgeSig =
+      badges.length === 0
+        ? ""
+        : badges.map((b) => `${b.plugin}\x1f${b.id}\x1f${b.tone}\x1f${b.icon ?? ""}\x1f${b.text}\x1f${b.tooltip ?? ""}`).join("\x1e");
+    parts.push(
+      [
+        t.workspace,
+        tabTitleFor(t, infoMap),
+        tabDotClassName(state),
+        metaText,
+        state.tooltip,
+        badgeSig,
+      ].join("\x1d"),
+    );
+  }
+  return parts.join("\x1c");
+}
+
+export function workingAgentsRenderSignature(
+  infoMap: Map<number, PaneInfo>,
+  interruptCap: boolean,
+  readOnly: boolean,
+  busyPanes: ReadonlySet<number>,
+  errors: ReadonlyMap<number, string>,
+): string {
+  if (!interruptCap) return "off";
+  const parts: string[] = [readOnly ? "ro" : "rw"];
+  for (const p of infoMap.values()) {
+    if (!isPaneAlive(p)) continue;
+    const isWorking = p.agent?.status === "Working";
+    const err = errors.get(p.id) ?? "";
+    if (!isWorking && !err) continue;
+    parts.push(
+      [
+        String(p.id),
+        p.agent?.name ?? "",
+        p.agent?.status ?? "",
+        p.title ?? "",
+        busyPanes.has(p.id) ? "1" : "0",
+        err,
+      ].join("\x1d"),
+    );
+  }
+  return parts.length === 1 ? "empty" : parts.join("\x1c");
 }
 
 function renderTabs() {
+  const sig = tabsRenderSignature(tabs, selected, infos, todoStore, widgetStore);
+  if (sig === lastTabsSignature) return;
+  lastTabsSignature = sig;
   const nav = $("tabs");
   nav.replaceChildren();
   let workspace = "";
@@ -2856,6 +3034,7 @@ function renderTabs() {
     title.className = "title";
     title.textContent = tabTitle(t);
     b.append(dot, title);
+    const paneIds = leaves(t.root);
     if (state.lead) {
       const metaParts: string[] = [];
       if (state.blockedKind) {
@@ -2871,7 +3050,7 @@ function renderTabs() {
         b.append(meta);
       }
     } else {
-      const todo = todoStore.summaryForPanes(leaves(t.root));
+      const todo = todoStore.summaryForPanes(paneIds);
       if (todo && todo.total > 0) {
         const meta = document.createElement("span");
         meta.className = "tab-meta";
@@ -2880,7 +3059,7 @@ function renderTabs() {
       }
     }
     if (state.tooltip) b.title = state.tooltip;
-    const paneBadges = widgetStore.badgesForTab(leaves(t.root), "sidebar");
+    const paneBadges = widgetStore.badgesForTab(paneIds, "sidebar");
     if (paneBadges.length > 0) {
       const badgeRow = document.createElement("span");
       badgeRow.className = "tab-widget-badges";
@@ -2904,6 +3083,23 @@ function renderProgramStatus() {
   let box = document.getElementById("program-status");
   const info = focusedPane === null ? undefined : infos.get(focusedPane);
   const records = (info?.programs ?? []).filter((r) => !r.seen);
+  const sig =
+    records.length === 0
+      ? "empty"
+      : `${focusedPane ?? "none"}\x1c${records
+          .map((r) =>
+            [
+              r.id,
+              r.app ?? "",
+              r.state,
+              r.kind ?? "",
+              clampProgress(r.progress) ?? "",
+              programDisplayText(r) ?? "",
+            ].join("\x1d"),
+          )
+          .join("\x1c")}`;
+  if (sig === lastProgramStatusSignature) return;
+  lastProgramStatusSignature = sig;
   if (records.length === 0) {
     if (box) {
       box.replaceChildren();
@@ -2956,8 +3152,10 @@ function syncPaneChatToggle(pane: number, paneEl: HTMLElement) {
   const supported = isAgentChatSupported(infos.get(pane), daemonCapabilities);
   let pill = paneEl.querySelector<HTMLButtonElement>(".pane-chat-pill");
   if (!supported) {
-    pill?.remove();
-    syncPaneHeaderBadges(pane, paneEl);
+    if (pill) {
+      pill.remove();
+      syncPaneHeaderBadges(pane, paneEl);
+    }
     return;
   }
   if (!pill) {
@@ -2973,8 +3171,8 @@ function syncPaneChatToggle(pane: number, paneEl: HTMLElement) {
       togglePaneChat(pane);
     };
     paneEl.append(pill);
+    syncPaneHeaderBadges(pane, paneEl);
   }
-  syncPaneHeaderBadges(pane, paneEl);
 }
 
 function togglePaneChat(pane: number) {
@@ -3503,6 +3701,11 @@ function queueFrame() {
   frameQueued = true;
   requestAnimationFrame(() => {
     frameQueued = false;
+    // Read layout once before mutating any pane or input styles to avoid forced synchronous reflow.
+    const focusedBox =
+      focusedPane !== null && dirty.has(focusedPane)
+        ? (views.get(focusedPane)?.el.getBoundingClientRect() ?? null)
+        : null;
     const again: number[] = [];
     for (const pane of dirty) {
       const v = views.get(pane);
@@ -3518,7 +3721,10 @@ function queueFrame() {
         continue;
       }
       v.view.paint(meta, cells);
-      v.el.style.backgroundColor = cssColor(meta.colors.background);
+      if (v.lastBg !== meta.colors.background) {
+        v.lastBg = meta.colors.background;
+        v.el.style.backgroundColor = cssColor(meta.colors.background);
+      }
       if (copyStates.has(pane)) {
         const raw = conn.client?.copy_mode_state(pane);
         if (raw) copyStates.set(pane, JSON.parse(raw) as CopyModeSnapshot);
@@ -3526,10 +3732,11 @@ function queueFrame() {
         syncCopyModeUi(focusedPane);
       }
       if (pane === focusedPane) {
-        const c = v.view.cursorRect();
-        const box = v.el.getBoundingClientRect();
-        input.place(box.left + c.x, box.top + c.y, c.h);
-        if (meta.title) document.title = meta.title;
+        if (focusedBox) {
+          const c = v.view.cursorRect();
+          input.place(focusedBox.left + c.x, focusedBox.top + c.y, c.h);
+        }
+        if (meta.title && document.title !== meta.title) document.title = meta.title;
       }
     }
     dirty.clear();
@@ -3872,6 +4079,15 @@ function renderWorkingAgents() {
   const sidebar = document.getElementById("sidebar");
   const noticesEl = document.getElementById("notices");
   if (!sidebar || !noticesEl) return;
+  const sig = workingAgentsRenderSignature(
+    infos,
+    capAgentInterrupt,
+    isSessionReadOnly(),
+    interruptBusyPanes,
+    interruptErrors,
+  );
+  if (sig === lastWorkingAgentsSignature) return;
+  lastWorkingAgentsSignature = sig;
   let box = document.getElementById("working-agents");
   const working = [...infos.values()].filter(
     (p) => isPaneAlive(p) && (p.agent?.status === "Working" || interruptErrors.has(p.id)),
