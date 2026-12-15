@@ -1148,9 +1148,9 @@ impl Terminal {
         self.cfg = cfg;
         if scrollback_changed {
             self.vt.set_scrollback(self.cfg.scrollback);
-            self.scrollback_top_pin = None;
             self.sync_copy_mode_after_vt_change();
             if self.cfg.scrollback < old_scrollback || self.cfg.scrollback == 0 {
+                self.scrollback_top_pin = None;
                 if self.cfg.scrollback == 0 {
                     self.zero_scrollback_ref = None;
                     let total = self.total_rows();
@@ -1162,6 +1162,12 @@ impl Terminal {
                     }
                 }
                 self.reconcile_blocks_after_vt_change();
+            } else if old_scrollback == 0
+                && !self.blocks.is_empty()
+                && !self.is_alt_screen()
+                && self.scrollback_top_pin.is_none()
+            {
+                self.scrollback_top_pin = self.vt.track(0, 0);
             }
             self.sync_blocks_layout_generation();
         }
