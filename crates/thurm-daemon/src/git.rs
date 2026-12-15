@@ -102,7 +102,8 @@ enum DotGit {
 }
 
 fn is_git_dir_candidate(dir: &Path) -> bool {
-    std::fs::metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file())
+    std::fs::symlink_metadata(dir.join("HEAD"))
+        .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
         && (std::fs::metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
             || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
         && (std::fs::metadata(dir.join("refs")).is_ok_and(|m| m.is_dir())
@@ -197,6 +198,84 @@ pub fn worktree_root(cwd: &str) -> Option<String> {
         cur = dir.parent();
     }
     None
+}
+
+fn file_stat_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            mtime.0,
+            mtime.1
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!("{}:{}:{}", meta.len(), mtime.0, mtime.1))
+    }
+}
+
+fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if meta.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = raw.strip_prefix("gitdir:")?.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let target = Path::new(rest);
+        return Some(if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            root.join(target)
+        });
+    }
+    None
+}
+
+/// Cache key for `GitProbeCache`: the worktree root plus the repository config file stat stamp,
+/// so toggling `core.bare = true` (or other repo config edits) invalidates a warm cache entry
+/// without spawning a `git` subprocess on cache hits.
+pub fn worktree_cache_key(cwd: &str) -> Option<String> {
+    let root = worktree_root(cwd)?;
+    let git_dir = resolve_git_dir_for_root(Path::new(&root));
+    let mut key = root;
+    if let Some(git_dir) = git_dir {
+        if let Some(stamp) = file_stat_stamp(&git_dir.join("config")) {
+            key.push('\0');
+            key.push_str(&stamp);
+        }
+        if let Ok(common_raw) = std::fs::read_to_string(git_dir.join("commondir")) {
+            let common_rel = common_raw.trim();
+            if !common_rel.is_empty() {
+                let common_dir = if Path::new(common_rel).is_absolute() {
+                    std::path::PathBuf::from(common_rel)
+                } else {
+                    git_dir.join(common_rel)
+                };
+                if let Some(stamp) = file_stat_stamp(&common_dir.join("config")) {
+                    key.push('\0');
+                    key.push_str(&stamp);
+                }
+            }
+        }
+    }
+    Some(key)
 }
 
 /// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).

@@ -118,7 +118,7 @@ impl Daemon {
             let info = cache.get_or_probe(
                 &cwd,
                 Instant::now,
-                crate::git::worktree_root,
+                crate::git::worktree_cache_key,
                 crate::git::probe,
             );
             let mut st = pane.state.lock();
@@ -1966,5 +1966,98 @@ mod git_probe_cache_tests {
         );
         assert_eq!(hit, Some(fake_git("fresh")));
         assert_eq!(fresh_probes, 0);
+    }
+
+    #[test]
+    fn cached_checkout_flipped_to_bare_invalidates_cache_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-git-cache-bare-flip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let status = crate::pty::status_locked(&mut cmd).unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let t0 = Instant::now();
+        let mut cache = GitProbeCache::new();
+        let warm = cache.get_or_probe(
+            &cwd,
+            || t0,
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(warm.as_ref().map(|g| g.branch.as_str()), Some("main"));
+
+        // Flip the cached checkout to bare within the TTL window.
+        run_git(&["config", "core.bare", "true"]);
+        let after_bare = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(100),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(
+            after_bare, None,
+            "flipping core.bare=true on a cached checkout must invalidate cache immediately"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_bare_repo_with_dangling_symlink_head_returns_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-git-dangling-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested_bare = dir.join("nested.git");
+        std::fs::create_dir_all(&nested_bare).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(cwd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let status = crate::pty::status_locked(&mut cmd).unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&dir, &["init", "-b", "main"]);
+        run_git(&nested_bare, &["init", "--bare"]);
+        let head = nested_bare.join("HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/nonexistent-target", &head).unwrap();
+
+        assert_eq!(
+            crate::git::worktree_root(&nested_bare.to_string_lossy()),
+            None,
+            "nested bare repo with dangling symlink HEAD must not walk up to outer worktree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
