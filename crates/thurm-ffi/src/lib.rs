@@ -752,12 +752,13 @@ enum PublishedBlocksPayload {
     /// Pre-serialized JSON array split around the running block's `"duration_ms":` value
     /// (`prefix + duration_ms + suffix`) so both key-change warm-resubscribes and 1 Hz elapsed
     /// refreshes splice a fresh live duration in O(1) without re-collecting or re-serializing
-    /// the entire block list.
+    /// the entire block list. `last_served_duration_ms` ratchets monotonically so returning to a
+    /// warm pane during a synchronized-update hold never jumps the timer backward.
     WithRunning {
         prefix: Arc<String>,
         suffix: Arc<String>,
         block_id: u64,
-        captured_duration_ms: u64,
+        last_served_duration_ms: Arc<AtomicU64>,
     },
 }
 
@@ -787,7 +788,7 @@ impl PublishedBlocksPayload {
                     prefix: Arc::new(prefix),
                     suffix: Arc::new("}]".to_owned()),
                     block_id: last.id,
-                    captured_duration_ms,
+                    last_served_duration_ms: Arc::new(AtomicU64::new(captured_duration_ms)),
                 };
             }
         }
@@ -802,13 +803,14 @@ impl PublishedBlocksPayload {
                 prefix,
                 suffix,
                 block_id,
-                captured_duration_ms,
+                last_served_duration_ms,
             } => {
                 let dur = match live_running {
                     Some((live_id, live_dur)) if live_id == *block_id => {
-                        live_dur.max(*captured_duration_ms)
+                        let prev = last_served_duration_ms.fetch_max(live_dur, Ordering::AcqRel);
+                        prev.max(live_dur)
                     }
-                    _ => *captured_duration_ms,
+                    _ => last_served_duration_ms.load(Ordering::Acquire),
                 };
                 format!("{prefix}{dur}{suffix}")
             }
@@ -14823,6 +14825,44 @@ command_glob = "sudo *"
             resub_running_dur >= 7_000,
             "warm resubscribe key-change fetch must keep running timer monotonic (got {resub_running_dur} ms)"
         );
+
+        // Even if the pane enters a synchronized-update hold before a warm resubscribe, returning
+        // the cached snapshot must keep the highest already-served duration (>= 7000 ms) instead
+        // of jumping backward to the initial capture (0 ms).
+        advance(b"\x1b[?2026h");
+        let _ = lock_since(running_grid.generation);
+        let mut sync_resub_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    true,
+                    &mut sync_resub_json,
+                )
+            },
+            1
+        );
+        let sync_resub_vals: Vec<serde_json::Value> = serde_json::from_str(
+            unsafe { CStr::from_ptr(sync_resub_json) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { thurm_string_free(sync_resub_json) };
+        let sync_resub_dur = sync_resub_vals
+            .iter()
+            .find(|v| v["command"] == "bg-finish")
+            .unwrap()["duration_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            sync_resub_dur >= resub_running_dur,
+            "warm resubscribe during sync hold must not jump running duration backward (got {sync_resub_dur} < {resub_running_dur})"
+        );
+        advance(b"\x1b[?2026l");
+        let _ = lock_since(running_grid.generation);
 
         // Background PTY finishes `bg-finish` and scrolls a second command onto screen BEFORE
         // the caller consumes the blocks for `running_grid`.
