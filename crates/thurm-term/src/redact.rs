@@ -298,11 +298,223 @@ impl Sgr8StreamFilter {
     }
 
     pub fn filter(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
-        for &b in input {
-            self.step(b, &mut out);
+        self.filter_cow(input).into_owned()
+    }
+
+    /// Scans `input` (assumed to start at line 0) and returns `None` if no byte would be
+    /// concealed under SGR 8, or `Some(mask)` where `mask[line]` is `true` for every
+    /// `\n`-delimited line that contains at least one concealed byte.
+    pub fn concealed_lines(&mut self, input: &[u8]) -> Option<Vec<bool>> {
+        let mut i = self.scan_unmodified(input);
+        if i == input.len() {
+            return None;
         }
-        out
+        let mut line_idx = memchr::memchr_iter(b'\n', &input[..i]).count();
+        let mut lines = vec![false; line_idx + 1];
+        lines[line_idx] = true;
+        while i < input.len() {
+            match self.state {
+                FilterState::Ground if !self.sgr8_active => {
+                    match memchr::memchr(0x1b, &input[i..]) {
+                        Some(off) => {
+                            line_idx += memchr::memchr_iter(b'\n', &input[i..i + off]).count();
+                            self.utf8_remaining = 0;
+                            i += off + 1;
+                            self.state = FilterState::Esc;
+                        }
+                        None => {
+                            self.utf8_remaining = 0;
+                            break;
+                        }
+                    }
+                }
+                FilterState::Ground => {
+                    let b = input[i];
+                    i += 1;
+                    if b == 0x1b {
+                        self.utf8_remaining = 0;
+                        self.state = FilterState::Esc;
+                    } else if b == b'\n' {
+                        self.utf8_remaining = 0;
+                        line_idx += 1;
+                    } else if b < 0x20 || b == 0x7f {
+                        self.utf8_remaining = 0;
+                    } else {
+                        if lines.len() <= line_idx {
+                            lines.resize(line_idx + 1, false);
+                        }
+                        lines[line_idx] = true;
+                    }
+                }
+                _ => {
+                    let start = i;
+                    i = self.advance_non_ground(input, i);
+                    line_idx += memchr::memchr_iter(b'\n', &input[start..i]).count();
+                }
+            }
+        }
+        Some(lines)
+    }
+
+    pub fn filter_cow<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
+        let mut i = self.scan_unmodified(input);
+        if i == input.len() {
+            return Cow::Borrowed(input);
+        }
+
+        let mut out = Vec::with_capacity(input.len());
+        out.extend_from_slice(&input[..i]);
+        while i < input.len() {
+            if self.state == FilterState::Ground && !self.sgr8_active {
+                match memchr::memchr(0x1b, &input[i..]) {
+                    Some(off) => {
+                        out.extend_from_slice(&input[i..i + off + 1]);
+                        self.utf8_remaining = 0;
+                        i += off + 1;
+                        self.state = FilterState::Esc;
+                        continue;
+                    }
+                    None => {
+                        out.extend_from_slice(&input[i..]);
+                        self.utf8_remaining = 0;
+                        break;
+                    }
+                }
+            }
+            self.step(input[i], &mut out);
+            i += 1;
+        }
+        Cow::Owned(out)
+    }
+
+    /// Advances through `input` while output is byte-for-byte identical to `input`.
+    /// Returns `input.len()` if nothing is modified, or the index of the first concealed byte.
+    fn scan_unmodified(&mut self, input: &[u8]) -> usize {
+        let mut i = 0;
+        while i < input.len() {
+            match self.state {
+                FilterState::Ground if !self.sgr8_active => {
+                    match memchr::memchr(0x1b, &input[i..]) {
+                        Some(off) => {
+                            self.utf8_remaining = 0;
+                            i += off + 1;
+                            self.state = FilterState::Esc;
+                        }
+                        None => {
+                            self.utf8_remaining = 0;
+                            return input.len();
+                        }
+                    }
+                }
+                FilterState::Ground => {
+                    let b = input[i];
+                    if b == 0x1b {
+                        self.utf8_remaining = 0;
+                        self.state = FilterState::Esc;
+                        i += 1;
+                    } else if b < 0x20 || b == 0x7f {
+                        self.utf8_remaining = 0;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    i = self.advance_non_ground(input, i);
+                }
+            }
+        }
+        i
+    }
+
+    fn advance_non_ground(&mut self, input: &[u8], mut i: usize) -> usize {
+        match self.state {
+            FilterState::Esc => {
+                self.step_esc_state(input[i]);
+                i += 1;
+            }
+            FilterState::EscIntermediate => {
+                let b = input[i];
+                i += 1;
+                if (0x30..=0x7e).contains(&b) || b == 0x18 || b == 0x1a {
+                    self.state = FilterState::Ground;
+                } else if b == 0x1b {
+                    self.state = FilterState::Esc;
+                }
+            }
+            FilterState::Csi => {
+                let rest = &input[i..];
+                let mut consumed = 0;
+                while consumed < rest.len() {
+                    let b = rest[consumed];
+                    consumed += 1;
+                    if (0x40..=0x7e).contains(&b) {
+                        if b == b'm' && !self.csi_overflow {
+                            self.apply_sgr();
+                        }
+                        self.csi_buf.clear();
+                        self.csi_overflow = false;
+                        self.state = FilterState::Ground;
+                        break;
+                    } else if (0x20..=0x3f).contains(&b) {
+                        if self.csi_buf.len() < MAX_CSI_BUF {
+                            self.csi_buf.push(b);
+                        } else {
+                            self.csi_overflow = true;
+                        }
+                    } else if b == 0x1b {
+                        self.csi_buf.clear();
+                        self.csi_overflow = false;
+                        self.state = FilterState::Esc;
+                        break;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.csi_buf.clear();
+                        self.csi_overflow = false;
+                        self.state = FilterState::Ground;
+                        break;
+                    }
+                }
+                i += consumed;
+            }
+            FilterState::CtrlString => {
+                let budget = MAX_CTRL_STRING_BYTES.saturating_sub(self.ctrl_len).max(1);
+                let scan = &input[i..i + budget.min(input.len() - i)];
+                let pos1 = memchr::memchr3(0x07, 0x1b, 0x18, scan);
+                let prefix = &scan[..pos1.unwrap_or(scan.len())];
+                let pos = memchr::memchr(0x1a, prefix).or(pos1);
+                if let Some(off) = pos {
+                    let b = scan[off];
+                    i += off + 1;
+                    if b == 0x1b {
+                        self.ctrl_len = self.ctrl_len.saturating_add(off + 1);
+                        self.state = FilterState::CtrlStringEsc;
+                    } else {
+                        self.ctrl_len = 0;
+                        self.state = FilterState::Ground;
+                    }
+                } else {
+                    self.ctrl_len = self.ctrl_len.saturating_add(scan.len());
+                    i += scan.len();
+                    if self.ctrl_len >= MAX_CTRL_STRING_BYTES {
+                        self.ctrl_len = 0;
+                        self.state = FilterState::Ground;
+                    }
+                }
+            }
+            FilterState::CtrlStringEsc => {
+                let b = input[i];
+                i += 1;
+                if b == b'\\' {
+                    self.ctrl_len = 0;
+                    self.state = FilterState::Ground;
+                } else {
+                    self.ctrl_len = 0;
+                    self.step_esc_state(b);
+                }
+            }
+            FilterState::Ground => {}
+        }
+        i
     }
 
     fn step(&mut self, b: u8, out: &mut Vec<u8>) {
@@ -412,6 +624,10 @@ impl Sgr8StreamFilter {
         if emit_byte {
             out.push(b);
         }
+        self.step_esc_state(b);
+    }
+
+    fn step_esc_state(&mut self, b: u8) {
         match b {
             b'[' => {
                 self.csi_buf.clear();
@@ -453,48 +669,38 @@ impl Sgr8StreamFilter {
             self.sgr8_active = false;
             return;
         }
-        let tokens: Vec<&[u8]> = params.split(|&b| b == b';').collect();
-        let mut i = 0;
-        while i < tokens.len() {
-            let tok = tokens[i];
+        let mut iter = params.split(|&b| b == b';').peekable();
+        while let Some(tok) = iter.next() {
             if tok.contains(&b':') {
                 // Colon sub-parameters (e.g. `38:5:8`, `4:0`) are skipped as one token.
-                i += 1;
                 continue;
             }
             let code = if tok.is_empty() {
                 0
             } else {
-                match std::str::from_utf8(tok).ok().and_then(|s| s.parse::<u32>().ok()) {
-                    Some(n) => n,
-                    None => {
-                        i += 1;
-                        continue;
-                    }
-                }
+                let Some(n) = parse_ascii_u32(tok) else {
+                    continue;
+                };
+                n
             };
             match code {
                 0 | 28 => self.sgr8_active = false,
                 8 => self.sgr8_active = true,
                 38 | 48 | 58 => {
-                    if let Some(kind_tok) = tokens.get(i + 1)
+                    if let Some(&kind_tok) = iter.peek()
+                        && !kind_tok.is_empty()
                         && !kind_tok.contains(&b':')
                     {
-                        let kind = if kind_tok.is_empty() {
-                            None
-                        } else {
-                            std::str::from_utf8(kind_tok)
-                                .ok()
-                                .and_then(|s| s.parse::<u32>().ok())
-                        };
-                        match kind {
+                        match parse_ascii_u32(kind_tok) {
                             Some(5) => {
-                                i += 3;
-                                continue;
+                                let _ = iter.next();
+                                let _ = iter.next();
                             }
                             Some(2) => {
-                                i += 5;
-                                continue;
+                                let _ = iter.next();
+                                let _ = iter.next();
+                                let _ = iter.next();
+                                let _ = iter.next();
                             }
                             _ => {}
                         }
@@ -502,9 +708,16 @@ impl Sgr8StreamFilter {
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
+}
+
+fn parse_ascii_u32(tok: &[u8]) -> Option<u32> {
+    let mut n = 0u32;
+    for &b in tok {
+        n = n.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(n)
 }
 
 #[cfg(test)]
@@ -627,5 +840,53 @@ mod tests {
             "\x1b[8m\x1b[38;5;0m  \x1b]0;my-title\x07\x1bP1;2\x1b\\      \r\n\x1bctest"
         );
         assert!(!f.is_sgr8_active());
+    }
+
+    #[test]
+    fn sgr8_stream_filter_cow_fast_paths_edge_cases_and_concealed_lines() {
+        let mut f = Sgr8StreamFilter::new();
+
+        // Plain text and styled text without SGR 8 borrow zero-copy.
+        let plain = b"ordinary ascii text without any escapes\r\n";
+        assert!(matches!(f.filter_cow(plain), Cow::Borrowed(b) if b == plain));
+
+        let styled = b"\x1b[1;38;5;8;48;2;8;28;0;58;5;8;38:5:8mstyled\x1b]0;title\x07\x1b[0m";
+        assert!(matches!(f.filter_cow(styled), Cow::Borrowed(b) if b == styled));
+        assert!(!f.is_sgr8_active());
+
+        // Malformed extended color `38;8` and empty middle param `38;;8` still activate SGR 8
+        // (matching parser semantics where `8` is not consumed as a 5/2 sub-mode).
+        f.reset();
+        let malformed = b"\x1b[38;8mhidden\x1b[28m visible \x1b[38;;8mhidden2\x1b[m";
+        assert_eq!(
+            String::from_utf8(f.filter_cow(malformed).into_owned()).unwrap(),
+            "\x1b[38;8m      \x1b[28m visible \x1b[38;;8m       \x1b[m"
+        );
+        assert!(!f.is_sgr8_active());
+
+        // After exiting SGR 8, subsequent plain chunks borrow zero-copy again.
+        assert!(matches!(f.filter_cow(plain), Cow::Borrowed(b) if b == plain));
+
+        // Chunked equivalence across 1-byte, 3-byte, and whole-buffer feeds.
+        let complex = b"head \x1b[38;5;8mok\x1b[8msec\xc3\xa9ret\x1b]2;osc\x1b\\more\x1b[28m tail \x1b[8mxyz\x1bcplain";
+        f.reset();
+        let whole = f.filter(complex);
+        for step in [1usize, 2, 3, 7] {
+            f.reset();
+            let mut chunked = Vec::new();
+            for c in complex.chunks(step) {
+                chunked.extend_from_slice(&f.filter_cow(c));
+            }
+            assert_eq!(chunked, whole, "mismatch at chunk size {step}");
+        }
+
+        // concealed_lines returns None when nothing is concealed, and exact line mask otherwise.
+        f.reset();
+        assert!(f.concealed_lines(b"line0\n\x1b[32mline1\x1b[0m\nline2\n").is_none());
+        f.reset();
+        let mask = f
+            .concealed_lines(b"line0\n\x1b[8msecret1\x1b[28m\nvisible\n\x1b[8msecret3\nsecret4\x1b[0m\nend")
+            .expect("expected concealed lines");
+        assert_eq!(mask, vec![false, true, false, true, true]);
     }
 }

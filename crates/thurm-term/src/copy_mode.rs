@@ -219,6 +219,25 @@ pub trait CopyGrid {
     fn fill_copy_row(&self, abs_row: usize, out: &mut CopyRow) {
         *out = self.copy_row(abs_row);
     }
+
+    /// Visits every row `0..self.total_rows()` in order until `f` returns `false`.
+    /// Implementations can override this to batch grid-ref lookups across pages.
+    fn for_each_copy_row(&self, mut f: impl FnMut(usize, &CopyRow) -> bool)
+    where
+        Self: Sized,
+    {
+        let total = self.total_rows();
+        let mut row = CopyRow {
+            cells: Vec::with_capacity(self.cols()),
+            wrapped: false,
+        };
+        for abs_row in 0..total {
+            self.fill_copy_row(abs_row, &mut row);
+            if !f(abs_row, &row) {
+                break;
+            }
+        }
+    }
 }
 
 /// Absolute position in a [`CopyGrid`].
@@ -1949,60 +1968,50 @@ fn build_search_regex(query: &str) -> Option<regex::Regex> {
 
 fn find_grid_matches_with_regex(grid: &impl CopyGrid, re: &regex::Regex) -> Vec<CopySearchMatch> {
     let total = grid.total_rows();
-    let cols = grid.cols();
     let mut out = Vec::new();
-    let mut abs_row = 0;
-    let mut row = CopyRow {
-        cells: Vec::with_capacity(cols),
-        wrapped: false,
-    };
     let mut text = String::new();
     let mut at: Vec<(usize, CopyPoint, bool)> = Vec::new();
 
-    while abs_row < total && out.len() < MAX_SEARCH_MATCHES {
-        text.clear();
-        at.clear();
-        loop {
-            grid.fill_copy_row(abs_row, &mut row);
-            for (col, c) in row.cells.iter().enumerate() {
-                if c.is_spacer() {
-                    continue;
-                }
-                at.push((
-                    text.len(),
-                    CopyPoint::new(abs_row, col),
-                    c.width == CopyCellWidth::Wide,
-                ));
-                c.push_text(&mut text, true);
-            }
-            abs_row += 1;
-            if !row.wrapped || abs_row >= total {
-                break;
-            }
-        }
-        if at.is_empty() {
-            continue;
-        }
-        let point_at = |byte: usize| -> (CopyPoint, bool) {
-            let i = at.partition_point(|(b, _, _)| *b <= byte).saturating_sub(1);
-            (at[i].1, at[i].2)
-        };
-        for m in re.find_iter(&text) {
-            if m.start() == m.end() {
+    grid.for_each_copy_row(|abs_row, row| {
+        for (col, c) in row.cells.iter().enumerate() {
+            if c.is_spacer() {
                 continue;
             }
-            let (start, _) = point_at(m.start());
-            let (end, end_wide) = point_at(m.end() - 1);
-            out.push(CopySearchMatch {
-                start,
-                end,
-                end_wide,
-            });
-            if out.len() >= MAX_SEARCH_MATCHES {
-                break;
+            at.push((
+                text.len(),
+                CopyPoint::new(abs_row, col),
+                c.width == CopyCellWidth::Wide,
+            ));
+            c.push_text(&mut text, true);
+        }
+        if row.wrapped && abs_row + 1 < total {
+            return true;
+        }
+        if !at.is_empty() {
+            let point_at = |byte: usize| -> (CopyPoint, bool) {
+                let i = at.partition_point(|(b, _, _)| *b <= byte).saturating_sub(1);
+                (at[i].1, at[i].2)
+            };
+            for m in re.find_iter(&text) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                let (start, _) = point_at(m.start());
+                let (end, end_wide) = point_at(m.end() - 1);
+                out.push(CopySearchMatch {
+                    start,
+                    end,
+                    end_wide,
+                });
+                if out.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
             }
         }
-    }
+        text.clear();
+        at.clear();
+        out.len() < MAX_SEARCH_MATCHES
+    });
     out
 }
 

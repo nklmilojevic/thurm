@@ -496,6 +496,9 @@ pub struct Terminal {
     render: vt::Render,
     frame_rows: Vec<Option<CachedRow>>,
     frame_deco: u64,
+    /// Cache key for `frame_rows` while fold projection is active:
+    /// `(generation, fold_generation, display_offset, deco, links_gen)`.
+    folded_cache_key: Option<(u64, u64, usize, u64, u64)>,
     /// Bumped when the engine configuration changes (it affects how rows are encoded).
     cfg_gen: u64,
     /// File / shared memory kitty graphics transmissions, read by Thurm itself.
@@ -577,6 +580,17 @@ pub struct Terminal {
     folded_display_offset: Option<usize>,
     /// Bumped whenever command block fold state or fold visibility changes.
     fold_generation: u64,
+    /// Monotonic counter bumped whenever `command_blocks()` output can change (block lifecycle,
+    /// folding, eviction, reflow, alt-screen/copy-mode fold toggle, scrollback shift, or a
+    /// running block's cursor row changing).
+    blocks_generation: u64,
+    /// Last observed `(history, zero_sb_scrolled_total, rows, running_cursor_key)` for detecting
+    /// block-coordinate shifts without scanning blocks.
+    blocks_layout_state: (usize, u64, usize, Option<(u16, u16)>),
+    /// Pin on screen row 0 (`(0, 0)`) when `cfg.scrollback > 0` and `!blocks.is_empty()`.
+    /// While `has_value()` stays true (and no resize/clear/config shrink occurred), no scrollback
+    /// page has been pruned, so `reconcile_blocks_after_vt_change` exits in O(1).
+    scrollback_top_pin: Option<vt::Tracked>,
     /// Reference row pin at the bottom of active screen when `cfg.scrollback == 0`.
     zero_scrollback_ref: Option<(usize, vt::Tracked)>,
     /// Cumulative lines scrolled off top while `cfg.scrollback == 0`.
@@ -905,6 +919,7 @@ impl Terminal {
             render: vt::Render::new(),
             frame_rows: Vec::new(),
             frame_deco: 0,
+            folded_cache_key: None,
             cfg_gen: 0,
             media: MediaReader::default(),
             images: HashMap::new(),
@@ -946,6 +961,9 @@ impl Terminal {
             pending_command_line: None,
             folded_display_offset: None,
             fold_generation: 0,
+            blocks_generation: 0,
+            blocks_layout_state: (0, 0, rows as usize, None),
+            scrollback_top_pin: None,
             zero_scrollback_ref: None,
             zero_sb_scrolled_total: 0,
             #[cfg(test)]
@@ -1064,6 +1082,47 @@ impl Terminal {
         self.generation
     }
 
+    pub fn blocks_generation(&self) -> u64 {
+        self.blocks_generation
+    }
+
+    fn bump_blocks_generation(&mut self) {
+        self.blocks_generation = self.blocks_generation.wrapping_add(1);
+    }
+
+    fn current_blocks_layout_state(&self) -> (usize, u64, usize, Option<(u16, u16)>) {
+        let running_cursor = self
+            .blocks
+            .back()
+            .filter(|b| b.phase == BlockPhase::Running)
+            .map(|b| {
+                let (cx, cy) = self.vt.cursor();
+                let col_key = if b.inline_output_col.is_some() {
+                    cx
+                } else {
+                    u16::from(cx > 0)
+                };
+                (cy, col_key)
+            });
+        (
+            self.vt.history(),
+            self.zero_sb_scrolled_total,
+            self.rows,
+            running_cursor,
+        )
+    }
+
+    fn sync_blocks_layout_generation(&mut self) {
+        if self.blocks.is_empty() || self.alt_screen {
+            return;
+        }
+        let state = self.current_blocks_layout_state();
+        if state != self.blocks_layout_state {
+            self.blocks_layout_state = state;
+            self.bump_blocks_generation();
+        }
+    }
+
     /// Takes and clears the latched scrollback-clear flag (`\x1b[3J` or `\x1bc`).
     pub fn take_scrollback_cleared(&mut self) -> bool {
         std::mem::take(&mut self.scrollback_cleared)
@@ -1088,6 +1147,7 @@ impl Terminal {
         self.cfg = cfg;
         if scrollback_changed {
             self.vt.set_scrollback(self.cfg.scrollback);
+            self.scrollback_top_pin = None;
             self.sync_copy_mode_after_vt_change();
             if self.cfg.scrollback < old_scrollback || self.cfg.scrollback == 0 {
                 if self.cfg.scrollback == 0 {
@@ -1102,6 +1162,7 @@ impl Terminal {
                 }
                 self.reconcile_blocks_after_vt_change();
             }
+            self.sync_blocks_layout_generation();
         }
         // Programs that asked (mode 2031) hear about appearance changes.
         if scheme_changed && self.vt.mode(vt::mode(2031, false)) {
@@ -1199,6 +1260,7 @@ impl Terminal {
         if self.filter.take_scrollback_cleared() {
             self.scrollback_cleared = true;
             self.scrollback_join_intact = false;
+            self.scrollback_top_pin = None;
         }
         if self.filter.take_broke_scroll_boundary() && (!was_alt || !self.is_alt_screen()) {
             self.scrollback_join_intact = false;
@@ -1259,9 +1321,16 @@ impl Terminal {
             if let Some(s) = &mut self.search {
                 s.focused = None;
             }
+            if !self.blocks.is_empty() {
+                self.bump_blocks_generation();
+                if !alt {
+                    self.blocks_layout_state = self.current_blocks_layout_state();
+                }
+            }
             if had_copy || self.blocks.iter().any(|b| b.folded) {
                 self.fold_generation = self.fold_generation.wrapping_add(1);
                 self.frame_rows.clear();
+                self.folded_cache_key = None;
             }
             if !alt && self.fold_projection_active() {
                 let proj_hist = self.fold_projection().projected_history(self.rows);
@@ -1286,6 +1355,7 @@ impl Terminal {
                 });
                 if fold_reconciled {
                     self.frame_rows.clear();
+                    self.folded_cache_key = None;
                 }
             } else if let Some(old_off) = self.folded_display_offset.take() {
                 if old_off > 0 && self.copy_mode.is_none() && !self.is_alt_screen() {
@@ -1300,7 +1370,9 @@ impl Terminal {
                 }
                 self.fold_generation = self.fold_generation.wrapping_add(1);
                 self.frame_rows.clear();
+                self.folded_cache_key = None;
             }
+            self.sync_blocks_layout_generation();
         }
     }
 
@@ -1458,6 +1530,7 @@ impl Terminal {
         self.resize_hold = Some((latest, latest));
         self.resize_redraw_ready = !prompt;
         self.sample_zero_sb_scroll();
+        self.scrollback_top_pin = None;
         self.zero_scrollback_ref = None;
         self.vt
             .resize(cols, rows, size.cell_width as u32, size.cell_height as u32);
@@ -1466,6 +1539,10 @@ impl Terminal {
         // Resizing resets the scroll region (and ends a synchronized update).
         self.scroll_region = None;
         self.after_write();
+        if !self.blocks.is_empty() {
+            self.blocks_layout_state = self.current_blocks_layout_state();
+            self.bump_blocks_generation();
+        }
         if self.cfg.scrollback == 0 {
             let total = self.total_rows();
             for b in &mut self.blocks {
@@ -1488,6 +1565,7 @@ impl Terminal {
             });
             self.fold_generation = self.fold_generation.wrapping_add(1);
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
         self.collect_events();
         self.generation += 1;
@@ -1536,6 +1614,17 @@ impl Terminal {
             let y = self.vt.history() as i32 + line;
             (y >= 0).then(|| self.vt.screen_ref(0, y as u32)).flatten()
         }
+    }
+
+    /// Batched grid references for `top..=bottom` (`-history..rows`), via a single page-list walk.
+    fn line_refs(&self, top: i32, bottom: i32) -> Option<Vec<GridRef>> {
+        if top > bottom {
+            return Some(Vec::new());
+        }
+        let history = self.vt.history() as i64;
+        let sy = u32::try_from(history + i64::from(top)).ok()?;
+        let ey = u32::try_from(history + i64::from(bottom)).ok()?;
+        self.vt.row_refs(sy, ey)
     }
 
     fn row_wrapped(&self, line: i32) -> bool {
@@ -1608,30 +1697,60 @@ impl Terminal {
         }
     }
 
-    /// A viewport row from render-state cells (hyperlinks looked up on the grid).
-    fn render_row(&self, vrow: usize, wrapped: bool, cells: Vec<vt::RenderCell>) -> Row {
-        let line = vrow as i32 - self.display_offset() as i32;
+    /// Populates `out` from render-state cells (hyperlinks looked up on the grid), reusing
+    /// `out.cells` capacity and caching consecutive identical `style_id`s.
+    fn fill_render_row_from_vt(
+        vt: &Vt,
+        cols: usize,
+        display_offset: usize,
+        vrow: usize,
+        wrapped: bool,
+        cells: &[vt::RenderCell],
+        out: &mut Row,
+    ) {
+        let line = vrow as i32 - display_offset as i32;
         let r0 = cells
             .iter()
             .any(|c| c.raw.has_hyperlink)
-            .then(|| self.row_ref(line))
-            .flatten();
-        let mut row: Vec<GCell> = cells
-            .iter()
-            .enumerate()
-            .map(|(x, c)| {
-                let pen = c.style.as_ref().map(Pen::from_style).unwrap_or_default();
-                let link = r0
-                    .filter(|_| c.raw.has_hyperlink)
-                    .and_then(|r0| vt::hyperlink(&GridRef { x: x as u16, ..r0 }));
-                gcell(&c.raw, pen, &c.graphemes, link)
+            .then(|| {
+                if line >= 0 {
+                    vt.active_ref(0, line as u32)
+                } else {
+                    let y = vt.history() as i32 + line;
+                    (y >= 0).then(|| vt.screen_ref(0, y as u32)).flatten()
+                }
             })
-            .collect();
-        row.resize(self.cols, GCell::blank());
-        Row {
-            cells: row,
-            wrapped,
+            .flatten();
+        out.cells.clear();
+        if out.cells.capacity() < cols {
+            out.cells.reserve(cols - out.cells.len());
         }
+        let mut last_pen: Option<(u16, Pen)> = None;
+        for (x, c) in cells.iter().enumerate() {
+            let pen = if let Some(style) = c.style.as_ref() {
+                if c.raw.style_id != 0 {
+                    if let Some((id, p)) = last_pen
+                        && id == c.raw.style_id
+                    {
+                        p
+                    } else {
+                        let p = Pen::from_style(style);
+                        last_pen = Some((c.raw.style_id, p));
+                        p
+                    }
+                } else {
+                    Pen::from_style(style)
+                }
+            } else {
+                Pen::default()
+            };
+            let link = r0
+                .filter(|_| c.raw.has_hyperlink)
+                .and_then(|r0| vt::hyperlink(&GridRef { x: x as u16, ..r0 }));
+            out.cells.push(gcell(&c.raw, pen, &c.graphemes, link));
+        }
+        out.cells.resize(cols, GCell::blank());
+        out.wrapped = wrapped;
     }
 
     fn fold_projection_active(&self) -> bool {
@@ -1840,9 +1959,12 @@ impl Terminal {
                 fold_dropped = true;
             }
         }
+        self.blocks_layout_state = self.current_blocks_layout_state();
+        self.bump_blocks_generation();
         if fold_dropped {
             self.fold_generation = self.fold_generation.wrapping_add(1);
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
     }
 
@@ -1854,6 +1976,7 @@ impl Terminal {
             && !clean.is_empty()
         {
             last.command_line = Some(clean);
+            self.bump_blocks_generation();
             return;
         }
         self.pending_command_line = Some(clean);
@@ -1915,6 +2038,8 @@ impl Terminal {
             last.last_end_row = prompt_abs;
             last.end_col = 0;
             last.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
+            self.blocks_layout_state = self.current_blocks_layout_state();
+            self.bump_blocks_generation();
             return;
         }
         let id = self.alloc_block_id();
@@ -1951,6 +2076,7 @@ impl Terminal {
             let anchor = self.track(self.cursor_point());
             if let Some(last) = self.blocks.back_mut() {
                 last.input_anchor = anchor;
+                self.bump_blocks_generation();
             }
         }
     }
@@ -2089,6 +2215,8 @@ impl Terminal {
             last.phase = BlockPhase::Running;
             last.started_at = Some(now);
             last.has_output = false;
+            self.blocks_layout_state = self.current_blocks_layout_state();
+            self.bump_blocks_generation();
         }
     }
 
@@ -2155,6 +2283,7 @@ impl Terminal {
         };
         let block = &mut self.blocks[idx];
         block.has_output = has_output;
+        let missing_end_anchor = has_output && end_anchor.is_none();
         block.end_anchor = end_anchor;
         block.last_end_row = end_abs;
         block.end_col = end_col;
@@ -2165,6 +2294,11 @@ impl Terminal {
         block.duration_ms = block
             .started_at
             .map(|s| now.saturating_duration_since(s).as_millis() as u64);
+        if missing_end_anchor {
+            self.scrollback_top_pin = None;
+        }
+        self.blocks_layout_state = self.current_blocks_layout_state();
+        self.bump_blocks_generation();
     }
 
     fn reconcile_blocks_after_vt_change(&mut self) -> bool {
@@ -2172,23 +2306,96 @@ impl Terminal {
             return false;
         }
         self.sample_zero_sb_scroll();
+        if self.blocks.is_empty() {
+            self.scrollback_top_pin = None;
+            return false;
+        }
         let mut fold_changed = false;
+        let mut blocks_changed = false;
         let zero_scrollback = self.cfg.scrollback == 0;
-        let scrolled_total = self.zero_sb_scrolled_total;
 
-        let mut kept: VecDeque<CommandBlock> = VecDeque::with_capacity(self.blocks.len());
-        for mut block in std::mem::take(&mut self.blocks) {
-            let prompt_pt = block
-                .prompt_anchor
-                .as_ref()
-                .and_then(|t| t.screen_point());
-            let output_pt = block
-                .output_anchor
-                .as_ref()
-                .and_then(|t| t.screen_point());
-            let end_pt = block.end_anchor.as_ref().and_then(|t| t.screen_point());
+        if !zero_scrollback {
+            if self.blocks.len() <= MAX_COMMAND_BLOCKS
+                && self
+                    .scrollback_top_pin
+                    .as_ref()
+                    .is_some_and(vt::Tracked::has_value)
+            {
+                return false;
+            }
+            self.blocks.retain_mut(|block| {
+                let (evicted, prompt_lost) = match block.phase {
+                    BlockPhase::Prompt => {
+                        let prompt_alive = block
+                            .prompt_anchor
+                            .as_ref()
+                            .is_some_and(vt::Tracked::has_value);
+                        (block.prompt_anchor.is_some() && !prompt_alive, !prompt_alive)
+                    }
+                    BlockPhase::Running => {
+                        let prompt_alive = block
+                            .prompt_anchor
+                            .as_ref()
+                            .is_some_and(vt::Tracked::has_value);
+                        let evicted = block.prompt_anchor.is_some()
+                            && !prompt_alive
+                            && block
+                                .output_anchor
+                                .as_ref()
+                                .is_some_and(|t| !t.has_value());
+                        (evicted, !prompt_alive)
+                    }
+                    BlockPhase::Finished => {
+                        let evicted = if block.has_output {
+                            !block.end_anchor.as_ref().is_some_and(vt::Tracked::has_value)
+                        } else if let Some(out) = &block.output_anchor {
+                            !out.has_value()
+                        } else {
+                            block
+                                .prompt_anchor
+                                .as_ref()
+                                .is_some_and(|t| !t.has_value())
+                        };
+                        let prompt_lost = !evicted
+                            && block.folded
+                            && !block
+                                .prompt_anchor
+                                .as_ref()
+                                .is_some_and(vt::Tracked::has_value);
+                        (evicted, prompt_lost)
+                    }
+                };
+                if evicted {
+                    blocks_changed = true;
+                    if block.folded {
+                        fold_changed = true;
+                    }
+                    return false;
+                }
+                if prompt_lost && block.folded {
+                    block.folded = false;
+                    blocks_changed = true;
+                    fold_changed = true;
+                }
+                true
+            });
+        } else {
+            let scrolled_total = self.zero_sb_scrolled_total;
+            let mut prompt_at_zero: Vec<bool> = Vec::with_capacity(self.blocks.len());
+            let mut at_zero_count = 0usize;
+            let mut last_at_zero = 0usize;
 
-            let zero_sb_evicted = if zero_scrollback {
+            self.blocks.retain_mut(|block| {
+                let prompt_pt = block
+                    .prompt_anchor
+                    .as_ref()
+                    .and_then(|t| t.screen_point());
+                let output_pt = block
+                    .output_anchor
+                    .as_ref()
+                    .and_then(|t| t.screen_point());
+                let end_pt = block.end_anchor.as_ref().and_then(|t| t.screen_point());
+
                 let delta = scrolled_total.saturating_sub(block.zero_sb_anchor_scroll) as usize;
                 let pushed_past = delta > block.last_end_row;
                 let clamped_end = block.phase == BlockPhase::Finished
@@ -2199,88 +2406,99 @@ impl Terminal {
                     block.last_end_row -= delta;
                     block.zero_sb_anchor_scroll = scrolled_total;
                 }
-                pushed_past || clamped_end
-            } else {
-                false
-            };
+                let zero_sb_evicted = pushed_past || clamped_end;
 
-            let evicted = zero_sb_evicted
-                || match block.phase {
-                    BlockPhase::Prompt => block.prompt_anchor.is_some() && prompt_pt.is_none(),
-                    BlockPhase::Running => {
-                        block.prompt_anchor.is_some()
-                            && prompt_pt.is_none()
-                            && block.output_anchor.is_some()
-                            && output_pt.is_none()
-                    }
-                    BlockPhase::Finished => {
-                        if block.has_output {
-                            end_pt.is_none()
-                                || (zero_scrollback
-                                    && matches!((output_pt, end_pt), (Some((_, oy)), Some((_, ey))) if ey < oy))
-                        } else if block.output_anchor.is_some() {
-                            output_pt.is_none()
-                        } else {
-                            block.prompt_anchor.is_some() && prompt_pt.is_none()
+                let evicted = zero_sb_evicted
+                    || match block.phase {
+                        BlockPhase::Prompt => block.prompt_anchor.is_some() && prompt_pt.is_none(),
+                        BlockPhase::Running => {
+                            block.prompt_anchor.is_some()
+                                && prompt_pt.is_none()
+                                && block.output_anchor.is_some()
+                                && output_pt.is_none()
                         }
-                    }
-                };
-            if evicted {
-                if block.folded {
-                    fold_changed = true;
-                }
-                continue;
-            }
-
-            let prompt_lost = prompt_pt.is_none()
-                || (zero_scrollback
-                    && block.output_below_prompt
-                    && matches!((prompt_pt, output_pt), (Some((_, 0)), Some((_, 0)))));
-            if prompt_lost && block.folded {
-                block.folded = false;
-                fold_changed = true;
-            }
-            kept.push_back(block);
-        }
-
-        if zero_scrollback {
-            // Detect (0, 0) clamping stacking when scrollback == 0: if a newer block's prompt
-            // sits at row 0, any older finished block whose prompt also clamped to row 0 was
-            // pushed off the top.
-            let mut idx = 0;
-            while idx + 1 < kept.len() {
-                let newer_at_zero = kept
-                    .range(idx + 1..)
-                    .any(|b| b.prompt_anchor.as_ref().and_then(|t| t.screen_point()).is_some_and(|(_, y)| y == 0));
-                let older_at_zero = kept[idx]
-                    .prompt_anchor
-                    .as_ref()
-                    .and_then(|t| t.screen_point())
-                    .is_some_and(|(_, y)| y == 0);
-                if newer_at_zero && older_at_zero && kept[idx].phase == BlockPhase::Finished {
-                    if let Some(removed) = kept.remove(idx)
-                        && removed.folded
-                    {
+                        BlockPhase::Finished => {
+                            if block.has_output {
+                                end_pt.is_none()
+                                    || matches!((output_pt, end_pt), (Some((_, oy)), Some((_, ey))) if ey < oy)
+                            } else if block.output_anchor.is_some() {
+                                output_pt.is_none()
+                            } else {
+                                block.prompt_anchor.is_some() && prompt_pt.is_none()
+                            }
+                        }
+                    };
+                if evicted {
+                    blocks_changed = true;
+                    if block.folded {
                         fold_changed = true;
                     }
-                } else {
+                    return false;
+                }
+
+                let prompt_lost = prompt_pt.is_none()
+                    || (block.output_below_prompt
+                        && matches!((prompt_pt, output_pt), (Some((_, 0)), Some((_, 0)))));
+                if prompt_lost && block.folded {
+                    block.folded = false;
+                    blocks_changed = true;
+                    fold_changed = true;
+                }
+
+                let is_zero = matches!(prompt_pt, Some((_, 0)));
+                if is_zero {
+                    at_zero_count += 1;
+                    last_at_zero = prompt_at_zero.len();
+                }
+                prompt_at_zero.push(is_zero);
+                true
+            });
+
+            if at_zero_count > 1 {
+                // Detect (0, 0) clamping stacking when scrollback == 0 in a single O(B) pass:
+                // if a newer block's prompt sits at row 0, any older finished block whose prompt
+                // also clamped to row 0 was pushed off the top.
+                let mut idx = 0usize;
+                self.blocks.retain(|block| {
+                    let cur = idx;
                     idx += 1;
+                    if cur < last_at_zero
+                        && prompt_at_zero[cur]
+                        && block.phase == BlockPhase::Finished
+                    {
+                        blocks_changed = true;
+                        if block.folded {
+                            fold_changed = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+
+        while self.blocks.len() > MAX_COMMAND_BLOCKS {
+            if let Some(old) = self.blocks.pop_front() {
+                blocks_changed = true;
+                if old.folded {
+                    fold_changed = true;
                 }
             }
         }
+        self.scrollback_top_pin = if !zero_scrollback && !self.blocks.is_empty() {
+            self.vt.track(0, 0)
+        } else {
+            None
+        };
 
-        while kept.len() > MAX_COMMAND_BLOCKS {
-            if let Some(old) = kept.pop_front()
-                && old.folded
-            {
-                fold_changed = true;
-            }
+        if blocks_changed {
+            self.bump_blocks_generation();
         }
-        self.blocks = kept;
-
         if fold_changed {
             self.fold_generation = self.fold_generation.wrapping_add(1);
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
         fold_changed
     }
@@ -2575,7 +2793,9 @@ impl Terminal {
 
         self.blocks[idx].folded = folded;
         self.fold_generation = self.fold_generation.wrapping_add(1);
+        self.bump_blocks_generation();
         self.frame_rows.clear();
+        self.folded_cache_key = None;
         self.generation += 1;
 
         if self.fold_projection_active() {
@@ -2631,28 +2851,89 @@ impl Terminal {
         }
     }
 
+    #[cfg(test)]
     fn extract_row_plain(&self, line: i32, start_col: usize) -> (String, bool) {
-        let row = self.read_row(line);
-        let wrapped = row.wrapped;
-        let end = exported_cells(&row);
-        let start = start_col.min(end);
+        let Some(r0) = self.row_ref(line) else {
+            return (String::new(), false);
+        };
+        let mut styles = Vec::new();
+        self.extract_row_plain_at(&r0, start_col, &mut styles)
+    }
+
+    fn extract_row_plain_at(
+        &self,
+        r0: &GridRef,
+        start_col: usize,
+        styles: &mut Vec<(u16, PlainStyleInfo)>,
+    ) -> (String, bool) {
+        let wrapped = vt::row_wrapped(r0);
         let mut text = String::new();
         let mut blanked = false;
-        for c in &row.cells[start..end] {
-            if c.is_spacer() {
+        let mut last_non_blank_len = 0usize;
+        let mut last_raw = None;
+        for x in start_col..self.cols {
+            let r = GridRef { x: x as u16, ..*r0 };
+            let c = match vt::raw_cell(&r) {
+                Some(raw) => match last_raw {
+                    Some((prev, decoded)) if prev == raw => decoded,
+                    _ => {
+                        let decoded = vt::decode_plain_cell(raw);
+                        last_raw = Some((raw, decoded));
+                        decoded
+                    }
+                },
+                None => vt::PlainCell::default(),
+            };
+            if c.wide == vt::SPACER_TAIL || c.wide == vt::SPACER_HEAD {
                 continue;
             }
-            if c.pen.attrs & A_HIDDEN != 0 {
-                text.push_str(if c.wide == Width::Wide { "  " } else { " " });
+            let style_info = if c.has_styling {
+                match styles.iter().find(|(id, _)| *id == c.style_id) {
+                    Some(&(_, info)) => info,
+                    None => {
+                        let info = PlainStyleInfo::from_style(&vt::style(&r));
+                        styles.push((c.style_id, info));
+                        info
+                    }
+                }
+            } else {
+                PlainStyleInfo {
+                    hidden: false,
+                    keeps_trailing_space: false,
+                }
+            };
+            let keeps_trailing = style_info.keeps_trailing_space
+                || c.tag == vt::TAG_BG_PALETTE
+                || c.tag == vt::TAG_BG_RGB;
+            let raw_ch = if style_info.hidden {
+                text.push_str(if c.wide == vt::WIDE { "  " } else { " " });
                 blanked = true;
-                continue;
+                if c.codepoint == 0 {
+                    ' '
+                } else {
+                    char::from_u32(c.codepoint).unwrap_or(' ')
+                }
+            } else if c.tag == vt::TAG_GRAPHEME {
+                vt::push_graphemes(&r, c.codepoint, &mut text)
+            } else {
+                let ch = if c.codepoint == 0 {
+                    ' '
+                } else {
+                    char::from_u32(c.codepoint).unwrap_or(' ')
+                };
+                text.push(ch);
+                ch
+            };
+            if raw_ch != ' ' || keeps_trailing {
+                last_non_blank_len = text.len();
             }
-            text.push(c.ch);
-            text.extend(c.zw.iter());
         }
-        if blanked && !wrapped {
-            let kept = text.trim_end_matches(' ').len();
-            text.truncate(kept);
+        if !wrapped {
+            text.truncate(last_non_blank_len);
+            if blanked {
+                let kept = text.trim_end_matches(' ').len();
+                text.truncate(kept);
+            }
         }
         (text, wrapped)
     }
@@ -2671,6 +2952,9 @@ impl Terminal {
         } else {
             max_bytes.min(MAX_BLOCK_EXTRACT_BYTES)
         };
+        let batch_refs = self.line_refs(start_line, end_line);
+        let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
+        let mut prev_node = None;
         let mut out = String::new();
         let mut pending_newline = false;
         for (idx, line) in (start_line..=end_line).enumerate() {
@@ -2679,7 +2963,21 @@ impl Terminal {
             } else {
                 0
             };
-            let (row_text, wrapped) = self.extract_row_plain(line, col0);
+            let r0 = batch_refs
+                .as_ref()
+                .and_then(|refs| refs.get(idx))
+                .copied()
+                .or_else(|| self.row_ref(line));
+            let (row_text, wrapped) = match r0 {
+                Some(r0) => {
+                    if prev_node != Some(r0.node) {
+                        plain_styles.clear();
+                        prev_node = Some(r0.node);
+                    }
+                    self.extract_row_plain_at(&r0, col0, &mut plain_styles)
+                }
+                None => (String::new(), false),
+            };
             if pending_newline {
                 if out.len() >= capped_max {
                     break;
@@ -2739,6 +3037,9 @@ impl Terminal {
                 let scan_start =
                     (end_line + 1 - MAX_FAILURE_CONTEXT_LINES as i32).max(start_line);
                 let line_truncated = scan_start > start_line;
+                let batch_refs = self.line_refs(scan_start, end_line);
+                let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
+                let mut prev_node = None;
                 let mut raw_tail = String::new();
                 let mut pending_newline = false;
                 for (idx, line) in (scan_start..=end_line).enumerate() {
@@ -2747,7 +3048,21 @@ impl Terminal {
                     } else {
                         0
                     };
-                    let (row_text, wrapped) = self.extract_row_plain(line, col0);
+                    let r0 = batch_refs
+                        .as_ref()
+                        .and_then(|refs| refs.get(idx))
+                        .copied()
+                        .or_else(|| self.row_ref(line));
+                    let (row_text, wrapped) = match r0 {
+                        Some(r0) => {
+                            if prev_node != Some(r0.node) {
+                                plain_styles.clear();
+                                prev_node = Some(r0.node);
+                            }
+                            self.extract_row_plain_at(&r0, col0, &mut plain_styles)
+                        }
+                        None => (String::new(), false),
+                    };
                     let clean_row = sanitize_failure_text(&row_text);
                     if pending_newline {
                         raw_tail.push('\n');
@@ -3104,6 +3419,7 @@ impl Terminal {
             self.links.clear();
             self.link_list.clear();
             self.links_gen += 1;
+            self.folded_cache_key = None;
             for r in self.frame_rows.iter_mut().flatten() {
                 r.encoded = None;
             }
@@ -3236,6 +3552,7 @@ impl Terminal {
         };
         if self.frame_deco != deco {
             self.frame_deco = deco;
+            self.folded_cache_key = None;
             for r in self.frame_rows.iter_mut().flatten() {
                 r.encoded = None;
             }
@@ -3249,61 +3566,145 @@ impl Terminal {
             focused_match: focused_match.as_ref(),
         };
         let mut lines = Vec::new();
-        let mut folded_screen_rows: Vec<Row> = Vec::new();
-        let mut unprojected_cache: Vec<Option<CachedRow>> = Vec::new();
+        let frame_cache: Vec<Option<CachedRow>>;
 
         if let Some(proj) = &projection {
-            // Bypass vt::Render rows while fold projection is active so rows shifted from
-            // above the physical viewport always render accurately.
-            self.frame_rows.clear();
-            let viewport_top_proj = effective_history.saturating_sub(display_offset);
-            folded_screen_rows.reserve(rows);
-            for (vrow, row_hash) in view.row_hashes.iter_mut().enumerate().take(rows) {
-                let proj_abs = viewport_top_proj + vrow;
-                let proj_line = vrow as i32 - display_offset as i32;
-                let (row, phys_line) = match proj.row_at(proj_abs) {
-                    ProjectedRow::Physical(phys_abs) => {
-                        let pl = phys_abs as i32 - history as i32;
-                        (self.read_row(pl), Some(pl))
+            let fold_key = (
+                self.generation,
+                self.fold_generation,
+                display_offset,
+                deco,
+                self.links_gen,
+            );
+            let cache_hit = self.folded_cache_key == Some(fold_key)
+                && self.frame_rows.len() == rows
+                && self.frame_rows.iter().all(Option::is_some);
+            if !cache_hit {
+                let viewport_top_proj = effective_history.saturating_sub(display_offset);
+                let mut projected: Vec<ProjectedRow> = Vec::with_capacity(rows);
+                for vrow in 0..rows {
+                    projected.push(proj.row_at(viewport_top_proj + vrow));
+                }
+                let mut phys_refs: Vec<Option<GridRef>> = vec![None; rows];
+                let mut i = 0;
+                while i < rows {
+                    if let ProjectedRow::Physical(start_abs) = projected[i] {
+                        let mut j = i + 1;
+                        while j < rows
+                            && matches!(projected[j], ProjectedRow::Physical(a) if a == start_abs + (j - i))
+                        {
+                            j += 1;
+                        }
+                        let end_abs = start_abs + (j - i) - 1;
+                        if let (Ok(sy), Ok(ey)) =
+                            (u32::try_from(start_abs), u32::try_from(end_abs))
+                            && let Some(refs) = self.vt.row_refs(sy, ey)
+                        {
+                            for (k, r) in refs.into_iter().enumerate() {
+                                phys_refs[i + k] = Some(r);
+                            }
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
                     }
-                    ProjectedRow::Summary { .. } | ProjectedRow::Blank => (
-                        Row {
-                            cells: vec![GCell::blank(); cols],
-                            wrapped: false,
-                        },
-                        None,
-                    ),
-                };
-                let (cells, clusters, hash) =
-                    self.frame_row(&row, phys_line, proj_line, &colors, &hl);
-                if full || *row_hash != hash {
-                    *row_hash = hash;
+                }
+                self.frame_rows.clear();
+                self.frame_rows.reserve(rows);
+                for vrow in 0..rows {
+                    let proj_line = vrow as i32 - display_offset as i32;
+                    let (row, phys_line) = match projected[vrow] {
+                        ProjectedRow::Physical(phys_abs) => {
+                            let pl = phys_abs as i32 - history as i32;
+                            let row = match phys_refs[vrow] {
+                                Some(r) => self.read_row_at(&r),
+                                None => self.read_row(pl),
+                            };
+                            (row, Some(pl))
+                        }
+                        ProjectedRow::Summary { .. } | ProjectedRow::Blank => (
+                            Row {
+                                cells: vec![GCell::blank(); cols],
+                                wrapped: false,
+                            },
+                            None,
+                        ),
+                    };
+                    let encoded = self.frame_row(&row, phys_line, proj_line, &colors, &hl);
+                    self.frame_rows.push(Some(CachedRow {
+                        row,
+                        encoded: Some(encoded),
+                    }));
+                }
+                self.folded_cache_key = Some(fold_key);
+            }
+            for (vrow, row_hash) in view.row_hashes.iter_mut().enumerate().take(rows) {
+                let cached = self.frame_rows[vrow].as_ref().expect("filled above");
+                if let Some((cells, clusters, hash)) = &cached.encoded
+                    && (full || *row_hash != *hash)
+                {
+                    *row_hash = *hash;
                     lines.push(FrameRow {
                         row: vrow as u16,
-                        cells,
-                        clusters,
+                        cells: cells.clone(),
+                        clusters: clusters.clone(),
                     });
                 }
-                folded_screen_rows.push(row);
             }
+            frame_cache = std::mem::take(&mut self.frame_rows);
         } else {
-            if render_full || self.frame_rows.len() != rows {
+            let force_all = self.folded_cache_key.take().is_some()
+                || render_full
+                || self.frame_rows.len() != rows;
+            if self.frame_rows.len() != rows {
                 self.frame_rows = (0..rows).map(|_| None).collect();
             }
-            let mut fresh = Vec::new();
-            let cached = &self.frame_rows;
-            self.render.rows(
-                |y, dirty| dirty || cached.get(y).is_none_or(Option::is_none),
-                |y, _, wrapped, cells| {
-                    if let Some(cells) = cells {
-                        fresh.push((y, wrapped, cells));
+            let vt = &self.vt;
+            let frame_rows = &mut self.frame_rows;
+            let mut visited = 0usize;
+            self.render.for_each_row_with(
+                frame_rows,
+                |frame_rows, y, dirty| {
+                    force_all || dirty || frame_rows.get(y).is_none_or(Option::is_none)
+                },
+                |frame_rows, y, _, wrapped, cells| {
+                    visited = visited.max(y + 1);
+                    if let Some(cells) = cells
+                        && y < rows
+                    {
+                        if let Some(existing) = &mut frame_rows[y] {
+                            Self::fill_render_row_from_vt(
+                                vt,
+                                cols,
+                                display_offset,
+                                y,
+                                wrapped,
+                                cells,
+                                &mut existing.row,
+                            );
+                            existing.encoded = None;
+                        } else {
+                            let mut row = Row {
+                                cells: Vec::with_capacity(cols),
+                                wrapped: false,
+                            };
+                            Self::fill_render_row_from_vt(
+                                vt,
+                                cols,
+                                display_offset,
+                                y,
+                                wrapped,
+                                cells,
+                                &mut row,
+                            );
+                            frame_rows[y] = Some(CachedRow { row, encoded: None });
+                        }
                     }
                 },
             );
-            for (y, wrapped, cells) in fresh {
-                if y < rows {
-                    let row = self.render_row(y, wrapped, cells);
-                    self.frame_rows[y] = Some(CachedRow { row, encoded: None });
+            if force_all && visited < rows {
+                for slot in &mut self.frame_rows[visited..] {
+                    *slot = None;
                 }
             }
             for vrow in 0..rows {
@@ -3329,17 +3730,13 @@ impl Terminal {
                 }
                 self.frame_rows[vrow] = Some(cached);
             }
-            unprojected_cache = std::mem::take(&mut self.frame_rows);
+            frame_cache = std::mem::take(&mut self.frame_rows);
         }
 
-        let screen: Vec<&Row> = if projection.is_some() {
-            folded_screen_rows.iter().collect()
-        } else {
-            unprojected_cache
-                .iter()
-                .map(|c| &c.as_ref().expect("filled above").row)
-                .collect()
-        };
+        let screen: Vec<&Row> = frame_cache
+            .iter()
+            .map(|c| &c.as_ref().expect("filled above").row)
+            .collect();
 
         let mut peek = None;
         if has_peek {
@@ -3477,9 +3874,7 @@ impl Terminal {
         }
 
         drop(screen);
-        if projection.is_none() {
-            self.frame_rows = unprojected_cache;
-        }
+        self.frame_rows = frame_cache;
 
         let meta = FrameMeta {
             cursor,
@@ -4000,7 +4395,23 @@ impl Terminal {
 
     /// Lines where prompts begin (libghostty-vt's OSC 133 prompt rows).
     fn prompt_lines(&self) -> Vec<i32> {
-        let top = -i32::try_from(self.vt.history()).unwrap_or(i32::MAX);
+        let history = self.vt.history();
+        let total = history + self.rows;
+        if total == 0 {
+            return Vec::new();
+        }
+        let top = -i32::try_from(history).unwrap_or(i32::MAX);
+        if let Ok(last_y) = u32::try_from(total - 1)
+            && let Some(refs) = self.vt.row_refs(0, last_y)
+        {
+            return refs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    (vt::row_prompt(r) == vt::RowPrompt::PROMPT).then_some(top + i as i32)
+                })
+                .collect();
+        }
         (top..self.rows as i32)
             .filter(|&line| {
                 self.row_ref(line)
@@ -4398,18 +4809,26 @@ impl Terminal {
         self.collect_events();
         self.vt.set_selection(None);
         self.copy_mode = None;
+        self.scrollback_top_pin = None;
         self.reconcile_blocks_after_vt_change();
+        self.sync_blocks_layout_generation();
         if self.fold_projection_active() {
             let proj_hist = self.fold_projection().projected_history(self.rows);
             self.folded_display_offset =
                 Some(self.folded_display_offset.unwrap_or(0).min(proj_hist));
             if had_copy {
                 self.fold_generation = self.fold_generation.wrapping_add(1);
+                self.bump_blocks_generation();
                 self.frame_rows.clear();
+                self.folded_cache_key = None;
             }
         } else if self.folded_display_offset.take().is_some() || had_copy {
             self.fold_generation = self.fold_generation.wrapping_add(1);
+            if !self.blocks.is_empty() {
+                self.bump_blocks_generation();
+            }
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
         self.generation += 1;
     }
@@ -4451,10 +4870,14 @@ impl Terminal {
         self.blocks.clear();
         self.pending_command_line = None;
         self.folded_display_offset = None;
+        self.scrollback_top_pin = None;
         self.zero_scrollback_ref = None;
         self.zero_sb_scrolled_total = 0;
         self.fold_generation = self.fold_generation.wrapping_add(1);
+        self.bump_blocks_generation();
+        self.blocks_layout_state = (0, 0, self.rows, None);
         self.frame_rows.clear();
+        self.folded_cache_key = None;
         self.scrollback_cleared = true;
         self.scrollback_join_intact = false;
         self.after_write();
@@ -4521,35 +4944,60 @@ impl Terminal {
 
     /// Lines `top..=bottom` as (text, soft-wrapped) with optional SGR attributes.
     fn export_lines(&self, top: i32, bottom: i32, ansi: bool) -> Vec<(String, bool)> {
-        let mut out = Vec::new();
+        if top > bottom {
+            return Vec::new();
+        }
+        let count = (bottom - top + 1) as usize;
+        let mut out = Vec::with_capacity(count);
+        let batch_refs = self.line_refs(top, bottom);
+        if !ansi {
+            let mut plain_styles: Vec<(u16, PlainStyleInfo)> = Vec::new();
+            let mut prev_node = None;
+            for (idx, line) in (top..=bottom).enumerate() {
+                let r0 = batch_refs
+                    .as_ref()
+                    .and_then(|refs| refs.get(idx))
+                    .copied()
+                    .or_else(|| self.row_ref(line));
+                let pair = match r0 {
+                    Some(r0) => {
+                        if prev_node != Some(r0.node) {
+                            plain_styles.clear();
+                            prev_node = Some(r0.node);
+                        }
+                        self.extract_row_plain_at(&r0, 0, &mut plain_styles)
+                    }
+                    None => (String::new(), false),
+                };
+                out.push(pair);
+            }
+            return out;
+        }
         let mut sgr = SgrState::default();
-        for line in top..=bottom {
-            let row = self.read_row(line);
+        for (idx, line) in (top..=bottom).enumerate() {
+            let r0 = batch_refs
+                .as_ref()
+                .and_then(|refs| refs.get(idx))
+                .copied()
+                .or_else(|| self.row_ref(line));
+            let row = match r0 {
+                Some(r0) => self.read_row_at(&r0),
+                None => Row {
+                    cells: vec![GCell::blank(); self.cols],
+                    wrapped: false,
+                },
+            };
             let wrapped = row.wrapped;
             let mut text = String::new();
-            let mut blanked = false;
             for c in &row.cells[..exported_cells(&row)] {
                 if c.is_spacer() {
                     continue;
                 }
-                // Concealed text (SGR 8) is not shown, so plain text has a blank per cell of
-                // it; the styled export keeps it, concealed, for the copy it rebuilds.
-                if !ansi && c.pen.attrs & A_HIDDEN != 0 {
-                    text.push_str(if c.wide == Width::Wide { "  " } else { " " });
-                    blanked = true;
-                    continue;
-                }
-                if ansi {
-                    sgr.transition(&c.pen, &mut text);
-                }
+                sgr.transition(&c.pen, &mut text);
                 text.push(c.ch);
                 text.extend(c.zw.iter());
             }
-            if blanked && !wrapped {
-                let kept = text.trim_end_matches(' ').len();
-                text.truncate(kept);
-            }
-            if ansi && !wrapped && sgr.has_bg() {
+            if !wrapped && sgr.has_bg() {
                 // Don't let a background color bleed into the next line on replay.
                 text.push_str("\x1b[49m");
                 if let Some(p) = &mut sgr.pen {
@@ -4720,7 +5168,9 @@ impl Terminal {
         self.collect_events();
         self.vt.set_selection(None);
         self.copy_mode = None;
+        self.scrollback_top_pin = None;
         self.reconcile_blocks_after_vt_change();
+        self.sync_blocks_layout_generation();
         if self.fold_projection_active() {
             let proj_hist = self.fold_projection().projected_history(self.rows);
             self.folded_display_offset =
@@ -4729,6 +5179,7 @@ impl Terminal {
             self.folded_display_offset = None;
         }
         self.frame_rows.clear();
+        self.folded_cache_key = None;
         self.frame_rows.shrink_to_fit();
         self.scrollback_join_intact = true;
         self.generation += 1;
@@ -4813,9 +5264,13 @@ impl Terminal {
         self.blocks.clear();
         self.pending_command_line = None;
         self.folded_display_offset = None;
+        self.scrollback_top_pin = None;
         self.zero_scrollback_ref = None;
         self.zero_sb_scrolled_total = 0;
         self.fold_generation = self.fold_generation.wrapping_add(1);
+        self.bump_blocks_generation();
+        self.blocks_layout_state = (0, 0, self.rows, None);
+        self.folded_cache_key = None;
         self.prompt_start = None;
         self.input_start = None;
 
@@ -4866,6 +5321,7 @@ impl Terminal {
         self.blocks.clear();
         self.pending_command_line = None;
         self.folded_display_offset = None;
+        self.scrollback_top_pin = None;
         self.last_output = saved_last_output;
         self.filter = saved_filter;
         self.osc = saved_osc;
@@ -5230,7 +5686,9 @@ impl Terminal {
             let vt_offset = self.vt.history().saturating_sub(phys_top);
             self.set_vt_display_offset(vt_offset as i64);
             self.fold_generation = self.fold_generation.wrapping_add(1);
+            self.bump_blocks_generation();
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
         let history = self.vt.history();
         let offset = self.vt_display_offset();
@@ -5265,7 +5723,9 @@ impl Terminal {
                 proj_hist.saturating_sub(proj_top).min(proj_hist)
             });
             self.fold_generation = self.fold_generation.wrapping_add(1);
+            self.bump_blocks_generation();
             self.frame_rows.clear();
+            self.folded_cache_key = None;
         }
     }
 
@@ -5353,21 +5813,83 @@ impl CopyGrid for Terminal {
     }
 
     fn fill_copy_row(&self, abs_row: usize, out: &mut CopyRow) {
-        out.cells.clear();
         let Some(r0) = u32::try_from(abs_row)
             .ok()
             .and_then(|y| self.vt.screen_ref(0, y))
         else {
+            out.cells.clear();
             out.cells.resize_with(self.cols, CopyCell::blank);
             out.wrapped = false;
             return;
         };
-
-        out.cells.reserve(self.cols);
         let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
+        self.fill_copy_row_at(&r0, out, &mut hidden_styles);
+    }
+
+    fn for_each_copy_row(&self, mut f: impl FnMut(usize, &CopyRow) -> bool) {
+        let total = self.total_rows();
+        if total == 0 {
+            return;
+        }
+        let batch_refs = u32::try_from(total - 1)
+            .ok()
+            .and_then(|last| self.vt.row_refs(0, last));
+        let mut row = CopyRow {
+            cells: Vec::with_capacity(self.cols),
+            wrapped: false,
+        };
+        let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
+        let mut prev_node = None;
+        for abs_row in 0..total {
+            let r0 = batch_refs
+                .as_ref()
+                .and_then(|refs| refs.get(abs_row))
+                .copied()
+                .or_else(|| u32::try_from(abs_row).ok().and_then(|y| self.vt.screen_ref(0, y)));
+            match r0 {
+                Some(r0) => {
+                    if prev_node != Some(r0.node) {
+                        hidden_styles.clear();
+                        prev_node = Some(r0.node);
+                    }
+                    self.fill_copy_row_at(&r0, &mut row, &mut hidden_styles);
+                }
+                None => {
+                    row.cells.clear();
+                    row.cells.resize_with(self.cols, CopyCell::blank);
+                    row.wrapped = false;
+                }
+            }
+            if !f(abs_row, &row) {
+                break;
+            }
+        }
+    }
+}
+
+impl Terminal {
+    fn fill_copy_row_at(
+        &self,
+        r0: &GridRef,
+        out: &mut CopyRow,
+        hidden_styles: &mut Vec<(u16, bool)>,
+    ) {
+        out.cells.clear();
+        out.cells.reserve(self.cols);
+        let mut last_raw = None;
         for x in 0..self.cols {
-            let r = GridRef { x: x as u16, ..r0 };
-            let c = vt::cell(&r);
+            let r = GridRef { x: x as u16, ..*r0 };
+            let c = match vt::raw_cell(&r) {
+                Some(raw) => match last_raw {
+                    Some((prev, decoded)) if prev == raw => decoded,
+                    _ => {
+                        let decoded = vt::decode_plain_cell(raw);
+                        last_raw = Some((raw, decoded));
+                        decoded
+                    }
+                },
+                None => vt::PlainCell::default(),
+            };
             let hidden = if c.has_styling {
                 match hidden_styles.iter().find(|(id, _)| *id == c.style_id) {
                     Some((_, h)) => *h,
@@ -5423,7 +5945,26 @@ impl CopyGrid for Terminal {
                 hidden,
             });
         }
-        out.wrapped = vt::row_wrapped(&r0);
+        out.wrapped = vt::row_wrapped(r0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlainStyleInfo {
+    hidden: bool,
+    keeps_trailing_space: bool,
+}
+
+impl PlainStyleInfo {
+    fn from_style(s: &vt::Style) -> Self {
+        let hidden = s.flags & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE != 0;
+        let keeps_trailing_space = s.bg_color.tag != vt::COLOR_NONE
+            || s.flags & ghostty_vt_rs_sys::STYLE_FLAG_INVERSE != 0
+            || (s.flags & ghostty_vt_rs_sys::STYLE_UNDERLINE_MASK) != 0;
+        Self {
+            hidden,
+            keeps_trailing_space,
+        }
     }
 }
 
@@ -5499,27 +6040,86 @@ fn for_each_match(
     while line > top_limit && t.row_wrapped(line - 1) {
         line -= 1;
     }
-    while line <= end {
-        // One logical line: its text and where each character is.
-        let mut text = String::new();
-        let mut at: Vec<(usize, Point)> = Vec::new();
+    let base_line = line;
+    let batch_refs = t.line_refs(base_line, end);
+    let mut text = String::new();
+    let mut at: Vec<(usize, Point)> = Vec::new();
+    let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
+    let mut prev_node = None;
+    let mut last_raw = None;
+
+    let mut scan_logical_line = |mut cur_line: i32| -> (i32, bool) {
+        text.clear();
+        at.clear();
         loop {
-            let row = t.read_row(line);
-            for (col, c) in row.cells.iter().enumerate() {
-                if c.is_spacer() {
-                    continue;
+            let r0 = batch_refs
+                .as_ref()
+                .and_then(|refs| {
+                    usize::try_from(cur_line - base_line)
+                        .ok()
+                        .and_then(|i| refs.get(i))
+                })
+                .copied()
+                .or_else(|| t.row_ref(cur_line));
+            let wrapped = if let Some(r0) = r0 {
+                if prev_node != Some(r0.node) {
+                    hidden_styles.clear();
+                    prev_node = Some(r0.node);
                 }
-                at.push((text.len(), Point::new(line, col)));
-                if c.pen.attrs & A_HIDDEN != 0 {
-                    text.push_str(if c.wide == Width::Wide { "  " } else { " " });
-                } else {
-                    text.push(c.ch);
-                    text.extend(c.zw.iter());
+                for col in 0..t.cols {
+                    let r = GridRef { x: col as u16, ..r0 };
+                    let c = match vt::raw_cell(&r) {
+                        Some(raw) => match last_raw {
+                            Some((prev, decoded)) if prev == raw => decoded,
+                            _ => {
+                                let decoded = vt::decode_plain_cell(raw);
+                                last_raw = Some((raw, decoded));
+                                decoded
+                            }
+                        },
+                        None => vt::PlainCell::default(),
+                    };
+                    if c.wide == vt::SPACER_TAIL || c.wide == vt::SPACER_HEAD {
+                        continue;
+                    }
+                    at.push((text.len(), Point::new(cur_line, col)));
+                    let hidden = if c.has_styling {
+                        match hidden_styles.iter().find(|(id, _)| *id == c.style_id) {
+                            Some(&(_, h)) => h,
+                            None => {
+                                let h = vt::style(&r).flags
+                                    & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE
+                                    != 0;
+                                hidden_styles.push((c.style_id, h));
+                                h
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if hidden {
+                        text.push_str(if c.wide == vt::WIDE { "  " } else { " " });
+                    } else if c.tag == vt::TAG_GRAPHEME {
+                        vt::push_graphemes(&r, c.codepoint, &mut text);
+                    } else {
+                        let ch = if c.codepoint == 0 {
+                            ' '
+                        } else {
+                            char::from_u32(c.codepoint).unwrap_or(' ')
+                        };
+                        text.push(ch);
+                    }
                 }
-            }
-            let wrapped = row.wrapped;
-            line += 1;
-            if !wrapped || line > last_line {
+                vt::row_wrapped(&r0)
+            } else {
+                for col in 0..t.cols {
+                    at.push((text.len(), Point::new(cur_line, col)));
+                    text.push(' ');
+                }
+                false
+            };
+            cur_line += 1;
+            if !wrapped || cur_line > last_line {
                 break;
             }
         }
@@ -5536,9 +6136,54 @@ fn for_each_match(
                 continue;
             }
             if !on_match((s, e)) {
-                return;
+                return (cur_line, false);
             }
         }
+        (cur_line, true)
+    };
+
+    if let Some(refs) = batch_refs.as_deref()
+        && refs.len() >= 32
+    {
+        const CHUNK_ROWS: usize = 2048;
+        let mut idx = 0;
+        while idx < refs.len() {
+            let mut chunk_end = (idx + CHUNK_ROWS).min(refs.len());
+            // Keep soft-wrapped logical lines intact inside one chunk.
+            while chunk_end < refs.len() && vt::row_wrapped(&refs[chunk_end - 1]) {
+                chunk_end += 1;
+            }
+            let chunk = &refs[idx..chunk_end];
+            if let Some(candidates) = t.vt.search_candidate_lines(chunk, regex) {
+                for rel in candidates {
+                    let (_, keep_going) = scan_logical_line(base_line + (idx + rel) as i32);
+                    if !keep_going {
+                        return;
+                    }
+                }
+                idx = chunk_end;
+            } else {
+                let mut cur = base_line + idx as i32;
+                let chunk_last = base_line + chunk_end as i32 - 1;
+                while cur <= chunk_last {
+                    let (next_line, keep_going) = scan_logical_line(cur);
+                    if !keep_going {
+                        return;
+                    }
+                    cur = next_line;
+                }
+                idx = usize::try_from(cur - base_line).unwrap_or(refs.len());
+            }
+        }
+        return;
+    }
+
+    while line <= end {
+        let (next_line, keep_going) = scan_logical_line(line);
+        if !keep_going {
+            return;
+        }
+        line = next_line;
     }
 }
 
