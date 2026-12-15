@@ -990,3 +990,325 @@ describe("prompt submission timeout & newline normalization", () => {
     }
   });
 });
+
+describe("chat performance optimizations", () => {
+  test("PaneChatStream.mergeItems fast path handles monotonic appends, tail updates, out-of-order inserts, and cap trims", () => {
+    const stream = new PaneChatStream(3);
+    for (let seq = 1; seq <= 20; seq++) {
+      stream.applyDelta({
+        pane: 3,
+        supported: true,
+        reset: false,
+        items: [{ seq, kind: { Assistant: { text: `turn ${seq}` } } }],
+        has_more: false,
+        total_items: seq,
+      });
+    }
+    expect(stream.items.map((i) => i.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+
+    // In-place tail update preserves order without duplicating.
+    stream.applyDelta({
+      pane: 3,
+      supported: true,
+      reset: false,
+      items: [{ seq: 20, kind: { Assistant: { text: "turn 20 updated" } } }],
+      has_more: false,
+      total_items: 20,
+    });
+    expect(stream.items).toHaveLength(20);
+    expect(stream.items[19].kind).toEqual({ Assistant: { text: "turn 20 updated" } });
+
+    // Out-of-order insert falls back to sorting and maintains index integrity.
+    stream.applyDelta({
+      pane: 3,
+      supported: true,
+      reset: false,
+      items: [{ seq: 15.5, kind: { Assistant: { text: "inserted" } } }],
+      has_more: false,
+      total_items: 21,
+    });
+    expect(stream.items[15].seq).toBe(15.5);
+
+    // Updating an item after out-of-order sort still hits the right index.
+    stream.applyDelta({
+      pane: 3,
+      supported: true,
+      reset: false,
+      items: [{ seq: 15.5, kind: { Assistant: { text: "inserted v2" } } }],
+      has_more: false,
+      total_items: 21,
+    });
+    expect(stream.items[15].kind).toEqual({ Assistant: { text: "inserted v2" } });
+  });
+
+  test("parseInlineTokens handles pathological unclosed delimiters in linear time with exact output", () => {
+    const unclosedBold = "**".repeat(4000) + "tail";
+    const unclosedStar = "*a\n".repeat(4000) + "*tail";
+    const unclosedTicks = "`".repeat(4000);
+    const unclosedLinks = "[a](".repeat(3000) + ")";
+    const unclosedStrike = "~~".repeat(4000) + "tail";
+
+    const start = performance.now();
+    expect(parseInlineTokens("**unclosed bold")).toEqual([{ kind: "text", text: "**unclosed bold" }]);
+    expect(parseInlineTokens("~~unclosed strike")).toEqual([{ kind: "text", text: "~~unclosed strike" }]);
+    expect(parseInlineTokens("``bar`")).toEqual([
+      { kind: "text", text: "`" },
+      { kind: "code", text: "bar" },
+    ]);
+    expect(parseInlineTokens("[a](( [b](https://thurm.sh)")).toEqual([
+      { kind: "text", text: "[a](( " },
+      { kind: "link", label: "b", url: "https://thurm.sh/" },
+    ]);
+    expect(parseInlineTokens(unclosedBold).length).toBeGreaterThan(0);
+    expect(parseInlineTokens(unclosedStar).length).toBeGreaterThan(0);
+    expect(parseInlineTokens(unclosedTicks)).toEqual([{ kind: "text", text: unclosedTicks }]);
+    expect(parseInlineTokens(unclosedLinks).length).toBeGreaterThan(0);
+    expect(parseInlineTokens(unclosedStrike).length).toBeGreaterThan(0);
+    const elapsedMs = performance.now() - start;
+    // O(L) finishes in a few milliseconds; O(L^2) would take seconds.
+    expect(elapsedMs).toBeLessThan(500);
+  });
+
+  test("ChatPaneController coalesces rAF renders, skips unchanged updatePaneInfo, and patches incrementally", () => {
+    type StubEl = {
+      tagName: string;
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      children: StubEl[];
+      attributes: Record<string, string>;
+      hidden: boolean;
+      disabled: boolean;
+      open: boolean;
+      isConnected: boolean;
+      rows: number;
+      tabIndex: number;
+      placeholder: string;
+      value: string;
+      scrollHeight: number;
+      scrollTop: number;
+      clientHeight: number;
+      draggable: boolean;
+      returnValue: string;
+      _text: string;
+      replaceChildrenCount: number;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      append: (...nodes: Array<StubEl | string>) => void;
+      replaceChildren: (...nodes: Array<StubEl | string>) => void;
+      remove: () => void;
+      showModal: () => void;
+      close: () => void;
+      focus: () => void;
+      setSelectionRange: () => void;
+      getBoundingClientRect: () => { left: number; right: number; top: number; bottom: number };
+      classList: { toggle: () => void; add: () => void; remove: () => void };
+      textContent: string;
+    };
+
+    const makeEl = (tag: string): StubEl => {
+      const el: StubEl = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {},
+        style: {},
+        children: [],
+        attributes: {},
+        hidden: false,
+        disabled: false,
+        open: false,
+        isConnected: true,
+        rows: 1,
+        tabIndex: 0,
+        placeholder: "",
+        value: "",
+        scrollHeight: 0,
+        scrollTop: 0,
+        clientHeight: 0,
+        draggable: false,
+        returnValue: "",
+        _text: "",
+        replaceChildrenCount: 0,
+        setAttribute: (k, v) => {
+          el.attributes[k] = v;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        append: (...nodes) => {
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        replaceChildren: (...nodes) => {
+          el.replaceChildrenCount++;
+          el.children = [];
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        remove: () => {
+          el.isConnected = false;
+        },
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+        focus: () => {},
+        setSelectionRange: () => {},
+        getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+        classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+        get textContent() {
+          return el._text;
+        },
+        set textContent(v: string) {
+          el._text = v;
+        },
+      };
+      return el;
+    };
+
+    const findByClass = (node: StubEl, cls: string): StubEl | null => {
+      if (node.className.split(/\s+/).includes(cls)) return node;
+      for (const c of node.children) {
+        const hit = findByClass(c, cls);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevDlg = (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+    const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+    let nextRafId = 1;
+    const rafQueue = new Map<number, () => void>();
+    const flushRaf = () => {
+      const cbs = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of cbs) cb();
+    };
+
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (t: string) => t,
+      body: makeEl("body"),
+    };
+    (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = { prototype: { closedBy: true } };
+    (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = (cb: () => void) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id);
+    };
+
+    try {
+      const cache = new MediaBlobCache({ createObjectURL: () => "blob:1", revokeObjectURL: () => {} });
+      const ctrl = new ChatPaneController({
+        pane: 4,
+        transport: { request: async () => ({}), capabilities: () => ["agent-stream"] },
+        mediaCache: cache,
+        onToggleTerminal: () => {},
+        onFocusPane: () => {},
+      });
+
+      const root = ctrl.root as unknown as StubEl;
+      const col = findByClass(root, "chat-column")!;
+
+      // Initial updatePaneInfo schedules 1 rAF render.
+      ctrl.updatePaneInfo({
+        id: 4,
+        title: "Claude",
+        cwd: "/repo",
+        agent: { status: "Working", name: "Claude", kind: "claude" },
+      });
+      expect(rafQueue.size).toBe(1);
+      flushRaf();
+
+      // Repeated updatePaneInfo with identical chat-relevant fields must NOT schedule another render!
+      ctrl.updatePaneInfo({
+        id: 4,
+        title: "Claude",
+        cwd: "/repo",
+        agent: { status: "Working", name: "Claude", kind: "claude" },
+      });
+      expect(rafQueue.size).toBe(0);
+
+      // First turn arrives (transitions empty -> non-empty).
+      ctrl.applyDelta({
+        pane: 4,
+        supported: true,
+        reset: false,
+        has_more: false,
+        total_items: 2,
+        items: [
+          { seq: 1, kind: { User: { text: "Explain X" } } },
+          { seq: 2, kind: { Assistant: { text: "Part 1" } } },
+        ],
+      });
+      expect(rafQueue.size).toBe(1);
+      flushRaf();
+      expect(col.children).toHaveLength(2);
+      const userEl = col.children[0];
+      const assistantEl = col.children[1];
+      const colReplacesBeforeStream = col.replaceChildrenCount;
+
+      // Burst of 20 streaming deltas coalesces into 1 rAF, never clears col, and keeps userEl untouched!
+      for (let i = 2; i <= 21; i++) {
+        ctrl.applyDelta({
+          pane: 4,
+          supported: true,
+          reset: false,
+          has_more: false,
+          total_items: 2,
+          items: [{ seq: 2, kind: { Assistant: { text: `Part ${i}` } } }],
+        });
+      }
+      expect(rafQueue.size).toBe(1);
+      flushRaf();
+      expect(col.replaceChildrenCount).toBe(colReplacesBeforeStream);
+      expect(col.children[0]).toBe(userEl);
+      expect(col.children[1]).toBe(assistantEl);
+      expect(userEl.replaceChildrenCount).toBe(1); // Never re-populated!
+      expect(assistantEl.replaceChildrenCount).toBe(2); // Patched once for all 20 coalesced deltas!
+
+      // Appending a new turn uses append() without clearing col or touching earlier turns.
+      ctrl.applyDelta({
+        pane: 4,
+        supported: true,
+        reset: false,
+        has_more: false,
+        total_items: 3,
+        items: [{ seq: 3, kind: { User: { text: "Follow-up" } } }],
+      });
+      flushRaf();
+      expect(col.children).toHaveLength(3);
+      expect(col.replaceChildrenCount).toBe(colReplacesBeforeStream);
+      expect(col.children[0]).toBe(userEl);
+      expect(col.children[1]).toBe(assistantEl);
+
+      // Disposing cancels any queued rAF.
+      ctrl.applyDelta({
+        pane: 4,
+        supported: true,
+        reset: false,
+        has_more: false,
+        total_items: 4,
+        items: [{ seq: 4, kind: { Assistant: { text: "pending" } } }],
+      });
+      expect(rafQueue.size).toBe(1);
+      ctrl.dispose(false);
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+      if (prevDlg === undefined) delete (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+      else (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = prevDlg;
+      if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+      else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+      if (prevCancelRaf === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+      else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
+    }
+  });
+});
