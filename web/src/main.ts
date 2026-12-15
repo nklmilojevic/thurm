@@ -424,7 +424,14 @@ let diffCopiedPath: string | null = null;
 let diffCopiedTimer: ReturnType<typeof setTimeout> | undefined;
 const diffCopyButtons = new Map<string, HTMLButtonElement>();
 const diffFileCards = new Map<string, { card: HTMLElement; lineRows: Map<number, HTMLElement> }>();
-let diffActiveComposer: { path: string; el: HTMLElement; targetChip: HTMLElement } | null = null;
+type DiffComposerElements = {
+  el: HTMLElement;
+  targetChip: HTMLElement;
+  ta: HTMLTextAreaElement;
+  hint: HTMLElement;
+  sendBtn: HTMLButtonElement;
+};
+let diffActiveComposer: (DiffComposerElements & { path: string }) | null = null;
 let diffHighlightedRange: { path: string; lo: number; hi: number } | null = null;
 const diffParsedCache = new Map<string, { patch: string; lines: DiffLine[] }>();
 let lastTabsSignature: string | null = null;
@@ -2070,13 +2077,30 @@ async function submitDiffReview() {
   renderDiffPanel();
 }
 
-function buildDiffComposer(
-  target: DiffReviewTarget,
-): { el: HTMLElement; targetChip: HTMLElement } {
+function syncDiffComposerState(composer: DiffComposerElements, target: DiffReviewTarget) {
   const pane = focusedPane;
   const paneInfo = pane !== null ? infos.get(pane) : undefined;
   const qState = pane !== null ? diffQueue.getState(pane) : undefined;
+  const hasAgent = Boolean(paneInfo?.agent);
+  const busyOrSending = Boolean(
+    qState?.isSending || (qState && qState.queued.length > 0) || isAgentBusyStatus(paneInfo?.agent?.status),
+  );
+  composer.targetChip.textContent = formatTargetLabel(target);
+  composer.ta.disabled = diffSubmitGuard.inFlight;
+  composer.hint.textContent = !hasAgent
+    ? "Start a coding agent in this pane to send review comments."
+    : busyOrSending
+      ? "Agent is busy — review will be queued."
+      : "Shift+Click lines for range · Enter to send";
+  composer.sendBtn.disabled = !hasAgent || diffSubmitGuard.inFlight;
+  composer.sendBtn.textContent = diffSubmitGuard.inFlight
+    ? "Sending…"
+    : busyOrSending
+      ? "Queue Review"
+      : "Send Review";
+}
 
+function buildDiffComposer(target: DiffReviewTarget): DiffComposerElements {
   const composer = document.createElement("div");
   composer.className = "diff-composer";
 
@@ -2084,7 +2108,6 @@ function buildDiffComposer(
   cHead.className = "diff-composer-head";
   const targetChip = document.createElement("span");
   targetChip.className = "diff-composer-target";
-  targetChip.textContent = formatTargetLabel(target);
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "diff-mini-btn";
@@ -2105,7 +2128,6 @@ function buildDiffComposer(
   ta.className = "diff-composer-input";
   ta.placeholder = "Write review comment… (Enter sends, Shift+Enter newline)";
   ta.value = diffReviewDraft;
-  ta.disabled = diffSubmitGuard.inFlight;
   ta.oninput = () => {
     diffReviewDraft = ta.value;
   };
@@ -2126,32 +2148,19 @@ function buildDiffComposer(
 
   const cFoot = document.createElement("div");
   cFoot.className = "diff-composer-foot";
-  const hasAgent = Boolean(paneInfo?.agent);
-  const busyOrSending = Boolean(
-    qState?.isSending || (qState && qState.queued.length > 0) || isAgentBusyStatus(paneInfo?.agent?.status),
-  );
   const hint = document.createElement("span");
   hint.className = "diff-composer-hint";
-  hint.textContent = !hasAgent
-    ? "Start a coding agent in this pane to send review comments."
-    : busyOrSending
-      ? "Agent is busy — review will be queued."
-      : "Shift+Click lines for range · Enter to send";
 
   const sendBtn = document.createElement("button");
   sendBtn.type = "button";
   sendBtn.className = "diff-composer-send";
-  sendBtn.disabled = !hasAgent || diffSubmitGuard.inFlight;
-  sendBtn.textContent = diffSubmitGuard.inFlight
-    ? "Sending…"
-    : busyOrSending
-      ? "Queue Review"
-      : "Send Review";
   sendBtn.onclick = () => void submitDiffReview();
 
   cFoot.append(hint, sendBtn);
   composer.append(cHead, ta, cFoot);
-  return { el: composer, targetChip };
+  const built: DiffComposerElements = { el: composer, targetChip, ta, hint, sendBtn };
+  syncDiffComposerState(built, target);
+  return built;
 }
 
 function syncDiffSelectionUi() {
@@ -2178,7 +2187,7 @@ function syncDiffSelectionUi() {
 
   if (!isSessionReadOnly() && diffReviewTarget) {
     if (diffActiveComposer && diffActiveComposer.path === diffReviewTarget.path) {
-      diffActiveComposer.targetChip.textContent = formatTargetLabel(diffReviewTarget);
+      syncDiffComposerState(diffActiveComposer, diffReviewTarget);
     } else {
       diffActiveComposer?.el.remove();
       diffActiveComposer = null;
@@ -2186,7 +2195,7 @@ function syncDiffSelectionUi() {
       if (targetCard) {
         const built = buildDiffComposer(diffReviewTarget);
         targetCard.card.append(built.el);
-        diffActiveComposer = { path: diffReviewTarget.path, el: built.el, targetChip: built.targetChip };
+        diffActiveComposer = { path: diffReviewTarget.path, ...built };
       }
     }
   } else if (diffActiveComposer) {
@@ -2784,7 +2793,7 @@ function renderDiffPanel() {
         if (!isSessionReadOnly() && diffReviewTarget && diffReviewTarget.path === file.path) {
           const built = buildDiffComposer(diffReviewTarget);
           card.append(built.el);
-          diffActiveComposer = { path: file.path, el: built.el, targetChip: built.targetChip };
+          diffActiveComposer = { path: file.path, ...built };
         }
 
         body.append(card);

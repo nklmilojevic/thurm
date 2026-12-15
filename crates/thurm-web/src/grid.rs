@@ -144,12 +144,7 @@ impl Grid {
             }
             self.dirty[r] = true;
         }
-        if f.full {
-            if self.links != f.links {
-                self.links = f.links;
-                self.links_dirty = true;
-            }
-        } else if !f.links.is_empty() && self.links != f.links {
+        if f.full || (!f.links.is_empty() && self.links != f.links) {
             self.links = f.links;
             self.links_dirty = true;
         }
@@ -520,6 +515,32 @@ mod tests {
         g.invalidate();
         let d3 = g.take_draw();
         assert_eq!(d3.links.as_ref().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn full_frame_with_empty_links_always_marks_links_dirty() {
+        let mut g = Grid::default();
+        g.apply(frame(
+            true,
+            0,
+            vec![row(0, "abc"), row(1, "def"), row(2, "ghi")],
+        ));
+        let d0 = g.take_draw();
+        assert_eq!(d0.links.as_deref(), Some(&[][..]));
+
+        // Subsequent partial frame with unchanged empty links omits links.
+        g.apply(frame(false, 0, vec![row(1, "xyz")]));
+        let d1 = g.take_draw();
+        assert!(d1.links.is_none());
+
+        // Another full frame with empty links still emits Some([]) to synchronize clients.
+        g.apply(frame(
+            true,
+            0,
+            vec![row(0, "abc"), row(1, "def"), row(2, "ghi")],
+        ));
+        let d2 = g.take_draw();
+        assert_eq!(d2.links.as_deref(), Some(&[][..]));
     }
 
     #[test]

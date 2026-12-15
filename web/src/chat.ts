@@ -789,13 +789,29 @@ export function parseInlineTokens(text: string): InlineToken[] {
   };
 
   let noMoreBackticks = false;
-  let failedTicks: Set<number> | null = null;
+  let maxRunAfter: Int32Array | null = null;
   let noStrong = false;
   let noStrike = false;
   let nextStarPos = -2;
   let nextNlPos = -2;
   let nextCloseBracket = -2;
   let parenMatch: Map<number, number> | null = null;
+
+  const buildMaxBacktickRunAfter = (): Int32Array => {
+    const arr = new Int32Array(text.length + 1);
+    let curRun = 0;
+    let maxRun = 0;
+    for (let p = text.length - 1; p >= 0; p--) {
+      if (text[p] === "`") {
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        curRun = 0;
+      }
+      arr[p] = maxRun;
+    }
+    return arr;
+  };
 
   const buildParenMatch = (from: number): Map<number, number> => {
     const map = new Map<number, number>();
@@ -827,27 +843,27 @@ export function parseInlineTokens(text: string): InlineToken[] {
     if (text[i] === "`" && !noMoreBackticks) {
       let ticks = 0;
       while (text[i + ticks] === "`") ticks++;
-      if (!failedTicks?.has(ticks)) {
-        const delim = ticks === 1 ? "`" : "`".repeat(ticks);
-        const close = text.indexOf(delim, i + ticks);
-        if (close > i + ticks) {
-          flushText();
-          tokens.push({ kind: "code", text: text.slice(i + ticks, close).trim() });
-          i = close + ticks;
+      const close =
+        maxRunAfter !== null && (maxRunAfter[i + ticks] ?? 0) < ticks
+          ? -1
+          : text.indexOf(ticks === 1 ? "`" : "`".repeat(ticks), i + ticks);
+      if (close > i + ticks) {
+        flushText();
+        tokens.push({ kind: "code", text: text.slice(i + ticks, close).trim() });
+        i = close + ticks;
+        continue;
+      }
+      if (close === -1) {
+        if (ticks === 1) {
+          noMoreBackticks = true;
+        } else {
+          maxRunAfter ??= buildMaxBacktickRunAfter();
+          const maxRun = maxRunAfter[i + ticks] ?? 0;
+          if (maxRun === 0) noMoreBackticks = true;
+          const skip = ticks - maxRun;
+          buf += text.slice(i, i + skip);
+          i += skip;
           continue;
-        }
-        if (close === -1) {
-          if (ticks === 1) {
-            noMoreBackticks = true;
-          } else {
-            (failedTicks ??= new Set()).add(ticks);
-            if (text.indexOf("`", i + ticks) === -1) {
-              noMoreBackticks = true;
-              buf += text.slice(i, i + ticks);
-              i += ticks;
-              continue;
-            }
-          }
         }
       }
     }
