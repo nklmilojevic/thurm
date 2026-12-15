@@ -1065,7 +1065,7 @@ final class CommandBlockActionRouter {
     }
     var showToast: ((String, TerminalView?) -> Void)?
     var pinCard: ((PinnedOutputCardModel, TerminalView?) -> Bool)?
-    var fetchBlocks: ((PaneKey) -> Core.CommandBlocksFetchResult)?
+    var fetchBlocks: ((PaneKey) -> [CommandBlockInfo])?
 
     nonisolated static func formatFailurePrompt(_ context: CommandBlockFailureContext) -> String {
         let cmd = CommandBlockTextSanitizer.sanitizeSingleLine(context.command, maxLength: 1024)
@@ -1137,18 +1137,15 @@ final class CommandBlockActionRouter {
     func pinOutput(pane: PaneKey, block: CommandBlockInfo, in view: TerminalView?) -> Bool {
         var resolvedBlock = block
         if block.phase == .running {
-            let fetchResult: Core.CommandBlocksFetchResult
+            let blocks: [CommandBlockInfo]
             if let fetchBlocks {
-                fetchResult = fetchBlocks(pane)
-            } else if let resultFetcher = view?.commandBlocksResultFetcherForTesting {
-                fetchResult = resultFetcher(pane)
+                blocks = fetchBlocks(pane)
             } else if let fetcher = view?.commandBlocksFetcherForTesting {
-                fetchResult = .blocks(fetcher(pane))
+                blocks = fetcher(pane)
             } else {
-                fetchResult = Core.shared.commandBlocksResult(pane)
+                blocks = Core.shared.commandBlocks(pane)
             }
-            if case .blocks(let blocks) = fetchResult,
-               let fresh = blocks.first(where: { $0.id == block.id }) {
+            if let fresh = blocks.first(where: { $0.id == block.id }) {
                 resolvedBlock = fresh
             }
         }

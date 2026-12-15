@@ -735,13 +735,16 @@ char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const c
  * the alternate screen. Free with `thurm_string_free()`. */
 char *thurm_pane_blocks_json(thurm_client *client, thurm_pane_id pane);
 
-/* Like `thurm_pane_blocks_json`, except it distinguishes an active synchronized
- * update (DEC mode 2026 or resize hold) from an unavailable/empty pane:
+/* Like `thurm_pane_blocks_json`, except it requires the live terminal's block state
+ * to match the published grid for `pane` (at `expected_blocks_generation`):
  *   1: fetched; `*out_json` receives a NUL-terminated JSON array (free with `thurm_string_free()`)
  *   0: unavailable, evicted, alt-screen, or invalid arguments; `*out_json` is NULL
- *  -1: deferred because the terminal is inside a synchronized update; `*out_json` is NULL
- *      and callers should preserve their existing cached blocks and fetch key. */
-int32_t thurm_pane_blocks_json_sync(thurm_client *client, thurm_pane_id pane, char **out_json);
+ *  -1: deferred because the terminal is inside a synchronized update, no grid has been
+ *      published yet, or live terminal block state has moved ahead of the published grid
+ *      at `expected_blocks_generation`; `*out_json` is NULL and callers should preserve
+ *      their existing cached blocks and fetch key. */
+int32_t thurm_pane_blocks_json_sync(thurm_client *client, thurm_pane_id pane,
+                                    uint64_t expected_blocks_generation, char **out_json);
 
 /* Toggle scrollback fold state for `block_id` on `pane`. Returns 1 if now folded, 0 if now
  * unfolded, or -1 if `client`/`pane`/`block_id` is invalid, on alternate screen, or the block

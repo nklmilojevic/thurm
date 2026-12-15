@@ -687,6 +687,7 @@ impl Subscriptions {
             if let Some(old_entry) = shared.locals.lock().remove(&old) {
                 old_entry.cancel_warm(&shared.warm_queued_bytes);
             }
+            shared.published_blocks.lock().remove(&old);
             shared.retained_pending.lock().remove(&old);
             shared.pending_attach_chunks.lock().remove(&old);
             sync_timer_worker().cancel_pane(shared.id, old);
@@ -737,9 +738,19 @@ struct PendingReplay {
     overflowed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublishedBlocksState {
+    local_id: u64,
+    term_blocks_gen: u64,
+    grid_blocks_gen: u64,
+    alt_screen: bool,
+    sync_held: bool,
+}
+
 struct Shared {
     pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
+    published_blocks: Mutex<HashMap<PaneId, PublishedBlocksState>>,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
@@ -765,6 +776,7 @@ impl Default for Shared {
         Self {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             grids: Default::default(),
+            published_blocks: Default::default(),
             locked: Default::default(),
             images: Default::default(),
             locked_images: Default::default(),
@@ -827,6 +839,7 @@ impl Shared {
     /// attached (preserving Happy-Eyeballs loser disconnects).
     fn stash_retained(&self) {
         let mut entries: Vec<(PaneId, Arc<LocalEntry>)> = self.locals.lock().drain().collect();
+        self.published_blocks.lock().clear();
         entries.extend(self.retained_pending.lock().drain());
         if entries.is_empty() {
             return;
@@ -4139,6 +4152,7 @@ fn evict_local_pane_cache(shared: &Shared, pane: PaneId) {
     shared.pending_attach_chunks.lock().remove(&pane);
     shared.retained_pending.lock().remove(&pane);
     shared.grids.lock().remove(&pane);
+    shared.published_blocks.lock().remove(&pane);
     if let Some(old) = shared.locals.lock().remove(&pane) {
         old.cancel_warm(&shared.warm_queued_bytes);
     }
@@ -5099,6 +5113,7 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     if let Some(old) = c.shared.locals.lock().remove(&pane) {
         old.cancel_warm(&c.shared.warm_queued_bytes);
     }
+    c.shared.published_blocks.lock().remove(&pane);
     c.shared.retained_pending.lock().remove(&pane);
     c.shared.pending_attach_chunks.lock().remove(&pane);
     sync_timer_worker().cancel_pane(c.shared.id, pane);
@@ -5553,7 +5568,11 @@ unsafe fn grid_lock_inner(
     let slot = c.shared.grids.lock().entry(pane).or_default().clone();
     let mut guard = slot.lock_arc();
     enum BlocksSourceState {
-        Live(u64, u64),
+        Live {
+            local_id: u64,
+            term_blocks_gen: u64,
+            alt_screen: bool,
+        },
         Held,
         Missing,
     }
@@ -5565,10 +5584,14 @@ unsafe fn grid_lock_inner(
             match guard.as_mut() {
                 Some(l) => {
                     let snap = l.term.snapshot(pane, &mut l.view);
-                    let blocks_source = if l.term.in_sync() {
+                    let blocks_source = if snap.is_none() && l.term.in_sync() {
                         BlocksSourceState::Held
                     } else {
-                        BlocksSourceState::Live(local_id, l.term.blocks_generation())
+                        BlocksSourceState::Live {
+                            local_id,
+                            term_blocks_gen: l.term.blocks_generation(),
+                            alt_screen: l.term.is_alt_screen(),
+                        }
                     };
                     (snap, blocks_source)
                 }
@@ -5600,7 +5623,11 @@ unsafe fn grid_lock_inner(
     };
 
     match blocks_source {
-        BlocksSourceState::Live(local_id, term_blocks_gen) => {
+        BlocksSourceState::Live {
+            local_id,
+            term_blocks_gen,
+            alt_screen,
+        } => {
             let source = (local_id, term_blocks_gen);
             let blocks_changed = match guard.last_blocks_source {
                 None => {
@@ -5623,8 +5650,21 @@ unsafe fn grid_lock_inner(
             if blocks_changed && !had_snap && guard.has_frame {
                 guard.info.generation = guard.info.generation.saturating_add(1);
             }
+            if guard.has_frame {
+                c.shared.published_blocks.lock().insert(
+                    pane,
+                    PublishedBlocksState {
+                        local_id,
+                        term_blocks_gen,
+                        grid_blocks_gen: guard.info.blocks_generation,
+                        alt_screen,
+                        sync_held: false,
+                    },
+                );
+            }
         }
         BlocksSourceState::Missing => {
+            c.shared.published_blocks.lock().remove(&pane);
             if guard.last_blocks_source.take().is_some() {
                 guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
                 if !had_snap && guard.has_frame {
@@ -5632,7 +5672,11 @@ unsafe fn grid_lock_inner(
                 }
             }
         }
-        BlocksSourceState::Held => {}
+        BlocksSourceState::Held => {
+            if let Some(published) = c.shared.published_blocks.lock().get_mut(&pane) {
+                published.sync_held = true;
+            }
+        }
     }
     if !guard.has_frame {
         return false;
@@ -6226,6 +6270,7 @@ pub unsafe extern "C" fn thurm_pane_blocks_json(
 pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
     client: *mut thurm_client,
     pane: u64,
+    expected_blocks_generation: u64,
     out_json: *mut *mut c_char,
 ) -> i32 {
     if out_json.is_null() {
@@ -6244,6 +6289,17 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
             return 0;
         };
         if l.term.in_sync() {
+            return -1;
+        }
+        let Some(published) = c.shared.published_blocks.lock().get(&pane).copied() else {
+            return -1;
+        };
+        if published.sync_held
+            || published.grid_blocks_gen != expected_blocks_generation
+            || published.local_id != local.id
+            || published.term_blocks_gen != l.term.blocks_generation()
+            || published.alt_screen != l.term.is_alt_screen()
+        {
             return -1;
         }
         if l.term.is_alt_screen() {
@@ -14356,63 +14412,239 @@ command_glob = "sudo *"
 
         // 2. Block mutations inside synchronized update (DECSET ?2026h) must NOT advance
         // blocks_generation or generation, and thurm_pane_blocks_json_sync must defer (-1),
-        // until DECRST ?2026l ends the sync block. Guard against a >150ms OS preemption expiring
-        // SYNC_TIMEOUT between advance and lock by retrying if in_sync() expired before inspection.
-        let mut baseline = after_d;
-        let mut verified_sync_hold = false;
-        for _ in 0..5 {
-            advance(
-                b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07echo sync\r\n\x1b]133;C\x07line\r\n\x1b]133;D;0\x07",
-            );
-            let during_sync = lock_since(baseline.generation);
-            let mut sync_json: *mut c_char = std::ptr::null_mut();
-            let sync_status = unsafe { thurm_pane_blocks_json_sync(client, 1, &mut sync_json) };
-            let still_in_sync = {
-                let local = c.shared.local_entry(1).unwrap();
-                let guard = local.pane.lock();
-                guard.as_ref().is_some_and(|l| l.term.in_sync())
-            };
-            if still_in_sync {
-                assert_eq!(during_sync.blocks_generation, baseline.blocks_generation);
-                assert_eq!(during_sync.generation, baseline.generation);
-                assert_eq!(sync_status, -1);
-                assert!(sync_json.is_null());
-                verified_sync_hold = true;
-                break;
-            }
-            if !sync_json.is_null() {
-                unsafe { thurm_string_free(sync_json) };
-            }
-            advance(b"\x1b[?2026l");
-            baseline = lock_since(during_sync.generation);
+        // until DECRST ?2026l ends the sync block and the grid publishes the post-sync frame.
+        // Freeze the terminal's monotonic clock so the 150 ms SYNC_TIMEOUT cannot expire due to
+        // OS scheduler timing.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.test_freeze_time();
         }
-        assert!(verified_sync_hold, "failed to observe unexpired in_sync() window");
+        advance(
+            b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07echo sync\r\n\x1b]133;C\x07line\r\n\x1b]133;D;0\x07",
+        );
+        let during_sync = lock_since(after_d.generation);
+        assert_eq!(during_sync.blocks_generation, after_d.blocks_generation);
+        assert_eq!(during_sync.generation, after_d.generation);
+        let mut sync_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(client, 1, after_d.blocks_generation, &mut sync_json)
+            },
+            -1
+        );
+        assert!(sync_json.is_null());
 
+        // Live non-deferred block fetch (used by pinOutput) still sees the live terminal during
+        // in_sync() so live output and metadata stay paired.
+        let live_during_sync = unsafe { thurm_pane_blocks_json(client, 1) };
+        assert!(!live_during_sync.is_null());
+        let live_text = unsafe { CStr::from_ptr(live_during_sync) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(live_during_sync) };
+        assert!(live_text.contains("echo sync"));
+
+        // Ending sync in the background without locking the grid yet must still defer sync fetches
+        // so overlays never leap ahead of the displayed grid.
         advance(b"\x1b[?2026l");
-        let after_sync = lock_since(baseline.generation);
-        assert!(after_sync.blocks_generation > baseline.blocks_generation);
-        assert!(after_sync.generation > baseline.generation);
+        let mut pre_publish_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    &mut pre_publish_json,
+                )
+            },
+            -1
+        );
+        assert!(pre_publish_json.is_null());
+
+        let after_sync = lock_since(after_d.generation);
+        assert!(after_sync.blocks_generation > after_d.blocks_generation);
+        assert!(after_sync.generation > after_d.generation);
+        // A stale caller grid generation must still defer even after the grid has published.
+        let mut stale_gen_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    &mut stale_gen_json,
+                )
+            },
+            -1
+        );
+        assert!(stale_gen_json.is_null());
         let mut after_sync_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
-            unsafe { thurm_pane_blocks_json_sync(client, 1, &mut after_sync_json) },
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_sync.blocks_generation,
+                    &mut after_sync_json,
+                )
+            },
             1
         );
         assert!(!after_sync_json.is_null());
         unsafe { thurm_string_free(after_sync_json) };
 
+        // 2b. Background blocks_generation advance outside in_sync() after a grid lock must defer
+        // until the grid advances to publish the new block state.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07bg-finish\r\n\x1b]133;C\x07running\r\n");
+        let running_grid = lock_since(after_sync.generation);
+        assert!(running_grid.blocks_generation > after_sync.blocks_generation);
+        let mut running_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    &mut running_json,
+                )
+            },
+            1
+        );
+        let running_text = unsafe { CStr::from_ptr(running_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(running_json) };
+        assert!(running_text.contains("\"phase\":\"running\""));
+
+        advance(b"\x1b]133;D;0\x07");
+        let mut bg_advance_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    &mut bg_advance_json,
+                )
+            },
+            -1
+        );
+        assert!(bg_advance_json.is_null());
+
+        let finished_grid = lock_since(running_grid.generation);
+        assert!(finished_grid.blocks_generation > running_grid.blocks_generation);
+        let mut finished_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    finished_grid.blocks_generation,
+                    &mut finished_json,
+                )
+            },
+            1
+        );
+        let finished_text = unsafe { CStr::from_ptr(finished_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(finished_json) };
+        assert!(!finished_text.contains("\"phase\":\"running\""));
+
+        // 2c. Synchronized-update timeout (>150 ms) publishes the timed-out frame on the next
+        // grid lock and allows thurm_pane_blocks_json_sync to refresh to match it.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07timeout-sync\r\n\x1b]133;C\x07work\r\n");
+        let before_timeout = lock_since(finished_grid.generation);
+        advance(b"\x1b[?2026h\x1b]133;D;0\x07");
+        let held_timeout = lock_since(before_timeout.generation);
+        assert_eq!(held_timeout.blocks_generation, before_timeout.blocks_generation);
+        let mut held_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    before_timeout.blocks_generation,
+                    &mut held_json,
+                )
+            },
+            -1
+        );
+        assert!(held_json.is_null());
+
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .term
+                .test_advance_time(Duration::from_millis(200));
+        }
+        // Still deferred until the timed-out frame is actually published by a grid lock.
+        let mut expired_before_lock_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    before_timeout.blocks_generation,
+                    &mut expired_before_lock_json,
+                )
+            },
+            -1
+        );
+        assert!(expired_before_lock_json.is_null());
+
+        let after_timeout = lock_since(before_timeout.generation);
+        assert!(after_timeout.blocks_generation > before_timeout.blocks_generation);
+        let mut after_timeout_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_timeout.blocks_generation,
+                    &mut after_timeout_json,
+                )
+            },
+            1
+        );
+        let timeout_text = unsafe { CStr::from_ptr(after_timeout_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(after_timeout_json) };
+        assert!(timeout_text.contains("timeout-sync"));
+        assert!(!timeout_text.contains("\"phase\":\"running\""));
+
         // 3. Evicting a pane with cached blocks must invalidate blocks_generation and generation
         // once without dirtying rows, while returning NULL / 0 for block JSON before any
         // replacement attaches.
         unsafe { thurm_evict_pane(client, 1) };
-        let after_evict = lock_since(after_sync.generation);
-        assert_eq!(after_evict.blocks_generation, after_sync.blocks_generation + 1);
-        assert_eq!(after_evict.generation, after_sync.generation + 1);
+        let after_evict = lock_since(after_timeout.generation);
+        assert_eq!(
+            after_evict.blocks_generation,
+            after_timeout.blocks_generation + 1
+        );
+        assert_eq!(after_evict.generation, after_timeout.generation + 1);
         assert_eq!(after_evict.dirty_rows, 0);
         assert_eq!(after_evict.shift, 0);
         assert!(unsafe { thurm_pane_blocks_json(client, 1) }.is_null());
         let mut evict_json: *mut c_char = std::ptr::null_mut();
         assert_eq!(
-            unsafe { thurm_pane_blocks_json_sync(client, 1, &mut evict_json) },
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_evict.blocks_generation,
+                    &mut evict_json,
+                )
+            },
             0
         );
         assert!(evict_json.is_null());

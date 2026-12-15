@@ -1498,10 +1498,10 @@ final class Core {
         case deferred
     }
 
-    func commandBlocksResult(_ pane: PaneKey) -> CommandBlocksFetchResult {
+    func commandBlocksResult(_ pane: PaneKey, expectedBlocksGeneration: UInt64) -> CommandBlocksFetchResult {
         guard let c = clients[pane.host] else { return .blocks([]) }
         var raw: UnsafeMutablePointer<CChar>?
-        let status = thurm_pane_blocks_json_sync(c, pane.id, &raw)
+        let status = thurm_pane_blocks_json_sync(c, pane.id, expectedBlocksGeneration, &raw)
         if status < 0 {
             if let raw { thurm_string_free(raw) }
             return .deferred

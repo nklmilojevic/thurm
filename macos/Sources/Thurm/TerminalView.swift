@@ -1039,11 +1039,18 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             || !dimTween.isFinished(at: CACurrentMediaTime())
     }
 
+    /// True when the sticky command header is unhidden and laid out with a nonempty frame
+    /// (narrow panes or an overlapping Find bar collapse it to `.zero` without setting `isHidden`).
+    var isStickyCommandHeaderEffectivelyVisible: Bool {
+        guard let header = stickyCommandHeader, !header.isHidden else { return false }
+        return !header.frame.isEmpty
+    }
+
     /// Remaining delay until the next 1 Hz elapsed-time refresh for a visible running sticky
     /// command header, or `nil` when no running header is shown.
     var runningStickyHeaderNextRefreshDelay: TimeInterval? {
         guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor,
-              stickyCommandHeader?.isHidden == false,
+              isStickyCommandHeaderEffectivelyVisible,
               stickyCommandHeader?.currentBlock?.phase == .running
         else { return nil }
         let now = commandBlocksNowProviderForTesting?() ?? CACurrentMediaTime()

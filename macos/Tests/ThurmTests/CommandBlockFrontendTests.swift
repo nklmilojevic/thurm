@@ -968,6 +968,22 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertEqual(blockFetches, 2)
         XCTAssertEqual(pinnedModels.last?.durationMs, 8_400)
 
+        // Pinning a running block during a synchronized update (when the overlay sync API
+        // returns `.deferred`) must still sample fresh live duration matching live output,
+        // rather than falling back to stale cached durationMs.
+        currentDurationMs = 12_750
+        var syncOverlayCalls = 0
+        tv.commandBlocksResultFetcherForTesting = { _ in
+            syncOverlayCalls += 1
+            return .deferred
+        }
+        router.fetchOutputText = { _, _, _ in "99% live output" }
+        XCTAssertTrue(router.pinOutput(pane: pane, block: cachedRunning, in: tv))
+        XCTAssertEqual(syncOverlayCalls, 0, "pinOutput must use live metadata, not the sync-deferred overlay fetcher")
+        XCTAssertEqual(blockFetches, 3)
+        XCTAssertEqual(pinnedModels.last?.durationMs, 12_750)
+        XCTAssertEqual(pinnedModels.last?.outputText, "99% live output")
+
         // Pinning a finished block preserves existing behavior without refetching blocks.
         let finished = makeBlock(
             id: 32,
@@ -980,8 +996,155 @@ final class CommandBlockFrontendTests: XCTestCase {
             viewportEndRow: 3
         )
         XCTAssertTrue(router.pinOutput(pane: pane, block: finished, in: tv))
-        XCTAssertEqual(blockFetches, 2)
+        XCTAssertEqual(blockFetches, 3)
         XCTAssertEqual(pinnedModels.last?.durationMs, 420)
+    }
+
+    func testCollapsedRunningStickyHeaderSkipsPollingAndResumesWhenWidened() throws {
+        let prevBlink = SessionManager.shared.config.cursorBlink
+        let prevMode = SessionManager.shared.config.commandBlocksStickyHeader
+        SessionManager.shared.config.cursorBlink = false
+        SessionManager.shared.config.commandBlocksStickyHeader = .scrollback
+        defer {
+            SessionManager.shared.config.cursorBlink = prevBlink
+            SessionManager.shared.config.commandBlocksStickyHeader = prevMode
+        }
+
+        let pane = PaneKey("test-unconnected-collapsed-header", 18)
+        let content = TabContentView(root: .leaf(pane), focused: pane, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 340, height: 400)
+        content.layoutSubtreeIfNeeded()
+        let tv = try XCTUnwrap(content.views[pane])
+        tv.setOffline(nil)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        tv.assumeVisibleForTesting = true
+        window.contentView = content
+        defer {
+            content.hideFindBar()
+            tv.detach()
+            tv.assumeVisibleForTesting = false
+            window.contentView = nil
+            window.orderOut(nil)
+        }
+
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ cargo build", "compiling..."], cols: 40, generation: 1, blocksGeneration: 3)
+        var now: CFTimeInterval = 500.0
+        var durationMs: UInt64 = 1_500
+        var fetches = 0
+        tv.commandBlocksNowProviderForTesting = { now }
+        tv.commandBlocksFetcherForTesting = { _ in
+            fetches += 1
+            return [
+                self.makeBlock(
+                    id: 61,
+                    phase: .running,
+                    command: "cargo build",
+                    exitCode: nil,
+                    durationMs: durationMs,
+                    totalOutputLines: 6,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ]
+        }
+
+        tv.needsRender = false
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        XCTAssertFalse(tv.stickyCommandHeader?.frame.isEmpty ?? true)
+        XCTAssertTrue(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertNotNil(tv.runningStickyHeaderNextRefreshDelay)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        // Prepare the container's Find bar once, then hide it and settle the frame link so both
+        // Find-bar collapse and restore transitions run with `isFrameLinkPaused == true`.
+        tv.holdGridSize = true
+        content.showFindBar()
+        let findBar = try XCTUnwrap(content.findBar)
+        findBar.isHidden = true
+        tv.layoutOverlays()
+        tv.holdGridSize = false
+        tv.needsRender = false
+        tv.updateLinkState()
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertTrue(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        // 1. Showing the Find bar on a 340pt pane collapses stickyCommandHeader.frame to .zero
+        // without setting isHidden = true. layoutOverlays() must cancel the wake timer and
+        // elapsed-time polling must skip unchanged frames.
+        findBar.isHidden = false
+        tv.layoutOverlays()
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        XCTAssertEqual(tv.stickyCommandHeader?.frame, .zero)
+        XCTAssertFalse(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertNil(tv.runningStickyHeaderNextRefreshDelay)
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        now = 505.0
+        durationMs = 6_500
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1, "collapsed sticky header must skip 1 Hz elapsed-time polling")
+
+        // Generation-driven refreshes must still work while the sticky header is collapsed.
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ cargo build", "linking..."], cols: 40, generation: 2, blocksGeneration: 4)
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 2)
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        // Closing the Find bar restores a nonempty frame; layoutOverlays() must automatically
+        // re-arm the wake timer even on a pane that does not receive first-responder focus.
+        findBar.isHidden = true
+        tv.layoutOverlays()
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertFalse(tv.stickyCommandHeader?.frame.isEmpty ?? true)
+        XCTAssertTrue(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertNotNil(tv.runningStickyHeaderNextRefreshDelay)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        now = 506.5
+        durationMs = 8_000
+        tv.handleWakeTimerFired()
+        XCTAssertEqual(fetches, 3)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.durationMs, 8_000)
+
+        // 2. Narrowing the pane below 180pt also collapses the header frame to .zero and stops
+        // polling; widening back restores the nonempty frame and automatically re-arms the timer.
+        tv.holdGridSize = true
+        tv.frame = NSRect(x: 0, y: 0, width: 140, height: 400)
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        XCTAssertEqual(tv.stickyCommandHeader?.frame, .zero)
+        XCTAssertFalse(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertNil(tv.runningStickyHeaderNextRefreshDelay)
+        XCTAssertNil(tv.linkWakeAtForTesting)
+
+        now = 510.0
+        durationMs = 11_500
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 3)
+
+        tv.frame = NSRect(x: 0, y: 0, width: 340, height: 400)
+        XCTAssertTrue(tv.isFrameLinkPaused)
+        XCTAssertFalse(tv.stickyCommandHeader?.frame.isEmpty ?? true)
+        XCTAssertTrue(tv.isStickyCommandHeaderEffectivelyVisible)
+        XCTAssertNotNil(tv.runningStickyHeaderNextRefreshDelay)
+        XCTAssertNotNil(tv.linkWakeAtForTesting)
+
+        tv.handleWakeTimerFired()
+        XCTAssertEqual(fetches, 4)
+        XCTAssertEqual(tv.stickyCommandHeader?.currentBlock?.durationMs, 11_500)
+        tv.holdGridSize = false
     }
 
     func testQuietRunningStickyHeaderSchedulesAndCancelsOneShotWakeWithoutNewFrames() throws {
