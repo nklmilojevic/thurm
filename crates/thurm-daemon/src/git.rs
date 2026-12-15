@@ -237,8 +237,8 @@ fn classify_dot_git(dot_git: &Path) -> DotGit {
         if fmeta.len() > MAX_GITFILE_BYTES {
             return DotGit::DelegateToGit;
         }
-        let mut buf = [0u8; 7];
-        return if f.read_exact(&mut buf).is_ok() && &buf == b"gitdir:" {
+        let mut buf = [0u8; 8];
+        return if f.read_exact(&mut buf).is_ok() && &buf == b"gitdir: " {
             DotGit::Worktree
         } else {
             DotGit::DelegateToGit
@@ -342,10 +342,9 @@ fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
         let BoundedRead::Ok(raw) = read_bounded_regular_file(&dot_git, MAX_GITFILE_BYTES) else {
             return None;
         };
-        // Match Git's `read_gitfile_gently`: strip only trailing CR/LF (preserving trailing
-        // spaces in directory names) and skip leading ASCII whitespace after `gitdir:`.
-        let rest = strip_git_trailing_newlines(raw.strip_prefix("gitdir:")?)
-            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+        // Match Git's `read_gitfile_gently`: require the exact `"gitdir: "` prefix and strip
+        // only trailing CR/LF bytes so leading and trailing spaces in directory names are preserved.
+        let rest = strip_git_trailing_newlines(raw.strip_prefix("gitdir: ")?);
         if rest.is_empty() || rest.contains('\0') || rest.contains(['\r', '\n']) {
             return None;
         }
@@ -409,12 +408,9 @@ pub fn worktree_cache_key(cwd: &str) -> WorktreeCacheKey {
         BoundedRead::Missing => "-".to_owned(),
         BoundedRead::Unsafe => return WorktreeCacheKey::BypassCache,
         BoundedRead::Ok(common_raw) => {
-            // Match Git's `strbuf_trim_trailing_newline`: strip only trailing `\n` / `\r\n`,
-            // preserving leading/trailing spaces in directory names.
-            let common_rel = common_raw
-                .strip_suffix('\n')
-                .map(|s| s.strip_suffix('\r').unwrap_or(s))
-                .unwrap_or(&common_raw);
+            // Match Git's `get_common_dir_noenv`: strip all trailing CR/LF bytes while preserving
+            // leading and trailing spaces in directory names.
+            let common_rel = strip_git_trailing_newlines(&common_raw);
             if common_rel.is_empty() || common_rel.contains('\0') {
                 return WorktreeCacheKey::BypassCache;
             }
@@ -2774,6 +2770,66 @@ mod tests {
         assert_ne!(
             key_before, key_after,
             "editing config inside a trailing-space gitdir must change worktree_cache_key"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gitfile_preserves_leading_space_and_commondir_strips_all_trailing_crlf() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-leading-space-commondir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wt = base.join("wt");
+        let leading_space_gitdir = wt.join(" leading-gitdir");
+        let common_dir = base.join("common.git");
+        std::fs::create_dir_all(&leading_space_gitdir).unwrap();
+        std::fs::create_dir_all(&common_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(cwd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            assert!(crate::pty::status_locked(&mut cmd).unwrap().success());
+        };
+        run_git(&common_dir, &["init", "-q", "--bare"]);
+        // Build a linked-style gitdir whose name starts with a space and whose `commondir`
+        // ends with multiple CR/LF bytes.
+        std::fs::write(leading_space_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            leading_space_gitdir.join("commondir"),
+            format!("{}\r\n\n", common_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".git"), "gitdir:  leading-gitdir\n").unwrap();
+
+        let resolved =
+            resolve_git_dir_for_root(&wt).expect("resolves leading-space relative gitdir");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&leading_space_gitdir).unwrap()
+        );
+        let key_before = worktree_cache_key(wt.to_str().unwrap());
+        assert!(matches!(key_before, WorktreeCacheKey::Key(_)));
+
+        // Editing the real common config must invalidate the cache key even with multiple
+        // trailing CR/LF bytes in `commondir`.
+        std::fs::write(
+            common_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .unwrap();
+        let key_after = worktree_cache_key(wt.to_str().unwrap());
+        assert_ne!(
+            key_before, key_after,
+            "editing common config referenced via multi-CRLF commondir must change worktree_cache_key"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
