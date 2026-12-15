@@ -95,20 +95,118 @@ fn git_toplevel(cwd: &str) -> Option<String> {
         .or_else(|| Some(root.to_owned()))
 }
 
+const MAX_GITFILE_BYTES: u64 = 1024 * 1024;
+const MAX_COMMONDIR_BYTES: u64 = 64 * 1024;
+
+const GIT_DISCOVERY_ENVS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+];
+
 enum DotGit {
     None,
     Worktree,
     DelegateToGit,
 }
 
-fn is_git_dir_candidate(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join("HEAD"))
-        .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
-        && (std::fs::metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
-            || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
+enum HeadCheck {
+    Valid,
+    Invalid,
+    Ambiguous,
+}
+
+enum BoundedRead {
+    Missing,
+    Ok(String),
+    Unsafe,
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> BoundedRead {
+    use std::io::Read;
+    #[cfg(unix)]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedRead::Missing,
+            Err(_) => return BoundedRead::Unsafe,
+        }
+    };
+    #[cfg(not(unix))]
+    let f = {
+        let lmeta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedRead::Missing,
+            Err(_) => return BoundedRead::Unsafe,
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes {
+            return BoundedRead::Unsafe;
+        }
+        let Some((f, _)) = crate::transcript::open_regular_file(path) else {
+            return BoundedRead::Unsafe;
+        };
+        f
+    };
+    let Ok(fmeta) = f.metadata() else {
+        return BoundedRead::Unsafe;
+    };
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return BoundedRead::Unsafe;
+    }
+    let mut buf = Vec::new();
+    if f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > max_bytes
+    {
+        return BoundedRead::Unsafe;
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => BoundedRead::Ok(s),
+        Err(_) => BoundedRead::Unsafe,
+    }
+}
+
+fn check_head_entry(dir: &Path) -> HeadCheck {
+    let head = dir.join("HEAD");
+    let Ok(lmeta) = std::fs::symlink_metadata(&head) else {
+        return HeadCheck::Invalid;
+    };
+    if lmeta.is_file() {
+        return HeadCheck::Valid;
+    }
+    if lmeta.file_type().is_symlink() {
+        // Git only treats symlinked HEADs pointing under `refs/` as valid (including dangling
+        // unborn branch targets); arbitrary symlinks (e.g. absolute targets) must delegate to Git.
+        return match std::fs::read_link(&head) {
+            Ok(target) if target.to_str().is_some_and(|s| s.starts_with("refs/")) => {
+                HeadCheck::Valid
+            }
+            _ => HeadCheck::Ambiguous,
+        };
+    }
+    HeadCheck::Ambiguous
+}
+
+fn has_git_dir_structure(dir: &Path) -> bool {
+    (std::fs::metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
+        || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
         && (std::fs::metadata(dir.join("refs")).is_ok_and(|m| m.is_dir())
             || std::fs::metadata(dir.join("reftable")).is_ok_and(|m| m.is_dir())
             || std::fs::metadata(dir.join("commondir")).is_ok_and(|m| m.is_file()))
+}
+
+fn is_git_dir_candidate(dir: &Path) -> bool {
+    has_git_dir_structure(dir)
+        && matches!(check_head_entry(dir), HeadCheck::Valid | HeadCheck::Ambiguous)
 }
 
 fn classify_dot_git(dot_git: &Path) -> DotGit {
@@ -119,17 +217,26 @@ fn classify_dot_git(dot_git: &Path) -> DotGit {
         return DotGit::DelegateToGit;
     }
     if lmeta.is_dir() {
-        return if is_git_dir_candidate(dot_git) {
-            DotGit::Worktree
-        } else {
-            DotGit::None
+        if !has_git_dir_structure(dot_git) {
+            return DotGit::None;
+        }
+        return match check_head_entry(dot_git) {
+            HeadCheck::Valid => DotGit::Worktree,
+            HeadCheck::Ambiguous => DotGit::DelegateToGit,
+            HeadCheck::Invalid => DotGit::None,
         };
     }
     if lmeta.is_file() {
         use std::io::Read;
-        let Some((mut f, _)) = crate::transcript::open_regular_file(dot_git) else {
+        if lmeta.len() > MAX_GITFILE_BYTES {
+            return DotGit::DelegateToGit;
+        }
+        let Some((mut f, fmeta)) = crate::transcript::open_regular_file(dot_git) else {
             return DotGit::DelegateToGit;
         };
+        if fmeta.len() > MAX_GITFILE_BYTES {
+            return DotGit::DelegateToGit;
+        }
         let mut buf = [0u8; 7];
         return if f.read_exact(&mut buf).is_ok() && &buf == b"gitdir:" {
             DotGit::Worktree
@@ -152,14 +259,6 @@ pub fn worktree_root(cwd: &str) -> Option<String> {
     if !path.is_dir() {
         return None;
     }
-    const GIT_DISCOVERY_ENVS: &[&str] = &[
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ];
     if GIT_DISCOVERY_ENVS
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -229,13 +328,18 @@ fn file_stat_stamp(path: &Path) -> Option<String> {
 fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
     let dot_git = root.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
     if meta.is_dir() {
         return Some(dot_git);
     }
     if meta.is_file() {
-        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let BoundedRead::Ok(raw) = read_bounded_regular_file(&dot_git, MAX_GITFILE_BYTES) else {
+            return None;
+        };
         let rest = raw.strip_prefix("gitdir:")?.trim();
-        if rest.is_empty() {
+        if rest.is_empty() || rest.contains('\0') {
             return None;
         }
         let target = Path::new(rest);
@@ -248,34 +352,67 @@ fn resolve_git_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Cache key for `GitProbeCache`: the worktree root plus the repository config file stat stamp,
-/// so toggling `core.bare = true` (or other repo config edits) invalidates a warm cache entry
-/// without spawning a `git` subprocess on cache hits.
-pub fn worktree_cache_key(cwd: &str) -> Option<String> {
-    let root = worktree_root(cwd)?;
-    let git_dir = resolve_git_dir_for_root(Path::new(&root));
-    let mut key = root;
-    if let Some(git_dir) = git_dir {
-        if let Some(stamp) = file_stat_stamp(&git_dir.join("config")) {
-            key.push('\0');
-            key.push_str(&stamp);
-        }
-        if let Ok(common_raw) = std::fs::read_to_string(git_dir.join("commondir")) {
-            let common_rel = common_raw.trim();
-            if !common_rel.is_empty() {
-                let common_dir = if Path::new(common_rel).is_absolute() {
-                    std::path::PathBuf::from(common_rel)
-                } else {
-                    git_dir.join(common_rel)
-                };
-                if let Some(stamp) = file_stat_stamp(&common_dir.join("config")) {
-                    key.push('\0');
-                    key.push_str(&stamp);
-                }
-            }
+/// Resolution outcome for `GitProbeCache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeCacheKey {
+    /// Directory is outside any Git worktree; skip probing.
+    NotInRepo,
+    /// Metadata is ambiguous, overridden, or unsafe to read in-process; probe Git directly
+    /// without reading or populating the shared cache.
+    BypassCache,
+    /// Validated worktree + config-stamp key eligible for short-TTL deduplication.
+    Key(String),
+}
+
+impl From<Option<String>> for WorktreeCacheKey {
+    fn from(value: Option<String>) -> Self {
+        match value {
+            Some(key) => Self::Key(key),
+            None => Self::NotInRepo,
         }
     }
-    Some(key)
+}
+
+/// Cache key for `GitProbeCache`: the worktree root plus stat stamps for local `config`,
+/// per-worktree `config.worktree`, and common `config` (when `commondir` is present), so toggling
+/// `core.bare = true` or other repo/worktree config edits invalidates a warm cache entry without
+/// spawning a `git` subprocess on cache hits.
+pub fn worktree_cache_key(cwd: &str) -> WorktreeCacheKey {
+    let Some(root) = worktree_root(cwd) else {
+        return WorktreeCacheKey::NotInRepo;
+    };
+    if GIT_DISCOVERY_ENVS
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return WorktreeCacheKey::BypassCache;
+    }
+    let Some(git_dir) = resolve_git_dir_for_root(Path::new(&root)) else {
+        return WorktreeCacheKey::BypassCache;
+    };
+    let local_cfg = file_stat_stamp(&git_dir.join("config")).unwrap_or_else(|| "-".to_owned());
+    let worktree_cfg =
+        file_stat_stamp(&git_dir.join("config.worktree")).unwrap_or_else(|| "-".to_owned());
+    let common_cfg = match read_bounded_regular_file(&git_dir.join("commondir"), MAX_COMMONDIR_BYTES)
+    {
+        BoundedRead::Missing => "-".to_owned(),
+        BoundedRead::Unsafe => return WorktreeCacheKey::BypassCache,
+        BoundedRead::Ok(common_raw) => {
+            let common_rel = common_raw.trim();
+            if common_rel.is_empty() || common_rel.contains('\0') {
+                return WorktreeCacheKey::BypassCache;
+            }
+            let common_dir = if Path::new(common_rel).is_absolute() {
+                std::path::PathBuf::from(common_rel)
+            } else {
+                git_dir.join(common_rel)
+            };
+            file_stat_stamp(&common_dir.join("config")).unwrap_or_else(|| "-".to_owned())
+        }
+    };
+    WorktreeCacheKey::Key(format!(
+        "{root}\0c:{local_cfg}\0w:{worktree_cfg}\0m:{common_cfg}"
+    ))
 }
 
 /// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
@@ -2466,5 +2603,108 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "timeout returned too late ({elapsed:?}); waited for descendant to close stdout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_dot_git_with_absolute_head_symlink_delegates_to_outer_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-abs-head-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outer = base.join("outer");
+        let inner = outer.join("inner");
+        let inner_dot_git = inner.join(".git");
+        std::fs::create_dir_all(inner_dot_git.join("objects")).unwrap();
+        std::fs::create_dir_all(inner_dot_git.join("refs")).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(cwd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            assert!(crate::pty::status_locked(&mut cmd).unwrap().success());
+        };
+        run_git(&outer, &["init", "-q", "-b", "main"]);
+        // Git rejects HEAD symlinks whose target does not start with `refs/`, so Git ignores this
+        // inner `.git` directory and discovers the enclosing outer repository.
+        std::os::unix::fs::symlink("/nonexistent/absolute/head", inner_dot_git.join("HEAD"))
+            .unwrap();
+
+        let canon_outer = std::fs::canonicalize(&outer).unwrap();
+        assert_eq!(
+            worktree_root(inner.to_str().unwrap()).as_deref(),
+            canon_outer.to_str(),
+            "arbitrary absolute HEAD symlink in nested .git must delegate to Git, not mask outer checkout"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_gitfile_bypasses_cache_without_unbounded_read() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-oversized-gitfile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let dot_git = base.join(".git");
+        let mut oversized = b"gitdir: ".to_vec();
+        oversized.resize((MAX_GITFILE_BYTES as usize) + 64, b'a');
+        std::fs::write(&dot_git, &oversized).unwrap();
+
+        assert_eq!(resolve_git_dir_for_root(&base), None);
+        assert_eq!(
+            worktree_cache_key(base.to_str().unwrap()),
+            WorktreeCacheKey::NotInRepo
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_commondir_bypasses_cache_without_blocking() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-fifo-commondir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&base)
+            .args(["init", "-q", "-b", "main"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        assert!(crate::pty::status_locked(&mut cmd).unwrap().success());
+
+        let fifo = base.join(".git").join("commondir");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let start = Instant::now();
+        let key = worktree_cache_key(base.to_str().unwrap());
+        assert_eq!(
+            key,
+            WorktreeCacheKey::BypassCache,
+            "FIFO commondir must bypass cache instead of blocking or serving stale data"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "worktree_cache_key blocked on FIFO commondir"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

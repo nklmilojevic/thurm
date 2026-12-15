@@ -38,14 +38,18 @@ impl GitProbeCache {
         }
     }
 
-    fn get_or_probe(
+    fn get_or_probe<K: Into<crate::git::WorktreeCacheKey>>(
         &mut self,
         cwd: &str,
         mut now: impl FnMut() -> Instant,
-        resolve_root: impl FnOnce(&str) -> Option<String>,
+        resolve_root: impl FnOnce(&str) -> K,
         probe_cwd: impl FnOnce(&str) -> Option<thurm_proto::GitInfo>,
     ) -> Option<thurm_proto::GitInfo> {
-        let root = resolve_root(cwd)?;
+        let root = match resolve_root(cwd).into() {
+            crate::git::WorktreeCacheKey::NotInRepo => return None,
+            crate::git::WorktreeCacheKey::BypassCache => return probe_cwd(cwd),
+            crate::git::WorktreeCacheKey::Key(key) => key,
+        };
         let started = now();
         if let Some((at, info)) = self.entries.get(&root)
             && started.saturating_duration_since(*at) < GIT_PROBE_DEDUP_TTL
@@ -2020,7 +2024,58 @@ mod git_probe_cache_tests {
             after_bare, None,
             "flipping core.bare=true on a cached checkout must invalidate cache immediately"
         );
+
+        // Also cover per-worktree config (`extensions.worktreeConfig` + `config.worktree`).
+        run_git(&["config", "--unset", "core.bare"]);
+        run_git(&["config", "extensions.worktreeConfig", "true"]);
+        let warm_wt = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(200),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(warm_wt.as_ref().map(|g| g.branch.as_str()), Some("main"));
+
+        run_git(&["config", "--worktree", "core.bare", "true"]);
+        let after_wt_bare = cache.get_or_probe(
+            &cwd,
+            || t0 + Duration::from_millis(300),
+            crate::git::worktree_cache_key,
+            crate::git::probe,
+        );
+        assert_eq!(
+            after_wt_bare, None,
+            "flipping core.bare=true via git config --worktree must invalidate cache immediately"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bypass_cache_probes_directly_without_reusing_stale_entry() {
+        let mut cache = GitProbeCache::new();
+        let t0 = Instant::now();
+        let mut probes = 0usize;
+        let first = cache.get_or_probe(
+            "/bypass",
+            || t0,
+            |_| crate::git::WorktreeCacheKey::BypassCache,
+            |_| {
+                probes += 1;
+                Some(fake_git("live-1"))
+            },
+        );
+        let second = cache.get_or_probe(
+            "/bypass",
+            || t0 + Duration::from_millis(100),
+            |_| crate::git::WorktreeCacheKey::BypassCache,
+            |_| {
+                probes += 1;
+                Some(fake_git("live-2"))
+            },
+        );
+        assert_eq!(first, Some(fake_git("live-1")));
+        assert_eq!(second, Some(fake_git("live-2")));
+        assert_eq!(probes, 2);
     }
 
     #[cfg(unix)]
