@@ -2333,6 +2333,10 @@ final class PaneAgentStream: ObservableObject {
     /// Temporarily raises `applyDelta`'s pruning ceiling from `maxItems` to `maxItems * 3` while
     /// a resume history backfill is in flight so live bursts do not prune past the backfill join point.
     var retainHistoryCeilingDuringBackfill: Bool = false
+    /// Highest authoritative item bound (`max(totalItems, lastSeq)`) established by a supported
+    /// snapshot or `reset: true` delta for the current stream lineage. Distinguishes a lagging
+    /// initial/resync snapshot racing with earlier live deltas from a true same-session truncation.
+    private var lastSnapshotMaxSeq: UInt64 = 0
 
     @Published private(set) var supportState: SupportState = .unknown
     @Published private(set) var supported: Bool? = nil
@@ -2467,7 +2471,6 @@ final class PaneAgentStream: ObservableObject {
         let previousItems = items
         let previousSessionId = sessionId
         let previousAgentKind = agentKind
-        let prevLastSeq = items.last?.seq ?? 0
         var didReset = false
         var backfillRequest: (previousItems: [AgentItem], targetEarliestSeq: UInt64)? = nil
 
@@ -2476,6 +2479,7 @@ final class PaneAgentStream: ObservableObject {
 
         if prepend {
             setSupportState(snap.supported ? .supported : .unsupported)
+            if !snap.supported { lastSnapshotMaxSeq = 0 }
             if agentKind != snap.agentKind { agentKind = snap.agentKind }
             if sessionId != snap.sessionId { sessionId = snap.sessionId }
             var bySeq: [UInt64: AgentItem] = Dictionary(
@@ -2494,10 +2498,11 @@ final class PaneAgentStream: ObservableObject {
                 let sameSession = previousSessionId == nil || snap.sessionId == nil || previousSessionId == snap.sessionId
                 let sameAgent = previousAgentKind == nil || snap.agentKind == nil || previousAgentKind == snap.agentKind
                 let sortedSnap = Self.dedupSorted(snap.items)
+                let snapLastSeq = sortedSnap.last?.seq ?? 0
+                let snapBound = max(snap.totalItems, snapLastSeq)
                 if sameSession && sameAgent && !items.isEmpty {
                     let snapFirstSeq = sortedSnap.first?.seq
-                    let snapLastSeq = sortedSnap.last?.seq ?? 0
-                    let isResetByBounds = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
+                    let isResetByBounds = sortedSnap.isEmpty || (lastSnapshotMaxSeq > 0 && snapBound < lastSnapshotMaxSeq)
                     let continuity = Self.verifiedContinuity(cached: items, incoming: sortedSnap)
                     if isResetByBounds || continuity == false {
                         didReset = true
@@ -2523,9 +2528,11 @@ final class PaneAgentStream: ObservableObject {
                     didReset = !items.isEmpty
                     nextItems = sortedSnap
                 }
+                lastSnapshotMaxSeq = didReset ? snapBound : max(lastSnapshotMaxSeq, snapBound)
             } else {
                 didReset = !items.isEmpty
                 nextItems = Self.dedupSorted(snap.items)
+                lastSnapshotMaxSeq = 0
             }
             setSupportState(snap.supported ? .supported : .unsupported)
             if agentKind != snap.agentKind { agentKind = snap.agentKind }
@@ -2580,7 +2587,11 @@ final class PaneAgentStream: ObservableObject {
                 }
                 itemsChanged = true
             }
+            lastSnapshotMaxSeq = delta.supported ? max(delta.totalItems, items.last?.seq ?? 0) : 0
         } else if !delta.items.isEmpty {
+            if !delta.supported {
+                lastSnapshotMaxSeq = 0
+            }
             let lastSeq = items.last?.seq ?? 0
             let fresh = Self.dedupSorted(delta.items.filter { $0.seq > lastSeq })
             if !fresh.isEmpty {
@@ -2621,6 +2632,7 @@ final class PaneAgentStream: ObservableObject {
     func markUnsupported(message: String? = nil) {
         if isLoading { isLoading = false }
         if isLoadingOlder { isLoadingOlder = false }
+        lastSnapshotMaxSeq = 0
         setSupportState(.unsupported)
         if error != message { error = message }
     }

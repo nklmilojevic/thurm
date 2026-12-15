@@ -541,4 +541,104 @@ final class AgentStreamModelsTests: XCTestCase {
         XCTAssertEqual(loaded.mimeType, "image/png")
         XCTAssertNil(loaded.diskURL, "Disk write error must not prevent delivering validated in-memory payload")
     }
+
+    @MainActor
+    func testApplySnapshotPreservesHigherSeqLiveDeltasWhileDetectingTrueTruncation() {
+        // 1. Live deltas arriving before the initial snapshot must be preserved when the lagging
+        //    snapshot has a smaller totalItems than the live delta's seq.
+        let stream = PaneAgentStream()
+        stream.applyDelta(AgentStreamDelta(
+            pane: 1,
+            supported: true,
+            agentKind: "codex",
+            sessionId: "sess-1",
+            reset: false,
+            items: [
+                AgentItem(seq: 10, kind: .assistant(text: "ten")),
+                AgentItem(seq: 11, kind: .assistant(text: "eleven")),
+                AgentItem(seq: 12, kind: .assistant(text: "twelve")),
+            ],
+            hasMore: false,
+            totalItems: 12
+        ))
+
+        let initialOutcome = stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "codex",
+                sessionId: "sess-1",
+                items: (UInt64(1)...8).map { AgentItem(seq: $0, kind: .user(text: "item-\($0)")) },
+                hasMore: false,
+                totalItems: 8
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(initialOutcome, .applied(didReset: false))
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12])
+        XCTAssertEqual(stream.totalItems, 12)
+
+        // 2. A lagging resync snapshot at or above the prior snapshot baseline (8) still preserves
+        //    trailing higher-seq live deltas (10...12).
+        let resyncOutcome = stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "codex",
+                sessionId: "sess-1",
+                items: (UInt64(1)...8).map { AgentItem(seq: $0, kind: .user(text: "item-\($0)")) },
+                hasMore: false,
+                totalItems: 8
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(resyncOutcome, .applied(didReset: false))
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12])
+
+        // 3. A true same-session truncation below the established snapshot baseline (totalItems 4 < 8)
+        //    must still report didReset = true and replace stale cached items.
+        let truncatedOutcome = stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "codex",
+                sessionId: "sess-1",
+                items: (UInt64(1)...4).map { AgentItem(seq: $0, kind: .user(text: "item-\($0)")) },
+                hasMore: false,
+                totalItems: 4
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(truncatedOutcome, .applied(didReset: true))
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 3, 4])
+        XCTAssertEqual(stream.totalItems, 4)
+
+        // 4. Respects maxItems cap when merging lagging snapshot + higher-seq live delta.
+        let capped = PaneAgentStream(maxItems: 5)
+        capped.applyDelta(AgentStreamDelta(
+            pane: 2,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "s-cap",
+            reset: false,
+            items: [AgentItem(seq: 11, kind: .assistant(text: "live-11"))],
+            hasMore: false,
+            totalItems: 11
+        ))
+        let cappedOutcome = capped.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 2,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-cap",
+                items: (UInt64(1)...10).map { AgentItem(seq: $0, kind: .user(text: "u-\($0)")) },
+                hasMore: false,
+                totalItems: 10
+            ),
+            prepend: false
+        )
+        XCTAssertEqual(cappedOutcome, .applied(didReset: false))
+        XCTAssertEqual(capped.items.map(\.seq), [7, 8, 9, 10, 11])
+        XCTAssertTrue(capped.hasMore)
+    }
 }
