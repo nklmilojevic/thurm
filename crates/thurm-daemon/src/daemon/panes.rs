@@ -78,7 +78,9 @@ pub(super) enum PaneUidInit {
     MintFresh,
     /// Reuse a validated, already-persisted identity.
     Preserve(String),
-    /// Restore without advertising a pane identity (e.g. legacy snapshot migration save failed).
+    /// Hold a freshly migrated identity privately until a subsequent `Store::save` succeeds.
+    Pending(String),
+    /// Restore without advertising a pane identity (e.g. entropy unavailable during migration).
     Omit,
 }
 
@@ -193,11 +195,12 @@ impl Daemon {
             ensure_hooks(command.as_deref());
         }
         let token = shell_token()?;
-        let uid = match uid_init {
-            PaneUidInit::MintFresh => Some(generate_pane_uid()?),
-            PaneUidInit::Preserve(u) if thurm_proto::is_valid_pane_uid(&u) => Some(u),
-            PaneUidInit::Preserve(_) => Some(generate_pane_uid()?),
-            PaneUidInit::Omit => None,
+        let (uid, pending_uid) = match uid_init {
+            PaneUidInit::MintFresh => (Some(generate_pane_uid()?), None),
+            PaneUidInit::Preserve(u) if thurm_proto::is_valid_pane_uid(&u) => (Some(u), None),
+            PaneUidInit::Preserve(_) => (Some(generate_pane_uid()?), None),
+            PaneUidInit::Pending(u) if thurm_proto::is_valid_pane_uid(&u) => (None, Some(u)),
+            PaneUidInit::Pending(_) | PaneUidInit::Omit => (None, None),
         };
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
@@ -322,6 +325,7 @@ impl Daemon {
                 pty,
                 info,
                 uid,
+                pending_uid,
                 command,
                 direct_launcher: direct_exec,
                 direct_launcher_agent,
@@ -402,6 +406,7 @@ impl Daemon {
                 pty: p.pty,
                 info: p.info,
                 uid: p.uid,
+                pending_uid: p.pending_uid,
                 command: p.command,
                 direct_launcher: p.direct_launcher,
                 direct_launcher_agent: p.direct_launcher_agent,

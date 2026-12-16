@@ -5911,6 +5911,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                     ..Default::default()
                 },
                 uid: Some(panes::generate_pane_uid().unwrap()),
+                pending_uid: None,
                 command: None,
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -6029,6 +6030,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 pty,
                 info: PaneInfo::default(),
                 uid: Some(panes::generate_pane_uid().unwrap()),
+                pending_uid: None,
                 shell_title: None,
                 last_broadcast_shell_title: None,
                 command: None,
@@ -6531,6 +6533,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             pty,
             info,
             uid: Some(panes::generate_pane_uid().unwrap()),
+            pending_uid: None,
             shell_title: None,
             last_broadcast_shell_title: None,
             command: None,
@@ -7638,6 +7641,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                     ..Default::default()
                 },
                 uid: Some(panes::generate_pane_uid().unwrap()),
+                pending_uid: None,
                 command: Some(vec!["/opt/homebrew/bin/fish".into()]),
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -19293,9 +19297,50 @@ mod ai_and_replay_tests {
             "previously persisted pane UID must remain available even when migration save fails"
         );
 
+        // A failing follow-up save must keep the pending UID private.
+        assert!(daemon.save_session_now().is_err());
+        assert_eq!(
+            pane7.state.lock().uid,
+            None,
+            "pending migrated UID must remain unpublished while snapshot writes still fail"
+        );
+
+        // Once the state directory is writable again, a normal save persists and promotes the UID
+        // onto the live pane without restarting the daemon.
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        daemon
+            .save_session_now()
+            .expect("save should succeed once state dir is writable");
+
+        let promoted_uid = {
+            let st = pane7.state.lock();
+            assert_eq!(st.pending_uid, None, "pending UID should be cleared once promoted");
+            st.uid
+                .clone()
+                .expect("migrated pane UID must be published once snapshot save succeeds")
+        };
+        assert!(thurm_proto::is_valid_pane_uid(&promoted_uid));
+
+        let saved = store.load().expect("saved snapshot should load cleanly");
+        let saved_pane7 = saved
+            .panes
+            .iter()
+            .find(|p| p.id == 7)
+            .expect("saved snapshot should include pane 7");
+        assert_eq!(
+            saved_pane7.uid.as_deref(),
+            Some(promoted_uid.as_str()),
+            "live promoted UID must match the UID persisted in the snapshot"
+        );
+        let saved_pane8 = saved
+            .panes
+            .iter()
+            .find(|p| p.id == 8)
+            .expect("saved snapshot should include pane 8");
+        assert_eq!(saved_pane8.uid.as_deref(), Some(existing_uid.as_str()));
+
         daemon.close_pane(7);
         daemon.close_pane(8);
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

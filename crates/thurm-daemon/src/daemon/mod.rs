@@ -3895,9 +3895,13 @@ pub struct PaneState {
     pub pty: Pty,
     pub info: PaneInfo,
     /// Non-reused per-pane session identifier, immutable once minted and preserved across
-    /// snapshot restore, undo-close, and in-place daemon upgrade handoff. `None` only when
-    /// an adopted legacy pane could not mint OS entropy without dropping its live PTY.
+    /// snapshot restore, undo-close, and in-place daemon upgrade handoff. `None` when an
+    /// adopted legacy pane could not mint OS entropy without dropping its live PTY, or while a
+    /// migrated legacy UID is still awaiting its first successful snapshot save (`pending_uid`).
     pub(super) uid: Option<String>,
+    /// Private migrated UID candidate retained after a transient pre-launch snapshot save failure.
+    /// Never exposed via RPCs or events until a subsequent `Store::save` persists it to disk.
+    pub(super) pending_uid: Option<String>,
     /// Raw non-empty terminal/shell title (OSC 0/2), preserved even while `info.title`
     /// carries a generated or renamed agent session topic.
     pub(super) shell_title: Option<String>,
@@ -4142,6 +4146,7 @@ pub(super) struct InstallPane {
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
     pub(super) uid: Option<String>,
+    pub(super) pending_uid: Option<String>,
     pub(super) command: Option<Vec<String>>,
     pub(super) direct_launcher: bool,
     pub(super) direct_launcher_agent: Option<String>,

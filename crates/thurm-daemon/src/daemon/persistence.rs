@@ -189,6 +189,7 @@ impl Daemon {
         let agent_defs = self.agent_defs.read().clone();
         let now_secs = persist::now_secs();
         let mut superseded_files: Vec<String> = Vec::new();
+        let mut pending_uid_promotions: Vec<(PaneId, Arc<Pane>, String)> = Vec::new();
 
         for pane in saving {
             let in_teardown = teardown.iter().any(|p| p.id == pane.id);
@@ -282,9 +283,22 @@ impl Daemon {
             } else {
                 (agent_kind, agent_session, None)
             };
+            let snap_uid = if let Some(uid) = st.uid.clone() {
+                Some(uid)
+            } else if let Some(pending) = st
+                .pending_uid
+                .as_ref()
+                .filter(|u| thurm_proto::is_valid_pane_uid(u))
+                .cloned()
+            {
+                pending_uid_promotions.push((pane.id, Arc::clone(&pane), pending.clone()));
+                Some(pending)
+            } else {
+                None
+            };
             panes.push(PaneSnapshot {
                 id: pane.id,
-                uid: st.uid.clone(),
+                uid: snap_uid,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
@@ -325,17 +339,35 @@ impl Daemon {
             panes,
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
         };
+        let had_pending_uids = !pending_uid_promotions.is_empty();
         let res = store.save(&snap).inspect_err(|e| {
             log::warn!("failed to save session: {e}");
-            if was_dirty {
+            if was_dirty || had_pending_uids {
                 self.session_dirty.store(true, Ordering::Relaxed);
             }
         });
-        if res.is_ok()
-            && let Some(ref pstore) = persistent_store
-        {
-            for file_name in superseded_files {
-                pstore.remove_persistent(&file_name);
+        if res.is_ok() {
+            for (id, pane, candidate) in pending_uid_promotions {
+                if !self.pane(id).is_some_and(|cur| Arc::ptr_eq(&cur, &pane)) {
+                    continue;
+                }
+                let promoted_out = {
+                    let mut st = pane.state.lock();
+                    if st.uid.is_none() && st.pending_uid.as_deref() == Some(candidate.as_str()) {
+                        st.uid = st.pending_uid.take();
+                        Some(Outgoing::pane_info(&mut st))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(out) = promoted_out {
+                    self.broadcast_outgoing(out, true);
+                }
+            }
+            if let Some(ref pstore) = persistent_store {
+                for file_name in superseded_files {
+                    pstore.remove_persistent(&file_name);
+                }
             }
         }
         res
@@ -870,6 +902,7 @@ impl Daemon {
                     pty,
                     info,
                     uid,
+                    pending_uid: None,
                     command: if p.direct_launcher {
                         p.launcher_command
                     } else {
@@ -1388,6 +1421,7 @@ impl Daemon {
         // Nothing runs unless the snapshot says it was tried: a crash afterwards must not run it
         // again on the next start. Migrated pane identities are persisted atomically in the same
         // pre-launch save so copied session links survive an immediate crash before autosave.
+        let mut migration_save_failed = false;
         if (marked_attempted || migrated_uids)
             && let Err(e) = store.save(&snap)
         {
@@ -1399,14 +1433,10 @@ impl Daemon {
             }
             if migrated_uids {
                 log::warn!("cannot persist migrated pane identities before restore: {e}");
-                // Do not publish unpersisted migrated UIDs: if the daemon restarts before a
-                // later save succeeds, the next start would mint different UIDs and break any
-                // links copied in the meantime. Keep UIDs that were already persisted on disk.
-                for (idx, p) in snap.panes.iter_mut().enumerate() {
-                    if !valid_uid_indices[idx] {
-                        p.uid = None;
-                    }
-                }
+                // Keep migrated UIDs private as pending candidates rather than publishing them
+                // before disk persistence succeeds: the next successful autosave writes and
+                // promotes them, while already-persisted UIDs remain published immediately.
+                migration_save_failed = true;
                 self.session_dirty.store(true, Ordering::Relaxed);
             }
         }
@@ -1414,14 +1444,16 @@ impl Daemon {
         let mut restored = 0;
         let now_secs = persist::now_secs();
         let mut referenced_seals = HashSet::new();
-        for (((p, plan), tried_before), restored_info) in snap
+        for ((((p, had_valid_uid), plan), tried_before), restored_info) in snap
             .panes
             .iter()
+            .zip(valid_uid_indices)
             .zip(plans)
             .zip(tried_before)
             .zip(restored_records)
         {
             let restored_uid = match p.uid.clone() {
+                Some(u) if migration_save_failed && !had_valid_uid => panes::PaneUidInit::Pending(u),
                 Some(u) => panes::PaneUidInit::Preserve(u),
                 None => panes::PaneUidInit::Omit,
             };
