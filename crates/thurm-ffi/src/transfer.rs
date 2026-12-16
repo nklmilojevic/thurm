@@ -61,6 +61,7 @@ fn finished(error: Option<&TransferError>) -> serde_json::Value {
         "unsupported": matches!(error, Some(TransferError::Unsupported)),
         "folder": matches!(error, Some(TransferError::Folder(_))),
         "not_found": matches!(error, Some(TransferError::NotFound(_))),
+        "partial_publish": error.is_some_and(TransferError::has_partial_publish_detail),
         "error": error.map(|e| e.to_string()),
         "error_kind": error.and_then(TransferError::kind).map(TransferErrorKind::as_str),
     })
@@ -386,10 +387,25 @@ mod tests {
         for (err, expected) in cases {
             let v = finished(Some(&err));
             assert_eq!(v["error_kind"], json!(expected));
+            assert_eq!(v["partial_publish"], json!(false));
         }
+
+        let partial = finished(Some(&TransferError::Remote(
+            "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+                .into(),
+        )));
+        assert_eq!(partial["error_kind"], json!("terminal_closed"));
+        assert_eq!(partial["partial_publish"], json!(true));
+        assert_eq!(
+            partial["error"],
+            json!(
+                "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+            )
+        );
 
         let generic = finished(Some(&TransferError::Remote("permission denied".into())));
         assert_eq!(generic["error_kind"], serde_json::Value::Null);
+        assert_eq!(generic["partial_publish"], json!(false));
     }
 
     #[test]

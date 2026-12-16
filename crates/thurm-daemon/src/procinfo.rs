@@ -422,6 +422,38 @@ pub fn is_shell_program(name: &str) -> bool {
     )
 }
 
+/// A directory made atomically, private to the test (mode 0700), removed when dropped.
+#[cfg(test)]
+struct PrivateDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl PrivateDir {
+    fn new() -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let template = std::env::temp_dir().join("thurm-test-XXXXXX");
+        let mut buf = std::ffi::CString::new(template.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        let made = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+        assert!(!made.is_null(), "{}", std::io::Error::last_os_error());
+        buf.pop();
+        Self(std::path::PathBuf::from(std::ffi::OsString::from(
+            std::ffi::OsStr::from_bytes(&buf),
+        )))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,29 +570,73 @@ mod tests {
     #[test]
     fn stderr_device() {
         use std::os::unix::fs::MetadataExt;
-        let device = |stderr: std::process::Stdio| {
+        let is_tty = |stderr: std::process::Stdio| {
             let mut child = crate::pty::spawn_locked(
                 std::process::Command::new("sleep").arg("30").stderr(stderr),
             )
             .unwrap();
-            let device = stderr_tty(child.id());
+            let result = stderr_is_tty(child.id());
             let _ = child.kill();
             let _ = child.wait();
-            device
+            result
         };
-        let null = std::fs::metadata("/dev/null").unwrap().rdev();
-        assert_eq!(device(std::process::Stdio::null()), Some(null));
-        // A regular file on stderr is not a terminal character device (`None`).
-        let log_path = std::env::temp_dir().join(format!("thurm-stderr-tty-{}.log", std::process::id()));
-        let log_file = std::fs::File::create(&log_path).unwrap();
-        assert_eq!(device(log_file.into()), None);
-        let _ = std::fs::remove_file(&log_path);
-        // A terminal's, as its own `stat` gives it.
-        let (master, slave) = crate::pty::open_pty_pair(None).unwrap();
-        let slave = std::fs::File::from(slave);
-        let terminal = slave.metadata().unwrap().rdev();
-        assert_eq!(device(slave.into()), Some(terminal));
-        drop(master);
+        // `/dev/null` is a character device, not a terminal.
+        assert!(!is_tty(std::process::Stdio::null()));
+        // A pipe is not a terminal.
+        assert!(!is_tty(std::process::Stdio::piped()));
+        // A regular file on stderr (created inside a private temp dir) is not a terminal.
+        let dir = PrivateDir::new();
+        let log_file = std::fs::File::create_new(dir.path().join("stderr.log")).unwrap();
+        assert!(!is_tty(log_file.into()));
+        // A terminal (including a second PTY different from stdin's PTY) is recognized as a TTY.
+        let (master1, slave1) = crate::pty::open_pty_pair(None).unwrap();
+        let (master2, slave2) = crate::pty::open_pty_pair(None).unwrap();
+        let slave1 = std::fs::File::from(slave1);
+        let slave2 = std::fs::File::from(slave2);
+        let tty1 = slave1.metadata().unwrap().rdev();
+        let tty2 = slave2.metadata().unwrap().rdev();
+        assert_ne!(tty1, tty2);
+        let mut child = crate::pty::spawn_locked(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(slave1)
+                .stderr(slave2),
+        )
+        .unwrap();
+        let got_stdin = stdin_tty(child.id());
+        let got_stderr_tty = stderr_is_tty(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(got_stdin, Some(tty1));
+        assert!(got_stderr_tty);
+        drop((master1, master2));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_macos_tty_path(b"/dev/ttys020"));
+            assert!(is_macos_tty_path(b"/dev/tty"));
+            assert!(is_macos_tty_path(b"/dev/ttyp0"));
+            assert!(is_macos_tty_path(b"/dev/console"));
+            assert!(is_macos_tty_path(b"/dev/cu.usbserial-1"));
+            assert!(!is_macos_tty_path(b"/dev/null"));
+            assert!(!is_macos_tty_path(b"/dev/zero"));
+            assert!(!is_macos_tty_path(b"/dev/ptmx"));
+            assert!(!is_macos_tty_path(b"/dev/ptyp0"));
+            assert!(!is_macos_tty_path(b""));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            #[allow(clippy::unnecessary_cast)]
+            let mkdev = |maj: libc::c_uint, min: libc::c_uint| libc::makedev(maj, min) as u64;
+            assert!(is_linux_tty_device(mkdev(136, 3), Some(b"/dev/pts/3")));
+            assert!(is_linux_tty_device(mkdev(5, 0), Some(b"/dev/tty")));
+            assert!(is_linux_tty_device(mkdev(5, 1), Some(b"/dev/console")));
+            assert!(is_linux_tty_device(mkdev(4, 0), Some(b"/dev/tty0")));
+            assert!(is_linux_tty_device(mkdev(188, 0), Some(b"/dev/ttyUSB0")));
+            assert!(!is_linux_tty_device(mkdev(1, 3), Some(b"/dev/null")));
+            assert!(!is_linux_tty_device(mkdev(1, 5), Some(b"/dev/zero")));
+            assert!(!is_linux_tty_device(mkdev(5, 2), Some(b"/dev/ptmx")));
+        }
     }
 
     /// pid, ppid, name, job, stdin.
@@ -615,21 +691,22 @@ mod tests {
         fn stdin(&self, pid: u32) -> Option<u64> {
             self.inner.stdin(pid)
         }
-        fn stderr(&self, pid: u32) -> Option<u64> {
+        fn stderr_is_tty(&self, pid: u32) -> bool {
             if let Some((_, err)) = self.stderrs.iter().find(|(p, _)| *p == pid) {
-                return *err;
+                return err.is_some_and(|dev| dev != DEV_NULL);
             }
-            self.inner.stderr(pid)
+            self.inner.stderr_is_tty(pid)
         }
         fn dev_tty(&self) -> Option<u64> {
             self.inner.dev_tty()
         }
     }
 
-    /// The pane's terminal, one a proxy (or anything else) opened, and /dev/tty.
+    /// The pane's terminal, one a proxy (or anything else) opened, `/dev/tty`, and `/dev/null`.
     const PANE: u64 = 6;
     const INNER: u64 = 7;
     const DEV_TTY: u64 = 2;
+    const DEV_NULL: u64 = 99;
 
     fn on(pgrp: u32, tty: u64, tpgid: u32) -> Option<Job> {
         Some(Job {
@@ -759,8 +836,8 @@ mod tests {
             Some(280)
         );
 
-        // Nested `bash -O extglob` and `bash +O extglob` consume their option-name operand and
-        // run interactively on the pane terminal, supplying the active CWD.
+        // Nested `bash -O extglob`, `bash +O extglob`, and clustered `bash -Oi extglob` consume
+        // their option-name operand and run interactively on the pane terminal, supplying the CWD.
         let bash_shopt = ArgvTable {
             inner: Table(vec![
                 (282, 1, "zsh", on(282, PANE, 283), Some(PANE)),
@@ -770,6 +847,31 @@ mod tests {
             stderrs: vec![(283, Some(PANE))],
         };
         assert_eq!(cwd_pid_in(Some(282), Some(283), &bash_shopt), Some(283));
+
+        let bash_clustered_shopt = ArgvTable {
+            inner: Table(vec![
+                (292, 1, "zsh", on(292, PANE, 293), Some(PANE)),
+                (293, 292, "bash", on(293, PANE, 293), Some(PANE)),
+            ]),
+            argvs: vec![(293, vec!["bash", "-Oi", "extglob"])],
+            stderrs: vec![(293, Some(PANE))],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(292), Some(293), &bash_clustered_shopt),
+            Some(293)
+        );
+
+        // Bash treats `+c` the same as `-c` even when combined with `-s`, so it runs the command
+        // string non-interactively and MUST NOT override the outer shell's CWD.
+        let bash_plus_c = ArgvTable {
+            inner: Table(vec![
+                (294, 1, "zsh", on(294, PANE, 295), Some(PANE)),
+                (295, 294, "bash", on(295, PANE, 295), Some(PANE)),
+            ]),
+            argvs: vec![(295, vec!["bash", "-s", "+c", "cd /tmp && sleep 10"])],
+            stderrs: vec![(295, Some(PANE))],
+        };
+        assert_eq!(cwd_pid_in(Some(294), Some(295), &bash_plus_c), Some(294));
 
         // Nested `bash -s` with stdin and stderr on the pane terminal runs interactively
         // (even with positional operands, which are `$1`, not a script file).
@@ -782,6 +884,36 @@ mod tests {
             stderrs: vec![(285, Some(PANE))],
         };
         assert_eq!(cwd_pid_in(Some(284), Some(285), &bash_dash_s), Some(285));
+
+        // Implicitly interactive Bash with pane stdin and stderr on a DIFFERENT open PTY still
+        // starts interactively (`isatty(0) && isatty(2)`) and supplies the active CWD.
+        let bash_other_pty_stderr = ArgvTable {
+            inner: Table(vec![
+                (296, 1, "zsh", on(296, PANE, 297), Some(PANE)),
+                (297, 296, "bash", on(297, PANE, 297), Some(PANE)),
+            ]),
+            argvs: vec![(297, vec!["bash"])],
+            stderrs: vec![(297, Some(INNER))],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(296), Some(297), &bash_other_pty_stderr),
+            Some(297)
+        );
+
+        // Implicitly interactive Bash with pane stdin and `/dev/null` on stderr (a non-terminal
+        // character device) starts non-interactively and MUST NOT override the outer shell's CWD.
+        let bash_dev_null_stderr = ArgvTable {
+            inner: Table(vec![
+                (298, 1, "zsh", on(298, PANE, 299), Some(PANE)),
+                (299, 298, "bash", on(299, PANE, 299), Some(PANE)),
+            ]),
+            argvs: vec![(299, vec!["bash"])],
+            stderrs: vec![(299, Some(DEV_NULL))],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(298), Some(299), &bash_dev_null_stderr),
+            Some(298)
+        );
 
         // Implicitly interactive Bash with pane stdin but redirected file stderr starts
         // non-interactively and MUST NOT override the outer shell's CWD; explicit `-i` still does.
@@ -853,6 +985,22 @@ mod tests {
             classify_shell_argv("bash", &mk(&["bash", "+O", "extglob"])),
             ShellInteractivity::Implicit
         );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-Oi", "extglob"])),
+            ShellInteractivity::Explicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-Of", "extglob"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-oO", "pipefail", "extglob"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-Oi", "extglob", "/tmp/script.sh"])),
+            ShellInteractivity::NonInteractive
+        );
         // `-O` does not consume a following positional argument for non-Bash shells.
         assert_eq!(
             classify_shell_argv("zsh", &mk(&["zsh", "-O", "/tmp/script.zsh"])),
@@ -869,6 +1017,14 @@ mod tests {
         assert_eq!(
             classify_shell_argv("bash", &mk(&["bash", "-s", "--", "arg1"])),
             ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-s", "+c", "cd /tmp && sleep 1"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "+c", "echo hi"])),
+            ShellInteractivity::NonInteractive
         );
         assert_eq!(
             classify_shell_argv("sh", &mk(&["/bin/sh", "/tmp/job.sh"])),
@@ -2432,35 +2588,6 @@ mod proc_tests {
             && sh.starts_with("/bin")
         {
             assert!(is_trusted_install(&sh), "{sh:?}");
-        }
-    }
-
-    /// A directory made atomically, private to the test (mode 0700), removed when dropped.
-    struct PrivateDir(std::path::PathBuf);
-
-    impl PrivateDir {
-        fn new() -> Self {
-            use std::os::unix::ffi::OsStrExt;
-            let template = std::env::temp_dir().join("thurm-test-XXXXXX");
-            let mut buf = std::ffi::CString::new(template.as_os_str().as_bytes())
-                .unwrap()
-                .into_bytes_with_nul();
-            let made = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
-            assert!(!made.is_null(), "{}", std::io::Error::last_os_error());
-            buf.pop();
-            Self(std::path::PathBuf::from(std::ffi::OsString::from(
-                std::ffi::OsStr::from_bytes(&buf),
-            )))
-        }
-
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-
-    impl Drop for PrivateDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -4541,24 +4668,21 @@ fn classify_shell_argv(name: &str, argv: &[String]) -> ShellInteractivity {
         }
         if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
             let is_minus = arg.starts_with('-');
-            let mut consumes_next = false;
+            let mut consumed_next = 0usize;
             let chars: Vec<char> = arg[1..].chars().collect();
             for (idx, ch) in chars.iter().copied().enumerate() {
                 let is_last = idx + 1 == chars.len();
                 match ch {
-                    'c' if is_minus => return ShellInteractivity::NonInteractive,
+                    'c' if is_minus || is_bash => return ShellInteractivity::NonInteractive,
                     'i' if is_minus => explicit_interactive = true,
                     's' if is_minus => read_stdin = true,
-                    'o' if is_last => consumes_next = true,
-                    'O' if is_bash && is_last => consumes_next = true,
-                    'C' if is_minus && base == "fish" && is_last => consumes_next = true,
+                    'o' if is_bash || is_last => consumed_next += 1,
+                    'O' if is_bash => consumed_next += 1,
+                    'C' if is_minus && base == "fish" && is_last => consumed_next += 1,
                     _ => {}
                 }
             }
-            if consumes_next {
-                i += 1;
-            }
-            i += 1;
+            i += 1 + consumed_next;
             continue;
         }
         // Any positional argument (script path) is non-interactive unless `-s` was passed.
@@ -4596,9 +4720,11 @@ fn is_interactive_shell(pid: u32, tty: Option<u64>, procs: &impl Procs) -> bool 
             return false;
         }
         // Bash starts non-interactively without `-i` unless BOTH stdin and stderr are terminals.
+        // Stdin must be on the pane terminal, whereas stderr may be any terminal (including a
+        // different PTY), though not `/dev/null` or a regular file.
         if interactivity == ShellInteractivity::Implicit
             && name.trim_start_matches('-') == "bash"
-            && !on_pane_tty(procs.stderr(pid))
+            && !procs.stderr_is_tty(pid)
         {
             return false;
         }
@@ -4780,9 +4906,9 @@ trait Procs {
     fn children(&self, pid: u32) -> Vec<u32>;
     /// The device `pid`'s standard input is (a terminal's, `/dev/null`'s), if it is one.
     fn stdin(&self, pid: u32) -> Option<u64>;
-    /// The device `pid`'s standard error is (a terminal's, `/dev/null`'s), if it is one.
-    fn stderr(&self, pid: u32) -> Option<u64> {
-        self.stdin(pid)
+    /// Whether `pid`'s standard error is a terminal (any TTY/PTY, not `/dev/null` or a file).
+    fn stderr_is_tty(&self, pid: u32) -> bool {
+        self.stdin(pid).is_some()
     }
     /// The device of `/dev/tty`.
     fn dev_tty(&self) -> Option<u64>;
@@ -4807,8 +4933,8 @@ impl Procs for System {
     fn stdin(&self, pid: u32) -> Option<u64> {
         stdin_tty(pid)
     }
-    fn stderr(&self, pid: u32) -> Option<u64> {
-        stderr_tty(pid)
+    fn stderr_is_tty(&self, pid: u32) -> bool {
+        stderr_is_tty(pid)
     }
     fn dev_tty(&self) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
@@ -4892,20 +5018,41 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn fd_tty(pid: u32, fd: u32) -> Option<u64> {
+fn stdin_tty(pid: u32) -> Option<u64> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let m = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let m = std::fs::metadata(format!("/proc/{pid}/fd/0")).ok()?;
     m.file_type().is_char_device().then_some(m.rdev())
 }
 
 #[cfg(target_os = "linux")]
-fn stdin_tty(pid: u32) -> Option<u64> {
-    fd_tty(pid, 0)
+fn is_linux_tty_device(rdev: u64, link_target: Option<&[u8]>) -> bool {
+    #[allow(clippy::unnecessary_cast)]
+    let dev = rdev as libc::dev_t;
+    match libc::major(dev) {
+        // Legacy BSD PTY slaves (3), virtual/serial TTYs (4), Unix98 PTY slaves (136..=143).
+        3 | 4 | 136..=143 => true,
+        // `/dev/tty` (5, 0) and `/dev/console` (5, 1); explicitly excludes `/dev/ptmx` (5, 2).
+        5 => matches!(libc::minor(dev), 0 | 1),
+        // USB/ACM/ARM/Xen/virtio serial TTY drivers whose procfs link names a terminal device.
+        _ => link_target.is_some_and(|p| {
+            p == b"/dev/console" || p.starts_with(b"/dev/pts/") || p.starts_with(b"/dev/tty")
+        }),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn stderr_tty(pid: u32) -> Option<u64> {
-    fd_tty(pid, 2)
+fn stderr_is_tty(pid: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = format!("/proc/{pid}/fd/2");
+    let Ok(m) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if !m.file_type().is_char_device() {
+        return false;
+    }
+    let link = std::fs::read_link(&path).ok();
+    is_linux_tty_device(m.rdev(), link.as_deref().map(|p| p.as_os_str().as_bytes()))
 }
 
 /// `struct vnode_fdinfowithpath` (`proc_fileinfo`, then the vnode), which libc lacks.
@@ -4927,13 +5074,14 @@ const _: () = {
     assert!(std::mem::offset_of!(VnodeFdInfo, vnode) == 24);
     assert!(std::mem::offset_of!(VnodeFdInfo, vnode.vip_vi.vi_stat.vst_mode) == 28);
     assert!(std::mem::offset_of!(VnodeFdInfo, vnode.vip_vi.vi_stat.vst_rdev) == 140);
+    assert!(std::mem::offset_of!(VnodeFdInfo, vnode.vip_path) == 176);
 };
 
 #[cfg(target_os = "macos")]
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 
 #[cfg(target_os = "macos")]
-fn fd_tty(pid: u32, fd: libc::c_int) -> Option<u64> {
+fn fd_vnode_info(pid: u32, fd: libc::c_int) -> Option<VnodeFdInfo> {
     let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
     let n = unsafe {
@@ -4945,18 +5093,39 @@ fn fd_tty(pid: u32, fd: libc::c_int) -> Option<u64> {
             size,
         )
     };
-    let stat = &info.vnode.vip_vi.vi_stat;
-    (n == size && stat.vst_mode & libc::S_IFMT == libc::S_IFCHR).then_some(stat.vst_rdev as u64)
+    (n == size).then_some(info)
 }
 
 #[cfg(target_os = "macos")]
 fn stdin_tty(pid: u32) -> Option<u64> {
-    fd_tty(pid, 0)
+    let info = fd_vnode_info(pid, 0)?;
+    let stat = &info.vnode.vip_vi.vi_stat;
+    (stat.vst_mode & libc::S_IFMT == libc::S_IFCHR).then_some(stat.vst_rdev as u64)
 }
 
 #[cfg(target_os = "macos")]
-fn stderr_tty(pid: u32) -> Option<u64> {
-    fd_tty(pid, 2)
+fn is_macos_tty_path(path: &[u8]) -> bool {
+    path == b"/dev/console" || path.starts_with(b"/dev/tty") || path.starts_with(b"/dev/cu.")
+}
+
+#[cfg(target_os = "macos")]
+fn stderr_is_tty(pid: u32) -> bool {
+    let Some(info) = fd_vnode_info(pid, 2) else {
+        return false;
+    };
+    let stat = &info.vnode.vip_vi.vi_stat;
+    if stat.vst_mode & libc::S_IFMT != libc::S_IFCHR {
+        return false;
+    }
+    let bytes: Vec<u8> = info
+        .vnode
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    is_macos_tty_path(&bytes)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -4970,8 +5139,8 @@ fn stdin_tty(_pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn stderr_tty(_pid: u32) -> Option<u64> {
-    None
+fn stderr_is_tty(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -351,6 +351,8 @@ struct TransferOutcome: Sendable {
 
     var error: String?
     var errorKind: ErrorKind?
+    /// Entries were already published in the working directory before a mid-commit failure.
+    var partialPublish = false
     var cancelled = false
     /// The host's daemon cannot take or send files.
     var unsupported = false
@@ -367,14 +369,16 @@ struct TransferOutcome: Sendable {
     /// Where a download into a folder was saved.
     var savedTo: String?
 
-    init(error: String? = nil, errorKind: ErrorKind? = nil) {
+    init(error: String? = nil, errorKind: ErrorKind? = nil, partialPublish: Bool = false) {
         self.error = error
         self.errorKind = errorKind
+        self.partialPublish = partialPublish
     }
 
     init(json: [String: Any]) {
         error = json["error"] as? String
         errorKind = (json["error_kind"] as? String).flatMap(ErrorKind.init(rawValue:))
+        partialPublish = json["partial_publish"] as? Bool ?? false
         cancelled = json["cancelled"] as? Bool ?? false
         unsupported = json["unsupported"] as? Bool ?? false
         folder = json["folder"] as? Bool ?? false

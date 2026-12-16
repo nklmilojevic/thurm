@@ -773,13 +773,16 @@ and opens a popover listing active and waiting transfers with individual
 while others are still on their way wait in order, so the daemon types paths in
 the order you dropped them. Once every entry in a batch has arrived, the
 daemon pastes their top-level paths into the pane, quoted and separated by
-spaces. If an entry fails or you cancel before publication, the daemon types
-nothing and removes its private staging directory without deleting or
-overwriting existing files. For direct-to-CWD uploads, once top-level entries
-have been published into the working directory, a subsequent verification or
-paste failure (for example if the pane closes mid-commit) leaves those
-already-published entries in place rather than deleting by name in the working
-directory and reports which entries remain.
+spaces. If an entry fails before publication, or you cancel before the daemon
+starts committing the batch, the daemon types nothing and removes its private
+staging directory without deleting or overwriting existing files. Commit can
+begin before any top-level entry is visible in the destination directory; once
+commit has started, **Cancel** no longer stops publication or paste and does not
+undo the commit. For direct-to-CWD uploads, once top-level entries have been
+published into the working directory, a subsequent verification or paste failure
+(for example if the pane closes mid-commit) leaves those already-published
+entries in place rather than deleting by name in the working directory and
+reports which entries remain.
 
 Where uploads land depends on the destination and the remote daemon version:
 

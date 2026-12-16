@@ -697,6 +697,32 @@ final class RemoteDropTests: XCTestCase {
             fake.finish[idx](TransferOutcome(error: "raw", errorKind: kind))
             XCTAssertEqual(view.shownMessage, msg)
         }
+
+        // A mid-commit terminal-closed error that already published entries must preserve the
+        // daemon's published-names detail rather than substituting the generic toast.
+        let partialDetail =
+            "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+        let decodedPartial = TransferOutcome(json: [
+            "finished": true,
+            "error": partialDetail,
+            "error_kind": "terminal_closed",
+            "partial_publish": true,
+        ])
+        XCTAssertEqual(decodedPartial.errorKind, .terminalClosed)
+        XCTAssertTrue(decodedPartial.partialPublish)
+        pb.clearContents()
+        pb.writeObjects([a] as [NSURL])
+        XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+        fake.finish[expectedMessages.count](decodedPartial)
+        XCTAssertEqual(view.shownMessage, "Could not upload to devbox: \(partialDetail)")
+
+        // Even without the JSON flag (e.g. direct TransferOutcome construction), the detail suffix
+        // is still preserved instead of replaced by the generic terminal-closed message.
+        let directPartial = TransferOutcome(error: partialDetail, errorKind: .terminalClosed)
+        XCTAssertEqual(
+            TerminalView.uploadErrorMessage(directPartial, host: HostId("devbox")),
+            "Could not upload to devbox: \(partialDetail)"
+        )
     }
 
     func testInsertFilesAndPhotosMenuValidationCommandPaletteAndRouting() throws {

@@ -235,6 +235,36 @@ impl TransferError {
             _ => None,
         }
     }
+
+    /// Whether this remote error carries the daemon's partial-publication detail suffix
+    /// (`" (<n> already published in working directory...)"`), listing entries that remained in
+    /// the working directory after a mid-commit failure.
+    pub fn has_partial_publish_detail(&self) -> bool {
+        let Self::Remote(msg) = self else {
+            return false;
+        };
+        is_partial_publish_message(msg)
+    }
+}
+
+fn is_partial_publish_message(msg: &str) -> bool {
+    const MARKER: &str = " already published in working directory";
+    let Some(rest) = msg.strip_suffix(')') else {
+        return false;
+    };
+    let Some(marker) = rest.rfind(MARKER) else {
+        return false;
+    };
+    let after = &rest[marker + MARKER.len()..];
+    if !after.is_empty() && !after.starts_with(": ") {
+        return false;
+    }
+    let before = &rest[..marker];
+    let Some(open) = before.rfind(" (") else {
+        return false;
+    };
+    let count = &before[open + 2..];
+    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl std::fmt::Display for TransferError {
@@ -1003,13 +1033,16 @@ pub fn upload(
 
 /// Like [`upload`], with explicit destination and folder-upload options.
 ///
-/// For [`UploadDestination::Drops`], if an entry fails or the batch is cancelled, nothing is typed
-/// and nothing is kept. For [`UploadDestination::PaneCwd`], entries are staged in a private
-/// directory inside the pane's working directory and removed on any failure or cancellation before
-/// publication; once top-level entries are published into the working directory, a subsequent
-/// verification or paste failure (for example if the pane closes mid-commit) leaves those
-/// already-published entries in place rather than unlinking by name in the working directory, and
-/// returns an error naming the entries that remain.
+/// Cancellation stops a batch only until the daemon starts committing it: commit can begin before
+/// any top-level entry is visible in the destination directory, and once commit has started,
+/// cancelling no longer stops publication or paste and does not undo the commit. For
+/// [`UploadDestination::Drops`], if an entry fails or cancellation arrives before commit starts,
+/// nothing is typed and nothing is kept. For [`UploadDestination::PaneCwd`], entries are staged in
+/// a private directory inside the pane's working directory and removed on any failure before
+/// publication or cancellation before commit starts; once top-level entries are published into the
+/// working directory, a subsequent verification or paste failure (for example if the pane closes
+/// mid-commit) leaves those already-published entries in place rather than unlinking by name in
+/// the working directory, and returns an error naming the entries that remain.
 pub fn upload_with_options(
     host: Host,
     pane: PaneId,
@@ -1044,11 +1077,15 @@ pub fn upload_on(
 
 /// Like [`upload_on`], with explicit destination and folder-upload options.
 ///
-/// Failure semantics: for [`UploadDestination::Drops`], a failed or cancelled batch leaves nothing
-/// behind. For [`UploadDestination::PaneCwd`], failures or cancellations before publication remove
-/// the daemon's private staging directory cleanly, whereas a verification or paste failure after
-/// roots have already been published into the working directory leaves those published entries in
-/// place and reports them in the returned error.
+/// Failure and cancellation semantics: cancellation stops a batch only until the daemon starts
+/// committing it; commit can begin before any top-level entry is visible, and once commit has
+/// started, cancelling no longer stops publication or paste and does not undo the commit. For
+/// [`UploadDestination::Drops`], a failed batch or one cancelled before commit starts leaves
+/// nothing behind. For [`UploadDestination::PaneCwd`], failures before publication or
+/// cancellations before commit starts remove the daemon's private staging directory cleanly,
+/// whereas a verification or paste failure after roots have already been published into the
+/// working directory leaves those published entries in place and reports them in the returned
+/// error.
 ///
 /// Backwards compatibility: if the remote daemon lacks [`CAP_TRANSFER_CWD`], file-only uploads
 /// fall back gracefully to the legacy `Drops` destination, while folder uploads fail cleanly with
@@ -3830,6 +3867,32 @@ mod tests {
         assert_eq!(
             TransferError::Remote("no such pane: 42".into()).kind(),
             Some(TransferErrorKind::TerminalClosed)
+        );
+
+        let partial_closed = TransferError::Remote(
+            "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+                .into(),
+        );
+        assert_eq!(
+            partial_closed.kind(),
+            Some(TransferErrorKind::TerminalClosed)
+        );
+        assert!(partial_closed.has_partial_publish_detail());
+        assert!(
+            TransferError::Remote(
+                "This terminal has closed. (256 already published in working directory)".into()
+            )
+            .has_partial_publish_detail()
+        );
+        assert!(
+            !TransferError::Remote("This terminal has closed.".into()).has_partial_publish_detail()
+        );
+        assert!(
+            !TransferError::Remote(
+                "cannot open a already published in working directory.txt: no space left on device"
+                    .into()
+            )
+            .has_partial_publish_detail()
         );
 
         assert_eq!(TransferError::Cancelled.kind(), None);
