@@ -71,7 +71,15 @@ extension SessionManager {
         if let err = config.loadError { tlog("config: \(err)") }
         Core.shared.delegate = self
         systemObservers.registerSecureInputObserver(target: self, selector: #selector(secureInputChanged(_:)))
-        guard connectOrAsk() else { return }
+        // Record enabled configured remote hosts as awaiting initial startup pane reconciliation
+        // before connectOrAsk()/restoreSession() can signal onSessionReady so cold-launch remote
+        // deep links wait for finishRemoteConnected instead of failing while saved tabs lack UIDs,
+        // without stalling on initially disabled Direct hosts that will not auto-connect.
+        seedStartupPendingRemoteHosts(from: config)
+        guard connectOrAsk() else {
+            startupPendingRemoteHosts.removeAll()
+            return
+        }
         systemObservers.setAppearanceObservation(NSApp.observe(\.effectiveAppearance) { _, _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }

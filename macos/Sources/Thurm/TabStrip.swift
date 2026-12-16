@@ -1194,6 +1194,16 @@ private enum TabPillContextMenu {
             guard let tab else { return }
             SessionManager.shared.toggleUnread(tab)
         })
+        menu.addItem(.separator())
+        let targetPane = tab.sessionLinkPane
+        let copyLink = BlockMenuItem("Copy Session Link") { [weak tab] in
+            guard let tab, let pane = tab.sessionLinkPane else { return }
+            let toastView = SessionManager.shared.currentController?.content.focusedView
+                ?? tab.windowController?.content.focusedView
+            SessionManager.shared.copySessionLink(for: pane, toastIn: toastView)
+        }
+        copyLink.isEnabled = targetPane != nil
+        menu.addItem(copyLink)
         return menu
     }
 }

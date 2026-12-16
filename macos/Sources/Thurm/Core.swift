@@ -785,11 +785,27 @@ final class Core {
         var result: OpaquePointer? = nil
         if let path = Core.daemonPath {
             result = path.withCString { cPath in
-                thurm_connect(cPath, "Thurm.app", coreEventCallback, coreFrameCallback, ctx, &err)
+                thurm_connect_with_flags(
+                    cPath,
+                    "Thurm.app",
+                    UInt64(THURM_CONNECT_FLAG_PANE_UID),
+                    coreEventCallback,
+                    coreFrameCallback,
+                    ctx,
+                    &err
+                )
             }
         } else {
             tlog("thurmd not found next to the executable; connecting to a running daemon only")
-            result = thurm_connect(nil, "Thurm.app", coreEventCallback, coreFrameCallback, ctx, &err)
+            result = thurm_connect_with_flags(
+                nil,
+                "Thurm.app",
+                UInt64(THURM_CONNECT_FLAG_PANE_UID),
+                coreEventCallback,
+                coreFrameCallback,
+                ctx,
+                &err
+            )
         }
         if let e = err {
             lastError = String(cString: e)
@@ -831,7 +847,16 @@ final class Core {
             let ctx = UnsafeMutableRawPointer(bitPattern: ctxBits)!
             var err: UnsafeMutablePointer<CChar>? = nil
             let ptr = socket.withCString { sock in
-                thurm_connect_socket(sock, nil, "Thurm.app", coreEventCallback, coreFrameCallback, ctx, &err)
+                thurm_connect_socket_with_flags(
+                    sock,
+                    nil,
+                    "Thurm.app",
+                    UInt64(THURM_CONNECT_FLAG_PANE_UID),
+                    coreEventCallback,
+                    coreFrameCallback,
+                    ctx,
+                    &err
+                )
             }
             var message: String?
             if let e = err {
@@ -897,10 +922,11 @@ final class Core {
             var err: UnsafeMutablePointer<CChar>? = nil
             let ptr: OpaquePointer? = host.withCString { cHost in
                 Self.withOptionalCString(passphrase) { cPass in
-                    thurm_direct_connect_host(
+                    thurm_direct_connect_host_with_flags(
                         cHost,
                         "Thurm.app",
                         cPass,
+                        UInt64(THURM_CONNECT_FLAG_PANE_UID),
                         coreEventCallback,
                         coreFrameCallback,
                         ctx,
@@ -1694,6 +1720,46 @@ final class Core {
         }
     }
 
+    static func parseUndoCloseReply(_ resp: Any?, host: HostId) -> [PaneInfo]? {
+        guard let v = JSON.variant(resp),
+              v.name == "UndoRestored" || v.name == "UndoRestoredWithIdentity",
+              let d = v.payload as? [String: Any],
+              let list = d["panes"] as? [Any]
+        else {
+            return nil
+        }
+        let restored = list.compactMap { PaneInfo(json: $0, host: host) }
+        return restored.isEmpty ? nil : restored
+    }
+
+    func supportsPaneUID(host: HostId = localHost) -> Bool {
+        hasCapability(host, "pane-uid")
+    }
+
+    func fetchPaneInfoAsync(
+        _ pane: PaneKey,
+        completion: @escaping @MainActor @Sendable (PaneInfo?) -> Void
+    ) {
+        guard isConnected(pane.host) else {
+            completion(nil)
+            return
+        }
+        requestAsync(
+            object: ["PaneInfo": ["pane": pane.number]],
+            host: pane.host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            guard let v = JSON.variant(resp),
+                  PaneInfo.singleVariantNames.contains(v.name),
+                  let info = PaneInfo(json: v.payload, host: pane.host)
+            else {
+                completion(nil)
+                return
+            }
+            completion(info)
+        }
+    }
+
     func undoCloseAsync(
         host: HostId = localHost,
         completion: @escaping @MainActor @Sendable ([PaneInfo]?) -> Void
@@ -1703,15 +1769,7 @@ final class Core {
             return
         }
         requestAsync(object: "UndoClose", host: host, timeout: Core.mainThreadTimeout) { resp in
-            guard let v = JSON.variant(resp), v.name == "UndoRestored",
-                  let d = v.payload as? [String: Any],
-                  let list = d["panes"] as? [Any]
-            else {
-                completion(nil)
-                return
-            }
-            let restored = list.compactMap { PaneInfo(json: $0, host: host) }
-            completion(restored.isEmpty ? nil : restored)
+            completion(Self.parseUndoCloseReply(resp, host: host))
         }
     }
 

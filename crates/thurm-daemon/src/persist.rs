@@ -27,6 +27,10 @@ pub struct SessionSnapshot {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PaneSnapshot {
     pub id: PaneId,
+    /// Non-reused per-pane session identifier preserved across session restores so deep links
+    /// stay bound to this pane without matching a later pane that reuses `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub cwd: Option<String>,
     pub title: String,
     /// Explicit command the pane was created with (`None` = shell).
@@ -785,6 +789,7 @@ mod tests {
             layout: Some("{}".into()),
             panes: vec![PaneSnapshot {
                 id: 3,
+                uid: Some("0123456789abcdef0123456789abcdef".into()),
                 cwd: Some("/tmp".into()),
                 title: "zsh".into(),
                 command: None,
@@ -933,6 +938,7 @@ mod tests {
                             saved_at: t * 1000 + i,
                             panes: vec![PaneSnapshot {
                                 id: 1,
+                                uid: None,
                                 cwd: None,
                                 title: String::new(),
                                 command: None,

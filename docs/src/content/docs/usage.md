@@ -365,8 +365,12 @@ tab. It accepts `http://` and `https://` URLs.
   never open on their own.
 - Other apps can open `thurm://` URLs: `thurm://open?path=…`,
   `thurm://split?path=…&direction=right|down`, `thurm://new-workspace?path=…`,
-  `thurm://settings`, and `thurm://workspace/<name>`. Thurm rejects unknown
-  parameters.
+  `thurm://settings`, `thurm://workspace/<name>`, `thurm://session?pane=42`, and
+  `thurm://session?host=devbox&pane=7`. Hand-written links can omit `uid=…`,
+  but then they follow the pane number even if it is reused. **Shell > Copy
+  Session Link** always includes a session identity and requires a daemon that
+  supports it. Opening the link neither shares the pane nor starts a remote
+  connection. Thurm rejects unknown parameters.
 - Enable **New Thurm Tab at Folder** and **New Thurm Window at Folder** in the
   macOS Finder Services, or drop a folder or file onto the Dock icon, or run
   `open -a Thurm`, to open a shell there.

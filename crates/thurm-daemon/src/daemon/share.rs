@@ -1377,7 +1377,24 @@ impl Daemon {
     pub(super) fn filtered_list_panes_for_share(&self, client: &Client) -> Response {
         let allowed = client.share_allowed_panes.lock().clone();
         let panes = self.all_panes();
-        if client.pane_titles.load(Ordering::Relaxed) {
+        if client.pane_uid.load(Ordering::Relaxed) {
+            let list = panes
+                .into_iter()
+                .filter(|p| allowed.contains(&p.id))
+                .filter_map(|p| {
+                    let st = p.state.lock();
+                    if st.is_hidden() {
+                        return None;
+                    }
+                    Some(thurm_proto::PaneIdentity::from_info(
+                        st.info.clone(),
+                        st.shell_title.clone(),
+                        st.uid.clone().unwrap_or_default(),
+                    ))
+                })
+                .collect();
+            Response::PanesWithIdentity(list)
+        } else if client.pane_titles.load(Ordering::Relaxed) {
             let list = panes
                 .into_iter()
                 .filter(|p| allowed.contains(&p.id))

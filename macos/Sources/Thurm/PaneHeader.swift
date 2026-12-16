@@ -1054,6 +1054,13 @@ final class PaneHeader: NSView {
         let compare = NSMenuItem(title: "Compare Agents in Arena…", action: #selector(compareArenaFromHeader), keyEquivalent: "")
         compare.target = self
         menu.addItem(compare)
+        if let pane {
+            menu.addItem(.separator())
+            let copyLink = NSMenuItem(title: "Copy Session Link", action: #selector(copySessionLink), keyEquivalent: "")
+            copyLink.target = self
+            copyLink.isEnabled = ExternalRoute.sessionURL(for: pane) != nil
+            menu.addItem(copyLink)
+        }
         return menu
     }
 
@@ -1109,6 +1116,11 @@ final class PaneHeader: NSView {
             content?.focusSurface(surface)
         }
         NewTaskSheetPresenter.shared.present(mode: .compare, over: window)
+    }
+
+    @objc private func copySessionLink() {
+        guard let pane else { return }
+        SessionManager.shared.copySessionLink(for: pane, toastIn: content?.views[pane] ?? content?.focusedView)
     }
 }
 

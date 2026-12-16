@@ -21,9 +21,9 @@ use parking_lot::{Condvar, Mutex};
 use thurm_mosh::bootstrap::{self, BootstrapError};
 use thurm_mosh::{MoshEvent, MoshSession, Status};
 use thurm_proto::{
-    CAP_ACTIVE_SIZE, CAP_IDEMPOTENCY, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId,
-    PaneInfo, PaneSize, ProgramMatch, Request, Response, ServerMessage, codec,
-    validate_idempotency_key,
+    CAP_ACTIVE_SIZE, CAP_IDEMPOTENCY, CAP_PANE_UID, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW,
+    PaneId, PaneIdentity, PaneInfo, PaneSize, ProgramMatch, Request, Response, ServerMessage,
+    codec, validate_idempotency_key,
 };
 pub use thurm_ssh::{
     AuthCallback, AuthOptions, CancelToken, DirectAuth, HostKeyProbe, PromptItem, PromptKind,
@@ -865,6 +865,7 @@ fn serve_with_session(
         session_ready: Condvar::new(),
         panes: Mutex::new(HashMap::new()),
         next_pane: AtomicU64::new(1),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
@@ -1811,8 +1812,29 @@ impl Backend {
     }
 }
 
+fn generate_pane_uid() -> String {
+    use std::io::Read as _;
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_err()
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let pid = std::process::id() as u128;
+        let mixed = now ^ (seq.rotate_left(41)) ^ (pid << 96);
+        bytes = mixed.to_be_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Pane {
     id: PaneId,
+    uid: String,
     term: Terminal,
     backend: Backend,
     subscribed: bool,
@@ -1839,6 +1861,15 @@ impl Pane {
             program: self.backend.program(),
             ..Default::default()
         }
+    }
+
+    fn identity(&self, fallback_title: &str) -> PaneIdentity {
+        let shell_title = self
+            .term
+            .title()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        PaneIdentity::from_info(self.info(fallback_title), shell_title, self.uid.clone())
     }
 }
 
@@ -2309,6 +2340,8 @@ struct Inner {
     session_ready: Condvar,
     panes: Mutex<HashMap<PaneId, Arc<Mutex<Pane>>>>,
     next_pane: AtomicU64,
+    /// Client opted into [`CAP_PANE_UID`] in `Hello` and expects `PaneIdentity` snapshots.
+    pane_uid: AtomicBool,
     /// The app closed its end: shells that finish starting now end at once.
     closed: AtomicBool,
     /// Shells being started (`CreatePane` workers), and their end, signalled.
@@ -2380,6 +2413,19 @@ impl Inner {
 
     fn event(&self, ev: Event) {
         self.send(&ServerMessage::Event(ev));
+    }
+
+    fn pane_info_event(&self, p: &Pane) -> Event {
+        let title = self.title();
+        if self.pane_uid.load(Ordering::Relaxed) {
+            Event::PaneIdentity(p.identity(&title))
+        } else {
+            Event::PaneInfo(p.info(&title))
+        }
+    }
+
+    fn emit_pane_info(&self, p: &Pane) {
+        self.event(self.pane_info_event(p));
     }
 
     fn pane(&self, id: PaneId) -> Option<Arc<Mutex<Pane>>> {
@@ -2695,32 +2741,55 @@ impl Inner {
     fn handle(self: &Arc<Self>, req: Request) -> Result<Response, String> {
         let pane_of = |id: PaneId| self.pane(id).ok_or_else(|| format!("no pane {id}"));
         match req {
-            Request::Hello { .. } => Ok(Response::Hello {
-                version: thurm_proto::PROTOCOL_VERSION,
-                daemon_pid: std::process::id(),
-                restored: false,
-                build: thurm_proto::BUILD.into(),
-                capabilities: vec![
-                    "hello-capabilities".into(),
-                    CAP_ACTIVE_SIZE.into(),
-                    CAP_IDEMPOTENCY.into(),
-                ],
-            }),
+            Request::Hello { capabilities, .. } => {
+                if capabilities.iter().any(|c| c == CAP_PANE_UID) {
+                    self.pane_uid.store(true, Ordering::Relaxed);
+                }
+                Ok(Response::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    restored: false,
+                    build: thurm_proto::BUILD.into(),
+                    capabilities: vec![
+                        "hello-capabilities".into(),
+                        CAP_ACTIVE_SIZE.into(),
+                        CAP_IDEMPOTENCY.into(),
+                        CAP_PANE_UID.into(),
+                    ],
+                })
+            }
             Request::Ping => Ok(Response::Ok),
             Request::ListPanes => {
                 let title = self.title();
-                let mut panes: Vec<PaneInfo> = self
-                    .panes
-                    .lock()
-                    .values()
-                    .map(|p| p.lock().info(&title))
-                    .collect();
-                panes.sort_by_key(|p| p.id);
-                Ok(Response::Panes(panes))
+                if self.pane_uid.load(Ordering::Relaxed) {
+                    let mut panes: Vec<PaneIdentity> = self
+                        .panes
+                        .lock()
+                        .values()
+                        .map(|p| p.lock().identity(&title))
+                        .collect();
+                    panes.sort_by_key(|p| p.info.id);
+                    Ok(Response::PanesWithIdentity(panes))
+                } else {
+                    let mut panes: Vec<PaneInfo> = self
+                        .panes
+                        .lock()
+                        .values()
+                        .map(|p| p.lock().info(&title))
+                        .collect();
+                    panes.sort_by_key(|p| p.id);
+                    Ok(Response::Panes(panes))
+                }
             }
-            Request::PaneInfo { pane } => Ok(Response::PaneInfo(
-                pane_of(pane)?.lock().info(&self.title()),
-            )),
+            Request::PaneInfo { pane } => {
+                let p = pane_of(pane)?;
+                let title = self.title();
+                if self.pane_uid.load(Ordering::Relaxed) {
+                    Ok(Response::PaneIdentity(p.lock().identity(&title)))
+                } else {
+                    Ok(Response::PaneInfo(p.lock().info(&title)))
+                }
+            }
             Request::ClosePane { pane } => {
                 self.close(pane);
                 Ok(Response::Ok)
@@ -2882,6 +2951,7 @@ impl Inner {
         let (session, session_id, ip) = self.session()?;
         let pane = Arc::new(Mutex::new(Pane {
             id,
+            uid: generate_pane_uid(),
             term: new_terminal(size),
             backend: Backend::Starting,
             subscribed: false,
@@ -2930,8 +3000,11 @@ impl Inner {
             }
             return Err("the pane was closed while it started".into());
         }
-        let info = pane.lock().info(&self.title());
-        self.event(Event::PaneInfo(info));
+        let ev = {
+            let p = pane.lock();
+            self.pane_info_event(&p)
+        };
+        self.event(ev);
         Ok(id)
     }
 
@@ -3120,7 +3193,7 @@ impl Inner {
             }
         }
         if info {
-            self.event(Event::PaneInfo(p.info(&self.title())));
+            self.emit_pane_info(p);
         }
     }
 
@@ -3172,7 +3245,7 @@ impl Inner {
                     pane: id,
                     code: None,
                 });
-                self.event(Event::PaneInfo(p.info(&self.title())));
+                self.emit_pane_info(&p);
             }
         }
     }
@@ -3251,7 +3324,7 @@ impl Inner {
             MoshEvent::Status(s) => {
                 if *status != s {
                     *status = s;
-                    self.event(Event::PaneInfo(p.info(&self.title())));
+                    self.emit_pane_info(p);
                 }
             }
         }
@@ -3328,6 +3401,7 @@ mod unit_tests {
             session_ready: Condvar::new(),
             panes: Mutex::new(HashMap::new()),
             next_pane: AtomicU64::new(1),
+            pane_uid: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             creating: Mutex::new(0),
             created: Condvar::new(),
@@ -3657,5 +3731,144 @@ mod unit_tests {
         };
         assert_eq!(panes_after.len(), 1);
         assert_eq!(panes_after[0].id, p2);
+    }
+
+    #[test]
+    fn direct_pane_uid_differs_across_successive_sessions_reusing_pane_id() {
+        let key = thurm_ssh::testing::TestKey::new(11);
+        let server = thurm_ssh::testing::serve(&key);
+        let make_target = || {
+            let t = thurm_ssh::testing::target(&server);
+            DirectTarget {
+                host: t.host,
+                port: t.port,
+                user: t.user,
+                host_keys: t.host_keys,
+                mode: Mode::Ssh,
+                mosh_server: None,
+                mosh_ports: None,
+                allow_tailscale_ssh: false,
+                ssh_compression: None,
+                wireguard: None,
+            }
+        };
+        let pane_req = CreatePane {
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (stream1, _direct1) = crate::serve(make_target(), key.clone()).unwrap();
+        let client1 = thurm_client::Client::from_stream(
+            stream1,
+            "direct-uid-1",
+            false,
+            &[CAP_PANE_UID],
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(client1.has_capability(CAP_PANE_UID));
+        let Response::PaneCreated { pane: p1 } =
+            client1.request(Request::CreatePane(pane_req.clone())).unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p1, 1);
+        let Response::PaneIdentity(ident1) =
+            client1.request(Request::PaneInfo { pane: p1 }).unwrap()
+        else {
+            panic!("expected Response::PaneIdentity");
+        };
+        assert!(thurm_proto::is_valid_pane_uid(&ident1.uid));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_creation_identity = false;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match ev_rx.recv_timeout(rem) {
+                Ok(Event::PaneIdentity(ev_ident)) if ev_ident.info.id == p1 => {
+                    assert_eq!(
+                        ev_ident.uid, ident1.uid,
+                        "direct creation PaneIdentity event must carry the same UID as PaneInfo reply"
+                    );
+                    saw_creation_identity = true;
+                    break;
+                }
+                Ok(Event::PaneInfo(ev_info)) if ev_info.id == p1 => {
+                    panic!(
+                        "opted-in direct client must receive Event::PaneIdentity instead of legacy Event::PaneInfo"
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_creation_identity,
+            "expected Event::PaneIdentity for created direct pane {p1}"
+        );
+
+        // Second successive direct SSH client also allocates pane ID 1, with a distinct UID.
+        let (stream2, _direct2) = crate::serve(make_target(), key).unwrap();
+        let client2 = thurm_client::Client::from_stream(
+            stream2,
+            "direct-uid-2",
+            false,
+            &[CAP_PANE_UID],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        let Response::PaneCreated { pane: p2 } =
+            client2.request(Request::CreatePane(pane_req)).unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p2, 1);
+        let Response::PanesWithIdentity(list2) = client2.request(Request::ListPanes).unwrap()
+        else {
+            panic!("expected Response::PanesWithIdentity");
+        };
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].info.id, 1);
+        assert!(thurm_proto::is_valid_pane_uid(&list2[0].uid));
+        assert_ne!(
+            list2[0].uid, ident1.uid,
+            "successive direct sessions reusing pane ID 1 must mint distinct UIDs"
+        );
+    }
+
+    #[test]
+    fn direct_pane_identity_preserves_osc_shell_title_distinct_from_fallback() {
+        let mut pane = Pane {
+            id: 1,
+            uid: "0123456789abcdef0123456789abcdef".into(),
+            term: new_terminal(PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            backend: Backend::Starting,
+            subscribed: false,
+            alive: true,
+            exit_code: None,
+            held_replies: Vec::new(),
+        };
+        let fallback = pane.identity("user@host");
+        assert_eq!(fallback.info.title, "user@host");
+        assert_eq!(fallback.shell_title, None);
+
+        pane.term.advance(b"\x1b]2;vim Cargo.toml\x07");
+        let titled = pane.identity("user@host");
+        assert_eq!(titled.info.title, "vim Cargo.toml");
+        assert_eq!(titled.shell_title.as_deref(), Some("vim Cargo.toml"));
+        assert_eq!(titled.uid, "0123456789abcdef0123456789abcdef");
     }
 }

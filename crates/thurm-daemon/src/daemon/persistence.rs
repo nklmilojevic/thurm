@@ -189,6 +189,7 @@ impl Daemon {
         let agent_defs = self.agent_defs.read().clone();
         let now_secs = persist::now_secs();
         let mut superseded_files: Vec<String> = Vec::new();
+        let mut pending_uid_promotions: Vec<(PaneId, Arc<Pane>, String)> = Vec::new();
 
         for pane in saving {
             let in_teardown = teardown.iter().any(|p| p.id == pane.id);
@@ -282,8 +283,22 @@ impl Daemon {
             } else {
                 (agent_kind, agent_session, None)
             };
+            let snap_uid = if let Some(uid) = st.uid.clone() {
+                Some(uid)
+            } else if let Some(pending) = st
+                .pending_uid
+                .as_ref()
+                .filter(|u| thurm_proto::is_valid_pane_uid(u))
+                .cloned()
+            {
+                pending_uid_promotions.push((pane.id, Arc::clone(&pane), pending.clone()));
+                Some(pending)
+            } else {
+                None
+            };
             panes.push(PaneSnapshot {
                 id: pane.id,
+                uid: snap_uid,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
@@ -324,20 +339,46 @@ impl Daemon {
             panes,
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
         };
+        let had_pending_uids = !pending_uid_promotions.is_empty();
         let res = store.save(&snap).inspect_err(|e| {
             log::warn!("failed to save session: {e}");
-            if was_dirty {
+            if was_dirty || had_pending_uids {
                 self.session_dirty.store(true, Ordering::Relaxed);
             }
         });
-        if res.is_ok()
-            && let Some(ref pstore) = persistent_store
-        {
-            for file_name in superseded_files {
-                pstore.remove_persistent(&file_name);
+        if res.is_ok() {
+            self.promote_pending_uids(pending_uid_promotions);
+            if let Some(ref pstore) = persistent_store {
+                for file_name in superseded_files {
+                    pstore.remove_persistent(&file_name);
+                }
             }
         }
         res
+    }
+
+    /// Promotes pending migrated UIDs after `Store::save` succeeds. Holds each pane's state lock
+    /// through the broadcast so promotion can never overtake `PaneClosed` or a concurrent hook
+    /// update, and skips broadcasting while an agent permission hook is awaiting policy evaluation.
+    pub(super) fn promote_pending_uids(&self, promotions: Vec<(PaneId, Arc<Pane>, String)>) {
+        for (id, pane, candidate) in promotions {
+            if !self.pane(id).is_some_and(|cur| Arc::ptr_eq(&cur, &pane)) {
+                continue;
+            }
+            let mut st = pane.state.lock();
+            if st.is_hidden() {
+                continue;
+            }
+            if st.uid.is_none() && st.pending_uid.as_deref() == Some(candidate.as_str()) {
+                st.uid = st.pending_uid.take();
+                if !st.agent.is_policy_pending() {
+                    // Under the pane's lock, as everywhere: a state taken before a hook or
+                    // `PaneClosed` must not reach clients after it.
+                    let out = Outgoing::pane_info(&mut st);
+                    self.broadcast_outgoing(out, true);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,6 +753,7 @@ impl Daemon {
             let state = st.term.serialize_state();
             panes.push(upgrade::PaneHandoff {
                 id: pane.id,
+                uid: st.uid.clone(),
                 fd: st.pty.master_fd(),
                 pid: st.pty.pid(),
                 size: st.info.size.into(),
@@ -782,8 +824,17 @@ impl Daemon {
 
     /// Takes over the panes of the image we replaced.
     pub fn adopt(self: &Arc<Self>, h: upgrade::Handoff) {
+        self.adopt_with_uid_generator(h, panes::generate_pane_uid);
+    }
+
+    pub(super) fn adopt_with_uid_generator(
+        self: &Arc<Self>,
+        h: upgrade::Handoff,
+        mut mint_uid: impl FnMut() -> anyhow::Result<String>,
+    ) {
         self.loading.store(true, Ordering::Relaxed);
         let mut adopted = 0;
+        let mut seen_uids: HashSet<String> = HashSet::new();
         for p in h.panes {
             let mut size = sanitize_size(p.size.into());
             let pty = match Pty::adopt(p.fd, p.pid, p.exited, p.slave_rdev) {
@@ -834,11 +885,32 @@ impl Daemon {
             if let Some(rs) = p.resume_state {
                 resume.restore_handoff(rs);
             }
+            let uid = match p
+                .uid
+                .filter(|u| thurm_proto::is_valid_pane_uid(u) && seen_uids.insert(u.clone()))
+            {
+                Some(valid) => Some(valid),
+                None => match mint_uid() {
+                    Ok(fresh) => {
+                        seen_uids.insert(fresh.clone());
+                        Some(fresh)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "pane {}: cannot mint pane identity during adopt; keeping live PTY without identity: {e}",
+                            p.id
+                        );
+                        None
+                    }
+                },
+            };
             let installed = self.install_pane(
                 InstallPane {
                     term,
                     pty,
                     info,
+                    uid,
+                    pending_uid: None,
                     command: if p.direct_launcher {
                         p.launcher_command
                     } else {
@@ -1310,25 +1382,89 @@ impl Daemon {
             }));
             restored_records.push(Some(restored_info));
         }
+        // Normalize and migrate pane identities on the loaded snapshot before persisting or
+        // exposing any restored pane, so a crash before the next autosave never causes a later
+        // restart to mint a different UID for the same pane number.
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        let mut valid_uid_indices = vec![false; snap.panes.len()];
+        for (idx, p) in snap.panes.iter().enumerate() {
+            if let Some(u) = p.uid.as_ref()
+                && thurm_proto::is_valid_pane_uid(u)
+                && seen_uids.insert(u.clone())
+            {
+                valid_uid_indices[idx] = true;
+            }
+        }
+        let mut migrated_uids = false;
+        for (idx, p) in snap.panes.iter_mut().enumerate() {
+            if valid_uid_indices[idx] {
+                continue;
+            }
+            let mut minted: Option<String> = None;
+            loop {
+                match panes::generate_pane_uid() {
+                    Ok(fresh) => {
+                        if seen_uids.insert(fresh.clone()) {
+                            minted = Some(fresh);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "pane {}: cannot mint migrated pane identity before restore: {e}",
+                            p.id
+                        );
+                        break;
+                    }
+                }
+            }
+            if let Some(fresh) = minted {
+                p.uid = Some(fresh);
+                migrated_uids = true;
+            } else {
+                p.uid = None;
+            }
+        }
+
         // Nothing runs unless the snapshot says it was tried: a crash afterwards must not run it
-        // again on the next start.
-        if marked_attempted && let Err(e) = store.save(&snap) {
-            log::warn!("not resuming saved programs: cannot record the attempt: {e}");
-            for plan in &mut plans {
-                *plan = None;
+        // again on the next start. Migrated pane identities are persisted atomically in the same
+        // pre-launch save so copied session links survive an immediate crash before autosave.
+        let mut migration_save_failed = false;
+        if (marked_attempted || migrated_uids)
+            && let Err(e) = store.save(&snap)
+        {
+            if marked_attempted {
+                log::warn!("not resuming saved programs: cannot record the attempt: {e}");
+                for plan in &mut plans {
+                    *plan = None;
+                }
+            }
+            if migrated_uids {
+                log::warn!("cannot persist migrated pane identities before restore: {e}");
+                // Keep migrated UIDs private as pending candidates rather than publishing them
+                // before disk persistence succeeds: the next successful autosave writes and
+                // promotes them, while already-persisted UIDs remain published immediately.
+                migration_save_failed = true;
+                self.session_dirty.store(true, Ordering::Relaxed);
             }
         }
 
         let mut restored = 0;
         let now_secs = persist::now_secs();
         let mut referenced_seals = HashSet::new();
-        for (((p, plan), tried_before), restored_info) in snap
+        for ((((p, had_valid_uid), plan), tried_before), restored_info) in snap
             .panes
             .iter()
+            .zip(valid_uid_indices)
             .zip(plans)
             .zip(tried_before)
             .zip(restored_records)
         {
+            let restored_uid = match p.uid.clone() {
+                Some(u) if migration_save_failed && !had_valid_uid => panes::PaneUidInit::Pending(u),
+                Some(u) => panes::PaneUidInit::Preserve(u),
+                None => panes::PaneUidInit::Omit,
+            };
             let mut created_pane: Option<(PaneId, bool)> = None;
             if let Some(plan) = plan {
                 let exe = thurmd_exe.as_ref().expect("checked above");
@@ -1371,7 +1507,12 @@ impl Daemon {
                     } else {
                         RestoreLaunch::Normal
                     };
-                    match self.create_pane_with_resume(req, Some(p.id), launch) {
+                    match self.create_pane_with_resume_and_uid(
+                        req,
+                        Some(p.id),
+                        restored_uid.clone(),
+                        launch,
+                    ) {
                         Ok(id) => {
                             restored += 1;
                             log::info!(
@@ -1428,7 +1569,12 @@ impl Daemon {
                     size: p.size.into(),
                     ..Default::default()
                 };
-                match self.create_pane(req, Some(p.id)) {
+                match self.create_pane_with_resume_and_uid(
+                    req,
+                    Some(p.id),
+                    restored_uid.clone(),
+                    RestoreLaunch::Normal,
+                ) {
                     Ok(id) => {
                         restored += 1;
                         created_pane = Some((id, false));
@@ -1452,7 +1598,12 @@ impl Daemon {
                     size: p.size.into(),
                     ..Default::default()
                 };
-                match self.create_pane(req, Some(p.id)) {
+                match self.create_pane_with_resume_and_uid(
+                    req,
+                    Some(p.id),
+                    restored_uid.clone(),
+                    RestoreLaunch::Normal,
+                ) {
                     Ok(id) => {
                         restored += 1;
                         if let Some(argv) = reported_resume {

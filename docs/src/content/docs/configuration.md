@@ -158,6 +158,7 @@ configuration loads and keeps the defaults.
 | `new_browser` | Shell > New Browser Preview… |
 | `browser_pick_element` | Shell > Pick Browser Element |
 | `copy_pane_id` | Shell > Copy Pane ID |
+| `copy_session_link` | Shell > Copy Session Link |
 | `export_replay` | Shell > Export Session Replay… |
 | `command_palette` | Shell > Command Palette… |
 | `processes` | Shell > Processes & Ports… |

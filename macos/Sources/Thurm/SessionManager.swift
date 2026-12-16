@@ -167,6 +167,13 @@ final class SessionManager: NSObject, CoreDelegate {
     var nvimOpenRequesterForTesting: NvimOpenRequester?
     var nvimSpawnHandlerForTesting: (@MainActor (_ pane: PaneKey, _ command: [String], _ cwd: String?, _ mode: NeovimOpenMode) -> Void)?
     var isHostConnectedForTesting: (@MainActor (HostId) -> Bool)?
+    var sessionLinkTransport = SessionLinkTransport.live
+    var sessionLinkCopyToken: UInt64 = 0
+    var sessionLinkOpenToken: UInt64 = 0
+    var startupPendingRemoteHosts: Set<HostId> = []
+    var reconcilingRemoteEpochs: [HostId: Int] = [:]
+    var pendingRemoteSessionLinks: [HostId: [PendingRemoteSessionLink]] = [:]
+    var sessionLinkReconciliationTimeout: TimeInterval = 15.0
     var bundledThurmNvimPathForTesting: (@MainActor () -> String?)?
     var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?
@@ -319,7 +326,7 @@ final class SessionManager: NSObject, CoreDelegate {
         let start = CACurrentMediaTime()
         let resp = Core.shared.request("\"ListPanes\"", host: host)
         let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
-        guard let v = JSON.variant(resp), ["Panes", "PanesWithActivity"].contains(v.name),
+        guard let v = JSON.variant(resp), PaneInfo.listVariantNames.contains(v.name),
               let list = v.payload as? [Any]
         else {
             DiagnosticsCollector.shared.recordRPC(host: host, method: "ListPanes", durationMs: elapsedMs,
@@ -338,7 +345,7 @@ final class SessionManager: NSObject, CoreDelegate {
         let start = CACurrentMediaTime()
         let resp = Core.shared.request(object: ["PaneInfo": ["pane": key.number]], host: key.host)
         let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
-        guard let v = JSON.variant(resp), ["PaneInfo", "PaneActivity"].contains(v.name) else {
+        guard let v = JSON.variant(resp), PaneInfo.singleVariantNames.contains(v.name) else {
             DiagnosticsCollector.shared.recordRPC(host: key.host, method: "PaneInfo", durationMs: elapsedMs,
                                                 isError: true, summary: "pane \(key.number)")
             return nil
@@ -585,7 +592,7 @@ final class SessionManager: NSObject, CoreDelegate {
                           Core.shared.isConnected(targetHost),
                           Core.shared.connectionEpoch(for: targetHost) == startEpoch,
                           let iv = JSON.variant(infoResp),
-                          ["PaneInfo", "PaneActivity"].contains(iv.name),
+                          PaneInfo.singleVariantNames.contains(iv.name),
                           let info = PaneInfo(json: iv.payload, host: targetHost) else { return }
                     self.panes[key] = info
                 }

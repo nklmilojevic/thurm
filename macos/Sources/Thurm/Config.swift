@@ -402,6 +402,8 @@ final class AppConfig {
     var programMarks: [String: String] = [:]
     /// `[[remote]]` hosts, by name (connected in the background; see Remote.swift).
     var remoteNames: [String] = []
+    /// Enabled `[[remote]]` hosts (`enabled != false`), which auto-connect at startup.
+    var enabledRemoteNames: [String] = []
     /// `[[remote]]` icons, by host name (preset id or SF Symbol; unset = default globe).
     var remoteIcons: [HostId: String] = [:]
     var configPath = ""
@@ -644,6 +646,11 @@ final class AppConfig {
         }
         if let remotes = c["remote"] as? [[String: Any]] {
             remoteNames = remotes.compactMap { jsonString($0["name"]) }
+            enabledRemoteNames = remotes.compactMap { r in
+                guard let name = jsonString(r["name"]) else { return nil }
+                let enabled = jsonBool(r["enabled"]) ?? true
+                return enabled ? name : nil
+            }
             remoteIcons = Dictionary(uniqueKeysWithValues: remotes.compactMap { r in
                 guard let name = jsonString(r["name"]),
                       let icon = jsonString(r["icon"])?.trimmingCharacters(in: .whitespacesAndNewlines),

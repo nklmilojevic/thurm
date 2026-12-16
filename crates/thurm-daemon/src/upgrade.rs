@@ -87,6 +87,9 @@ pub struct Handoff {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct PaneHandoff {
     pub id: PaneId,
+    /// Non-reused per-pane session identifier preserved across in-place daemon upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub fd: RawFd,
     pub pid: u32,
     pub size: PaneSizeSnap,

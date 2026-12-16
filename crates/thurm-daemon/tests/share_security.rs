@@ -723,7 +723,7 @@ fn pane_scope_isolation_and_oracle_prevention() {
     guest
         .send_req(Request::AuthenticateShare {
             share_id: share.id.clone(),
-            secret,
+            secret: secret.clone(),
         })
         .0
         .unwrap();
@@ -735,6 +735,28 @@ fn pane_scope_isolation_and_oracle_prevention() {
     };
     assert_eq!(panes.len(), 1);
     assert_eq!(panes[0].info.id, pane_a);
+
+    // A second guest negotiating CAP_PANE_UID through the real share Hello receives
+    // Response::PanesWithIdentity scoped strictly to pane_a with a valid UID.
+    let mut guest_uid = env.connect_share_raw(&share.id, "guest-uid");
+    guest_uid.hello(false, &[CAP_SHARE, CAP_PRESENCE, thurm_proto::CAP_PANE_UID]);
+    guest_uid
+        .send_req(Request::AuthenticateShare {
+            share_id: share.id.clone(),
+            secret,
+        })
+        .0
+        .unwrap();
+    let (uid_list_res, _) = guest_uid.send_req(Request::ListPanes);
+    let Ok(Response::PanesWithIdentity(uid_panes)) = uid_list_res else {
+        panic!("expected PanesWithIdentity for CAP_PANE_UID share guest, got {uid_list_res:?}");
+    };
+    assert_eq!(uid_panes.len(), 1);
+    assert_eq!(uid_panes[0].info.id, pane_a);
+    assert!(
+        thurm_proto::is_valid_pane_uid(&uid_panes[0].uid),
+        "scoped share guest identity list must include a valid pane UID"
+    );
 
     // GetLayout / GetLayoutVersioned returns synthesized layout containing ONLY pane_a.
     let (layout_res, _) = guest.send_req(Request::GetLayout);

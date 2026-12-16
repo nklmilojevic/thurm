@@ -40,6 +40,17 @@ final class TabContentView: NSView {
         }
         return .local(0)
     }
+
+    /// Tab-level target for Copy Session Link: only returns a terminal pane actually contained in
+    /// this tab (never a browser preview's stale `pairedPaneKey` or sentinel pane 0).
+    var sessionLinkPane: PaneKey? {
+        let candidate = focusedPane
+        guard paneIds.contains(candidate),
+              ExternalRoute.sessionURL(for: candidate) != nil else {
+            return nil
+        }
+        return candidate
+    }
     /// How many times the focus went to another pane.
     private(set) var focusMoves = 0
     var zoomedSurface: SurfaceKey?

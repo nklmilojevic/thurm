@@ -621,6 +621,7 @@ final class Remotes {
             Core.shared.setDirectHost(host, isDirect: false)
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
             if configLoadError == nil {
                 AgentMediaLoader.shared.purgeHost(host)
                 AgentStreamStore.shared.discardTerminalDrafts(for: host)
@@ -633,6 +634,10 @@ final class Remotes {
 
     func setStatusForTesting(_ status: RemoteStatus?, for host: HostId) {
         statuses[host] = status
+    }
+
+    func handleStatusForTesting(_ json: Any?) {
+        statusChanged(json)
     }
 
     func phaseLabel(_ host: HostId) -> String {
@@ -755,6 +760,9 @@ final class Remotes {
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
+        }
+        if SessionManager.isTerminalRemoteReconciliationStatus(s) {
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
         }
         updateOverlays(host)
         syncCountdown()
@@ -902,6 +910,7 @@ final class Remotes {
             syncCountdown()
             RemoteHosts.shared.reload()
             SessionManager.shared.refreshSidebars()
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
             return
         }
 
@@ -932,7 +941,11 @@ final class Remotes {
     /// Connecting to `host`'s daemon through a tunnel that is up failed (or its panes could not
     /// be listed): try again after a growing delay, not straight away, which against a daemon
     /// this build cannot talk to would loop on the main thread.
-    func connectFailed(_ host: HostId, _ why: String) {
+    func connectFailed(
+        _ host: HostId,
+        _ why: String,
+        scheduleRetry: ((HostId, TimeInterval, Int) -> Void)? = nil
+    ) {
         DiagnosticsCollector.shared.recordEvent(
             direction: .event, host: host, kind: "ConnectFailed",
             isError: true, summary: "retry scheduled"
@@ -953,11 +966,15 @@ final class Remotes {
         tlog("connecting to \(host) through its tunnel: \(why); again in \(Int(delay)) s")
         updateOverlays(host)
         SessionManager.shared.refreshSidebars()
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            MainActor.assumeIsolated {
-                guard Remotes.shared.connectRetries[host] == token else { return }
-                Remotes.shared.connectRetries[host] = nil
-                thurm_remote_kick(host, true)
+        if let scheduleRetry {
+            scheduleRetry(host, delay, token)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    guard Remotes.shared.connectRetries[host] == token else { return }
+                    Remotes.shared.connectRetries[host] = nil
+                    thurm_remote_kick(host, true)
+                }
             }
         }
     }
@@ -1339,7 +1356,7 @@ extension SessionManager {
     // MARK: Connecting
 
     private func isCurrentConnection(_ host: HostId, epoch: Int) -> Bool {
-        Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
+        isSessionHostConnected(host) && sessionLinkTransport.connectionEpoch(host) == epoch
     }
 
     /// Joins the parallel `ListPanes` and `GetLayoutVersioned`/`GetLayout` connect queries.
@@ -1381,6 +1398,7 @@ extension SessionManager {
     func remoteConnected(_ host: HostId) {
         let epoch = Core.shared.connectionEpoch(for: host)
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        reconcilingRemoteEpochs[host] = epoch
         Extensions.shared.connected(host: host)
         sendAppearance(to: host)
         resetRemoteLayoutState(for: host)
@@ -1394,14 +1412,20 @@ extension SessionManager {
         let maybeFinish: @MainActor () -> Void = { [weak self] in
             guard let self, barrier.panesDone, barrier.layoutDone else { return }
             guard self.isCurrentConnection(host, epoch: epoch) else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.remoteLayoutStates[host]?.fetchInFlight = false
                 self.remoteLayoutStates[host]?.pendingExternalSync = false
                 return
             }
             self.remoteLayoutStates[host]?.fetchInFlight = false
-            guard let v = JSON.variant(barrier.panesResp), ["Panes", "PanesWithActivity"].contains(v.name),
+            guard let v = JSON.variant(barrier.panesResp), PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.resetRemoteLayoutState(for: host)
                 Remotes.shared.connectFailed(host, "its panes could not be listed")
                 return
@@ -1416,7 +1440,7 @@ extension SessionManager {
         let panesStart = CACurrentMediaTime()
         Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
             let elapsedMs = max(0, (CACurrentMediaTime() - panesStart) * 1000)
-            let ok = JSON.variant(resp).map { ["Panes", "PanesWithActivity"].contains($0.name) } ?? false
+            let ok = JSON.variant(resp).map { PaneInfo.listVariantNames.contains($0.name) } ?? false
             DiagnosticsCollector.shared.recordRPC(
                 host: host, method: "ListPanes", durationMs: elapsedMs,
                 isError: !ok, summary: ok ? "ok" : "failed"
@@ -1452,13 +1476,16 @@ extension SessionManager {
         }
     }
 
-    private func finishRemoteConnected(
+    func finishRemoteConnected(
         _ host: HostId,
         epoch: Int,
         fetched: [PaneInfo],
-        remoteLayout: (layout: Layout, rev: UInt64?)?
+        remoteLayout: (layout: Layout, rev: UInt64?)?,
+        isDirectHost: Bool? = nil
     ) {
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        let isDirect = isDirectHost ?? Core.shared.isDirectHost(host)
+        let liveCoreConnected = Core.shared.isConnected(host)
         // Closes queued while it was away. They apply to the pane still running the process
         // it had, or restored from the daemon's session (same number, a new shell); any other
         // pane under that number is a new one and the close is dropped. One the daemon doesn't
@@ -1489,7 +1516,7 @@ extension SessionManager {
         let infos = fetched.filter { !isClosed($0) }
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
-        if !Core.shared.isDirectHost(host) {
+        if !isDirect && liveCoreConnected {
             let paneNumbers = infos.map { NSNumber(value: $0.id) }
             let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
             DispatchQueue.global(qos: .utility).async {
@@ -1550,41 +1577,48 @@ extension SessionManager {
         let unknown = infos.filter { !known.contains($0.key) }.map(\.key).sorted { $0.id < $1.id }
         if !unknown.isEmpty { adoptRemotePanes(unknown, host: host) }
 
-        Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
-            guard let self, self.isCurrentConnection(host, epoch: epoch),
-                  let v = JSON.variant(resp), v.name == "AgentPresets",
-                  let list = v.payload as? [[String: Any]]
-            else { return }
-            Remotes.shared.presets[host] = list.compactMap { p in
-                jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+        if liveCoreConnected {
+            Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+                guard let self, self.isCurrentConnection(host, epoch: epoch),
+                      let v = JSON.variant(resp), v.name == "AgentPresets",
+                      let list = v.payload as? [[String: Any]]
+                else { return }
+                Remotes.shared.presets[host] = list.compactMap { p in
+                    jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+                }
             }
         }
         if Self.shouldShowGonePanesToast(
             gone: gone,
-            isDirectHost: Core.shared.isDirectHost(host),
+            isDirectHost: isDirect,
             fetchedCount: fetched.count
         ) {
             currentController?.content.focusedView?.showToast(
                 "\(gone) \(gone == 1 ? "pane" : "panes") on \(host) ended while it was away", duration: 5)
         }
+        // Drain queued deep links AFTER pane placement AND the gone-panes notice so an explicit
+        // user link open targeting a vanished pane keeps its own failure notice visible.
+        noteRemoteReconciliationCompleted(host, epoch: epoch)
         // Just added (here or with `thurm remote add`) and empty: a first workspace on it, so it
         // shows in the sidebar. Taken once it has its shell, or once the host shows it has
         // panes or a workspace already: an empty host that connects again gets none, and one
         // whose first shell couldn't be made gets another try.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
-            guard wasAdded else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
-                    let empty = !self.panes.keys.contains(where: { $0.host == host })
-                        && !self.workspaces.contains(where: { $0.host == host })
-                    if !empty {
-                        DispatchQueue.global(qos: .utility).async {
-                            _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+        if liveCoreConnected {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
+                guard wasAdded else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+                        let empty = !self.panes.keys.contains(where: { $0.host == host })
+                            && !self.workspaces.contains(where: { $0.host == host })
+                        if !empty {
+                            DispatchQueue.global(qos: .utility).async {
+                                _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+                            }
+                        } else {
+                            self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                         }
-                    } else {
-                        self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                     }
                 }
             }
@@ -1625,7 +1659,7 @@ extension SessionManager {
             Core.shared.requestAsync(object: ["PaneInfo": ["pane": key.number]], host: host,
                                      timeout: Core.mainThreadTimeout) { [weak self] infoResp in
                 guard let self, self.isCurrentConnection(host, epoch: epoch),
-                      let iv = JSON.variant(infoResp), ["PaneInfo", "PaneActivity"].contains(iv.name),
+                      let iv = JSON.variant(infoResp), PaneInfo.singleVariantNames.contains(iv.name),
                       let info = PaneInfo(json: iv.payload, host: host)
                 else { return }
                 self.paneInfoUpdated(info)

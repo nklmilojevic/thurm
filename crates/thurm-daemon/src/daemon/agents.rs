@@ -250,6 +250,7 @@ impl Daemon {
                             event,
                             push_kind,
                             shell_title: None,
+                            pane_uid: None,
                             escalated,
                         }]
                     });
@@ -1080,6 +1081,7 @@ impl Daemon {
             event,
             push_kind,
             shell_title: None,
+            pane_uid: None,
             escalated,
         }]
     }

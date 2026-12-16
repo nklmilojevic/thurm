@@ -537,6 +537,8 @@ struct PaneInfo: Sendable {
     var id: UInt64
     /// The daemon it came from.
     var host: HostId
+    /// Non-reused per-pane session identifier (`CAP_PANE_UID`), nil on older daemons.
+    var uid: String? = nil
     var title: String
     /// Raw terminal/shell title (OSC 0/2) preserved alongside generated agent topics when the
     /// daemon supports `pane-titles`.
@@ -556,12 +558,17 @@ struct PaneInfo: Sendable {
     var git: GitInfo?
     var programs: [ProgramRecord] = []
 
+    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity"]
+    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity"]
+
     init?(json: Any?, host: HostId = localHost) {
         guard let payload = json as? [String: Any] else { return nil }
         let d = payload["info"] as? [String: Any] ?? payload
         guard let id = jsonUInt64(d["id"]) else { return nil }
         self.id = id
         self.host = host
+        let rawUID = jsonString(payload["uid"]) ?? jsonString(d["uid"])
+        uid = rawUID.flatMap { $0.isEmpty ? nil : $0 }
         title = jsonString(d["title"]) ?? ""
         shellTitle = jsonString(payload["shell_title"]) ?? jsonString(d["shell_title"])
         cwd = jsonString(d["cwd"])

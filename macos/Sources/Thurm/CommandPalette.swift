@@ -97,6 +97,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                     searchText += " Copy Debug Info Sanitized Diagnostics"
                 } else if action == #selector(AppDelegate.closePortForward(_:)) {
                     searchText += " Stop Kill Remove Tunnel Active Port Forwards"
+                } else if action == #selector(TerminalWindowController.copySessionLink(_:)) {
+                    searchText += " Copy Session Link URL Deep Link thurm://session"
                 }
                 out.append(Item(title: title, detail: detail, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }

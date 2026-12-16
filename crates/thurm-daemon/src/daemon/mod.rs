@@ -251,6 +251,7 @@ pub(super) struct Outgoing {
     event: Event,
     push_kind: Option<crate::push::NoticeKind>,
     shell_title: Option<String>,
+    pane_uid: Option<String>,
     escalated: bool,
 }
 
@@ -267,6 +268,7 @@ impl From<Event> for Outgoing {
             event,
             push_kind: None,
             shell_title: None,
+            pane_uid: None,
             escalated,
         }
     }
@@ -279,6 +281,21 @@ impl Outgoing {
             event: Event::PaneInfo(st.info.clone()),
             push_kind: None,
             shell_title: st.shell_title.clone(),
+            pane_uid: st.uid.clone(),
+            escalated: st.agent.is_permission_escalated(),
+        }
+    }
+
+    pub(super) fn pane_titles(st: &mut PaneState) -> Self {
+        st.last_broadcast_shell_title = st.shell_title.clone();
+        Self {
+            event: Event::PaneTitles(thurm_proto::PaneTitles::from_info(
+                st.info.clone(),
+                st.shell_title.clone(),
+            )),
+            push_kind: None,
+            shell_title: None,
+            pane_uid: st.uid.clone(),
             escalated: st.agent.is_permission_escalated(),
         }
     }
@@ -1239,6 +1256,9 @@ pub struct Client {
     /// Accepts `PaneTitles` snapshots with preserved `shell_title` alongside `agent.topic`
     /// ([`thurm_proto::CAP_PANE_TITLES`]).
     pub pane_titles: AtomicBool,
+    /// Accepts `PaneIdentity` snapshots with non-reused per-pane `uid` alongside `updated_at_ms`
+    /// and `shell_title` ([`thurm_proto::CAP_PANE_UID`]).
+    pub pane_uid: AtomicBool,
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
@@ -1403,6 +1423,7 @@ impl Client {
             state_events: AtomicBool::new(false),
             agent_activity: AtomicBool::new(false),
             pane_titles: AtomicBool::new(false),
+            pane_uid: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
             agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
@@ -2420,6 +2441,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             Event::PaneInfo(_)
             | Event::PaneActivity(_)
             | Event::PaneTitles(_)
+            | Event::PaneIdentity(_)
             | Event::PaneExited { .. }
             | Event::Bell { .. }
             | Event::Notify { .. }
@@ -2480,6 +2502,12 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
             | Event::PaneExited { pane, .. }
             | Event::PaneClosed { pane },
         ) => Some(*pane),
+        ServerMessage::Event(
+            Event::PaneInfo(info)
+            | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
+            | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }),
+        ) => Some(info.id),
         _ => None,
     }
 }
@@ -2518,6 +2546,7 @@ fn classify_outbound(
                         | Response::Panes(_)
                         | Response::PanesWithActivity(_)
                         | Response::PanesWithTitles(_)
+                        | Response::PanesWithIdentity(_)
                         | Response::UndoRestored { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
@@ -2589,7 +2618,8 @@ fn classify_outbound(
             }
             Event::PaneInfo(info)
             | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
-            | Event::PaneTitles(thurm_proto::PaneTitles { info, .. }) => {
+            | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }) => {
                 let (active, empty) = client.active_flags(info.id);
                 if active || empty {
                     Lane::Normal
@@ -2627,6 +2657,13 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 pane_info_weight(&pt.info)
                     .saturating_add(16)
                     .saturating_add(pt.shell_title.as_ref().map_or(0, String::len)),
+            ),
+            Event::PaneIdentity(pi) => (
+                false,
+                pane_info_weight(&pi.info)
+                    .saturating_add(16)
+                    .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(pi.uid.len()),
             ),
             Event::Ext { name, payload } => {
                 (false, name.len().saturating_add(payload.len()).max(256))
@@ -2782,6 +2819,20 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::PaneTitles(pt) => pane_info_weight(&pt.info)
                     .saturating_add(16)
                     .saturating_add(pt.shell_title.as_ref().map_or(0, String::len)),
+                Response::PanesWithIdentity(list) => list
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(16)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                            .saturating_add(p.uid.len())
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::PaneIdentity(pi) => pane_info_weight(&pi.info)
+                    .saturating_add(16)
+                    .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(pi.uid.len()),
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -2897,6 +2948,16 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::UndoRestored { panes } => {
                     panes.iter().map(pane_info_weight).sum::<usize>().max(256)
                 }
+                Response::UndoRestoredWithIdentity { panes } => panes
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(16)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                            .saturating_add(p.uid.len())
+                    })
+                    .sum::<usize>()
+                    .max(256),
                 Response::PolicyAudit(entries) => entries
                     .iter()
                     .map(policy_audit_entry_weight)
@@ -3030,6 +3091,7 @@ fn event_pane_id(event: &Event) -> Option<PaneId> {
         Event::PaneInfo(info) => Some(info.id),
         Event::PaneActivity(pa) => Some(pa.info.id),
         Event::PaneTitles(pt) => Some(pt.info.id),
+        Event::PaneIdentity(pi) => Some(pi.info.id),
         Event::AgentStream(d) => Some(d.pane),
         Event::AgentStreamV2(d) => Some(d.pane),
         Event::ClipboardStore { .. }
@@ -3838,6 +3900,14 @@ pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
     pub info: PaneInfo,
+    /// Non-reused per-pane session identifier, immutable once minted and preserved across
+    /// snapshot restore, undo-close, and in-place daemon upgrade handoff. `None` when an
+    /// adopted legacy pane could not mint OS entropy without dropping its live PTY, or while a
+    /// migrated legacy UID is still awaiting its first successful snapshot save (`pending_uid`).
+    pub(super) uid: Option<String>,
+    /// Private migrated UID candidate retained after a transient pre-launch snapshot save failure.
+    /// Never exposed via RPCs or events until a subsequent `Store::save` persists it to disk.
+    pub(super) pending_uid: Option<String>,
     /// Raw non-empty terminal/shell title (OSC 0/2), preserved even while `info.title`
     /// carries a generated or renamed agent session topic.
     pub(super) shell_title: Option<String>,
@@ -4081,6 +4151,8 @@ pub(super) struct InstallPane {
     pub(super) term: Terminal,
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
+    pub(super) uid: Option<String>,
+    pub(super) pending_uid: Option<String>,
     pub(super) command: Option<Vec<String>>,
     pub(super) direct_launcher: bool,
     pub(super) direct_launcher_agent: Option<String>,
@@ -5019,6 +5091,7 @@ impl Daemon {
             event,
             push_kind,
             shell_title,
+            pane_uid,
             escalated,
         } = out;
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
@@ -5220,8 +5293,32 @@ impl Daemon {
                     && c.share_permits_pane_cached(pane)
                 {
                     if pane_titles_only {
-                        if c.pane_titles.load(Ordering::Relaxed) {
+                        if c.pane_uid.load(Ordering::Relaxed)
+                            && let Some(ref uid) = pane_uid
+                            && let Event::PaneTitles(ref pt) = event
+                        {
+                            c.send(ServerMessage::Event(Event::PaneIdentity(
+                                thurm_proto::PaneIdentity::from_info(
+                                    pt.info.clone(),
+                                    pt.shell_title.clone(),
+                                    uid.clone(),
+                                ),
+                            )));
+                        } else if c.pane_titles.load(Ordering::Relaxed) {
                             c.send(ServerMessage::Event(event.clone()));
+                        }
+                    } else if pane_info
+                        && c.pane_uid.load(Ordering::Relaxed)
+                        && let Some(ref uid) = pane_uid
+                    {
+                        if let Event::PaneInfo(ref info) = event {
+                            c.send(ServerMessage::Event(Event::PaneIdentity(
+                                thurm_proto::PaneIdentity::from_info(
+                                    info.clone(),
+                                    shell_title.clone(),
+                                    uid.clone(),
+                                ),
+                            )));
                         }
                     } else if pane_info && c.pane_titles.load(Ordering::Relaxed) {
                         if let Event::PaneInfo(ref info) = event {
@@ -5269,13 +5366,37 @@ impl Daemon {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
             if pane_titles_only {
-                if c.pane_titles.load(Ordering::Relaxed)
-                    && (!ui_only || app || c.state_events.load(Ordering::Relaxed))
-                {
-                    c.send(ServerMessage::Event(event.clone()));
+                if !ui_only || app || c.state_events.load(Ordering::Relaxed) {
+                    if c.pane_uid.load(Ordering::Relaxed)
+                        && let Some(ref uid) = pane_uid
+                        && let Event::PaneTitles(ref pt) = event
+                    {
+                        c.send(ServerMessage::Event(Event::PaneIdentity(
+                            thurm_proto::PaneIdentity::from_info(
+                                pt.info.clone(),
+                                pt.shell_title.clone(),
+                                uid.clone(),
+                            ),
+                        )));
+                    } else if c.pane_titles.load(Ordering::Relaxed) {
+                        c.send(ServerMessage::Event(event.clone()));
+                    }
                 }
             } else if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
-                if pane_info && c.pane_titles.load(Ordering::Relaxed) {
+                if pane_info
+                    && c.pane_uid.load(Ordering::Relaxed)
+                    && let Some(ref uid) = pane_uid
+                {
+                    if let Event::PaneInfo(ref info) = event {
+                        c.send(ServerMessage::Event(Event::PaneIdentity(
+                            thurm_proto::PaneIdentity::from_info(
+                                info.clone(),
+                                shell_title.clone(),
+                                uid.clone(),
+                            ),
+                        )));
+                    }
+                } else if pane_info && c.pane_titles.load(Ordering::Relaxed) {
                     if let Event::PaneInfo(ref info) = event {
                         c.send(ServerMessage::Event(Event::PaneTitles(
                             thurm_proto::PaneTitles::from_info(info.clone(), shell_title.clone()),
@@ -6508,6 +6629,7 @@ mod policy_tests {
                 },
                 push_kind: Some(crate::push::NoticeKind::Permission),
                 shell_title: None,
+                pane_uid: None,
                 escalated,
             }]
         });
