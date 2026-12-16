@@ -27,6 +27,17 @@ use thurm_proto::{PaneId, PortEntry};
 /// How long a forward outlives its port's disappearance from every complete list.
 pub const GONE_GRACE: Duration = Duration::from_secs(30);
 
+/// How long a temporary sign-in forward outlives its port disappearing from complete lists
+/// (or refusing follow-up connections after serving a callback).
+pub const TEMP_GONE_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a temporary sign-in forward stays open with no active connections after serving
+/// a callback connection (covers short-lived callback servers that exit before port polling).
+pub const TEMP_IDLE_AFTER_SERVE: Duration = Duration::from_secs(15);
+
+/// Maximum idle lifetime of a temporary sign-in forward so abandoned logins never linger forever.
+pub const TEMP_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// How long changes in the number of connections are gathered before they are told
 /// ([`Forwards::on_connections`]): a page that loads opens and closes several at once.
 pub const CONNECTIONS_TICK: Duration = Duration::from_millis(500);
@@ -81,7 +92,8 @@ pub enum Change {
     Linked {
         forward: Forward,
     },
-    /// `why`: `closed` (by the user), `host` (removed or disabled), `gone` (the port went away).
+    /// `why`: `closed` (by the user), `host` (removed or disabled), `gone` (the port went away),
+    /// or `expired` (temporary sign-in forward reached its idle TTL).
     Closed {
         forward: Forward,
         why: String,
@@ -119,6 +131,14 @@ struct Conn {
 type Hook = Box<dyn Fn() + Send>;
 type SocketFor = Arc<dyn Fn(&str) -> PathBuf + Send + Sync>;
 
+/// Lifecycle state for a temporary OAuth sign-in callback forward.
+struct TempState {
+    /// Upper bound on how long the temporary forward stays open once idle.
+    expires_at: Instant,
+    /// When the most recent successfully dialled connection completed.
+    served_at: Option<Instant>,
+}
+
 struct Entry {
     forward: Forward,
     stop: Arc<AtomicBool>,
@@ -132,6 +152,8 @@ struct Entry {
     listed: bool,
     /// Since when every complete list of the host has lacked the port.
     missing_since: Option<Instant>,
+    /// Present only for temporary sign-in forwards opened automatically for OAuth callbacks.
+    temporary: Option<TempState>,
 }
 
 #[derive(Default)]
@@ -406,6 +428,9 @@ pub struct Forwards {
     /// A notice to `on_connections` is on its way.
     connections_due: Arc<AtomicBool>,
     grace: Duration,
+    temp_grace: Duration,
+    temp_idle_after_serve: Duration,
+    temp_ttl: Duration,
     max_connections: usize,
     /// Runs in [`Forwards::sweep`] between finding forwards due and closing them (tests).
     #[cfg(test)]
@@ -477,6 +502,9 @@ impl Forwards {
             on_connections: Default::default(),
             connections_due: Default::default(),
             grace: GONE_GRACE,
+            temp_grace: TEMP_GONE_GRACE,
+            temp_idle_after_serve: TEMP_IDLE_AFTER_SERVE,
+            temp_ttl: TEMP_TTL,
             max_connections: MAX_CONNECTIONS,
             #[cfg(test)]
             before_close: Default::default(),
@@ -496,6 +524,24 @@ impl Forwards {
     /// Like [`Forwards::new`], closing forwards `grace` after their port went away (tests).
     pub fn with_grace(mut self, grace: Duration) -> Forwards {
         self.grace = grace;
+        self
+    }
+
+    /// Configures how quickly temporary sign-in forwards close after their port disappears (tests).
+    pub fn with_temp_grace(mut self, grace: Duration) -> Forwards {
+        self.temp_grace = grace;
+        self
+    }
+
+    /// Configures how long temporary sign-in forwards stay open after serving a callback (tests).
+    pub fn with_temp_idle_after_serve(mut self, idle: Duration) -> Forwards {
+        self.temp_idle_after_serve = idle;
+        self
+    }
+
+    /// Configures the bounded TTL for temporary sign-in forwards (tests).
+    pub fn with_temp_ttl(mut self, ttl: Duration) -> Forwards {
+        self.temp_ttl = ttl;
         self
     }
 
@@ -625,6 +671,44 @@ impl Forwards {
         link: Option<&str>,
         since: u64,
     ) -> Result<(Forward, bool), String> {
+        self.open_impl(host, remote_port, preferred, link, since, false)
+    }
+
+    /// Opens a temporary exact-port sign-in forward (e.g. for an OAuth loopback callback).
+    /// If a non-temporary forward already exists for `(host, remote_port)` on `preferred`, it is
+    /// reused without converting it to temporary; otherwise the newly created forward closes
+    /// promptly once the callback completes/exits or after its bounded TTL.
+    pub fn open_temporary(
+        &self,
+        host: &str,
+        remote_port: u16,
+        preferred: Option<u16>,
+    ) -> Result<(Forward, bool), String> {
+        let since = self.epoch(host);
+        self.open_temporary_since(host, remote_port, preferred, None, since)
+    }
+
+    /// Like [`Forwards::open_temporary`], refused if `host` has moved since `since`.
+    pub fn open_temporary_since(
+        &self,
+        host: &str,
+        remote_port: u16,
+        preferred: Option<u16>,
+        link: Option<&str>,
+        since: u64,
+    ) -> Result<(Forward, bool), String> {
+        self.open_impl(host, remote_port, preferred, link, since, true)
+    }
+
+    fn open_impl(
+        &self,
+        host: &str,
+        remote_port: u16,
+        preferred: Option<u16>,
+        link: Option<&str>,
+        since: u64,
+        temporary: bool,
+    ) -> Result<(Forward, bool), String> {
         if remote_port == 0 {
             return Err("port 0 is not a port to forward".into());
         }
@@ -638,13 +722,22 @@ impl Forwards {
             if let Some(why) = g.refuses(host, since) {
                 return Err(why);
             }
-            if let Some(reused) = reuse_locked(&mut g, host, remote_port, at, preferred, link) {
+            if let Some(reused) = reuse_locked(
+                &mut g,
+                host,
+                remote_port,
+                at,
+                preferred,
+                link,
+                temporary,
+                self.temp_ttl,
+            ) {
                 drop(g);
                 return self.reused(reused);
             }
         }
         let listeners = match preferred {
-            Some(p) => bind(p).map_err(|e| format!("cannot listen on localhost:{p}: {e}"))?,
+            Some(p) => bind(p).map_err(|e| self.preferred_bind_error(p, e))?,
             None => {
                 // The remote port's own number is tried once (it is often this Mac's own dev
                 // server's), the one remembered for it a moment longer (so the URL stays the same
@@ -673,7 +766,16 @@ impl Forwards {
         }
         // Another thread may have opened it meanwhile; theirs stands (and the listeners bound
         // here close).
-        if let Some(reused) = reuse_locked(&mut g, host, remote_port, at, preferred, link) {
+        if let Some(reused) = reuse_locked(
+            &mut g,
+            host,
+            remote_port,
+            at,
+            preferred,
+            link,
+            temporary,
+            self.temp_ttl,
+        ) {
             drop(g);
             return self.reused(reused);
         }
@@ -691,6 +793,11 @@ impl Forwards {
         let conns: Conns = Default::default();
         let live: Live = Default::default();
         let listed = g.hosts.get(host).is_some_and(|h| h.lists(remote_port));
+        let now = Instant::now();
+        let temp_state = temporary.then(|| TempState {
+            expires_at: now.checked_add(self.temp_ttl).unwrap_or(now),
+            served_at: None,
+        });
         g.open.insert(
             forward.id,
             Entry {
@@ -701,6 +808,7 @@ impl Forwards {
                 live: live.clone(),
                 listed,
                 missing_since: None,
+                temporary: temp_state,
             },
         );
         drop(g);
@@ -726,11 +834,28 @@ impl Forwards {
                 return Err(format!("cannot start the forward: {e}"));
             }
         }
-        self.remember(host, remote_port, at, local);
+        if !temporary {
+            self.remember(host, remote_port, at, local);
+        } else {
+            self.ensure_sweeping();
+        }
         self.changed(Change::Opened {
             forward: forward.clone(),
         });
         Ok((forward, true))
+    }
+
+    fn preferred_bind_error(&self, port: u16, err: std::io::Error) -> String {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            let g = self.inner.lock();
+            if let Some(other) = g.open.values().find(|e| e.forward.local == port) {
+                return format!(
+                    "localhost:{port} is already forwarded to {}:{}; close that forward to use port {port}",
+                    other.forward.host, other.forward.remote_port
+                );
+            }
+        }
+        format!("cannot listen on localhost:{port}: {err}")
     }
 
     /// Whether `host`'s daemon answers and carries streams: what a forward needs, checked
@@ -1032,19 +1157,42 @@ impl Forwards {
         recompute(&mut g, host, now);
     }
 
-    /// Closes the forwards whose port has been gone for the grace period with no connection
-    /// open; the ones closed.
+    /// Closes the forwards whose port has been gone for the grace period (or whose temporary
+    /// sign-in lifetime has ended) with no connection open; returns the ones closed.
     pub fn sweep(&self, now: Instant) -> Vec<Forward> {
-        let due = |e: &Entry| {
-            e.missing_since.is_some_and(|t| now >= t + self.grace)
-                && e.active.load(Ordering::Acquire) == 0
+        let due = |e: &Entry| -> Option<&'static str> {
+            if e.active.load(Ordering::Acquire) != 0 {
+                return None;
+            }
+            let grace = if e.temporary.is_some() {
+                self.temp_grace
+            } else {
+                self.grace
+            };
+            if e.missing_since
+                .is_some_and(|t| t.checked_add(grace).is_some_and(|deadline| now >= deadline))
+            {
+                return Some("gone");
+            }
+            if let Some(temp) = &e.temporary {
+                if temp.served_at.is_some_and(|t| {
+                    t.checked_add(self.temp_idle_after_serve)
+                        .is_some_and(|deadline| now >= deadline)
+                }) {
+                    return Some("gone");
+                }
+                if now >= temp.expires_at {
+                    return Some("expired");
+                }
+            }
+            None
         };
         let ids: Vec<u64> = self
             .inner
             .lock()
             .open
             .values()
-            .filter(|e| due(e))
+            .filter(|e| due(e).is_some())
             .map(|e| e.forward.id)
             .collect();
         #[cfg(test)]
@@ -1055,24 +1203,60 @@ impl Forwards {
         for id in ids {
             // Again, under the lock that removes it and that registers connections: the port
             // may be back, or a connection accepted, since the forward was found due.
-            let e = {
+            let taken = {
                 let mut g = self.inner.lock();
-                match g.open.get(&id) {
-                    Some(e) if due(e) => g.open.remove(&id),
-                    _ => None,
+                match g.open.get(&id).and_then(&due) {
+                    Some(why) => g.open.remove(&id).map(|e| (e, why)),
+                    None => None,
                 }
             };
-            if let Some(e) = e {
-                closed.push(self.closed(e, "gone"));
+            if let Some((e, why)) = taken {
+                closed.push(self.closed(e, why));
             }
         }
         closed
     }
 
-    /// Runs [`Forwards::sweep`] every second while a forward waits to close.
+    fn note_temporary_served(&self, id: u64, now: Instant) {
+        let should_sweep = {
+            let mut g = self.inner.lock();
+            if let Some(e) = g.open.get_mut(&id)
+                && let Some(temp) = e.temporary.as_mut()
+            {
+                temp.served_at = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_sweep {
+            self.ensure_sweeping();
+        }
+    }
+
+    fn note_temporary_refused(&self, id: u64, now: Instant) {
+        let should_sweep = {
+            let mut g = self.inner.lock();
+            if let Some(e) = g.open.get_mut(&id)
+                && e.temporary
+                    .as_ref()
+                    .is_some_and(|temp| temp.served_at.is_some())
+            {
+                e.missing_since.get_or_insert(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_sweep {
+            self.ensure_sweeping();
+        }
+    }
+
+    /// Runs [`Forwards::sweep`] periodically while a forward waits to close or is temporary.
     fn ensure_sweeping(&self) {
         let mut g = self.inner.lock();
-        if g.sweeping || !g.open.values().any(|e| e.missing_since.is_some()) {
+        if g.sweeping || !needs_sweep(&g) {
             return;
         }
         g.sweeping = true;
@@ -1081,11 +1265,17 @@ impl Forwards {
         let spawned = std::thread::Builder::new()
             .name("forward-sweep".into())
             .spawn(move || {
+                let tick = sweep_tick(
+                    me.grace
+                        .min(me.temp_grace)
+                        .min(me.temp_idle_after_serve)
+                        .min(me.temp_ttl),
+                );
                 loop {
-                    std::thread::sleep(sweep_tick(me.grace));
+                    std::thread::sleep(tick);
                     me.sweep(Instant::now());
                     let mut g = me.inner.lock();
-                    if !g.open.values().any(|e| e.missing_since.is_some()) {
+                    if !needs_sweep(&g) {
                         g.sweeping = false;
                         return;
                     }
@@ -1186,8 +1376,22 @@ impl Forwards {
             let spawned = std::thread::Builder::new()
                 .name(format!("forward-{host}-{port}-conn"))
                 .spawn(move || {
-                    if let Err(e) = me.carry(&target, conn, &theirs_stop, &theirs_conns, conn_id) {
+                    let mut dialed = false;
+                    if let Err(e) = me.carry(
+                        &target,
+                        conn,
+                        &theirs_stop,
+                        &theirs_conns,
+                        conn_id,
+                        &mut dialed,
+                    ) {
                         log::info!("forward {host}:{port}: {e}");
+                        if !dialed && e.contains("nothing accepts connections") {
+                            me.note_temporary_refused(target.id, Instant::now());
+                        }
+                    }
+                    if dialed {
+                        me.note_temporary_served(target.id, Instant::now());
                     }
                     theirs_conns.lock().remove(&conn_id);
                     theirs_active.fetch_sub(1, Ordering::AcqRel);
@@ -1224,6 +1428,7 @@ impl Forwards {
         closed: &AtomicBool,
         conns: &Conns,
         conn_id: u64,
+        dialed: &mut bool,
     ) -> Result<(), String> {
         let (host, port) = (forward.host.as_str(), forward.remote_port);
         // A forward closed (by hand, the sweep, its host moving) between accepting this
@@ -1281,6 +1486,7 @@ impl Forwards {
             thurm_client::stream::OPEN_TIMEOUT,
         )
         .map_err(|e| e.to_string())?;
+        *dialed = true;
         let _ = conn.set_nodelay(true);
         splice(conn, &mut down, up, closed)
     }
@@ -1328,6 +1534,13 @@ impl Forwards {
 /// program's by now. `None`: there is none. With the forward, whether its link changed.
 type Reused = Result<(Forward, bool), String>;
 
+fn needs_sweep(g: &Inner) -> bool {
+    g.open
+        .values()
+        .any(|e| e.missing_since.is_some() || e.temporary.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reuse_locked(
     g: &mut Inner,
     host: &str,
@@ -1335,6 +1548,8 @@ fn reuse_locked(
     at: Loopback,
     preferred: Option<u16>,
     link: Option<&str>,
+    temporary: bool,
+    temp_ttl: Duration,
 ) -> Option<Reused> {
     let e = g.open.values_mut().find(|e| {
         e.forward.host == host && e.forward.remote_port == remote_port && e.forward.at == at
@@ -1343,6 +1558,16 @@ fn reuse_locked(
         let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
         if let Some(l) = link {
             e.forward.link = Some(l.to_owned());
+        }
+        if !temporary {
+            // Explicitly opened by the user: promote so temporary sign-in cleanup won't close it.
+            e.temporary = None;
+        } else if let Some(temp) = e.temporary.as_mut() {
+            // Reused by another sign-in attempt: refresh its temporary lifetime window.
+            let now = Instant::now();
+            temp.expires_at = now.checked_add(temp_ttl).unwrap_or(now);
+            temp.served_at = None;
+            e.missing_since = None;
         }
         (e.forward.clone(), linked)
     }))
@@ -1382,7 +1607,12 @@ fn recompute(g: &mut Inner, host: &str, now: Instant) {
         if h.lists(e.forward.remote_port) {
             e.listed = true;
             e.missing_since = None;
-        } else if e.listed && h.all_complete() {
+        } else if (e.listed
+            || e.temporary
+                .as_ref()
+                .is_some_and(|temp| temp.served_at.is_some()))
+            && h.all_complete()
+        {
             e.missing_since.get_or_insert(now);
         } else {
             e.missing_since = None;
@@ -3019,5 +3249,154 @@ mod tests {
         };
         let err = forwardable(&r).unwrap_err();
         assert!(err.contains("direct"), "{err}");
+    }
+
+    #[test]
+    fn temporary_forward_reuses_exact_port_preserves_user_forward_and_reports_conflicts() {
+        let dir = tempdir("temp-reuse-conflict");
+        let f = forwards(&dir)
+            .with_grace(Duration::from_secs(30))
+            .with_temp_grace(Duration::from_secs(2))
+            .with_temp_idle_after_serve(Duration::from_secs(10))
+            .with_temp_ttl(Duration::from_secs(60));
+
+        // 1. Pre-existing user forward on exact port: reused cleanly without turning temporary.
+        let p_user = private_port();
+        let (user_fw, new) = f.open("devbox", p_user, Some(p_user)).unwrap();
+        assert!(new);
+        let (reused, new) = f.open_temporary("devbox", p_user, Some(p_user)).unwrap();
+        assert!(!new);
+        assert_eq!(reused.id, user_fw.id);
+        assert_eq!(reused.local, p_user);
+        // Sweeping far past temp_ttl must NEVER close the pre-existing user forward.
+        let far_future = Instant::now() + Duration::from_secs(3600);
+        assert!(f.sweep(far_future).is_empty());
+        assert!(f.get(user_fw.id).is_some());
+
+        // 2. Conflict: another host's forward holds `p_user` -> clear error naming port & owner.
+        let err = f.open_temporary("other", p_user, Some(p_user)).unwrap_err();
+        assert!(
+            err.contains(&format!("localhost:{p_user}")) && err.contains("devbox"),
+            "{err}"
+        );
+
+        // 3. Conflict: same `(host, remote_port)` already forwarded to a DIFFERENT local port.
+        let p_other_remote = private_port();
+        let p_other_local = private_port();
+        let (diff_fw, _) = f
+            .open("devbox", p_other_remote, Some(p_other_local))
+            .unwrap();
+        let err = f
+            .open_temporary("devbox", p_other_remote, Some(p_other_remote))
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("localhost:{p_other_local}"))
+                && err.contains(&p_other_remote.to_string()),
+            "{err}"
+        );
+
+        // 4. Conflict: another local process holds the exact port -> fails closed (no random port).
+        let p_busy = private_port();
+        let _busy = listen_soon((std::net::Ipv4Addr::LOCALHOST, p_busy)).unwrap();
+        let err = f.open_temporary("devbox", p_busy, Some(p_busy)).unwrap_err();
+        assert!(err.contains(&format!("localhost:{p_busy}")), "{err}");
+
+        // 5. Newly opened temporary forward binds exact port and does NOT write to forwards.json.
+        let p_temp = private_port();
+        let (temp_fw, new) = f.open_temporary("devbox", p_temp, Some(p_temp)).unwrap();
+        assert!(new);
+        assert_eq!(temp_fw.local, p_temp);
+        assert!(
+            !f.remembered().contains_key(&key("devbox", p_temp)),
+            "temporary forwards must not pollute forwards.json"
+        );
+
+        // 6. Explicitly opening a temporary forward promotes it to a regular user forward.
+        let (promoted, new) = f.open("devbox", p_temp, Some(p_temp)).unwrap();
+        assert!(!new);
+        assert_eq!(promoted.id, temp_fw.id);
+        assert!(f.sweep(far_future).is_empty());
+        assert!(f.get(temp_fw.id).is_some());
+
+        f.close(user_fw.id).unwrap();
+        f.close(diff_fw.id).unwrap();
+        f.close(temp_fw.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporary_forward_closes_on_port_gone_post_serve_idle_and_ttl() {
+        let dir = tempdir("temp-lifecycle");
+        let events: Arc<Mutex<Vec<Change>>> = Default::default();
+        let ev_capture = events.clone();
+        let f = forwards(&dir)
+            .with_grace(Duration::from_secs(30))
+            .with_temp_grace(Duration::from_secs(2))
+            .with_temp_idle_after_serve(Duration::from_secs(10))
+            .with_temp_ttl(Duration::from_secs(60));
+        f.on_change(move |c| ev_capture.lock().push(c));
+
+        // Case A: port appears in list then disappears -> closes after temp_grace (2s), not 30s.
+        let p1 = private_port();
+        let (fw1, _) = f.open_temporary("devbox", p1, Some(p1)).unwrap();
+        let t0 = Instant::now();
+        f.ports_changed_at(
+            t0,
+            "devbox",
+            1,
+            vec![PortEntry {
+                port: p1,
+                command: "claude".into(),
+                pid: 100,
+                address: String::new(),
+            }],
+            true,
+        );
+        f.ports_changed_at(t0 + Duration::from_secs(1), "devbox", 1, vec![], true);
+        assert!(f.sweep(t0 + Duration::from_secs(2)).is_empty());
+        let closed = f.sweep(t0 + Duration::from_secs(3));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, fw1.id);
+        assert!(events.lock().iter().any(|c| matches!(
+            c,
+            Change::Closed { forward, why } if forward.id == fw1.id && why == "gone"
+        )));
+
+        // Case B: callback server exits before port polling ever saw it; once served, it closes
+        // promptly after temp_idle_after_serve (10s), or even sooner if a follow-up dial refuses.
+        let p2 = private_port();
+        let (fw2, _) = f.open_temporary("devbox", p2, Some(p2)).unwrap();
+        let t1 = Instant::now();
+        f.note_temporary_served(fw2.id, t1);
+        assert!(f.sweep(t1 + Duration::from_secs(9)).is_empty());
+        let closed = f.sweep(t1 + Duration::from_secs(10));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, fw2.id);
+
+        // Case C: after serving, a follow-up connection refused marks it missing immediately -> temp_grace (2s).
+        let p3 = private_port();
+        let (fw3, _) = f.open_temporary("devbox", p3, Some(p3)).unwrap();
+        let t2 = Instant::now();
+        f.note_temporary_served(fw3.id, t2);
+        f.note_temporary_refused(fw3.id, t2 + Duration::from_secs(1));
+        assert!(f.sweep(t2 + Duration::from_secs(2)).is_empty());
+        let closed = f.sweep(t2 + Duration::from_secs(3));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, fw3.id);
+
+        // Case D: abandoned login (never listed, never served) closes at temp_ttl with why="expired".
+        let p4 = private_port();
+        let (fw4, _) = f.open_temporary("devbox", p4, Some(p4)).unwrap();
+        let t3 = Instant::now();
+        assert!(f.sweep(t3 + Duration::from_secs(59)).is_empty());
+        let closed = f.sweep(t3 + Duration::from_secs(61));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, fw4.id);
+        assert!(events.lock().iter().any(|c| matches!(
+            c,
+            Change::Closed { forward, why } if forward.id == fw4.id && why == "expired"
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

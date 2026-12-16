@@ -23,6 +23,7 @@ enum ToolAction {
         pane: Option<PaneId>,
         leaf: bool,
         app: Option<String>,
+        verbose: bool,
         targets: Vec<String>,
     },
     Help,
@@ -43,6 +44,7 @@ fn parse_tool_args(args: &[String]) -> Result<ToolAction, String> {
     let mut pane: Option<PaneId> = None;
     let mut leaf = false;
     let mut app: Option<String> = None;
+    let mut verbose = false;
     let mut targets = Vec::new();
     let mut it = args.iter();
     let mut rest_positional = false;
@@ -56,6 +58,7 @@ fn parse_tool_args(args: &[String]) -> Result<ToolAction, String> {
             "--" => rest_positional = true,
             "-h" | "--help" => return Ok(ToolAction::Help),
             "--leaf" => leaf = true,
+            "-v" | "--verbose" => verbose = true,
             "--app" => {
                 let raw = it
                     .next()
@@ -90,7 +93,7 @@ fn parse_tool_args(args: &[String]) -> Result<ToolAction, String> {
 
     if targets.is_empty() {
         return Err(format!(
-            "usage: {OPEN_TOOL} [--leaf] [--app APP] [--pane ID] [--] URL|FILE..."
+            "usage: {OPEN_TOOL} [--leaf] [--app APP] [--pane ID] [-v|--verbose] [--] URL|FILE..."
         ));
     }
 
@@ -98,6 +101,7 @@ fn parse_tool_args(args: &[String]) -> Result<ToolAction, String> {
         pane,
         leaf,
         app,
+        verbose,
         targets,
     })
 }
@@ -337,7 +341,7 @@ fn run_as_zed(args: &[OsString]) -> ExitCode {
         ZedAction::Open { pane, targets } => {
             let result = (|| -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let c = crate::connect(false)?;
-                run(&c, pane, false, Some(ZED_TOOL), &targets, false, false)
+                run(&c, pane, false, Some(ZED_TOOL), &targets, false, false, false)
             })();
             match result {
                 Ok(code) => code,
@@ -383,18 +387,21 @@ pub fn run_as_tool(argv0: &OsStr, args: &[OsString]) -> Option<ExitCode> {
     };
     match action {
         ToolAction::Help => {
-            println!("usage: {OPEN_TOOL} [--leaf] [--app APP] [--pane ID] [--] URL|FILE...");
+            println!(
+                "usage: {OPEN_TOOL} [--leaf] [--app APP] [--pane ID] [-v|--verbose] [--] URL|FILE..."
+            );
             Some(ExitCode::SUCCESS)
         }
         ToolAction::Open {
             pane,
             leaf,
             app,
+            verbose,
             targets,
         } => {
             let result = (|| -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let c = crate::connect(false)?;
-                run(&c, pane, leaf, app.as_deref(), &targets, false, false)
+                run(&c, pane, leaf, app.as_deref(), &targets, false, false, verbose)
             })();
             match result {
                 Ok(code) => Some(code),
@@ -559,6 +566,14 @@ fn resolve_cli_target(
     Ok(raw.to_owned())
 }
 
+fn verbose_callback_notice(target: &str) -> Option<String> {
+    let port = thurm_remote::policy::oauth_callback_port(target)?;
+    Some(format!(
+        "thurm open: detected OAuth callback on localhost:{port}"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     c: &Client,
     pane: Option<PaneId>,
@@ -567,6 +582,33 @@ pub fn run(
     targets: &[String],
     json_out: bool,
     remote: bool,
+    verbose: bool,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let mut stderr = std::io::stderr();
+    run_with_stderr(
+        c,
+        pane,
+        leaf,
+        app,
+        targets,
+        json_out,
+        remote,
+        verbose,
+        &mut stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_stderr(
+    c: &Client,
+    pane: Option<PaneId>,
+    leaf: bool,
+    app: Option<&str>,
+    targets: &[String],
+    json_out: bool,
+    remote: bool,
+    verbose: bool,
+    stderr: &mut impl std::io::Write,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if app.is_some() && !c.has_capability(thurm_proto::CAP_EXT_OPEN_APP) {
         return Err("the connected Thurm daemon does not support --app (update thurmd)".into());
@@ -585,6 +627,12 @@ pub fn run(
 
     for raw in targets {
         let target = resolve_cli_target(raw, cwd.as_deref(), remote, app)?;
+        if verbose
+            && app.is_none()
+            && let Some(notice) = verbose_callback_notice(&target)
+        {
+            let _ = writeln!(stderr, "{notice}");
+        }
         let mut params = json!({ "target": target });
         if let Some(p) = pane {
             params["pane"] = json!(p);
@@ -639,24 +687,27 @@ mod tests {
                 pane: None,
                 leaf: false,
                 app: None,
+                verbose: false,
                 targets: s(&["https://example.com"]),
             })
         );
         assert_eq!(
-            parse_tool_args(&s(&["--leaf", "-p", "42", "--", "-weird.txt"])),
+            parse_tool_args(&s(&["--leaf", "-v", "-p", "42", "--", "-weird.txt"])),
             Ok(ToolAction::Open {
                 pane: Some(42),
                 leaf: true,
                 app: None,
+                verbose: true,
                 targets: s(&["-weird.txt"]),
             })
         );
         assert_eq!(
-            parse_tool_args(&s(&["--pane=7", "--app", "zed", "a", "b"])),
+            parse_tool_args(&s(&["--verbose", "--pane=7", "--app", "zed", "a", "b"])),
             Ok(ToolAction::Open {
                 pane: Some(7),
                 leaf: false,
                 app: Some("zed".into()),
+                verbose: true,
                 targets: s(&["a", "b"]),
             })
         );
@@ -666,6 +717,7 @@ mod tests {
                 pane: None,
                 leaf: false,
                 app: Some("zed".into()),
+                verbose: false,
                 targets: s(&["."]),
             })
         );
@@ -1061,11 +1113,125 @@ mod tests {
         )
         .unwrap();
 
-        let err = run(&client, None, false, Some("zed"), &s(&["/tmp"]), false, false).unwrap_err();
+        let err = run(&client, None, false, Some("zed"), &s(&["/tmp"]), false, false, false).unwrap_err();
         assert!(err.to_string().contains("update thurmd"), "{err}");
         assert!(
             !saw_ext.load(Ordering::SeqCst),
             "must not send ui.open to a daemon without CAP_EXT_OPEN_APP"
+        );
+
+        drop(client);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_run_verbose_reports_detected_oauth_callback_port_to_stderr() {
+        use std::os::unix::net::UnixListener;
+        use thurm_client::ConnectOptions;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!("thurm-open-verbose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut peer, _) = ln.accept().unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let result = match env.request {
+                    Request::Hello { .. } => Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                    Request::Ext { .. } => Ok(Response::Text(r#"{"opened":true}"#.into())),
+                    _ => Ok(Response::Ok),
+                };
+                if codec::write_message(&mut peer, &ServerMessage::Response { id: env.id, result })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let client = Client::connect(
+            ConnectOptions {
+                socket: sock.clone(),
+                spawn_daemon: None,
+                client_name: "test",
+                ui: false,
+            },
+            |_| {},
+            || {},
+        )
+        .unwrap();
+
+        let oauth_url = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback";
+
+        // Verbose on -> writes detected callback port to stderr.
+        let mut stderr = Vec::new();
+        let code = run_with_stderr(
+            &client,
+            None,
+            false,
+            None,
+            &s(&[oauth_url]),
+            false,
+            false,
+            true,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let err_text = String::from_utf8(stderr).unwrap();
+        assert!(
+            err_text.contains("54321"),
+            "expected detected callback port in stderr, got: {err_text:?}"
+        );
+
+        // Verbose off -> stderr stays silent.
+        let mut quiet = Vec::new();
+        let code = run_with_stderr(
+            &client,
+            None,
+            false,
+            None,
+            &s(&[oauth_url]),
+            false,
+            false,
+            false,
+            &mut quiet,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(quiet.is_empty(), "expected empty stderr without -v");
+
+        // Verbose on for regular URL or direct localhost URL -> no false callback notice.
+        let mut non_oauth = Vec::new();
+        let code = run_with_stderr(
+            &client,
+            None,
+            false,
+            None,
+            &s(&["https://example.com", "http://localhost:5173/app"]),
+            false,
+            false,
+            true,
+            &mut non_oauth,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            non_oauth.is_empty(),
+            "unexpected callback notice: {:?}",
+            String::from_utf8(non_oauth)
         );
 
         drop(client);

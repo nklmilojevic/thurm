@@ -5,6 +5,10 @@ import XCTest
 final class ForwardsTests: XCTestCase {
     func testTheForwardLinkAction() {
         XCTAssertEqual(LinkAction(json: ["action": "forward", "port": 5173]), .forward(port: 5173))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 54321]), .forwardCallback(port: 54321))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 0]), .ignore)
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 70000]), .ignore)
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback"]), .ignore)
         XCTAssertEqual(LinkAction(json: ["action": "open"]), .open)
         XCTAssertEqual(LinkAction(json: ["action": "copy_path", "path": "/etc/hosts"]), .copyPath(path: "/etc/hosts"))
         XCTAssertEqual(LinkAction(json: ["action": "reveal", "path": "/tmp/x"]), .reveal(path: "/tmp/x"))
@@ -322,5 +326,63 @@ final class ForwardsTests: XCTestCase {
         XCTAssertEqual(entries[0].action, .copyLink(f))
         XCTAssertEqual(entries[1].action, .close(4))
         XCTAssertTrue(ForwardPicker.manageEntries([]).isEmpty)
+    }
+
+    func testCallbackForwardDecisionsAndNotices() {
+        XCTAssertEqual(ForwardText.signInToast(host: "devbox", port: 54321), "Forwarding devbox:54321 for sign-in")
+        XCTAssertEqual(
+            ForwardNotice.signInOpened(host: "devbox", port: 54321, onPane: true),
+            .toast("Forwarding devbox:54321 for sign-in", copyLink: nil)
+        )
+        XCTAssertNil(ForwardNotice.signInOpened(host: "devbox", port: 54321, onPane: false))
+
+        let live: [String: Any] = [
+            "id": 9, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+            "url": "http://localhost:54321/",
+        ]
+        // Newly opened exact port -> opens browser with sign-in toast.
+        var openNew = live
+        openNew["new"] = true
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: openNew, liveAnswer: live, onPane: true),
+            .open(notice: .toast("Forwarding devbox:54321 for sign-in", copyLink: nil))
+        )
+        // Reused pre-existing forward -> opens browser cleanly without duplicate toast.
+        var openReused = live
+        openReused["new"] = false
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: openReused, liveAnswer: live, onPane: true),
+            .open(notice: nil)
+        )
+        // Port busy error -> fails closed with actionable toast (or alert when pane is gone).
+        let busyErr = "cannot listen on localhost:54321: address already in use"
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: ["error": busyErr], liveAnswer: nil, onPane: true),
+            .fail(error: busyErr, notice: .toast("Could not forward devbox:54321 for sign-in: \(busyErr)", copyLink: nil))
+        )
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: ["error": busyErr], liveAnswer: nil, onPane: false),
+            .fail(error: busyErr, notice: .alert("Could not forward devbox:54321 for sign-in: \(busyErr)", copyLink: nil))
+        )
+        // Wrong local port (mismatched) -> fails closed, never opens broken browser flow.
+        let wrongPort: [String: Any] = [
+            "id": 9, "host": "devbox", "remote_port": 54321, "local_port": 59999,
+            "url": "http://localhost:59999/", "new": true,
+        ]
+        if case .fail(let err, _) = ForwardInfo.callbackDecision(
+            host: "devbox", port: 54321, openAnswer: wrongPort, liveAnswer: wrongPort, onPane: true
+        ) {
+            XCTAssertTrue(err.contains("54321"), err)
+        } else {
+            XCTFail("expected mismatch local port to fail closed")
+        }
+        // Closed before opening -> fails closed.
+        if case .fail(let err, _) = ForwardInfo.callbackDecision(
+            host: "devbox", port: 54321, openAnswer: openNew, liveAnswer: ["error": "that forward has closed"], onPane: true
+        ) {
+            XCTAssertTrue(err.contains("closed"), err)
+        } else {
+            XCTFail("expected closed forward to fail closed")
+        }
     }
 }

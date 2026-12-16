@@ -42,6 +42,44 @@ struct ForwardInfo: Equatable, Sendable {
     static func requestedLink(_ requested: ForwardInfo, answer: Any?) -> String? {
         liveLink(of: requested, answer: answer) == nil ? nil : requested.url
     }
+
+    /// Outcome of establishing an exact-port temporary OAuth callback forward before opening
+    /// an external sign-in URL.
+    enum CallbackDecision: Equatable, Sendable {
+        case open(notice: ForwardNotice?)
+        case fail(error: String, notice: ForwardNotice)
+    }
+
+    /// Evaluates the `forward_open` + `forward_get` replies for an exact-port OAuth callback
+    /// forward on `(host, port)`. Fails closed if the exact local port could not be bound or
+    /// closed before opening.
+    static func callbackDecision(
+        host: HostId,
+        port: Int,
+        openAnswer: [String: Any]?,
+        liveAnswer: Any?,
+        onPane: Bool
+    ) -> CallbackDecision {
+        if let err = jsonString(openAnswer?["error"]) {
+            return .fail(error: err, notice: ForwardNotice.signInFailure(host: host, port: port, err, onPane: onPane))
+        }
+        guard let f = ForwardInfo(json: openAnswer) else {
+            let err = "could not open callback forward"
+            return .fail(error: err, notice: ForwardNotice.signInFailure(host: host, port: port, err, onPane: onPane))
+        }
+        guard f.localPort == port else {
+            let err = "localhost:\(port) is busy (forwarded to localhost:\(f.localPort) instead)"
+            return .fail(error: err, notice: ForwardNotice.signInFailure(host: host, port: port, err, onPane: onPane))
+        }
+        guard liveLink(of: f, answer: liveAnswer) != nil else {
+            let err = "the forward closed before sign-in opened"
+            return .fail(error: err, notice: ForwardNotice.signInFailure(host: host, port: port, err, onPane: onPane))
+        }
+        let notice = jsonBool(openAnswer?["new"]) == true
+            ? ForwardNotice.signInOpened(host: host, port: port, onPane: onPane)
+            : nil
+        return .open(notice: notice)
+    }
 }
 
 /// The forward requests of plugins the app is carrying out, and who still has which forward.
@@ -228,8 +266,17 @@ enum ForwardText {
         "\(host):\(remotePort) → localhost:\(localPort)"
     }
 
+    /// The toast when opening a temporary exact-port forward for an OAuth sign-in callback.
+    static func signInToast(host: HostId, port: Int) -> String {
+        "Forwarding \(host):\(port) for sign-in"
+    }
+
     static func failure(host: HostId, _ why: String) -> String {
         "Could not forward from \(host): \(why)"
+    }
+
+    static func signInFailure(host: HostId, port: Int, _ why: String) -> String {
+        "Could not forward \(host):\(port) for sign-in: \(why)"
     }
 
     /// The connections a forward carries, for its row: nothing while it carries none.
@@ -255,6 +302,19 @@ enum ForwardNotice: Equatable, Sendable {
     static func opened(host: HostId, remotePort: Int, localPort: Int, url: String, onPane: Bool) -> ForwardNotice {
         let text = ForwardText.toast(host: host, remotePort: remotePort, localPort: localPort)
         return onPane ? .toast(text, copyLink: url) : .alert(text, copyLink: url)
+    }
+
+    /// A temporary OAuth sign-in callback forward opened: toast on the pane (no modal alert that
+    /// would block the browser sign-in flow).
+    static func signInOpened(host: HostId, port: Int, onPane: Bool) -> ForwardNotice? {
+        guard onPane else { return nil }
+        return .toast(ForwardText.signInToast(host: host, port: port), copyLink: nil)
+    }
+
+    /// Failed to establish the exact-port OAuth callback forward (e.g. local port is busy).
+    static func signInFailure(host: HostId, port: Int, _ why: String, onPane: Bool) -> ForwardNotice {
+        let text = ForwardText.signInFailure(host: host, port: port, why)
+        return onPane ? .toast(text, copyLink: nil) : .alert(text, copyLink: nil)
     }
 }
 
@@ -352,9 +412,12 @@ extension Remotes {
         Extensions.shared.forwardsNow(Set(forwards.map(\.id)))
         Extensions.shared.reportForwards(list, change: change)
         BrowserManager.shared.forwardsUpdated(forwards)
-        if jsonString(change?["change"]) == "closed", jsonString(change?["why"]) == "gone",
+        if jsonString(change?["change"]) == "closed",
+           let why = jsonString(change?["why"]),
+           why == "gone" || why == "expired",
            let f = ForwardInfo(json: change?["forward"]) {
-            tlog("forward \(f.host):\(f.remotePort) closed: the port went away")
+            let reason = why == "expired" ? "sign-in forward timed out" : "the port went away"
+            tlog("forward \(f.host):\(f.remotePort) closed: \(reason)")
         }
         RemoteHosts.shared.reload()
     }
@@ -398,6 +461,67 @@ extension SessionManager {
                     if jsonBool(v?["new"]) == true {
                         SessionManager.show(ForwardNotice.opened(host: host, remotePort: f.remotePort, localPort: f.localPort,
                                                                  url: link, onPane: pane != nil), on: pane, forward: f)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens an exact-port temporary forward on `host`'s `port` (`local == port`) and then opens
+    /// the unmutated external OAuth `url` in the browser. If the exact local port cannot be bound
+    /// (occupied by another local process or another forward), surfaces an actionable notice/toast
+    /// and does NOT open a broken browser flow.
+    func openWithCallbackForward(
+        host: HostId,
+        port: Int,
+        url: URL,
+        from source: TerminalView?,
+        completion: (@MainActor @Sendable (Bool, String?) -> Void)? = nil
+    ) {
+        guard TerminalURLPolicy.isAllowedWebURL(url), (1...65535).contains(port) else {
+            completion?(false, "cannot open \"\(url.absoluteString)\"")
+            return
+        }
+        let call: [String: Any] = [
+            "op": "forward_open",
+            "host": host,
+            "port": port,
+            "local": port,
+            "temporary": true,
+        ]
+        Extensions.shared.userOpensForward(host)
+        let closes = Extensions.shared.forwardCloses
+        let callJSON = JSON.encode(call)
+        DispatchQueue.global(qos: .userInitiated).async { [weak source] in
+            closes.wait(host)
+            let responseJSON = Core.shared.remoteCallRaw(callJSON)
+            DispatchQueue.main.async { [weak source] in
+                MainActor.assumeIsolated {
+                    let v = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    Extensions.shared.userOpenedForward(host, result: v)
+                    let pane = source.flatMap { $0.window == nil ? nil : $0 }
+                    let liveAnswer: Any?
+                    if let f = ForwardInfo(json: v) {
+                        liveAnswer = Core.shared.remoteCall(["op": "forward_get", "id": NSNumber(value: f.id)])
+                    } else {
+                        liveAnswer = nil
+                    }
+                    switch ForwardInfo.callbackDecision(
+                        host: host,
+                        port: port,
+                        openAnswer: v,
+                        liveAnswer: liveAnswer,
+                        onPane: pane != nil
+                    ) {
+                    case .fail(let error, let notice):
+                        completion?(false, error)
+                        SessionManager.show(notice, on: pane)
+                    case .open(let notice):
+                        let opened = TerminalURLRouter.shared.open(url, sourceHost: host)
+                        if let notice {
+                            SessionManager.show(notice, on: pane)
+                        }
+                        completion?(opened, nil)
                     }
                 }
             }

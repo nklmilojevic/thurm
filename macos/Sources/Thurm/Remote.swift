@@ -110,6 +110,8 @@ enum LinkAction: Equatable, Sendable {
     case open
     /// Through a forward of `port` from the pane's host.
     case forward(port: Int?)
+    /// External URL carrying an OAuth loopback callback on `port` from the pane's host.
+    case forwardCallback(port: Int)
     case reveal(path: String?)
     case ask
     case copyPath(path: String?)
@@ -120,6 +122,12 @@ enum LinkAction: Equatable, Sendable {
         switch jsonString(d?["action"]) {
         case "open": self = .open
         case "forward": self = .forward(port: jsonInt(d?["port"]))
+        case "forward_callback":
+            if let port = jsonInt(d?["port"]), (1...65535).contains(port) {
+                self = .forwardCallback(port: port)
+            } else {
+                self = .ignore
+            }
         case "reveal": self = .reveal(path: jsonString(d?["path"]))
         case "ask": self = .ask
         case "copy_path": self = .copyPath(path: jsonString(d?["path"]))
@@ -1681,6 +1689,8 @@ extension SessionManager {
             } else {
                 openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
             }
+        case .forwardCallback(let port):
+            openWithCallbackForward(host: pane.host, port: port, url: url, from: view(for: pane))
         case .reveal(let path):
             let filePath = path ?? url.path
             let fileURL = URL(fileURLWithPath: filePath)

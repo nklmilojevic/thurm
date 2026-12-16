@@ -1134,6 +1134,10 @@ enum Call {
         /// The local port to listen on; else the remote port's number when free.
         #[serde(default)]
         local: Option<u16>,
+        /// Open as a temporary sign-in forward (closes promptly once the callback server exits or
+        /// after a bounded TTL; reusing a pre-existing user forward leaves its lifecycle unchanged).
+        #[serde(default)]
+        temporary: bool,
     },
     ForwardClose {
         id: u64,
@@ -2288,6 +2292,7 @@ fn call(c: Call) -> Result<Value, String> {
             port,
             url,
             local,
+            temporary,
         } => {
             let f = forwards();
             // Before reading where the host is: if it is pointed elsewhere from here on, this
@@ -2298,7 +2303,11 @@ fn call(c: Call) -> Result<Value, String> {
             let port = forward_port(&cfg, &host, port, url.as_deref())?;
             f.check(&host)?;
             // With its link from the start: the change it reports lists the URL it opens at.
-            let (fw, new) = f.open_since(&host, port, local, url.as_deref(), since)?;
+            let (fw, new) = if temporary {
+                f.open_temporary_since(&host, port, local, url.as_deref(), since)?
+            } else {
+                f.open_since(&host, port, local, url.as_deref(), since)?
+            };
             let mut v = forward_json(&fw, url.as_deref());
             v["new"] = json!(new);
             v
@@ -3608,6 +3617,7 @@ mod tests {
             r#"{"op":"local_probe"}"#,
             r#"{"op":"forward_open","host":"pi","port":5173}"#,
             r#"{"op":"forward_open","host":"pi","url":"http://localhost:5173/","local":5174}"#,
+            r#"{"op":"forward_open","host":"pi","port":54321,"local":54321,"temporary":true}"#,
             r#"{"op":"forward_close","id":3}"#,
             r#"{"op":"forward_list"}"#,
             r#"{"op":"forward_get","id":3}"#,

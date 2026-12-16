@@ -843,6 +843,9 @@ enum Cmd {
         /// Open host file/directory paths in a local application on the attached Thurm app (e.g. `zed`).
         #[arg(long)]
         app: Option<String>,
+        /// Print extra diagnostics (such as a detected OAuth localhost callback port) to stderr.
+        #[arg(short, long)]
+        verbose: bool,
         /// URLs or file paths to open.
         #[arg(required = true)]
         targets: Vec<String>,
@@ -2023,8 +2026,20 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
             pane,
             leaf,
             app,
+            verbose,
             targets,
-        } => return open::run(c, pane, leaf, app.as_deref(), &targets, json, remote.is_some()),
+        } => {
+            return open::run(
+                c,
+                pane,
+                leaf,
+                app.as_deref(),
+                &targets,
+                json,
+                remote.is_some(),
+                verbose,
+            );
+        }
         Cmd::Todo(args) => return todo::run(c, args, json),
         Cmd::Browser(args) => return browser::run(c, args, json),
         Cmd::Diff(args) => return diff::run_diff(c, args, json),
@@ -4192,5 +4207,35 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn open_cli_parses_verbose_flag() {
+        let short = Cli::try_parse_from(["thurm", "open", "-v", "https://example.com"]).unwrap();
+        assert!(matches!(
+            short.cmd,
+            Cmd::Open {
+                verbose: true,
+                ref targets,
+                ..
+            } if targets == &["https://example.com"]
+        ));
+        let long =
+            Cli::try_parse_from(["thurm", "open", "--verbose", "https://example.com"]).unwrap();
+        assert!(matches!(
+            long.cmd,
+            Cmd::Open {
+                verbose: true,
+                ..
+            }
+        ));
+        let default = Cli::try_parse_from(["thurm", "open", "https://example.com"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            Cmd::Open {
+                verbose: false,
+                ..
+            }
+        ));
     }
 }

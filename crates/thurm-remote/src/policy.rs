@@ -67,6 +67,11 @@ pub enum LinkAction {
     Forward {
         port: u16,
     },
+    /// An external `http`/`https` link from a remote host whose query carries an OAuth loopback
+    /// callback on `port`: open an exact-port temporary forward for `port` before opening the URL.
+    ForwardCallback {
+        port: u16,
+    },
 }
 
 /// An `http`/`https` URL to a loopback host, split for rewriting.
@@ -139,27 +144,24 @@ fn is_valid_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+fn is_strict_loopback_ip(ip: std::net::IpAddr) -> bool {
     ip.is_loopback()
-        || ip.is_unspecified()
         || match ip {
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
             std::net::IpAddr::V4(_) => false,
         }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner
-            .parse::<std::net::Ipv6Addr>()
-            .map(std::net::IpAddr::V6)
-            .is_ok_and(is_loopback_ip);
-    }
-    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-        return is_loopback_ip(std::net::IpAddr::V4(v4));
-    }
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    is_strict_loopback_ip(ip)
+        || ip.is_unspecified()
+        || match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()),
+            std::net::IpAddr::V4(_) => false,
+        }
+}
+
+fn is_loopback_hostname(host: &str) -> bool {
     let normalized = host.strip_suffix('.').unwrap_or(host);
     if normalized.eq_ignore_ascii_case("localhost") {
         return true;
@@ -176,14 +178,311 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+fn is_loopback_host_with(host: &str, check_ip: fn(std::net::IpAddr) -> bool) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(std::net::IpAddr::V6)
+            .is_ok_and(check_ip);
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return check_ip(std::net::IpAddr::V4(v4));
+    }
+    is_loopback_hostname(host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    is_loopback_host_with(host, is_loopback_ip)
+}
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    is_loopback_host_with(host, is_strict_loopback_ip)
+}
+
+const MAX_OAUTH_URL_BYTES: usize = 16 * 1024;
+const MAX_OAUTH_NESTED_DEPTH: usize = 3;
+const MAX_OAUTH_QUERY_PARAMS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackParamTier {
+    /// Canonical OAuth callback parameters (`redirect_uri`, `callback`, `callback_url`).
+    Primary,
+    /// Secondary redirect/wrapper parameters (`redirect`, `redirect_url`, `return_to`,
+    /// `continue`, `next`).
+    Secondary,
+}
+
+fn classify_callback_param(name: &str) -> Option<CallbackParamTier> {
+    if name.eq_ignore_ascii_case("redirect_uri")
+        || name.eq_ignore_ascii_case("callback")
+        || name.eq_ignore_ascii_case("callback_url")
+    {
+        Some(CallbackParamTier::Primary)
+    } else if name.eq_ignore_ascii_case("redirect")
+        || name.eq_ignore_ascii_case("redirect_url")
+        || name.eq_ignore_ascii_case("return_to")
+        || name.eq_ignore_ascii_case("continue")
+        || name.eq_ignore_ascii_case("next")
+    {
+        Some(CallbackParamTier::Secondary)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_strict(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            if val < 0x20 || val == 0x7F {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if b[i] < 0x20 || b[i] == 0x7F {
+                return None;
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(is_unsafe_app_url_scalar) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn is_valid_http_outer_host(authority: &str) -> Option<&str> {
+    let hostport = match authority.rfind('@') {
+        Some(i) => &authority[i + 1..],
+        None => authority,
+    };
+    if hostport.is_empty() || hostport.contains('\\') {
+        return None;
+    }
+    let (host, port_opt) = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        let host = &hostport[..=close];
+        let rest = &hostport[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        if hostport.contains('[') || hostport.contains(']') {
+            return None;
+        }
+        match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(p) = port_opt
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().filter(|&n| n >= 1).is_none())
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Parses an OAuth loopback callback URL (`http://` or `https://` targeting `localhost`,
+/// `*.localhost`, `127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104` with an explicit port
+/// `1..=65535`). Rejects userinfo, unspecified addresses, port 0, non-http(s) schemes, and
+/// malformed/unsafe URLs.
+fn parse_loopback_callback_port(url: &str) -> Option<u16> {
+    if url.is_empty()
+        || url.len() > MAX_OAUTH_URL_BYTES
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || is_unsafe_app_url_scalar(c))
+    {
+        return None;
+    }
+    let (scheme, after) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let (host, port_str) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        let port_str = rest.strip_prefix(':')?;
+        (host, port_str)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        authority.split_once(':')?
+    };
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok().filter(|&p| p >= 1)?;
+    is_strict_loopback_host(host).then_some(port)
+}
+
+fn extract_query(url: &str) -> Option<&str> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let (_, query) = without_fragment.split_once('?')?;
+    (!query.is_empty()).then_some(query)
+}
+
+fn nested_wrapper_query(decoded: &str) -> Option<&str> {
+    if decoded.len() > MAX_OAUTH_URL_BYTES
+        || decoded
+            .chars()
+            .any(|c| c.is_whitespace() || is_unsafe_app_url_scalar(c))
+    {
+        return None;
+    }
+    let allowed_target = if let Some((scheme, after)) = decoded.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        is_valid_http_outer_host(&after[..end]).is_some()
+    } else {
+        decoded.starts_with('/') && !decoded.starts_with("//")
+    };
+    if !allowed_target {
+        return None;
+    }
+    extract_query(decoded)
+}
+
+fn collect_callback_ports(
+    query: &str,
+    depth: usize,
+    remaining_params: &mut usize,
+    primary: &mut Vec<u16>,
+    secondary: &mut Vec<u16>,
+) {
+    for pair in query.split('&') {
+        if *remaining_params == 0 {
+            return;
+        }
+        *remaining_params -= 1;
+        let Some((raw_key, raw_val)) = pair.split_once('=') else {
+            continue;
+        };
+        if raw_val.is_empty() {
+            continue;
+        }
+        let decoded_key;
+        let key = if raw_key.contains('%') {
+            let Some(k) = percent_decode_strict(raw_key) else {
+                continue;
+            };
+            decoded_key = k;
+            decoded_key.as_str()
+        } else {
+            raw_key
+        };
+        let Some(tier) = classify_callback_param(key) else {
+            continue;
+        };
+        let Some(decoded_val) = percent_decode_strict(raw_val) else {
+            continue;
+        };
+        if let Some(port) = parse_loopback_callback_port(&decoded_val) {
+            match tier {
+                CallbackParamTier::Primary => primary.push(port),
+                CallbackParamTier::Secondary => secondary.push(port),
+            }
+        } else if depth < MAX_OAUTH_NESTED_DEPTH
+            && let Some(inner_query) = nested_wrapper_query(&decoded_val)
+        {
+            collect_callback_ports(inner_query, depth + 1, remaining_params, primary, secondary);
+        }
+    }
+}
+
+/// Resolves a list of candidate ports within a tier: `Some(None)` if empty, `Some(Some(p))` if
+/// all candidates agree on `p`, or `None` if candidates conflict.
+fn resolve_single_port(ports: &[u16]) -> Option<Option<u16>> {
+    let Some(&first) = ports.first() else {
+        return Some(None);
+    };
+    if ports.iter().all(|&p| p == first) {
+        Some(Some(first))
+    } else {
+        None
+    }
+}
+
+/// Inspects an external `http://` or `https://` URL for an OAuth loopback callback parameter and
+/// returns its explicit TCP port (`1..=65535`).
+///
+/// Direct loopback URLs (e.g. `http://localhost:5173/...`) return `None` so existing direct
+/// forwarding handles them unchanged. Canonical callback parameters (`redirect_uri`, `callback`,
+/// `callback_url`) take precedence over secondary redirect parameters (`redirect`, `redirect_url`,
+/// `return_to`, `continue`, `next`). Conflicting distinct ports within the winning tier return
+/// `None` rather than guessing arbitrarily.
+pub fn oauth_callback_port(url: &str) -> Option<u16> {
+    if url.is_empty()
+        || url.len() > MAX_OAUTH_URL_BYTES
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || is_unsafe_app_url_scalar(c))
+    {
+        return None;
+    }
+    let (scheme, after) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let outer_host = is_valid_http_outer_host(&after[..end])?;
+    if is_loopback_host(outer_host) {
+        return None;
+    }
+    let query = extract_query(url)?;
+    let mut remaining = MAX_OAUTH_QUERY_PARAMS;
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    collect_callback_ports(query, 0, &mut remaining, &mut primary, &mut secondary);
+    match resolve_single_port(&primary) {
+        Some(Some(port)) => Some(port),
+        None => None,
+        Some(None) => resolve_single_port(&secondary).flatten(),
+    }
+}
+
 /// [`link`] when the config can't be read (being rewritten): a remote pane's link to its host's
 /// loopback goes through a forward, as by default, never to this Mac's own port of that number,
 /// a different program. Anything else as with no config.
 pub fn link_without_config(host: Option<&str>, url: &str) -> LinkAction {
-    if host.is_some()
-        && let Some(local) = LocalUrl::parse(url)
-    {
-        return LinkAction::Forward { port: local.port };
+    if host.is_some() {
+        if let Some(local) = LocalUrl::parse(url) {
+            return LinkAction::Forward { port: local.port };
+        }
+        if let Some(port) = oauth_callback_port(url) {
+            return LinkAction::ForwardCallback { port };
+        }
     }
     link(&Config::default(), host, url)
 }
@@ -224,9 +523,13 @@ impl Links {
 pub fn link(cfg: &Config, host: Option<&str>, url: &str) -> LinkAction {
     if let Some(h) = host
         && cfg.remote(h).is_some_and(|r| r.effective_forward_links())
-        && let Some(local) = LocalUrl::parse(url)
     {
-        return LinkAction::Forward { port: local.port };
+        if let Some(local) = LocalUrl::parse(url) {
+            return LinkAction::Forward { port: local.port };
+        }
+        if let Some(port) = oauth_callback_port(url) {
+            return LinkAction::ForwardCallback { port };
+        }
     }
     let Some((scheme, rest)) = url.split_once(':') else {
         return LinkAction::Ignore;
@@ -994,5 +1297,277 @@ wireguard = "home"
             ..Default::default()
         });
         assert!(app_url(&bad_user_cfg, Some("baduser"), OpenApp::Zed, "file:///work/repo").is_err());
+    }
+
+    #[test]
+    fn oauth_callback_port_detects_common_cli_and_nested_urls() {
+        // Real-world CLI OAuth patterns.
+        assert_eq!(
+            oauth_callback_port(
+                "https://claude.ai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&scope=user"
+            ),
+            Some(54321)
+        );
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.openai.com/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+            ),
+            Some(1455)
+        );
+        assert_eq!(
+            oauth_callback_port(
+                "https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8085%2F&response_type=code"
+            ),
+            Some(8085)
+        );
+        // Secondary and canonical parameter names, case-insensitive keys.
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb"),
+            Some(9000)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?CALLBACK_URL=https%3A%2F%2Flocalhost%3A8443%2Fcb"),
+            Some(8443)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?redirect=http%3A%2F%2Flocalhost%3A4001"),
+            Some(4001)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?redirect_url=http%3A%2F%2Flocalhost%3A4002%2F"),
+            Some(4002)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone"),
+            Some(4003)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?continue=http%3A%2F%2Flocalhost%3A4004%2F"),
+            Some(4004)
+        );
+        assert_eq!(
+            oauth_callback_port("https://example.com/auth?next=http%3A%2F%2Flocalhost%3A4005%2F"),
+            Some(4005)
+        );
+        // Nested query inside absolute continue/return_to URL (e.g. Google ServiceLogin).
+        assert_eq!(
+            oauth_callback_port(
+                "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Faccounts.google.com%2Fo%2Foauth2%2Fauth%3Fclient_id%3Dabc%26redirect_uri%3Dhttp%253A%252F%252Flocalhost%253A8085%252F"
+            ),
+            Some(8085)
+        );
+        // Nested query inside relative `next` path (e.g. Vercel / IdP login redirect).
+        assert_eq!(
+            oauth_callback_port(
+                "https://vercel.com/login?next=%2Foauth%2Fauthorize%3Fclient_id%3D123%26redirect_uri%3Dhttp%253A%252F%252F127.0.0.1%253A3456%252Fcb"
+            ),
+            Some(3456)
+        );
+        // Two levels of nesting still resolve (depth 2 <= MAX_OAUTH_NESTED_DEPTH).
+        assert_eq!(
+            oauth_callback_port(
+                "https://idp.example.com/step1?continue=https%3A%2F%2Fidp.example.com%2Fstep2%3Fnext%3Dhttps%253A%252F%252Fidp.example.com%252Foauth%253Fredirect_uri%253Dhttp%25253A%25252F%25252Flocalhost%25253A7777%25252Fcb"
+            ),
+            Some(7777)
+        );
+    }
+
+    #[test]
+    fn oauth_callback_port_normalizes_loopback_and_rejects_invalid_targets() {
+        for (cb, expected) in [
+            ("http://localhost:1/cb", 1),
+            ("https://LOCALHOST:65535/cb", 65535),
+            ("http://localhost.:8080/cb", 8080),
+            ("http://app.localhost:3000/cb", 3000),
+            ("https://a.b.LOCALHOST.:8443/cb", 8443),
+            ("http://127.0.0.1:54321/cb", 54321),
+            ("http://127.0.0.2:8080/cb", 8080),
+            ("http://127.255.255.254:9090/cb", 9090),
+            ("http://[::1]:4000/cb", 4000),
+            ("https://[0:0:0:0:0:0:0:1]:4001/cb", 4001),
+            ("http://[::ffff:127.0.0.1]:4002/cb", 4002),
+            ("http://[::ffff:127.12.34.56]:4003/cb", 4003),
+            ("http://[::ffff:7f00:1]:4004/cb", 4004),
+        ] {
+            let encoded = cb
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+                .replace('[', "%5B")
+                .replace(']', "%5D");
+            let outer = format!("https://auth.example.com/authorize?redirect_uri={encoded}");
+            assert_eq!(oauth_callback_port(&outer), Some(expected), "cb={cb}");
+        }
+
+        // Rejected: non-loopback, unspecified, missing/invalid port, non-http(s), userinfo, malformed.
+        for bad_cb in [
+            "http://localhost/cb",
+            "https://localhost/cb",
+            "http://localhost:/cb",
+            "http://localhost:0/cb",
+            "http://localhost:65536/cb",
+            "http://localhost:+8080/cb",
+            "http://localhost:8080:9090/cb",
+            "http://0.0.0.0:8080/cb",
+            "http://[::]:8080/cb",
+            "http://[::ffff:0.0.0.0]:8080/cb",
+            "http://[::ffff:192.168.1.1]:8080/cb",
+            "http://localhost.evil.com:8080/cb",
+            "http://127.0.0.1.evil.com:8080/cb",
+            "http://notlocalhost:8080/cb",
+            "http://.localhost:8080/cb",
+            "http://a..localhost:8080/cb",
+            "http://localhost..:8080/cb",
+            "http://-bad.localhost:8080/cb",
+            "http://bad-.localhost:8080/cb",
+            "http://[127.0.0.1]:8080/cb",
+            "http://[::1]extra:8080/cb",
+            "http://user@localhost:8080/cb",
+            "http://evil.com@localhost:8080/cb",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://localhost:21/cb",
+            "ws://localhost:8080/cb",
+            "data:text/html,hi",
+            "not-a-url",
+        ] {
+            let outer = format!("https://auth.example.com/authorize?redirect_uri={bad_cb}");
+            assert_eq!(oauth_callback_port(&outer), None, "expected None for {bad_cb}");
+        }
+
+        // Fragment is not query; unrecognized param ignored; malformed escapes / unsafe scalars ignored.
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize#redirect_uri=http://localhost:8080/cb"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?other=http://localhost:8080/cb"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8080%2F%00"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8080%2F%FF"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8080%2F%E2%80%AE"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?next=javascript:alert(1)?redirect_uri=http://localhost:8080"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("https://auth.example.com/authorize?next=file:///tmp?redirect_uri=http://localhost:8080"),
+            None
+        );
+        // Non-http(s) outer URL or direct loopback outer URL returns None.
+        assert_eq!(
+            oauth_callback_port("ftp://auth.example.com/a?redirect_uri=http://localhost:8080/cb"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("http://localhost:5173/auth?redirect_uri=http://localhost:8080/cb"),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port("http://localhost:99999/auth?redirect_uri=http://localhost:8080/cb"),
+            None
+        );
+    }
+
+    #[test]
+    fn oauth_callback_port_resolves_multiple_params_deterministically() {
+        // Agreeing duplicate params succeed.
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&callback=http://127.0.0.1:54321/cb"
+            ),
+            Some(54321)
+        );
+        // Canonical primary param (`redirect_uri`) takes precedence over secondary (`next`).
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&next=http://localhost:3000/app"
+            ),
+            Some(54321)
+        );
+        // Conflicting primary params are refused deterministically (never guess).
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&callback=http://localhost:9999/cb"
+            ),
+            None
+        );
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&redirect_uri=http://localhost:54322/cb"
+            ),
+            None
+        );
+        // Conflicting secondary params (with no primary) are also refused deterministically.
+        assert_eq!(
+            oauth_callback_port(
+                "https://auth.example.com/authorize?continue=http://localhost:8080/a&next=http://localhost:9090/b"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn link_policy_returns_forward_callback_for_remote_oauth_urls_only() {
+        let c = cfg("copy", HOSTS);
+        let oauth = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback";
+
+        // Remote host with forwarding enabled -> ForwardCallback.
+        assert_eq!(
+            link(&c, Some("devbox"), oauth),
+            LinkAction::ForwardCallback { port: 54321 }
+        );
+        assert_eq!(
+            serde_json::to_value(LinkAction::ForwardCallback { port: 54321 }).unwrap(),
+            serde_json::json!({ "action": "forward_callback", "port": 54321 })
+        );
+        // Config unreadable -> still forwards callback for remote host.
+        assert_eq!(
+            link_without_config(Some("devbox"), oauth),
+            LinkAction::ForwardCallback { port: 54321 }
+        );
+        // Local host -> plain Open.
+        assert_eq!(link(&c, None, oauth), LinkAction::Open);
+        assert_eq!(link_without_config(None, oauth), LinkAction::Open);
+        // Remote host with forward_links = false, direct mode, or unknown -> plain Open.
+        let off = cfg(
+            "copy",
+            "[[remote]]\nname = \"devbox\"\nhost = \"devbox\"\nforward_links = false\n",
+        );
+        assert_eq!(link(&off, Some("devbox"), oauth), LinkAction::Open);
+        let direct = cfg(
+            "copy",
+            "[[remote]]\nname = \"directbox\"\nhost = \"directbox\"\nmode = \"direct\"\n",
+        );
+        assert_eq!(link(&direct, Some("directbox"), oauth), LinkAction::Open);
+        assert_eq!(link(&c, Some("gone"), oauth), LinkAction::Open);
+        // Direct loopback outer URL keeps existing Forward behavior even with redirect_uri query.
+        assert_eq!(
+            link(
+                &c,
+                Some("devbox"),
+                "http://localhost:5173/login?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb"
+            ),
+            LinkAction::Forward { port: 5173 }
+        );
+        // Ambiguous conflicting callback ports fall back safely to plain Open (no arbitrary forward).
+        assert_eq!(
+            link(
+                &c,
+                Some("devbox"),
+                "https://auth.example.com/oauth?redirect_uri=http://localhost:8080/a&callback=http://localhost:9090/b"
+            ),
+            LinkAction::Open
+        );
     }
 }

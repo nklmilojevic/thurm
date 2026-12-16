@@ -582,3 +582,46 @@ fn client_registry_provider_carries_reuses_and_honors_disconnect_and_move() {
     assert!(ended(&mut conn2));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn temporary_callback_forward_serves_and_auto_closes_after_idle() {
+    let d = dir("temp-callback");
+    let socket = d.join("d.sock");
+    fakes::daemon(&socket);
+    let theirs = socket.clone();
+    let f = Forwards::new(d.join("forwards.json"), move |_| theirs.clone())
+        .with_temp_grace(Duration::from_millis(50))
+        .with_temp_idle_after_serve(Duration::from_millis(120))
+        .with_temp_ttl(Duration::from_secs(60));
+    f.check("devbox").unwrap();
+
+    // Reserve a free port briefly so we can test exact-port binding (`local == remote_port`).
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let (fw, new) = f.open_temporary("devbox", port, Some(port)).unwrap();
+    assert!(new);
+    assert_eq!(fw.local, port);
+
+    // Carry a real callback round-trip through the temporary forward.
+    {
+        let mut conn = TcpStream::connect(("127.0.0.1", fw.local)).unwrap();
+        conn.write_all(b"code").unwrap();
+        let mut got = [0u8; 4];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"code");
+    }
+
+    // Once the connection ends, the background sweeper closes the temporary forward promptly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.get(fw.id).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "temporary callback forward stayed open after serving"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = std::fs::remove_dir_all(&d);
+}

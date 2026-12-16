@@ -899,6 +899,7 @@ final class ExtensionsTests: XCTestCase {
             ext.browse,
             ext.revealFile,
             ext.openForwardedURL,
+            ext.openCallbackForwardedURL,
             ext.runLeafLinkAction,
             ext.hasHostAction,
             ext.canTransferHost,
@@ -915,16 +916,17 @@ final class ExtensionsTests: XCTestCase {
             ext.browse = saved.1
             ext.revealFile = saved.2
             ext.openForwardedURL = saved.3
-            ext.runLeafLinkAction = saved.4
-            ext.hasHostAction = saved.5
-            ext.canTransferHost = saved.6
-            ext.copyRemotePath = saved.7
-            ext.uiHostReplies = saved.8
-            ext.isAppActive = saved.9
-            ext.presentAlert = saved.10
-            ext.resolveURLHandlerName = saved.11
-            SessionManager.shared.config.customURLSchemes = saved.12
-            SessionManager.shared.config.trustedURLSchemes = saved.13
+            ext.openCallbackForwardedURL = saved.4
+            ext.runLeafLinkAction = saved.5
+            ext.hasHostAction = saved.6
+            ext.canTransferHost = saved.7
+            ext.copyRemotePath = saved.8
+            ext.uiHostReplies = saved.9
+            ext.isAppActive = saved.10
+            ext.presentAlert = saved.11
+            ext.resolveURLHandlerName = saved.12
+            SessionManager.shared.config.customURLSchemes = saved.13
+            SessionManager.shared.config.trustedURLSchemes = saved.14
             ext.disconnected(host: "devbox")
             ext.disconnected(host: localHost)
         }
@@ -932,6 +934,8 @@ final class ExtensionsTests: XCTestCase {
         var browsed: [URL] = []
         var revealed: [URL] = []
         var forwarded: [(HostId, String)] = []
+        var callbackForwarded: [(HostId, Int, String)] = []
+        var callbackResult: (Bool, String?) = (true, nil)
         var leafActions: [(LeafViewer.Action, PaneKey)] = []
         var copiedPaths: [String] = []
         var replies: [(HostId, [String: Any])] = []
@@ -941,6 +945,10 @@ final class ExtensionsTests: XCTestCase {
         ext.browse = { browsed.append($0); return true }
         ext.revealFile = { revealed.append($0) }
         ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
+        ext.openCallbackForwardedURL = { host, port, url, _, done in
+            callbackForwarded.append((host, port, url.absoluteString))
+            done(callbackResult.0, callbackResult.1)
+        }
         ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
         ext.hasHostAction = { name, _ in
             ["leaf.open", "leaf.browser", "leaf.pr", "leaf.diff", "leaf.board"].contains(name)
@@ -1056,6 +1064,35 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(replies.count, 1)
         XCTAssertEqual(replies.first?.1["id"] as? UInt64, 11)
         XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 9. Remote OAuth callback URL routes to openCallbackForwardedURL (even in background)
+        // with the unmutated external URL and propagates both success and port-busy errors.
+        ext.isAppActive = { false }
+        browsed.removeAll()
+        callbackForwarded.removeAll()
+        let oauthURL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321])
+        callbackResult = (true, nil)
+        sendOpen(id: 13, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.0, "devbox")
+        XCTAssertEqual(callbackForwarded.first?.1, 54321)
+        XCTAssertEqual(callbackForwarded.first?.2, oauthURL)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertNil(replies.last?.1["error"])
+
+        // Port busy error propagates to ui.open reply and does not open browser.
+        callbackResult = (false, "localhost:54321 is already in use")
+        sendOpen(id: 14, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(replies.last?.1["error"] as? String, "localhost:54321 is already in use")
+
+        // Non-web URL with forward_callback policy fails closed and never forwards.
+        callbackForwarded.removeAll()
+        sendOpen(id: 15, host: "devbox", target: "vscode://auth?redirect_uri=http://localhost:54321", pane: 447)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+        ext.isAppActive = { true }
     }
 
     /// `ui_contract.json` browser requests (`browser_open`, `browser_wait`) and replies match the
