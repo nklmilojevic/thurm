@@ -2579,10 +2579,10 @@ impl Daemon {
                 }
                 let resolved_cwd = if destination == thurm_proto::UploadDestination::PaneCwd {
                     let live_cwd = match procinfo::cwd_pid(pid, raw_pgrp)
-                        .and_then(procinfo::cwd_path)
+                        .and_then(procinfo::live_cwd)
                     {
-                        Some(path) => match path.into_os_string().into_string() {
-                            Ok(s) => Some(s),
+                        Some(live) => match live.path.into_os_string().into_string() {
+                            Ok(path) => Some((path, live.identity)),
                             Err(_) => {
                                 return Err(
                                     "the pane's working directory path is not valid UTF-8 and cannot be used for uploads"
@@ -2593,19 +2593,50 @@ impl Daemon {
                         None => None,
                     };
                     match (live_cwd, reported_cwd) {
-                        (Some(live), Some(reported)) => {
-                            let same = match (std::fs::metadata(&live), std::fs::metadata(&reported))
-                            {
-                                (Ok(a), Ok(b)) => {
-                                    use std::os::unix::fs::MetadataExt;
-                                    (a.dev(), a.ino()) == (b.dev(), b.ino())
-                                }
-                                _ => false,
-                            };
-                            Some(if same { reported } else { live })
+                        (Some((live, Some((guard_fd, live_dev, live_ino)))), Some(reported)) => {
+                            let same = std::fs::metadata(&reported).is_ok_and(|m| {
+                                use std::os::unix::fs::MetadataExt;
+                                m.is_dir() && (m.dev(), m.ino()) == (live_dev, live_ino)
+                            });
+                            Some(crate::transfer::ResolvedCwd {
+                                path: if same { reported } else { live },
+                                expected_id: Some((live_dev, live_ino)),
+                                _guard_fd: Some(guard_fd),
+                            })
                         }
-                        (Some(live), None) => Some(live),
-                        (None, reported) => reported,
+                        (Some((live, Some((guard_fd, live_dev, live_ino)))), None) => {
+                            Some(crate::transfer::ResolvedCwd {
+                                path: live,
+                                expected_id: Some((live_dev, live_ino)),
+                                _guard_fd: Some(guard_fd),
+                            })
+                        }
+                        (Some((live, None)), Some(reported)) => {
+                            let same =
+                                match (std::fs::metadata(&live), std::fs::metadata(&reported)) {
+                                    (Ok(a), Ok(b)) => {
+                                        use std::os::unix::fs::MetadataExt;
+                                        (a.dev(), a.ino()) == (b.dev(), b.ino())
+                                    }
+                                    _ => false,
+                                };
+                            Some(crate::transfer::ResolvedCwd {
+                                path: if same { reported } else { live },
+                                expected_id: None,
+                                _guard_fd: None,
+                            })
+                        }
+                        (Some((live, None)), None) => Some(crate::transfer::ResolvedCwd {
+                            path: live,
+                            expected_id: None,
+                            _guard_fd: None,
+                        }),
+                        (None, Some(reported)) => Some(crate::transfer::ResolvedCwd {
+                            path: reported,
+                            expected_id: None,
+                            _guard_fd: None,
+                        }),
+                        (None, None) => None,
                     }
                 } else {
                     None
@@ -2624,7 +2655,7 @@ impl Daemon {
                         entry_kind,
                         mode,
                         root_index,
-                        resolved_cwd.as_deref(),
+                        resolved_cwd.as_ref(),
                     )
                     .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
             }

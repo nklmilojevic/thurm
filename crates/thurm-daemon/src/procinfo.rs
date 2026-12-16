@@ -96,12 +96,60 @@ fn find_var<'a>(entries: impl Iterator<Item = &'a [u8]>, name: &str) -> Option<S
     })
 }
 
+/// Verified live working directory snapshot for upload admission.
+///
+/// On Linux, opens `/proc/<pid>/cwd` directly as a directory descriptor so callers can verify
+/// its `(dev, ino)` identity and refuse mismatches (such as a removed directory whose procfs
+/// `readlink` renders ` (deleted)` matching another real directory).
+pub struct LiveCwd {
+    pub path: std::path::PathBuf,
+    pub identity: Option<(std::os::fd::OwnedFd, u64, u64)>,
+}
+
 /// Byte-preserving working directory of `pid`. Unlike [`cwd`], returns the exact OS path
 /// bytes without lossy UTF-8 replacement so filesystem operations never open a mismatched
 /// directory.
 #[cfg(target_os = "linux")]
 pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// Opens `/proc/<pid>/cwd` directly as a directory and returns its pathname together with its
+/// open descriptor and `(dev, ino)` identity for upload admission.
+#[cfg(target_os = "linux")]
+pub fn live_cwd(pid: u32) -> Option<LiveCwd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let link = format!("/proc/{pid}/cwd");
+    let c_link = CString::new(link.as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_link.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+    {
+        return None;
+    }
+    // Resolve the pathname through `/proc/self/fd/<fd>` so it corresponds to the exact directory
+    // descriptor just opened rather than racing a second lookup of `/proc/<pid>/cwd`.
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", owned.as_raw_fd()))
+        .or_else(|_| std::fs::read_link(&link))
+        .ok()?;
+    #[allow(clippy::unnecessary_cast)]
+    let id = (st.st_dev as u64, st.st_ino as u64);
+    Some(LiveCwd {
+        path,
+        identity: Some((owned, id.0, id.1)),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -274,6 +322,14 @@ pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn live_cwd(pid: u32) -> Option<LiveCwd> {
+    cwd_path(pid).map(|path| LiveCwd {
+        path,
+        identity: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
 pub fn cwd(pid: u32) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     cwd_path(pid).map(|p| String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned())
@@ -291,6 +347,11 @@ fn argv(_pid: u32) -> Option<Vec<String>> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn cwd_path(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn live_cwd(_pid: u32) -> Option<LiveCwd> {
     None
 }
 
@@ -462,6 +523,9 @@ mod tests {
         fn name(&self, pid: u32) -> Option<String> {
             self.0.iter().find(|p| p.0 == pid).map(|p| p.2.to_owned())
         }
+        fn argv(&self, pid: u32) -> Option<Vec<String>> {
+            self.name(pid).map(|n| vec![n])
+        }
         fn job(&self, pid: u32) -> Option<Job> {
             self.0.iter().find(|p| p.0 == pid)?.3
         }
@@ -473,6 +537,35 @@ mod tests {
         }
         fn dev_tty(&self) -> Option<u64> {
             Some(DEV_TTY)
+        }
+    }
+
+    struct ArgvTable {
+        inner: Table,
+        argvs: Vec<(u32, Vec<&'static str>)>,
+    }
+
+    impl Procs for ArgvTable {
+        fn name(&self, pid: u32) -> Option<String> {
+            self.inner.name(pid)
+        }
+        fn argv(&self, pid: u32) -> Option<Vec<String>> {
+            if let Some((_, a)) = self.argvs.iter().find(|(p, _)| *p == pid) {
+                return Some(a.iter().map(|s| (*s).to_owned()).collect());
+            }
+            self.inner.argv(pid)
+        }
+        fn job(&self, pid: u32) -> Option<Job> {
+            self.inner.job(pid)
+        }
+        fn children(&self, pid: u32) -> Vec<u32> {
+            self.inner.children(pid)
+        }
+        fn stdin(&self, pid: u32) -> Option<u64> {
+            self.inner.stdin(pid)
+        }
+        fn dev_tty(&self) -> Option<u64> {
+            self.inner.dev_tty()
         }
     }
 
@@ -544,9 +637,116 @@ mod tests {
             Some(222)
         );
 
+        // Two nested `script` proxies in distinct foreground groups resolve to the innermost
+        // shell even while that shell runs an ordinary foreground job.
+        const INNER2: u64 = 8;
+        let nested_proxies = Table(vec![
+            (240, 1, "zsh", on(240, PANE, 241), Some(PANE)),
+            (241, 240, "script", on(241, PANE, 241), Some(PANE)),
+            (242, 241, "bash", on(242, INNER, 243), Some(INNER)),
+            (243, 242, "script", on(243, INNER, 243), Some(INNER)),
+            (244, 243, "fish", on(244, INNER2, 245), Some(INNER2)),
+            (245, 244, "vim", on(245, INNER2, 245), Some(INNER2)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(240), Some(241), &nested_proxies),
+            Some(244)
+        );
+
+        // Nested interactive child shell on the pane TTY supplies its CWD (both at its prompt
+        // and while hosting an ordinary foreground job).
+        let nested_shell_prompt = Table(vec![
+            (250, 1, "zsh", on(250, PANE, 251), Some(PANE)),
+            (251, 250, "bash", on(251, PANE, 251), Some(PANE)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(250), Some(251), &nested_shell_prompt),
+            Some(251)
+        );
+
+        let nested_shell_with_job = Table(vec![
+            (260, 1, "zsh", on(260, PANE, 262), Some(PANE)),
+            (261, 260, "bash", on(261, PANE, 262), Some(PANE)),
+            (262, 261, "vim", on(262, PANE, 262), Some(PANE)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(260), Some(262), &nested_shell_with_job),
+            Some(261)
+        );
+
+        // Non-interactive foreground shell scripts (`sh script.sh`, `sh -c ...`) and shells
+        // without the pane's TTY on stdin do NOT override the outer shell's CWD.
+        let noninteractive_script = ArgvTable {
+            inner: Table(vec![
+                (270, 1, "zsh", on(270, PANE, 271), Some(PANE)),
+                (271, 270, "sh", on(271, PANE, 271), Some(PANE)),
+            ]),
+            argvs: vec![(271, vec!["/bin/sh", "/tmp/fg_job.sh"])],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(270), Some(271), &noninteractive_script),
+            Some(270)
+        );
+
+        let noninteractive_cmd = ArgvTable {
+            inner: Table(vec![
+                (280, 1, "zsh", on(280, PANE, 281), Some(PANE)),
+                (281, 280, "bash", on(281, PANE, 281), Some(PANE)),
+            ]),
+            argvs: vec![(281, vec!["bash", "-c", "cd /tmp && sleep 10"])],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(280), Some(281), &noninteractive_cmd),
+            Some(280)
+        );
+
+        let piped_shell = Table(vec![
+            (290, 1, "zsh", on(290, PANE, 291), Some(PANE)),
+            (291, 290, "bash", on(291, PANE, 291), None),
+        ]);
+        assert_eq!(cwd_pid_in(Some(290), Some(291), &piped_shell), Some(290));
+
         // Deliberate non-shell command pane retains its own PID.
         let command_pane = Table(vec![(230, 1, "cat", on(230, PANE, 230), Some(PANE))]);
         assert_eq!(cwd_pid_in(Some(230), Some(230), &command_pane), Some(230));
+    }
+
+    #[test]
+    fn interactive_shell_argv_distinguishes_prompts_from_scripts() {
+        let mk = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(is_interactive_shell_argv("bash", &mk(&["bash"])));
+        assert!(is_interactive_shell_argv(
+            "bash",
+            &mk(&["bash", "--norc", "--noprofile", "-i"])
+        ));
+        assert!(is_interactive_shell_argv("zsh", &mk(&["-zsh", "-f"])));
+        assert!(is_interactive_shell_argv(
+            "fish",
+            &mk(&["fish", "-C", "cd /tmp"])
+        ));
+        assert!(is_interactive_shell_argv(
+            "bash",
+            &mk(&["bash", "-o", "pipefail"])
+        ));
+        assert!(!is_interactive_shell_argv(
+            "sh",
+            &mk(&["/bin/sh", "/tmp/job.sh"])
+        ));
+        assert!(!is_interactive_shell_argv(
+            "bash",
+            &mk(&["bash", "-c", "cd /tmp && sleep 1"])
+        ));
+        assert!(!is_interactive_shell_argv(
+            "bash",
+            &mk(&["bash", "-ic", "echo hi"])
+        ));
+        assert!(!is_interactive_shell_argv(
+            "fish",
+            &mk(&["fish", "--command", "echo hi"])
+        ));
+        assert!(!is_interactive_shell_argv("sh", &mk(&["sh", "-s"])));
+        assert!(is_interactive_shell_argv("sh", &mk(&["sh", "-is"])));
+        assert!(!is_interactive_shell_argv("python3", &mk(&["python3"])));
     }
 
     #[test]
@@ -594,6 +794,9 @@ mod tests {
         impl Procs for CountingProcs {
             fn name(&self, pid: u32) -> Option<String> {
                 self.inner.name(pid)
+            }
+            fn argv(&self, pid: u32) -> Option<Vec<String>> {
+                self.inner.argv(pid)
             }
             fn job(&self, pid: u32) -> Option<Job> {
                 self.inner.job(pid)
@@ -4069,38 +4272,65 @@ fn is_trusted_install_with(
 
 /// The process whose working directory represents a pane's active working directory.
 ///
-/// Follows `login(1)` and active PTY proxies (e.g. `atuin pty-proxy`, `script`) to the inner
-/// shell they host, without letting a foreground job's private `chdir` override the shell's
-/// working directory. Panes deliberately launched with a non-shell command keep their own PID.
+/// Follows `login(1)`, nested active PTY proxies (e.g. `atuin pty-proxy`, `script`), and nested
+/// foreground interactive shells on the pane's TTY to the innermost active shell, without letting
+/// a non-interactive foreground job's private `chdir` override the shell's working directory.
+/// Panes deliberately launched with a non-shell command keep their own PID.
 pub fn cwd_pid(pane_pid: Option<u32>, raw_pgrp: Option<u32>) -> Option<u32> {
     cwd_pid_in(pane_pid, raw_pgrp, &System)
 }
 
 fn cwd_pid_in(pane_pid: Option<u32>, raw_pgrp: Option<u32>, procs: &impl Procs) -> Option<u32> {
-    let mut current = match (pane_pid, raw_pgrp) {
-        (Some(p), Some(fg)) if fg != p => inner_proxy_child(fg, procs).unwrap_or(p),
-        (Some(p), _) => p,
-        (None, Some(fg)) => fg,
-        (None, None) => return None,
-    };
+    let mut current = pane_pid.or(raw_pgrp)?;
+    let mut current_fg = raw_pgrp.or_else(|| procs.job(current).and_then(|j| j.tpgid));
 
-    for _ in 0..4 {
-        if let Some(inner) = inner_proxy_child(current, procs)
-            && inner != current
-        {
-            current = inner;
-            continue;
-        }
+    for _ in 0..8 {
         if procs
             .name(current)
             .is_some_and(|n| n.trim_start_matches('-') == "login")
-            && let Some(shell) = procs.children(current).into_iter().find(|&c| {
+        {
+            if let Some((inner, inner_fg)) = current_fg
+                .and_then(|fg| inner_proxy_child(fg, procs))
+                .or_else(|| inner_proxy_child(current, procs))
+                && inner != current
+            {
+                current = inner;
+                current_fg = inner_fg.or_else(|| procs.job(inner).and_then(|j| j.tpgid));
+                continue;
+            }
+            if let Some(shell) = procs.children(current).into_iter().find(|&c| {
                 procs
                     .name(c)
                     .is_some_and(|n| is_shell_program(&n) || PTY_PROXIES.contains(&n.as_str()))
-            })
+            }) {
+                current = shell;
+                if current_fg.is_none() {
+                    current_fg = procs.job(shell).and_then(|j| j.tpgid);
+                }
+                continue;
+            }
+        }
+        let proxy_match = current_fg
+            .and_then(|fg| inner_proxy_child(fg, procs))
+            .or_else(|| {
+                if current_fg != Some(current) {
+                    inner_proxy_child(current, procs)
+                } else {
+                    None
+                }
+            });
+        if let Some((inner, inner_fg)) = proxy_match
+            && inner != current
         {
-            current = shell;
+            current = inner;
+            current_fg = inner_fg.or_else(|| procs.job(inner).and_then(|j| j.tpgid));
+            continue;
+        }
+        if let Some(fg) = current_fg
+            && let Some(nested) = nested_interactive_shell(current, fg, procs)
+            && nested != current
+        {
+            current = nested;
             continue;
         }
         break;
@@ -4108,9 +4338,147 @@ fn cwd_pid_in(pane_pid: Option<u32>, raw_pgrp: Option<u32>, procs: &impl Procs) 
     Some(current)
 }
 
+/// Returns true when `argv` invokes shell `name` interactively rather than executing a `-c`
+/// command string or script file.
+fn is_interactive_shell_argv(name: &str, argv: &[String]) -> bool {
+    if !is_shell_program(name) {
+        return false;
+    }
+    let Some((_prog, args)) = argv.split_first() else {
+        return false;
+    };
+    let base = name.trim_start_matches('-');
+    let mut i = 0;
+    let mut explicit_interactive = false;
+    let mut read_stdin = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            if i + 1 < args.len() && !read_stdin {
+                return false;
+            }
+            break;
+        }
+        if arg.starts_with("--") {
+            let opt = arg.split('=').next().unwrap_or(arg.as_str());
+            match opt {
+                "--command" | "--commands" | "--version" | "--help" => return false,
+                "--interactive" => explicit_interactive = true,
+                "--rcfile" | "--init-file" | "--init-command" | "--config" | "--env-config"
+                | "--features" | "--profile"
+                    if !arg.contains('=') =>
+                {
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            let mut consumes_next = false;
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (idx, ch) in chars.iter().copied().enumerate() {
+                let is_last = idx + 1 == chars.len();
+                match ch {
+                    'c' => return false,
+                    'i' => explicit_interactive = true,
+                    's' => read_stdin = true,
+                    'o' if is_last => consumes_next = true,
+                    'C' if base == "fish" && is_last => consumes_next = true,
+                    _ => {}
+                }
+            }
+            if consumes_next {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Any positional argument (script path) is non-interactive unless `-s` was passed.
+        if !read_stdin {
+            return false;
+        }
+        break;
+    }
+    !read_stdin || explicit_interactive
+}
+
+fn is_interactive_shell(pid: u32, tty: Option<u64>, procs: &impl Procs) -> bool {
+    let Some(name) = procs.name(pid) else {
+        return false;
+    };
+    if !is_shell_program(&name) {
+        return false;
+    }
+    let Some(argv) = procs.argv(pid) else {
+        return false;
+    };
+    if !is_interactive_shell_argv(&name, &argv) {
+        return false;
+    }
+    if let Some(tty) = tty {
+        let input = procs.stdin(pid);
+        if input != Some(tty) && input != procs.dev_tty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Finds the deepest nested interactive shell descended from `current` on the same controlling
+/// terminal along the active foreground path to `fg`.
+fn nested_interactive_shell(current: u32, fg: u32, procs: &impl Procs) -> Option<u32> {
+    if current == fg {
+        return None;
+    }
+    let tty = procs
+        .job(current)
+        .and_then(|j| j.tty)
+        .or_else(|| procs.job(fg).and_then(|j| j.tty))?;
+    let mut parent_of = std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([current]);
+    let mut visited = 0usize;
+    let mut target = None;
+    while let Some(pid) = queue.pop_front() {
+        for child in procs.children(pid) {
+            if parent_of.contains_key(&child) || child == current {
+                continue;
+            }
+            visited += 1;
+            if visited > 64 {
+                break;
+            }
+            let Some(j) = procs.job(child) else {
+                continue;
+            };
+            if j.tty != Some(tty) {
+                continue;
+            }
+            parent_of.insert(child, pid);
+            if child == fg || j.pgrp == fg {
+                target = Some(child);
+                break;
+            }
+            queue.push_back(child);
+        }
+        if target.is_some() || visited > 64 {
+            break;
+        }
+    }
+    let mut cursor = target?;
+    while cursor != current {
+        if is_interactive_shell(cursor, Some(tty), procs) {
+            return Some(cursor);
+        }
+        cursor = *parent_of.get(&cursor)?;
+    }
+    None
+}
+
 /// Like [`inner_foreground`], but returns the child process hosted on the proxy's inner terminal
-/// (the inner shell itself) rather than that terminal's foreground job group.
-fn inner_proxy_child(pgrp: u32, procs: &impl Procs) -> Option<u32> {
+/// (the inner shell itself) together with that inner terminal's foreground group (`Job::tpgid`).
+fn inner_proxy_child(pgrp: u32, procs: &impl Procs) -> Option<(u32, Option<u32>)> {
     let mut tty = procs.job(pgrp).and_then(|j| j.tty);
     let mut queue = vec![pgrp];
     let mut visited = 0;
@@ -4144,7 +4512,7 @@ fn inner_proxy_child(pgrp: u32, procs: &impl Procs) -> Option<u32> {
         }
         for (child, j) in others {
             if j.tty.is_some() && j.tty != tty {
-                return Some(child);
+                return Some((child, j.tpgid));
             }
         }
     }
@@ -4224,9 +4592,10 @@ fn inner_foreground(pgrp: u32, procs: &impl Procs) -> Option<u32> {
     None
 }
 
-/// What [`behind_proxy`] asks about processes.
+/// What [`behind_proxy`] and [`cwd_pid`] ask about processes.
 trait Procs {
     fn name(&self, pid: u32) -> Option<String>;
+    fn argv(&self, pid: u32) -> Option<Vec<String>>;
     fn job(&self, pid: u32) -> Option<Job>;
     fn children(&self, pid: u32) -> Vec<u32>;
     /// The device `pid`'s standard input is (a terminal's, `/dev/null`'s), if it is one.
@@ -4241,6 +4610,9 @@ struct System;
 impl Procs for System {
     fn name(&self, pid: u32) -> Option<String> {
         name(pid)
+    }
+    fn argv(&self, pid: u32) -> Option<Vec<String>> {
+        argv(pid)
     }
     fn job(&self, pid: u32) -> Option<Job> {
         job(pid)

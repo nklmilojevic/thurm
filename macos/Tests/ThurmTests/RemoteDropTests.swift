@@ -1137,6 +1137,14 @@ final class RemoteDropTests: XCTestCase {
         fake.finish[0](TransferOutcome())
         XCTAssertTrue(view.uploadStore.uploads(for: view.pane).isEmpty)
     }
+
+    func testCwdPasteConfirmationWarnsRegularFilesInMixedSelectionToo() {
+        let text = TerminalView.cwdPasteConfirmationInformativeText(host: "devbox")
+        XCTAssertTrue(text.contains("All selected items, including regular files"), text)
+        XCTAssertTrue(text.contains("Private Drops"), text)
+        XCTAssertTrue(text.contains("source permissions"), text)
+        XCTAssertTrue(text.contains("devbox"), text)
+    }
 }
 
 /// A drop of `draggingPasteboard`, for `performDragOperation`.

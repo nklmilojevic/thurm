@@ -2781,14 +2781,17 @@ fn cwd_upload_follows_live_shell_cd_without_osc_update() {
     std::fs::create_dir_all(&dir1).unwrap();
     std::fs::create_dir_all(&dir2).unwrap();
 
-    // Start the pane in `dir1`; the shell `cd`s to `dir2` without emitting OSC 7.
+    // Emit OSC 7 for `dir1` so the daemon records `dir1` as the shell-integration CWD (which
+    // stops the periodic monitor from polling `procinfo::cwd` into `pane.cwd`), then `cd` to
+    // `dir2` WITHOUT emitting another OSC 7 update so the recorded directory stays stale.
     let r = c
         .request(Request::CreatePane(CreatePane {
             command: Some(vec![
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "cd '{}' && printf 'READY\\n' && exec cat > out.txt",
+                    "printf '\\033]7;file://localhost{}\\007' && cd '{}' && printf 'READY\\n' && exec cat > out.txt",
+                    dir1.display(),
                     dir2.display()
                 ),
             ]),
@@ -2802,6 +2805,17 @@ fn cwd_upload_follows_live_shell_cd_without_osc_update() {
     eventually(5, "READY did not appear after cd", || {
         capture(&c, pane).contains("READY")
     });
+    // Wait briefly so any monitor poll has had a chance to run, and assert that the pane's
+    // recorded directory is STILL stale (`dir1`), not `dir2`.
+    std::thread::sleep(Duration::from_millis(150));
+    let Response::PaneInfo(info) = c.request(Request::PaneInfo { pane }).unwrap() else {
+        panic!("expected PaneInfo");
+    };
+    assert_eq!(
+        info.cwd.as_deref(),
+        Some(dir1.to_str().unwrap()),
+        "recorded pane CWD must remain stale at dir1 so the test proves live CWD resolution"
+    );
 
     let src = env.dir.join("moved.txt");
     std::fs::write(&src, b"live-cd-body").unwrap();
@@ -3172,4 +3186,408 @@ fn cwd_upload_preserves_private_mode_on_nonempty_and_nested_folders() {
     assert_eq!(mode(&cwd.join("secret")), 0o700);
     assert_eq!(mode(&cwd.join("secret/inner")), 0o700);
     assert_eq!(mode(&cwd.join("secret/inner/data.txt")), 0o644);
+}
+
+#[test]
+fn cwd_upload_follows_nested_interactive_shell_directory() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-nested-shell");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let outer_dir = env.dir.join("outer");
+    let inner_dir = env.dir.join("inner");
+    std::fs::create_dir_all(&outer_dir).unwrap();
+    std::fs::create_dir_all(&inner_dir).unwrap();
+
+    // Outer shell stays alive in `outer_dir` while running an interactive nested child shell
+    // (`/bin/sh -i`) in its own foreground group on the pane's TTY.
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-m".into(),
+                "-c".into(),
+                "/bin/sh -i; :".into(),
+            ]),
+            cwd: Some(outer_dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    // Drive the nested interactive shell to `cd` into `inner_dir` (without OSC 7) and read stdin.
+    let cmd = format!(
+        "cd '{}' && printf 'INNER_READY\\n' && cat > out.txt\r",
+        inner_dir.display()
+    );
+    // Wait briefly for the nested shell to initialize before typing.
+    std::thread::sleep(Duration::from_millis(200));
+    c.request(Request::Input {
+        pane,
+        data: cmd.into_bytes(),
+    })
+    .unwrap();
+    eventually(5, "INNER_READY did not appear", || {
+        capture(&c, pane).contains("INNER_READY")
+    });
+
+    let src = env.dir.join("nested.txt");
+    std::fs::write(&src, b"inner-shell-body").unwrap();
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(src)],
+        UploadOptions {
+            destination: UploadDestination::PaneCwd,
+            allow_folders: true,
+        },
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(
+        !outer_dir.join("nested.txt").exists(),
+        "upload must not land in outer_dir while nested interactive shell is in inner_dir"
+    );
+    assert_eq!(
+        std::fs::read(inner_dir.join("nested.txt")).unwrap(),
+        b"inner-shell-body"
+    );
+}
+
+#[test]
+fn cwd_upload_cancel_during_finalization_aborts_before_publishing() {
+    use thurm_proto::{UploadDestination, UploadEntryKind};
+
+    let env = Env::new("transfer-cwd-cancel-finalize");
+    let _daemon = env.start_with(&[("THURM_TRANSFER_FINALIZE_DELAY_MS", Path::new("600"))]);
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+    let pane = cat_pane(&c, &cwd);
+
+    let batch = Some(UploadBatch {
+        id: "finalize-cancel".into(),
+        index: 0,
+        count: 2,
+    });
+    let t_dir = c
+        .upload_begin_with(
+            pane,
+            "proj",
+            0,
+            batch,
+            UploadDestination::PaneCwd,
+            UploadEntryKind::Directory,
+            Some(0o755),
+            Some(0),
+        )
+        .unwrap();
+    let (r_dir, mut w_dir) = stream::open(&env.socket, &t_dir.ticket).unwrap();
+    w_dir.finish().unwrap();
+
+    let batch2 = Some(UploadBatch {
+        id: "finalize-cancel".into(),
+        index: 1,
+        count: 2,
+    });
+    let t_file = c
+        .upload_begin_with(
+            pane,
+            "proj/a.txt",
+            5,
+            batch2,
+            UploadDestination::PaneCwd,
+            UploadEntryKind::File,
+            Some(0o644),
+            Some(0),
+        )
+        .unwrap();
+    let (r_file, mut w_file) = stream::open(&env.socket, &t_file.ticket).unwrap();
+    w_file.write_all(b"hello").unwrap();
+    w_file.finish().unwrap();
+
+    // Give the finalizer a moment to enter `Preparing` (paused by FINALIZE_DELAY_MS), then cancel
+    // before commit!
+    std::thread::sleep(Duration::from_millis(120));
+    w_file
+        .close(thurm_proto::stream::StreamClose::Aborted)
+        .unwrap();
+
+    let e_file = r_file.wait_closed().unwrap_err().to_string();
+    assert!(e_file.contains("cancelled"), "{e_file}");
+    let e_dir = r_dir.wait_closed().unwrap_err().to_string();
+    assert!(e_dir.contains("cancelled"), "{e_dir}");
+
+    // Nothing may have been published into CWD and the private stage dir must be cleaned up.
+    eventually(5, "private staging dir lingered after finalize cancel", || {
+        std::fs::read_dir(&cwd)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "out.txt")
+            .count()
+            == 0
+    });
+    assert!(!cwd.join("proj").exists());
+    assert_eq!(typed(&c, pane, &cwd), "\n");
+}
+
+#[test]
+fn copy_to_existing_dir_preserves_format_scalar_without_overwriting_other_file() {
+    use thurm_remote::transfer::{self, Cancel, Host};
+
+    let env = Env::new("transfer-copy-zwj");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+
+    let inbox = env.dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("ab.txt"), b"original-ab").unwrap();
+
+    let src = env.dir.join("a\u{200D}b.txt");
+    std::fs::write(&src, b"zwj-body").unwrap();
+
+    transfer::copy_to(
+        host,
+        &src,
+        inbox.to_str().unwrap(),
+        true,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(inbox.join("ab.txt")).unwrap(),
+        b"original-ab",
+        "thurm cp --force must not strip ZWJ and overwrite ab.txt"
+    );
+    assert_eq!(
+        std::fs::read(inbox.join("a\u{200D}b.txt")).unwrap(),
+        b"zwj-body"
+    );
+}
+
+#[test]
+fn cwd_upload_tight_budget_reserves_multilevel_dirs_while_stream_waits_for_end() {
+    use thurm_proto::{UploadDestination, UploadEntryKind};
+
+    // 1 GiB + 6 bytes and 10_006 inodes. Admitting `top/a/b/c` creates stage dir + `top` (2 on
+    // disk) and reserves 3 uncreated nested dirs (`a`, `a/b`, `a/b/c`) = 5 total, leaving only 1
+    // block & 1 inode above the floor. Opening the stream (transitioning `Reserved -> Writing`)
+    // without sending `End` must keep all 3 uncreated dirs reserved so a second upload (`other.txt`,
+    // needing 2 blocks & 2 inodes) is refused!
+    let env = Env::new("transfer-cwd-tight-writing");
+    let _daemon = env.start_with(&[
+        ("THURM_TRANSFER_BLOCK", Path::new("1")),
+        ("THURM_TRANSFER_FREE_BYTES", Path::new("1073741830")),
+        ("THURM_TRANSFER_FREE_FILES", Path::new("10006")),
+    ]);
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+    let pane = cat_pane(&c, &cwd);
+
+    let t_dir = c
+        .upload_begin_with(
+            pane,
+            "top/a/b/c",
+            0,
+            None,
+            UploadDestination::PaneCwd,
+            UploadEntryKind::Directory,
+            Some(0o755),
+            Some(0),
+        )
+        .unwrap();
+    // Open stream so the daemon transitions the slot from `Reserved` to `Writing`, then hold it
+    // open before sending `End`.
+    let (_r_dir, _w_dir) = stream::open(&env.socket, &t_dir.ticket).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+
+    let err = c
+        .upload_begin_with(
+            pane,
+            "other.txt",
+            1,
+            None,
+            UploadDestination::PaneCwd,
+            UploadEntryKind::File,
+            Some(0o644),
+            Some(0),
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("too few more files") || msg.contains("not enough free space"),
+        "expected tight-budget rejection while multi-level dir stream waits for End, got: {msg}"
+    );
+}
+
+#[test]
+fn cwd_upload_repeated_deep_folder_drops_keep_open_fds_bounded() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-fd-bound");
+    let daemon = env.start();
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+    let pane = cat_pane(&c, &cwd);
+
+    // Build a 12-level-deep folder tree.
+    let src_root = env.dir.join("deep_tree");
+    let mut deepest = src_root.clone();
+    for i in 0..12 {
+        deepest = deepest.join(format!("lvl{i}"));
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+    std::fs::write(deepest.join("leaf.txt"), b"ok").unwrap();
+
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let count_daemon_fds = |pid: u32| -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .ok()
+                .map(|rd| rd.count())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if n <= 0 {
+                None
+            } else {
+                Some((n as usize) / std::mem::size_of::<libc::proc_fdinfo>())
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    };
+
+    // Warm up one drop, record baseline FD count, then perform 12 more deep folder drops.
+    // Without releasing descriptors and dropping CwdDirEntry FDs, 12 * 13 = 156+ FDs would leak
+    // until sweep ages them out.
+    for _ in 0..1 {
+        transfer::upload_with_options(
+            host,
+            pane,
+            &[Upload::Path(src_root.clone())],
+            UploadOptions {
+                destination: UploadDestination::PaneCwd,
+                allow_folders: true,
+            },
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+    }
+    let daemon_pid = daemon.child.id();
+    let baseline = count_daemon_fds(daemon_pid).expect("daemon FD count readable");
+    for _ in 0..12 {
+        transfer::upload_with_options(
+            host,
+            pane,
+            &[Upload::Path(src_root.clone())],
+            UploadOptions {
+                destination: UploadDestination::PaneCwd,
+                allow_folders: true,
+            },
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+    }
+    // Allow final `writer_done` cleanup to settle.
+    eventually(5, "daemon FD count grew with repeated deep folder drops", || {
+        count_daemon_fds(daemon_pid).is_some_and(|after| after <= baseline + 8)
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cwd_upload_linux_refuses_removed_cwd_even_with_decoy_deleted_dir() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-linux-deleted-decoy");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let real_dir = env.dir.join("gone");
+    let decoy_dir = env.dir.join("gone (deleted)");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'READY\\n' && exec cat > /dev/null".into(),
+            ]),
+            cwd: Some(real_dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    eventually(5, "READY did not appear", || {
+        capture(&c, pane).contains("READY")
+    });
+
+    // Remove the shell's working directory while the decoy `<dir> (deleted)` directory exists.
+    std::fs::remove_dir(&real_dir).unwrap();
+
+    let src = env.dir.join("payload.txt");
+    std::fs::write(&src, b"should-not-land").unwrap();
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let err = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(src)],
+        UploadOptions {
+            destination: UploadDestination::PaneCwd,
+            allow_folders: true,
+        },
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("no longer reachable")
+            || err.to_string().contains("cannot upload"),
+        "expected refusal for removed CWD with decoy deleted dir, got: {err}"
+    );
+    assert!(
+        !decoy_dir.join("payload.txt").exists(),
+        "upload must NEVER land in the decoy `(deleted)` directory"
+    );
 }

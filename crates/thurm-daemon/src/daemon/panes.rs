@@ -1493,6 +1493,24 @@ impl Daemon {
         }
     }
 
+    /// Checks whether `client` is still connected and `pane` is alive and accepting input,
+    /// without writing anything to the pane. Used before publishing `PaneCwd` roots so a closed
+    /// pane or departed client fails cleanly inside private staging.
+    pub(crate) fn can_paste_for(&self, client: u64, pane: PaneId) -> Result<(), String> {
+        let gone = || "the app sending the files went away".to_owned();
+        let asker = self.clients.lock().get(&client).cloned().ok_or_else(gone)?;
+        let _exit = asker.exit.lock();
+        if asker.gone.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        self.with_input_pane(client, pane, |_, st| {
+            if !st.info.alive {
+                return Err("This terminal has closed.".to_owned());
+            }
+            Ok(())
+        })?
+    }
+
     /// Pastes `text` into `pane` as [`Request::Paste`] does, for `client`, unless it has gone
     /// since it asked: files it uploaded, once they landed.
     pub(crate) fn paste_for(&self, client: u64, pane: PaneId, text: &str) -> Result<(), String> {

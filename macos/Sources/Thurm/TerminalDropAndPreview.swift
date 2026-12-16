@@ -378,6 +378,12 @@ extension TerminalView {
         return nil
     }
 
+    /// Informative warning shown before pasting Finder selections containing folders directly into
+    /// the pane's working directory instead of Private Drops.
+    static func cwdPasteConfirmationInformativeText(host: String) -> String {
+        "All selected items, including regular files, are uploaded directly into the pane's working directory rather than Private Drops. Their source permissions apply, so other users with access to that directory on \(host) may be able to read them."
+    }
+
     /// Confirms pasting Finder folders directly into the pane's working directory, explaining that
     /// CWD uploads inherit directory/source permissions rather than private Drops isolation.
     private func confirmCwdPasteAllowed(_ urls: [URL]) -> Bool {
@@ -388,7 +394,7 @@ extension TerminalView {
         alert.messageText = urls.count == 1
             ? "Upload folder to \(pane.host)'s working directory?"
             : "Upload \(urls.count) items to \(pane.host)'s working directory?"
-        alert.informativeText = "Folders are uploaded directly into the pane's working directory with their source permissions rather than Private Drops. Anyone who can access that directory on \(pane.host) may be able to read them."
+        alert.informativeText = Self.cwdPasteConfirmationInformativeText(host: pane.host)
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Upload to Working Directory")
         alert.addButton(withTitle: "Cancel")
