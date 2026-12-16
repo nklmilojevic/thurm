@@ -1466,4 +1466,57 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertEqual(tvCopyItem.action, #selector(TerminalView.copySessionLink(_:)))
         XCTAssertTrue(tv.validateMenuItem(tvCopyItem))
     }
+
+    func testDelayedUncachedLinkVerificationDoesNotOverrideNewerCachedOpenOnSameEpoch() throws {
+        let ws = Workspace(id: 9045, name: "NavOrder", host: localHost)
+        manager.workspaces = [ws]
+        let paneA = PaneKey.local(101)
+        let paneB = PaneKey.local(102)
+        let uidA = "11111111111111111111111111111111"
+        let uidB = "22222222222222222222222222222222"
+        // paneA has no cached PaneInfo yet; paneB has a cached UID on the same local epoch.
+        manager.panes[paneB] = makePaneInfo(paneB, uid: uidB, title: "Pane B")
+        let tabA = TabItem(root: .leaf(paneA), focused: paneA, zoomed: nil)
+        let tabB = TabItem(root: .leaf(paneB), focused: paneB, zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [tabA, tabB], selectedIndex: 0)
+
+        var pendingFetchCompletion: (@MainActor (PaneInfo?) -> Void)?
+        manager.sessionLinkTransport = SessionLinkTransport(
+            isConnected: { $0 == localHost },
+            isConnecting: { _ in false },
+            hasPendingRetry: { _ in false },
+            supportsPaneUID: { _ in true },
+            connectionEpoch: { _ in 7 },
+            remoteStatus: { _ in nil },
+            fetchPaneInfoAsync: { requestedPane, completion in
+                XCTAssertEqual(requestedPane, paneA)
+                pendingFetchCompletion = completion
+            }
+        )
+
+        var firstResolved: ExternalRoute.SessionLinkResolution?
+        let immediateFirst = manager.openSessionLinkWhenReady(
+            SessionLinkTarget(paneA, uid: uidA),
+            onResolved: { firstResolved = $0 }
+        )
+        XCTAssertNil(immediateFirst)
+        let deliverFirstReply = try XCTUnwrap(pendingFetchCompletion)
+
+        // User opens a second link whose UID is already cached on the same epoch: focuses paneB immediately.
+        var secondResolved: ExternalRoute.SessionLinkResolution?
+        let immediateSecond = manager.openSessionLinkWhenReady(
+            SessionLinkTarget(paneB, uid: uidB),
+            onResolved: { secondResolved = $0 }
+        )
+        XCTAssertEqual(immediateSecond, .focus(paneB))
+        XCTAssertEqual(secondResolved, .focus(paneB))
+        XCTAssertEqual(controller.selectedTabIndex, 1)
+        XCTAssertEqual(controller.selectedTab.focusedPane, paneB)
+
+        // Delayed reply for the superseded first link arrives: must neither switch focus nor emit feedback.
+        deliverFirstReply(makePaneInfo(paneA, uid: uidA, title: "Pane A"))
+        XCTAssertNil(firstResolved)
+        XCTAssertEqual(controller.selectedTabIndex, 1)
+        XCTAssertEqual(controller.selectedTab.focusedPane, paneB)
+    }
 }

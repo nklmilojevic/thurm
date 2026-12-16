@@ -169,6 +169,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var isHostConnectedForTesting: (@MainActor (HostId) -> Bool)?
     var sessionLinkTransport = SessionLinkTransport.live
     var sessionLinkCopyToken: UInt64 = 0
+    var sessionLinkOpenToken: UInt64 = 0
     var startupPendingRemoteHosts: Set<HostId> = []
     var reconcilingRemoteEpochs: [HostId: Int] = [:]
     var pendingRemoteSessionLinks: [HostId: [PendingRemoteSessionLink]] = [:]

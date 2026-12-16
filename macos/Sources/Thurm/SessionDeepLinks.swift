@@ -186,6 +186,8 @@ extension SessionManager {
         alertPresenter: (@MainActor (NSAlert) -> Void)? = nil,
         onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)? = nil
     ) -> ExternalRoute.SessionLinkResolution? {
+        sessionLinkOpenToken &+= 1
+        let openToken = sessionLinkOpenToken
         let pane = target.pane
         if pane.isRemote,
            let expectedUID = target.uid,
@@ -212,6 +214,9 @@ extension SessionManager {
             sessionLinkTransport.fetchPaneInfoAsync(pane) { [weak self, weak toastTarget] info in
                 guard let self else {
                     onResolved?(.notFound(message: "Session not found"))
+                    return
+                }
+                guard self.sessionLinkOpenToken == openToken else {
                     return
                 }
                 let verifiedLiveUID: String?
