@@ -230,6 +230,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     weak var previewPanel: QLPreviewPanel?
     /// Whether this pane's host takes files (tests set it).
     var transfersFiles: Bool?
+    /// Whether this pane's host accepts direct-to-CWD / folder uploads (`transfer-cwd`; tests set it).
+    var transfersCwd: Bool?
+    /// Optional confirmation hook when pasting Finder folders directly into the pane's working directory (tests set it).
+    var confirmCwdPaste: (([URL], HostId) -> Bool)?
+    /// Optional alert presenter hook for partial-publication upload errors (tests set it).
+    var partialPublishPresenter: (@MainActor (NSAlert, NSWindow?) -> Void)?
     /// Where remote previews are fetched and kept (tests use their own).
     /// Taken on first use: a pane that never previews a remote file never opens the cache.
     lazy var previewCache = RemoteFileCache.shared
@@ -283,11 +289,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var transferToast: (box: NSView, label: NSTextField, progressBar: CALayer)?
     var transferRevealDelay: TimeInterval = 0.3
     nonisolated(unsafe) var transferRevealWork: DispatchWorkItem?
+    /// Active upload store synced with this pane's header indicator and popover.
+    var uploadStore: PaneUploadStore = .shared
     /// Batches waiting for the one being sent: each goes when the one before it ends, so their
     /// paths are typed in the order they were dropped.
     /// `owned`: temporary files made here for the batch (pasted images, exported photos), deleted when the batch ends.
-    var uploadQueue: [(files: [(path: String, name: String?)], totalBytes: UInt64, item: PaneTransfer,
-                       owned: [URL])] = [] {
+    var uploadQueue: [(id: UUID, files: [(path: String, name: String?)], totalBytes: UInt64,
+                       hasFolders: Bool, destination: UploadDestination, allowFolders: Bool,
+                       item: PaneTransfer, owned: [URL])] = [] {
         didSet { syncTeardownTransfers() }
     }
     var uploading = false

@@ -89,6 +89,7 @@ mod launcher;
 mod layouts;
 mod monitor;
 mod panes;
+pub(crate) use panes::{CommitAction, CommitAndPasteOutcome};
 mod persistence;
 mod plugins;
 mod share;

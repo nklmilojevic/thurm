@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
+use thurm_proto::UploadDestination;
 use thurm_remote::transfer::{
-    self, Cancel, Downloaded, Progress, TransferError, TransferErrorKind, Upload,
+    self, Cancel, Downloaded, Progress, TransferError, TransferErrorKind, Upload, UploadOptions,
 };
 
 use crate::{Ctx, client_ref, opt_str, thurm_client};
@@ -26,17 +28,29 @@ fn report(cb: thurm_transfer_cb, ctx: Ctx, value: serde_json::Value) {
     }
 }
 
-/// Reports progress once per MiB and at the end, so a large file does not flood the
-/// app with callbacks.
+/// Reports progress on the first update, whenever `total` changes, on completion, and at most
+/// once every 50 ms for ordinary intermediate updates so fast transfers never flood the UI thread.
 fn progress(cb: thurm_transfer_cb, ctx: Ctx) -> impl FnMut(Progress) {
-    let mut last = None;
+    progress_with(move |p| {
+        report(cb, ctx, json!({ "done": p.done, "total": p.total }));
+    })
+}
+
+fn progress_with(mut emit: impl FnMut(Progress)) -> impl FnMut(Progress) {
+    let mut last_emit: Option<Instant> = None;
+    let mut last_total: Option<u64> = None;
     move |p: Progress| {
-        let step = p.done / (1 << 20);
-        if last == Some(step) && p.done != p.total {
+        let now = Instant::now();
+        let first_or_boundary =
+            last_emit.is_none() || p.done == p.total || last_total != Some(p.total);
+        if !first_or_boundary
+            && last_emit.is_some_and(|t| now.duration_since(t) < Duration::from_millis(50))
+        {
             return;
         }
-        last = Some(step);
-        report(cb, ctx, json!({ "done": p.done, "total": p.total }));
+        last_emit = Some(now);
+        last_total = Some(p.total);
+        emit(p);
     }
 }
 
@@ -47,6 +61,7 @@ fn finished(error: Option<&TransferError>) -> serde_json::Value {
         "unsupported": matches!(error, Some(TransferError::Unsupported)),
         "folder": matches!(error, Some(TransferError::Folder(_))),
         "not_found": matches!(error, Some(TransferError::NotFound(_))),
+        "partial_publish": error.is_some_and(TransferError::has_partial_publish_detail),
         "error": error.map(|e| e.to_string()),
         "error_kind": error.and_then(TransferError::kind).map(TransferErrorKind::as_str),
     })
@@ -103,6 +118,23 @@ struct FileSpec {
     name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadOptionsPayload {
+    files: Vec<FileSpec>,
+    #[serde(default)]
+    destination: UploadDestination,
+    #[serde(default)]
+    allow_folders: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UploadPayload {
+    Files(Vec<FileSpec>),
+    WithOptions(UploadOptionsPayload),
+}
+
 /// The connection and its stream opener, for a thread to use after the call returns.
 fn host_of(
     c: &thurm_client,
@@ -120,10 +152,11 @@ fn host_of(
     Ok((c.client.clone(), opener))
 }
 
-/// Sends files to `pane`'s host as one batch: `files_json` is an array of `{"path": ...}`,
-/// with `"name"` to send one under another name. Returns the transfer's id (for
-/// `thurm_upload_cancel`), or 0 when it could not start; either way `cb` hears the end: on the
-/// transfer's thread, or for a 0, on the calling thread before this returns.
+/// Sends files (and optionally folders) to `pane`'s host as one batch: `files_json` is either a
+/// legacy array of `{"path": ...}` (with optional `"name"`) or an object
+/// `{"destination": "pane_cwd"|"drops", "allow_folders": bool, "files": [...]}`. Returns the
+/// transfer's id (for `thurm_upload_cancel`), or 0 when it could not start; either way `cb` hears
+/// the end: on the transfer's thread, or for a 0, on the calling thread before this returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_upload(
     client: *mut thurm_client,
@@ -140,10 +173,24 @@ pub unsafe extern "C" fn thurm_upload(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return fail("not connected".into());
     };
-    let specs: Vec<FileSpec> = match unsafe { opt_str(files_json) }.map(serde_json::from_str) {
-        Some(Ok(specs)) => specs,
+    let payload: UploadPayload = match unsafe { opt_str(files_json) }.map(serde_json::from_str) {
+        Some(Ok(payload)) => payload,
         Some(Err(e)) => return fail(format!("bad file list: {e}")),
         None => return fail("no file list".into()),
+    };
+    let (specs, options) = match payload {
+        UploadPayload::Files(specs) => (specs, UploadOptions::default()),
+        UploadPayload::WithOptions(UploadOptionsPayload {
+            files,
+            destination,
+            allow_folders,
+        }) => (
+            files,
+            UploadOptions {
+                destination,
+                allow_folders,
+            },
+        ),
     };
     let files: Vec<Upload> = specs
         .into_iter()
@@ -157,8 +204,15 @@ pub unsafe extern "C" fn thurm_upload(
         Err(e) => return fail(e),
     };
     start(cb, ctx, move |cancel| {
-        let sent =
-            transfer::upload_on(&client, opener.as_ref(), pane, &files, cancel, progress(cb, ctx));
+        let sent = transfer::upload_on_with_options(
+            &client,
+            opener.as_ref(),
+            pane,
+            &files,
+            options,
+            cancel,
+            progress(cb, ctx),
+        );
         finished(sent.as_ref().err())
     })
 }
@@ -333,10 +387,25 @@ mod tests {
         for (err, expected) in cases {
             let v = finished(Some(&err));
             assert_eq!(v["error_kind"], json!(expected));
+            assert_eq!(v["partial_publish"], json!(false));
         }
+
+        let partial = finished(Some(&TransferError::Remote(
+            "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+                .into(),
+        )));
+        assert_eq!(partial["error_kind"], json!("terminal_closed"));
+        assert_eq!(partial["partial_publish"], json!(true));
+        assert_eq!(
+            partial["error"],
+            json!(
+                "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+            )
+        );
 
         let generic = finished(Some(&TransferError::Remote("permission denied".into())));
         assert_eq!(generic["error_kind"], serde_json::Value::Null);
+        assert_eq!(generic["partial_publish"], json!(false));
     }
 
     #[test]
@@ -437,5 +506,77 @@ mod tests {
 
         unsafe { crate::thurm_disconnect(client) };
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn upload_payload_rejects_unknown_option_keys_and_preserves_legacy_array() {
+        // Legacy array still parses.
+        let legacy: UploadPayload =
+            serde_json::from_str(r#"[{"path":"/tmp/a.txt"}]"#).expect("legacy array must parse");
+        assert!(matches!(legacy, UploadPayload::Files(v) if v.len() == 1));
+
+        // Valid options object with defaults omitted parses with Drops / allow_folders=false.
+        let defaults: UploadPayload = serde_json::from_str(r#"{"files":[{"path":"/tmp/a.txt"}]}"#)
+            .expect("options object with defaults must parse");
+        assert!(matches!(
+            defaults,
+            UploadPayload::WithOptions(UploadOptionsPayload {
+                destination: UploadDestination::Drops,
+                allow_folders: false,
+                ..
+            })
+        ));
+
+        // Misspelled `destination` key MUST be rejected instead of silently defaulting to Drops.
+        let err = serde_json::from_str::<UploadPayload>(
+            r#"{"destinaton":"pane_cwd","allow_folders":true,"files":[{"path":"/tmp/a.txt"}]}"#,
+        )
+        .err()
+        .expect("unknown option key must fail deserialization");
+        let _ = err;
+    }
+
+    #[test]
+    fn progress_throttles_fast_intermediate_updates_and_emits_boundaries() {
+        let emitted = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        let mut cb = progress_with(|p| emitted.borrow_mut().push((p.done, p.total)));
+
+        // First update emits immediately.
+        cb(Progress {
+            done: 0,
+            total: 10 * 1024 * 1024,
+        });
+        // Rapid multi-MiB intermediate updates within <50ms must be suppressed.
+        for mb in 1..=9 {
+            cb(Progress {
+                done: mb * 1024 * 1024,
+                total: 10 * 1024 * 1024,
+            });
+        }
+        assert_eq!(*emitted.borrow(), vec![(0, 10 * 1024 * 1024)]);
+
+        // Total change emits immediately.
+        cb(Progress {
+            done: 9 * 1024 * 1024,
+            total: 12 * 1024 * 1024,
+        });
+        assert_eq!(
+            *emitted.borrow(),
+            vec![(0, 10 * 1024 * 1024), (9 * 1024 * 1024, 12 * 1024 * 1024)]
+        );
+
+        // Completion emits immediately even within <50ms.
+        cb(Progress {
+            done: 12 * 1024 * 1024,
+            total: 12 * 1024 * 1024,
+        });
+        assert_eq!(
+            *emitted.borrow(),
+            vec![
+                (0, 10 * 1024 * 1024),
+                (9 * 1024 * 1024, 12 * 1024 * 1024),
+                (12 * 1024 * 1024, 12 * 1024 * 1024),
+            ]
+        );
     }
 }

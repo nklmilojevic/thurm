@@ -753,37 +753,71 @@ Launch presets in a remote workspace (⌘⇧P, ⌘⇧A) are the host's.
 
 ## Files
 
-To send files to the host, drop them on a remote pane, or copy them in Finder
-and pick **Send Copied Files to devbox…** in the pane's context menu. A pasted
-screenshot or an image dragged out of a browser is sent as `image-….png`. A
-toast shows the progress, with **Cancel**. Files you drop while others are still
-on their way wait for them, so the daemon types the paths in the order you
-dropped the files. Once every file has arrived, the host's daemon types their
-paths into the pane, quoted and separated by spaces, as a paste. An agent at its
-prompt gets them as one paste. If a file fails, or you cancel before every file
-has arrived, the daemon types nothing and keeps nothing. Thurm sends dropped and
-copied files after you confirm them in a dialog that names them. A pasted
-screenshot or a dragged image is not a file on this Mac, so Thurm sends it
-without asking. When the clipboard has text, pasting pastes the text, even when
-the app that copied it also put a file on the clipboard. Finder's copies carry
-the file names as text, so pasting them pastes the names. Thurm refuses folders.
-Drop the files in them instead.
+To send files or folders to a remote host, drop them on a remote pane, pick
+**Insert Files…**, or copy them in Finder and pick **Send Copied Files to
+devbox…** in the pane's context menu. To keep copied regular files isolated in
+the daemon's private Drops directory instead (for example when the shell's
+working directory is read-only or shared with other users), pick **Send Copied
+Files to Private Drops on devbox…**.
 
-The host keeps uploads, readable only by you, in Thurm's state directory, under
-`drops/<pane>/<batch>/<name>`. The state directory is `$XDG_STATE_HOME/thurm`,
-usually `~/.local/state/thurm`, and `~/Library/Application Support/Thurm` on a
-Mac. A file's name is its last path component with control characters removed,
-at most 255 bytes. When two names in a batch are the same, Thurm numbers them
-(`name-2.txt`). Limits:
+Pasting regular files copied in Finder keeps them in private Drops so pasting
+into a shared directory never silently widens file permissions; pasting a Finder
+folder asks to confirm uploading directly into the pane's working directory. A
+pasted screenshot or an image dragged out of a browser is sent as `image-….png`
+to private Drops. When the clipboard has text, pasting pastes the text, even
+when the app that copied it also put a file on the clipboard.
+
+While uploads are in progress, a badge in the pane header shows live progress
+and opens a popover listing active and waiting transfers with individual
+**Cancel** buttons; a toast also shows progress with **Cancel**. Items you drop
+while others are still on their way wait in order, so the daemon types paths in
+the order you dropped them. Once every entry in a batch has arrived, the
+daemon pastes their top-level paths into the pane, quoted and separated by
+spaces. If an entry fails before publication, or you cancel before the daemon
+starts committing the batch, the daemon types nothing and removes its private
+staging directory without deleting or overwriting existing files. Commit can
+begin before any top-level entry is visible in the destination directory; once
+commit has started, **Cancel** no longer stops publication or paste and does not
+undo the commit. For direct-to-CWD uploads, once top-level entries have been
+published into the working directory, a subsequent verification or paste failure
+(for example if the pane closes mid-commit) leaves those already-published
+entries in place rather than deleting by name in the working directory and shows
+the details returned by the host in a persistent warning alert (with a **Copy
+Details** button). Very long lists may abbreviate omitted names as `and N more`,
+so inspect the destination directory before retrying.
+
+Where uploads land depends on the destination and the remote daemon version:
+
+- **Pane working directory (direct uploads, `transfer-cwd`).** Dropped files
+  and recursive folders (including empty folders, excluding symlinks and special
+  files), **Insert Files…**, and **Send Copied Files to devbox…** assemble in a
+  private `0700` staging directory inside the pane's active shell working
+  directory and publish atomically without overwriting existing entries
+  (colliding names get ` (2)`, ` (3)`…). Source file and directory permissions
+  are preserved, and completed direct uploads stay in the working directory
+  permanently — Drops retention does not prune them.
+- **Private Drops (`transfer`).** Pasted Finder regular files, pasted
+  screenshots, dragged browser images, **Send Copied Files to Private Drops on
+  devbox…**, and regular-file uploads to older daemons that advertise `transfer`
+  without `transfer-cwd` land in Thurm's state directory under
+  `drops/<pane>/<batch>/<name>`, readable only by you (`0700`). Against an older
+  daemon without `transfer-cwd`, folders are refused until `thurmd` is updated.
+  The state directory is `$XDG_STATE_HOME/thurm`, usually
+  `~/.local/state/thurm`, and `~/Library/Application Support/Thurm` on a Mac.
+  Control and invisible format characters are stripped from legacy drop names
+  (at most 255 bytes), and colliding names in a batch are numbered
+  (`name-2.txt`).
+
+Limits:
 
 | | |
 |---|---|
 | One file | 4 GiB |
-| Files in one drop | 256 |
+| Entries in one drop (files and folders) | 256 (up to 32 levels deep, 4 GiB total per CWD batch) |
 | Files on their way to one pane | 64 |
-| Drops not complete yet | 8 per app, 32 in all, and 512 files in them, sent or not |
-| Space left free on the host's disk | 1 GiB, and room for 10 000 more files. The oldest finished drops are deleted to make room, and an upload that still does not fit is refused |
-| Kept | 24 hours after a drop completes, or after its last write if it never completes. 8 GiB and 1024 drops in all, including drops still on their way. Every file and folder counts as at least 4 KiB, an empty one too. The oldest finished drops are deleted first, and a file that still does not fit is refused |
+| Uploads not complete yet | 8 per app, 32 in all, and 512 entries in them, sent or not |
+| Space left free on the host's disk | 1 GiB, and room for 10 000 more files. For Private Drops, the oldest finished drops are deleted to make room; CWD uploads never prune working-directory files and refuse admission when reserves cannot be kept |
+| Private Drops retention | 24 hours after a drop completes, or after its last write if it never completes. 8 GiB and 1024 drops in all, including drops still on their way. Every file and folder counts as at least 4 KiB, an empty one too. Direct-to-CWD uploads are not pruned |
 
 To preview a host's file on this Mac, ⌘⌥-click a path in a remote pane, or
 right-click it and pick **Quick Look**. A toast shows the file coming, with
@@ -1016,8 +1050,11 @@ host cannot reach the Mac's disk, clipboard, or credentials unless you act:
   reach those sites too. Every port forward behaves this way. For a host you
   would not give those cookies to, keep `forward_links = false`. Its links then
   open on the Mac unchanged.
-- **Files.** Only files you paste, drop, or send with **Send Copied Files** go
-  to the host, and only the files you preview or download come back. Thurm
+- **Files.** Only files and folders you drop, pick with **Insert Files…**,
+  paste, or send with **Send Copied Files** go to the host, and only the files
+  you preview or download come back. Direct-to-CWD uploads stage privately in
+  the pane's working directory and publish atomically without overwriting
+  existing entries; pasted regular files and images stay in Private Drops. Thurm
   writes a download into a private folder of its own inside `~/Downloads`, then
   moves it in under a free name, such as `report 2.pdf` beside an existing
   `report.pdf`. The move is a rename that never replaces a file. Thurm never

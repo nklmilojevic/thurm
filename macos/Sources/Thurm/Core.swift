@@ -326,6 +326,12 @@ enum BoundedProcess {
 
 // C callbacks. They run on a Rust background thread; they must not capture context.
 
+/// Where an upload batch writes its files on the daemon's host.
+enum UploadDestination: String, Sendable, Equatable {
+    case drops
+    case paneCwd = "pane_cwd"
+}
+
 /// How far a transfer got.
 struct TransferProgress: Equatable, Sendable {
     var done: UInt64
@@ -345,6 +351,8 @@ struct TransferOutcome: Sendable {
 
     var error: String?
     var errorKind: ErrorKind?
+    /// Entries were already published in the working directory before a mid-commit failure.
+    var partialPublish = false
     var cancelled = false
     /// The host's daemon cannot take or send files.
     var unsupported = false
@@ -361,14 +369,16 @@ struct TransferOutcome: Sendable {
     /// Where a download into a folder was saved.
     var savedTo: String?
 
-    init(error: String? = nil, errorKind: ErrorKind? = nil) {
+    init(error: String? = nil, errorKind: ErrorKind? = nil, partialPublish: Bool = false) {
         self.error = error
         self.errorKind = errorKind
+        self.partialPublish = partialPublish
     }
 
     init(json: [String: Any]) {
         error = json["error"] as? String
         errorKind = (json["error_kind"] as? String).flatMap(ErrorKind.init(rawValue:))
+        partialPublish = json["partial_publish"] as? Bool ?? false
         cancelled = json["cancelled"] as? Bool ?? false
         unsupported = json["unsupported"] as? Bool ?? false
         folder = json["folder"] as? Bool ?? false
@@ -1632,6 +1642,9 @@ final class Core {
     /// Whether `host`'s daemon takes and sends files on streams.
     func canTransfer(_ host: HostId) -> Bool { hasCapability(host, "transfer") }
 
+    /// Whether `host`'s daemon accepts direct-to-CWD and recursive folder uploads.
+    func canTransferCwd(_ host: HostId) -> Bool { hasCapability(host, "transfer-cwd") }
+
     // MARK: Undo Close
 
     func supportsUndoClose(host: HostId = localHost) -> Bool {
@@ -2028,6 +2041,8 @@ final class Core {
     /// `cancelTransfer`, or nil when nothing started (`onFinish` has the reason).
     @discardableResult
     func upload(_ pane: PaneKey, files: [(path: String, name: String?)],
+                destination: UploadDestination = .drops,
+                allowFolders: Bool = false,
                 onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
                 onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> UInt64? {
         guard let c = clients[pane.host] else {
@@ -2039,8 +2054,15 @@ final class Core {
             if let name = f.name { entry["name"] = name }
             return entry
         }
+        let payload: Any = (destination == .drops && !allowFolders)
+            ? list
+            : [
+                "destination": destination.rawValue,
+                "allow_folders": allowFolders,
+                "files": list,
+            ] as [String: Any]
         let box = Unmanaged.passRetained(TransferBox(onProgress, onFinish)).toOpaque()
-        let id = JSON.encode(list).withCString { thurm_upload(c, pane.id, $0, coreTransferCallback, box) }
+        let id = JSON.encode(payload).withCString { thurm_upload(c, pane.id, $0, coreTransferCallback, box) }
         return id == 0 ? nil : id
     }
 
@@ -2128,11 +2150,13 @@ final class Core {
 
     /// Starts an upload of one batch (`upload`), returning what cancels it; tests stand in for it.
     typealias UploadStarter = @MainActor (_ pane: PaneKey, _ files: [(path: String, name: String?)],
+                                          _ destination: UploadDestination, _ allowFolders: Bool,
                                           _ onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
                                           _ onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> (() -> Void)?
 
-    static let startUpload: UploadStarter = { pane, files, onProgress, onFinish in
-        cancelling(Core.shared.upload(pane, files: files, onProgress: onProgress, onFinish: onFinish))
+    static let startUpload: UploadStarter = { pane, files, destination, allowFolders, onProgress, onFinish in
+        cancelling(Core.shared.upload(pane, files: files, destination: destination, allowFolders: allowFolders,
+                                      onProgress: onProgress, onFinish: onFinish))
     }
 
     /// Answers `host`'s clipboard query `id` with `data`, or refuses it (nil).

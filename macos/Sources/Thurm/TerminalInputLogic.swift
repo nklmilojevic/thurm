@@ -288,9 +288,9 @@ enum TerminalRenderPolicy {
 enum TerminalUploadPlan: Equatable {
     /// Nothing: text, a link, or nothing usable.
     case none
-    /// Regular files on this Mac.
+    /// Regular files and folders on this Mac.
     case files([URL])
-    /// A non-regular file (directory, symlink, FIFO, socket, device) is among the files.
+    /// An unsupported item (symlink, FIFO, socket, device) is among the selected items.
     case invalidFile(String)
     /// Image data (a screenshot, an image dragged out of a browser).
     case image
@@ -441,12 +441,12 @@ enum TerminalTextInputLogic {
     }
 
     static func uploadPlan(fileURLs: [URL], hasImage: Bool, stringValue: String?, pasting: Bool,
-                           isRegularFile: (URL) -> Bool) -> TerminalUploadPlan {
+                           isUploadableItem: (URL) -> Bool) -> TerminalUploadPlan {
         if !fileURLs.isEmpty {
             if pasting, let text = stringValue, !isFinderFilenameText(text, fileURLs: fileURLs) {
                 return .none
             }
-            for url in fileURLs where !isRegularFile(url) {
+            for url in fileURLs where !isUploadableItem(url) {
                 let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
                 return .invalidFile(name)
             }
@@ -458,9 +458,19 @@ enum TerminalTextInputLogic {
         return .none
     }
 
-    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
-        let base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil,
+                                 hasFolders: Bool = false) -> String {
+        let base: String
+        if hasFolders && totalBytes == 0 {
+            base = fileCount <= 1 ? "Uploading folder" : "Uploading \(fileCount) items"
+        } else {
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
+            if hasFolders {
+                base = fileCount <= 1 ? "Uploading folder, \(size)" : "Uploading \(fileCount) items, \(size)"
+            } else {
+                base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+            }
+        }
         if let fraction {
             let pct = Int((min(1, max(0, fraction)) * 100).rounded())
             if pct > 0 {
@@ -468,5 +478,12 @@ enum TerminalTextInputLogic {
             }
         }
         return base
+    }
+
+    static func uploadItemTitle(urls: [URL]) -> String {
+        guard let first = urls.first else { return "Upload" }
+        let name = first.lastPathComponent.isEmpty ? first.path : first.lastPathComponent
+        if urls.count == 1 { return name }
+        return "\(name) and \(urls.count - 1) more"
     }
 }

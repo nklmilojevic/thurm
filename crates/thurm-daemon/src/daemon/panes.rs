@@ -1493,6 +1493,60 @@ impl Daemon {
         }
     }
 
+    /// Serializes final client liveness + pane availability check, upload commit/publication, and
+    /// PTY paste under a single `client.exit` guard so `remove_client` cannot race between
+    /// preflight, commit gate, and paste.
+    pub(crate) fn commit_and_paste_for<T>(
+        &self,
+        client: u64,
+        pane: PaneId,
+        commit: impl FnOnce() -> CommitAction<T>,
+    ) -> CommitAndPasteOutcome<T> {
+        let gone = || "the app sending the files went away".to_owned();
+        let Some(asker) = self.clients.lock().get(&client).cloned() else {
+            return CommitAndPasteOutcome::PreflightFailed(gone());
+        };
+        let _exit = asker.exit.lock();
+        if asker.gone.load(Ordering::SeqCst) {
+            return CommitAndPasteOutcome::PreflightFailed(gone());
+        }
+        let preflight = self.with_input_pane(client, pane, |_, st| {
+            if !st.info.alive {
+                return Err("This terminal has closed.".to_owned());
+            }
+            Ok(())
+        });
+        match preflight {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => return CommitAndPasteOutcome::PreflightFailed(e),
+        }
+        match commit() {
+            CommitAction::Aborted => CommitAndPasteOutcome::AbortedBeforeCommit,
+            CommitAction::Failed { error, published } => {
+                CommitAndPasteOutcome::FailedAfterCommit { error, published }
+            }
+            CommitAction::Paste {
+                value,
+                published,
+                text,
+            } => {
+                let pasted = self.with_awake_input_pane(client, pane, |p, st| {
+                    if !st.info.alive {
+                        return Err("This terminal has closed.".to_owned());
+                    }
+                    self.paste_text(&asker, pane, p, st, &text);
+                    Ok(())
+                });
+                match pasted {
+                    Ok(Ok(())) => CommitAndPasteOutcome::Pasted(value),
+                    Ok(Err(error)) | Err(error) => {
+                        CommitAndPasteOutcome::FailedAfterCommit { error, published }
+                    }
+                }
+            }
+        }
+    }
+
     /// Pastes `text` into `pane` as [`Request::Paste`] does, for `client`, unless it has gone
     /// since it asked: files it uploaded, once they landed.
     pub(crate) fn paste_for(&self, client: u64, pane: PaneId, text: &str) -> Result<(), String> {
@@ -1551,6 +1605,39 @@ impl Daemon {
             p.write_user_input(st.term.paste(text));
         }
     }
+}
+
+/// Decision returned by the commit callback passed to [`Daemon::commit_and_paste_for`].
+pub(crate) enum CommitAction<T> {
+    /// Batch was aborted before publication (for example, cancelled at the commit gate).
+    Aborted,
+    /// Roots were published and quoted; paste `text` into the pane and return `value`.
+    Paste {
+        value: T,
+        published: Vec<String>,
+        text: String,
+    },
+    /// Publication or quoting failed after entering commit.
+    Failed {
+        error: String,
+        published: Vec<String>,
+    },
+}
+
+/// Outcome of [`Daemon::commit_and_paste_for`].
+pub(crate) enum CommitAndPasteOutcome<T> {
+    /// Preflight failed before the commit callback ran (sender departed, pane closed, or input
+    /// held by another attached client). Nothing was published.
+    PreflightFailed(String),
+    /// The commit callback aborted cleanly before publication.
+    AbortedBeforeCommit,
+    /// The commit callback published roots and the daemon pasted the resulting paths.
+    Pasted(T),
+    /// Publication, quoting, or final paste failed after entering commit.
+    FailedAfterCommit {
+        error: String,
+        published: Vec<String>,
+    },
 }
 
 /// Keeps the unterminated end of the output parsed so far in `carry`, given the next `slice`.

@@ -502,6 +502,7 @@ impl Daemon {
             | Request::Ports { .. }
             // An upload's admission may walk and prune the kept drops.
             | Request::UploadBegin { .. }
+            | Request::UploadBeginCwd { .. }
             | Request::DownloadBegin { .. }
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }
@@ -2531,6 +2532,28 @@ impl Daemon {
                 size,
                 batch,
             } => {
+                let _exit = client.exit.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("the app sending the files went away".into());
+                }
+                if !self.with_input_pane(client.id, pane, |_, st| st.info.alive)? {
+                    return Err("This terminal has closed.".into());
+                }
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .upload_begin(self, client.id, principal, pane, &name, size, batch)
+                    .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
+            }
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
                 // Admitted while the client is still here, or not at all: its leaving waits for
                 // this, then ends what was admitted. (The request runs off its connection, which
                 // may have closed while it waited to.)
@@ -2542,12 +2565,43 @@ impl Daemon {
                 // open) takes no files,
                 // nor one whose input another client's attached terminal holds: refused now, not
                 // when the files have come and their paths cannot be typed.
-                if !self.with_input_pane(client.id, pane, |_, st| st.info.alive)? {
+                let (alive, reported_cwd, pid, raw_pgrp) =
+                    self.with_input_pane(client.id, pane, |_, st| {
+                        (
+                            st.info.alive,
+                            st.info.cwd.clone(),
+                            st.info.pid,
+                            st.pty.terminal_pgrp(),
+                        )
+                    })?;
+                if !alive {
                     return Err("This terminal has closed.".into());
                 }
+                let resolved_cwd = if destination == thurm_proto::UploadDestination::PaneCwd {
+                    let lookup = match procinfo::cwd_pid(pid, raw_pgrp) {
+                        Some(target_pid) => procinfo::live_cwd(target_pid),
+                        None => procinfo::LiveCwdLookup::Unavailable,
+                    };
+                    resolve_pane_cwd_for_upload(lookup, reported_cwd)?
+                } else {
+                    None
+                };
                 let principal = client.principal.lock().clone().unwrap_or_default();
                 self.transfers
-                    .upload_begin(self, client.id, principal, pane, &name, size, batch)
+                    .upload_begin_with(
+                        self,
+                        client.id,
+                        principal,
+                        pane,
+                        &name,
+                        size,
+                        batch,
+                        destination,
+                        entry_kind,
+                        mode,
+                        root_index,
+                        resolved_cwd.as_ref(),
+                    )
                     .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
             }
             Request::DownloadBegin {
@@ -3214,6 +3268,70 @@ impl Daemon {
     }
 }
 
+fn resolve_pane_cwd_for_upload(
+    lookup: procinfo::LiveCwdLookup,
+    reported_cwd: Option<String>,
+) -> Result<Option<crate::transfer::ResolvedCwd>, String> {
+    match lookup {
+        procinfo::LiveCwdLookup::Resolved(live) => {
+            let live_path = live.path.into_os_string().into_string().map_err(|_| {
+                "the pane's working directory path is not valid UTF-8 and cannot be used for uploads"
+                    .to_owned()
+            })?;
+            match (live.identity, reported_cwd) {
+                (Some((guard_fd, live_dev, live_ino)), Some(reported)) => {
+                    let same = std::fs::metadata(&reported).is_ok_and(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.is_dir() && (m.dev(), m.ino()) == (live_dev, live_ino)
+                    });
+                    Ok(Some(crate::transfer::ResolvedCwd {
+                        path: if same { reported } else { live_path },
+                        expected_id: Some((live_dev, live_ino)),
+                        _guard_fd: Some(guard_fd),
+                    }))
+                }
+                (Some((guard_fd, live_dev, live_ino)), None) => {
+                    Ok(Some(crate::transfer::ResolvedCwd {
+                        path: live_path,
+                        expected_id: Some((live_dev, live_ino)),
+                        _guard_fd: Some(guard_fd),
+                    }))
+                }
+                (None, Some(reported)) => {
+                    let same = match (std::fs::metadata(&live_path), std::fs::metadata(&reported)) {
+                        (Ok(a), Ok(b)) => {
+                            use std::os::unix::fs::MetadataExt;
+                            (a.dev(), a.ino()) == (b.dev(), b.ino())
+                        }
+                        _ => false,
+                    };
+                    Ok(Some(crate::transfer::ResolvedCwd {
+                        path: if same { reported } else { live_path },
+                        expected_id: None,
+                        _guard_fd: None,
+                    }))
+                }
+                (None, None) => Ok(Some(crate::transfer::ResolvedCwd {
+                    path: live_path,
+                    expected_id: None,
+                    _guard_fd: None,
+                })),
+            }
+        }
+        // Authoritative live lookup failed for a known Linux PID: never fall back to an
+        // unverified/stale reported CWD for a new batch (existing batches ignore `cwd` inside
+        // `upload_begin_with` and keep reusing their anchored directory descriptor).
+        procinfo::LiveCwdLookup::Failed => Ok(None),
+        procinfo::LiveCwdLookup::Unavailable => {
+            Ok(reported_cwd.map(|path| crate::transfer::ResolvedCwd {
+                path,
+                expected_id: None,
+                _guard_fd: None,
+            }))
+        }
+    }
+}
+
 fn format_proc_command(command_line: Option<String>, fallback_comm: String) -> String {
     procinfo::sanitize_process_label(&command_line.unwrap_or(fallback_comm))
 }
@@ -3264,5 +3382,28 @@ mod process_command_tests {
         let from_fallback = format_proc_command(None, "evil\x1b[31m\r\t🚀".into());
         assert_eq!(from_fallback, "evil\\x1b[31m\\r\\t🚀");
         assert!(!from_fallback.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn failed_live_cwd_lookup_never_falls_back_to_stale_reported_cwd() {
+        let failed = super::resolve_pane_cwd_for_upload(
+            crate::procinfo::LiveCwdLookup::Failed,
+            Some("/tmp/stale-osc7-dir".into()),
+        )
+        .unwrap();
+        assert!(
+            failed.is_none(),
+            "failed live CWD lookup must not pass unverified reported CWD"
+        );
+
+        let unavailable = super::resolve_pane_cwd_for_upload(
+            crate::procinfo::LiveCwdLookup::Unavailable,
+            Some("/tmp/reported-dir".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            unavailable.map(|c| c.path),
+            Some("/tmp/reported-dir".into())
+        );
     }
 }

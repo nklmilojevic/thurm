@@ -145,6 +145,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_SHARE,
     CAP_PRESENCE,
     CAP_AGENT_LAUNCHER,
+    CAP_TRANSFER_CWD,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -176,6 +177,10 @@ pub const CAP_PORT_EVENTS_V2: &str = "port-events-v2";
 /// The daemon takes files on streams and sends its files back: it answers
 /// [`Request::UploadBegin`] and [`Request::DownloadBegin`]. Implies [`CAP_STREAMS`].
 pub const CAP_TRANSFER: &str = "transfer";
+
+/// The daemon accepts CWD-targeted and recursive folder uploads via [`Request::UploadBeginCwd`].
+/// Implies [`CAP_TRANSFER`].
+pub const CAP_TRANSFER_CWD: &str = "transfer-cwd";
 
 /// The daemon copies files to and from paths its caller names: it answers [`Request::CopyTo`]
 /// and [`Request::CopyFrom`] (`thurm cp`). Implies [`CAP_STREAMS`].
@@ -1625,6 +1630,28 @@ pub enum Request {
         #[serde(default)]
         idempotency_key: Option<String>,
     },
+    /// Like [`Request::UploadBegin`], targeting the pane's working directory directly without
+    /// overwriting existing files or directories, and supporting recursive folder trees.
+    /// Answers [`Response::Ticket`]. Requires [`CAP_TRANSFER_CWD`].
+    UploadBeginCwd {
+        pane: PaneId,
+        name: String,
+        size: u64,
+        batch: Option<UploadBatch>,
+        #[serde(default)]
+        destination: UploadDestination,
+        #[serde(default)]
+        entry_kind: UploadEntryKind,
+        #[serde(default)]
+        mode: Option<u32>,
+        /// Groups entries belonging to the same top-level dropped source (every file and
+        /// directory inside one dropped folder shares a `root_index`, while distinct top-level
+        /// sources use distinct indices). The daemon allocates one collision-free root per index
+        /// and pastes completed top-level paths in ascending `root_index` order. When omitted,
+        /// defaults to the entry's `batch.index` (or `0` when sent outside a batch).
+        #[serde(default)]
+        root_index: Option<u32>,
+    },
 }
 
 /// Allowlisted execution mode for [`Request::LaunchAgentPane`], mapped strictly server-side to
@@ -1693,6 +1720,105 @@ pub fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
 pub const MAX_UPLOAD_BATCH: u32 = 256;
+
+/// Maximum relative path component depth allowed in a folder upload.
+pub const MAX_UPLOAD_DEPTH: usize = 32;
+
+/// Maximum byte length of a single path component in an upload.
+pub const MAX_UPLOAD_NAME_BYTES: usize = 255;
+
+/// Maximum cumulative bytes across a single CWD upload batch (8 GiB).
+pub const MAX_UPLOAD_BATCH_BYTES: u64 = 8 << 30;
+
+/// Where an upload batch writes its files on the daemon's host.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadDestination {
+    /// Private daemon drops directory (`<state>/drops/<pane>/<batch>/`).
+    #[default]
+    Drops,
+    /// Directly into the target pane's current working directory without overwriting existing
+    /// files or directories.
+    PaneCwd,
+}
+
+impl UploadDestination {
+    pub fn is_drops(&self) -> bool {
+        matches!(self, Self::Drops)
+    }
+}
+
+/// What kind of filesystem entry an [`Request::UploadBegin`] item describes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadEntryKind {
+    #[default]
+    File,
+    Directory,
+}
+
+impl UploadEntryKind {
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File)
+    }
+}
+
+fn has_unsafe_upload_scalar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+    })
+}
+
+/// Validates a relative POSIX upload path used for direct-to-CWD file and folder uploads.
+///
+/// Rejects empty paths, leading/trailing/repeated slashes, `.` / `..`, backslashes, NUL bytes,
+/// control/invisible-format/line-separator scalars, oversized components, and nesting deeper than
+/// [`MAX_UPLOAD_DEPTH`].
+pub fn validate_upload_rel_path(path: &str) -> Result<Vec<&str>, String> {
+    if path.is_empty() {
+        return Err("upload path cannot be empty".into());
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(format!("upload path must be relative: {path:?}"));
+    }
+    if path.contains('\\') {
+        return Err(format!("upload path contains unsupported backslash: {path:?}"));
+    }
+    if has_unsafe_upload_scalar(path) {
+        return Err("upload path contains unsafe control or format characters".into());
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("upload path contains invalid component: {path:?}"));
+        }
+        if seg.len() > MAX_UPLOAD_NAME_BYTES {
+            return Err(format!(
+                "upload path component exceeds {MAX_UPLOAD_NAME_BYTES} bytes"
+            ));
+        }
+        parts.push(seg);
+        if parts.len() > MAX_UPLOAD_DEPTH {
+            return Err(format!(
+                "folder nesting exceeds the maximum depth of {MAX_UPLOAD_DEPTH}"
+            ));
+        }
+    }
+    Ok(parts)
+}
 
 /// Where a file of [`Request::UploadBegin`] goes in a batch: the `index`th of `count` files
 /// the client calls `id`. The paths are pasted in `index` order.
@@ -6228,5 +6354,135 @@ mod tests {
                 command: "vite".into(),
             }
         );
+    }
+
+    #[test]
+    fn upload_begin_wire_compat_and_rel_path_validation() {
+        // UploadBeginCwd round-trips over postcard and JSON, advertises CAP_TRANSFER_CWD,
+        // and keeps its Postcard enum tag pinned at 141.
+        assert!(CAPABILITIES.contains(&CAP_TRANSFER_CWD));
+        let req = Request::UploadBeginCwd {
+            pane: 1,
+            name: "proj/src/main.rs".into(),
+            size: 12,
+            batch: Some(UploadBatch {
+                id: "b1".into(),
+                index: 0,
+                count: 2,
+            }),
+            destination: UploadDestination::PaneCwd,
+            entry_kind: UploadEntryKind::File,
+            mode: Some(0o644),
+            root_index: Some(0),
+        };
+        let expected_tag = postcard::to_allocvec(&141u32).unwrap();
+        let encoded = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(
+            &encoded[..expected_tag.len()],
+            expected_tag.as_slice(),
+            "Request::UploadBeginCwd Postcard tag must stay 141"
+        );
+        let decoded: Request = postcard::from_bytes(&encoded).unwrap();
+        match decoded {
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
+                assert_eq!(pane, 1);
+                assert_eq!(name, "proj/src/main.rs");
+                assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over postcard");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
+                assert_eq!(destination, UploadDestination::PaneCwd);
+                assert_eq!(entry_kind, UploadEntryKind::File);
+                assert_eq!(mode, Some(0o644));
+                assert_eq!(root_index, Some(0));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Fixed JSON wire fixture contract.
+        let expected_json = concat!(
+            r#"{"UploadBeginCwd":{"#,
+            r#""pane":1,"#,
+            r#""name":"proj/src/main.rs","#,
+            r#""size":12,"#,
+            r#""batch":{"id":"b1","index":0,"count":2},"#,
+            r#""destination":"pane_cwd","#,
+            r#""entry_kind":"file","#,
+            r#""mode":420,"#,
+            r#""root_index":0"#,
+            r#"}}"#
+        );
+        assert_eq!(serde_json::to_string(&req).unwrap(), expected_json);
+        let from_json: Request = serde_json::from_str(expected_json).unwrap();
+        match from_json {
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
+                assert_eq!(pane, 1);
+                assert_eq!(name, "proj/src/main.rs");
+                assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over JSON");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
+                assert_eq!(destination, UploadDestination::PaneCwd);
+                assert_eq!(entry_kind, UploadEntryKind::File);
+                assert_eq!(mode, Some(0o644));
+                assert_eq!(root_index, Some(0));
+            }
+            other => panic!("unexpected JSON variant: {other:?}"),
+        }
+
+        // Relative path validation.
+        assert_eq!(
+            validate_upload_rel_path("dir/sub/file.txt").unwrap(),
+            vec!["dir", "sub", "file.txt"]
+        );
+        assert_eq!(validate_upload_rel_path(".env").unwrap(), vec![".env"]);
+        let max_depth = vec!["d"; MAX_UPLOAD_DEPTH].join("/");
+        assert!(validate_upload_rel_path(&max_depth).is_ok());
+        let too_deep = vec!["d"; MAX_UPLOAD_DEPTH + 1].join("/");
+        assert!(validate_upload_rel_path(&too_deep).is_err());
+        let long_seg = "a".repeat(MAX_UPLOAD_NAME_BYTES + 1);
+        for bad in [
+            "",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            "a/\x1b[31mb",
+            "a/\u{202E}b",
+            "a/\u{200B}b",
+            long_seg.as_str(),
+        ] {
+            assert!(
+                validate_upload_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }
