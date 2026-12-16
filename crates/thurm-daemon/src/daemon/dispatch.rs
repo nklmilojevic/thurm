@@ -1020,7 +1020,7 @@ impl Daemon {
                             thurm_proto::PaneIdentity::from_info(
                                 st.info.clone(),
                                 st.shell_title.clone(),
-                                st.uid.clone(),
+                                st.uid.clone().unwrap_or_default(),
                             )
                         })
                         .collect();
@@ -1048,11 +1048,13 @@ impl Daemon {
                 }
             }
             Request::PaneInfo { pane } => self.with_pane(pane, |_, st| {
-                if client.pane_uid.load(Ordering::Relaxed) {
+                if client.pane_uid.load(Ordering::Relaxed)
+                    && let Some(uid) = st.uid.clone()
+                {
                     Response::PaneIdentity(thurm_proto::PaneIdentity::from_info(
                         st.info.clone(),
                         st.shell_title.clone(),
-                        st.uid.clone(),
+                        uid,
                     ))
                 } else if client.pane_titles.load(Ordering::Relaxed) {
                     Response::PaneTitles(thurm_proto::PaneTitles::from_info(

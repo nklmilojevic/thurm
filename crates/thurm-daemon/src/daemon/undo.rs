@@ -599,7 +599,7 @@ impl Daemon {
                 let identity = PaneIdentity::from_info(
                     st.info.clone(),
                     st.shell_title.clone(),
-                    st.uid.clone(),
+                    st.uid.clone().unwrap_or_default(),
                 );
                 self.broadcast_pane_info(&mut st, false);
                 drop(st);

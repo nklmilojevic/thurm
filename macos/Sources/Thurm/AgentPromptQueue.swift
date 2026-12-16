@@ -92,12 +92,14 @@ final class AgentPromptQueue: ObservableObject {
 
     var refreshPaneInfo: @MainActor (PaneKey) -> Void = { pane in
         guard Core.shared.isConnected(pane.host) else { return }
+        let epoch = Core.shared.connectionEpoch(for: pane.host)
         Core.shared.requestAsync(
             object: ["PaneInfo": ["pane": pane.number]],
             host: pane.host,
             timeout: 4
         ) { resp in
-            guard let v = JSON.variant(resp),
+            guard Core.shared.connectionEpoch(for: pane.host) == epoch,
+                  let v = JSON.variant(resp),
                   PaneInfo.singleVariantNames.contains(v.name),
                   let info = PaneInfo(json: v.payload, host: pane.host) else { return }
             SessionManager.shared.paneInfoUpdated(info)

@@ -1360,7 +1360,7 @@ final class TaskAndHandoffTests: XCTestCase {
     }
 
     @MainActor
-    func testPaneHeaderMoreMenuContainsCrossAgentHandoffAndTaskActions() {
+    func testPaneHeaderMoreMenuContainsCrossAgentHandoffAndTaskActions() throws {
         let header = PaneHeader(pane: .local(1))
         let menu = header.buildMoreMenu()
         let titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
@@ -1372,6 +1372,9 @@ final class TaskAndHandoffTests: XCTestCase {
             "Compare Agents in Arena…",
             "Copy Session Link",
         ])
+        let copyItem = try XCTUnwrap(menu.items.first { $0.title == "Copy Session Link" })
+        XCTAssertTrue(copyItem.target === header)
+        XCTAssertEqual(copyItem.action, NSSelectorFromString("copySessionLink"))
     }
 }
 

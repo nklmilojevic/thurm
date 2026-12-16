@@ -761,7 +761,7 @@ final class Remotes {
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
         }
-        if SessionManager.terminalRemoteReconciliationPhases.contains(s.phase) {
+        if SessionManager.isTerminalRemoteReconciliationStatus(s) {
             SessionManager.shared.noteRemoteReconciliationFailed(host)
         }
         updateOverlays(host)
@@ -1356,7 +1356,7 @@ extension SessionManager {
     // MARK: Connecting
 
     private func isCurrentConnection(_ host: HostId, epoch: Int) -> Bool {
-        Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
+        isSessionHostConnected(host) && sessionLinkTransport.connectionEpoch(host) == epoch
     }
 
     /// Joins the parallel `ListPanes` and `GetLayoutVersioned`/`GetLayout` connect queries.
@@ -1476,13 +1476,16 @@ extension SessionManager {
         }
     }
 
-    private func finishRemoteConnected(
+    func finishRemoteConnected(
         _ host: HostId,
         epoch: Int,
         fetched: [PaneInfo],
-        remoteLayout: (layout: Layout, rev: UInt64?)?
+        remoteLayout: (layout: Layout, rev: UInt64?)?,
+        isDirectHost: Bool? = nil
     ) {
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        let isDirect = isDirectHost ?? Core.shared.isDirectHost(host)
+        let liveCoreConnected = Core.shared.isConnected(host)
         // Closes queued while it was away. They apply to the pane still running the process
         // it had, or restored from the daemon's session (same number, a new shell); any other
         // pane under that number is a new one and the close is dropped. One the daemon doesn't
@@ -1513,7 +1516,7 @@ extension SessionManager {
         let infos = fetched.filter { !isClosed($0) }
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
-        if !Core.shared.isDirectHost(host) {
+        if !isDirect && liveCoreConnected {
             let paneNumbers = infos.map { NSNumber(value: $0.id) }
             let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
             DispatchQueue.global(qos: .utility).async {
@@ -1574,43 +1577,48 @@ extension SessionManager {
         let unknown = infos.filter { !known.contains($0.key) }.map(\.key).sorted { $0.id < $1.id }
         if !unknown.isEmpty { adoptRemotePanes(unknown, host: host) }
 
-        noteRemoteReconciliationCompleted(host, epoch: epoch)
-
-        Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
-            guard let self, self.isCurrentConnection(host, epoch: epoch),
-                  let v = JSON.variant(resp), v.name == "AgentPresets",
-                  let list = v.payload as? [[String: Any]]
-            else { return }
-            Remotes.shared.presets[host] = list.compactMap { p in
-                jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+        if liveCoreConnected {
+            Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+                guard let self, self.isCurrentConnection(host, epoch: epoch),
+                      let v = JSON.variant(resp), v.name == "AgentPresets",
+                      let list = v.payload as? [[String: Any]]
+                else { return }
+                Remotes.shared.presets[host] = list.compactMap { p in
+                    jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+                }
             }
         }
         if Self.shouldShowGonePanesToast(
             gone: gone,
-            isDirectHost: Core.shared.isDirectHost(host),
+            isDirectHost: isDirect,
             fetchedCount: fetched.count
         ) {
             currentController?.content.focusedView?.showToast(
                 "\(gone) \(gone == 1 ? "pane" : "panes") on \(host) ended while it was away", duration: 5)
         }
+        // Drain queued deep links AFTER pane placement AND the gone-panes notice so an explicit
+        // user link open targeting a vanished pane keeps its own failure notice visible.
+        noteRemoteReconciliationCompleted(host, epoch: epoch)
         // Just added (here or with `thurm remote add`) and empty: a first workspace on it, so it
         // shows in the sidebar. Taken once it has its shell, or once the host shows it has
         // panes or a workspace already: an empty host that connects again gets none, and one
         // whose first shell couldn't be made gets another try.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
-            guard wasAdded else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
-                    let empty = !self.panes.keys.contains(where: { $0.host == host })
-                        && !self.workspaces.contains(where: { $0.host == host })
-                    if !empty {
-                        DispatchQueue.global(qos: .utility).async {
-                            _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+        if liveCoreConnected {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
+                guard wasAdded else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+                        let empty = !self.panes.keys.contains(where: { $0.host == host })
+                            && !self.workspaces.contains(where: { $0.host == host })
+                        if !empty {
+                            DispatchQueue.global(qos: .utility).async {
+                                _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+                            }
+                        } else {
+                            self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                         }
-                    } else {
-                        self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                     }
                 }
             }

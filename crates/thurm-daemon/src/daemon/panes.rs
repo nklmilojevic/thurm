@@ -177,6 +177,10 @@ impl Daemon {
             ensure_hooks(command.as_deref());
         }
         let token = shell_token()?;
+        let uid = match restore_uid.filter(|u| thurm_proto::is_valid_pane_uid(u)) {
+            Some(u) => u,
+            None => generate_pane_uid()?,
+        };
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
@@ -294,15 +298,12 @@ impl Daemon {
             .as_ref()
             .and_then(|c| c.first().cloned())
             .or_else(|| Some(shell::interactive_shell(&cfg).0));
-        let uid = restore_uid
-            .filter(|u| thurm_proto::is_valid_pane_uid(u))
-            .unwrap_or_else(generate_pane_uid);
         self.install_pane(
             InstallPane {
                 term,
                 pty,
                 info,
-                uid,
+                uid: Some(uid),
                 command,
                 direct_launcher: direct_exec,
                 direct_launcher_agent,
@@ -355,10 +356,8 @@ impl Daemon {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
         let initial_size = p.info.size;
-        let pane_uid = p.uid;
         let pane = Arc::new(Pane {
             id,
-            uid: pane_uid.clone(),
             agent_stream: Mutex::new(None),
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
@@ -384,7 +383,7 @@ impl Daemon {
                 term: p.term,
                 pty: p.pty,
                 info: p.info,
-                uid: pane_uid,
+                uid: p.uid,
                 command: p.command,
                 direct_launcher: p.direct_launcher,
                 direct_launcher_agent: p.direct_launcher_agent,
@@ -1684,25 +1683,31 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars).
-pub(super) fn generate_pane_uid() -> String {
-    use std::io::Read;
-    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_err()
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
-        let pid = std::process::id() as u128;
-        let mixed = now ^ (seq.rotate_left(41)) ^ (pid << 96);
-        bytes = mixed.to_be_bytes();
+/// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars)
+/// using the OS `getentropy` interface (does not open `/dev/urandom` and never falls back
+/// to guessable time/PID/counter inputs).
+pub(super) fn generate_pane_uid() -> anyhow::Result<String> {
+    generate_pane_uid_with(fill_os_random)
+}
+
+fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
+    // SAFETY: `libc::getentropy` fills `buf` (16 <= 256 bytes) with kernel CSPRNG output
+    // directly (macOS `getentropy(2)` / Linux `getrandom(2)` via libc).
+    let rc = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(super) fn generate_pane_uid_with(
+    mut fill: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("no OS random source for pane identity: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// PTY/socket threads run at interactive priority: on Apple Silicon, daemon threads otherwise may

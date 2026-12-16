@@ -1389,7 +1389,7 @@ impl Daemon {
                     Some(thurm_proto::PaneIdentity::from_info(
                         st.info.clone(),
                         st.shell_title.clone(),
-                        st.uid.clone(),
+                        st.uid.clone().unwrap_or_default(),
                     ))
                 })
                 .collect();

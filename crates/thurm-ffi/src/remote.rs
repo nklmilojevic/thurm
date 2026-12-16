@@ -32,9 +32,10 @@ struct ManagedSupervisor {
     stopped: Arc<AtomicBool>,
 }
 
-/// Capabilities sent in `Hello` when connecting to an in-process `thurm-direct` host on desktop:
-/// intentionally empty (desktop has no mobile pager/relay capabilities and no plugin-UI/forwards).
-const DIRECT_DESKTOP_CAPABILITIES: &[&str] = &[thurm_proto::CAP_PANE_UID];
+/// Default capabilities sent in `Hello` when connecting to an in-process `thurm-direct` host on
+/// desktop: intentionally empty (desktop has no mobile pager/relay capabilities and no
+/// plugin-UI/forwards; opt-in capabilities like `CAP_PANE_UID` use `_with_flags`).
+const DIRECT_DESKTOP_CAPABILITIES: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectHostPhase {
@@ -2811,7 +2812,46 @@ pub unsafe extern "C" fn thurm_direct_connect_host(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut crate::thurm_client {
+    unsafe {
+        thurm_direct_connect_host_with_flags(
+            host_name,
+            client_name,
+            passphrase,
+            0,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like `thurm_direct_connect_host`, with optional capability opt-in flags
+/// (`THURM_CONNECT_FLAG_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_direct_connect_host_with_flags(
+    host_name: *const c_char,
+    client_name: *const c_char,
+    passphrase: *const c_char,
+    flags: u64,
+    on_event: crate::thurm_event_cb,
+    on_frame: crate::thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut crate::thurm_client {
     crate::ignore_sigpipe();
+    if flags & !crate::KNOWN_CONNECT_FLAGS != 0 {
+        set_direct_err(
+            err,
+            crate::direct_failure_json(
+                "failed",
+                format!("unknown connect flags: {flags:#x}"),
+                None,
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    }
     let Some(name) = (unsafe { opt_str(host_name) }).map(str::to_owned) else {
         set_direct_err(
             err,
@@ -3069,11 +3109,15 @@ pub unsafe extern "C" fn thurm_direct_connect_host(
             // Register `conn_id` BEFORE `Client::from_stream_timeout` spawns its reader thread
             // so an immediate EOF / `direct_disconnected(conn_id)` is never dropped.
             register_direct_connection(&name, conn_id);
+            let mut capabilities = DIRECT_DESKTOP_CAPABILITIES.to_vec();
+            if flags & crate::THURM_CONNECT_FLAG_PANE_UID != 0 {
+                capabilities.push(thurm_proto::CAP_PANE_UID);
+            }
             let client = ::thurm_client::Client::from_stream_timeout(
                 stream,
                 &client_name,
                 false,
-                DIRECT_DESKTOP_CAPABILITIES,
+                &capabilities,
                 Some(std::time::Duration::from_secs(20)),
                 on_ev,
                 on_disc,
@@ -5059,6 +5103,20 @@ mod tests {
         assert!(err_ptr.is_null());
         assert!(!client.is_null());
         assert!(unsafe { crate::thurm_is_direct_host(client) });
+        let c_list_panes = CString::new(r#""ListPanes""#).unwrap();
+        let legacy_list_ptr =
+            unsafe { crate::thurm_request_timeout(client, c_list_panes.as_ptr(), 5000) };
+        assert!(!legacy_list_ptr.is_null());
+        let legacy_list_json = unsafe { CStr::from_ptr(legacy_list_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(legacy_list_ptr) };
+        assert!(
+            legacy_list_json.contains(r#""Panes""#)
+                && !legacy_list_json.contains("PanesWithIdentity"),
+            "legacy thurm_direct_connect_host must keep ListPanes in legacy Panes shape: {legacy_list_json}"
+        );
         assert_eq!(
             MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
             DirectHostPhase::Connected
@@ -5069,6 +5127,55 @@ mod tests {
             MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
             DirectHostPhase::Offline
         );
+
+        // 3b. Opting into THURM_CONNECT_FLAG_PANE_UID via thurm_direct_connect_host_with_flags
+        //     negotiates CAP_PANE_UID; unknown flag bits are rejected cleanly.
+        let bad_flag_client = unsafe {
+            thurm_direct_connect_host_with_flags(
+                c_name.as_ptr(),
+                c_client_name.as_ptr(),
+                std::ptr::null(),
+                1u64 << 63,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err_ptr,
+            )
+        };
+        assert!(bad_flag_client.is_null());
+        assert!(!err_ptr.is_null());
+        let bad_flag_err = unsafe { CStr::from_ptr(err_ptr) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(err_ptr) };
+        err_ptr = std::ptr::null_mut();
+        assert!(bad_flag_err.contains("unknown connect flags"), "{bad_flag_err}");
+
+        let client_uid = unsafe {
+            thurm_direct_connect_host_with_flags(
+                c_name.as_ptr(),
+                c_client_name.as_ptr(),
+                std::ptr::null(),
+                crate::THURM_CONNECT_FLAG_PANE_UID,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err_ptr,
+            )
+        };
+        assert!(err_ptr.is_null());
+        assert!(!client_uid.is_null());
+        let uid_list_ptr =
+            unsafe { crate::thurm_request_timeout(client_uid, c_list_panes.as_ptr(), 5000) };
+        assert!(!uid_list_ptr.is_null());
+        let uid_list_json = unsafe { CStr::from_ptr(uid_list_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(uid_list_ptr) };
+        assert!(
+            uid_list_json.contains("PanesWithIdentity"),
+            "thurm_direct_connect_host_with_flags(THURM_CONNECT_FLAG_PANE_UID) must return PanesWithIdentity: {uid_list_json}"
+        );
+        unsafe { crate::thurm_disconnect_and_wait(client_uid, 500) };
 
         // 4. Early EOF race: `direct_disconnected(cid)` firing after `register_direct_connection(cid)`
         //    and before `mark_direct_connected(cid)` must leave the host Offline (never Connected).

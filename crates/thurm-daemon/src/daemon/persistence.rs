@@ -284,7 +284,7 @@ impl Daemon {
             };
             panes.push(PaneSnapshot {
                 id: pane.id,
-                uid: Some(st.uid.clone()),
+                uid: st.uid.clone(),
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
@@ -713,7 +713,7 @@ impl Daemon {
             let state = st.term.serialize_state();
             panes.push(upgrade::PaneHandoff {
                 id: pane.id,
-                uid: Some(st.uid.clone()),
+                uid: st.uid.clone(),
                 fd: st.pty.master_fd(),
                 pid: st.pty.pid(),
                 size: st.info.size.into(),
@@ -784,6 +784,14 @@ impl Daemon {
 
     /// Takes over the panes of the image we replaced.
     pub fn adopt(self: &Arc<Self>, h: upgrade::Handoff) {
+        self.adopt_with_uid_generator(h, panes::generate_pane_uid);
+    }
+
+    pub(super) fn adopt_with_uid_generator(
+        self: &Arc<Self>,
+        h: upgrade::Handoff,
+        mut mint_uid: impl FnMut() -> anyhow::Result<String>,
+    ) {
         self.loading.store(true, Ordering::Relaxed);
         let mut adopted = 0;
         let mut seen_uids: HashSet<String> = HashSet::new();
@@ -837,14 +845,25 @@ impl Daemon {
             if let Some(rs) = p.resume_state {
                 resume.restore_handoff(rs);
             }
-            let uid = p
+            let uid = match p
                 .uid
                 .filter(|u| thurm_proto::is_valid_pane_uid(u) && seen_uids.insert(u.clone()))
-                .unwrap_or_else(|| {
-                    let fresh = panes::generate_pane_uid();
-                    seen_uids.insert(fresh.clone());
-                    fresh
-                });
+            {
+                Some(valid) => Some(valid),
+                None => match mint_uid() {
+                    Ok(fresh) => {
+                        seen_uids.insert(fresh.clone());
+                        Some(fresh)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "pane {}: cannot mint pane identity during adopt; keeping live PTY without identity: {e}",
+                            p.id
+                        );
+                        None
+                    }
+                },
+            };
             let installed = self.install_pane(
                 InstallPane {
                     term,
@@ -1322,19 +1341,71 @@ impl Daemon {
             }));
             restored_records.push(Some(restored_info));
         }
+        // Normalize and migrate pane identities on the loaded snapshot before persisting or
+        // exposing any restored pane, so a crash before the next autosave never causes a later
+        // restart to mint a different UID for the same pane number.
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        let mut valid_uid_indices = vec![false; snap.panes.len()];
+        for (idx, p) in snap.panes.iter().enumerate() {
+            if let Some(u) = p.uid.as_ref()
+                && thurm_proto::is_valid_pane_uid(u)
+                && seen_uids.insert(u.clone())
+            {
+                valid_uid_indices[idx] = true;
+            }
+        }
+        let mut migrated_uids = false;
+        for (idx, p) in snap.panes.iter_mut().enumerate() {
+            if valid_uid_indices[idx] {
+                continue;
+            }
+            let mut minted: Option<String> = None;
+            loop {
+                match panes::generate_pane_uid() {
+                    Ok(fresh) => {
+                        if seen_uids.insert(fresh.clone()) {
+                            minted = Some(fresh);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "pane {}: cannot mint migrated pane identity before restore: {e}",
+                            p.id
+                        );
+                        break;
+                    }
+                }
+            }
+            if let Some(fresh) = minted {
+                p.uid = Some(fresh);
+                migrated_uids = true;
+            } else {
+                p.uid = None;
+            }
+        }
+
         // Nothing runs unless the snapshot says it was tried: a crash afterwards must not run it
-        // again on the next start.
-        if marked_attempted && let Err(e) = store.save(&snap) {
-            log::warn!("not resuming saved programs: cannot record the attempt: {e}");
-            for plan in &mut plans {
-                *plan = None;
+        // again on the next start. Migrated pane identities are persisted atomically in the same
+        // pre-launch save so copied session links survive an immediate crash before autosave.
+        if (marked_attempted || migrated_uids)
+            && let Err(e) = store.save(&snap)
+        {
+            if marked_attempted {
+                log::warn!("not resuming saved programs: cannot record the attempt: {e}");
+                for plan in &mut plans {
+                    *plan = None;
+                }
+            }
+            if migrated_uids {
+                log::warn!("cannot persist migrated pane identities before restore: {e}");
+                self.session_dirty.store(true, Ordering::Relaxed);
             }
         }
 
         let mut restored = 0;
         let now_secs = persist::now_secs();
         let mut referenced_seals = HashSet::new();
-        let mut seen_uids: HashSet<String> = HashSet::new();
         for (((p, plan), tried_before), restored_info) in snap
             .panes
             .iter()
@@ -1342,11 +1413,7 @@ impl Daemon {
             .zip(tried_before)
             .zip(restored_records)
         {
-            let restored_uid = p
-                .uid
-                .as_ref()
-                .filter(|u| thurm_proto::is_valid_pane_uid(u) && seen_uids.insert((*u).clone()))
-                .cloned();
+            let restored_uid = p.uid.clone();
             let mut created_pane: Option<(PaneId, bool)> = None;
             if let Some(plan) = plan {
                 let exe = thurmd_exe.as_ref().expect("checked above");

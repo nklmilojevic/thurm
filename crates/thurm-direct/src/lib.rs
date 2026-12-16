@@ -1864,7 +1864,12 @@ impl Pane {
     }
 
     fn identity(&self, fallback_title: &str) -> PaneIdentity {
-        PaneIdentity::from_info(self.info(fallback_title), None, self.uid.clone())
+        let shell_title = self
+            .term
+            .title()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        PaneIdentity::from_info(self.info(fallback_title), shell_title, self.uid.clone())
     }
 }
 
@@ -2410,13 +2415,17 @@ impl Inner {
         self.send(&ServerMessage::Event(ev));
     }
 
-    fn emit_pane_info(&self, p: &Pane) {
+    fn pane_info_event(&self, p: &Pane) -> Event {
         let title = self.title();
         if self.pane_uid.load(Ordering::Relaxed) {
-            self.event(Event::PaneIdentity(p.identity(&title)));
+            Event::PaneIdentity(p.identity(&title))
         } else {
-            self.event(Event::PaneInfo(p.info(&title)));
+            Event::PaneInfo(p.info(&title))
         }
+    }
+
+    fn emit_pane_info(&self, p: &Pane) {
+        self.event(self.pane_info_event(p));
     }
 
     fn pane(&self, id: PaneId) -> Option<Arc<Mutex<Pane>>> {
@@ -2991,10 +3000,11 @@ impl Inner {
             }
             return Err("the pane was closed while it started".into());
         }
-        {
+        let ev = {
             let p = pane.lock();
-            self.emit_pane_info(&p);
-        }
+            self.pane_info_event(&p)
+        };
+        self.event(ev);
         Ok(id)
     }
 
@@ -3752,13 +3762,16 @@ mod unit_tests {
             ..Default::default()
         };
 
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
         let (stream1, _direct1) = crate::serve(make_target(), key.clone()).unwrap();
         let client1 = thurm_client::Client::from_stream(
             stream1,
             "direct-uid-1",
             false,
             &[CAP_PANE_UID],
-            |_| {},
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
             || {},
         )
         .unwrap();
@@ -3775,6 +3788,31 @@ mod unit_tests {
             panic!("expected Response::PaneIdentity");
         };
         assert!(thurm_proto::is_valid_pane_uid(&ident1.uid));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_creation_identity = false;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match ev_rx.recv_timeout(rem) {
+                Ok(Event::PaneIdentity(ev_ident)) if ev_ident.info.id == p1 => {
+                    assert_eq!(
+                        ev_ident.uid, ident1.uid,
+                        "direct creation PaneIdentity event must carry the same UID as PaneInfo reply"
+                    );
+                    saw_creation_identity = true;
+                    break;
+                }
+                Ok(Event::PaneInfo(ev_info)) if ev_info.id == p1 => {
+                    panic!(
+                        "opted-in direct client must receive Event::PaneIdentity instead of legacy Event::PaneInfo"
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_creation_identity,
+            "expected Event::PaneIdentity for created direct pane {p1}"
+        );
 
         // Second successive direct SSH client also allocates pane ID 1, with a distinct UID.
         let (stream2, _direct2) = crate::serve(make_target(), key).unwrap();
@@ -3804,5 +3842,33 @@ mod unit_tests {
             list2[0].uid, ident1.uid,
             "successive direct sessions reusing pane ID 1 must mint distinct UIDs"
         );
+    }
+
+    #[test]
+    fn direct_pane_identity_preserves_osc_shell_title_distinct_from_fallback() {
+        let mut pane = Pane {
+            id: 1,
+            uid: "0123456789abcdef0123456789abcdef".into(),
+            term: new_terminal(PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            backend: Backend::Starting,
+            subscribed: false,
+            alive: true,
+            exit_code: None,
+            held_replies: Vec::new(),
+        };
+        let fallback = pane.identity("user@host");
+        assert_eq!(fallback.info.title, "user@host");
+        assert_eq!(fallback.shell_title, None);
+
+        pane.term.advance(b"\x1b]2;vim Cargo.toml\x07");
+        let titled = pane.identity("user@host");
+        assert_eq!(titled.info.title, "vim Cargo.toml");
+        assert_eq!(titled.shell_title.as_deref(), Some("vim Cargo.toml"));
+        assert_eq!(titled.uid, "0123456789abcdef0123456789abcdef");
     }
 }

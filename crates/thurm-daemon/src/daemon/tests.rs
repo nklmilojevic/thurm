@@ -5910,7 +5910,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                     alive: false,
                     ..Default::default()
                 },
-                uid: panes::generate_pane_uid(),
+                uid: Some(panes::generate_pane_uid().unwrap()),
                 command: None,
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -6005,7 +6005,6 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let pane = Arc::new(Pane {
             id: 9100,
-            uid: panes::generate_pane_uid(),
             agent_stream: Mutex::new(None),
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
@@ -6029,7 +6028,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 term: Terminal::new(PaneSize::default(), EngineConfig::default()),
                 pty,
                 info: PaneInfo::default(),
-                uid: panes::generate_pane_uid(),
+                uid: Some(panes::generate_pane_uid().unwrap()),
                 shell_title: None,
                 last_broadcast_shell_title: None,
                 command: None,
@@ -6508,7 +6507,6 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
     };
     let pane = Arc::new(Pane {
         id: pane_id,
-        uid: panes::generate_pane_uid(),
         agent_stream: Mutex::new(None),
         wake_lock: Mutex::new(()),
         transcript_poll_queued: AtomicBool::new(false),
@@ -6532,7 +6530,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             term: Terminal::new(initial_size, EngineConfig::default()),
             pty,
             info,
-            uid: panes::generate_pane_uid(),
+            uid: Some(panes::generate_pane_uid().unwrap()),
             shell_title: None,
             last_broadcast_shell_title: None,
             command: None,
@@ -7639,7 +7637,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                     size,
                     ..Default::default()
                 },
-                uid: panes::generate_pane_uid(),
+                uid: Some(panes::generate_pane_uid().unwrap()),
                 command: Some(vec!["/opt/homebrew/bin/fish".into()]),
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -9768,11 +9766,12 @@ fn pane_titles_opt_in_preserves_shell_title_without_spamming_legacy_clients() {
 
     // 2. Shell-title-only Event::PaneTitles must NOT notify legacy/activity clients or bump state_notify.
     let notify_before = daemon.state_notify.snapshot();
-    let only_shell = Event::PaneTitles(thurm_proto::PaneTitles::from_info(
-        p.state.lock().info.clone(),
-        Some("◓ Fix login bug".into()),
-    ));
-    daemon.broadcast(only_shell, true);
+    let only_shell = {
+        let mut st = p.state.lock();
+        st.shell_title = Some("◓ Fix login bug".into());
+        Outgoing::pane_titles(&mut st)
+    };
+    daemon.broadcast_outgoing(only_shell, true);
     assert_eq!(
         daemon.state_notify.snapshot(),
         notify_before,
@@ -18618,8 +18617,7 @@ mod ai_and_replay_tests {
         );
         daemon_restored.restore_session();
         let restored_pane = daemon_restored.pane(p1).expect("pane 1 should be restored");
-        assert_eq!(restored_pane.uid, original_uid);
-        assert_eq!(restored_pane.state.lock().uid, original_uid);
+        assert_eq!(restored_pane.state.lock().uid.as_deref(), Some(original_uid.as_str()));
         daemon_restored.close_pane(p1);
 
         // 3. In-place upgrade handoff + adopt preserves the exact same UID for pane 1.
@@ -18638,8 +18636,7 @@ mod ai_and_replay_tests {
         );
         daemon_adopted.adopt(handoff_dup);
         let adopted_pane = daemon_adopted.pane(p1).expect("pane 1 should be adopted");
-        assert_eq!(adopted_pane.uid, original_uid);
-        assert_eq!(adopted_pane.state.lock().uid, original_uid);
+        assert_eq!(adopted_pane.state.lock().uid.as_deref(), Some(original_uid.as_str()));
         daemon_adopted.close_pane(p1);
         daemon_a.close_pane(p1);
 
@@ -18660,7 +18657,14 @@ mod ai_and_replay_tests {
             )
             .unwrap();
         assert_eq!(p1_fresh, 1);
-        let fresh_uid = daemon_fresh.pane(p1_fresh).unwrap().uid.clone();
+        let fresh_uid = daemon_fresh
+            .pane(p1_fresh)
+            .unwrap()
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("fresh pane must mint a UID");
         assert!(thurm_proto::is_valid_pane_uid(&fresh_uid));
         assert_ne!(
             fresh_uid, original_uid,
@@ -18694,7 +18698,12 @@ mod ai_and_replay_tests {
             )
             .unwrap();
         let pane_arc = daemon.pane(p).unwrap();
-        let expected_uid = pane_arc.uid.clone();
+        let expected_uid = pane_arc
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("created pane must have a UID");
 
         // Normal UI client advertising CAP_PANE_UID WITHOUT CAP_PANE_TITLES.
         let (uid_ui, rx_uid_ui) = daemon.add_client();
@@ -18743,11 +18752,16 @@ mod ai_and_replay_tests {
         share_other.share_pending.store(false, Ordering::Release);
         *share_other.share_scope.lock() = Some(thurm_proto::ShareScope::Workspace(2));
 
-        let title_event = Event::PaneTitles(thurm_proto::PaneTitles::from_info(
-            pane_arc.state.lock().info.clone(),
-            Some("◓ Updated shell title".into()),
-        ));
-        daemon.broadcast(title_event, true);
+        let title_out = {
+            let mut st = pane_arc.state.lock();
+            st.shell_title = Some("◓ Updated shell title".into());
+            Outgoing::pane_titles(&mut st)
+        };
+        assert!(
+            title_out.shell_title.is_none(),
+            "Outgoing::pane_titles should not duplicate raw shell_title outside Event::PaneTitles"
+        );
+        daemon.broadcast_outgoing(title_out, true);
 
         match rx_uid_ui.try_recv().unwrap() {
             ServerMessage::Event(Event::PaneIdentity(pi)) => {
@@ -18818,7 +18832,12 @@ mod ai_and_replay_tests {
             )
             .unwrap();
         let held_arc = daemon.pane(p_held).unwrap();
-        let expected_uid = held_arc.uid.clone();
+        let expected_uid = held_arc
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("held pane must have a UID");
         {
             let mut st = held_arc.state.lock();
             st.info.alive = false;
@@ -18892,6 +18911,269 @@ mod ai_and_replay_tests {
 
         daemon.close_pane(p_held);
         daemon.close_pane(p_legacy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_undo_restored_with_identity_stays_ahead_of_pane_closed() {
+        let dir = test_dir("undo-identity-high-lane");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+
+        // Build an identity undo reply whose metadata pushes its weight well past 64 KiB.
+        let large_title = "x".repeat(70 * 1024);
+        let ident = thurm_proto::PaneIdentity::from_info(
+            PaneInfo {
+                id: 1,
+                title: "shell".into(),
+                alive: true,
+                ..Default::default()
+            },
+            Some(large_title),
+            "0123456789abcdef0123456789abcdef".into(),
+        );
+        let undo_msg = ServerMessage::Response {
+            id: 42,
+            result: Ok(Response::UndoRestoredWithIdentity { panes: vec![ident] }),
+        };
+        let (is_out, weight) = message_weights(&undo_msg);
+        assert!(
+            weight > 64 * 1024,
+            "test fixture must exceed the 64 KiB bulk threshold (got {weight})"
+        );
+        assert_eq!(
+            classify_outbound(&client, &undo_msg, is_out, weight),
+            Lane::High,
+            "UndoRestoredWithIdentity must stay in Lane::High so later Normal-lane PaneClosed cannot overtake it"
+        );
+
+        client.send(undo_msg);
+        client.send(ServerMessage::Event(Event::PaneClosed { pane: 1 }));
+
+        let first = rx.try_recv().expect("expected first queued message");
+        let second = rx.try_recv().expect("expected second queued message");
+        assert!(
+            matches!(
+                first,
+                ServerMessage::Response {
+                    id: 42,
+                    result: Ok(Response::UndoRestoredWithIdentity { .. }),
+                }
+            ),
+            "oversized UndoRestoredWithIdentity must be dequeued ahead of PaneClosed, got {first:?}"
+        );
+        assert!(
+            matches!(second, ServerMessage::Event(Event::PaneClosed { pane: 1 })),
+            "PaneClosed must follow UndoRestoredWithIdentity, got {second:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_pane_uid_fails_closed_and_adopt_preserves_live_pty_without_fabricating_uid() {
+        let err = panes::generate_pane_uid_with(|_| {
+            Err(std::io::Error::other("simulated OS entropy failure"))
+        });
+        assert!(
+            err.is_err(),
+            "generate_pane_uid_with must return Err instead of falling back to wall time / PID"
+        );
+
+        let dir = test_dir("adopt-entropy-fail");
+        let daemon_src = Daemon::new(
+            Config::default(),
+            dir.join("src.sock"),
+            dir.join("state-src"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let p_valid = daemon_src
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let p_legacy = daemon_src
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let preserved_uid = daemon_src
+            .pane(p_valid)
+            .unwrap()
+            .state
+            .lock()
+            .uid
+            .clone()
+            .unwrap();
+
+        let mut handoff = daemon_src.handoff(-1, false, None);
+        assert_eq!(handoff.panes.len(), 2);
+        for ph in &mut handoff.panes {
+            ph.fd = unsafe { libc::dup(ph.fd) };
+            if ph.id == p_legacy {
+                ph.uid = None;
+            }
+        }
+
+        let daemon_dst = Daemon::new(
+            Config::default(),
+            dir.join("dst.sock"),
+            dir.join("state-dst"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon_dst.adopt_with_uid_generator(handoff, || {
+            Err(anyhow::anyhow!("simulated entropy failure"))
+        });
+
+        let adopted_valid = daemon_dst
+            .pane(p_valid)
+            .expect("pane with valid UID must be adopted");
+        assert_eq!(
+            adopted_valid.state.lock().uid.as_deref(),
+            Some(preserved_uid.as_str()),
+            "adopt must preserve existing valid UIDs even when entropy fails"
+        );
+
+        let adopted_legacy = daemon_dst
+            .pane(p_legacy)
+            .expect("live legacy PTY must still be adopted when UID minting fails");
+        assert!(
+            adopted_legacy.state.lock().uid.is_none(),
+            "adopt must not fabricate a time/PID UID when OS randomness fails"
+        );
+
+        let (uid_client, _rx) = daemon_dst.add_client();
+        daemon_dst
+            .dispatch(
+                &uid_client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-adopt-check".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        // Pane with valid UID advertises Response::PaneIdentity.
+        let valid_resp = daemon_dst
+            .dispatch(&uid_client, Request::PaneInfo { pane: p_valid })
+            .unwrap();
+        assert!(matches!(
+            valid_resp,
+            Response::PaneIdentity(ref pi) if pi.uid == preserved_uid
+        ));
+        // Pane whose UID could not be minted must NOT advertise a fabricated identity.
+        let legacy_resp = daemon_dst
+            .dispatch(&uid_client, Request::PaneInfo { pane: p_legacy })
+            .unwrap();
+        assert!(
+            matches!(legacy_resp, Response::PaneInfo(_)),
+            "pane without minted UID must not advertise Response::PaneIdentity, got {legacy_resp:?}"
+        );
+        {
+            let mut st = adopted_legacy.state.lock();
+            let out = Outgoing::pane_info(&mut st);
+            assert!(
+                out.pane_uid.is_none(),
+                "Outgoing::pane_info must carry pane_uid: None when UID is unavailable"
+            );
+        }
+
+        daemon_dst.close_pane(p_valid);
+        daemon_dst.close_pane(p_legacy);
+        daemon_src.close_pane(p_valid);
+        daemon_src.close_pane(p_legacy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_session_persists_migrated_legacy_pane_uids_before_autosave() {
+        let dir = test_dir("restore-migrated-uid-persisted");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = persist::Store::new(state_dir.clone());
+
+        // Legacy pre-upgrade snapshot with `uid: None`.
+        let legacy_snap = persist::SessionSnapshot {
+            version: 1,
+            saved_at: persist::now_secs(),
+            next_pane_id: 8,
+            panes: vec![persist::PaneSnapshot {
+                id: 7,
+                uid: None,
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                title: "cat".into(),
+                command: Some(vec!["cat".into()]),
+                direct_launcher: false,
+                launcher_agent: None,
+                agent: None,
+                agent_session: None,
+                agent_resume: None,
+                program_resume: None,
+                sealed_scrollback: None,
+                size: PaneSize::default().into(),
+            }],
+            layout: None,
+        };
+        store.save(&legacy_snap).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+
+        // First restore: migrates the missing UID and saves atomically before exposing panes.
+        let daemon1 = Daemon::new(
+            cfg.clone(),
+            dir.join("d1.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon1.restore_session();
+        let uid1 = daemon1
+            .pane(7)
+            .expect("pane 7 should be restored on first start")
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("first restore must mint a valid UID");
+        assert!(thurm_proto::is_valid_pane_uid(&uid1));
+        // Crash/stop WITHOUT calling save_session_now().
+        daemon1.close_pane(7);
+        drop(daemon1);
+
+        // Second restore from the same state dir must produce the exact same UID.
+        let daemon2 = Daemon::new(
+            cfg,
+            dir.join("d2.sock"),
+            state_dir,
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let uid2 = daemon2
+            .pane(7)
+            .expect("pane 7 should be restored on second start")
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("second restore must keep migrated UID");
+        assert_eq!(
+            uid2, uid1,
+            "migrated legacy pane UID must be persisted before clients see it so restart keeps the same UID"
+        );
+        daemon2.close_pane(7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

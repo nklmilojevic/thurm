@@ -71,10 +71,11 @@ extension SessionManager {
         if let err = config.loadError { tlog("config: \(err)") }
         Core.shared.delegate = self
         systemObservers.registerSecureInputObserver(target: self, selector: #selector(secureInputChanged(_:)))
-        // Record configured remote hosts as awaiting initial startup pane reconciliation before
-        // connectOrAsk()/restoreSession() can signal onSessionReady so cold-launch remote deep
-        // links wait for finishRemoteConnected instead of failing while saved tabs lack UIDs.
-        startupPendingRemoteHosts = Set(config.remoteNames)
+        // Record enabled configured remote hosts as awaiting initial startup pane reconciliation
+        // before connectOrAsk()/restoreSession() can signal onSessionReady so cold-launch remote
+        // deep links wait for finishRemoteConnected instead of failing while saved tabs lack UIDs,
+        // without stalling on initially disabled Direct hosts that will not auto-connect.
+        seedStartupPendingRemoteHosts(from: config)
         guard connectOrAsk() else {
             startupPendingRemoteHosts.removeAll()
             return

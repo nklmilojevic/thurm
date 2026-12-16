@@ -1187,7 +1187,7 @@ pub(crate) fn ignore_sigpipe() {
 /// [`thurm_proto::CAP_PANE_UID`] so pane snapshots and undo replies carry non-reused pane UIDs.
 pub const THURM_CONNECT_FLAG_PANE_UID: u64 = 1 << 0;
 
-const KNOWN_CONNECT_FLAGS: u64 = THURM_CONNECT_FLAG_PANE_UID;
+pub(crate) const KNOWN_CONNECT_FLAGS: u64 = THURM_CONNECT_FLAG_PANE_UID;
 
 fn validate_connect_flags(flags: u64, err: *mut *mut c_char) -> bool {
     if flags & !KNOWN_CONNECT_FLAGS != 0 {
@@ -16631,5 +16631,116 @@ command_glob = "sudo *"
             thurm_disconnect(client);
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_socket_connectors_translate_pane_uid_flag_into_hello_capabilities() {
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thurm-ffi-connect-flags-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sock_path = tmp.join("d.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (caps_tx, caps_rx) = std::sync::mpsc::channel::<Vec<String>>();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let env: Envelope = codec::read_message(&mut stream).unwrap().unwrap();
+                let Request::Hello { capabilities, .. } = env.request else {
+                    panic!("expected Hello, got {:?}", env.request);
+                };
+                let mut negotiated: Vec<String> = thurm_proto::CAPABILITIES
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                if capabilities.iter().any(|c| c == thurm_proto::CAP_PANE_UID) {
+                    negotiated.push(thurm_proto::CAP_PANE_UID.to_owned());
+                }
+                caps_tx.send(capabilities).unwrap();
+                codec::write_message(
+                    &mut stream,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            capabilities: negotiated,
+                            build: String::new(),
+                        }),
+                    },
+                )
+                .unwrap();
+                while let Ok(Some(req)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let _ = codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response {
+                            id: req.id,
+                            result: Ok(Response::Ok),
+                        },
+                    );
+                }
+            }
+        });
+
+        let c_sock = CString::new(sock_path.to_str().unwrap()).unwrap();
+        let c_name = CString::new("ffi-flag-test").unwrap();
+        let c_cap = CString::new(thurm_proto::CAP_PANE_UID).unwrap();
+
+        unsafe {
+            // 1. Legacy zero-flags wrapper must NOT advertise CAP_PANE_UID.
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let legacy = thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(err.is_null(), "legacy connect failed");
+            assert!(!legacy.is_null());
+            let legacy_caps = caps_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(
+                !legacy_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
+                "thurm_connect_socket must not advertise CAP_PANE_UID: {legacy_caps:?}"
+            );
+            assert!(!thurm_has_capability(legacy, c_cap.as_ptr()));
+            thurm_disconnect(legacy);
+
+            // 2. Flag-aware connector with THURM_CONNECT_FLAG_PANE_UID MUST advertise CAP_PANE_UID.
+            let opted = thurm_connect_socket_with_flags(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c_name.as_ptr(),
+                THURM_CONNECT_FLAG_PANE_UID,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(err.is_null(), "opted-in connect failed");
+            assert!(!opted.is_null());
+            let opted_caps = caps_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(
+                opted_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
+                "thurm_connect_socket_with_flags(THURM_CONNECT_FLAG_PANE_UID) must advertise CAP_PANE_UID: {opted_caps:?}"
+            );
+            assert!(thurm_has_capability(opted, c_cap.as_ptr()));
+            thurm_disconnect(opted);
+        }
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

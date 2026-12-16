@@ -922,10 +922,11 @@ final class Core {
             var err: UnsafeMutablePointer<CChar>? = nil
             let ptr: OpaquePointer? = host.withCString { cHost in
                 Self.withOptionalCString(passphrase) { cPass in
-                    thurm_direct_connect_host(
+                    thurm_direct_connect_host_with_flags(
                         cHost,
                         "Thurm.app",
                         cPass,
+                        UInt64(THURM_CONNECT_FLAG_PANE_UID),
                         coreEventCallback,
                         coreFrameCallback,
                         ctx,

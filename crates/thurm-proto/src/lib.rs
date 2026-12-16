@@ -6564,6 +6564,10 @@ mod tests {
         );
         let resp = Response::PaneIdentity(ident.clone());
         let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(
+            resp_bytes[0], 59,
+            "Response::PaneIdentity postcard wire tag must stay pinned at 59"
+        );
         let Response::PaneIdentity(decoded) = postcard::from_bytes(&resp_bytes).unwrap() else {
             panic!("expected Response::PaneIdentity");
         };
@@ -6573,6 +6577,10 @@ mod tests {
 
         let list_resp = Response::PanesWithIdentity(vec![ident.clone()]);
         let list_bytes = postcard::to_allocvec(&list_resp).unwrap();
+        assert_eq!(
+            list_bytes[0], 60,
+            "Response::PanesWithIdentity postcard wire tag must stay pinned at 60"
+        );
         let Response::PanesWithIdentity(list_decoded) = postcard::from_bytes(&list_bytes).unwrap()
         else {
             panic!("expected Response::PanesWithIdentity");
@@ -6585,9 +6593,8 @@ mod tests {
         };
         let undo_bytes = postcard::to_allocvec(&undo_resp).unwrap();
         assert_eq!(
-            undo_bytes[0],
-            list_bytes[0] + 1,
-            "UndoRestoredWithIdentity must append right after PanesWithIdentity"
+            undo_bytes[0], 61,
+            "Response::UndoRestoredWithIdentity postcard wire tag must stay pinned at 61"
         );
         let Response::UndoRestoredWithIdentity {
             panes: undo_decoded,
@@ -6607,6 +6614,10 @@ mod tests {
 
         let ev = Event::PaneIdentity(ident.clone());
         let ev_bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(
+            ev_bytes[0], 41,
+            "Event::PaneIdentity postcard wire tag must stay pinned at 41"
+        );
         let Event::PaneIdentity(ev_decoded) = postcard::from_bytes(&ev_bytes).unwrap() else {
             panic!("expected Event::PaneIdentity");
         };

@@ -60,6 +60,7 @@ struct SessionLinkCopyToken: Equatable, Sendable {
 @MainActor
 final class PendingRemoteSessionLink {
     let id = UUID()
+    let openToken: UInt64
     let target: SessionLinkTarget
     weak var toastTarget: TerminalView?
     let toastHandler: (@MainActor (TerminalView, String) -> Void)?
@@ -68,12 +69,14 @@ final class PendingRemoteSessionLink {
     var timeoutWorkItem: DispatchWorkItem?
 
     init(
+        openToken: UInt64,
         target: SessionLinkTarget,
         toastTarget: TerminalView?,
         toastHandler: (@MainActor (TerminalView, String) -> Void)?,
         alertPresenter: (@MainActor (NSAlert) -> Void)?,
         onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)?
     ) {
+        self.openToken = openToken
         self.target = target
         self.toastTarget = toastTarget
         self.toastHandler = toastHandler
@@ -83,21 +86,38 @@ final class PendingRemoteSessionLink {
 }
 
 extension SessionManager {
-    /// Remote supervisor phases that will not automatically finish connecting without user action.
-    static let terminalRemoteReconciliationPhases: Set<String> = [
-        "needs_attention",
-        "not_installed",
-        "upgrade_needed",
-        "disabled",
-        "stopped",
-    ]
+    /// Seeds initial startup reconciliation readiness from enabled `[[remote]]` entries only,
+    /// leaving disabled Direct hosts out of the wait set while keeping them in `config.remoteNames`.
+    func seedStartupPendingRemoteHosts(from cfg: AppConfig) {
+        startupPendingRemoteHosts = Set(cfg.enabledRemoteNames)
+    }
 
-    /// Remote supervisor phases during which a non-direct supervisor (`ssh`, `tailnet`,
-    /// `wireguard`, `iroh`) is actively connecting or running its own automatic retry timer.
-    static let supervisorPendingRemoteReconciliationPhases: Set<String> = [
-        "connecting",
-        "reconnecting",
-    ]
+    /// Whether `status` represents a supervisor state that will NOT automatically finish
+    /// connecting on its own. Non-direct supervisors (`ssh`, `tailnet`, `wireguard`, `iroh`)
+    /// schedule automatic retries after `not_installed` and `upgrade_needed` (setting `retry_at`
+    /// in a follow-up status update), so those phases are retryable rather than terminal.
+    static func isTerminalRemoteReconciliationStatus(_ status: RemoteStatus) -> Bool {
+        switch status.phase {
+        case "disabled", "stopped", "needs_attention":
+            return true
+        case "not_installed", "upgrade_needed":
+            return status.transport == "direct"
+        default:
+            return false
+        }
+    }
+
+    /// Whether `status` represents a non-direct supervisor actively connecting or retrying on its
+    /// own timer (`connecting`, `reconnecting`, `not_installed`, `upgrade_needed`).
+    static func isPendingSupervisorReconciliationStatus(_ status: RemoteStatus) -> Bool {
+        guard status.transport != "direct" else { return false }
+        switch status.phase {
+        case "connecting", "reconnecting", "not_installed", "upgrade_needed":
+            return true
+        default:
+            return false
+        }
+    }
 
     /// Maximum queued cold-launch remote session links retained per host.
     static let maxPendingRemoteSessionLinksPerHost = 16
@@ -110,7 +130,7 @@ extension SessionManager {
         }
     }
 
-    private func isSessionHostConnected(_ host: HostId) -> Bool {
+    func isSessionHostConnected(_ host: HostId) -> Bool {
         isHostConnectedForTesting?(host) ?? sessionLinkTransport.isConnected(host)
     }
 
@@ -121,6 +141,17 @@ extension SessionManager {
         alert.alertStyle = .warning
         alert.messageText = message
         alert.informativeText = "The link points to a session that is not open in Thurm."
+        alert.addButton(withTitle: "OK")
+        return alert
+    }
+
+    /// Warning alert shown when Copy Session Link fails and no visible terminal view can host a
+    /// toast (e.g. a chat-only window with its terminal drawer closed).
+    static func makeCopySessionLinkFailureAlert(message: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not copy session link"
+        alert.informativeText = message
         alert.addButton(withTitle: "OK")
         return alert
     }
@@ -138,16 +169,46 @@ extension SessionManager {
         return TerminalWindowController.visibleToastHost()
     }
 
+    private func visibleCopyNoticeWindow(preferred: TerminalView? = nil) -> NSWindow? {
+        if let window = preferred?.window, window.isVisible, !window.isMiniaturized {
+            return window
+        }
+        if let window = currentController?.window, window.isVisible, !window.isMiniaturized {
+            return window
+        }
+        if let window = NSApp.keyWindow, window.isVisible, !window.isMiniaturized {
+            return window
+        }
+        if let window = NSApp.mainWindow, window.isVisible, !window.isMiniaturized {
+            return window
+        }
+        return liveControllers.compactMap(\.window).first { $0.isVisible && !$0.isMiniaturized }
+    }
+
     private func presentCopySessionLinkToast(
         _ message: String,
         in view: TerminalView?,
         duration: TimeInterval = 2.0,
-        toastHandler: ((String) -> Void)?
+        isFailure: Bool = false,
+        toastHandler: ((String) -> Void)?,
+        alertPresenter: (@MainActor (NSAlert, NSWindow?) -> Void)? = nil
     ) {
         if let toastHandler {
             toastHandler(message)
-        } else {
-            Self.visibleToastView(preferred: view)?.showToast(message, duration: duration)
+        } else if let host = Self.visibleToastView(preferred: view) {
+            host.showToast(message, duration: duration)
+        } else if isFailure {
+            tlog("copy session link failed: \(message)")
+            let alert = Self.makeCopySessionLinkFailureAlert(message: message)
+            let targetWindow = visibleCopyNoticeWindow(preferred: view)
+            if let alertPresenter {
+                alertPresenter(alert, targetWindow)
+            } else if let targetWindow {
+                alert.beginSheetModal(for: targetWindow)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
         }
     }
 
@@ -156,7 +217,7 @@ extension SessionManager {
     func isAwaitingRemoteReconciliation(for host: HostId) -> Bool {
         guard host != localHost, config.remoteNames.contains(host) else { return false }
         let status = sessionLinkTransport.remoteStatus(host)
-        if let phase = status?.phase, Self.terminalRemoteReconciliationPhases.contains(phase) {
+        if let status, Self.isTerminalRemoteReconciliationStatus(status) {
             return false
         }
         if reconcilingRemoteEpochs[host] != nil {
@@ -165,12 +226,27 @@ extension SessionManager {
         if startupPendingRemoteHosts.contains(host) {
             return true
         }
-        if let status,
-           status.transport != "direct",
-           Self.supervisorPendingRemoteReconciliationPhases.contains(status.phase) {
+        if let status, Self.isPendingSupervisorReconciliationStatus(status) {
             return true
         }
         return sessionLinkTransport.isConnecting(host) || sessionLinkTransport.hasPendingRetry(host)
+    }
+
+    /// Returns the cached UID for `pane` only when it belongs to a live, reconciled connection.
+    /// For remote panes, cached metadata from a prior connection is never trusted while the host
+    /// is unconfigured, disconnected, or still reconciling its current connection snapshot.
+    private func liveSessionUID(for pane: PaneKey) -> String? {
+        if pane.isRemote {
+            let host = pane.host
+            guard config.remoteNames.contains(host),
+                  isSessionHostConnected(host),
+                  reconcilingRemoteEpochs[host] == nil,
+                  !startupPendingRemoteHosts.contains(host)
+            else {
+                return nil
+            }
+        }
+        return panes[pane]?.uid
     }
 
     /// Readiness-aware entry point for `thurm://session` links (used by `AppDelegate.openExternal`).
@@ -190,10 +266,10 @@ extension SessionManager {
         let openToken = sessionLinkOpenToken
         let pane = target.pane
         if pane.isRemote,
-           let expectedUID = target.uid,
-           !(hasSessionPane(pane) && panes[pane]?.uid == expectedUID),
+           target.uid != nil,
            isAwaitingRemoteReconciliation(for: pane.host) {
             enqueuePendingRemoteSessionLink(
+                openToken: openToken,
                 target: target,
                 toastTarget: toastTarget,
                 toastHandler: toastHandler,
@@ -205,7 +281,7 @@ extension SessionManager {
         if let expectedUID = target.uid,
            ExternalRoute.isValidSessionUID(expectedUID),
            hasSessionPane(pane),
-           panes[pane]?.uid == nil,
+           liveSessionUID(for: pane) == nil,
            (!pane.isRemote || config.remoteNames.contains(pane.host)),
            isSessionHostConnected(pane.host),
            sessionLinkTransport.supportsPaneUID(pane.host) {
@@ -219,12 +295,25 @@ extension SessionManager {
                 guard self.sessionLinkOpenToken == openToken else {
                     return
                 }
+                if pane.isRemote && self.isAwaitingRemoteReconciliation(for: host) {
+                    self.enqueuePendingRemoteSessionLink(
+                        openToken: openToken,
+                        target: target,
+                        toastTarget: toastTarget,
+                        toastHandler: toastHandler,
+                        alertPresenter: alertPresenter,
+                        onResolved: onResolved
+                    )
+                    return
+                }
                 let verifiedLiveUID: String?
-                if let cachedUID = self.panes[pane]?.uid {
+                if let cachedUID = self.liveSessionUID(for: pane) {
                     verifiedLiveUID = cachedUID
                 } else if self.sessionLinkTransport.connectionEpoch(host) == epoch,
                           self.isSessionHostConnected(host),
-                          (!pane.isRemote || self.config.remoteNames.contains(host)),
+                          (!pane.isRemote || (self.config.remoteNames.contains(host)
+                                              && self.reconcilingRemoteEpochs[host] == nil
+                                              && !self.startupPendingRemoteHosts.contains(host))),
                           self.hasSessionPane(pane),
                           let info,
                           info.key == pane,
@@ -257,6 +346,7 @@ extension SessionManager {
     }
 
     private func enqueuePendingRemoteSessionLink(
+        openToken: UInt64,
         target: SessionLinkTarget,
         toastTarget: TerminalView?,
         toastHandler: (@MainActor (TerminalView, String) -> Void)?,
@@ -265,6 +355,7 @@ extension SessionManager {
     ) {
         let host = target.pane.host
         let entry = PendingRemoteSessionLink(
+            openToken: openToken,
             target: target,
             toastTarget: toastTarget,
             toastHandler: toastHandler,
@@ -301,16 +392,6 @@ extension SessionManager {
             pendingRemoteSessionLinks[host] = queue
         }
         resolvePendingRemoteSessionLink(entry)
-    }
-
-    /// Applies an initial remote pane snapshot to `panes` and marks remote reconciliation complete
-    /// for `host`, draining any queued UID-pinned cold-launch links for `host`.
-    func applyRemotePaneSnapshotForSessionLinks(_ infos: [PaneInfo], host: HostId, epoch: Int? = nil) {
-        for info in infos {
-            if panes[info.key] == nil { panes[info.key] = info }
-            paneInfoUpdated(info)
-        }
-        noteRemoteReconciliationCompleted(host, epoch: epoch)
     }
 
     /// Marks initial pane reconciliation complete for `host` and drains any queued session links.
@@ -355,6 +436,9 @@ extension SessionManager {
     }
 
     private func resolvePendingRemoteSessionLink(_ entry: PendingRemoteSessionLink) {
+        guard sessionLinkOpenToken == entry.openToken else {
+            return
+        }
         let resolution = openSessionLink(
             entry.target,
             toastTarget: entry.toastTarget,
@@ -376,7 +460,7 @@ extension SessionManager {
     ) -> ExternalRoute.SessionLinkResolution {
         resolveAndApplySessionLink(
             target,
-            liveUID: panes[target.pane]?.uid,
+            liveUID: liveSessionUID(for: target.pane),
             toastTarget: toastTarget,
             toastHandler: toastHandler,
             alertPresenter: alertPresenter
@@ -467,6 +551,7 @@ extension SessionManager {
         pasteboardChangeCount: (@MainActor () -> Int)? = nil,
         pasteboardWriter: (@MainActor (String) -> Bool)? = nil,
         toastHandler: (@MainActor (String) -> Void)? = nil,
+        alertPresenter: (@MainActor (NSAlert, NSWindow?) -> Void)? = nil,
         completion: (@MainActor (String?) -> Void)? = nil
     ) -> String? {
         guard pane.id > 0, ExternalRoute.isValidSessionHost(pane.host) else {
@@ -491,7 +576,9 @@ extension SessionManager {
                     "Session link unavailable — could not verify session identity",
                     in: view,
                     duration: 3.5,
-                    toastHandler: toastHandler
+                    isFailure: true,
+                    toastHandler: toastHandler,
+                    alertPresenter: alertPresenter
                 )
                 completion?(nil)
                 return nil
@@ -501,6 +588,7 @@ extension SessionManager {
                 in: view,
                 pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
+                alertPresenter: alertPresenter,
                 completion: completion
             )
         }
@@ -513,6 +601,7 @@ extension SessionManager {
                 in: view,
                 pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
+                alertPresenter: alertPresenter,
                 completion: completion
             )
         }
@@ -523,7 +612,9 @@ extension SessionManager {
                 "Session link unavailable — host is not connected",
                 in: view,
                 duration: 3.5,
-                toastHandler: toastHandler
+                isFailure: true,
+                toastHandler: toastHandler,
+                alertPresenter: alertPresenter
             )
             completion?(nil)
             return nil
@@ -534,7 +625,9 @@ extension SessionManager {
                 "Session link unavailable — update daemon to copy verified links",
                 in: view,
                 duration: 3.5,
-                toastHandler: toastHandler
+                isFailure: true,
+                toastHandler: toastHandler,
+                alertPresenter: alertPresenter
             )
             completion?(nil)
             return nil
@@ -562,7 +655,9 @@ extension SessionManager {
                     "Session link unavailable — could not verify session identity",
                     in: view,
                     duration: 3.5,
-                    toastHandler: toastHandler
+                    isFailure: true,
+                    toastHandler: toastHandler,
+                    alertPresenter: alertPresenter
                 )
                 completion?(nil)
                 return
@@ -572,6 +667,7 @@ extension SessionManager {
                 in: view,
                 pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
+                alertPresenter: alertPresenter,
                 completion: completion
             )
         }
@@ -584,13 +680,29 @@ extension SessionManager {
         in view: TerminalView?,
         pasteboardWriter: @MainActor (String) -> Bool,
         toastHandler: (@MainActor (String) -> Void)?,
+        alertPresenter: (@MainActor (NSAlert, NSWindow?) -> Void)?,
         completion: (@MainActor (String?) -> Void)?
     ) -> String? {
         guard pasteboardWriter(text) else {
+            presentCopySessionLinkToast(
+                "Could not copy session link to the clipboard",
+                in: view,
+                duration: 3.5,
+                isFailure: true,
+                toastHandler: toastHandler,
+                alertPresenter: alertPresenter
+            )
             completion?(nil)
             return nil
         }
-        presentCopySessionLinkToast("Copied session link", in: view, duration: 2.0, toastHandler: toastHandler)
+        presentCopySessionLinkToast(
+            "Copied session link",
+            in: view,
+            duration: 2.0,
+            isFailure: false,
+            toastHandler: toastHandler,
+            alertPresenter: alertPresenter
+        )
         completion?(text)
         return text
     }

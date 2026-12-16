@@ -290,7 +290,15 @@ final class ExternalRouteTests: XCTestCase {
             .notFound(message: "Host \"devbox\" is not connected")
         )
         XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedRemote, hasPane: true, liveUID: "abc123", isHostConfigured: true, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not connected")
+        )
+        XCTAssertEqual(
             ExternalRoute.resolveSession(pinnedRemote, hasPane: true, liveUID: nil, isHostConfigured: false, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not configured")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedRemote, hasPane: true, liveUID: "abc123", isHostConfigured: false, isHostConnected: false),
             .notFound(message: "Host \"devbox\" is not configured")
         )
         XCTAssertEqual(

@@ -281,7 +281,7 @@ impl Outgoing {
             event: Event::PaneInfo(st.info.clone()),
             push_kind: None,
             shell_title: st.shell_title.clone(),
-            pane_uid: Some(st.uid.clone()),
+            pane_uid: st.uid.clone(),
             escalated: st.agent.is_permission_escalated(),
         }
     }
@@ -294,8 +294,8 @@ impl Outgoing {
                 st.shell_title.clone(),
             )),
             push_kind: None,
-            shell_title: st.shell_title.clone(),
-            pane_uid: Some(st.uid.clone()),
+            shell_title: None,
+            pane_uid: st.uid.clone(),
             escalated: st.agent.is_permission_escalated(),
         }
     }
@@ -2542,7 +2542,6 @@ fn classify_outbound(
                         | Response::PanesWithTitles(_)
                         | Response::PanesWithIdentity(_)
                         | Response::UndoRestored { .. }
-                        | Response::UndoRestoredWithIdentity { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
                         | Response::HostBookWriters(_)
@@ -3379,9 +3378,6 @@ impl PendingInputMeta {
 
 pub struct Pane {
     pub id: PaneId,
-    /// Non-reused per-pane session identifier, immutable for the lifetime of this pane and
-    /// preserved across snapshot restore, undo-close, and in-place daemon upgrade handoff.
-    pub uid: String,
     pub state: Mutex<PaneState>,
     /// Per-pane JSONL transcript parser guarded separately from `state` so file reads,
     /// directory walks, and full-file parses never block PTY output or hooks.
@@ -3898,8 +3894,10 @@ pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
     pub info: PaneInfo,
-    /// Non-reused per-pane session identifier (mirrors `Pane::uid`).
-    pub(super) uid: String,
+    /// Non-reused per-pane session identifier, immutable once minted and preserved across
+    /// snapshot restore, undo-close, and in-place daemon upgrade handoff. `None` only when
+    /// an adopted legacy pane could not mint OS entropy without dropping its live PTY.
+    pub(super) uid: Option<String>,
     /// Raw non-empty terminal/shell title (OSC 0/2), preserved even while `info.title`
     /// carries a generated or renamed agent session topic.
     pub(super) shell_title: Option<String>,
@@ -4143,7 +4141,7 @@ pub(super) struct InstallPane {
     pub(super) term: Terminal,
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
-    pub(super) uid: String,
+    pub(super) uid: Option<String>,
     pub(super) command: Option<Vec<String>>,
     pub(super) direct_launcher: bool,
     pub(super) direct_launcher_agent: Option<String>,
@@ -5239,11 +5237,6 @@ impl Daemon {
         let is_pane_presence = matches!(event, Event::PanePresence { .. });
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let ev_pane = event_pane_id(&event);
-        let pane_uid = pane_uid.or_else(|| {
-            (pane_info || pane_titles_only)
-                .then(|| ev_pane.and_then(|id| self.pane(id).map(|p| p.uid.clone())))
-                .flatten()
-        });
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             if exclude_client == Some(c.id) {

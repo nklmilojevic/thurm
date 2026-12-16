@@ -49,9 +49,9 @@ typedef void (*thurm_event_cb)(void *ctx, const char *json);
  * refresh. Coalesced: called at most once per frame the daemon sends. */
 typedef void (*thurm_frame_cb)(void *ctx, thurm_pane_id pane);
 
-/* Optional client capability flags for `thurm_connect_with_flags` and
- * `thurm_connect_socket_with_flags`. Combine with bitwise OR; pass 0 for the default
- * `thurm_connect` / `thurm_connect_socket` capability set. */
+/* Optional client capability flags for `thurm_connect_with_flags`,
+ * `thurm_connect_socket_with_flags`, and `thurm_direct_connect_host_with_flags`. Combine with
+ * bitwise OR; pass 0 for the default capability set. */
 #define THURM_CONNECT_FLAG_PANE_UID ((uint64_t)1u << 0)
 
 /* Connect to the daemon, spawning `daemon_path` (the thurmd executable, e.g. inside the app
@@ -1018,6 +1018,13 @@ char *thurm_remote_add_with_wireguard(const char *name, const char *address,
 thurm_client *thurm_direct_connect_host(const char *host_name, const char *client_name,
                                         const char *passphrase, thurm_event_cb on_event,
                                         thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Like `thurm_direct_connect_host`, with optional capability opt-in flags
+ * (`THURM_CONNECT_FLAG_*`). */
+thurm_client *thurm_direct_connect_host_with_flags(const char *host_name, const char *client_name,
+                                                   const char *passphrase, uint64_t flags,
+                                                   thurm_event_cb on_event,
+                                                   thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* Probe the SSH host key of `address` (`user`, `wireguard_profile`, `host_keys_json` may be
  * NULL) during KEX without running userauth. Blocks; call off the main thread. Returns heap-
