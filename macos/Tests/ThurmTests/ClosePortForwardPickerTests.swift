@@ -246,8 +246,14 @@ final class ClosePortForwardPickerTests: XCTestCase {
         }
         XCTAssertEqual(ClosePortForwardPicker.filterRows(rows, query: "3").map(\.action), [.closeOne(f1)])
 
-        // Explicit bulk phrases still match Close All.
-        XCTAssertEqual(ClosePortForwardPicker.filterRows(rows, query: "all").first?.action, .closeAll([f1, f2]))
+        // Explicit multi-word bulk phrases still match Close All, while bare "all" does not
+        // collide with valid host names (e.g. a remote named "all" or "dev-all").
+        XCTAssertFalse(
+            ClosePortForwardPicker.filterRows(rows, query: "all").contains {
+                if case .closeAll = $0.action { return true }
+                return false
+            }
+        )
         for alias in ["close all", "  CLOSE   ALL  ", "stop all", "close all port forwards"] {
             XCTAssertEqual(
                 ClosePortForwardPicker.filterRows(rows, query: alias).map(\.action),
@@ -255,6 +261,23 @@ final class ClosePortForwardPickerTests: XCTestCase {
                 "expected '\(alias)' to match .closeAll"
             )
         }
+
+        let hostNamedAll = forward(id: 3, host: "all", remote: 3000, local: 3000)
+        let hostNamedAllRows = ClosePortForwardPicker.rows(for: [hostNamedAll, f2])
+        let hostNamedAllMatches = ClosePortForwardPicker.filterRows(hostNamedAllRows, query: "all")
+        XCTAssertEqual(hostNamedAllMatches.first?.action, .closeOne(hostNamedAll))
+        XCTAssertFalse(hostNamedAllMatches.contains {
+            if case .closeAll = $0.action { return true }
+            return false
+        })
+        let hostContainingAll = forward(id: 4, host: "dev-all", remote: 3000, local: 3000)
+        let hostContainingAllRows = ClosePortForwardPicker.rows(for: [hostContainingAll, f2])
+        let hostContainingAllMatches = ClosePortForwardPicker.filterRows(hostContainingAllRows, query: "all")
+        XCTAssertEqual(hostContainingAllMatches.first?.action, .closeOne(hostContainingAll))
+        XCTAssertFalse(hostContainingAllMatches.contains {
+            if case .closeAll = $0.action { return true }
+            return false
+        })
     }
 
     func testCommandPalettePickerKeyboardFilteringAndSelection() throws {

@@ -140,7 +140,6 @@ enum ClosePortForwardPicker {
     static let emptySearchStatus = "No matching port forwards"
 
     private static let bulkCloseAliases: Set<String> = [
-        "all",
         "close all",
         "stop all",
         "close all forwards",
@@ -286,7 +285,7 @@ enum ClosePortForwardPicker {
         let scored: [(Int, Int, Row)] = rows.enumerated().compactMap { entry in
             if case .closeAll = entry.element.action {
                 guard bulkCloseAliases.contains(normalizedQuery) else { return nil }
-                return (0, entry.offset, entry.element)
+                return (Int.max, entry.offset, entry.element)
             }
             var total = 0
             for token in tokens {
