@@ -133,6 +133,103 @@ fn an_upload_handled_after_its_client_left_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Client disconnect is serialized with `PaneCwd` publication and paste under one `client.exit`
+/// guard: a sender removed before the commit gate stops the batch before any publication runs,
+/// while a disconnect arriving once commit has begun waits until paste completes.
+#[test]
+fn commit_and_paste_serializes_client_disconnect_with_commit_gate() {
+    let dir = std::env::temp_dir().join(format!("thurm-commit-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Case 1: Sender removed from `clients` and marked `gone` BEFORE `transfers.client_gone`
+    // runs (the exact mid-`remove_client` window before the commit gate). The commit closure MUST
+    // NOT run at all.
+    let (departing, _rx1) = daemon.add_client();
+    let departing_id = departing.id;
+    {
+        let _exit = departing.exit.lock();
+        daemon.clients.lock().remove(&departing_id);
+        departing.gone.store(true, Ordering::SeqCst);
+    }
+    let commit_ran = Arc::new(AtomicBool::new(false));
+    let commit_ran_inner = commit_ran.clone();
+    let res = daemon.commit_and_paste_for(departing_id, pane, move || {
+        commit_ran_inner.store(true, Ordering::SeqCst);
+        CommitAction::Paste {
+            value: vec!["should-not-publish".to_owned()],
+            published: vec!["should-not-publish".to_owned()],
+            text: "should-not-publish ".to_owned(),
+        }
+    });
+    assert!(
+        matches!(res, CommitAndPasteOutcome::PreflightFailed(ref e) if e.contains("went away")),
+        "expected PreflightFailed for departed sender"
+    );
+    assert!(
+        !commit_ran.load(Ordering::SeqCst),
+        "commit gate and publication must never run once the sender has been removed"
+    );
+
+    // Case 2: Once `commit_and_paste_for` acquires `client.exit`, a concurrent `remove_client`
+    // waits until both publication and paste finish cleanly.
+    let (active, _rx2) = daemon.add_client();
+    let active_id = active.id;
+    let (in_commit_tx, in_commit) = crossbeam_channel::bounded(1);
+    let (release_tx, release) = crossbeam_channel::bounded::<()>(1);
+    let worker = {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || {
+            daemon.commit_and_paste_for(active_id, pane, || {
+                in_commit_tx.send(()).unwrap();
+                let _ = release.recv();
+                CommitAction::Paste {
+                    value: vec!["published.txt".to_owned()],
+                    published: vec!["published.txt".to_owned()],
+                    text: "published.txt ".to_owned(),
+                }
+            })
+        })
+    };
+    in_commit.recv().unwrap();
+    let (left_tx, left) = crossbeam_channel::bounded(1);
+    {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || {
+            daemon.remove_client(active_id);
+            let _ = left_tx.send(());
+        });
+    }
+    assert!(
+        left.recv_timeout(Duration::from_millis(250)).is_err(),
+        "remove_client must wait until commit and paste finish under client.exit"
+    );
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        worker.join().unwrap(),
+        CommitAndPasteOutcome::Pasted(paths) if paths == vec!["published.txt".to_owned()]
+    ));
+    left.recv_timeout(Duration::from_secs(5))
+        .expect("remove_client did not finish after commit_and_paste_for dropped exit guard");
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A job that reports and exits at once can have given the terminal back by the time its
 /// bytes are parsed: the report is the group's that had it when they were read.
 #[test]

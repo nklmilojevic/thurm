@@ -3396,7 +3396,22 @@ fn cwd_upload_tight_budget_reserves_multilevel_dirs_while_stream_waits_for_end()
     ]);
     let (c, _rx) = env.connect();
     let cwd = work_dir(&env);
-    let pane = cat_pane(&c, &cwd);
+    // Avoid `cat_pane` (`cat > out.txt`) which creates `out.txt` asynchronously inside `cwd` and
+    // would race the tight 1-block/1-inode budget checked below.
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec cat > /dev/null".into(),
+            ]),
+            cwd: Some(cwd.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
 
     let t_dir = c
         .upload_begin_with(
@@ -3589,5 +3604,88 @@ fn cwd_upload_linux_refuses_removed_cwd_even_with_decoy_deleted_dir() {
     assert!(
         !decoy_dir.join("payload.txt").exists(),
         "upload must NEVER land in the decoy `(deleted)` directory"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cwd_upload_linux_search_only_cwd_never_falls_back_to_stale_osc7() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let env = Env::new("transfer-cwd-linux-search-only");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let stale_dir = env.dir.join("stale_writable");
+    let search_only_dir = env.dir.join("search_only");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::create_dir_all(&search_only_dir).unwrap();
+
+    // Emit OSC 7 pointing to `stale_dir`, then `cd` into `search_only_dir` without updating OSC 7.
+    let script = format!(
+        "printf '\\033]7;file://localhost{}\\007' && cd '{}' && printf 'READY\\n' && exec cat > /dev/null",
+        stale_dir.display(),
+        search_only_dir.display()
+    );
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), script]),
+            cwd: Some(stale_dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    eventually(5, "READY did not appear", || {
+        capture(&c, pane).contains("READY")
+    });
+    eventually(5, "OSC 7 stale CWD was not recorded", || {
+        matches!(
+            c.request(Request::PaneInfo { pane }),
+            Ok(Response::PaneInfo(ref info))
+                if info.cwd.as_deref() == Some(stale_dir.to_str().unwrap())
+        )
+    });
+
+    // Restrict the live CWD to search-only (`0o100`: traversable, neither readable nor writable).
+    std::fs::set_permissions(&search_only_dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+    let src = env.dir.join("secret.txt");
+    std::fs::write(&src, b"must-not-hit-stale").unwrap();
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let res = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(src)],
+        UploadOptions {
+            destination: UploadDestination::PaneCwd,
+            allow_folders: true,
+        },
+        &Cancel::default(),
+        |_| {},
+    );
+
+    // Restore permissions before assertions so temp-dir cleanup always succeeds.
+    let _ = std::fs::set_permissions(&search_only_dir, std::fs::Permissions::from_mode(0o700));
+
+    assert!(
+        res.is_err(),
+        "upload to search-only live CWD must be refused instead of falling back to stale OSC 7"
+    );
+    assert!(
+        !stale_dir.join("secret.txt").exists(),
+        "stale OSC 7 directory must receive nothing"
+    );
+    assert!(
+        !search_only_dir.join("secret.txt").exists(),
+        "search-only live CWD must receive nothing"
     );
 }

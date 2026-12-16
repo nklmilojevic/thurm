@@ -106,6 +106,19 @@ pub struct LiveCwd {
     pub identity: Option<(std::os::fd::OwnedFd, u64, u64)>,
 }
 
+/// Outcome of querying a process's live working directory for upload admission.
+pub enum LiveCwdLookup {
+    /// Authoritative live working directory (with pinned FD + `(dev, ino)` identity on Linux).
+    Resolved(LiveCwd),
+    /// The OS supports authoritative live lookup for this PID, but the lookup failed (e.g.
+    /// inaccessible `/proc/<pid>/cwd` or exited process). Callers must not fall back to a stale
+    /// reported CWD for a new batch.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Failed,
+    /// Live lookup is not available on this platform or for an unknown PID.
+    Unavailable,
+}
+
 /// Byte-preserving working directory of `pid`. Unlike [`cwd`], returns the exact OS path
 /// bytes without lossy UTF-8 replacement so filesystem operations never open a mismatched
 /// directory.
@@ -114,39 +127,44 @@ pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
-/// Opens `/proc/<pid>/cwd` directly as a directory and returns its pathname together with its
-/// open descriptor and `(dev, ino)` identity for upload admission.
+/// Opens `/proc/<pid>/cwd` directly with `O_PATH | O_DIRECTORY` (so read permission on the
+/// directory is not required) and returns its pathname together with its open descriptor and
+/// `(dev, ino)` identity for upload admission.
 #[cfg(target_os = "linux")]
-pub fn live_cwd(pid: u32) -> Option<LiveCwd> {
+pub fn live_cwd(pid: u32) -> LiveCwdLookup {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let link = format!("/proc/{pid}/cwd");
-    let c_link = CString::new(link.as_bytes()).ok()?;
+    let Ok(c_link) = CString::new(link.as_bytes()) else {
+        return LiveCwdLookup::Failed;
+    };
     let fd = unsafe {
         libc::open(
             c_link.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
-        return None;
+        return LiveCwdLookup::Failed;
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0
         || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
     {
-        return None;
+        return LiveCwdLookup::Failed;
     }
     // Resolve the pathname through `/proc/self/fd/<fd>` so it corresponds to the exact directory
     // descriptor just opened rather than racing a second lookup of `/proc/<pid>/cwd`.
-    let path = std::fs::read_link(format!("/proc/self/fd/{}", owned.as_raw_fd()))
+    let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", owned.as_raw_fd()))
         .or_else(|_| std::fs::read_link(&link))
-        .ok()?;
+    else {
+        return LiveCwdLookup::Failed;
+    };
     #[allow(clippy::unnecessary_cast)]
     let id = (st.st_dev as u64, st.st_ino as u64);
-    Some(LiveCwd {
+    LiveCwdLookup::Resolved(LiveCwd {
         path,
         identity: Some((owned, id.0, id.1)),
     })
@@ -322,11 +340,14 @@ pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn live_cwd(pid: u32) -> Option<LiveCwd> {
-    cwd_path(pid).map(|path| LiveCwd {
-        path,
-        identity: None,
-    })
+pub fn live_cwd(pid: u32) -> LiveCwdLookup {
+    match cwd_path(pid) {
+        Some(path) => LiveCwdLookup::Resolved(LiveCwd {
+            path,
+            identity: None,
+        }),
+        None => LiveCwdLookup::Unavailable,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -351,8 +372,8 @@ pub fn cwd_path(_pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn live_cwd(_pid: u32) -> Option<LiveCwd> {
-    None
+pub fn live_cwd(_pid: u32) -> LiveCwdLookup {
+    LiveCwdLookup::Unavailable
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -513,6 +534,35 @@ mod tests {
         drop(master);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn stderr_device() {
+        use std::os::unix::fs::MetadataExt;
+        let device = |stderr: std::process::Stdio| {
+            let mut child = crate::pty::spawn_locked(
+                std::process::Command::new("sleep").arg("30").stderr(stderr),
+            )
+            .unwrap();
+            let device = stderr_tty(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            device
+        };
+        let null = std::fs::metadata("/dev/null").unwrap().rdev();
+        assert_eq!(device(std::process::Stdio::null()), Some(null));
+        // A regular file on stderr is not a terminal character device (`None`).
+        let log_path = std::env::temp_dir().join(format!("thurm-stderr-tty-{}.log", std::process::id()));
+        let log_file = std::fs::File::create(&log_path).unwrap();
+        assert_eq!(device(log_file.into()), None);
+        let _ = std::fs::remove_file(&log_path);
+        // A terminal's, as its own `stat` gives it.
+        let (master, slave) = crate::pty::open_pty_pair(None).unwrap();
+        let slave = std::fs::File::from(slave);
+        let terminal = slave.metadata().unwrap().rdev();
+        assert_eq!(device(slave.into()), Some(terminal));
+        drop(master);
+    }
+
     /// pid, ppid, name, job, stdin.
     type Row = (u32, u32, &'static str, Option<Job>, Option<u64>);
 
@@ -543,6 +593,7 @@ mod tests {
     struct ArgvTable {
         inner: Table,
         argvs: Vec<(u32, Vec<&'static str>)>,
+        stderrs: Vec<(u32, Option<u64>)>,
     }
 
     impl Procs for ArgvTable {
@@ -563,6 +614,12 @@ mod tests {
         }
         fn stdin(&self, pid: u32) -> Option<u64> {
             self.inner.stdin(pid)
+        }
+        fn stderr(&self, pid: u32) -> Option<u64> {
+            if let Some((_, err)) = self.stderrs.iter().find(|(p, _)| *p == pid) {
+                return *err;
+            }
+            self.inner.stderr(pid)
         }
         fn dev_tty(&self) -> Option<u64> {
             self.inner.dev_tty()
@@ -682,6 +739,7 @@ mod tests {
                 (271, 270, "sh", on(271, PANE, 271), Some(PANE)),
             ]),
             argvs: vec![(271, vec!["/bin/sh", "/tmp/fg_job.sh"])],
+            stderrs: vec![],
         };
         assert_eq!(
             cwd_pid_in(Some(270), Some(271), &noninteractive_script),
@@ -694,10 +752,63 @@ mod tests {
                 (281, 280, "bash", on(281, PANE, 281), Some(PANE)),
             ]),
             argvs: vec![(281, vec!["bash", "-c", "cd /tmp && sleep 10"])],
+            stderrs: vec![],
         };
         assert_eq!(
             cwd_pid_in(Some(280), Some(281), &noninteractive_cmd),
             Some(280)
+        );
+
+        // Nested `bash -O extglob` and `bash +O extglob` consume their option-name operand and
+        // run interactively on the pane terminal, supplying the active CWD.
+        let bash_shopt = ArgvTable {
+            inner: Table(vec![
+                (282, 1, "zsh", on(282, PANE, 283), Some(PANE)),
+                (283, 282, "bash", on(283, PANE, 283), Some(PANE)),
+            ]),
+            argvs: vec![(283, vec!["bash", "-O", "extglob"])],
+            stderrs: vec![(283, Some(PANE))],
+        };
+        assert_eq!(cwd_pid_in(Some(282), Some(283), &bash_shopt), Some(283));
+
+        // Nested `bash -s` with stdin and stderr on the pane terminal runs interactively
+        // (even with positional operands, which are `$1`, not a script file).
+        let bash_dash_s = ArgvTable {
+            inner: Table(vec![
+                (284, 1, "zsh", on(284, PANE, 285), Some(PANE)),
+                (285, 284, "bash", on(285, PANE, 285), Some(PANE)),
+            ]),
+            argvs: vec![(285, vec!["bash", "-s", "arg1"])],
+            stderrs: vec![(285, Some(PANE))],
+        };
+        assert_eq!(cwd_pid_in(Some(284), Some(285), &bash_dash_s), Some(285));
+
+        // Implicitly interactive Bash with pane stdin but redirected file stderr starts
+        // non-interactively and MUST NOT override the outer shell's CWD; explicit `-i` still does.
+        let bash_redirected_stderr = ArgvTable {
+            inner: Table(vec![
+                (286, 1, "zsh", on(286, PANE, 287), Some(PANE)),
+                (287, 286, "bash", on(287, PANE, 287), Some(PANE)),
+            ]),
+            argvs: vec![(287, vec!["bash"])],
+            stderrs: vec![(287, None)],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(286), Some(287), &bash_redirected_stderr),
+            Some(286)
+        );
+
+        let bash_explicit_i_redirected_stderr = ArgvTable {
+            inner: Table(vec![
+                (288, 1, "zsh", on(288, PANE, 289), Some(PANE)),
+                (289, 288, "bash", on(289, PANE, 289), Some(PANE)),
+            ]),
+            argvs: vec![(289, vec!["bash", "-i"])],
+            stderrs: vec![(289, None)],
+        };
+        assert_eq!(
+            cwd_pid_in(Some(288), Some(289), &bash_explicit_i_redirected_stderr),
+            Some(289)
         );
 
         let piped_shell = Table(vec![
@@ -714,39 +825,79 @@ mod tests {
     #[test]
     fn interactive_shell_argv_distinguishes_prompts_from_scripts() {
         let mk = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert!(is_interactive_shell_argv("bash", &mk(&["bash"])));
-        assert!(is_interactive_shell_argv(
-            "bash",
-            &mk(&["bash", "--norc", "--noprofile", "-i"])
-        ));
-        assert!(is_interactive_shell_argv("zsh", &mk(&["-zsh", "-f"])));
-        assert!(is_interactive_shell_argv(
-            "fish",
-            &mk(&["fish", "-C", "cd /tmp"])
-        ));
-        assert!(is_interactive_shell_argv(
-            "bash",
-            &mk(&["bash", "-o", "pipefail"])
-        ));
-        assert!(!is_interactive_shell_argv(
-            "sh",
-            &mk(&["/bin/sh", "/tmp/job.sh"])
-        ));
-        assert!(!is_interactive_shell_argv(
-            "bash",
-            &mk(&["bash", "-c", "cd /tmp && sleep 1"])
-        ));
-        assert!(!is_interactive_shell_argv(
-            "bash",
-            &mk(&["bash", "-ic", "echo hi"])
-        ));
-        assert!(!is_interactive_shell_argv(
-            "fish",
-            &mk(&["fish", "--command", "echo hi"])
-        ));
-        assert!(!is_interactive_shell_argv("sh", &mk(&["sh", "-s"])));
-        assert!(is_interactive_shell_argv("sh", &mk(&["sh", "-is"])));
-        assert!(!is_interactive_shell_argv("python3", &mk(&["python3"])));
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "--norc", "--noprofile", "-i"])),
+            ShellInteractivity::Explicit
+        );
+        assert_eq!(
+            classify_shell_argv("zsh", &mk(&["-zsh", "-f"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("fish", &mk(&["fish", "-C", "cd /tmp"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-o", "pipefail"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-O", "extglob"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "+O", "extglob"])),
+            ShellInteractivity::Implicit
+        );
+        // `-O` does not consume a following positional argument for non-Bash shells.
+        assert_eq!(
+            classify_shell_argv("zsh", &mk(&["zsh", "-O", "/tmp/script.zsh"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-s"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-s", "arg1", "arg2"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-s", "--", "arg1"])),
+            ShellInteractivity::Implicit
+        );
+        assert_eq!(
+            classify_shell_argv("sh", &mk(&["/bin/sh", "/tmp/job.sh"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-c", "cd /tmp && sleep 1"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("bash", &mk(&["bash", "-ic", "echo hi"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("fish", &mk(&["fish", "--command", "echo hi"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("sh", &mk(&["sh", "-s"])),
+            ShellInteractivity::NonInteractive
+        );
+        assert_eq!(
+            classify_shell_argv("sh", &mk(&["sh", "-is"])),
+            ShellInteractivity::Explicit
+        );
+        assert_eq!(
+            classify_shell_argv("python3", &mk(&["python3"])),
+            ShellInteractivity::NonInteractive
+        );
     }
 
     #[test]
@@ -4338,16 +4489,27 @@ fn cwd_pid_in(pane_pid: Option<u32>, raw_pgrp: Option<u32>, procs: &impl Procs) 
     Some(current)
 }
 
-/// Returns true when `argv` invokes shell `name` interactively rather than executing a `-c`
-/// command string or script file.
-fn is_interactive_shell_argv(name: &str, argv: &[String]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellInteractivity {
+    /// Non-interactive invocation (script file, `-c`/`--command`, `--version`, `--help`, etc.).
+    NonInteractive,
+    /// Interactive when connected to the pane terminal (for Bash, both stdin and stderr).
+    Implicit,
+    /// Explicitly forced interactive via `-i` or `--interactive`.
+    Explicit,
+}
+
+/// Classifies whether `argv` invokes shell `name` interactively (explicitly or implicitly)
+/// rather than executing a `-c` command string or script file.
+fn classify_shell_argv(name: &str, argv: &[String]) -> ShellInteractivity {
     if !is_shell_program(name) {
-        return false;
+        return ShellInteractivity::NonInteractive;
     }
     let Some((_prog, args)) = argv.split_first() else {
-        return false;
+        return ShellInteractivity::NonInteractive;
     };
     let base = name.trim_start_matches('-');
+    let is_bash = base == "bash";
     let mut i = 0;
     let mut explicit_interactive = false;
     let mut read_stdin = false;
@@ -4355,14 +4517,16 @@ fn is_interactive_shell_argv(name: &str, argv: &[String]) -> bool {
         let arg = &args[i];
         if arg == "--" {
             if i + 1 < args.len() && !read_stdin {
-                return false;
+                return ShellInteractivity::NonInteractive;
             }
             break;
         }
         if arg.starts_with("--") {
             let opt = arg.split('=').next().unwrap_or(arg.as_str());
             match opt {
-                "--command" | "--commands" | "--version" | "--help" => return false,
+                "--command" | "--commands" | "--version" | "--help" => {
+                    return ShellInteractivity::NonInteractive;
+                }
                 "--interactive" => explicit_interactive = true,
                 "--rcfile" | "--init-file" | "--init-command" | "--config" | "--env-config"
                 | "--features" | "--profile"
@@ -4376,16 +4540,18 @@ fn is_interactive_shell_argv(name: &str, argv: &[String]) -> bool {
             continue;
         }
         if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            let is_minus = arg.starts_with('-');
             let mut consumes_next = false;
             let chars: Vec<char> = arg[1..].chars().collect();
             for (idx, ch) in chars.iter().copied().enumerate() {
                 let is_last = idx + 1 == chars.len();
                 match ch {
-                    'c' => return false,
-                    'i' => explicit_interactive = true,
-                    's' => read_stdin = true,
+                    'c' if is_minus => return ShellInteractivity::NonInteractive,
+                    'i' if is_minus => explicit_interactive = true,
+                    's' if is_minus => read_stdin = true,
                     'o' if is_last => consumes_next = true,
-                    'C' if base == "fish" && is_last => consumes_next = true,
+                    'O' if is_bash && is_last => consumes_next = true,
+                    'C' if is_minus && base == "fish" && is_last => consumes_next = true,
                     _ => {}
                 }
             }
@@ -4397,11 +4563,17 @@ fn is_interactive_shell_argv(name: &str, argv: &[String]) -> bool {
         }
         // Any positional argument (script path) is non-interactive unless `-s` was passed.
         if !read_stdin {
-            return false;
+            return ShellInteractivity::NonInteractive;
         }
         break;
     }
-    !read_stdin || explicit_interactive
+    if explicit_interactive {
+        ShellInteractivity::Explicit
+    } else if read_stdin && !is_bash {
+        ShellInteractivity::NonInteractive
+    } else {
+        ShellInteractivity::Implicit
+    }
 }
 
 fn is_interactive_shell(pid: u32, tty: Option<u64>, procs: &impl Procs) -> bool {
@@ -4414,12 +4586,20 @@ fn is_interactive_shell(pid: u32, tty: Option<u64>, procs: &impl Procs) -> bool 
     let Some(argv) = procs.argv(pid) else {
         return false;
     };
-    if !is_interactive_shell_argv(&name, &argv) {
+    let interactivity = classify_shell_argv(&name, &argv);
+    if interactivity == ShellInteractivity::NonInteractive {
         return false;
     }
     if let Some(tty) = tty {
-        let input = procs.stdin(pid);
-        if input != Some(tty) && input != procs.dev_tty() {
+        let on_pane_tty = |dev: Option<u64>| dev == Some(tty) || dev == procs.dev_tty();
+        if !on_pane_tty(procs.stdin(pid)) {
+            return false;
+        }
+        // Bash starts non-interactively without `-i` unless BOTH stdin and stderr are terminals.
+        if interactivity == ShellInteractivity::Implicit
+            && name.trim_start_matches('-') == "bash"
+            && !on_pane_tty(procs.stderr(pid))
+        {
             return false;
         }
     }
@@ -4600,6 +4780,10 @@ trait Procs {
     fn children(&self, pid: u32) -> Vec<u32>;
     /// The device `pid`'s standard input is (a terminal's, `/dev/null`'s), if it is one.
     fn stdin(&self, pid: u32) -> Option<u64>;
+    /// The device `pid`'s standard error is (a terminal's, `/dev/null`'s), if it is one.
+    fn stderr(&self, pid: u32) -> Option<u64> {
+        self.stdin(pid)
+    }
     /// The device of `/dev/tty`.
     fn dev_tty(&self) -> Option<u64>;
 }
@@ -4622,6 +4806,9 @@ impl Procs for System {
     }
     fn stdin(&self, pid: u32) -> Option<u64> {
         stdin_tty(pid)
+    }
+    fn stderr(&self, pid: u32) -> Option<u64> {
+        stderr_tty(pid)
     }
     fn dev_tty(&self) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
@@ -4705,10 +4892,20 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn stdin_tty(pid: u32) -> Option<u64> {
+fn fd_tty(pid: u32, fd: u32) -> Option<u64> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let m = std::fs::metadata(format!("/proc/{pid}/fd/0")).ok()?;
+    let m = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
     m.file_type().is_char_device().then_some(m.rdev())
+}
+
+#[cfg(target_os = "linux")]
+fn stdin_tty(pid: u32) -> Option<u64> {
+    fd_tty(pid, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn stderr_tty(pid: u32) -> Option<u64> {
+    fd_tty(pid, 2)
 }
 
 /// `struct vnode_fdinfowithpath` (`proc_fileinfo`, then the vnode), which libc lacks.
@@ -4736,13 +4933,13 @@ const _: () = {
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 
 #[cfg(target_os = "macos")]
-fn stdin_tty(pid: u32) -> Option<u64> {
+fn fd_tty(pid: u32, fd: libc::c_int) -> Option<u64> {
     let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
     let n = unsafe {
         libc::proc_pidfdinfo(
             pid as i32,
-            0,
+            fd,
             PROC_PIDFDVNODEPATHINFO,
             (&mut info as *mut VnodeFdInfo).cast(),
             size,
@@ -4752,6 +4949,16 @@ fn stdin_tty(pid: u32) -> Option<u64> {
     (n == size && stat.vst_mode & libc::S_IFMT == libc::S_IFCHR).then_some(stat.vst_rdev as u64)
 }
 
+#[cfg(target_os = "macos")]
+fn stdin_tty(pid: u32) -> Option<u64> {
+    fd_tty(pid, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn stderr_tty(pid: u32) -> Option<u64> {
+    fd_tty(pid, 2)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn job(_pid: u32) -> Option<Job> {
     None
@@ -4759,6 +4966,11 @@ fn job(_pid: u32) -> Option<Job> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn stdin_tty(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn stderr_tty(_pid: u32) -> Option<u64> {
     None
 }
 

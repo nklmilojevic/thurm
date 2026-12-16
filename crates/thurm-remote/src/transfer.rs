@@ -1002,6 +1002,14 @@ pub fn upload(
 }
 
 /// Like [`upload`], with explicit destination and folder-upload options.
+///
+/// For [`UploadDestination::Drops`], if an entry fails or the batch is cancelled, nothing is typed
+/// and nothing is kept. For [`UploadDestination::PaneCwd`], entries are staged in a private
+/// directory inside the pane's working directory and removed on any failure or cancellation before
+/// publication; once top-level entries are published into the working directory, a subsequent
+/// verification or paste failure (for example if the pane closes mid-commit) leaves those
+/// already-published entries in place rather than unlinking by name in the working directory, and
+/// returns an error naming the entries that remain.
 pub fn upload_with_options(
     host: Host,
     pane: PaneId,
@@ -1035,6 +1043,12 @@ pub fn upload_on(
 }
 
 /// Like [`upload_on`], with explicit destination and folder-upload options.
+///
+/// Failure semantics: for [`UploadDestination::Drops`], a failed or cancelled batch leaves nothing
+/// behind. For [`UploadDestination::PaneCwd`], failures or cancellations before publication remove
+/// the daemon's private staging directory cleanly, whereas a verification or paste failure after
+/// roots have already been published into the working directory leaves those published entries in
+/// place and reports them in the returned error.
 ///
 /// Backwards compatibility: if the remote daemon lacks [`CAP_TRANSFER_CWD`], file-only uploads
 /// fall back gracefully to the legacy `Drops` destination, while folder uploads fail cleanly with

@@ -1848,90 +1848,156 @@ impl Transfers {
         drop(st);
 
         let shell = daemon.pane_shell(pane);
-        let prep_res: Result<(), String> = match &publish_plan {
+        match publish_plan {
+            PublishPlan::PaneCwd(plan) => {
+                if let Err(e) =
+                    prepare_cwd_batch(&plan, shell.as_deref(), &pulse, self.finalize_delay)
+                {
+                    let mut st = self.state.lock();
+                    if let Some(b) = st.batches.get_mut(&serial) {
+                        let reason = b.abort_reason.take().unwrap_or(e);
+                        b.phase = BatchPhase::Receiving;
+                        self.fail(&mut st, serial, reason);
+                    }
+                    return;
+                }
+                // Serialize final sender liveness + pane check, the commit gate, publication, and
+                // paste under a single `client.exit` guard so `remove_client` cannot race between
+                // preflight and commit. `self.state` is only held briefly at the commit gate.
+                let outcome = daemon.commit_and_paste_for(client, pane, || {
+                    {
+                        let mut st = self.state.lock();
+                        let Some(b) = st.batches.get_mut(&serial) else {
+                            return crate::daemon::CommitAction::Aborted;
+                        };
+                        if let Some(reason) = b.abort_reason.take() {
+                            b.phase = BatchPhase::Receiving;
+                            self.fail(&mut st, serial, reason);
+                            return crate::daemon::CommitAction::Aborted;
+                        }
+                        b.phase = BatchPhase::Committing;
+                    }
+                    let CommitOutcome {
+                        result: prepared_paths,
+                        published_names,
+                    } = commit_cwd_batch(&plan);
+                    match prepared_paths {
+                        Ok(paths) => match quote_paths_for_shell(&paths, shell.as_deref()) {
+                            Ok(quoted) => {
+                                let text = quoted.join(" ") + " ";
+                                crate::daemon::CommitAction::Paste {
+                                    value: paths,
+                                    published: published_names,
+                                    text,
+                                }
+                            }
+                            Err(error) => crate::daemon::CommitAction::Failed {
+                                error,
+                                published: published_names,
+                            },
+                        },
+                        Err(error) => crate::daemon::CommitAction::Failed {
+                            error,
+                            published: published_names,
+                        },
+                    }
+                });
+                match outcome {
+                    crate::daemon::CommitAndPasteOutcome::AbortedBeforeCommit => {}
+                    crate::daemon::CommitAndPasteOutcome::PreflightFailed(e) => {
+                        let mut st = self.state.lock();
+                        if let Some(b) = st.batches.get_mut(&serial) {
+                            let reason = b.abort_reason.take().unwrap_or(e);
+                            b.phase = BatchPhase::Receiving;
+                            self.fail(&mut st, serial, reason);
+                        }
+                    }
+                    crate::daemon::CommitAndPasteOutcome::Pasted(paths) => {
+                        let mut st = self.state.lock();
+                        let mut uploaded = false;
+                        if let Some(b) = st.batches.get_mut(&serial) {
+                            b.phase = BatchPhase::Receiving;
+                            b.pulse.touch(self.epoch);
+                            b.outcome = Some(Ok(()));
+                            b.release_resources();
+                            self.changed.notify_all();
+                            uploaded = true;
+                        }
+                        drop(st);
+                        if uploaded {
+                            daemon.files_uploaded(pane, paths);
+                        }
+                    }
+                    crate::daemon::CommitAndPasteOutcome::FailedAfterCommit { error, published } => {
+                        let mut st = self.state.lock();
+                        if let Some(b) = st.batches.get_mut(&serial) {
+                            b.phase = BatchPhase::Receiving;
+                            b.pulse.touch(self.epoch);
+                            let msg = format_partial_publish_error(error, &published);
+                            self.fail(&mut st, serial, msg);
+                        }
+                    }
+                }
+            }
             PublishPlan::Drops(paths) => {
-                if !pulse.on_way.load(Ordering::Relaxed) {
+                let prep_res: Result<(), String> = if !pulse.on_way.load(Ordering::Relaxed) {
                     Err("the upload was cancelled".into())
                 } else {
-                    quote_paths_for_shell(paths, shell.as_deref()).map(|_| ())
-                }
-            }
-            PublishPlan::PaneCwd(plan) => {
-                prepare_cwd_batch(plan, shell.as_deref(), &pulse, self.finalize_delay)
-                    .and_then(|()| daemon.can_paste_for(client, pane))
-            }
-        };
-
-        // Commit gate: observe any abort recorded during `Preparing` BEFORE publishing a single
-        // root to the visible working directory.
-        {
-            let mut st = self.state.lock();
-            let Some(b) = st.batches.get_mut(&serial) else {
-                return;
-            };
-            if let Some(reason) = b.abort_reason.take() {
-                b.phase = BatchPhase::Receiving;
-                self.fail(&mut st, serial, reason);
-                return;
-            }
-            if let Err(e) = prep_res {
-                b.phase = BatchPhase::Receiving;
-                self.fail(&mut st, serial, e);
-                return;
-            }
-            b.phase = BatchPhase::Committing;
-        }
-
-        // Phase 2: non-cancellable commit and paste.
-        let CommitOutcome {
-            result: prepared_paths,
-            published_names,
-        } = match publish_plan {
-            PublishPlan::Drops(paths) => CommitOutcome {
-                result: Ok(paths),
-                published_names: Vec::new(),
-            },
-            PublishPlan::PaneCwd(plan) => commit_cwd_batch(&plan),
-        };
-        let typed = match &prepared_paths {
-            Ok(paths) => match quote_paths_for_shell(paths, shell.as_deref()) {
-                Ok(quoted) => {
-                    let text = quoted.join(" ") + " ";
-                    daemon
-                        .paste_for(client, pane, &text)
-                        .map_err(|e| format_partial_publish_error(e, &published_names))
-                }
-                Err(e) => Err(format_partial_publish_error(e, &published_names)),
-            },
-            Err(e) => Err(format_partial_publish_error(e.clone(), &published_names)),
-        };
-        let mut st = self.state.lock();
-        let mut uploaded = false;
-        let mut clear_kept = false;
-        if let Some(b) = st.batches.get_mut(&serial) {
-            b.phase = BatchPhase::Receiving;
-            b.pulse.touch(self.epoch);
-            match typed {
-                Ok(()) => {
-                    if let BatchDest::Drops { dir } = &b.dest {
-                        record_done(dir);
-                        clear_kept = true;
+                    quote_paths_for_shell(&paths, shell.as_deref()).map(|_| ())
+                };
+                {
+                    let mut st = self.state.lock();
+                    let Some(b) = st.batches.get_mut(&serial) else {
+                        return;
+                    };
+                    if let Some(reason) = b.abort_reason.take() {
+                        b.phase = BatchPhase::Receiving;
+                        self.fail(&mut st, serial, reason);
+                        return;
                     }
-                    b.outcome = Some(Ok(()));
-                    b.release_resources();
-                    self.changed.notify_all();
-                    uploaded = true;
+                    if let Err(e) = prep_res {
+                        b.phase = BatchPhase::Receiving;
+                        self.fail(&mut st, serial, e);
+                        return;
+                    }
+                    b.phase = BatchPhase::Committing;
                 }
-                Err(e) => self.fail(&mut st, serial, e),
+                let typed = match quote_paths_for_shell(&paths, shell.as_deref()) {
+                    Ok(quoted) => {
+                        let text = quoted.join(" ") + " ";
+                        daemon.paste_for(client, pane, &text)
+                    }
+                    Err(e) => Err(e),
+                };
+                let mut st = self.state.lock();
+                let mut uploaded = false;
+                let mut clear_kept = false;
+                if let Some(b) = st.batches.get_mut(&serial) {
+                    b.phase = BatchPhase::Receiving;
+                    b.pulse.touch(self.epoch);
+                    match typed {
+                        Ok(()) => {
+                            if let BatchDest::Drops { dir } = &b.dest {
+                                record_done(dir);
+                                clear_kept = true;
+                            }
+                            b.outcome = Some(Ok(()));
+                            b.release_resources();
+                            self.changed.notify_all();
+                            uploaded = true;
+                        }
+                        Err(e) => self.fail(&mut st, serial, e),
+                    }
+                }
+                if clear_kept {
+                    st.kept_seen = None;
+                }
+                drop(st);
+                // Only once the paths were typed: a batch that failed, or whose sender left, is not.
+                if uploaded {
+                    daemon.files_uploaded(pane, paths);
+                }
             }
-        }
-        if clear_kept {
-            st.kept_seen = None;
-        }
-        drop(st);
-        // Only once the paths were typed: a batch that failed, or whose sender left, is not.
-        if uploaded && let Ok(paths) = prepared_paths {
-            daemon.files_uploaded(pane, paths);
         }
     }
 
@@ -2087,6 +2153,7 @@ impl Transfers {
                         &root_stage,
                         &uncreated_dirs,
                         &sub_path,
+                        &pulse,
                     )?;
                 }
                 // Record the requested mode regardless of stream arrival order; modes are applied
@@ -2799,7 +2866,9 @@ fn pending_on_fs(batches: &HashMap<u64, Batch>, fs_id: u64) -> (u64, u64) {
         if b.fs_id != fs_id {
             continue;
         }
-        if (b.waiting() || b.phase != BatchPhase::Receiving)
+        // Keep directory reservations counted while the batch is busy (receiving, finalizing, or
+        // still has active writers that may allocate directories even after cancellation).
+        if b.busy()
             && let BatchDest::PaneCwd { uncreated_dirs, .. } = &b.dest
         {
             let dirs = uncreated_dirs.load(Ordering::Relaxed);
@@ -3208,11 +3277,18 @@ fn ensure_subdir_chain_tracked(
     root_stage: &Mutex<CwdRootStage>,
     uncreated_dirs: &AtomicU64,
     segments: &[String],
+    pulse: &Pulse,
 ) -> Result<OwnedFd, String> {
+    if !pulse.on_way.load(Ordering::Relaxed) {
+        return Err("the upload was cancelled".into());
+    }
     let mut stage = root_stage.lock();
     let mut current_fd = open_staged_root_fd(stage_fd, &stage.stage_name, stage.dev, stage.ino)?;
     let mut prefix: Vec<String> = Vec::with_capacity(segments.len());
     for seg in segments {
+        if !pulse.on_way.load(Ordering::Relaxed) {
+            return Err("the upload was cancelled".into());
+        }
         prefix.push(seg.clone());
         let c_seg = CString::new(seg.as_bytes())
             .map_err(|_| "subdirectory name contains NUL byte".to_owned())?;
@@ -3640,15 +3716,82 @@ fn quote_paths_for_shell(paths: &[String], shell: Option<&str>) -> Result<Vec<St
         .collect()
 }
 
-fn format_partial_publish_error(err: String, published_names: &[String]) -> String {
-    if published_names.is_empty() {
-        err
-    } else {
-        format!(
-            "{err} (already published in working directory: {})",
-            published_names.join(", ")
-        )
+fn close_internal_frame_fits(msg: &str) -> bool {
+    thurm_proto::codec::encode(&StreamFrame::Close(StreamClose::Internal(msg.to_owned())))
+        .is_ok_and(|enc| enc.len().saturating_sub(4) <= thurm_proto::stream::MAX_FRAME)
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
     }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_partial_publish_error(err: String, published_names: &[String]) -> String {
+    // Postcard framing for `StreamFrame::Close(StreamClose::Internal(String))` adds at most 5
+    // bytes (2 enum tags + up to 3-byte varint length); reserve 16 bytes for headroom and verify
+    // against the exact encoded frame limit.
+    let max_bytes = thurm_proto::stream::MAX_FRAME.saturating_sub(16);
+    if published_names.is_empty() {
+        return if close_internal_frame_fits(&err) {
+            err
+        } else {
+            truncate_utf8_prefix(&err, max_bytes).to_owned()
+        };
+    }
+    let total = published_names.len();
+    let full = format!(
+        "{err} ({total} already published in working directory: {})",
+        published_names.join(", ")
+    );
+    if full.len() <= max_bytes && close_internal_frame_fits(&full) {
+        return full;
+    }
+
+    let prefix = format!("{err} ({total} already published in working directory: ");
+    let mut out = String::with_capacity(max_bytes.min(full.len()));
+    out.push_str(&prefix);
+    let mut included = 0usize;
+    for (idx, name) in published_names.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let omitted = total - (idx + 1);
+        let suffix = if omitted == 0 {
+            ")".to_owned()
+        } else {
+            format!(", and {omitted} more)")
+        };
+        if out.len() + sep.len() + name.len() + suffix.len() <= max_bytes {
+            out.push_str(sep);
+            out.push_str(name);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+    if included > 0 {
+        let omitted = total - included;
+        if omitted > 0 {
+            out.push_str(&format!(", and {omitted} more)"));
+        } else {
+            out.push(')');
+        }
+        if close_internal_frame_fits(&out) {
+            return out;
+        }
+    }
+
+    let note = format!(" ({total} already published in working directory)");
+    let summary = format!("{err}{note}");
+    if summary.len() <= max_bytes && close_internal_frame_fits(&summary) {
+        return summary;
+    }
+    let err_budget = max_bytes.saturating_sub(note.len());
+    format!("{}{note}", truncate_utf8_prefix(&err, err_budget))
 }
 
 /// Phase 1 (cancellable, strictly inside private staging): verifies CWD reachability and strict
@@ -4000,7 +4143,8 @@ fn receive_to_cwd_nested<R: Read>(
     let (file_name, dirs) = sub_path
         .split_last()
         .ok_or_else(|| "missing file name in folder upload".to_owned())?;
-    let parent_fd = ensure_subdir_chain_tracked(stage_fd, root_stage, uncreated_dirs, dirs)?;
+    let parent_fd =
+        ensure_subdir_chain_tracked(stage_fd, root_stage, uncreated_dirs, dirs, pulse)?;
     let (part_name, mut part_file, part_dev, part_ino) = create_part_at(parent_fd.as_raw_fd())?;
     pending_file_inode.store(false, Ordering::Relaxed);
     let part_display = PathBuf::from(sub_path.join("/"));
@@ -4312,11 +4456,13 @@ mod tests {
             created_files: Vec::new(),
             published_name: None,
         }));
+        let pulse = Pulse::new(Instant::now());
         let sub_fd = ensure_subdir_chain_tracked(
             stage_fd.as_raw_fd(),
             &pub_stage,
             &uncreated_dirs,
             &["sub".to_string()],
+            &pulse,
         )
         .unwrap();
         let (part, mut file, fdev, fino) = create_part_at(sub_fd.as_raw_fd()).unwrap();
@@ -4386,6 +4532,7 @@ mod tests {
             &unpub_stage,
             &uncreated_dirs,
             &["readonly".to_string()],
+            &pulse,
         )
         .unwrap();
         let (ro_part, mut ro_file, ro_fdev, ro_fino) = create_part_at(ro_fd.as_raw_fd()).unwrap();
@@ -4736,11 +4883,13 @@ mod tests {
         });
         let uncreated_dirs = AtomicU64::new(1);
 
+        let pulse = Pulse::new(Instant::now());
         let first = ensure_subdir_chain_tracked(
             stage_fd.as_raw_fd(),
             &root_stage,
             &uncreated_dirs,
             &["Data".to_string()],
+            &pulse,
         )
         .unwrap();
         assert_eq!(uncreated_dirs.load(Ordering::Relaxed), 0);
@@ -4750,6 +4899,7 @@ mod tests {
             &root_stage,
             &uncreated_dirs,
             &["Data".to_string()],
+            &pulse,
         )
         .unwrap();
         let mut st1: libc::stat = unsafe { std::mem::zeroed() };
@@ -4776,6 +4926,7 @@ mod tests {
                 &root_stage,
                 &uncreated_dirs,
                 &["data".to_string()],
+                &pulse,
             )
             .unwrap_err();
             assert!(
@@ -4797,6 +4948,7 @@ mod tests {
                 &root_stage,
                 &uncreated_dirs,
                 &["Data".to_string()],
+                &pulse,
             )
             .unwrap_err();
             assert!(
@@ -4805,5 +4957,96 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_on_fs_keeps_uncreated_dirs_until_cancelled_writers_finish() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-pending-cancelled-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (cwd_path, cwd_fd, cwd_dev, cwd_ino) =
+            open_writable_cwd(base.to_str().unwrap(), None).unwrap();
+        let (stage_name, stage_fd, stage_dev, stage_ino) =
+            create_private_stage_dir_at(cwd_fd.as_raw_fd()).unwrap();
+        let (writer_a, _writer_b) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        let uncreated_dirs = Arc::new(AtomicU64::new(3));
+        let mut batches = HashMap::new();
+        batches.insert(
+            1,
+            Batch {
+                pane: 1,
+                client: 1,
+                id: Some("cancelled-dir-batch".into()),
+                fs_id: cwd_dev,
+                dest: BatchDest::PaneCwd {
+                    dir: cwd_path,
+                    dir_fd: Arc::new(cwd_fd),
+                    cwd_dev,
+                    cwd_ino,
+                    stage_name,
+                    stage_fd: Arc::new(stage_fd),
+                    stage_dev,
+                    stage_ino,
+                    roots: BTreeMap::new(),
+                    reserved_dirs: HashSet::new(),
+                    uncreated_dirs: uncreated_dirs.clone(),
+                    dir_rename_probed: true,
+                    total_bytes: 0,
+                },
+                count: 1,
+                files: BTreeMap::new(),
+                names: HashSet::new(),
+                phase: BatchPhase::Receiving,
+                abort_reason: None,
+                // Cancelled (`waiting() == false`), but a writer stream is still active.
+                outcome: Some(Err("the upload was cancelled".into())),
+                pulse: Pulse::new(Instant::now()),
+                writers: vec![(0, DaemonStream::Unix(writer_a))],
+            },
+        );
+
+        let (bytes, inodes) = pending_on_fs(&batches, cwd_dev);
+        assert_eq!(
+            (bytes, inodes),
+            (3 * block(), 3),
+            "uncreated_dirs must stay reserved while a cancelled writer is still active"
+        );
+
+        // Once all cancelled writers exit (`writer_done`), `busy()` becomes false and
+        // reservations are released.
+        batches.get_mut(&1).unwrap().writers.clear();
+        let (bytes_after, inodes_after) = pending_on_fs(&batches, cwd_dev);
+        assert_eq!((bytes_after, inodes_after), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_partial_publish_error_fits_256_max_length_names_within_stream_frame() {
+        let names: Vec<String> = (0..256)
+            .map(|i| {
+                let prefix = format!("entry-{i:03}-");
+                format!("{prefix}{}", "a".repeat(255 - prefix.len()))
+            })
+            .collect();
+        assert!(names.iter().all(|n| n.len() == 255));
+
+        let msg = format_partial_publish_error("This terminal has closed.".into(), &names);
+        assert!(msg.starts_with("This terminal has closed."));
+        assert!(msg.contains("256 already published in working directory"));
+        assert!(msg.contains("entry-000-"));
+        assert!(msg.contains(" more)"), "expected omitted-count note: {msg}");
+
+        let frame = StreamFrame::Close(StreamClose::Internal(msg.clone()));
+        let mut wire = Vec::new();
+        stream::write_frame(&mut wire, &frame)
+            .expect("partial-publish close frame must fit within stream::MAX_FRAME");
+        let mut cursor = wire.as_slice();
+        let decoded = stream::read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded, frame);
     }
 }
