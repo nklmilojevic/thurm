@@ -465,7 +465,7 @@ extension TerminalView {
         alert.addButton(withTitle: "Copy Details")
         if message.count > 200 {
             alert.informativeText =
-                "Some entries were already placed in the working directory before the upload failed. Review the full list below before retrying."
+                "Some entries were already placed in the working directory before the upload failed. Review the details returned by the host below; long lists may omit names, so inspect the destination directory before retrying."
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
             scroll.hasVerticalScroller = true
             scroll.borderType = .bezelBorder
