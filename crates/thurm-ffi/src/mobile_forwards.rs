@@ -178,6 +178,7 @@ impl MobileForwards {
                 Ok(p) => p,
                 Err(e) => return reply(ctx, error_json(e)),
             };
+        let at = forward::loopback_of(url.as_deref());
         let client = c.client.clone();
         let epoch = c.shared.id;
         let since = self.forwards.epoch(&host);
@@ -199,11 +200,96 @@ impl MobileForwards {
                     },
                 );
                 me.forwards.clear_moving(&host);
-                me.forwards.check(&host)?;
+                me.forwards.check_for(&host, at, false)?;
+                let (fw, new) = me.forwards.open_at_since(
+                    &host,
+                    target_port,
+                    preferred,
+                    at,
+                    url.as_deref(),
+                    since,
+                )?;
+                let mut v = forward_json(&fw, url.as_deref());
+                v["new"] = json!(new);
+                Ok(v)
+            })();
+            let out = match res {
+                Ok(v) => v.to_string(),
+                Err(e) => error_json(e),
+            };
+            reply(ctx, out);
+        }) {
+            reply(ctx, error_json(e));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_temporary_async(
+        self: &Arc<Self>,
+        client: *mut thurm_client,
+        host: *const c_char,
+        port: u16,
+        loopback: *const c_char,
+        cb: thurm_response_cb,
+        ctx: *mut c_void,
+    ) {
+        let reply = move |ctx: Ctx, out: String| {
+            if let Some(cb) = cb {
+                unsafe { cb(ctx.0, into_c(out)) };
+            }
+        };
+        let ctx = Ctx(ctx);
+        let Some(c) = (unsafe { client_ref(client) }) else {
+            return reply(ctx, error_json("not connected"));
+        };
+        let Some(host) = (unsafe { opt_str(host) })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return reply(ctx, error_json("no host"));
+        };
+        if port == 0 {
+            return reply(ctx, error_json("a port to forward"));
+        }
+        let at = if loopback.is_null() {
+            thurm_proto::stream::Loopback::Any
+        } else {
+            let Some(raw) = (unsafe { opt_str(loopback) }) else {
+                return reply(ctx, error_json("invalid loopback target"));
+            };
+            match parse_loopback(raw) {
+                Some(at) => at,
+                None => return reply(ctx, error_json("invalid loopback target")),
+            }
+        };
+        let Some(opener) = c.opener.clone() else {
+            return reply(ctx, error_json("this connection carries no port forwards"));
+        };
+        let client = c.client.clone();
+        let epoch = c.shared.id;
+        let since = self.forwards.epoch(&host);
+        let me = self.clone();
+        if let Err(e) = forwards_pool().try_submit(move || {
+            let res = (|| -> Result<Value, String> {
+                if me.forwards.epoch(&host) != since {
+                    return Err(format!(
+                        "{host} was pointed elsewhere while the forward was opening; open it again"
+                    ));
+                }
+                me.registry.attach_if_newer(
+                    &host,
+                    Endpoint {
+                        client,
+                        opener,
+                        epoch,
+                    },
+                );
+                me.forwards.clear_moving(&host);
+                me.forwards.check_for(&host, at, true)?;
                 let (fw, new) =
                     me.forwards
-                        .open_since(&host, target_port, preferred, url.as_deref(), since)?;
-                let mut v = forward_json(&fw, url.as_deref());
+                        .open_temporary_at_since(&host, port, Some(port), at, None, since)?;
+                let mut v = forward_json(&fw, None);
                 v["new"] = json!(new);
                 Ok(v)
             })();
@@ -409,6 +495,18 @@ pub unsafe extern "C" fn thurm_forward_open_async(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_forward_open_temporary_async(
+    client: *mut thurm_client,
+    host: *const c_char,
+    port: u16,
+    loopback: *const c_char,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    state().open_temporary_async(client, host, port, loopback, cb, ctx);
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_forward_close_async(
     id: u64,
     cb: thurm_response_cb,
@@ -438,6 +536,41 @@ pub unsafe extern "C" fn thurm_local_url_port(url: *const c_char) -> i32 {
         return 0;
     };
     policy::LocalUrl::parse(url).map_or(0, |u| i32::from(u.port))
+}
+
+fn loopback_str(at: thurm_proto::stream::Loopback) -> &'static str {
+    match at {
+        thurm_proto::stream::Loopback::Any => "any",
+        thurm_proto::stream::Loopback::V4 => "v4",
+        thurm_proto::stream::Loopback::V6 => "v6",
+    }
+}
+
+fn parse_loopback(raw: &str) -> Option<thurm_proto::stream::Loopback> {
+    match raw {
+        "" | "any" | "Any" => Some(thurm_proto::stream::Loopback::Any),
+        "v4" | "V4" => Some(thurm_proto::stream::Loopback::V4),
+        "v6" | "V6" => Some(thurm_proto::stream::Loopback::V6),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_oauth_callback_target(url: *const c_char) -> *mut c_char {
+    let Some(url) = (unsafe { opt_str(url) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(ep) = policy::oauth_callback_endpoint(url) else {
+        return std::ptr::null_mut();
+    };
+    into_c(
+        json!({
+            "port": ep.port,
+            "loopback": loopback_str(ep.at),
+            "host": ep.display_host(),
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -986,6 +1119,105 @@ mod tests {
             drop(Arc::from_raw(raw as *const BarrierCtx));
             crate::thurm_disconnect(client);
         }
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn oauth_callback_target_parses_loopback_families_and_rejects_non_oauth() {
+        unsafe {
+            assert!(thurm_oauth_callback_target(std::ptr::null()).is_null());
+
+            let direct = CString::new("http://localhost:5173/dashboard").unwrap();
+            assert!(thurm_oauth_callback_target(direct.as_ptr()).is_null());
+
+            let plain = CString::new("https://example.com/docs?next=%2Fhome").unwrap();
+            assert!(thurm_oauth_callback_target(plain.as_ptr()).is_null());
+
+            let localhost_oauth = CString::new(
+                "https://accounts.example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(localhost_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 1455);
+            assert_eq!(parsed["loopback"], "any");
+            assert_eq!(parsed["host"], "localhost");
+
+            let v4_oauth = CString::new(
+                "https://auth.example.com/login?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A8976%2Fcb",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(v4_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 8976);
+            assert_eq!(parsed["loopback"], "v4");
+            assert_eq!(parsed["host"], "127.0.0.1");
+
+            let v6_oauth = CString::new(
+                "https://auth.example.com/login?client_id=x&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A9123%2Fcb",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(v6_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 9123);
+            assert_eq!(parsed["loopback"], "v6");
+            assert_eq!(parsed["host"], "[::1]");
+        }
+    }
+
+    #[test]
+    fn open_temporary_async_binds_exact_port_and_validates_inputs() {
+        let dir = TempDir::new("temp-oauth");
+        let sock = dir.0.join("d.sock");
+        let stop = spawn_echo_daemon(&sock, true);
+        let client = make_client(Some(&sock), true);
+        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+
+        let call_temp = |port: u16, loopback: *const c_char| -> Value {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            mf.open_temporary_async(
+                client,
+                c"oauth-host".as_ptr(),
+                port,
+                loopback,
+                Some(capture_response),
+                Box::into_raw(Box::new(tx)).cast(),
+            );
+            let raw = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // Port 0 and invalid loopback strings are rejected cleanly.
+        let zero_err = call_temp(0, std::ptr::null());
+        assert!(zero_err["error"].is_string());
+        let bad_loopback = call_temp(1455, c"bogus".as_ptr());
+        assert!(bad_loopback["error"].is_string());
+
+        // Pick a free ephemeral IPv4 port, release it, then bind it as an exact-port temporary forward.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exact_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let opened = call_temp(exact_port, c"v4".as_ptr());
+        assert!(opened["error"].is_null(), "unexpected error: {opened}");
+        assert_eq!(opened["local_port"], u64::from(exact_port));
+        assert_eq!(opened["remote_port"], u64::from(exact_port));
+        assert_eq!(opened["new"], true);
+        let fw_id = opened["id"].as_u64().unwrap();
+
+        let closed = call_close(&mf, fw_id);
+        assert_eq!(closed["id"], fw_id);
+
+        unsafe { crate::thurm_disconnect(client) };
         stop.store(true, Ordering::Release);
     }
 }
