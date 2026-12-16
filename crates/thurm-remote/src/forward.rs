@@ -1788,14 +1788,18 @@ impl Forwards {
                 }) {
                     return Some("gone");
                 }
-                // Post-serve idle heuristic applies when port polling has NOT observed a definite
-                // matching callback listener; while polling knows the listener definitely accepts
-                // this loopback family, rely on disappearance or the bounded TTL so a browser
-                // preconnection cannot close an active sign-in.
-                let currently_listed = g.hosts.get(&e.forward.host).is_some_and(|h| {
-                    h.lists_for(e.forward.remote_port, e.forward.at, true)
+                // Post-serve idle heuristic applies only when port polling has NO matching or
+                // ambiguous-wildcard listener (e.g. no port inventory at all or PortMatch::None);
+                // while a definite or ambiguous dual-stack wildcard listener is still reported,
+                // rely on disappearance, refusal, or the bounded TTL so a zero-byte browser
+                // preconnection cannot close a live older-daemon dual-stack sign-in callback.
+                let currently_listed_or_ambiguous = g.hosts.get(&e.forward.host).is_some_and(|h| {
+                    !matches!(
+                        h.match_for(e.forward.remote_port, e.forward.at, true),
+                        PortMatch::None
+                    )
                 });
-                if !currently_listed
+                if !currently_listed_or_ambiguous
                     && !e.listed
                     && temp.served_at.is_some_and(|t| {
                         t.checked_add(self.temp_idle_after_serve)
@@ -4624,10 +4628,10 @@ mod tests {
         );
         assert_eq!(closed[0].id, fw3.id);
 
-        // Case 4: Ambiguous `[::]` (`v6_only == None`) alone (no definite IPv4 listener ever
-        // observed): stays conservative BEFORE a callback is served so older daemons with genuine
-        // dual-stack listeners never close during sign-in; AFTER serving, closes on
-        // temp_idle_after_serve without a follow-up connection OR faster on post-serve refusal.
+        // Case 4: Ambiguous `[::]` (`v6_only == None`) alone (older daemon with a live dual-stack
+        // wildcard listener): survives both before any connection AND past `temp_idle_after_serve`
+        // after a zero-byte browser preconnection completes while the wildcard stays reported, so
+        // the real OAuth callback still succeeds; closes promptly once the wildcard disappears.
         let p4 = private_port();
         let t4 = Instant::now();
         let ambiguous_wild4 = PortEntryV2 {
@@ -4643,17 +4647,21 @@ mod tests {
             .unwrap();
         // Before any callback is served, stays open well past temp_grace / temp_idle_after_serve.
         assert!(f.sweep(t4 + Duration::from_secs(30)).is_empty());
-        // Once served, even without a follow-up connection, closes after temp_idle_after_serve
-        // (10s) rather than holding the local port until the 10-minute TTL.
-        let t4_served = t4 + Duration::from_secs(31);
-        f.note_temporary_served(fw4.id, 0, t4_served);
-        assert!(f.sweep(t4_served + Duration::from_secs(9)).is_empty());
-        let closed = f.sweep(t4_served + Duration::from_secs(10));
-        assert_eq!(
-            closed.len(),
-            1,
-            "ambiguous :: must not keep a served IPv4 callback forward open until TTL"
+        // A clean zero-byte browser preconnection completes while `[::]` is still reported:
+        // must NOT trigger post-serve idle expiry so the subsequent real callback still works.
+        let t4_preconnect = t4 + Duration::from_secs(31);
+        f.note_temporary_served(fw4.id, 0, t4_preconnect);
+        assert!(
+            f.sweep(t4_preconnect + Duration::from_secs(20)).is_empty(),
+            "ambiguous dual-stack :: must survive past temp_idle_after_serve after a browser preconnection"
         );
+        // Real callback arrives after the idle interval, then the listener exits and closes via TTL/disappearance.
+        let t4_real_cb = t4_preconnect + Duration::from_secs(25);
+        f.note_temporary_served(fw4.id, 0, t4_real_cb);
+        let t4_gone = t4_real_cb + Duration::from_secs(1);
+        f.ports_changed_at(t4_gone, "devbox", 4, vec![], true);
+        let closed = f.sweep(t4_gone + Duration::from_secs(10));
+        assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].id, fw4.id);
 
         // Case 5: Post-serve refusal while ambiguous `[::]` remains closes in temp_grace (2s), and
