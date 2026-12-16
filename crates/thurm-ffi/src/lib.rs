@@ -1268,6 +1268,7 @@ fn remote_capabilities() -> &'static [&'static str] {
             thurm_proto::CAP_DEFLATE,
             thurm_proto::CAP_DEFLATE_V2,
             thurm_proto::CAP_PORT_EVENTS,
+            thurm_proto::CAP_PORT_EVENTS_V2,
             thurm_proto::CAP_PASSIVE_UI,
             thurm_proto::CAP_REMOTE_EXT_UI,
             thurm_proto::CAP_BROWSER,
@@ -3500,6 +3501,22 @@ fn handle_event(
                 escalated,
                 policy_rule,
             );
+        }
+        Event::PortsChangedV2 {
+            pane,
+            ports,
+            complete,
+            initial,
+        } => {
+            let payload = serde_json::json!({
+                "PortsChanged": {
+                    "pane": pane,
+                    "ports": ports,
+                    "complete": complete,
+                    "initial": initial,
+                }
+            });
+            emit_json(on_event, ctx, &payload.to_string());
         }
         Event::EventDropped { count } => {
             log::warn!("daemon dropped {count} outbound event(s)");

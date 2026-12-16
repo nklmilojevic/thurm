@@ -5,6 +5,13 @@ import XCTest
 final class ForwardsTests: XCTestCase {
     func testTheForwardLinkAction() {
         XCTAssertEqual(LinkAction(json: ["action": "forward", "port": 5173]), .forward(port: 5173))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 54321]), .forwardCallback(port: 54321, at: .any))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 54321, "at": "V4"]), .forwardCallback(port: 54321, at: .v4))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 54321, "at": "V6"]), .forwardCallback(port: 54321, at: .v6))
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 54321, "at": "127.0.0.2"]), .ignore)
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 0]), .ignore)
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback", "port": 70000]), .ignore)
+        XCTAssertEqual(LinkAction(json: ["action": "forward_callback"]), .ignore)
         XCTAssertEqual(LinkAction(json: ["action": "open"]), .open)
         XCTAssertEqual(LinkAction(json: ["action": "copy_path", "path": "/etc/hosts"]), .copyPath(path: "/etc/hosts"))
         XCTAssertEqual(LinkAction(json: ["action": "reveal", "path": "/tmp/x"]), .reveal(path: "/tmp/x"))
@@ -322,5 +329,367 @@ final class ForwardsTests: XCTestCase {
         XCTAssertEqual(entries[0].action, .copyLink(f))
         XCTAssertEqual(entries[1].action, .close(4))
         XCTAssertTrue(ForwardPicker.manageEntries([]).isEmpty)
+    }
+
+    func testCallbackForwardDecisionsAndNotices() {
+        XCTAssertEqual(ForwardText.signInToast(host: "devbox", port: 54321), "Forwarding devbox:54321 for sign-in")
+        XCTAssertEqual(
+            ForwardNotice.signInOpened(host: "devbox", port: 54321, onPane: true),
+            .toast("Forwarding devbox:54321 for sign-in", copyLink: nil)
+        )
+        XCTAssertNil(ForwardNotice.signInOpened(host: "devbox", port: 54321, onPane: false))
+
+        let live: [String: Any] = [
+            "id": 9, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+            "url": "http://localhost:54321/",
+        ]
+        // Newly opened exact port -> opens browser with sign-in toast.
+        var openNew = live
+        openNew["new"] = true
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: openNew, liveAnswer: live, onPane: true),
+            .open(notice: .toast("Forwarding devbox:54321 for sign-in", copyLink: nil))
+        )
+        // Reused pre-existing forward -> opens browser cleanly without duplicate toast.
+        var openReused = live
+        openReused["new"] = false
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: openReused, liveAnswer: live, onPane: true),
+            .open(notice: nil)
+        )
+        // Port busy error -> fails closed with actionable toast (or alert when pane is gone).
+        let busyErr = "cannot listen on localhost:54321: address already in use"
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: ["error": busyErr], liveAnswer: nil, onPane: true),
+            .fail(error: busyErr, notice: .toast("Could not forward devbox:54321 for sign-in: \(busyErr)", copyLink: nil))
+        )
+        XCTAssertEqual(
+            ForwardInfo.callbackDecision(host: "devbox", port: 54321, openAnswer: ["error": busyErr], liveAnswer: nil, onPane: false),
+            .fail(error: busyErr, notice: .alert("Could not forward devbox:54321 for sign-in: \(busyErr)", copyLink: nil))
+        )
+        // Wrong local port (mismatched) -> fails closed, never opens broken browser flow.
+        let wrongPort: [String: Any] = [
+            "id": 9, "host": "devbox", "remote_port": 54321, "local_port": 59999,
+            "url": "http://localhost:59999/", "new": true,
+        ]
+        if case .fail(let err, _) = ForwardInfo.callbackDecision(
+            host: "devbox", port: 54321, openAnswer: wrongPort, liveAnswer: wrongPort, onPane: true
+        ) {
+            XCTAssertTrue(err.contains("54321"), err)
+        } else {
+            XCTFail("expected mismatch local port to fail closed")
+        }
+        // Closed before opening -> fails closed.
+        if case .fail(let err, _) = ForwardInfo.callbackDecision(
+            host: "devbox", port: 54321, openAnswer: openNew, liveAnswer: ["error": "that forward has closed"], onPane: true
+        ) {
+            XCTAssertTrue(err.contains("closed"), err)
+        } else {
+            XCTFail("expected closed forward to fail closed")
+        }
+    }
+
+    func testCallbackForwardSendsLoopbackTargetAndKeepsOriginalBrowserURL() throws {
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedRemoteCall = ext.remoteCall
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        defer {
+            ext.remoteCall = savedRemoteCall
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+        }
+
+        let recordedCalls = Locked<[String]>([])
+        ext.remoteCall = { raw in
+            recordedCalls.withLock { $0.append(raw) }
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "forward_open":
+                return JSON.encode([
+                    "id": 21, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://[::1]:54321/", "new": true,
+                ])
+            case "forward_get":
+                return JSON.encode([
+                    "id": 21, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://[::1]:54321/",
+                ])
+            default:
+                return JSON.encode(["ok": true])
+            }
+        }
+
+        var openedURLs: [URL] = []
+        router.openURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        SessionManager.presentForwardNotice = { _, _, _ in }
+
+        let oauthURL = try XCTUnwrap(URL(string: "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54321%2Fcb"))
+        let done = expectation(description: "callback open finished")
+        var result: (Bool, String?)?
+        SessionManager.shared.openWithCallbackForward(
+            host: "devbox",
+            port: 54321,
+            at: .v6,
+            url: oauthURL,
+            from: nil,
+            completion: { opened, err in
+                result = (opened, err)
+                done.fulfill()
+            }
+        )
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(result?.0, true)
+        XCTAssertNil(result?.1)
+        XCTAssertEqual(openedURLs, [oauthURL], "browser URL must stay unmutated")
+        let decodedCalls = recordedCalls.withLock { $0 }.compactMap { JSON.decode($0) as? [String: Any] }
+        let openReq = decodedCalls.first { jsonString($0["op"]) == "forward_open" }
+        XCTAssertEqual(jsonString(openReq?["at"]), "V6")
+        XCTAssertEqual(jsonInt(openReq?["port"]), 54321)
+        XCTAssertEqual(jsonInt(openReq?["local"]), 54321)
+        XCTAssertEqual(jsonBool(openReq?["temporary"]), true)
+    }
+
+    func testCallbackForwardBrowserLaunchFailureReleasesOnlyUnsharedNewForward() throws {
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedRemoteCall = ext.remoteCall
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        defer {
+            ext.remoteCall = savedRemoteCall
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+        }
+
+        let sensitiveToken = "SECRET_OAUTH_STATE_PLACEHOLDER"
+        let sensitiveFragment = "SECRET_FRAGMENT_PLACEHOLDER"
+        let oauthURL = try XCTUnwrap(URL(string: "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb&state=\(sensitiveToken)#\(sensitiveFragment)"))
+        router.openURL = { _ in false }
+
+        // Case 1: Newly created forward -> closed when browser refuses to launch; explicit error & failure notice.
+        let closedNewExp = expectation(description: "new forward closed after launch failure")
+        let closedIDs = Locked<[UInt64]>([])
+        var notices: [ForwardNotice] = []
+        SessionManager.presentForwardNotice = { notice, _, _ in notices.append(notice) }
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "forward_open":
+                return JSON.encode([
+                    "id": 31, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": true,
+                ])
+            case "forward_get":
+                return JSON.encode([
+                    "id": 31, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/",
+                ])
+            case "forward_close":
+                if let id = jsonUInt64(obj["id"]) {
+                    closedIDs.withLock { $0.append(id) }
+                    if id == 31 { closedNewExp.fulfill() }
+                }
+                return JSON.encode(["id": 31])
+            default:
+                return nil
+            }
+        }
+
+        let doneNew = expectation(description: "new launch failure completed")
+        var newResult: (Bool, String?)?
+        SessionManager.shared.openWithCallbackForward(
+            host: "devbox",
+            port: 54321,
+            url: oauthURL,
+            from: nil,
+            completion: { opened, err in
+                newResult = (opened, err)
+                doneNew.fulfill()
+            }
+        )
+        wait(for: [doneNew, closedNewExp], timeout: 5)
+        XCTAssertEqual(newResult?.0, false)
+        XCTAssertEqual(newResult?.1, "macOS could not open the sign-in page in the default browser")
+        XCTAssertFalse(newResult?.1?.contains(sensitiveToken) ?? false)
+        XCTAssertFalse(newResult?.1?.contains(sensitiveFragment) ?? false)
+        XCTAssertEqual(notices.count, 1)
+        if case .alert(let text, _) = notices.first {
+            XCTAssertTrue(text.contains("Could not forward devbox:54321 for sign-in"), text)
+            XCTAssertFalse(text.contains(sensitiveToken), "notice must not leak OAuth query values: \(text)")
+            XCTAssertFalse(text.contains(sensitiveFragment), "notice must not leak OAuth URL fragments: \(text)")
+        } else {
+            XCTFail("expected signInFailure notice, got \(String(describing: notices.first))")
+        }
+
+        // Case 2: Reused pre-existing forward (`new: false`) -> must NOT be closed on browser launch failure.
+        closedIDs.withLock { $0.removeAll() }
+        notices.removeAll()
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "forward_open":
+                return JSON.encode([
+                    "id": 32, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": false,
+                ])
+            case "forward_get":
+                return JSON.encode([
+                    "id": 32, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/",
+                ])
+            case "forward_close":
+                if let id = jsonUInt64(obj["id"]) {
+                    closedIDs.withLock { $0.append(id) }
+                }
+                return JSON.encode(["id": 32])
+            default:
+                return nil
+            }
+        }
+
+        let doneReused = expectation(description: "reused launch failure completed")
+        var reusedResult: (Bool, String?)?
+        SessionManager.shared.openWithCallbackForward(
+            host: "devbox",
+            port: 54321,
+            url: oauthURL,
+            from: nil,
+            completion: { opened, err in
+                reusedResult = (opened, err)
+                doneReused.fulfill()
+            }
+        )
+        wait(for: [doneReused], timeout: 5)
+        // Drain background utility queue to verify no deferred close was scheduled.
+        let drain = expectation(description: "drain utility queue")
+        DispatchQueue.global(qos: .utility).async { drain.fulfill() }
+        wait(for: [drain], timeout: 2)
+        XCTAssertEqual(reusedResult?.0, false)
+        XCTAssertEqual(reusedResult?.1, "macOS could not open the sign-in page in the default browser")
+        XCTAssertFalse(reusedResult?.1?.contains(sensitiveToken) ?? false)
+        XCTAssertFalse(reusedResult?.1?.contains(sensitiveFragment) ?? false)
+        if case .alert(let text, _) = notices.first {
+            XCTAssertFalse(text.contains(sensitiveToken), "reused notice must not leak OAuth query values: \(text)")
+            XCTAssertFalse(text.contains(sensitiveFragment), "reused notice must not leak OAuth URL fragments: \(text)")
+        }
+        let closedAfterReused = closedIDs.withLock { $0 }
+        XCTAssertTrue(closedAfterReused.isEmpty, "reused forward must not be closed on browser launch failure: \(closedAfterReused)")
+    }
+
+    func testCallbackForwardCancelledWhileDeferredNeverLaunchesBrowserAndReleasesNewForward() throws {
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedRemoteCall = ext.remoteCall
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        let savedReplies = ext.uiHostReplies
+        let savedIsAppActive = ext.isAppActive
+        defer {
+            ext.remoteCall = savedRemoteCall
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+            ext.uiHostReplies = savedReplies
+            ext.isAppActive = savedIsAppActive
+            ext.disconnected(host: "devbox")
+        }
+
+        let oauthURL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb"
+        var openedURLs: [URL] = []
+        var notices: [ForwardNotice] = []
+        var replies: [(HostId, [String: Any])] = []
+        router.openURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        SessionManager.presentForwardNotice = { notice, _, _ in notices.append(notice) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+
+        // Part A: `ui.cancel` arrives while `forward_open` is blocked in flight -> browser never
+        // launches, no notice/reply is emitted, and the abandoned new forward (id 41) IS closed.
+        let openEntered = expectation(description: "forward_open entered")
+        let releaseOpen = DispatchSemaphore(value: 0)
+        let closedAbandoned = expectation(description: "abandoned forward 41 closed after ui.cancel")
+        let ops = Locked<[String]>([])
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            let op = jsonString(obj["op"]) ?? ""
+            ops.withLock { $0.append(op) }
+            switch op {
+            case "link":
+                return JSON.encode(["action": "forward_callback", "port": 54321])
+            case "forward_open":
+                openEntered.fulfill()
+                releaseOpen.wait()
+                return JSON.encode([
+                    "id": 41, "host": "devbox", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": true,
+                ])
+            case "forward_close":
+                if jsonUInt64(obj["id"]) == 41 {
+                    closedAbandoned.fulfill()
+                }
+                return JSON.encode(["id": 41])
+            default:
+                return nil
+            }
+        }
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(101),
+                "kind": "open",
+                "target": oauthURL,
+                "pane": UInt64(1),
+            ]),
+        ], host: "devbox")
+
+        wait(for: [openEntered], timeout: 5)
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": UInt64(101)])], host: "devbox")
+        releaseOpen.signal()
+
+        wait(for: [closedAbandoned], timeout: 5)
+        XCTAssertTrue(openedURLs.isEmpty, "cancelled ui.request open must not launch the browser")
+        XCTAssertTrue(notices.isEmpty, "cancelled ui.request open must not show a notice")
+        XCTAssertTrue(replies.isEmpty, "cancelled ui.request open must not emit a reply")
+
+        // Part B: `ui.cancel` arrives while waiting for a pending close (`forwardCloses.wait`) ->
+        // `forward_open` is never even invoked!
+        ops.withLock { $0.removeAll() }
+        let closes = ext.forwardCloses
+        closes.begin("devbox")
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(102),
+                "kind": "open",
+                "target": oauthURL,
+                "pane": UInt64(1),
+            ]),
+        ], host: "devbox")
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": UInt64(102)])], host: "devbox")
+        closes.end("devbox")
+
+        // Give the background worker a moment to finish checking liveness and settling on main.
+        let settleExp = expectation(description: "cancelled wait settled")
+        DispatchQueue.global(qos: .userInitiated).async {
+            closes.wait("devbox")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                settleExp.fulfill()
+            }
+        }
+        wait(for: [settleExp], timeout: 5)
+        let sawForwardOpen = ops.withLock { $0.contains("forward_open") }
+        XCTAssertFalse(sawForwardOpen, "forward_open must be skipped when cancelled before start")
+        XCTAssertTrue(openedURLs.isEmpty)
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertTrue(replies.isEmpty)
     }
 }

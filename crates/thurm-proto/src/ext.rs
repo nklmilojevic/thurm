@@ -203,7 +203,8 @@ pub mod notice {
 ///   forwards reports them (the one that connected first; when it quits, the next app's are
 ///   heard as opened);
 ///   `forward_closed` with `why`: `closed` (by someone), `host` (removed or disabled), `gone`
-///   (the port went away) or `app` (the app quit).
+///   (the port went away), `expired` (a temporary sign-in forward reached its idle TTL), or `app`
+///   (the app quit).
 pub const EVENTS: &[&str] = &[
     "agent_working",
     "agent_waiting",

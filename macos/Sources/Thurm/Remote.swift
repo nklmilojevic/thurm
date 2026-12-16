@@ -105,11 +105,21 @@ struct RemoteStatus: Sendable {
     }
 }
 
+/// Validated loopback family for an OAuth callback forward, matching Rust's
+/// `thurm_proto::stream::Loopback`.
+enum CallbackLoopback: String, Equatable, Sendable {
+    case any = "Any"
+    case v4 = "V4"
+    case v6 = "V6"
+}
+
 /// What a cmd-click on a link does, as `policy::link` answers.
 enum LinkAction: Equatable, Sendable {
     case open
     /// Through a forward of `port` from the pane's host.
     case forward(port: Int?)
+    /// External URL carrying an OAuth loopback callback on `(port, at)` from the pane's host.
+    case forwardCallback(port: Int, at: CallbackLoopback = .any)
     case reveal(path: String?)
     case ask
     case copyPath(path: String?)
@@ -120,6 +130,20 @@ enum LinkAction: Equatable, Sendable {
         switch jsonString(d?["action"]) {
         case "open": self = .open
         case "forward": self = .forward(port: jsonInt(d?["port"]))
+        case "forward_callback":
+            if let port = jsonInt(d?["port"]), (1...65535).contains(port) {
+                if let rawAt = d?["at"] {
+                    guard let atStr = jsonString(rawAt), let at = CallbackLoopback(rawValue: atStr) else {
+                        self = .ignore
+                        return
+                    }
+                    self = .forwardCallback(port: port, at: at)
+                } else {
+                    self = .forwardCallback(port: port, at: .any)
+                }
+            } else {
+                self = .ignore
+            }
         case "reveal": self = .reveal(path: jsonString(d?["path"]))
         case "ask": self = .ask
         case "copy_path": self = .copyPath(path: jsonString(d?["path"]))
@@ -1680,6 +1704,12 @@ extension SessionManager {
                 runLeafAction(action, on: pane)
             } else {
                 openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
+            }
+        case .forwardCallback(let port, let at):
+            if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                openWithCallbackForward(host: pane.host, port: port, at: at, url: url, from: view(for: pane))
             }
         case .reveal(let path):
             let filePath = path ?? url.path

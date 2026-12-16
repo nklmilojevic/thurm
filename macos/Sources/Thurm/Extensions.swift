@@ -114,6 +114,8 @@ final class Extensions {
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
     /// Forwards being opened or closed for plugins, and who has which.
     private var forwardRequests = ForwardRequests()
+    /// Pending `ui.open` OAuth callback-forward requests per host (suppresses stale replies after `ui.cancel`).
+    private var pendingCallbackOpens: [HostId: Set<ForwardRequests.Key>] = [:]
     /// Abandoned forwards being closed: an open of their host waits for them.
     let forwardCloses = ForwardCloses()
     /// Remote hosts' port lists, passed on to plugins.
@@ -140,6 +142,27 @@ final class Extensions {
     /// Opens a remote host's localhost link via port forwarding (a stand-in in tests).
     var openForwardedURL: (_ host: HostId, _ url: String, _ view: TerminalView?) -> Void = { host, url, view in
         SessionManager.shared.openForwarded(host: host, url: url, from: view)
+    }
+    /// Opens an external OAuth URL after establishing an exact-port temporary callback forward on
+    /// `host` (a stand-in in tests). Invokes `done` on the main actor with `(opened, error)`.
+    var openCallbackForwardedURL: (
+        _ host: HostId,
+        _ port: Int,
+        _ at: CallbackLoopback,
+        _ url: URL,
+        _ view: TerminalView?,
+        _ isRequestLive: (@MainActor @Sendable () -> Bool)?,
+        _ done: @escaping @MainActor @Sendable (Bool, String?) -> Void
+    ) -> Void = { host, port, at, url, view, isRequestLive, done in
+        SessionManager.shared.openWithCallbackForward(
+            host: host,
+            port: port,
+            at: at,
+            url: url,
+            from: view,
+            isRequestLive: isRequestLive,
+            completion: done
+        )
     }
     /// Runs a Leaf viewer action on `pane` (a stand-in in tests).
     var runLeafLinkAction: (_ action: LeafViewer.Action, _ pane: PaneKey) -> Void = { action, pane in
@@ -288,10 +311,11 @@ final class Extensions {
         if pending?.host == host {
             pending = nil
         }
+        pendingCallbackOpens[host] = nil
         if host == localHost {
             forwardRequests.cancelAll()
-            BrowserManager.shared.cancelAllExtRequests()
         }
+        BrowserManager.shared.cancelExtRequests(for: host)
         if let s = shown, s.host == host {
             shown = nil
             s.dismiss()
@@ -738,10 +762,11 @@ final class Extensions {
             }
             if let id = jsonUInt64(payload["id"]) {
                 let conn = hostConnection(host)
+                pendingCallbackOpens[host]?.remove(.init(host: host, connection: conn, id: id))
                 if host == localHost {
-                    forwardRequests.cancel(.init(connection: conn, id: id))
+                    forwardRequests.cancel(.init(host: localHost, connection: conn, id: id))
                 }
-                BrowserManager.shared.cancelExtRequest(key: .init(connection: conn, id: id))
+                BrowserManager.shared.cancelExtRequest(key: .init(host: host, connection: conn, id: id))
             }
         default:
             break
@@ -860,6 +885,12 @@ final class Extensions {
     /// The user's open finished: they have that forward now.
     func userOpenedForward(_ host: HostId, result: [String: Any]?) {
         closeAbandoned(forwardRequests.userOpened(host, result: result), of: host)
+    }
+
+    /// An open was abandoned (cancelled or browser failed to launch): release any newly created
+    /// forward once no other open on `host` adopts it.
+    func userAbandonedForward(_ host: HostId, result: [String: Any]?) {
+        closeAbandoned(forwardRequests.userAbandoned(host, result: result), of: host)
     }
 
     /// The forwards open now (the status callback's report).
@@ -1171,6 +1202,35 @@ final class Extensions {
                         openForwardedURL(host, url.absoluteString, SessionManager.shared.view(for: paneKey))
                     }
                     sendUiReply(host, q.reply(["opened": true]))
+                    return
+                case .forwardCallback(let port, let at):
+                    guard TerminalURLPolicy.isAllowedWebURL(url) else {
+                        sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                        return
+                    }
+                    if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                        runLeafLinkAction(action, paneKey)
+                        sendUiReply(host, q.reply(["opened": true]))
+                        return
+                    }
+                    let asked = hostConnection(host)
+                    let reqKey = ForwardRequests.Key(host: host, connection: asked, id: id)
+                    pendingCallbackOpens[host, default: []].insert(reqKey)
+                    let isLive: @MainActor @Sendable () -> Bool = { [weak self] in
+                        guard let self else { return false }
+                        return self.hostConnection(host) == asked
+                            && (self.pendingCallbackOpens[host]?.contains(reqKey) == true)
+                    }
+                    openCallbackForwardedURL(host, port, at, url, SessionManager.shared.view(for: paneKey), isLive) { [weak self] opened, error in
+                        guard let self,
+                              self.hostConnection(host) == asked,
+                              self.pendingCallbackOpens[host]?.remove(reqKey) != nil else { return }
+                        if let error {
+                            self.sendUiReply(host, UIQuestion.replyError(id: id, error))
+                        } else {
+                            self.sendUiReply(host, UIQuestion.reply(id: id, ["opened": opened]))
+                        }
+                    }
                     return
                 case .reveal(let path):
                     let filePath = path ?? url.path
@@ -1492,15 +1552,23 @@ struct UIQuestion {
         }
     }
 
+    static func reply(id: UInt64, _ result: Any) -> [String: Any] {
+        ["id": id, "result": result]
+    }
+
+    static func replyError(id: UInt64, _ message: String) -> [String: Any] {
+        ["id": id, "result": NSNull(), "error": message]
+    }
+
     /// The `ui.reply` parameters answering with `result`: what `picked` gives, the text typed,
     /// true or false, or NSNull for no answer.
     func reply(_ result: Any) -> [String: Any] {
-        ["id": id, "result": result]
+        Self.reply(id: id, result)
     }
 
     /// The `ui.reply` parameters answering with an error message.
     func replyError(_ message: String) -> [String: Any] {
-        ["id": id, "result": NSNull(), "error": message]
+        Self.replyError(id: id, message)
     }
 
     /// The answer for item `index` picked: its place and the plugin's id for it.

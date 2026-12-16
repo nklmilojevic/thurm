@@ -899,6 +899,7 @@ final class ExtensionsTests: XCTestCase {
             ext.browse,
             ext.revealFile,
             ext.openForwardedURL,
+            ext.openCallbackForwardedURL,
             ext.runLeafLinkAction,
             ext.hasHostAction,
             ext.canTransferHost,
@@ -915,16 +916,17 @@ final class ExtensionsTests: XCTestCase {
             ext.browse = saved.1
             ext.revealFile = saved.2
             ext.openForwardedURL = saved.3
-            ext.runLeafLinkAction = saved.4
-            ext.hasHostAction = saved.5
-            ext.canTransferHost = saved.6
-            ext.copyRemotePath = saved.7
-            ext.uiHostReplies = saved.8
-            ext.isAppActive = saved.9
-            ext.presentAlert = saved.10
-            ext.resolveURLHandlerName = saved.11
-            SessionManager.shared.config.customURLSchemes = saved.12
-            SessionManager.shared.config.trustedURLSchemes = saved.13
+            ext.openCallbackForwardedURL = saved.4
+            ext.runLeafLinkAction = saved.5
+            ext.hasHostAction = saved.6
+            ext.canTransferHost = saved.7
+            ext.copyRemotePath = saved.8
+            ext.uiHostReplies = saved.9
+            ext.isAppActive = saved.10
+            ext.presentAlert = saved.11
+            ext.resolveURLHandlerName = saved.12
+            SessionManager.shared.config.customURLSchemes = saved.13
+            SessionManager.shared.config.trustedURLSchemes = saved.14
             ext.disconnected(host: "devbox")
             ext.disconnected(host: localHost)
         }
@@ -932,6 +934,8 @@ final class ExtensionsTests: XCTestCase {
         var browsed: [URL] = []
         var revealed: [URL] = []
         var forwarded: [(HostId, String)] = []
+        var callbackForwarded: [(HostId, Int, CallbackLoopback, String)] = []
+        var callbackResult: (Bool, String?) = (true, nil)
         var leafActions: [(LeafViewer.Action, PaneKey)] = []
         var copiedPaths: [String] = []
         var replies: [(HostId, [String: Any])] = []
@@ -941,6 +945,10 @@ final class ExtensionsTests: XCTestCase {
         ext.browse = { browsed.append($0); return true }
         ext.revealFile = { revealed.append($0) }
         ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
+        ext.openCallbackForwardedURL = { host, port, at, url, _, _, done in
+            callbackForwarded.append((host, port, at, url.absoluteString))
+            done(callbackResult.0, callbackResult.1)
+        }
         ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
         ext.hasHostAction = { name, _ in
             ["leaf.open", "leaf.browser", "leaf.pr", "leaf.diff", "leaf.board"].contains(name)
@@ -1056,6 +1064,70 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(replies.count, 1)
         XCTAssertEqual(replies.first?.1["id"] as? UInt64, 11)
         XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 9. Remote OAuth callback URL routes to openCallbackForwardedURL (even in background)
+        // with the unmutated external URL and loopback family, propagating success and errors.
+        ext.isAppActive = { false }
+        browsed.removeAll()
+        callbackForwarded.removeAll()
+        let oauthURL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321])
+        callbackResult = (true, nil)
+        sendOpen(id: 13, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.0, "devbox")
+        XCTAssertEqual(callbackForwarded.first?.1, 54321)
+        XCTAssertEqual(callbackForwarded.first?.2, .any)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthURL)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertNil(replies.last?.1["error"])
+
+        // Port busy error propagates to ui.open reply and does not open browser.
+        callbackResult = (false, "localhost:54321 is already in use")
+        sendOpen(id: 14, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(replies.last?.1["error"] as? String, "localhost:54321 is already in use")
+
+        // Non-web URL with forward_callback policy fails closed and never forwards.
+        callbackForwarded.removeAll()
+        sendOpen(id: 15, host: "devbox", target: "vscode://auth?redirect_uri=http://localhost:54321", pane: 447)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 15)
+
+        // IPv6 callback loopback family (`at: "V6"`) is threaded to openCallbackForwardedURL.
+        callbackForwarded.removeAll()
+        callbackResult = (true, nil)
+        let oauthV6URL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321, "at": "V6"])
+        sendOpen(id: 16, host: "devbox", target: oauthV6URL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.2, .v6)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthV6URL)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // Explicit Leaf open (`leaf: true`) with Leaf available dispatches to Leaf instead of external browser.
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 17, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.browser")
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 17)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // When Leaf is unavailable, `leaf: true` falls back to openCallbackForwardedURL.
+        let savedHasHostAction = ext.hasHostAction
+        ext.hasHostAction = { _, _ in false }
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 18, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        ext.hasHostAction = savedHasHostAction
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertTrue(leafActions.isEmpty)
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 18)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        ext.isAppActive = { true }
     }
 
     /// `ui_contract.json` browser requests (`browser_open`, `browser_wait`) and replies match the
@@ -1142,6 +1214,130 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
         XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
     }
+
+    func testUiCancelScopesBrowserWaitToOriginatingHost() throws {
+        let mgr = BrowserManager.shared
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onCloseSurface, mgr.onFocusSurface, mgr.resolvePaneHost)
+        let savedExt = (ext.uiHostReplies, ext.isAppActive, ext.remoteCall)
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onCloseSurface = savedHooks.1
+            mgr.onFocusSurface = savedHooks.2
+            mgr.resolvePaneHost = savedHooks.3
+            mgr.resetAllForTesting()
+            ext.uiHostReplies = savedExt.0
+            ext.isAppActive = savedExt.1
+            ext.remoteCall = savedExt.2
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+            ext.disconnected(host: "box-a")
+            ext.disconnected(host: "box-b")
+        }
+
+        mgr.resetAllForTesting()
+        mgr.onOpenSurface = { _, _ in true }
+        mgr.resolvePaneHost = { _ in "box-a" }
+        ext.isAppActive = { true }
+
+        // Ensure both hosts start at the same fresh connection generation.
+        ext.disconnected(host: "box-a")
+        ext.disconnected(host: "box-b")
+
+        var sentReplies: [(HostId, [String: Any])] = []
+        let waitReplied = expectation(description: "box-a browser_wait replies after box-b cancel")
+        ext.uiHostReplies = { host, payload in
+            sentReplies.append((host, payload))
+            if host == "box-a", jsonUInt64(payload["id"]) == 8 {
+                waitReplied.fulfill()
+            }
+        }
+        SessionManager.presentForwardNotice = { _, _, _ in }
+
+        // Open a browser surface owned by `box-a` and start a `browser_wait` with request id 8.
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(7),
+                "kind": "browser_open",
+                "params": ["id": "scope-test", "url": "https://example.com/"],
+            ]),
+        ], host: "box-a")
+        sentReplies.removeAll()
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "browser_wait",
+                "params": ["id": "scope-test", "selector": "#never-matches", "timeout_ms": 250],
+            ]),
+        ], host: "box-a")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["scope-test"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // Start a deferred OAuth callback `ui.request` (`open`) on `box-b` with the SAME
+        // numeric request id (8) and connection generation, then cancel it on `box-b`.
+        let openEntered = expectation(description: "box-b forward_open entered")
+        let releaseOpen = DispatchSemaphore(value: 0)
+        var openedURLs: [URL] = []
+        router.openURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "link":
+                return JSON.encode(["action": "forward_callback", "port": 54321])
+            case "forward_open":
+                openEntered.fulfill()
+                releaseOpen.wait()
+                return JSON.encode([
+                    "id": 91, "host": "box-b", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": true,
+                ])
+            case "forward_close":
+                return JSON.encode(["id": 91])
+            default:
+                return nil
+            }
+        }
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "open",
+                "target": "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb",
+                "pane": UInt64(1),
+            ]),
+        ], host: "box-b")
+        wait(for: [openEntered], timeout: 5)
+
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": UInt64(8)])], host: "box-b")
+        releaseOpen.signal()
+
+        // `box-b`'s cancellation must NOT cancel `box-a`'s pending `browser_wait` with id 8.
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1, "box-b ui.cancel must not cancel box-a's browser_wait")
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // `box-a`'s browser_wait remains live and delivers its ui.reply on completion/timeout.
+        wait(for: [waitReplied], timeout: 5)
+        XCTAssertTrue(openedURLs.isEmpty, "cancelled box-b OAuth open must not launch browser")
+        XCTAssertTrue(
+            sentReplies.contains(where: { $0.0 == "box-a" && jsonUInt64($0.1["id"]) == 8 }),
+            "expected box-a reply for id 8, got \(sentReplies)"
+        )
+        XCTAssertFalse(
+            sentReplies.contains(where: { $0.0 == "box-b" }),
+            "cancelled box-b OAuth request must not emit a reply: \(sentReplies)"
+        )
+    }
 }
 
 private final class PaneActionView: NSView {
@@ -1153,7 +1349,7 @@ private final class CommandActionTarget: NSObject {
     @objc func runUserCommand(_ sender: NSMenuItem) {}
 }
 
-private final class Locked<Value: Sendable>: @unchecked Sendable {
+final class Locked<Value: Sendable>: @unchecked Sendable {
     // Synchronizes test state read/written across MainActor test assertions and `Extensions.remoteCall` worker threads.
     private let lock = NSLock()
     private var value: Value

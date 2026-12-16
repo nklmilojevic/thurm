@@ -686,8 +686,11 @@ impl Daemon {
                 if has(thurm_proto::CAP_EXT) {
                     client.ext.store(true, Ordering::Relaxed);
                 }
-                if has(thurm_proto::CAP_PORT_EVENTS) {
+                if has(thurm_proto::CAP_PORT_EVENTS) || has(thurm_proto::CAP_PORT_EVENTS_V2) {
                     client.port_events.store(true, Ordering::Relaxed);
+                    if has(thurm_proto::CAP_PORT_EVENTS_V2) {
+                        client.port_events_v2.store(true, Ordering::Relaxed);
+                    }
                     self.ports.subscribed(self.clone(), client.id);
                 }
                 if has(thurm_proto::CAP_TODO) {
