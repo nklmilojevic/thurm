@@ -148,11 +148,21 @@ final class Extensions {
     var openCallbackForwardedURL: (
         _ host: HostId,
         _ port: Int,
+        _ at: CallbackLoopback,
         _ url: URL,
         _ view: TerminalView?,
+        _ isRequestLive: (@MainActor @Sendable () -> Bool)?,
         _ done: @escaping @MainActor @Sendable (Bool, String?) -> Void
-    ) -> Void = { host, port, url, view, done in
-        SessionManager.shared.openWithCallbackForward(host: host, port: port, url: url, from: view, completion: done)
+    ) -> Void = { host, port, at, url, view, isRequestLive, done in
+        SessionManager.shared.openWithCallbackForward(
+            host: host,
+            port: port,
+            at: at,
+            url: url,
+            from: view,
+            isRequestLive: isRequestLive,
+            completion: done
+        )
     }
     /// Runs a Leaf viewer action on `pane` (a stand-in in tests).
     var runLeafLinkAction: (_ action: LeafViewer.Action, _ pane: PaneKey) -> Void = { action, pane in
@@ -752,9 +762,9 @@ final class Extensions {
             }
             if let id = jsonUInt64(payload["id"]) {
                 let conn = hostConnection(host)
-                pendingCallbackOpens[host]?.remove(.init(connection: conn, id: id))
+                pendingCallbackOpens[host]?.remove(.init(host: host, connection: conn, id: id))
                 if host == localHost {
-                    forwardRequests.cancel(.init(connection: conn, id: id))
+                    forwardRequests.cancel(.init(host: localHost, connection: conn, id: id))
                 }
                 BrowserManager.shared.cancelExtRequest(key: .init(connection: conn, id: id))
             }
@@ -875,6 +885,12 @@ final class Extensions {
     /// The user's open finished: they have that forward now.
     func userOpenedForward(_ host: HostId, result: [String: Any]?) {
         closeAbandoned(forwardRequests.userOpened(host, result: result), of: host)
+    }
+
+    /// An open was abandoned (cancelled or browser failed to launch): release any newly created
+    /// forward once no other open on `host` adopts it.
+    func userAbandonedForward(_ host: HostId, result: [String: Any]?) {
+        closeAbandoned(forwardRequests.userAbandoned(host, result: result), of: host)
     }
 
     /// The forwards open now (the status callback's report).
@@ -1187,15 +1203,25 @@ final class Extensions {
                     }
                     sendUiReply(host, q.reply(["opened": true]))
                     return
-                case .forwardCallback(let port):
+                case .forwardCallback(let port, let at):
                     guard TerminalURLPolicy.isAllowedWebURL(url) else {
                         sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
                         return
                     }
+                    if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                        runLeafLinkAction(action, paneKey)
+                        sendUiReply(host, q.reply(["opened": true]))
+                        return
+                    }
                     let asked = hostConnection(host)
-                    let reqKey = ForwardRequests.Key(connection: asked, id: id)
+                    let reqKey = ForwardRequests.Key(host: host, connection: asked, id: id)
                     pendingCallbackOpens[host, default: []].insert(reqKey)
-                    openCallbackForwardedURL(host, port, url, SessionManager.shared.view(for: paneKey)) { [weak self] opened, error in
+                    let isLive: @MainActor @Sendable () -> Bool = { [weak self] in
+                        guard let self else { return false }
+                        return self.hostConnection(host) == asked
+                            && (self.pendingCallbackOpens[host]?.contains(reqKey) == true)
+                    }
+                    openCallbackForwardedURL(host, port, at, url, SessionManager.shared.view(for: paneKey), isLive) { [weak self] opened, error in
                         guard let self,
                               self.hostConnection(host) == asked,
                               self.pendingCallbackOpens[host]?.remove(reqKey) != nil else { return }

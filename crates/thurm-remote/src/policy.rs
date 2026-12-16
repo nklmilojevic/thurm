@@ -4,6 +4,7 @@
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thurm_config::{ClipboardRead, Config, Osc52Mode};
+use thurm_proto::stream::Loopback;
 
 /// Answer to an OSC 52 clipboard read (or write).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,10 +69,35 @@ pub enum LinkAction {
         port: u16,
     },
     /// An external `http`/`https` link from a remote host whose query carries an OAuth loopback
-    /// callback on `port`: open an exact-port temporary forward for `port` before opening the URL.
+    /// callback on `(port, at)`: open an exact-port temporary forward before opening the URL.
     ForwardCallback {
         port: u16,
+        /// Loopback family matching the callback host (`Any` for `localhost` / `*.localhost`,
+        /// `V4` for `127.0.0.1`, `V6` for `[::1]`).
+        #[serde(default, skip_serializing_if = "Loopback::is_any")]
+        at: Loopback,
     },
+}
+
+/// Validated loopback endpoint for an OAuth callback redirect URL.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackEndpoint {
+    pub port: u16,
+    /// Loopback family matching the callback host (`Any` for `localhost` / `*.localhost`,
+    /// `V4` for `127.0.0.1`, `V6` for `[::1]`).
+    #[serde(default, skip_serializing_if = "Loopback::is_any")]
+    pub at: Loopback,
+}
+
+impl CallbackEndpoint {
+    /// Canonical loopback host for diagnostics (`localhost`, `127.0.0.1`, or `[::1]`).
+    pub fn display_host(self) -> &'static str {
+        match self.at {
+            Loopback::Any => "localhost",
+            Loopback::V4 => "127.0.0.1",
+            Loopback::V6 => "[::1]",
+        }
+    }
 }
 
 /// An `http`/`https` URL to a loopback host, split for rewriting.
@@ -195,10 +221,6 @@ fn is_loopback_host(host: &str) -> bool {
     is_loopback_host_with(host, is_loopback_ip)
 }
 
-fn is_strict_loopback_host(host: &str) -> bool {
-    is_loopback_host_with(host, is_strict_loopback_ip)
-}
-
 const MAX_OAUTH_URL_BYTES: usize = 16 * 1024;
 const MAX_OAUTH_NESTED_DEPTH: usize = 3;
 const MAX_OAUTH_QUERY_PARAMS: usize = 256;
@@ -207,7 +229,7 @@ const MAX_OAUTH_QUERY_PARAMS: usize = 256;
 enum CallbackParamTier {
     /// Canonical OAuth callback parameters (`redirect_uri`, `callback`, `callback_url`).
     Primary,
-    /// Secondary redirect/wrapper parameters (`redirect`, `redirect_url`, `return_to`,
+    /// Generic redirect/wrapper parameters (`redirect`, `redirect_url`, `return_to`,
     /// `continue`, `next`).
     Secondary,
 }
@@ -228,6 +250,20 @@ fn classify_callback_param(name: &str) -> Option<CallbackParamTier> {
     } else {
         None
     }
+}
+
+/// Whether `name` in an enclosing query is direct evidence of an OAuth authorization request,
+/// permitting generic redirect keys (`redirect`, `redirect_url`, `return_to`, `continue`, `next`)
+/// to be treated as terminal callback URLs instead of ordinary web redirects.
+fn is_oauth_signal_param(name: &str) -> bool {
+    name.eq_ignore_ascii_case("client_id")
+        || name.eq_ignore_ascii_case("response_type")
+        || name.eq_ignore_ascii_case("code_challenge")
+        || name.eq_ignore_ascii_case("code_challenge_method")
+        || name.eq_ignore_ascii_case("oauth_token")
+        || name.eq_ignore_ascii_case("redirect_uri")
+        || name.eq_ignore_ascii_case("callback")
+        || name.eq_ignore_ascii_case("callback_url")
 }
 
 fn percent_decode_strict(s: &str) -> Option<String> {
@@ -301,48 +337,104 @@ fn is_valid_http_outer_host(authority: &str) -> Option<&str> {
     Some(host)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedCallback {
+    /// Supported loopback callback (`localhost`/`*.localhost`, `127.0.0.1`, or `[::1]`).
+    Supported(CallbackEndpoint),
+    /// Recognized loopback literal that local forwards cannot bind verbatim (other `127.0.0.0/8`
+    /// addresses or IPv4-mapped IPv6 loopback literals): rejected explicitly rather than opening a
+    /// broken forward or falling through to another parameter.
+    UnsupportedLoopback,
+    /// Not a loopback callback URL (e.g. external wrapper URL, non-http(s), missing port).
+    NotLoopback,
+}
+
 /// Parses an OAuth loopback callback URL (`http://` or `https://` targeting `localhost`,
-/// `*.localhost`, `127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104` with an explicit port
-/// `1..=65535`). Rejects userinfo, unspecified addresses, port 0, non-http(s) schemes, and
-/// malformed/unsafe URLs.
-fn parse_loopback_callback_port(url: &str) -> Option<u16> {
+/// `*.localhost`, `127.0.0.1`, or `[::1]` with an explicit port `1..=65535`). Rejects userinfo,
+/// unspecified addresses, port 0, non-http(s) schemes, and malformed/unsafe URLs; explicitly
+/// distinguishes recognized-but-unsupported loopback literals (`127.0.0.2`, `::ffff:127.0.0.1`, ...).
+fn parse_loopback_callback_endpoint(url: &str) -> ParsedCallback {
     if url.is_empty()
         || url.len() > MAX_OAUTH_URL_BYTES
         || url
             .chars()
             .any(|c| c.is_whitespace() || is_unsafe_app_url_scalar(c))
     {
-        return None;
+        return ParsedCallback::NotLoopback;
     }
-    let (scheme, after) = url.split_once("://")?;
+    let Some((scheme, after)) = url.split_once("://") else {
+        return ParsedCallback::NotLoopback;
+    };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
+        return ParsedCallback::NotLoopback;
     }
     let end = after.find(['/', '?', '#']).unwrap_or(after.len());
     let authority = &after[..end];
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return None;
+        return ParsedCallback::NotLoopback;
     }
     let (host, port_str) = if authority.starts_with('[') {
-        let close = authority.find(']')?;
+        let Some(close) = authority.find(']') else {
+            return ParsedCallback::NotLoopback;
+        };
         let host = &authority[..=close];
         let rest = &authority[close + 1..];
-        let port_str = rest.strip_prefix(':')?;
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return ParsedCallback::NotLoopback;
+        };
         (host, port_str)
     } else {
         if authority.contains('[') || authority.contains(']') {
-            return None;
+            return ParsedCallback::NotLoopback;
         }
-        authority.split_once(':')?
+        let Some(pair) = authority.split_once(':') else {
+            return ParsedCallback::NotLoopback;
+        };
+        pair
     };
     if port_str.is_empty()
         || port_str.len() > 5
         || !port_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return None;
+        return ParsedCallback::NotLoopback;
     }
-    let port = port_str.parse::<u16>().ok().filter(|&p| p >= 1)?;
-    is_strict_loopback_host(host).then_some(port)
+    let Some(port) = port_str.parse::<u16>().ok().filter(|&p| p >= 1) else {
+        return ParsedCallback::NotLoopback;
+    };
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() else {
+            return ParsedCallback::NotLoopback;
+        };
+        if v6 == std::net::Ipv6Addr::LOCALHOST {
+            return ParsedCallback::Supported(CallbackEndpoint {
+                port,
+                at: Loopback::V6,
+            });
+        }
+        if is_strict_loopback_ip(std::net::IpAddr::V6(v6)) {
+            return ParsedCallback::UnsupportedLoopback;
+        }
+        return ParsedCallback::NotLoopback;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        if v4 == std::net::Ipv4Addr::LOCALHOST {
+            return ParsedCallback::Supported(CallbackEndpoint {
+                port,
+                at: Loopback::V4,
+            });
+        }
+        if v4.is_loopback() {
+            return ParsedCallback::UnsupportedLoopback;
+        }
+        return ParsedCallback::NotLoopback;
+    }
+    if is_loopback_hostname(host) {
+        return ParsedCallback::Supported(CallbackEndpoint {
+            port,
+            at: Loopback::Any,
+        });
+    }
+    ParsedCallback::NotLoopback
 }
 
 fn extract_query(url: &str) -> Option<&str> {
@@ -359,31 +451,52 @@ fn nested_wrapper_query(decoded: &str) -> Option<&str> {
     {
         return None;
     }
-    let allowed_target = if let Some((scheme, after)) = decoded.split_once("://") {
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    // Check root-relative paths first (excluding network-path references `//...` and `/\...`),
+    // because a relative wrapper like `/oauth/authorize?redirect_uri=http://localhost:8080/cb`
+    // contains `://` inside its query string.
+    if decoded.starts_with('/') {
+        if decoded.starts_with("//") || decoded.starts_with("/\\") {
             return None;
         }
-        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-        is_valid_http_outer_host(&after[..end]).is_some()
-    } else {
-        decoded.starts_with('/') && !decoded.starts_with("//")
-    };
-    if !allowed_target {
+        return extract_query(decoded);
+    }
+    // For absolute wrappers, only inspect a scheme appearing before any `/`, `?`, or `#`.
+    let prefix_end = decoded.find(['/', '?', '#']).unwrap_or(decoded.len());
+    let (scheme, after) = decoded.split_once("://")?;
+    if scheme.len() >= prefix_end {
+        return None;
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let outer_host = is_valid_http_outer_host(&after[..end])?;
+    if is_loopback_host(outer_host) {
         return None;
     }
     extract_query(decoded)
 }
 
-fn collect_callback_ports(
+#[derive(Default)]
+struct TierCandidates {
+    endpoints: Vec<CallbackEndpoint>,
+    has_unsupported: bool,
+}
+
+/// Scans `query` and nested wrapper queries within `remaining_params`. Returns `true` if every
+/// query pair was inspected without hitting the scan budget, or `false` if any pairs were skipped.
+fn collect_callback_endpoints(
     query: &str,
     depth: usize,
     remaining_params: &mut usize,
-    primary: &mut Vec<u16>,
-    secondary: &mut Vec<u16>,
-) {
+    primary: &mut TierCandidates,
+    secondary: &mut TierCandidates,
+) -> bool {
+    let mut has_oauth_signal = false;
+    let mut params: Vec<(CallbackParamTier, String)> = Vec::new();
     for pair in query.split('&') {
         if *remaining_params == 0 {
-            return;
+            return false;
         }
         *remaining_params -= 1;
         let Some((raw_key, raw_val)) = pair.split_once('=') else {
@@ -402,32 +515,61 @@ fn collect_callback_ports(
         } else {
             raw_key
         };
+        if is_oauth_signal_param(key) {
+            has_oauth_signal = true;
+        }
         let Some(tier) = classify_callback_param(key) else {
             continue;
         };
         let Some(decoded_val) = percent_decode_strict(raw_val) else {
             continue;
         };
-        if let Some(port) = parse_loopback_callback_port(&decoded_val) {
-            match tier {
-                CallbackParamTier::Primary => primary.push(port),
-                CallbackParamTier::Secondary => secondary.push(port),
+        params.push((tier, decoded_val));
+    }
+
+    for (tier, decoded_val) in params {
+        match parse_loopback_callback_endpoint(&decoded_val) {
+            ParsedCallback::Supported(ep) => match tier {
+                CallbackParamTier::Primary => primary.endpoints.push(ep),
+                CallbackParamTier::Secondary if has_oauth_signal => secondary.endpoints.push(ep),
+                CallbackParamTier::Secondary => {}
+            },
+            ParsedCallback::UnsupportedLoopback => match tier {
+                CallbackParamTier::Primary => primary.has_unsupported = true,
+                CallbackParamTier::Secondary if has_oauth_signal => {
+                    secondary.has_unsupported = true;
+                }
+                CallbackParamTier::Secondary => {}
+            },
+            ParsedCallback::NotLoopback => {
+                if depth < MAX_OAUTH_NESTED_DEPTH
+                    && let Some(inner_query) = nested_wrapper_query(&decoded_val)
+                    && !collect_callback_endpoints(
+                        inner_query,
+                        depth + 1,
+                        remaining_params,
+                        primary,
+                        secondary,
+                    )
+                {
+                    return false;
+                }
             }
-        } else if depth < MAX_OAUTH_NESTED_DEPTH
-            && let Some(inner_query) = nested_wrapper_query(&decoded_val)
-        {
-            collect_callback_ports(inner_query, depth + 1, remaining_params, primary, secondary);
         }
     }
+    true
 }
 
-/// Resolves a list of candidate ports within a tier: `Some(None)` if empty, `Some(Some(p))` if
-/// all candidates agree on `p`, or `None` if candidates conflict.
-fn resolve_single_port(ports: &[u16]) -> Option<Option<u16>> {
-    let Some(&first) = ports.first() else {
+/// Resolves a tier's candidates: `Some(None)` if empty, `Some(Some(ep))` if all candidates agree
+/// on `ep`, or `None` if candidates conflict or include an unsupported loopback literal.
+fn resolve_single_endpoint(tier: &TierCandidates) -> Option<Option<CallbackEndpoint>> {
+    if tier.has_unsupported {
+        return None;
+    }
+    let Some(&first) = tier.endpoints.first() else {
         return Some(None);
     };
-    if ports.iter().all(|&p| p == first) {
+    if tier.endpoints.iter().all(|&ep| ep == first) {
         Some(Some(first))
     } else {
         None
@@ -435,14 +577,16 @@ fn resolve_single_port(ports: &[u16]) -> Option<Option<u16>> {
 }
 
 /// Inspects an external `http://` or `https://` URL for an OAuth loopback callback parameter and
-/// returns its explicit TCP port (`1..=65535`).
+/// returns its validated loopback endpoint (`port` in `1..=65535` and loopback family).
 ///
 /// Direct loopback URLs (e.g. `http://localhost:5173/...`) return `None` so existing direct
 /// forwarding handles them unchanged. Canonical callback parameters (`redirect_uri`, `callback`,
-/// `callback_url`) take precedence over secondary redirect parameters (`redirect`, `redirect_url`,
-/// `return_to`, `continue`, `next`). Conflicting distinct ports within the winning tier return
-/// `None` rather than guessing arbitrarily.
-pub fn oauth_callback_port(url: &str) -> Option<u16> {
+/// `callback_url`) take precedence over generic redirect parameters (`redirect`, `redirect_url`,
+/// `return_to`, `continue`, `next`); generic redirect parameters only accept terminal loopback
+/// URLs when the enclosing query carries an OAuth signal, while still acting as wrappers around
+/// nested authorization URLs. Conflicting endpoints, unsupported loopback literals, or truncated
+/// query scans return `None` rather than guessing.
+pub fn oauth_callback_endpoint(url: &str) -> Option<CallbackEndpoint> {
     if url.is_empty()
         || url.len() > MAX_OAUTH_URL_BYTES
         || url
@@ -462,14 +606,21 @@ pub fn oauth_callback_port(url: &str) -> Option<u16> {
     }
     let query = extract_query(url)?;
     let mut remaining = MAX_OAUTH_QUERY_PARAMS;
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
-    collect_callback_ports(query, 0, &mut remaining, &mut primary, &mut secondary);
-    match resolve_single_port(&primary) {
-        Some(Some(port)) => Some(port),
-        None => None,
-        Some(None) => resolve_single_port(&secondary).flatten(),
+    let mut primary = TierCandidates::default();
+    let mut secondary = TierCandidates::default();
+    if !collect_callback_endpoints(query, 0, &mut remaining, &mut primary, &mut secondary) {
+        return None;
     }
+    match resolve_single_endpoint(&primary) {
+        Some(Some(ep)) => Some(ep),
+        None => None,
+        Some(None) => resolve_single_endpoint(&secondary).flatten(),
+    }
+}
+
+/// Convenience wrapper returning only the port of [`oauth_callback_endpoint`].
+pub fn oauth_callback_port(url: &str) -> Option<u16> {
+    oauth_callback_endpoint(url).map(|ep| ep.port)
 }
 
 /// [`link`] when the config can't be read (being rewritten): a remote pane's link to its host's
@@ -480,8 +631,11 @@ pub fn link_without_config(host: Option<&str>, url: &str) -> LinkAction {
         if let Some(local) = LocalUrl::parse(url) {
             return LinkAction::Forward { port: local.port };
         }
-        if let Some(port) = oauth_callback_port(url) {
-            return LinkAction::ForwardCallback { port };
+        if let Some(ep) = oauth_callback_endpoint(url) {
+            return LinkAction::ForwardCallback {
+                port: ep.port,
+                at: ep.at,
+            };
         }
     }
     link(&Config::default(), host, url)
@@ -527,8 +681,11 @@ pub fn link(cfg: &Config, host: Option<&str>, url: &str) -> LinkAction {
         if let Some(local) = LocalUrl::parse(url) {
             return LinkAction::Forward { port: local.port };
         }
-        if let Some(port) = oauth_callback_port(url) {
-            return LinkAction::ForwardCallback { port };
+        if let Some(ep) = oauth_callback_endpoint(url) {
+            return LinkAction::ForwardCallback {
+                port: ep.port,
+                at: ep.at,
+            };
         }
     }
     let Some((scheme, rest)) = url.split_once(':') else {
@@ -1301,93 +1458,120 @@ wireguard = "home"
 
     #[test]
     fn oauth_callback_port_detects_common_cli_and_nested_urls() {
+        let ep = |port, at| CallbackEndpoint { port, at };
         // Real-world CLI OAuth patterns.
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://claude.ai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&scope=user"
             ),
-            Some(54321)
+            Some(ep(54321, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://auth.openai.com/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
             ),
-            Some(1455)
+            Some(ep(1455, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8085%2F&response_type=code"
             ),
-            Some(8085)
+            Some(ep(8085, Loopback::Any))
         );
-        // Secondary and canonical parameter names, case-insensitive keys.
+        // Canonical parameter names, case-insensitive keys.
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb"),
-            Some(9000)
-        );
-        assert_eq!(
-            oauth_callback_port("https://example.com/auth?CALLBACK_URL=https%3A%2F%2Flocalhost%3A8443%2Fcb"),
-            Some(8443)
+            oauth_callback_endpoint("https://example.com/auth?callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb"),
+            Some(ep(9000, Loopback::V4))
         );
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?redirect=http%3A%2F%2Flocalhost%3A4001"),
-            Some(4001)
+            oauth_callback_endpoint("https://example.com/auth?CALLBACK_URL=https%3A%2F%2Flocalhost%3A8443%2Fcb"),
+            Some(ep(8443, Loopback::Any))
+        );
+        // Generic redirect keys require an OAuth signal in the enclosing query.
+        assert_eq!(
+            oauth_callback_endpoint("https://example.com/auth?client_id=cli&redirect=http%3A%2F%2Flocalhost%3A4001"),
+            Some(ep(4001, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?redirect_url=http%3A%2F%2Flocalhost%3A4002%2F"),
-            Some(4002)
+            oauth_callback_endpoint("https://example.com/auth?response_type=code&redirect_url=http%3A%2F%2Flocalhost%3A4002%2F"),
+            Some(ep(4002, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone"),
-            Some(4003)
+            oauth_callback_endpoint("https://example.com/auth?code_challenge=abc&return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone"),
+            Some(ep(4003, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?continue=http%3A%2F%2Flocalhost%3A4004%2F"),
-            Some(4004)
+            oauth_callback_endpoint("https://example.com/auth?client_id=cli&continue=http%3A%2F%2Flocalhost%3A4004%2F"),
+            Some(ep(4004, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_port("https://example.com/auth?next=http%3A%2F%2Flocalhost%3A4005%2F"),
-            Some(4005)
+            oauth_callback_endpoint("https://example.com/auth?next=http%3A%2F%2Flocalhost%3A4005%2F&client_id=cli"),
+            Some(ep(4005, Loopback::Any))
         );
+        // Generic redirect keys WITHOUT an OAuth signal are ordinary web links, not OAuth callbacks.
+        for ordinary in [
+            "https://example.com/go?redirect=http%3A%2F%2Flocalhost%3A4001",
+            "https://example.com/go?redirect_url=http%3A%2F%2Flocalhost%3A4002%2F",
+            "https://example.com/login?return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone",
+            "https://example.com/login?continue=http%3A%2F%2Flocalhost%3A4004%2F",
+            "https://example.com/login?next=http%3A%2F%2Flocalhost%3A4005%2F",
+        ] {
+            assert_eq!(oauth_callback_endpoint(ordinary), None, "ordinary={ordinary}");
+        }
         // Nested query inside absolute continue/return_to URL (e.g. Google ServiceLogin).
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Faccounts.google.com%2Fo%2Foauth2%2Fauth%3Fclient_id%3Dabc%26redirect_uri%3Dhttp%253A%252F%252Flocalhost%253A8085%252F"
             ),
-            Some(8085)
+            Some(ep(8085, Loopback::Any))
         );
-        // Nested query inside relative `next` path (e.g. Vercel / IdP login redirect).
+        // Nested query inside relative `next` path (percent-encoded inner scheme).
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://vercel.com/login?next=%2Foauth%2Fauthorize%3Fclient_id%3D123%26redirect_uri%3Dhttp%253A%252F%252F127.0.0.1%253A3456%252Fcb"
             ),
-            Some(3456)
+            Some(ep(3456, Loopback::V4))
+        );
+        // Relative wrapper whose decoded inner query contains a readable `http://` callback.
+        assert_eq!(
+            oauth_callback_endpoint(
+                "https://idp.example.com/login?next=%2Foauth%2Fauthorize%3Fredirect_uri%3Dhttp%3A%2F%2Flocalhost%3A8080%2Fcb"
+            ),
+            Some(ep(8080, Loopback::Any))
+        );
+        // Network-path reference (`//...`) and backslash-prefixed relative wrappers are rejected.
+        assert_eq!(
+            oauth_callback_endpoint(
+                "https://idp.example.com/login?next=%2F%2Fevil.com%2Foauth%3Fredirect_uri%3Dhttp%3A%2F%2Flocalhost%3A8080%2Fcb"
+            ),
+            None
+        );
+        assert_eq!(
+            oauth_callback_endpoint(
+                "https://idp.example.com/login?next=%2F%5Cevil.com%2Foauth%3Fredirect_uri%3Dhttp%3A%2F%2Flocalhost%3A8080%2Fcb"
+            ),
+            None
         );
         // Two levels of nesting still resolve (depth 2 <= MAX_OAUTH_NESTED_DEPTH).
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://idp.example.com/step1?continue=https%3A%2F%2Fidp.example.com%2Fstep2%3Fnext%3Dhttps%253A%252F%252Fidp.example.com%252Foauth%253Fredirect_uri%253Dhttp%25253A%25252F%25252Flocalhost%25253A7777%25252Fcb"
             ),
-            Some(7777)
+            Some(ep(7777, Loopback::Any))
         );
     }
 
     #[test]
     fn oauth_callback_port_normalizes_loopback_and_rejects_invalid_targets() {
-        for (cb, expected) in [
-            ("http://localhost:1/cb", 1),
-            ("https://LOCALHOST:65535/cb", 65535),
-            ("http://localhost.:8080/cb", 8080),
-            ("http://app.localhost:3000/cb", 3000),
-            ("https://a.b.LOCALHOST.:8443/cb", 8443),
-            ("http://127.0.0.1:54321/cb", 54321),
-            ("http://127.0.0.2:8080/cb", 8080),
-            ("http://127.255.255.254:9090/cb", 9090),
-            ("http://[::1]:4000/cb", 4000),
-            ("https://[0:0:0:0:0:0:0:1]:4001/cb", 4001),
-            ("http://[::ffff:127.0.0.1]:4002/cb", 4002),
-            ("http://[::ffff:127.12.34.56]:4003/cb", 4003),
-            ("http://[::ffff:7f00:1]:4004/cb", 4004),
+        for (cb, expected_port, expected_at) in [
+            ("http://localhost:1/cb", 1, Loopback::Any),
+            ("https://LOCALHOST:65535/cb", 65535, Loopback::Any),
+            ("http://localhost.:8080/cb", 8080, Loopback::Any),
+            ("http://app.localhost:3000/cb", 3000, Loopback::Any),
+            ("https://a.b.LOCALHOST.:8443/cb", 8443, Loopback::Any),
+            ("http://127.0.0.1:54321/cb", 54321, Loopback::V4),
+            ("http://[::1]:4000/cb", 4000, Loopback::V6),
+            ("https://[0:0:0:0:0:0:0:1]:4001/cb", 4001, Loopback::V6),
         ] {
             let encoded = cb
                 .replace('%', "%25")
@@ -1396,7 +1580,33 @@ wireguard = "home"
                 .replace('[', "%5B")
                 .replace(']', "%5D");
             let outer = format!("https://auth.example.com/authorize?redirect_uri={encoded}");
-            assert_eq!(oauth_callback_port(&outer), Some(expected), "cb={cb}");
+            assert_eq!(
+                oauth_callback_endpoint(&outer),
+                Some(CallbackEndpoint {
+                    port: expected_port,
+                    at: expected_at,
+                }),
+                "cb={cb}"
+            );
+        }
+
+        // Recognized-but-unsupported loopback literals (non-127.0.0.1 in 127/8, IPv4-mapped IPv6)
+        // are rejected explicitly rather than opening a broken forward or falling through.
+        for unsupported_cb in [
+            "http://127.0.0.2:8080/cb",
+            "http://127.255.255.254:9090/cb",
+            "http://[::ffff:127.0.0.1]:4002/cb",
+            "http://[::ffff:127.12.34.56]:4003/cb",
+            "http://[::ffff:7f00:1]:4004/cb",
+        ] {
+            let outer = format!(
+                "https://auth.example.com/authorize?client_id=cli&redirect_uri={unsupported_cb}&next=http://localhost:3000/app"
+            );
+            assert_eq!(
+                oauth_callback_endpoint(&outer),
+                None,
+                "expected None for unsupported loopback {unsupported_cb}"
+            );
         }
 
         // Rejected: non-loopback, unspecified, missing/invalid port, non-http(s), userinfo, malformed.
@@ -1481,19 +1691,32 @@ wireguard = "home"
 
     #[test]
     fn oauth_callback_port_resolves_multiple_params_deterministically() {
-        // Agreeing duplicate params succeed.
+        // Agreeing duplicate params (same port and loopback family) succeed.
         assert_eq!(
-            oauth_callback_port(
-                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&callback=http://127.0.0.1:54321/cb"
+            oauth_callback_endpoint(
+                "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&callback=http://LOCALHOST:54321/cb"
             ),
-            Some(54321)
+            Some(CallbackEndpoint {
+                port: 54321,
+                at: Loopback::Any,
+            })
+        );
+        // Conflicting loopback families on the same port are refused deterministically.
+        assert_eq!(
+            oauth_callback_endpoint(
+                "https://auth.example.com/authorize?redirect_uri=http://127.0.0.1:54321/cb&callback=http://[::1]:54321/cb"
+            ),
+            None
         );
         // Canonical primary param (`redirect_uri`) takes precedence over secondary (`next`).
         assert_eq!(
-            oauth_callback_port(
+            oauth_callback_endpoint(
                 "https://auth.example.com/authorize?redirect_uri=http://localhost:54321/cb&next=http://localhost:3000/app"
             ),
-            Some(54321)
+            Some(CallbackEndpoint {
+                port: 54321,
+                at: Loopback::Any,
+            })
         );
         // Conflicting primary params are refused deterministically (never guess).
         assert_eq!(
@@ -1508,12 +1731,37 @@ wireguard = "home"
             ),
             None
         );
-        // Conflicting secondary params (with no primary) are also refused deterministically.
+        // Conflicting secondary params (with OAuth signal, no primary) are also refused.
         assert_eq!(
             oauth_callback_port(
-                "https://auth.example.com/authorize?continue=http://localhost:8080/a&next=http://localhost:9090/b"
+                "https://auth.example.com/authorize?client_id=cli&continue=http://localhost:8080/a&next=http://localhost:9090/b"
             ),
             None
+        );
+        // Truncated query scan (> MAX_OAUTH_QUERY_PARAMS) discards all candidates so conflicting
+        // parameters past the limit can never be silently ignored.
+        let mut filler = String::new();
+        for i in 0..MAX_OAUTH_QUERY_PARAMS {
+            filler.push_str(&format!("&p{i}=1"));
+        }
+        let truncated_conflict = format!(
+            "https://auth.example.com/authorize?redirect_uri=http://localhost:8080/cb{filler}&redirect_uri=http://localhost:9090/cb"
+        );
+        assert_eq!(oauth_callback_endpoint(&truncated_conflict), None);
+        // Exact budget (MAX_OAUTH_QUERY_PARAMS pairs total) still completes cleanly.
+        let mut exact_filler = String::new();
+        for i in 0..(MAX_OAUTH_QUERY_PARAMS - 1) {
+            exact_filler.push_str(&format!("&p{i}=1"));
+        }
+        let within_budget = format!(
+            "https://auth.example.com/authorize?redirect_uri=http://localhost:8080/cb{exact_filler}"
+        );
+        assert_eq!(
+            oauth_callback_endpoint(&within_budget),
+            Some(CallbackEndpoint {
+                port: 8080,
+                at: Loopback::Any,
+            })
         );
     }
 
@@ -1521,20 +1769,63 @@ wireguard = "home"
     fn link_policy_returns_forward_callback_for_remote_oauth_urls_only() {
         let c = cfg("copy", HOSTS);
         let oauth = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback";
+        let oauth_v6 = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54321%2Fcallback";
+        let oauth_v4 = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback";
 
-        // Remote host with forwarding enabled -> ForwardCallback.
+        // Remote host with forwarding enabled -> ForwardCallback with validated loopback family.
         assert_eq!(
             link(&c, Some("devbox"), oauth),
-            LinkAction::ForwardCallback { port: 54321 }
+            LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::Any,
+            }
         );
         assert_eq!(
-            serde_json::to_value(LinkAction::ForwardCallback { port: 54321 }).unwrap(),
+            link(&c, Some("devbox"), oauth_v6),
+            LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::V6,
+            }
+        );
+        assert_eq!(
+            link(&c, Some("devbox"), oauth_v4),
+            LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::V4,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::Any,
+            })
+            .unwrap(),
             serde_json::json!({ "action": "forward_callback", "port": 54321 })
+        );
+        assert_eq!(
+            serde_json::to_value(LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::V6,
+            })
+            .unwrap(),
+            serde_json::json!({ "action": "forward_callback", "port": 54321, "at": "V6" })
+        );
+        // Ordinary remote link with `next=http://localhost:...` and no OAuth signal remains Open.
+        assert_eq!(
+            link(
+                &c,
+                Some("devbox"),
+                "https://docs.example.com/login?next=http%3A%2F%2Flocalhost%3A3000%2Fhome"
+            ),
+            LinkAction::Open
         );
         // Config unreadable -> still forwards callback for remote host.
         assert_eq!(
             link_without_config(Some("devbox"), oauth),
-            LinkAction::ForwardCallback { port: 54321 }
+            LinkAction::ForwardCallback {
+                port: 54321,
+                at: Loopback::Any,
+            }
         );
         // Local host -> plain Open.
         assert_eq!(link(&c, None, oauth), LinkAction::Open);

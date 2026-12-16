@@ -567,9 +567,11 @@ fn resolve_cli_target(
 }
 
 fn verbose_callback_notice(target: &str) -> Option<String> {
-    let port = thurm_remote::policy::oauth_callback_port(target)?;
+    let ep = thurm_remote::policy::oauth_callback_endpoint(target)?;
     Some(format!(
-        "thurm open: detected OAuth callback on localhost:{port}"
+        "thurm open: detected OAuth callback on {}:{}",
+        ep.display_host(),
+        ep.port
     ))
 }
 

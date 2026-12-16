@@ -249,7 +249,11 @@ fn forward_json(fw: &forward::Forward, url: Option<&str>) -> Value {
     let url = url
         .or(fw.link.as_deref())
         .and_then(|u| forward::rewrite(u, fw.local))
-        .unwrap_or_else(|| format!("http://localhost:{}/", fw.local));
+        .unwrap_or_else(|| match fw.at {
+            thurm_proto::stream::Loopback::V6 => format!("http://[::1]:{}/", fw.local),
+            thurm_proto::stream::Loopback::V4 => format!("http://127.0.0.1:{}/", fw.local),
+            thurm_proto::stream::Loopback::Any => format!("http://localhost:{}/", fw.local),
+        });
     json!({
         "id": fw.id,
         "host": fw.host,
@@ -1131,11 +1135,18 @@ enum Call {
         port: Option<u16>,
         #[serde(default)]
         url: Option<String>,
-        /// The local port to listen on; else the remote port's number when free.
+        /// The local port to listen on; else the remote port's number when free. When
+        /// `temporary` is true, defaults to `port` (exact-port binding) and rejects any explicit
+        /// nonmatching value (including `0`).
         #[serde(default)]
         local: Option<u16>,
-        /// Open as a temporary sign-in forward (closes promptly once the callback server exits or
-        /// after a bounded TTL; reusing a pre-existing user forward leaves its lifecycle unchanged).
+        /// Explicit remote/local loopback target (`Any`, `V4`, or `V6`); derived from `url` when
+        /// omitted. Rejected if both `at` and `url` are given and disagree.
+        #[serde(default)]
+        at: Option<thurm_proto::stream::Loopback>,
+        /// Open as an exact-port temporary sign-in forward (closes promptly once the callback
+        /// server exits or after a bounded TTL; reusing a pre-existing user forward leaves its
+        /// lifecycle unchanged).
         #[serde(default)]
         temporary: bool,
     },
@@ -2292,6 +2303,7 @@ fn call(c: Call) -> Result<Value, String> {
             port,
             url,
             local,
+            at,
             temporary,
         } => {
             let f = forwards();
@@ -2301,12 +2313,25 @@ fn call(c: Call) -> Result<Value, String> {
             let since = f.epoch(&host);
             let cfg = Config::load().map_err(|e| e.to_string())?;
             let port = forward_port(&cfg, &host, port, url.as_deref())?;
+            let at = match (at, url.as_deref()) {
+                (Some(explicit), Some(u)) => {
+                    let url_at = forward::loopback_of(Some(u));
+                    if explicit != url_at {
+                        return Err(format!(
+                            "loopback target {explicit:?} and the link's loopback {url_at:?} differ"
+                        ));
+                    }
+                    explicit
+                }
+                (Some(explicit), None) => explicit,
+                (None, u) => forward::loopback_of(u),
+            };
             f.check(&host)?;
             // With its link from the start: the change it reports lists the URL it opens at.
             let (fw, new) = if temporary {
-                f.open_temporary_since(&host, port, local, url.as_deref(), since)?
+                f.open_temporary_at_since(&host, port, local, at, url.as_deref(), since)?
             } else {
-                f.open_since(&host, port, local, url.as_deref(), since)?
+                f.open_at_since(&host, port, local, at, url.as_deref(), since)?
             };
             let mut v = forward_json(&fw, url.as_deref());
             v["new"] = json!(new);
@@ -3631,6 +3656,47 @@ mod tests {
         ] {
             serde_json::from_str::<Call>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
+        // Assert `temporary` and `at` actually decode (Serde ignores unknown fields by default).
+        assert!(matches!(
+            serde_json::from_str::<Call>(
+                r#"{"op":"forward_open","host":"pi","port":54321,"local":54321,"temporary":true}"#
+            )
+            .unwrap(),
+            Call::ForwardOpen {
+                host,
+                port: Some(54321),
+                url: None,
+                local: Some(54321),
+                at: None,
+                temporary: true,
+            } if host == "pi"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Call>(
+                r#"{"op":"forward_open","host":"pi","port":54321,"local":54321,"at":"V6","temporary":true}"#
+            )
+            .unwrap(),
+            Call::ForwardOpen {
+                host,
+                port: Some(54321),
+                url: None,
+                local: Some(54321),
+                at: Some(thurm_proto::stream::Loopback::V6),
+                temporary: true,
+            } if host == "pi"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Call>(r#"{"op":"forward_open","host":"pi","port":5173}"#)
+                .unwrap(),
+            Call::ForwardOpen {
+                host,
+                port: Some(5173),
+                url: None,
+                local: None,
+                at: None,
+                temporary: false,
+            } if host == "pi"
+        ));
         let v = call(Call::Link {
             host: Some("devbox".into()),
             url: "file:///etc/hosts".into(),

@@ -934,7 +934,7 @@ final class ExtensionsTests: XCTestCase {
         var browsed: [URL] = []
         var revealed: [URL] = []
         var forwarded: [(HostId, String)] = []
-        var callbackForwarded: [(HostId, Int, String)] = []
+        var callbackForwarded: [(HostId, Int, CallbackLoopback, String)] = []
         var callbackResult: (Bool, String?) = (true, nil)
         var leafActions: [(LeafViewer.Action, PaneKey)] = []
         var copiedPaths: [String] = []
@@ -945,8 +945,8 @@ final class ExtensionsTests: XCTestCase {
         ext.browse = { browsed.append($0); return true }
         ext.revealFile = { revealed.append($0) }
         ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
-        ext.openCallbackForwardedURL = { host, port, url, _, done in
-            callbackForwarded.append((host, port, url.absoluteString))
+        ext.openCallbackForwardedURL = { host, port, at, url, _, _, done in
+            callbackForwarded.append((host, port, at, url.absoluteString))
             done(callbackResult.0, callbackResult.1)
         }
         ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
@@ -1066,7 +1066,7 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
 
         // 9. Remote OAuth callback URL routes to openCallbackForwardedURL (even in background)
-        // with the unmutated external URL and propagates both success and port-busy errors.
+        // with the unmutated external URL and loopback family, propagating success and errors.
         ext.isAppActive = { false }
         browsed.removeAll()
         callbackForwarded.removeAll()
@@ -1077,7 +1077,8 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(callbackForwarded.count, 1)
         XCTAssertEqual(callbackForwarded.first?.0, "devbox")
         XCTAssertEqual(callbackForwarded.first?.1, 54321)
-        XCTAssertEqual(callbackForwarded.first?.2, oauthURL)
+        XCTAssertEqual(callbackForwarded.first?.2, .any)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthURL)
         XCTAssertTrue(browsed.isEmpty)
         XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
         XCTAssertNil(replies.last?.1["error"])
@@ -1092,6 +1093,40 @@ final class ExtensionsTests: XCTestCase {
         sendOpen(id: 15, host: "devbox", target: "vscode://auth?redirect_uri=http://localhost:54321", pane: 447)
         XCTAssertTrue(callbackForwarded.isEmpty)
         XCTAssertNotNil(replies.last?.1["error"])
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 15)
+
+        // IPv6 callback loopback family (`at: "V6"`) is threaded to openCallbackForwardedURL.
+        callbackForwarded.removeAll()
+        callbackResult = (true, nil)
+        let oauthV6URL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321, "at": "V6"])
+        sendOpen(id: 16, host: "devbox", target: oauthV6URL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.2, .v6)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthV6URL)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // Explicit Leaf open (`leaf: true`) with Leaf available dispatches to Leaf instead of external browser.
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 17, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.browser")
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 17)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // When Leaf is unavailable, `leaf: true` falls back to openCallbackForwardedURL.
+        let savedHasHostAction = ext.hasHostAction
+        ext.hasHostAction = { _, _ in false }
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 18, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        ext.hasHostAction = savedHasHostAction
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertTrue(leafActions.isEmpty)
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 18)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
         ext.isAppActive = { true }
     }
 
@@ -1190,7 +1225,7 @@ private final class CommandActionTarget: NSObject {
     @objc func runUserCommand(_ sender: NSMenuItem) {}
 }
 
-private final class Locked<Value: Sendable>: @unchecked Sendable {
+final class Locked<Value: Sendable>: @unchecked Sendable {
     // Synchronizes test state read/written across MainActor test assertions and `Extensions.remoteCall` worker threads.
     private let lock = NSLock()
     private var value: Value
