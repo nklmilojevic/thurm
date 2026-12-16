@@ -71,11 +71,7 @@ struct PortForwardCloseReport: Equatable, Sendable {
 
         if requested.count == 1 {
             let forward = requested[0]
-            let mapping = ForwardText.toast(
-                host: forward.host,
-                remotePort: forward.remotePort,
-                localPort: forward.localPort
-            )
+            let mapping = ClosePortForwardPicker.displayMapping(for: forward)
             if let failure = failed.first {
                 return "Could not close \(mapping): \(failure.error)"
             }
@@ -99,11 +95,7 @@ struct PortForwardCloseReport: Equatable, Sendable {
         if closed.isEmpty {
             if failed.count == 1 {
                 let failure = failed[0]
-                let mapping = ForwardText.toast(
-                    host: failure.forward.host,
-                    remotePort: failure.forward.remotePort,
-                    localPort: failure.forward.localPort
-                )
+                let mapping = ClosePortForwardPicker.displayMapping(for: failure.forward)
                 return "Could not close \(mapping): \(failure.error)"
             }
             let targets = Self.failedTargetSummary(failed)
@@ -212,16 +204,30 @@ enum ClosePortForwardPicker {
         return rows(forSorted: sorted, hostStatus: hostStatus)
     }
 
+    /// Returns the local loopback host from a forward's URL, preserving brackets around IPv6
+    /// literals and falling back to `"localhost"` when the URL has no usable host.
+    static func localDisplayHost(for urlString: String) -> String {
+        guard let rawHost = URLComponents(string: urlString)?.host?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty else {
+            return "localhost"
+        }
+        if rawHost.contains(":"), !(rawHost.hasPrefix("[") && rawHost.hasSuffix("]")) {
+            return "[\(rawHost)]"
+        }
+        return rawHost
+    }
+
+    static func displayMapping(for forward: ForwardInfo) -> String {
+        "\(forward.host):\(forward.remotePort) → \(localDisplayHost(for: forward.url)):\(forward.localPort)"
+    }
+
     private static func rows(
         forSorted sorted: [ForwardInfo],
         hostStatus: ((HostId) -> String?)?
     ) -> [Row] {
         var out: [Row] = sorted.map { forward in
-            let title = ForwardText.toast(
-                host: forward.host,
-                remotePort: forward.remotePort,
-                localPort: forward.localPort
-            )
+            let title = displayMapping(for: forward)
             var detailParts: [String] = []
             if let connections = ForwardText.connections(forward.connections) {
                 detailParts.append(connections)
@@ -271,10 +277,33 @@ enum ClosePortForwardPicker {
         return out
     }
 
-    /// Token-aware fuzzy filter: every whitespace-separated query token must match (substring
-    /// hits rank ahead of subsequence hits, ties preserve deterministic row order). For nonempty
-    /// queries, `.closeAll` only matches an explicit bulk alias so typing a port digit or partial
-    /// host name never selects Close All by accident.
+    private struct RowMatchRank: Comparable {
+        let isBulk: Bool
+        let nonExactPortTokens: Int
+        let fuzzyScore: Int
+        let offset: Int
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            if lhs.isBulk != rhs.isBulk { return !lhs.isBulk }
+            if lhs.nonExactPortTokens != rhs.nonExactPortTokens {
+                return lhs.nonExactPortTokens < rhs.nonExactPortTokens
+            }
+            if lhs.fuzzyScore != rhs.fuzzyScore {
+                return lhs.fuzzyScore < rhs.fuzzyScore
+            }
+            return lhs.offset < rhs.offset
+        }
+    }
+
+    private static func isNumericToken(_ token: String) -> Bool {
+        !token.isEmpty && token.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Token-aware fuzzy filter: every whitespace-separated query token must match (exact numeric
+    /// remote/local port matches rank ahead of substring hits, which rank ahead of subsequence
+    /// hits, and ties preserve deterministic row order). For nonempty queries, `.closeAll` only
+    /// matches an explicit bulk alias so typing a port digit or partial host name never selects
+    /// Close All by accident.
     static func filterRows(_ rows: [Row], query: String) -> [Row] {
         let tokens = query
             .split(whereSeparator: { $0.isWhitespace })
@@ -282,21 +311,46 @@ enum ClosePortForwardPicker {
         guard !tokens.isEmpty else { return rows }
         let normalizedQuery = tokens.joined(separator: " ").lowercased()
 
-        let scored: [(Int, Int, Row)] = rows.enumerated().compactMap { entry in
+        let scored: [(RowMatchRank, Row)] = rows.enumerated().compactMap { entry in
             if case .closeAll = entry.element.action {
                 guard bulkCloseAliases.contains(normalizedQuery) else { return nil }
-                return (Int.max, entry.offset, entry.element)
+                return (
+                    RowMatchRank(isBulk: true, nonExactPortTokens: 0, fuzzyScore: 0, offset: entry.offset),
+                    entry.element
+                )
             }
+            let forward: ForwardInfo?
+            if case .closeOne(let candidate) = entry.element.action {
+                forward = candidate
+            } else {
+                forward = nil
+            }
+            let remotePortString = forward.map { String($0.remotePort) }
+            let localPortString = forward.map { String($0.localPort) }
+
             var total = 0
+            var nonExactPortTokens = 0
             for token in tokens {
                 guard let score = fuzzyScore(entry.element.searchText, token) else { return nil }
                 total += score
+                if isNumericToken(token),
+                   token != remotePortString && token != localPortString {
+                    nonExactPortTokens += 1
+                }
             }
-            return (total, entry.offset, entry.element)
+            return (
+                RowMatchRank(
+                    isBulk: false,
+                    nonExactPortTokens: nonExactPortTokens,
+                    fuzzyScore: total,
+                    offset: entry.offset
+                ),
+                entry.element
+            )
         }
         return scored
-            .sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }
-            .map(\.2)
+            .sorted { $0.0 < $1.0 }
+            .map(\.1)
     }
 
     private static func fuzzyScore(_ text: String, _ token: String) -> Int? {
@@ -353,6 +407,34 @@ enum ClosePortForwardPicker {
         )
     }
 
+    /// Posts a high-priority VoiceOver announcement for transient toast feedback; overridable in
+    /// unit tests.
+    @MainActor
+    static var announcementPoster: @MainActor (String) -> Void = { message in
+        guard !message.isEmpty, let app = NSApp else { return }
+        NSAccessibility.post(
+            element: app,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
+    /// Whether a terminal pane can visibly display a transient toast (matches
+    /// `TerminalWindowController.visibleToastHost`).
+    @MainActor
+    static func canShowToast(on view: TerminalView) -> Bool {
+        guard let window = view.window,
+              window.isVisible,
+              !window.isMiniaturized,
+              !view.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        return true
+    }
+
     @MainActor
     static func feedback(
         for report: PortForwardCloseReport,
@@ -366,7 +448,7 @@ enum ClosePortForwardPicker {
     ) -> PortForwardCloseFeedback {
         let targetView = [source, focusedView]
             .compactMap { $0 }
-            .first { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
+            .first(where: canShowToast(on:))
         if let targetView {
             return .toast(targetView, message: report.toastMessage, duration: report.toastDuration)
         }
@@ -388,10 +470,37 @@ enum ClosePortForwardPicker {
     }
 
     @MainActor
+    static func presentEmpty(
+        message: String = emptyMessage,
+        source: TerminalView?,
+        hostWindow: NSWindow?,
+        in palette: CommandPalette = .shared,
+        deliver: @MainActor (PortForwardCloseFeedback) -> Void = deliverFeedback
+    ) {
+        if let source, canShowToast(on: source) {
+            deliver(.toast(source, message: message, duration: 3))
+        } else {
+            let visibleHostWindow = hostWindow.flatMap { ($0.isVisible && !$0.isMiniaturized) ? $0 : nil }
+            let emptyItem = CommandPalette.Item(
+                title: emptyRow.title,
+                detail: emptyRow.detail,
+                searchText: emptyRow.searchText
+            ) {}
+            palette.show(
+                items: [emptyItem],
+                over: visibleHostWindow,
+                placeholder: placeholder,
+                footer: "↩ dismiss · esc cancel"
+            )
+        }
+    }
+
+    @MainActor
     static func deliverFeedback(_ feedback: PortForwardCloseFeedback) {
         switch feedback {
         case .toast(let view, let message, let duration):
             view.showToast(message, duration: duration)
+            announcementPoster(message)
         case .sheet(let window, let message, let isError):
             let alert = makeCloseFeedbackAlert(message: message, isError: isError)
             alert.beginSheetModal(for: window)
@@ -556,21 +665,11 @@ extension SessionManager {
 
         switch presentation {
         case .empty(let message):
-            if let source, source.window != nil {
-                source.showToast(message, duration: 3)
-            } else {
-                let emptyItem = CommandPalette.Item(
-                    title: ClosePortForwardPicker.emptyRow.title,
-                    detail: ClosePortForwardPicker.emptyRow.detail,
-                    searchText: ClosePortForwardPicker.emptyRow.searchText
-                ) {}
-                CommandPalette.shared.show(
-                    items: [emptyItem],
-                    over: hostWindow,
-                    placeholder: ClosePortForwardPicker.placeholder,
-                    footer: "↩ dismiss · esc cancel"
-                )
-            }
+            ClosePortForwardPicker.presentEmpty(
+                message: message,
+                source: source,
+                hostWindow: hostWindow
+            )
         case .rows(let allRows):
             let handleSelection: @MainActor (ClosePortForwardPicker.RowAction) -> Void = { [weak self, weak source, weak hostWindow] action in
                 guard let self else { return }

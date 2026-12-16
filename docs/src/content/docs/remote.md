@@ -884,7 +884,7 @@ then. To stop forwards across hosts from one picker, open
 **Shell › Close Port Forward…** (also in ⌘⇧P as **Close Port Forward…**):
 filter by host name or remote or local port to close a single forward, or pick
 **Close All Port Forwards** (shown when two or more forwards are open; type
-`all`, `close all`, or `stop all` to filter to it) to close all listed
+`close all` or `stop all` to filter to it) to close all listed
 app-managed forwards across every host. Closing a forward also ends the
 connections it carries. A forward also
 closes when the host is removed or turned off. It also closes when the port has
