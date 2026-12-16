@@ -95,6 +95,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                     searchText += " Open Diagnostics Inspector"
                 } else if action == #selector(AppDelegate.copyDebugInfo(_:)) {
                     searchText += " Copy Debug Info Sanitized Diagnostics"
+                } else if action == #selector(AppDelegate.closePortForward(_:)) {
+                    searchText += " Stop Kill Remove Tunnel Active Port Forwards"
                 }
                 out.append(Item(title: title, detail: detail, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }

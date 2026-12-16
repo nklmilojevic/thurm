@@ -385,6 +385,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.showForwardPortPicker()
     }
 
+    @objc func closePortForward(_ sender: Any?) {
+        SessionManager.shared.showClosePortForwardPicker()
+    }
+
     @objc func showProcesses(_ sender: Any?) {
         ProcessPanel.shared.show()
     }

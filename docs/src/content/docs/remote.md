@@ -880,7 +880,13 @@ carries while it carries any. ⌘⇧P also has **Copy Forward Link** and
 **Close Forward** for each forward. Each of these actions first checks that the
 forward is still open on the same port. Thurm neither opens nor copies a forward
 that has closed in the meantime, because another program may own its port by
-then. Closing a forward also ends the connections it carries. A forward also
+then. To stop forwards across hosts from one picker, open
+**Shell › Close Port Forward…** (also in ⌘⇧P as **Close Port Forward…**):
+filter by host name or remote or local port to close a single forward, or pick
+**Close All Port Forwards** (shown when two or more forwards are open; type
+`close all` or `stop all` to filter to it) to close all listed
+app-managed forwards across every host. Closing a forward also ends the
+connections it carries. A forward also
 closes when the host is removed or turned off. It also closes when the port has
 been gone from every pane of the host for 30 seconds with no connection open.
 That timer does not run while Thurm can't read some of the host's processes, or
