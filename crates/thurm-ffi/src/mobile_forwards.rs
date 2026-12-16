@@ -52,6 +52,26 @@ impl MobileForwards {
         })
     }
 
+    #[cfg(test)]
+    fn new_with_temp_ttl(remembered: PathBuf, temp_ttl: std::time::Duration) -> Arc<Self> {
+        let registry = Arc::new(ClientRegistryProvider::new());
+        let forwards =
+            Forwards::with_provider(remembered, registry.clone()).with_temp_ttl(temp_ttl);
+        let cb: Arc<RwLock<Option<StatusCallback>>> = Arc::new(RwLock::new(None));
+        let cb_ref = cb.clone();
+        report_changes(&forwards, move |report| {
+            let guard = cb_ref.read();
+            if let Some(target) = *guard {
+                emit(target.cb, target.ctx, report);
+            }
+        });
+        Arc::new(Self {
+            forwards,
+            registry,
+            cb,
+        })
+    }
+
     fn set_cb(&self, cb: thurm_remote_status_cb, ctx: *mut c_void) {
         let mut guard = self.cb.write();
         *guard = cb.map(|cb| StatusCallback {
@@ -249,7 +269,7 @@ impl MobileForwards {
             return reply(ctx, error_json("no host"));
         };
         if port == 0 {
-            return reply(ctx, error_json("a port to forward"));
+            return reply(ctx, error_json("port 0 is not a port to forward"));
         }
         let at = if loopback.is_null() {
             thurm_proto::stream::Loopback::Any
@@ -262,37 +282,17 @@ impl MobileForwards {
                 None => return reply(ctx, error_json("invalid loopback target")),
             }
         };
-        let Some(opener) = c.opener.clone() else {
+        if c.opener.is_none() {
             return reply(ctx, error_json("this connection carries no port forwards"));
-        };
-        let client = c.client.clone();
+        }
         let epoch = c.shared.id;
+        if !self.registry.get(&host).is_some_and(|e| e.epoch == epoch) {
+            return reply(ctx, error_json("not connected"));
+        }
         let since = self.forwards.epoch(&host);
         let me = self.clone();
         if let Err(e) = forwards_pool().try_submit(move || {
-            let res = (|| -> Result<Value, String> {
-                if me.forwards.epoch(&host) != since {
-                    return Err(format!(
-                        "{host} was pointed elsewhere while the forward was opening; open it again"
-                    ));
-                }
-                me.registry.attach_if_newer(
-                    &host,
-                    Endpoint {
-                        client,
-                        opener,
-                        epoch,
-                    },
-                );
-                me.forwards.clear_moving(&host);
-                me.forwards.check_for(&host, at, true)?;
-                let (fw, new) =
-                    me.forwards
-                        .open_temporary_at_since(&host, port, Some(port), at, None, since)?;
-                let mut v = forward_json(&fw, None);
-                v["new"] = json!(new);
-                Ok(v)
-            })();
+            let res = me.run_open_temporary(&host, epoch, since, port, at);
             let out = match res {
                 Ok(v) => v.to_string(),
                 Err(e) => error_json(e),
@@ -301,6 +301,31 @@ impl MobileForwards {
         }) {
             reply(ctx, error_json(e));
         }
+    }
+
+    fn run_open_temporary(
+        &self,
+        host: &str,
+        epoch: u64,
+        since: u64,
+        port: u16,
+        at: thurm_proto::stream::Loopback,
+    ) -> Result<Value, String> {
+        if self.forwards.epoch(host) != since {
+            return Err(format!(
+                "{host} was pointed elsewhere while the forward was opening; open it again"
+            ));
+        }
+        if !self.registry.get(host).is_some_and(|e| e.epoch == epoch) {
+            return Err("not connected".into());
+        }
+        self.forwards.check_for(host, at, true)?;
+        let (fw, new) = self
+            .forwards
+            .open_temporary_at_since(host, port, Some(port), at, None, since)?;
+        let mut v = forward_json(&fw, None);
+        v["new"] = json!(new);
+        Ok(v)
     }
 
     fn close_async(self: &Arc<Self>, id: u64, cb: thurm_response_cb, ctx: *mut c_void) {
@@ -1174,13 +1199,105 @@ mod tests {
         }
     }
 
+    fn spawn_dial_recording_daemon(
+        socket: &PathBuf,
+    ) -> (Arc<AtomicBool>, std::sync::mpsc::Receiver<Request>) {
+        let listener = UnixListener::bind(socket).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let (dial_tx, dial_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(mut conn) = conn else { return };
+                let dial_tx = dial_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn) {
+                        match env.request {
+                            Request::Hello { .. } => {
+                                let caps: Vec<String> = thurm_proto::CAPABILITIES
+                                    .iter()
+                                    .map(|c| (*c).to_owned())
+                                    .collect();
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Hello {
+                                        version: thurm_proto::PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "test".into(),
+                                        capabilities: caps,
+                                    }),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                            req @ (Request::DialBegin { .. } | Request::DialAt { .. }) => {
+                                let port = match &req {
+                                    Request::DialBegin { port }
+                                    | Request::DialAt { port, .. } => *port,
+                                    _ => 0,
+                                };
+                                let _ = dial_tx.send(req);
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ticket {
+                                        ticket: format!("t-{port}"),
+                                        expires_ms: 60_000,
+                                    }),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                            Request::StreamOpen { .. } => {
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                                while let Ok(Some(frame)) = proto_stream::read_frame(&mut conn) {
+                                    if proto_stream::write_frame(&mut conn, &frame).is_err() {
+                                        return;
+                                    }
+                                    if matches!(frame, proto_stream::StreamFrame::Close(_)) {
+                                        return;
+                                    }
+                                }
+                                return;
+                            }
+                            _ => {
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (stop, dial_rx)
+    }
+
     #[test]
-    fn open_temporary_async_binds_exact_port_and_validates_inputs() {
+    fn open_temporary_async_binds_exact_port_forwards_loopback_family_and_expires() {
         let dir = TempDir::new("temp-oauth");
         let sock = dir.0.join("d.sock");
-        let stop = spawn_echo_daemon(&sock, true);
+        let (stop, dial_rx) = spawn_dial_recording_daemon(&sock);
         let client = make_client(Some(&sock), true);
-        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+        let mf = MobileForwards::new_with_temp_ttl(
+            dir.0.join("forwards.json"),
+            Duration::from_millis(250),
+        );
 
         let call_temp = |port: u16, loopback: *const c_char| -> Value {
             let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -1196,13 +1313,22 @@ mod tests {
             serde_json::from_str(&raw).unwrap()
         };
 
+        // Unattached client is rejected without auto-registering.
+        let unattached = call_temp(1455, c"v4".as_ptr());
+        assert_eq!(unattached["error"], "not connected");
+        assert!(mf.registry.get("oauth-host").is_none());
+
+        // Attach the client via the normal registration path.
+        mf.attach_client(client, c"oauth-host".as_ptr());
+
         // Port 0 and invalid loopback strings are rejected cleanly.
         let zero_err = call_temp(0, std::ptr::null());
-        assert!(zero_err["error"].is_string());
+        assert_eq!(zero_err["error"], "port 0 is not a port to forward");
         let bad_loopback = call_temp(1455, c"bogus".as_ptr());
         assert!(bad_loopback["error"].is_string());
 
-        // Pick a free ephemeral IPv4 port, release it, then bind it as an exact-port temporary forward.
+        // Pick a free ephemeral IPv4 port, release it, then bind it as an exact-port temporary
+        // forward with explicit IPv4 loopback family.
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let exact_port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -1214,8 +1340,80 @@ mod tests {
         assert_eq!(opened["new"], true);
         let fw_id = opened["id"].as_u64().unwrap();
 
-        let closed = call_close(&mf, fw_id);
-        assert_eq!(closed["id"], fw_id);
+        // Connect through the local listener and verify the daemon receives Request::DialAt with
+        // Loopback::V4 and exact_port (not DialBegin).
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", exact_port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream.write_all(b"hi").unwrap();
+            let mut buf = [0u8; 2];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hi");
+        }
+        let dial_req = dial_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected daemon dial request");
+        assert!(
+            matches!(
+                dial_req,
+                Request::DialAt {
+                    port,
+                    at: thurm_proto::stream::Loopback::V4,
+                } if port == exact_port
+            ),
+            "expected Request::DialAt(V4, {exact_port}), got {dial_req:?}"
+        );
+
+        // Temporary forward must auto-expire without calling close_async.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while mf.forwards.get(fw_id).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            mf.forwards.get(fw_id).is_none(),
+            "temporary OAuth forward should expire automatically without manual close"
+        );
+
+        unsafe { crate::thurm_disconnect(client) };
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn open_temporary_async_does_not_reattach_detached_endpoint() {
+        let dir = TempDir::new("temp-oauth-detach");
+        let sock = dir.0.join("d.sock");
+        let stop = spawn_echo_daemon(&sock, true);
+        let client = make_client(Some(&sock), true);
+        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+
+        mf.attach_client(client, c"detach-host".as_ptr());
+        let epoch = unsafe { crate::thurm_connection_id(client) };
+        let since = mf.forwards.epoch("detach-host");
+
+        // Detach the endpoint before the queued worker executes `run_open_temporary`.
+        mf.host_disconnected(c"detach-host".as_ptr(), epoch);
+        assert!(mf.registry.get("detach-host").is_none());
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exact_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let res = mf.run_open_temporary(
+            "detach-host",
+            epoch,
+            since,
+            exact_port,
+            thurm_proto::stream::Loopback::V4,
+        );
+        assert_eq!(res.unwrap_err(), "not connected");
+        assert!(
+            mf.registry.get("detach-host").is_none(),
+            "queued temporary open must never re-register a detached endpoint"
+        );
+        assert!(
+            mf.forwards.list().is_empty(),
+            "queued temporary open must not create a listener after disconnect"
+        );
 
         unsafe { crate::thurm_disconnect(client) };
         stop.store(true, Ordering::Release);

@@ -1414,9 +1414,19 @@ void thurm_forward_open_async(thurm_client *client, const char *host, uint16_t p
                               void *ctx);
 
 /* Asynchronously open (or reuse) an exact-port temporary sign-in loopback forward to `port` on
- * `host`. `loopback` is `"any"` (or NULL/empty), `"v4"`, or `"v6"`. Invokes `cb(ctx, json)` with
- * `{"id","host","remote_port","local_port","url","new"}` or `{"error":"..."}` (free `json`
- * with `thurm_string_free()`). */
+ * `host`. `client` must already be registered for `host` via `thurm_forwards_attach_client()`
+ * (detached or replaced connections are rejected without reattaching). `loopback` is `"any"` (or
+ * NULL/empty), `"v4"`, or `"v6"`.
+ *
+ * Newly created sign-in listeners (`"new":true`) expire automatically after the callback server
+ * exits or a bounded TTL. When an existing regular forward already listens on the exact port, it
+ * is reused with `"new":false` and remains permanent — callers must not close a `"new":false`
+ * listener as sign-in cleanup.
+ *
+ * Invokes `cb(ctx, json)` with `{"id","host","remote_port","local_port","url","new"}` or
+ * `{"error":"..."}` (free `json` with `thurm_string_free()`). Argument validation or queue
+ * submission errors may invoke `cb` inline on the calling thread before this function returns;
+ * queued operations invoke `cb` on a background worker thread. */
 void thurm_forward_open_temporary_async(thurm_client *client, const char *host, uint16_t port,
                                         const char *loopback, thurm_response_cb cb, void *ctx);
 
