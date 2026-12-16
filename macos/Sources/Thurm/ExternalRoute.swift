@@ -1,13 +1,15 @@
 import Foundation
 
 /// What a `thurm://` URL or a Finder open asks Thurm to do. A request only chooses where a new
-/// shell starts: any app can open a URL, so no request carries a command or input for a pane.
+/// shell starts or which existing workspace/session to focus: any app can open a URL, so no
+/// request carries a command or input for a pane.
 enum ExternalRequest: Equatable {
     case tab(cwd: String?)
     case split(cwd: String?, direction: SplitDirName)
     case newWorkspace(cwd: String?)
     case settings
     case workspace(name: String)
+    case session(PaneKey)
 }
 
 /// Where a request lands in the window. A local path never lands in a remote workspace or
@@ -19,6 +21,7 @@ enum Placement: Equatable {
     case newWorkspace(cwd: String?)
     case settings
     case workspace(name: String)
+    case session(PaneKey)
 }
 
 enum ItemKind {
@@ -29,11 +32,37 @@ enum ItemKind {
 /// through `kind`, so the rules can be tested without touching the disk.
 enum ExternalRoute {
     static let scheme = "thurm"
+    static let maxSessionHostLength = 253
+
+    enum SessionLinkResolution: Equatable, Sendable {
+        case focus(PaneKey)
+        case notFound(message: String)
+    }
 
     static func localKind(of path: String) -> ItemKind? {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return nil }
         return isDirectory.boolValue ? .directory : .file
+    }
+
+    /// Canonical `thurm://session` link for a live pane: omits `host` for local panes and
+    /// includes `host=<name>` for remote panes. Returns nil for sentinel pane ID 0 or invalid hosts.
+    static func sessionURL(for pane: PaneKey) -> URL? {
+        guard pane.id > 0, isValidSessionHost(pane.host) else { return nil }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "session"
+        if pane.isRemote {
+            components.queryItems = [
+                URLQueryItem(name: "host", value: pane.host),
+                URLQueryItem(name: "pane", value: String(pane.id)),
+            ]
+        } else {
+            components.queryItems = [
+                URLQueryItem(name: "pane", value: String(pane.id)),
+            ]
+        }
+        return components.url
     }
 
     /// The request for a `thurm://` URL, or nil when the route is unknown or a part of it is
@@ -71,6 +100,16 @@ enum ExternalRoute {
             let name = String(components.path.dropFirst())
             guard !name.isEmpty, !name.contains("/") else { return nil }
             return .workspace(name: name)
+        case "session" where noSubpath && names.isSubset(of: ["host", "pane"]):
+            guard let rawPane = params["pane"], let paneID = parseSessionPaneID(rawPane) else { return nil }
+            let host: HostId
+            if let rawHost = params["host"] {
+                guard isValidSessionHost(rawHost) else { return nil }
+                host = rawHost.caseInsensitiveCompare(localHost) == .orderedSame ? localHost : rawHost
+            } else {
+                host = localHost
+            }
+            return .session(PaneKey(host, paneID))
         default:
             return nil
         }
@@ -92,7 +131,32 @@ enum ExternalRoute {
             return .settings
         case .workspace(let name):
             return .workspace(name: name)
+        case .session(let pane):
+            return .session(pane)
         }
+    }
+
+    /// Pure routing decision for a parsed `thurm://session` target. Never auto-connects to an
+    /// unconfigured or offline remote host.
+    static func resolveSession(
+        _ pane: PaneKey,
+        hasPane: Bool,
+        isHostConfigured: Bool,
+        isHostConnected: Bool
+    ) -> SessionLinkResolution {
+        if hasPane {
+            return .focus(pane)
+        }
+        if pane.isRemote {
+            let label = displayHostLabel(pane.host)
+            if !isHostConfigured {
+                return .notFound(message: "Host \"\(label)\" is not configured")
+            }
+            if !isHostConnected {
+                return .notFound(message: "Host \"\(label)\" is not connected")
+            }
+        }
+        return .notFound(message: "Session not found")
     }
 
     /// The folder a shell starts in for a file or folder opened from Finder (Open With, a Dock
@@ -108,5 +172,37 @@ enum ExternalRoute {
 
     private static func isDirectory(_ path: String, _ kind: (String) -> ItemKind?) -> Bool {
         path.hasPrefix("/") && !path.contains("\0") && kind(path) == .directory
+    }
+
+    private static func parseSessionPaneID(_ raw: String) -> UInt64? {
+        guard !raw.isEmpty else { return nil }
+        for scalar in raw.unicodeScalars {
+            guard scalar.value >= 0x30 && scalar.value <= 0x39 else { return nil }
+        }
+        guard let value = UInt64(raw), value > 0 else { return nil }
+        return value
+    }
+
+    private static func isValidSessionHost(_ host: String) -> Bool {
+        let scalars = host.unicodeScalars
+        guard !scalars.isEmpty, scalars.count <= maxSessionHostLength else { return false }
+        for scalar in scalars {
+            if scalar.value == 0 || scalar.value == 0x2F || scalar.value == 0x5C || scalar.value == 0x3A {
+                return false
+            }
+            if scalar.properties.isWhitespace { return false }
+            let category = scalar.properties.generalCategory
+            if category == .control || category == .format
+                || category == .lineSeparator || category == .paragraphSeparator {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func displayHostLabel(_ host: HostId, maxScalars: Int = 48) -> String {
+        let scalars = host.unicodeScalars
+        guard scalars.count > maxScalars else { return host }
+        return String(String.UnicodeScalarView(scalars.prefix(maxScalars - 1))) + "…"
     }
 }

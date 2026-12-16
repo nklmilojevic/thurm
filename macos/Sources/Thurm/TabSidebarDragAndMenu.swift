@@ -355,6 +355,11 @@ extension TabSidebarViewController {
         let float = NSMenuItem(title: "Float Tab Here", action: #selector(floatClicked(_:)), keyEquivalent: "")
         float.target = self
         menu.addItem(float)
+        menu.addItem(.separator())
+        let copyLink = NSMenuItem(title: "Copy Session Link", action: #selector(copySessionLinkClicked(_:)),
+                                  keyEquivalent: "")
+        copyLink.target = self
+        menu.addItem(copyLink)
     }
 
     func rowMenu() -> NSMenu {
@@ -435,9 +440,34 @@ extension TabSidebarViewController {
         SessionManager.shared.moveTabToNewWorkspace(t)
     }
 
+    private func clickedSessionPane() -> PaneKey? {
+        guard let row = clickedRow() else { return nil }
+        if let pane = row.pane {
+            return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
+        }
+        if let tab = clickedTabItem() {
+            let pane = tab.focusedPane
+            return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
+        }
+        if let hidden = row.hidden,
+           let ws = SessionManager.shared.workspace(hidden.workspace),
+           ws.hiddenTabs.indices.contains(hidden.index) {
+            let layout = ws.hiddenTabs[hidden.index]
+            guard !layout.panes.isEmpty else { return nil }
+            let pane = layout.focusedKey
+            return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
+        }
+        return nil
+    }
+
     @objc private func floatClicked(_ sender: Any?) {
         guard let src = clickedTabItem(), let dst = controller?.selectedTab else { return }
         SessionManager.shared.floatTab(src, into: dst)
+    }
+
+    @objc private func copySessionLinkClicked(_ sender: Any?) {
+        guard let pane = clickedSessionPane() else { return }
+        SessionManager.shared.copySessionLink(for: pane, toastIn: controller?.content.focusedView)
     }
 
     func cardDrop(at windowPoint: NSPoint, for pane: PaneKey) -> (gap: TabGap, line: CGRect)? {
@@ -511,6 +541,9 @@ extension TabSidebarViewController: NSMenuItemValidation {
         if menuItem.action == #selector(floatClicked(_:)) { return validateFloatItem(menuItem, forTab: clickedTabItem()) }
         if menuItem.action == #selector(moveToNewWindowClicked(_:)) || menuItem.action == #selector(moveClicked(_:)) {
             return clickedTabItem().map(SessionManager.shared.canTearOffTab) ?? false
+        }
+        if menuItem.action == #selector(copySessionLinkClicked(_:)) {
+            return clickedSessionPane() != nil
         }
         if menuItem.action == #selector(muteClicked(_:)) {
             guard let muted = clickedRowMuted() else { return false }

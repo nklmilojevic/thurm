@@ -1588,6 +1588,9 @@ extension TerminalView {
                      keyEquivalent: "")
         let copyIDItem = menu.addItem(withTitle: "Copy Pane ID", action: #selector(copyPaneID(_:)), keyEquivalent: "")
         copyIDItem.target = self
+        let copyLinkItem = menu.addItem(withTitle: "Copy Session Link", action: #selector(copySessionLink(_:)),
+                                        keyEquivalent: "")
+        copyLinkItem.target = self
         menu.addItem(NSMenuItem.separator())
         let clearItem = menu.addItem(withTitle: "Clear", action: #selector(clearScreen(_:)), keyEquivalent: "")
         clearItem.target = self
@@ -1778,6 +1781,10 @@ extension TerminalView {
     @objc func copyPaneID(_ sender: Any?) {
         PasteboardCache.shared.writeString(pane.copyText)
     }
+
+    @objc func copySessionLink(_ sender: Any?) {
+        SessionManager.shared.copySessionLink(for: pane, toastIn: self)
+    }
 }
 
 extension TerminalView: @preconcurrency QLPreviewPanelDataSource {
@@ -1822,6 +1829,8 @@ extension TerminalView: NSMenuItemValidation {
         switch menuItem.action {
         case #selector(copy(_:)):
             return hasNativeSelection()
+        case #selector(copySessionLink(_:)):
+            return ExternalRoute.sessionURL(for: pane) != nil
         case #selector(jumpPreviousCommandBlock(_:)),
              #selector(jumpNextCommandBlock(_:)):
             return !isDetached && !isOffline && (snapshotModes & TermMode.altScreen) == 0 && !commandBlocks.isEmpty

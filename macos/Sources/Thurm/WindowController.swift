@@ -1603,6 +1603,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc func copySessionLink(_ sender: Any?) {
+        SessionManager.shared.copySessionLink(for: focusedPane, toastIn: content.focusedView)
+    }
+
     @objc func toggleZoom(_ sender: Any?) {
         content.toggleZoom()
     }
@@ -1933,6 +1937,8 @@ extension TerminalWindowController: NSMenuItemValidation {
             return content.isFloatingSurface(content.focusedSurface)
         case #selector(moveFloatingPaneToNewTab(_:)):
             return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
+        case #selector(copySessionLink(_:)):
+            return !isClosed && ExternalRoute.sessionURL(for: focusedPane) != nil
         case #selector(toggleZoom(_:)):
             if let card = content.floating.first(where: { $0.surfaceKey == content.focusedSurface }) {
                 menuItem.title = card.zoomed ? "Unzoom Split" : "Zoom Split"

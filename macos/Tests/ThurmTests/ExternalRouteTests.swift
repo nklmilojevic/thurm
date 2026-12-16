@@ -115,4 +115,152 @@ final class ExternalRouteTests: XCTestCase {
         XCTAssertNil(ExternalRoute.directory(forOpened: URL(fileURLWithPath: "/Users/me/missing"), kind: kind))
         XCTAssertNil(ExternalRoute.directory(forOpened: URL(string: "https://example.com/code")!, kind: kind))
     }
+
+    func testSessionURLRoundTripLocalAndRemote() throws {
+        let localPane = PaneKey.local(42)
+        let localURL = try XCTUnwrap(ExternalRoute.sessionURL(for: localPane))
+        XCTAssertEqual(localURL.absoluteString, "thurm://session?pane=42")
+        XCTAssertEqual(ExternalRoute.parse(localURL, kind: kind), .session(localPane))
+
+        let largePane = PaneKey.local(UInt64(UInt32.max) + 9)
+        let largeURL = try XCTUnwrap(ExternalRoute.sessionURL(for: largePane))
+        XCTAssertEqual(ExternalRoute.parse(largeURL, kind: kind), .session(largePane))
+
+        let maxPane = PaneKey.local(UInt64.max)
+        let maxURL = try XCTUnwrap(ExternalRoute.sessionURL(for: maxPane))
+        XCTAssertEqual(ExternalRoute.parse(maxURL, kind: kind), .session(maxPane))
+
+        let remotePane = PaneKey("devbox", 7)
+        let remoteURL = try XCTUnwrap(ExternalRoute.sessionURL(for: remotePane))
+        XCTAssertEqual(remoteURL.absoluteString, "thurm://session?host=devbox&pane=7")
+        XCTAssertEqual(ExternalRoute.parse(remoteURL, kind: kind), .session(remotePane))
+
+        let dottedRemote = PaneKey("build-01_prod.internal", 1024)
+        let dottedURL = try XCTUnwrap(ExternalRoute.sessionURL(for: dottedRemote))
+        XCTAssertEqual(ExternalRoute.parse(dottedURL, kind: kind), .session(dottedRemote))
+
+        // Explicit local host normalizes to localHost, parameter order is flexible, route is case-insensitive.
+        XCTAssertEqual(parse("thurm://session?host=local&pane=42"), .session(.local(42)))
+        XCTAssertEqual(parse("thurm://session?host=LOCAL&pane=42"), .session(.local(42)))
+        XCTAssertEqual(parse("thurm://session?pane=7&host=devbox"), .session(PaneKey("devbox", 7)))
+        XCTAssertEqual(parse("THURM://SESSION?pane=9"), .session(.local(9)))
+
+        // Builder rejects sentinel pane id 0 and invalid host names.
+        XCTAssertNil(ExternalRoute.sessionURL(for: .local(0)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad/host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\\host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad:host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\nhost", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\u{200B}host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey(String(repeating: "a", count: 254), 1)))
+    }
+
+    func testSessionRouteRefusesMalformedAndHostileURLs() {
+        let hostile: [String] = [
+            // Missing or empty pane
+            "thurm://session",
+            "thurm://session?host=devbox",
+            "thurm://session?pane=",
+            "thurm://session?pane",
+            // Invalid pane IDs
+            "thurm://session?pane=0",
+            "thurm://session?pane=-1",
+            "thurm://session?pane=+1",
+            "thurm://session?pane=1a",
+            "thurm://session?pane=1.5",
+            "thurm://session?pane=%201",
+            "thurm://session?pane=1%20",
+            "thurm://session?pane=18446744073709551616",
+            "thurm://session?pane=%D9%A1",       // Arabic-Indic digit ١
+            "thurm://session?pane=%E0%A5%A7",    // Devanagari digit १
+            "thurm://session?PANE=1",
+            // Unknown or duplicate query parameters
+            "thurm://session?pane=1&cmd=ls",
+            "thurm://session?host=devbox&pane=1&cmd=rm%20-rf%20~",
+            "thurm://session?pane=1&input=echo%20hi",
+            "thurm://session?pane=1&extra=1",
+            "thurm://session?pane=1&pane=2",
+            "thurm://session?host=a&host=b&pane=1",
+            "thurm://session?pane=1&",
+            // Invalid host names
+            "thurm://session?host=&pane=1",
+            "thurm://session?host&pane=1",
+            "thurm://session?host=dev/box&pane=1",
+            "thurm://session?host=dev%2Fbox&pane=1",
+            "thurm://session?host=dev%5Cbox&pane=1",
+            "thurm://session?host=dev:box&pane=1",
+            "thurm://session?host=dev%20box&pane=1",
+            "thurm://session?host=dev%09box&pane=1",
+            "thurm://session?host=dev%0Abox&pane=1",
+            "thurm://session?host=dev%0Dbox&pane=1",
+            "thurm://session?host=dev%00box&pane=1",
+            "thurm://session?host=dev%1Bbox&pane=1",
+            "thurm://session?host=dev%E2%80%8Bbox&pane=1",
+            "thurm://session?host=\(String(repeating: "a", count: 254))&pane=1",
+            // Disallowed URL components
+            "thurm://user@session?pane=1",
+            "thurm://user:pass@session?pane=1",
+            "thurm://session:8080?pane=1",
+            "thurm://session?pane=1#frag",
+            "thurm://session/1",
+            "thurm://session/?pane=1",
+            "thurm://session/extra?pane=1",
+            // Wrong scheme
+            "https://session?pane=1",
+        ]
+        for raw in hostile {
+            XCTAssertNil(parse(raw), "Expected \(raw) to be rejected")
+        }
+    }
+
+    func testSessionPlacementAndResolution() {
+        let localPane = PaneKey.local(5)
+        let remotePane = PaneKey("devbox", 12)
+
+        XCTAssertEqual(
+            ExternalRoute.placement(for: .session(localPane), focusedIsRemote: true, hasWindow: false),
+            .session(localPane)
+        )
+        XCTAssertEqual(
+            ExternalRoute.placement(for: .session(remotePane), focusedIsRemote: false, hasWindow: true),
+            .session(remotePane)
+        )
+
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(localPane, hasPane: true, isHostConfigured: true, isHostConnected: true),
+            .focus(localPane)
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(remotePane, hasPane: true, isHostConfigured: true, isHostConnected: false),
+            .focus(remotePane)
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(localPane, hasPane: false, isHostConfigured: true, isHostConnected: true),
+            .notFound(message: "Session not found")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: false, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not configured")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: true, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not connected")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: true, isHostConnected: true),
+            .notFound(message: "Session not found")
+        )
+
+        let longHost = PaneKey(String(repeating: "x", count: 80), 3)
+        if case .notFound(let msg) = ExternalRoute.resolveSession(
+            longHost, hasPane: false, isHostConfigured: false, isHostConnected: false
+        ) {
+            XCTAssertTrue(msg.contains("…"))
+            XCTAssertLessThan(msg.count, 90)
+        } else {
+            XCTFail("Expected notFound resolution for unconfigured long host")
+        }
+    }
 }

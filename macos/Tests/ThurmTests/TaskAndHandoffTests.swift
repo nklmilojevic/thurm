@@ -1370,6 +1370,7 @@ final class TaskAndHandoffTests: XCTestCase {
             "Hand Off to Agent…",
             "New Agent Task…",
             "Compare Agents in Arena…",
+            "Copy Session Link",
         ])
     }
 }
