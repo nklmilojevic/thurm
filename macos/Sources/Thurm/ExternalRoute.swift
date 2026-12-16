@@ -226,9 +226,13 @@ enum ExternalRoute {
     static func isValidSessionHost(_ host: String) -> Bool {
         let scalars = host.unicodeScalars
         guard !scalars.isEmpty, scalars.count <= maxSessionHostLength else { return false }
+        guard scalars.first?.value != 0x20, scalars.last?.value != 0x20 else { return false }
         for scalar in scalars {
             if scalar.value == 0 || scalar.value == 0x2F || scalar.value == 0x5C || scalar.value == 0x3A {
                 return false
+            }
+            if scalar.value == 0x20 {
+                continue
             }
             if scalar.properties.isWhitespace { return false }
             let category = scalar.properties.generalCategory
