@@ -372,6 +372,12 @@ pub trait EndpointProvider: Send + Sync + 'static {
     fn retain_hosts(&self, hosts: &[&str]) {
         let _ = hosts;
     }
+
+    /// Returns the currently attached live endpoint's monotonic registration epoch for `host`,
+    /// when backed by an explicit connection registry.
+    fn current_epoch(&self, _host: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// Default [`EndpointProvider`] dialing a host's local Unix domain socket.
@@ -527,6 +533,13 @@ impl EndpointProvider for ClientRegistryProvider {
             Some(ep) if ep.client.is_alive() => Ok(ep.clone()),
             _ => Err(ClientError::Disconnected),
         }
+    }
+
+    fn current_epoch(&self, host: &str) -> Option<u64> {
+        let g = self.endpoints.lock();
+        g.get(host)
+            .filter(|ep| ep.client.is_alive())
+            .map(|ep| ep.epoch)
     }
 
     fn connected(&self, host: &str) -> bool {
@@ -866,7 +879,7 @@ impl Forwards {
         link: Option<&str>,
         since: u64,
     ) -> Result<(Forward, bool), String> {
-        self.open_impl(host, remote_port, preferred, at, link, since, false)
+        self.open_impl(host, remote_port, preferred, at, link, since, false, None)
     }
 
     /// Opens a temporary exact-port sign-in forward (e.g. for an OAuth loopback callback).
@@ -929,7 +942,42 @@ impl Forwards {
                 "temporary forwards require an exact local port ({remote_port}, not {p})"
             ));
         }
-        self.open_impl(host, remote_port, Some(remote_port), at, link, since, true)
+        self.open_temporary_at_since_for_epoch(host, remote_port, preferred, at, link, since, None)
+    }
+
+    /// Like [`Forwards::open_temporary_at_since`], also requiring `host`'s registered endpoint
+    /// epoch to still equal `expected_epoch` at commit time (under `self.inner.lock()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_temporary_at_since_for_epoch(
+        &self,
+        host: &str,
+        remote_port: u16,
+        preferred: Option<u16>,
+        at: Loopback,
+        link: Option<&str>,
+        since: u64,
+        expected_epoch: Option<u64>,
+    ) -> Result<(Forward, bool), String> {
+        if remote_port == 0 {
+            return Err("port 0 is not a port to forward".into());
+        }
+        if let Some(p) = preferred
+            && p != remote_port
+        {
+            return Err(format!(
+                "temporary forwards require an exact local port ({remote_port}, not {p})"
+            ));
+        }
+        self.open_impl(
+            host,
+            remote_port,
+            Some(remote_port),
+            at,
+            link,
+            since,
+            true,
+            expected_epoch,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -942,6 +990,7 @@ impl Forwards {
         link: Option<&str>,
         since: u64,
         temporary: bool,
+        expected_epoch: Option<u64>,
     ) -> Result<(Forward, bool), String> {
         if remote_port == 0 {
             return Err("port 0 is not a port to forward".into());
@@ -954,6 +1003,11 @@ impl Forwards {
             let mut g = self.inner.lock();
             if let Some(why) = g.refuses(host, since) {
                 return Err(why);
+            }
+            if let Some(expected) = expected_epoch
+                && self.provider.current_epoch(host) != Some(expected)
+            {
+                return Err("not connected".into());
             }
             reuse_locked(
                 &mut g,
@@ -1006,6 +1060,13 @@ impl Forwards {
         // opened before a move is closed by it, one after it is refused here.
         if let Some(why) = g.refuses(host, since) {
             return Err(why);
+        }
+        if let Some(expected) = expected_epoch
+            && self.provider.current_epoch(host) != Some(expected)
+        {
+            drop(g);
+            drop(listeners);
+            return Err("not connected".into());
         }
         // Another thread may have opened it meanwhile; theirs stands (and the listeners bound
         // here close).
@@ -1180,6 +1241,18 @@ impl Forwards {
     /// exact-family (`V4` or `V6`) temporary callback forward so older streams-only daemons cannot
     /// silently fall back to `DialBegin`.
     pub fn check_for(&self, host: &str, at: Loopback, temporary: bool) -> Result<(), String> {
+        self.check_for_epoch(host, at, temporary, None)
+    }
+
+    /// Like [`Forwards::check_for`], also requiring the resolved endpoint's registration epoch to
+    /// match `expected_epoch` so a concurrent replacement cannot validate a different connection.
+    pub fn check_for_epoch(
+        &self,
+        host: &str,
+        at: Loopback,
+        temporary: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let ep = match self.control(host, false) {
             Ok(ep) => ep,
             // Refused (the host moved meanwhile, another protocol): no use asking again.
@@ -1189,6 +1262,11 @@ impl Forwards {
                 .control(host, true)
                 .map_err(|e| format!("{host} is not connected: {e}"))?,
         };
+        if let Some(expected) = expected_epoch
+            && ep.epoch != expected
+        {
+            return Err("not connected".into());
+        }
         if !ep.client.has_capability(thurm_proto::CAP_STREAMS) {
             return Err(format!(
                 "Thurm on {host} is too old to forward ports; upgrade it (Thurm › Remotes…)"

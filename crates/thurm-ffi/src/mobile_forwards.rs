@@ -319,10 +319,16 @@ impl MobileForwards {
         if !self.registry.get(host).is_some_and(|e| e.epoch == epoch) {
             return Err("not connected".into());
         }
-        self.forwards.check_for(host, at, true)?;
-        let (fw, new) = self
-            .forwards
-            .open_temporary_at_since(host, port, Some(port), at, None, since)?;
+        self.forwards.check_for_epoch(host, at, true, Some(epoch))?;
+        let (fw, new) = self.forwards.open_temporary_at_since_for_epoch(
+            host,
+            port,
+            Some(port),
+            at,
+            None,
+            since,
+            Some(epoch),
+        )?;
         let mut v = forward_json(&fw, None);
         v["new"] = json!(new);
         Ok(v)
@@ -1416,6 +1422,87 @@ mod tests {
         );
 
         unsafe { crate::thurm_disconnect(client) };
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn open_temporary_rejects_disconnect_or_replacement_between_check_and_commit() {
+        let dir = TempDir::new("temp-oauth-commit-race");
+        let sock = dir.0.join("d.sock");
+        let stop = spawn_echo_daemon(&sock, true);
+        let client1 = make_client(Some(&sock), true);
+        let client2 = make_client(Some(&sock), true);
+        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+
+        // Case 1: Disconnect after capability check passes, before commit.
+        mf.attach_client(client1, c"race-host".as_ptr());
+        let epoch1 = unsafe { crate::thurm_connection_id(client1) };
+        let since1 = mf.forwards.epoch("race-host");
+        mf.forwards
+            .check_for_epoch("race-host", thurm_proto::stream::Loopback::V4, true, Some(epoch1))
+            .expect("capability check should pass for attached client1");
+
+        mf.host_disconnected(c"race-host".as_ptr(), epoch1);
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let err1 = mf
+            .forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port1,
+                Some(port1),
+                thurm_proto::stream::Loopback::V4,
+                None,
+                since1,
+                Some(epoch1),
+            )
+            .unwrap_err();
+        assert_eq!(err1, "not connected");
+        assert!(
+            mf.forwards.list().is_empty(),
+            "detached endpoint must not commit a temporary listener"
+        );
+
+        // Case 2: Replacement by client2 between check and commit.
+        mf.attach_client(client1, c"race-host".as_ptr());
+        let since2 = mf.forwards.epoch("race-host");
+        mf.forwards
+            .check_for_epoch("race-host", thurm_proto::stream::Loopback::V4, true, Some(epoch1))
+            .expect("capability check should pass for client1");
+
+        mf.attach_client(client2, c"race-host".as_ptr());
+        let epoch2 = unsafe { crate::thurm_connection_id(client2) };
+        assert_ne!(epoch1, epoch2);
+
+        let probe2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = probe2.local_addr().unwrap().port();
+        drop(probe2);
+
+        let err2 = mf
+            .forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port2,
+                Some(port2),
+                thurm_proto::stream::Loopback::V4,
+                None,
+                since2,
+                Some(epoch1),
+            )
+            .unwrap_err();
+        assert_eq!(err2, "not connected");
+        assert!(
+            mf.forwards.list().is_empty(),
+            "replaced endpoint must not commit a listener for the stale connection"
+        );
+
+        unsafe {
+            crate::thurm_disconnect(client1);
+            crate::thurm_disconnect(client2);
+        }
         stop.store(true, Ordering::Release);
     }
 }
