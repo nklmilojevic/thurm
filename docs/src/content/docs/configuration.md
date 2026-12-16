@@ -162,6 +162,7 @@ configuration loads and keeps the defaults.
 | `command_palette` | Shell > Command Palette… |
 | `processes` | Shell > Processes & Ports… |
 | `forward_port` | Shell > Forward Port… |
+| `close_port_forward` | Shell > Close Port Forward… |
 | `close_pane` | Shell > Close Pane |
 | `close_tab` | Shell > Close Tab |
 | `undo_close` | Shell > Undo Close |

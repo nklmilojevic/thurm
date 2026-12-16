@@ -688,9 +688,11 @@ extension SessionManager {
 
     /// Closes forward `id` off the main thread: closing waits until its listeners are closed,
     /// which must not hold up the app (the change comes back through the status callback).
-    static func closeForward(_ id: UInt64) {
+    nonisolated static func closeForward(_ id: UInt64, completion: (@Sendable (String?) -> Void)? = nil) {
+        let requestJSON = JSON.encode(["op": "forward_close", "id": NSNumber(value: id)])
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = Core.shared.remoteCall(["op": "forward_close", "id": NSNumber(value: id)])
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
+            completion?(responseJSON)
         }
     }
 

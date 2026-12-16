@@ -624,6 +624,7 @@ enum MainMenu {
                           name: "command_palette"))
         menu.addItem(item("Processes & Ports…", #selector(AppDelegate.showProcesses(_:)), name: "processes"))
         menu.addItem(item("Forward Port…", #selector(AppDelegate.forwardPort(_:)), name: "forward_port"))
+        menu.addItem(item("Close Port Forward…", #selector(AppDelegate.closePortForward(_:)), name: "close_port_forward"))
         let commands = item("Commands", nil)
         commands.submenu = commandsMenu
         commands.isHidden = commandsMenu.items.isEmpty
