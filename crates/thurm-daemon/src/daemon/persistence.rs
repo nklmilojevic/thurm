@@ -1399,6 +1399,14 @@ impl Daemon {
             }
             if migrated_uids {
                 log::warn!("cannot persist migrated pane identities before restore: {e}");
+                // Do not publish unpersisted migrated UIDs: if the daemon restarts before a
+                // later save succeeds, the next start would mint different UIDs and break any
+                // links copied in the meantime. Keep UIDs that were already persisted on disk.
+                for (idx, p) in snap.panes.iter_mut().enumerate() {
+                    if !valid_uid_indices[idx] {
+                        p.uid = None;
+                    }
+                }
                 self.session_dirty.store(true, Ordering::Relaxed);
             }
         }
@@ -1413,7 +1421,10 @@ impl Daemon {
             .zip(tried_before)
             .zip(restored_records)
         {
-            let restored_uid = p.uid.clone();
+            let restored_uid = match p.uid.clone() {
+                Some(u) => panes::PaneUidInit::Preserve(u),
+                None => panes::PaneUidInit::Omit,
+            };
             let mut created_pane: Option<(PaneId, bool)> = None;
             if let Some(plan) = plan {
                 let exe = thurmd_exe.as_ref().expect("checked above");

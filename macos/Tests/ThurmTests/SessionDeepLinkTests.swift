@@ -1665,6 +1665,35 @@ final class SessionDeepLinkTests: XCTestCase {
             "Session link unavailable — update daemon to copy verified links"
         )
         XCTAssertTrue(presentedAlerts[0].window === chatController.window)
+
+        // 3. Same chat-only hidden-terminal window when copy succeeds: displays a transient
+        //    nonmodal window-level confirmation on `chatController.window` and no failure alert.
+        let chatUID = "ffeeddccbbaa99887766554433221100"
+        manager.panes[chatPane] = makePaneInfo(chatPane, uid: chatUID, title: "chat-shell")
+        manager.sessionLinkTransport = SessionLinkTransport(
+            isConnected: { $0 == localHost },
+            isConnecting: { _ in false },
+            supportsPaneUID: { _ in true },
+            connectionEpoch: { _ in 1 },
+            remoteStatus: { _ in nil },
+            fetchPaneInfoAsync: { _, completion in completion(nil) }
+        )
+        var copiedSuccessURLs: [String] = []
+        var unexpectedAlerts = 0
+        let succeeded = manager.copySessionLink(
+            for: chatPane,
+            toastIn: hiddenView,
+            pasteboardWriter: { copiedSuccessURLs.append($0); return true },
+            alertPresenter: { _, _ in unexpectedAlerts += 1 }
+        )
+        XCTAssertEqual(succeeded, "thurm://session?pane=42&uid=\(chatUID)")
+        XCTAssertEqual(copiedSuccessURLs, ["thurm://session?pane=42&uid=\(chatUID)"])
+        XCTAssertEqual(unexpectedAlerts, 0)
+        let contentView = try XCTUnwrap(chatController.window?.contentView)
+        let windowToast = try XCTUnwrap(contentView.subviews.first {
+            $0.identifier?.rawValue == SessionManager.windowToastAccessibilityIdentifier
+        })
+        XCTAssertEqual(windowToast.accessibilityLabel(), "Copied session link")
     }
 
     func testPinnedRemoteLinkDoesNotTrustCachedUIDDuringReconnectAndReconciliation() throws {

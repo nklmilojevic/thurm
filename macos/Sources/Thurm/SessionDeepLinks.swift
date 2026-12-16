@@ -185,6 +185,69 @@ extension SessionManager {
         return liveControllers.compactMap(\.window).first { $0.isVisible && !$0.isMiniaturized }
     }
 
+    static let windowToastAccessibilityIdentifier = "thurm.sessionLinkWindowToast"
+
+    /// Displays a transient, nonmodal toast pill inside `window.contentView` when a copy succeeds
+    /// without a visible `TerminalView` host (for example a chat-only window with its terminal
+    /// drawer closed).
+    @MainActor
+    static func showTransientWindowToast(
+        _ message: String,
+        in window: NSWindow,
+        duration: TimeInterval = 2.0
+    ) {
+        guard let contentView = window.contentView else { return }
+        for existing in contentView.subviews where existing.identifier?.rawValue == windowToastAccessibilityIdentifier {
+            existing.removeFromSuperview()
+        }
+        let label = NSTextField(labelWithString: message)
+        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let chrome = SessionManager.shared.config.chrome
+        label.textColor = chrome.contentPrimary
+        label.sizeToFit()
+        let height = label.frame.height + 8
+        let width = label.frame.width + 20
+        let box = NSView(frame: NSRect(
+            x: max(12, ((contentView.bounds.width - width) / 2).rounded()),
+            y: 20,
+            width: width,
+            height: height
+        ))
+        box.identifier = NSUserInterfaceItemIdentifier(windowToastAccessibilityIdentifier)
+        box.setAccessibilityIdentifier(windowToastAccessibilityIdentifier)
+        box.setAccessibilityLabel(message)
+        box.autoresizingMask = [.minXMargin, .maxXMargin, .maxYMargin]
+        box.wantsLayer = true
+        box.layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.92).cgColor
+        box.layer?.cornerRadius = ChromeRadius.control
+        label.frame.origin = NSPoint(x: 10, y: (height - label.frame.height) / 2)
+        box.addSubview(label)
+        box.alphaValue = 1
+        contentView.addSubview(box)
+        NSAccessibility.post(
+            element: window,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+        Task { @MainActor [weak box] in
+            let nanos = UInt64(max(0.1, duration) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let box, box.superview != nil else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = Motion.duration(Motion.fast)
+                ctx.timingFunction = Motion.timingFunction
+                box.animator().alphaValue = 0
+            }, completionHandler: {
+                Task { @MainActor [weak box] in
+                    box?.removeFromSuperview()
+                }
+            })
+        }
+    }
+
     private func presentCopySessionLinkToast(
         _ message: String,
         in view: TerminalView?,
@@ -209,6 +272,8 @@ extension SessionManager {
                 NSApp.activate(ignoringOtherApps: true)
                 alert.runModal()
             }
+        } else if let targetWindow = visibleCopyNoticeWindow(preferred: view) {
+            Self.showTransientWindowToast(message, in: targetWindow, duration: duration)
         }
     }
 

@@ -71,6 +71,17 @@ pub(super) fn same_invocation(cmd: &[String], program: &str, args: &[String]) ->
     }
 }
 
+/// How `create_pane_with_resume_and_uid` initializes `PaneState::uid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PaneUidInit {
+    /// Mint a fresh 128-bit CSPRNG identity (normal pane creation).
+    MintFresh,
+    /// Reuse a validated, already-persisted identity.
+    Preserve(String),
+    /// Restore without advertising a pane identity (e.g. legacy snapshot migration save failed).
+    Omit,
+}
+
 impl Daemon {
     // -----------------------------------------------------------------------------------------
 
@@ -130,7 +141,12 @@ impl Daemon {
         req: CreatePane,
         restore: Option<PaneId>,
     ) -> anyhow::Result<PaneId> {
-        self.create_pane_with_resume_and_uid(req, restore, None, RestoreLaunch::Normal)
+        self.create_pane_with_resume_and_uid(
+            req,
+            restore,
+            PaneUidInit::MintFresh,
+            RestoreLaunch::Normal,
+        )
     }
 
     pub(super) fn create_pane_with_resume(
@@ -139,14 +155,14 @@ impl Daemon {
         restore: Option<PaneId>,
         resume_launch: RestoreLaunch<'_>,
     ) -> anyhow::Result<PaneId> {
-        self.create_pane_with_resume_and_uid(req, restore, None, resume_launch)
+        self.create_pane_with_resume_and_uid(req, restore, PaneUidInit::MintFresh, resume_launch)
     }
 
     pub(super) fn create_pane_with_resume_and_uid(
         self: &Arc<Self>,
         req: CreatePane,
         restore: Option<PaneId>,
-        restore_uid: Option<String>,
+        uid_init: PaneUidInit,
         resume_launch: RestoreLaunch<'_>,
     ) -> anyhow::Result<PaneId> {
         let id = match restore {
@@ -177,9 +193,11 @@ impl Daemon {
             ensure_hooks(command.as_deref());
         }
         let token = shell_token()?;
-        let uid = match restore_uid.filter(|u| thurm_proto::is_valid_pane_uid(u)) {
-            Some(u) => u,
-            None => generate_pane_uid()?,
+        let uid = match uid_init {
+            PaneUidInit::MintFresh => Some(generate_pane_uid()?),
+            PaneUidInit::Preserve(u) if thurm_proto::is_valid_pane_uid(&u) => Some(u),
+            PaneUidInit::Preserve(_) => Some(generate_pane_uid()?),
+            PaneUidInit::Omit => None,
         };
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
@@ -303,7 +321,7 @@ impl Daemon {
                 term,
                 pty,
                 info,
-                uid: Some(uid),
+                uid,
                 command,
                 direct_launcher: direct_exec,
                 direct_launcher_agent,
@@ -1684,13 +1702,18 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
 }
 
 /// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars)
-/// using the OS `getentropy` interface (does not open `/dev/urandom` and never falls back
-/// to guessable time/PID/counter inputs).
+/// using OS cryptographic randomness (`getentropy`, falling back to `/dev/urandom` when
+/// `getrandom`/`getentropy` is unavailable on Linux musl, and failing closed if both OS
+/// randomness sources fail — never falling back to guessable time/PID/counter inputs).
 pub(super) fn generate_pane_uid() -> anyhow::Result<String> {
     generate_pane_uid_with(fill_os_random)
 }
 
 fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
+    fill_os_random_with(buf, fill_getentropy, fill_urandom)
+}
+
+fn fill_getentropy(buf: &mut [u8]) -> std::io::Result<()> {
     // SAFETY: `libc::getentropy` fills `buf` (16 <= 256 bytes) with kernel CSPRNG output
     // directly (macOS `getentropy(2)` / Linux `getrandom(2)` via libc).
     let rc = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) };
@@ -1698,6 +1721,27 @@ fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+fn fill_urandom(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+pub(super) fn fill_os_random_with(
+    buf: &mut [u8],
+    primary: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+    fallback: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match primary(buf) {
+        Ok(()) => Ok(()),
+        Err(primary_err) => fallback(buf).map_err(|fallback_err| {
+            std::io::Error::new(
+                fallback_err.kind(),
+                format!("getentropy failed ({primary_err}); /dev/urandom failed ({fallback_err})"),
+            )
+        }),
     }
 }
 

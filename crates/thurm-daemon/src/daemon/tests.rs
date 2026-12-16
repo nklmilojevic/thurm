@@ -19176,4 +19176,126 @@ mod ai_and_replay_tests {
         daemon2.close_pane(7);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn fill_os_random_falls_back_to_urandom_when_getentropy_fails() {
+        let mut buf = [0u8; 16];
+        panes::fill_os_random_with(
+            &mut buf,
+            |_| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+            |out| {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_add(1);
+                }
+                Ok(())
+            },
+        )
+        .expect("should fall back to /dev/urandom when getentropy returns ENOSYS");
+        let uid = panes::generate_pane_uid_with(|out| {
+            panes::fill_os_random_with(
+                out,
+                |_| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+                |fb| {
+                    use std::io::Read;
+                    std::fs::File::open("/dev/urandom")?.read_exact(fb)
+                },
+            )
+        })
+        .expect("fallback /dev/urandom must yield a valid pane UID");
+        assert!(thurm_proto::is_valid_pane_uid(&uid));
+
+        let both_failed = panes::generate_pane_uid_with(|out| {
+            panes::fill_os_random_with(
+                out,
+                |_| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
+                |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no urandom")),
+            )
+        });
+        assert!(both_failed.is_err(), "must fail closed when both OS randomness sources fail");
+    }
+
+    #[test]
+    fn restore_session_omits_migrated_uids_when_prelaunch_save_fails_but_keeps_persisted_uids() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses directory chmod 0o500 write refusal.
+            return;
+        }
+        let dir = test_dir("restore-migrated-uid-ro-state");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = persist::Store::new(state_dir.clone());
+        let existing_uid = "0123456789abcdef0123456789abcdef".to_string();
+
+        let snap = persist::SessionSnapshot {
+            version: 1,
+            saved_at: persist::now_secs(),
+            next_pane_id: 10,
+            panes: vec![
+                persist::PaneSnapshot {
+                    id: 7,
+                    uid: None,
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    title: "cat".into(),
+                    command: Some(vec!["cat".into()]),
+                    direct_launcher: false,
+                    launcher_agent: None,
+                    agent: None,
+                    agent_session: None,
+                    agent_resume: None,
+                    program_resume: None,
+                    sealed_scrollback: None,
+                    size: PaneSize::default().into(),
+                },
+                persist::PaneSnapshot {
+                    id: 8,
+                    uid: Some(existing_uid.clone()),
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    title: "cat".into(),
+                    command: Some(vec!["cat".into()]),
+                    direct_launcher: false,
+                    launcher_agent: None,
+                    agent: None,
+                    agent_session: None,
+                    agent_resume: None,
+                    program_resume: None,
+                    sealed_scrollback: None,
+                    size: PaneSize::default().into(),
+                },
+            ],
+            layout: None,
+        };
+        store.save(&snap).unwrap();
+
+        // Make state_dir read-only so the pre-launch migration save fails.
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("d1.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon.restore_session();
+
+        let pane7 = daemon.pane(7).expect("legacy pane 7 must still restore");
+        assert_eq!(
+            pane7.state.lock().uid,
+            None,
+            "migrated pane UID must NOT be published when pre-launch snapshot save failed"
+        );
+        let pane8 = daemon.pane(8).expect("already-persisted pane 8 must restore");
+        assert_eq!(
+            pane8.state.lock().uid.as_deref(),
+            Some(existing_uid.as_str()),
+            "previously persisted pane UID must remain available even when migration save fails"
+        );
+
+        daemon.close_pane(7);
+        daemon.close_pane(8);
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
