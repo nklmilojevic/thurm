@@ -62,17 +62,17 @@ final class PendingRemoteSessionLink {
     let id = UUID()
     let target: SessionLinkTarget
     weak var toastTarget: TerminalView?
-    let toastHandler: ((TerminalView, String) -> Void)?
-    let alertPresenter: ((NSAlert) -> Void)?
-    let onResolved: ((ExternalRoute.SessionLinkResolution) -> Void)?
+    let toastHandler: (@MainActor (TerminalView, String) -> Void)?
+    let alertPresenter: (@MainActor (NSAlert) -> Void)?
+    let onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)?
     var timeoutWorkItem: DispatchWorkItem?
 
     init(
         target: SessionLinkTarget,
         toastTarget: TerminalView?,
-        toastHandler: ((TerminalView, String) -> Void)?,
-        alertPresenter: ((NSAlert) -> Void)?,
-        onResolved: ((ExternalRoute.SessionLinkResolution) -> Void)?
+        toastHandler: (@MainActor (TerminalView, String) -> Void)?,
+        alertPresenter: (@MainActor (NSAlert) -> Void)?,
+        onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)?
     ) {
         self.target = target
         self.toastTarget = toastTarget
@@ -90,6 +90,13 @@ extension SessionManager {
         "upgrade_needed",
         "disabled",
         "stopped",
+    ]
+
+    /// Remote supervisor phases during which a non-direct supervisor (`ssh`, `tailnet`,
+    /// `wireguard`, `iroh`) is actively connecting or running its own automatic retry timer.
+    static let supervisorPendingRemoteReconciliationPhases: Set<String> = [
+        "connecting",
+        "reconnecting",
     ]
 
     /// Maximum queued cold-launch remote session links retained per host.
@@ -148,8 +155,8 @@ extension SessionManager {
     /// `ListPanes` reconciliation (never initiated by opening a link).
     func isAwaitingRemoteReconciliation(for host: HostId) -> Bool {
         guard host != localHost, config.remoteNames.contains(host) else { return false }
-        let phase = sessionLinkTransport.remoteStatus(host)?.phase
-        if let phase, Self.terminalRemoteReconciliationPhases.contains(phase) {
+        let status = sessionLinkTransport.remoteStatus(host)
+        if let phase = status?.phase, Self.terminalRemoteReconciliationPhases.contains(phase) {
             return false
         }
         if reconcilingRemoteEpochs[host] != nil {
@@ -158,21 +165,26 @@ extension SessionManager {
         if startupPendingRemoteHosts.contains(host) {
             return true
         }
+        if let status,
+           status.transport != "direct",
+           Self.supervisorPendingRemoteReconciliationPhases.contains(status.phase) {
+            return true
+        }
         return sessionLinkTransport.isConnecting(host) || sessionLinkTransport.hasPendingRetry(host)
     }
 
     /// Readiness-aware entry point for `thurm://session` links (used by `AppDelegate.openExternal`).
     /// Holds UID-pinned remote links while their configured host's normal automatic startup
-    /// connection and initial pane reconciliation are still pending, resolving them once
-    /// `finishRemoteConnected` applies the pane snapshot (or on terminal failure / bounded timeout)
-    /// without ever initiating a connection from the link.
+    /// connection and initial pane reconciliation are still pending, verifies placed panes with
+    /// missing cached UIDs against `PaneInfo` on a connected UID-capable host without mutating the
+    /// live `panes` cache, and never initiates a connection from the link.
     @discardableResult
     func openSessionLinkWhenReady(
         _ target: SessionLinkTarget,
         toastTarget: TerminalView? = nil,
-        toastHandler: ((TerminalView, String) -> Void)? = nil,
-        alertPresenter: ((NSAlert) -> Void)? = nil,
-        onResolved: ((ExternalRoute.SessionLinkResolution) -> Void)? = nil
+        toastHandler: (@MainActor (TerminalView, String) -> Void)? = nil,
+        alertPresenter: (@MainActor (NSAlert) -> Void)? = nil,
+        onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)? = nil
     ) -> ExternalRoute.SessionLinkResolution? {
         let pane = target.pane
         if pane.isRemote,
@@ -188,6 +200,47 @@ extension SessionManager {
             )
             return nil
         }
+        if let expectedUID = target.uid,
+           ExternalRoute.isValidSessionUID(expectedUID),
+           hasSessionPane(pane),
+           panes[pane]?.uid == nil,
+           (!pane.isRemote || config.remoteNames.contains(pane.host)),
+           isSessionHostConnected(pane.host),
+           sessionLinkTransport.supportsPaneUID(pane.host) {
+            let host = pane.host
+            let epoch = sessionLinkTransport.connectionEpoch(host)
+            sessionLinkTransport.fetchPaneInfoAsync(pane) { [weak self, weak toastTarget] info in
+                guard let self else {
+                    onResolved?(.notFound(message: "Session not found"))
+                    return
+                }
+                let verifiedLiveUID: String?
+                if let cachedUID = self.panes[pane]?.uid {
+                    verifiedLiveUID = cachedUID
+                } else if self.sessionLinkTransport.connectionEpoch(host) == epoch,
+                          self.isSessionHostConnected(host),
+                          (!pane.isRemote || self.config.remoteNames.contains(host)),
+                          self.hasSessionPane(pane),
+                          let info,
+                          info.key == pane,
+                          let fetchedUID = info.uid,
+                          ExternalRoute.isValidSessionUID(fetchedUID),
+                          fetchedUID == expectedUID {
+                    verifiedLiveUID = fetchedUID
+                } else {
+                    verifiedLiveUID = nil
+                }
+                let resolution = self.resolveAndApplySessionLink(
+                    target,
+                    liveUID: verifiedLiveUID,
+                    toastTarget: toastTarget,
+                    toastHandler: toastHandler,
+                    alertPresenter: alertPresenter
+                )
+                onResolved?(resolution)
+            }
+            return nil
+        }
         let resolution = openSessionLink(
             target,
             toastTarget: toastTarget,
@@ -201,9 +254,9 @@ extension SessionManager {
     private func enqueuePendingRemoteSessionLink(
         target: SessionLinkTarget,
         toastTarget: TerminalView?,
-        toastHandler: ((TerminalView, String) -> Void)?,
-        alertPresenter: ((NSAlert) -> Void)?,
-        onResolved: ((ExternalRoute.SessionLinkResolution) -> Void)?
+        toastHandler: (@MainActor (TerminalView, String) -> Void)?,
+        alertPresenter: (@MainActor (NSAlert) -> Void)?,
+        onResolved: (@MainActor (ExternalRoute.SessionLinkResolution) -> Void)?
     ) {
         let host = target.pane.host
         let entry = PendingRemoteSessionLink(
@@ -313,12 +366,28 @@ extension SessionManager {
     func openSessionLink(
         _ target: SessionLinkTarget,
         toastTarget: TerminalView? = nil,
-        toastHandler: ((TerminalView, String) -> Void)? = nil,
-        alertPresenter: ((NSAlert) -> Void)? = nil
+        toastHandler: (@MainActor (TerminalView, String) -> Void)? = nil,
+        alertPresenter: (@MainActor (NSAlert) -> Void)? = nil
+    ) -> ExternalRoute.SessionLinkResolution {
+        resolveAndApplySessionLink(
+            target,
+            liveUID: panes[target.pane]?.uid,
+            toastTarget: toastTarget,
+            toastHandler: toastHandler,
+            alertPresenter: alertPresenter
+        )
+    }
+
+    @discardableResult
+    private func resolveAndApplySessionLink(
+        _ target: SessionLinkTarget,
+        liveUID: String?,
+        toastTarget: TerminalView?,
+        toastHandler: (@MainActor (TerminalView, String) -> Void)?,
+        alertPresenter: (@MainActor (NSAlert) -> Void)?
     ) -> ExternalRoute.SessionLinkResolution {
         let pane = target.pane
         let hasPane = hasSessionPane(pane)
-        let liveUID = panes[pane]?.uid
         let isConfigured = !pane.isRemote || config.remoteNames.contains(pane.host)
         let isConnected = isSessionHostConnected(pane.host)
         let resolution = ExternalRoute.resolveSession(
@@ -358,8 +427,8 @@ extension SessionManager {
         _ pane: PaneKey,
         uid: String? = nil,
         toastTarget: TerminalView? = nil,
-        toastHandler: ((TerminalView, String) -> Void)? = nil,
-        alertPresenter: ((NSAlert) -> Void)? = nil
+        toastHandler: (@MainActor (TerminalView, String) -> Void)? = nil,
+        alertPresenter: (@MainActor (NSAlert) -> Void)? = nil
     ) -> ExternalRoute.SessionLinkResolution {
         openSessionLink(
             SessionLinkTarget(pane, uid: uid),

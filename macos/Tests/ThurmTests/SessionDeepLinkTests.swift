@@ -844,6 +844,285 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertNil(manager.pendingRemoteSessionLinks[remoteHost])
     }
 
+    func testReopeningExpiredRemoteLinkWhileSupervisorReconnectingWaitsAndFocusesOnSnapshot() throws {
+        @MainActor final class StateBox<T> {
+            var value: T
+            init(_ value: T) { self.value = value }
+        }
+        let remoteHost = "tailnet-box"
+        let pane = PaneKey(remoteHost, 12)
+        let otherPane = PaneKey(remoteHost, 13)
+        let expectedUID = "00112233445566778899aabbccddeeff"
+
+        let ws = Workspace(id: 9058, name: "TailnetBox", host: remoteHost)
+        manager.workspaces = [ws]
+        manager.config.remoteNames = [remoteHost]
+        let tabOther = TabItem(root: .leaf(otherPane), focused: otherPane, zoomed: nil)
+        let tabTarget = TabItem(root: .leaf(pane), focused: pane, zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [tabOther, tabTarget], selectedIndex: 0)
+        XCTAssertTrue(controller.selectedTab === tabOther)
+
+        let remoteConnected = StateBox(false)
+        let remoteStatus = StateBox<RemoteStatus?>(
+            RemoteStatus(
+                name: remoteHost,
+                host: remoteHost,
+                phase: "reconnecting",
+                retryAt: Date().addingTimeInterval(2),
+                transport: "tailnet"
+            )
+        )
+        manager.isHostConnectedForTesting = { $0 == localHost || ($0 == remoteHost && remoteConnected.value) }
+        manager.sessionLinkTransport = SessionLinkTransport(
+            isConnected: { $0 == localHost || ($0 == remoteHost && remoteConnected.value) },
+            isConnecting: { _ in false },
+            hasPendingRetry: { _ in false },
+            supportsPaneUID: { _ in true },
+            connectionEpoch: { _ in 1 },
+            remoteStatus: { $0 == remoteHost ? remoteStatus.value : nil },
+            fetchPaneInfoAsync: { _, completion in completion(nil) }
+        )
+
+        // 1. Expire the only queued link during cold launch so startupPendingRemoteHosts is cleared.
+        manager.startupPendingRemoteHosts = [remoteHost]
+        manager.sessionLinkReconciliationTimeout = 0.05
+        let target = SessionLinkTarget(pane, uid: expectedUID)
+        var notices: [String] = []
+        var resolved: [ExternalRoute.SessionLinkResolution] = []
+        let expiredExp = expectation(description: "first queued link expires")
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { res in
+                resolved.append(res)
+                expiredExp.fulfill()
+            }
+        ))
+        wait(for: [expiredExp], timeout: 1.0)
+        XCTAssertEqual(resolved, [.notFound(message: "Host \"tailnet-box\" is not connected")])
+        XCTAssertEqual(notices, ["Host \"tailnet-box\" is not connected"])
+        XCTAssertNil(manager.pendingRemoteSessionLinks[remoteHost])
+        XCTAssertFalse(
+            manager.startupPendingRemoteHosts.contains(remoteHost),
+            "Expiring the last queued link clears startupPendingRemoteHosts"
+        )
+
+        // 2. Non-direct supervisor still in reconnecting/connecting is recognized as pending
+        //    reconciliation even with isConnecting == false and hasPendingRetry == false, while
+        //    direct offline hosts and terminal phases are NOT.
+        XCTAssertTrue(manager.isAwaitingRemoteReconciliation(for: remoteHost))
+        remoteStatus.value = RemoteStatus(name: remoteHost, host: remoteHost, phase: "connecting", transport: "tailnet")
+        XCTAssertTrue(manager.isAwaitingRemoteReconciliation(for: remoteHost))
+        remoteStatus.value = RemoteStatus(name: remoteHost, host: remoteHost, phase: "reconnecting", transport: "direct")
+        XCTAssertFalse(manager.isAwaitingRemoteReconciliation(for: remoteHost))
+        remoteStatus.value = RemoteStatus(name: remoteHost, host: remoteHost, phase: "needs_attention", transport: "tailnet")
+        XCTAssertFalse(manager.isAwaitingRemoteReconciliation(for: remoteHost))
+
+        // 3. Reopen the link while the tailnet supervisor is still reconnecting (with its own
+        //    bounded wait budget), then deliver the matching pane snapshot and verify focus.
+        remoteStatus.value = RemoteStatus(
+            name: remoteHost,
+            host: remoteHost,
+            phase: "reconnecting",
+            retryAt: Date().addingTimeInterval(2),
+            transport: "tailnet"
+        )
+        manager.sessionLinkReconciliationTimeout = 5.0
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        XCTAssertEqual(manager.pendingRemoteSessionLinks[remoteHost]?.count, 1)
+        XCTAssertTrue(resolved.isEmpty)
+        XCTAssertTrue(notices.isEmpty)
+
+        remoteConnected.value = true
+        remoteStatus.value = RemoteStatus(name: remoteHost, host: remoteHost, phase: "connected", transport: "tailnet")
+        manager.applyRemotePaneSnapshotForSessionLinks(
+            [makePaneInfo(pane, uid: expectedUID, title: "remote-shell")],
+            host: remoteHost
+        )
+        XCTAssertEqual(resolved, [.focus(pane)])
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertNil(manager.pendingRemoteSessionLinks[remoteHost])
+        XCTAssertTrue(controller.selectedTab === tabTarget)
+        XCTAssertEqual(controller.focusedPane, pane)
+    }
+
+    func testOpenSessionLinkWhenReadyVerifiesMissingCachedUIDAfterCopyWithoutMutatingCache() throws {
+        @MainActor final class StateBox<T> {
+            var value: T
+            init(_ value: T) { self.value = value }
+        }
+        let remoteHost = "devbox"
+        let pane = PaneKey(remoteHost, 14)
+        let otherPane = PaneKey(remoteHost, 15)
+        let expectedUID = "fedcba9876543210fedcba9876543210"
+
+        let ws = Workspace(id: 9059, name: "Devbox", host: remoteHost)
+        manager.workspaces = [ws]
+        manager.config.remoteNames = [remoteHost]
+        // Tab is placed (e.g. via syncExternalRemoteLayout), while live metadata in `panes` has
+        // not yet arrived from refreshMissingRemotePaneInfos.
+        let tabOther = TabItem(root: .leaf(otherPane), focused: otherPane, zoomed: nil)
+        let tabTarget = TabItem(root: .leaf(pane), focused: pane, zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [tabOther, tabTarget], selectedIndex: 0)
+        XCTAssertTrue(controller.selectedTab === tabOther)
+        XCTAssertNil(manager.panes[pane])
+
+        let remoteConnected = StateBox(true)
+        let currentEpoch = StateBox(42)
+        let pendingFetch = StateBox<(@MainActor @Sendable (PaneInfo?) -> Void)?>(nil)
+        manager.isHostConnectedForTesting = { $0 == localHost || ($0 == remoteHost && remoteConnected.value) }
+        manager.sessionLinkTransport = SessionLinkTransport(
+            isConnected: { $0 == localHost || ($0 == remoteHost && remoteConnected.value) },
+            isConnecting: { _ in false },
+            supportsPaneUID: { _ in true },
+            connectionEpoch: { _ in currentEpoch.value },
+            remoteStatus: { $0 == remoteHost ? RemoteStatus(name: remoteHost, host: remoteHost, phase: "connected", transport: "tailnet") : nil },
+            fetchPaneInfoAsync: { requested, completion in
+                XCTAssertEqual(requested, pane)
+                pendingFetch.value = completion
+            }
+        )
+
+        // 1. Copy Session Link with no cached UID: resolves UID via PaneInfo RPC without caching it.
+        var copied: [String] = []
+        var copyToasts: [String] = []
+        XCTAssertNil(manager.copySessionLink(
+            for: pane,
+            pasteboardChangeCount: { 7 },
+            pasteboardWriter: { copied.append($0); return true },
+            toastHandler: { copyToasts.append($0) }
+        ))
+        XCTAssertNotNil(pendingFetch.value)
+        pendingFetch.value?(makePaneInfo(pane, uid: expectedUID, title: "remote-shell"))
+        pendingFetch.value = nil
+        XCTAssertEqual(copied, ["thurm://session?host=devbox&pane=14&uid=\(expectedUID)"])
+        XCTAssertEqual(copyToasts, ["Copied session link"])
+        XCTAssertNil(manager.panes[pane])
+
+        guard case .session(let target)? = ExternalRoute.parse(try XCTUnwrap(URL(string: copied[0]))) else {
+            return XCTFail("Expected copied URL to parse as .session")
+        }
+
+        // 2. Open the copied link before any live metadata update arrives: verifies identity via
+        //    PaneInfo RPC, focuses the placed tab, and does not insert the RPC snapshot into panes.
+        var notices: [String] = []
+        var resolved: [ExternalRoute.SessionLinkResolution] = []
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        XCTAssertNotNil(pendingFetch.value)
+        pendingFetch.value?(makePaneInfo(pane, uid: expectedUID, title: "remote-shell"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.focus(pane)])
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertTrue(controller.selectedTab === tabTarget)
+        XCTAssertEqual(controller.focusedPane, pane)
+        XCTAssertNil(manager.panes[pane], "Open verification RPC must not write snapshot into live panes cache")
+
+        // 3. Stale connection epoch must refuse focus and show failure feedback.
+        controller.selectTab(tabOther)
+        XCTAssertTrue(controller.selectedTab === tabOther)
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        currentEpoch.value = 43
+        pendingFetch.value?(makePaneInfo(pane, uid: expectedUID, title: "remote-shell"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.notFound(message: "Session not found")])
+        XCTAssertEqual(notices, ["Session not found"])
+        XCTAssertTrue(controller.selectedTab === tabOther)
+        XCTAssertNil(manager.panes[pane])
+
+        // 4. Mismatched UID or mismatched pane key must refuse focus.
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        pendingFetch.value?(makePaneInfo(pane, uid: "11111111222222223333333344444444", title: "reused"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.notFound(message: "Session not found")])
+        XCTAssertEqual(notices, ["Session not found"])
+        XCTAssertTrue(controller.selectedTab === tabOther)
+
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        pendingFetch.value?(makePaneInfo(otherPane, uid: expectedUID, title: "wrong-key"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.notFound(message: "Session not found")])
+        XCTAssertEqual(notices, ["Session not found"])
+        XCTAssertTrue(controller.selectedTab === tabOther)
+
+        // 5. Host disconnecting while verification is in flight reports not connected and does not focus.
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        remoteConnected.value = false
+        pendingFetch.value?(makePaneInfo(pane, uid: expectedUID, title: "remote-shell"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.notFound(message: "Host \"devbox\" is not connected")])
+        XCTAssertEqual(notices, ["Host \"devbox\" is not connected"])
+        XCTAssertTrue(controller.selectedTab === tabOther)
+
+        // 6. Pane closed/unplaced while verification is in flight refuses focus.
+        remoteConnected.value = true
+        manager.undoCloseTransport = UndoCloseTransport(
+            isConnected: { _ in true },
+            supportsUndoClose: { _ in false },
+            closePaneUndoableAsync: { _, _, done in done(false) },
+            closePanesUndoableAsync: { _, _, _, done in done(false) },
+            undoCloseAsync: { _, done in done(nil) },
+            sendClosePane: { _ in },
+            currentEventSeq: { _ in 1 }
+        )
+        notices.removeAll()
+        resolved.removeAll()
+        XCTAssertNil(manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, msg in notices.append(msg) },
+            alertPresenter: { notices.append($0.messageText) },
+            onResolved: { resolved.append($0) }
+        ))
+        manager.closeTab(tabTarget)
+        XCTAssertFalse(manager.hasSessionPane(pane))
+        pendingFetch.value?(makePaneInfo(pane, uid: expectedUID, title: "remote-shell"))
+        pendingFetch.value = nil
+        XCTAssertEqual(resolved, [.notFound(message: "Session not found")])
+        XCTAssertEqual(notices, ["Session not found"])
+        XCTAssertTrue(controller.selectedTab === tabOther)
+        XCTAssertNil(manager.panes[pane])
+    }
+
     func testUndoCloseWithIdentityPreservesHeldExitedPaneUIDWhenEventArrivesBeforeReply() throws {
         let ws = Workspace(id: 9060, name: "UndoUID", host: localHost)
         manager.workspaces = [ws]
