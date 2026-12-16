@@ -2918,6 +2918,7 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PANE_TITLES,
+    thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
@@ -2935,6 +2936,7 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PANE_TITLES,
+    thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
@@ -3242,6 +3244,12 @@ mod unit_tests {
             assert_eq!(
                 sent.iter()
                     .filter(|c| c.as_str() == thurm_proto::CAP_PENDING_PROMPT)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PANE_UID)
                     .count(),
                 1
             );

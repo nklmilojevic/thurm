@@ -372,6 +372,13 @@ pub trait EndpointProvider: Send + Sync + 'static {
     fn retain_hosts(&self, hosts: &[&str]) {
         let _ = hosts;
     }
+
+    /// Synchronously executes `commit` while holding any registration mutex, only if `host`'s
+    /// currently attached live endpoint still matches `expected_epoch`. Returns `true` when
+    /// `commit` ran and `false` otherwise.
+    fn with_epoch_locked(&self, _host: &str, _expected_epoch: u64, _commit: &mut dyn FnMut()) -> bool {
+        false
+    }
 }
 
 /// Default [`EndpointProvider`] dialing a host's local Unix domain socket.
@@ -529,6 +536,18 @@ impl EndpointProvider for ClientRegistryProvider {
         }
     }
 
+    fn with_epoch_locked(&self, host: &str, expected_epoch: u64, commit: &mut dyn FnMut()) -> bool {
+        let g = self.endpoints.lock();
+        if g.get(host)
+            .is_some_and(|ep| ep.client.is_alive() && ep.epoch == expected_epoch)
+        {
+            commit();
+            true
+        } else {
+            false
+        }
+    }
+
     fn connected(&self, host: &str) -> bool {
         self.endpoints
             .lock()
@@ -613,6 +632,10 @@ pub struct Forwards {
     /// Runs in [`Forwards::open_since`] before it looks for a forward to reuse (tests).
     #[cfg(test)]
     before_reuse: Arc<Mutex<Option<Hook>>>,
+    /// Runs in [`Forwards::open_impl`] after binding local listeners and right before acquiring
+    /// `inner` to commit the forward (tests).
+    #[cfg(test)]
+    before_commit: Arc<Mutex<Option<Hook>>>,
     /// Closing makes no connection to wake the accept loops, as when it can't be made (tests).
     #[cfg(test)]
     no_wake: Arc<AtomicBool>,
@@ -686,6 +709,8 @@ impl Forwards {
             before_close: Default::default(),
             #[cfg(test)]
             before_reuse: Default::default(),
+            #[cfg(test)]
+            before_commit: Default::default(),
             #[cfg(test)]
             no_wake: Default::default(),
         }
@@ -866,7 +891,7 @@ impl Forwards {
         link: Option<&str>,
         since: u64,
     ) -> Result<(Forward, bool), String> {
-        self.open_impl(host, remote_port, preferred, at, link, since, false)
+        self.open_impl(host, remote_port, preferred, at, link, since, false, None)
     }
 
     /// Opens a temporary exact-port sign-in forward (e.g. for an OAuth loopback callback).
@@ -929,7 +954,67 @@ impl Forwards {
                 "temporary forwards require an exact local port ({remote_port}, not {p})"
             ));
         }
-        self.open_impl(host, remote_port, Some(remote_port), at, link, since, true)
+        self.open_temporary_at_since_for_epoch(host, remote_port, preferred, at, link, since, None)
+    }
+
+    /// Like [`Forwards::open_temporary_at_since`], also requiring `host`'s registered endpoint
+    /// epoch to still equal `expected_epoch` at commit time (under `self.inner.lock()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_temporary_at_since_for_epoch(
+        &self,
+        host: &str,
+        remote_port: u16,
+        preferred: Option<u16>,
+        at: Loopback,
+        link: Option<&str>,
+        since: u64,
+        expected_epoch: Option<u64>,
+    ) -> Result<(Forward, bool), String> {
+        if remote_port == 0 {
+            return Err("port 0 is not a port to forward".into());
+        }
+        if let Some(p) = preferred
+            && p != remote_port
+        {
+            return Err(format!(
+                "temporary forwards require an exact local port ({remote_port}, not {p})"
+            ));
+        }
+        self.open_impl(
+            host,
+            remote_port,
+            Some(remote_port),
+            at,
+            link,
+            since,
+            true,
+            expected_epoch,
+        )
+    }
+
+    fn run_with_epoch<R>(
+        &self,
+        host: &str,
+        expected_epoch: Option<u64>,
+        commit: impl FnOnce() -> R,
+    ) -> Result<R, String> {
+        match expected_epoch {
+            None => Ok(commit()),
+            Some(expected) => {
+                let mut result = None;
+                let mut commit = Some(commit);
+                let matched = self.provider.with_epoch_locked(host, expected, &mut || {
+                    if let Some(cb) = commit.take() {
+                        result = Some(cb());
+                    }
+                });
+                if matched {
+                    Ok(result.expect("commit closure must run when epoch matches"))
+                } else {
+                    Err("not connected".into())
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -942,6 +1027,7 @@ impl Forwards {
         link: Option<&str>,
         since: u64,
         temporary: bool,
+        expected_epoch: Option<u64>,
     ) -> Result<(Forward, bool), String> {
         if remote_port == 0 {
             return Err("port 0 is not a port to forward".into());
@@ -955,16 +1041,18 @@ impl Forwards {
             if let Some(why) = g.refuses(host, since) {
                 return Err(why);
             }
-            reuse_locked(
-                &mut g,
-                host,
-                remote_port,
-                at,
-                preferred,
-                link,
-                temporary,
-                self.temp_ttl,
-            )
+            self.run_with_epoch(host, expected_epoch, || {
+                reuse_locked(
+                    &mut g,
+                    host,
+                    remote_port,
+                    at,
+                    preferred,
+                    link,
+                    temporary,
+                    self.temp_ttl,
+                )
+            })?
         };
         if let Some(reused) = first_reuse {
             match reused? {
@@ -1001,76 +1089,118 @@ impl Forwards {
         let local = listeners.port;
         let local_at = local_loopback(listeners.v4.is_some(), listeners.v6.is_some());
         let local_v6_unavailable = listeners.ipv6_unavailable;
-        let mut g = self.inner.lock();
-        // Checked again with the listener bound, under the lock `host_moved` takes: a forward
-        // opened before a move is closed by it, one after it is refused here.
-        if let Some(why) = g.refuses(host, since) {
-            return Err(why);
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit.lock().as_ref() {
+            hook();
         }
-        // Another thread may have opened it meanwhile; theirs stands (and the listeners bound
-        // here close).
-        if let Some(reused) = reuse_locked(
-            &mut g,
-            host,
-            remote_port,
-            at,
-            preferred,
-            link,
-            temporary,
-            self.temp_ttl,
-        ) {
-            drop(g);
-            drop(listeners);
-            match reused? {
-                ReuseAction::Reused(outcome) => return Ok(self.finish_reuse(outcome)),
-                ReuseAction::Promote(plan) => {
-                    return self
-                        .promote_temporary(plan, preferred, link, since)?
-                        .ok_or_else(|| "that forward closed while being opened; try again".into());
+        enum CommitOutcome {
+            Reuse(Result<ReuseAction, String>),
+            Inserted {
+                forward: Forward,
+                stop: Arc<AtomicBool>,
+                active: Arc<AtomicUsize>,
+                conns: Conns,
+                live: Live,
+            },
+        }
+        let committed = {
+            let mut g = self.inner.lock();
+            // Checked again with the listener bound, under the lock `host_moved` takes: a forward
+            // opened before a move is closed by it, one after it is refused here. When an explicit
+            // registration epoch is required, the registry mutex is held alongside `inner` through
+            // both the reuse check and the final insertion so detach/replacement cannot race commit.
+            if let Some(why) = g.refuses(host, since) {
+                Err(why)
+            } else {
+                self.run_with_epoch(host, expected_epoch, || {
+                    if let Some(reused) = reuse_locked(
+                        &mut g,
+                        host,
+                        remote_port,
+                        at,
+                        preferred,
+                        link,
+                        temporary,
+                        self.temp_ttl,
+                    ) {
+                        return CommitOutcome::Reuse(reused);
+                    }
+                    g.next_id += 1;
+                    let forward = Forward {
+                        id: g.next_id,
+                        host: host.to_owned(),
+                        remote_port,
+                        at,
+                        local,
+                        local_at,
+                        local_v6_unavailable,
+                        link: link.map(str::to_owned),
+                    };
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let active = Arc::new(AtomicUsize::new(0));
+                    let conns: Conns = Default::default();
+                    let live: Live = Default::default();
+                    let listed = g
+                        .hosts
+                        .get(host)
+                        .is_some_and(|h| h.lists_for(remote_port, at, temporary));
+                    let now = Instant::now();
+                    let temp_state = temporary.then(|| TempState {
+                        expires_at: now.checked_add(self.temp_ttl).unwrap_or(now),
+                        served_at: None,
+                        refused_since: None,
+                        attempt_gen: 0,
+                        draining: false,
+                    });
+                    g.open.insert(
+                        forward.id,
+                        Entry {
+                            forward: forward.clone(),
+                            stop: stop.clone(),
+                            active: active.clone(),
+                            conns: conns.clone(),
+                            live: live.clone(),
+                            listed,
+                            missing_since: None,
+                            temporary: temp_state,
+                        },
+                    );
+                    CommitOutcome::Inserted {
+                        forward,
+                        stop,
+                        active,
+                        conns,
+                        live,
+                    }
+                })
+            }
+        };
+        let (forward, stop, active, conns, live) = match committed {
+            Ok(CommitOutcome::Reuse(reused)) => {
+                drop(listeners);
+                match reused? {
+                    ReuseAction::Reused(outcome) => return Ok(self.finish_reuse(outcome)),
+                    ReuseAction::Promote(plan) => {
+                        return self
+                            .promote_temporary(plan, preferred, link, since)?
+                            .ok_or_else(|| {
+                                "that forward closed while being opened; try again".into()
+                            });
+                    }
                 }
             }
-        }
-        g.next_id += 1;
-        let forward = Forward {
-            id: g.next_id,
-            host: host.to_owned(),
-            remote_port,
-            at,
-            local,
-            local_at,
-            local_v6_unavailable,
-            link: link.map(str::to_owned),
+            Ok(CommitOutcome::Inserted {
+                forward,
+                stop,
+                active,
+                conns,
+                live,
+            }) => (forward, stop, active, conns, live),
+            Err(e) => {
+                drop(listeners);
+                return Err(e);
+            }
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
-        let conns: Conns = Default::default();
-        let live: Live = Default::default();
-        let listed = g
-            .hosts
-            .get(host)
-            .is_some_and(|h| h.lists_for(remote_port, at, temporary));
-        let now = Instant::now();
-        let temp_state = temporary.then(|| TempState {
-            expires_at: now.checked_add(self.temp_ttl).unwrap_or(now),
-            served_at: None,
-            refused_since: None,
-            attempt_gen: 0,
-            draining: false,
-        });
-        g.open.insert(
-            forward.id,
-            Entry {
-                forward: forward.clone(),
-                stop: stop.clone(),
-                active: active.clone(),
-                conns: conns.clone(),
-                live: live.clone(),
-                listed,
-                missing_since: None,
-                temporary: temp_state,
-            },
-        );
-        drop(g);
         for listener in listeners.all() {
             let me = self.clone();
             let (h, accepting) = (host.to_owned(), forward.clone());
@@ -1180,6 +1310,18 @@ impl Forwards {
     /// exact-family (`V4` or `V6`) temporary callback forward so older streams-only daemons cannot
     /// silently fall back to `DialBegin`.
     pub fn check_for(&self, host: &str, at: Loopback, temporary: bool) -> Result<(), String> {
+        self.check_for_epoch(host, at, temporary, None)
+    }
+
+    /// Like [`Forwards::check_for`], also requiring the resolved endpoint's registration epoch to
+    /// match `expected_epoch` so a concurrent replacement cannot validate a different connection.
+    pub fn check_for_epoch(
+        &self,
+        host: &str,
+        at: Loopback,
+        temporary: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let ep = match self.control(host, false) {
             Ok(ep) => ep,
             // Refused (the host moved meanwhile, another protocol): no use asking again.
@@ -1189,6 +1331,11 @@ impl Forwards {
                 .control(host, true)
                 .map_err(|e| format!("{host} is not connected: {e}"))?,
         };
+        if let Some(expected) = expected_epoch
+            && ep.epoch != expected
+        {
+            return Err("not connected".into());
+        }
         if !ep.client.has_capability(thurm_proto::CAP_STREAMS) {
             return Err(format!(
                 "Thurm on {host} is too old to forward ports; upgrade it (Thurm › Remotes…)"
@@ -5011,5 +5158,134 @@ mod tests {
             link: Some("https://localhost:8443/cb".into()),
         };
         assert_eq!(temp_v4_fw.local_url(None), "https://127.0.0.1:18443/cb");
+    }
+
+    #[test]
+    fn open_temporary_for_epoch_aborts_cleanly_when_registry_changes_at_final_commit() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let make_live_endpoint = |epoch: u64| -> (Endpoint, std::thread::JoinHandle<()>) {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                if let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream)
+                    && matches!(env.request, Request::Hello { .. })
+                {
+                    let _ = codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(Response::Hello {
+                                version: thurm_proto::PROTOCOL_VERSION,
+                                daemon_pid: 1,
+                                restored: false,
+                                build: "test".into(),
+                                capabilities: thurm_proto::CAPABILITIES
+                                    .iter()
+                                    .map(|c| (*c).to_owned())
+                                    .collect(),
+                            }),
+                        },
+                    );
+                }
+                while codec::read_message::<_, Envelope>(&mut s_stream)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {}
+            });
+            let client = Client::from_stream(c_stream, "epoch-test", false, &[], |_| {}, || {})
+                .expect("test client handshake");
+            let opener = Arc::new(thurm_client::stream::UnixSocketOpener(PathBuf::from(
+                "/tmp/unused-epoch-test.sock",
+            )));
+            (
+                Endpoint {
+                    client,
+                    opener,
+                    epoch,
+                },
+                server,
+            )
+        };
+
+        let dir = PathBuf::from(format!("/tmp/thurm-fwd-epoch-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(ClientRegistryProvider::new());
+        let forwards = Forwards::with_provider(dir.join("forwards.json"), registry.clone());
+        let opened_changes = Arc::new(AtomicUsize::new(0));
+        let opened_changes_cb = opened_changes.clone();
+        forwards.on_change(move |c| {
+            if matches!(c, Change::Opened { .. }) {
+                opened_changes_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let (ep1, s1) = make_live_endpoint(10);
+        let (ep2, s2) = make_live_endpoint(20);
+        registry.attach("race-host", ep1);
+        let since = forwards.epoch("race-host");
+
+        // Detach right after bind_for succeeds and right before the final commit lock.
+        let reg_detach = registry.clone();
+        *forwards.before_commit.lock() = Some(Box::new(move || {
+            let _ = reg_detach.on_disconnect_epoch("race-host", 10);
+        }));
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let err = forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port,
+                Some(port),
+                Loopback::V4,
+                None,
+                since,
+                Some(10),
+            )
+            .unwrap_err();
+        assert_eq!(err, "not connected");
+        assert!(forwards.list().is_empty());
+        assert_eq!(opened_changes.load(Ordering::SeqCst), 0);
+        // Bound listener must have been released cleanly so the port is immediately reusable.
+        let rebound = TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "aborted temporary open leaked bound port");
+        drop(rebound);
+
+        // Also verify replacement (epoch 10 -> 20) at the final commit boundary aborts cleanly.
+        let (ep1b, s1b) = make_live_endpoint(10);
+        registry.attach("race-host", ep1b);
+        let reg_replace = registry.clone();
+        let ep2_slot = Arc::new(Mutex::new(Some(ep2)));
+        *forwards.before_commit.lock() = Some(Box::new(move || {
+            if let Some(next) = ep2_slot.lock().take() {
+                reg_replace.attach("race-host", next);
+            }
+        }));
+        let err2 = forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port,
+                Some(port),
+                Loopback::V4,
+                None,
+                since,
+                Some(10),
+            )
+            .unwrap_err();
+        assert_eq!(err2, "not connected");
+        assert!(forwards.list().is_empty());
+        assert_eq!(opened_changes.load(Ordering::SeqCst), 0);
+
+        registry.remove("race-host");
+        let _ = s1.join();
+        let _ = s1b.join();
+        let _ = s2.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

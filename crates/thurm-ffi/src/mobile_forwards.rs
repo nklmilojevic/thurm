@@ -52,6 +52,26 @@ impl MobileForwards {
         })
     }
 
+    #[cfg(test)]
+    fn new_with_temp_ttl(remembered: PathBuf, temp_ttl: std::time::Duration) -> Arc<Self> {
+        let registry = Arc::new(ClientRegistryProvider::new());
+        let forwards =
+            Forwards::with_provider(remembered, registry.clone()).with_temp_ttl(temp_ttl);
+        let cb: Arc<RwLock<Option<StatusCallback>>> = Arc::new(RwLock::new(None));
+        let cb_ref = cb.clone();
+        report_changes(&forwards, move |report| {
+            let guard = cb_ref.read();
+            if let Some(target) = *guard {
+                emit(target.cb, target.ctx, report);
+            }
+        });
+        Arc::new(Self {
+            forwards,
+            registry,
+            cb,
+        })
+    }
+
     fn set_cb(&self, cb: thurm_remote_status_cb, ctx: *mut c_void) {
         let mut guard = self.cb.write();
         *guard = cb.map(|cb| StatusCallback {
@@ -178,6 +198,7 @@ impl MobileForwards {
                 Ok(p) => p,
                 Err(e) => return reply(ctx, error_json(e)),
             };
+        let at = forward::loopback_of(url.as_deref());
         let client = c.client.clone();
         let epoch = c.shared.id;
         let since = self.forwards.epoch(&host);
@@ -199,10 +220,15 @@ impl MobileForwards {
                     },
                 );
                 me.forwards.clear_moving(&host);
-                me.forwards.check(&host)?;
-                let (fw, new) =
-                    me.forwards
-                        .open_since(&host, target_port, preferred, url.as_deref(), since)?;
+                me.forwards.check_for(&host, at, false)?;
+                let (fw, new) = me.forwards.open_at_since(
+                    &host,
+                    target_port,
+                    preferred,
+                    at,
+                    url.as_deref(),
+                    since,
+                )?;
                 let mut v = forward_json(&fw, url.as_deref());
                 v["new"] = json!(new);
                 Ok(v)
@@ -215,6 +241,97 @@ impl MobileForwards {
         }) {
             reply(ctx, error_json(e));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_temporary_async(
+        self: &Arc<Self>,
+        client: *mut thurm_client,
+        host: *const c_char,
+        port: u16,
+        loopback: *const c_char,
+        cb: thurm_response_cb,
+        ctx: *mut c_void,
+    ) {
+        let reply = move |ctx: Ctx, out: String| {
+            if let Some(cb) = cb {
+                unsafe { cb(ctx.0, into_c(out)) };
+            }
+        };
+        let ctx = Ctx(ctx);
+        let Some(c) = (unsafe { client_ref(client) }) else {
+            return reply(ctx, error_json("not connected"));
+        };
+        let Some(host) = (unsafe { opt_str(host) })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return reply(ctx, error_json("no host"));
+        };
+        if port == 0 {
+            return reply(ctx, error_json("port 0 is not a port to forward"));
+        }
+        let at = if loopback.is_null() {
+            thurm_proto::stream::Loopback::Any
+        } else {
+            let Some(raw) = (unsafe { opt_str(loopback) }) else {
+                return reply(ctx, error_json("invalid loopback target"));
+            };
+            match parse_loopback(raw) {
+                Some(at) => at,
+                None => return reply(ctx, error_json("invalid loopback target")),
+            }
+        };
+        if c.opener.is_none() {
+            return reply(ctx, error_json("this connection carries no port forwards"));
+        }
+        let epoch = c.shared.id;
+        if !self.registry.get(&host).is_some_and(|e| e.epoch == epoch) {
+            return reply(ctx, error_json("not connected"));
+        }
+        let since = self.forwards.epoch(&host);
+        let me = self.clone();
+        if let Err(e) = forwards_pool().try_submit(move || {
+            let res = me.run_open_temporary(&host, epoch, since, port, at);
+            let out = match res {
+                Ok(v) => v.to_string(),
+                Err(e) => error_json(e),
+            };
+            reply(ctx, out);
+        }) {
+            reply(ctx, error_json(e));
+        }
+    }
+
+    fn run_open_temporary(
+        &self,
+        host: &str,
+        epoch: u64,
+        since: u64,
+        port: u16,
+        at: thurm_proto::stream::Loopback,
+    ) -> Result<Value, String> {
+        if self.forwards.epoch(host) != since {
+            return Err(format!(
+                "{host} was pointed elsewhere while the forward was opening; open it again"
+            ));
+        }
+        if !self.registry.get(host).is_some_and(|e| e.epoch == epoch) {
+            return Err("not connected".into());
+        }
+        self.forwards.check_for_epoch(host, at, true, Some(epoch))?;
+        let (fw, new) = self.forwards.open_temporary_at_since_for_epoch(
+            host,
+            port,
+            Some(port),
+            at,
+            None,
+            since,
+            Some(epoch),
+        )?;
+        let mut v = forward_json(&fw, None);
+        v["new"] = json!(new);
+        Ok(v)
     }
 
     fn close_async(self: &Arc<Self>, id: u64, cb: thurm_response_cb, ctx: *mut c_void) {
@@ -409,6 +526,18 @@ pub unsafe extern "C" fn thurm_forward_open_async(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_forward_open_temporary_async(
+    client: *mut thurm_client,
+    host: *const c_char,
+    port: u16,
+    loopback: *const c_char,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    state().open_temporary_async(client, host, port, loopback, cb, ctx);
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_forward_close_async(
     id: u64,
     cb: thurm_response_cb,
@@ -438,6 +567,41 @@ pub unsafe extern "C" fn thurm_local_url_port(url: *const c_char) -> i32 {
         return 0;
     };
     policy::LocalUrl::parse(url).map_or(0, |u| i32::from(u.port))
+}
+
+fn loopback_str(at: thurm_proto::stream::Loopback) -> &'static str {
+    match at {
+        thurm_proto::stream::Loopback::Any => "any",
+        thurm_proto::stream::Loopback::V4 => "v4",
+        thurm_proto::stream::Loopback::V6 => "v6",
+    }
+}
+
+fn parse_loopback(raw: &str) -> Option<thurm_proto::stream::Loopback> {
+    match raw {
+        "" | "any" | "Any" => Some(thurm_proto::stream::Loopback::Any),
+        "v4" | "V4" => Some(thurm_proto::stream::Loopback::V4),
+        "v6" | "V6" => Some(thurm_proto::stream::Loopback::V6),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_oauth_callback_target(url: *const c_char) -> *mut c_char {
+    let Some(url) = (unsafe { opt_str(url) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(ep) = policy::oauth_callback_endpoint(url) else {
+        return std::ptr::null_mut();
+    };
+    into_c(
+        json!({
+            "port": ep.port,
+            "loopback": loopback_str(ep.at),
+            "host": ep.display_host(),
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -985,6 +1149,359 @@ mod tests {
         unsafe {
             drop(Arc::from_raw(raw as *const BarrierCtx));
             crate::thurm_disconnect(client);
+        }
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn oauth_callback_target_parses_loopback_families_and_rejects_non_oauth() {
+        unsafe {
+            assert!(thurm_oauth_callback_target(std::ptr::null()).is_null());
+
+            let direct = CString::new("http://localhost:5173/dashboard").unwrap();
+            assert!(thurm_oauth_callback_target(direct.as_ptr()).is_null());
+
+            let plain = CString::new("https://example.com/docs?next=%2Fhome").unwrap();
+            assert!(thurm_oauth_callback_target(plain.as_ptr()).is_null());
+
+            let localhost_oauth = CString::new(
+                "https://accounts.example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(localhost_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 1455);
+            assert_eq!(parsed["loopback"], "any");
+            assert_eq!(parsed["host"], "localhost");
+
+            let v4_oauth = CString::new(
+                "https://auth.example.com/login?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A8976%2Fcb",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(v4_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 8976);
+            assert_eq!(parsed["loopback"], "v4");
+            assert_eq!(parsed["host"], "127.0.0.1");
+
+            let v6_oauth = CString::new(
+                "https://auth.example.com/login?client_id=x&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A9123%2Fcb",
+            )
+            .unwrap();
+            let raw = thurm_oauth_callback_target(v6_oauth.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            crate::thurm_string_free(raw);
+            assert_eq!(parsed["port"], 9123);
+            assert_eq!(parsed["loopback"], "v6");
+            assert_eq!(parsed["host"], "[::1]");
+        }
+    }
+
+    fn spawn_dial_recording_daemon(
+        socket: &PathBuf,
+    ) -> (Arc<AtomicBool>, std::sync::mpsc::Receiver<Request>) {
+        let listener = UnixListener::bind(socket).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let (dial_tx, dial_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(mut conn) = conn else { return };
+                let dial_tx = dial_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn) {
+                        match env.request {
+                            Request::Hello { .. } => {
+                                let caps: Vec<String> = thurm_proto::CAPABILITIES
+                                    .iter()
+                                    .map(|c| (*c).to_owned())
+                                    .collect();
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Hello {
+                                        version: thurm_proto::PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "test".into(),
+                                        capabilities: caps,
+                                    }),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                            req @ (Request::DialBegin { .. } | Request::DialAt { .. }) => {
+                                let port = match &req {
+                                    Request::DialBegin { port }
+                                    | Request::DialAt { port, .. } => *port,
+                                    _ => 0,
+                                };
+                                let _ = dial_tx.send(req);
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ticket {
+                                        ticket: format!("t-{port}"),
+                                        expires_ms: 60_000,
+                                    }),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                            Request::StreamOpen { .. } => {
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                                while let Ok(Some(frame)) = proto_stream::read_frame(&mut conn) {
+                                    if proto_stream::write_frame(&mut conn, &frame).is_err() {
+                                        return;
+                                    }
+                                    if matches!(frame, proto_stream::StreamFrame::Close(_)) {
+                                        return;
+                                    }
+                                }
+                                return;
+                            }
+                            _ => {
+                                let msg = ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                };
+                                if codec::write_message(&mut conn, &msg).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (stop, dial_rx)
+    }
+
+    #[test]
+    fn open_temporary_async_binds_exact_port_forwards_loopback_family_and_expires() {
+        let dir = TempDir::new("temp-oauth");
+        let sock = dir.0.join("d.sock");
+        let (stop, dial_rx) = spawn_dial_recording_daemon(&sock);
+        let client = make_client(Some(&sock), true);
+        let mf = MobileForwards::new_with_temp_ttl(
+            dir.0.join("forwards.json"),
+            Duration::from_millis(250),
+        );
+
+        let call_temp = |port: u16, loopback: *const c_char| -> Value {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            mf.open_temporary_async(
+                client,
+                c"oauth-host".as_ptr(),
+                port,
+                loopback,
+                Some(capture_response),
+                Box::into_raw(Box::new(tx)).cast(),
+            );
+            let raw = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // Unattached client is rejected without auto-registering.
+        let unattached = call_temp(1455, c"v4".as_ptr());
+        assert_eq!(unattached["error"], "not connected");
+        assert!(mf.registry.get("oauth-host").is_none());
+
+        // Attach the client via the normal registration path.
+        mf.attach_client(client, c"oauth-host".as_ptr());
+
+        // Port 0 and invalid loopback strings are rejected cleanly.
+        let zero_err = call_temp(0, std::ptr::null());
+        assert_eq!(zero_err["error"], "port 0 is not a port to forward");
+        let bad_loopback = call_temp(1455, c"bogus".as_ptr());
+        assert!(bad_loopback["error"].is_string());
+
+        // Pick a free ephemeral IPv4 port, release it, then bind it as an exact-port temporary
+        // forward with explicit IPv4 loopback family.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exact_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let opened = call_temp(exact_port, c"v4".as_ptr());
+        assert!(opened["error"].is_null(), "unexpected error: {opened}");
+        assert_eq!(opened["local_port"], u64::from(exact_port));
+        assert_eq!(opened["remote_port"], u64::from(exact_port));
+        assert_eq!(opened["new"], true);
+        let fw_id = opened["id"].as_u64().unwrap();
+
+        // Connect through the local listener and verify the daemon receives Request::DialAt with
+        // Loopback::V4 and exact_port (not DialBegin).
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", exact_port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream.write_all(b"hi").unwrap();
+            let mut buf = [0u8; 2];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hi");
+        }
+        let dial_req = dial_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected daemon dial request");
+        assert!(
+            matches!(
+                dial_req,
+                Request::DialAt {
+                    port,
+                    at: thurm_proto::stream::Loopback::V4,
+                } if port == exact_port
+            ),
+            "expected Request::DialAt(V4, {exact_port}), got {dial_req:?}"
+        );
+
+        // Temporary forward must auto-expire without calling close_async.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while mf.forwards.get(fw_id).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            mf.forwards.get(fw_id).is_none(),
+            "temporary OAuth forward should expire automatically without manual close"
+        );
+
+        unsafe { crate::thurm_disconnect(client) };
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn open_temporary_async_does_not_reattach_detached_endpoint() {
+        let dir = TempDir::new("temp-oauth-detach");
+        let sock = dir.0.join("d.sock");
+        let stop = spawn_echo_daemon(&sock, true);
+        let client = make_client(Some(&sock), true);
+        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+
+        mf.attach_client(client, c"detach-host".as_ptr());
+        let epoch = unsafe { crate::thurm_connection_id(client) };
+        let since = mf.forwards.epoch("detach-host");
+
+        // Detach the endpoint before the queued worker executes `run_open_temporary`.
+        mf.host_disconnected(c"detach-host".as_ptr(), epoch);
+        assert!(mf.registry.get("detach-host").is_none());
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exact_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let res = mf.run_open_temporary(
+            "detach-host",
+            epoch,
+            since,
+            exact_port,
+            thurm_proto::stream::Loopback::V4,
+        );
+        assert_eq!(res.unwrap_err(), "not connected");
+        assert!(
+            mf.registry.get("detach-host").is_none(),
+            "queued temporary open must never re-register a detached endpoint"
+        );
+        assert!(
+            mf.forwards.list().is_empty(),
+            "queued temporary open must not create a listener after disconnect"
+        );
+
+        unsafe { crate::thurm_disconnect(client) };
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn open_temporary_rejects_disconnect_or_replacement_between_check_and_commit() {
+        let dir = TempDir::new("temp-oauth-commit-race");
+        let sock = dir.0.join("d.sock");
+        let stop = spawn_echo_daemon(&sock, true);
+        let client1 = make_client(Some(&sock), true);
+        let client2 = make_client(Some(&sock), true);
+        let mf = MobileForwards::new(dir.0.join("forwards.json"));
+
+        // Case 1: Disconnect after capability check passes, before commit.
+        mf.attach_client(client1, c"race-host".as_ptr());
+        let epoch1 = unsafe { crate::thurm_connection_id(client1) };
+        let since1 = mf.forwards.epoch("race-host");
+        mf.forwards
+            .check_for_epoch("race-host", thurm_proto::stream::Loopback::V4, true, Some(epoch1))
+            .expect("capability check should pass for attached client1");
+
+        mf.host_disconnected(c"race-host".as_ptr(), epoch1);
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let err1 = mf
+            .forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port1,
+                Some(port1),
+                thurm_proto::stream::Loopback::V4,
+                None,
+                since1,
+                Some(epoch1),
+            )
+            .unwrap_err();
+        assert_eq!(err1, "not connected");
+        assert!(
+            mf.forwards.list().is_empty(),
+            "detached endpoint must not commit a temporary listener"
+        );
+
+        // Case 2: Replacement by client2 between check and commit.
+        mf.attach_client(client1, c"race-host".as_ptr());
+        let since2 = mf.forwards.epoch("race-host");
+        mf.forwards
+            .check_for_epoch("race-host", thurm_proto::stream::Loopback::V4, true, Some(epoch1))
+            .expect("capability check should pass for client1");
+
+        mf.attach_client(client2, c"race-host".as_ptr());
+        let epoch2 = unsafe { crate::thurm_connection_id(client2) };
+        assert_ne!(epoch1, epoch2);
+
+        let probe2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = probe2.local_addr().unwrap().port();
+        drop(probe2);
+
+        let err2 = mf
+            .forwards
+            .open_temporary_at_since_for_epoch(
+                "race-host",
+                port2,
+                Some(port2),
+                thurm_proto::stream::Loopback::V4,
+                None,
+                since2,
+                Some(epoch1),
+            )
+            .unwrap_err();
+        assert_eq!(err2, "not connected");
+        assert!(
+            mf.forwards.list().is_empty(),
+            "replaced endpoint must not commit a listener for the stale connection"
+        );
+
+        unsafe {
+            crate::thurm_disconnect(client1);
+            crate::thurm_disconnect(client2);
         }
         stop.store(true, Ordering::Release);
     }
