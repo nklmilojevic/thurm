@@ -279,14 +279,14 @@ enum ClosePortForwardPicker {
 
     private struct RowMatchRank: Comparable {
         let isBulk: Bool
-        let nonExactPortTokens: Int
+        let nonExactNumericTokens: Int
         let fuzzyScore: Int
         let offset: Int
 
         static func < (lhs: Self, rhs: Self) -> Bool {
             if lhs.isBulk != rhs.isBulk { return !lhs.isBulk }
-            if lhs.nonExactPortTokens != rhs.nonExactPortTokens {
-                return lhs.nonExactPortTokens < rhs.nonExactPortTokens
+            if lhs.nonExactNumericTokens != rhs.nonExactNumericTokens {
+                return lhs.nonExactNumericTokens < rhs.nonExactNumericTokens
             }
             if lhs.fuzzyScore != rhs.fuzzyScore {
                 return lhs.fuzzyScore < rhs.fuzzyScore
@@ -315,7 +315,7 @@ enum ClosePortForwardPicker {
             if case .closeAll = entry.element.action {
                 guard bulkCloseAliases.contains(normalizedQuery) else { return nil }
                 return (
-                    RowMatchRank(isBulk: true, nonExactPortTokens: 0, fuzzyScore: 0, offset: entry.offset),
+                    RowMatchRank(isBulk: true, nonExactNumericTokens: 0, fuzzyScore: 0, offset: entry.offset),
                     entry.element
                 )
             }
@@ -327,21 +327,22 @@ enum ClosePortForwardPicker {
             }
             let remotePortString = forward.map { String($0.remotePort) }
             let localPortString = forward.map { String($0.localPort) }
+            let hostString = forward?.host
 
             var total = 0
-            var nonExactPortTokens = 0
+            var nonExactNumericTokens = 0
             for token in tokens {
                 guard let score = fuzzyScore(entry.element.searchText, token) else { return nil }
                 total += score
                 if isNumericToken(token),
-                   token != remotePortString && token != localPortString {
-                    nonExactPortTokens += 1
+                   token != remotePortString && token != localPortString && token != hostString {
+                    nonExactNumericTokens += 1
                 }
             }
             return (
                 RowMatchRank(
                     isBulk: false,
-                    nonExactPortTokens: nonExactPortTokens,
+                    nonExactNumericTokens: nonExactNumericTokens,
                     fuzzyScore: total,
                     offset: entry.offset
                 ),

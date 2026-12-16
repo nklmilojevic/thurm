@@ -354,6 +354,15 @@ final class ClosePortForwardPickerTests: XCTestCase {
             [.closeOne(prodExact), .closeOne(prodSubstring)]
         )
 
+        // Exact numeric host name ranks ahead of a competing exact port match on another host.
+        let numericHost = forward(id: 6, host: "8080", remote: 5432, local: 5432)
+        let competingPort = forward(id: 7, host: "devbox", remote: 8080, local: 8080)
+        let numericHostRows = ClosePortForwardPicker.rows(for: [numericHost, competingPort])
+        XCTAssertEqual(
+            ClosePortForwardPicker.filterRows(numericHostRows, query: "8080").map(\.action),
+            [.closeOne(numericHost), .closeOne(competingPort)]
+        )
+
         // Bulk alias handling stays unchanged.
         XCTAssertEqual(
             ClosePortForwardPicker.filterRows(rows, query: "close all").map(\.action),
