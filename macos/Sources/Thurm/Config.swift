@@ -406,6 +406,9 @@ final class AppConfig {
     var enabledRemoteNames: [String] = []
     /// `[[remote]]` icons, by host name (preset id or SF Symbol; unset = default globe).
     var remoteIcons: [HostId: String] = [:]
+    /// Explicit session-link aliases (`[[remote]].aliases`) mapping an incoming host alias (e.g.
+    /// `"Work Mac"`) to its canonical configured `[[remote]].name` (e.g. `"Work-Mac"`).
+    var remoteSessionLinkAliases: [String: HostId] = [:]
     var configPath = ""
     var loadError: String?
     /// Settings the config file has that this build doesn't know (ignored).
@@ -657,6 +660,26 @@ final class AppConfig {
                       !icon.isEmpty else { return nil }
                 return (name, icon)
             })
+            let knownNames = Set(remoteNames)
+            var aliasMap: [String: HostId] = [:]
+            var ambiguousAliases = Set<String>()
+            for r in remotes {
+                guard let name = jsonString(r["name"]),
+                      let aliases = r["aliases"] as? [Any] else { continue }
+                for raw in aliases {
+                    guard let alias = raw as? String,
+                          alias != localHost,
+                          !knownNames.contains(alias),
+                          ExternalRoute.isValidSessionHost(alias) else { continue }
+                    if aliasMap[alias] != nil || ambiguousAliases.contains(alias) {
+                        aliasMap.removeValue(forKey: alias)
+                        ambiguousAliases.insert(alias)
+                    } else {
+                        aliasMap[alias] = name
+                    }
+                }
+            }
+            remoteSessionLinkAliases = aliasMap
         }
     }
 

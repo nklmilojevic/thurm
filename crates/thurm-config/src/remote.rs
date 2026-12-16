@@ -95,6 +95,10 @@ pub struct RemoteConfig {
     /// Optional UDP port or `START:END` range for Mosh in `mode = "direct"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mosh_ports: Option<String>,
+    /// Explicit session-link host aliases (e.g. `"Work Mac"` from an iOS direct host) that
+    /// resolve incoming `thurm://session?host=…` links to this remote's canonical `name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 impl Default for RemoteConfig {
@@ -118,6 +122,7 @@ impl Default for RemoteConfig {
             host_keys: Vec::new(),
             mosh_server: None,
             mosh_ports: None,
+            aliases: Vec::new(),
         }
     }
 }
@@ -314,6 +319,7 @@ impl RemoteConfig {
             host_keys: Vec::new(),
             mosh_server: None,
             mosh_ports: None,
+            aliases: Vec::new(),
         };
         remote.validate()?;
         Ok(remote)
@@ -327,6 +333,23 @@ impl RemoteConfig {
         }
         if let Some(icon) = &self.icon {
             validate_remote_icon(icon)?;
+        }
+        let mut seen_aliases = std::collections::HashSet::new();
+        for alias in &self.aliases {
+            validate_session_link_alias(alias)
+                .map_err(|e| format!("remote {:?}: {e}", self.name))?;
+            if alias == &self.name {
+                return Err(format!(
+                    "remote {:?}: alias {:?} duplicates remote name",
+                    self.name, alias
+                ));
+            }
+            if !seen_aliases.insert(alias.as_str()) {
+                return Err(format!(
+                    "remote {:?}: duplicate alias {:?}",
+                    self.name, alias
+                ));
+            }
         }
         if self.tailnet.is_some() && self.wireguard.is_some() {
             return Err(format!(
@@ -588,6 +611,55 @@ pub fn validate_new_remote_name(name: &str) -> Result<(), String> {
     validate_remote_name(name)?;
     if name.eq_ignore_ascii_case(LOCAL_HOST) {
         return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
+    }
+    Ok(())
+}
+
+/// Checks an explicit session-link alias on `[[remote]].aliases`. Allows interior ASCII spaces
+/// (such as `"Work Mac"`) matching iOS `SessionDeepLink.isValidHost` while rejecting `"local"`,
+/// leading/trailing spaces, non-space whitespace, control/format/separator scalars, and `/`, `\`, `:`.
+pub fn validate_session_link_alias(alias: &str) -> Result<(), String> {
+    let len = alias.chars().count();
+    if len == 0 || len > 253 {
+        return Err(format!(
+            "session-link alias {alias:?} must be 1-253 characters"
+        ));
+    }
+    if alias == LOCAL_HOST {
+        return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
+    }
+    if alias.starts_with(' ') || alias.ends_with(' ') {
+        return Err(format!(
+            "session-link alias {alias:?} must not have leading or trailing spaces"
+        ));
+    }
+    for ch in alias.chars() {
+        if matches!(ch, '\0' | '/' | '\\' | ':') {
+            return Err(format!(
+                "session-link alias {alias:?} contains disallowed character {ch:?}"
+            ));
+        }
+        if ch == ' ' {
+            continue;
+        }
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+            )
+        {
+            return Err(format!(
+                "session-link alias {alias:?} contains disallowed whitespace or format character"
+            ));
+        }
     }
     Ok(())
 }
@@ -963,6 +1035,14 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
     {
         validate_mosh_ports(mosh_ports)?;
         t["mosh_ports"] = toml_edit::value(mosh_ports);
+    }
+    if !remote.aliases.is_empty() {
+        let mut arr = toml_edit::Array::new();
+        for alias in &remote.aliases {
+            validate_session_link_alias(alias)?;
+            arr.push(alias.as_str());
+        }
+        t["aliases"] = toml_edit::Item::Value(toml_edit::Value::Array(arr));
     }
     tables.push(t);
     let out = doc.to_string();
@@ -1677,5 +1757,47 @@ wireguard = "home"
         )
         .unwrap_err();
         assert!(err.contains("cannot combine iroh and wireguard"), "{err}");
+    }
+
+    #[test]
+    fn remote_aliases_round_trip_and_reject_conflicts() {
+        let r = RemoteConfig {
+            name: "Work-Mac".into(),
+            host: "work.internal".into(),
+            aliases: vec!["Work Mac".into()],
+            ..Default::default()
+        };
+        let toml_text = with_remote_added("", &r).unwrap();
+        let parsed = Config::parse_strict(&toml_text).unwrap();
+        assert_eq!(parsed.remote[0].aliases, vec!["Work Mac"]);
+
+        // Reject leading/trailing spaces, local, duplicates, and cross-remote conflicts.
+        let bad_leading = "[[remote]]\nname = \"Work-Mac\"\nhost = \"h\"\naliases = [\" Work\"]\n";
+        assert!(Config::parse(bad_leading).is_err());
+
+        let bad_conflict = r#"
+[[remote]]
+name = "Work-Mac"
+host = "a"
+aliases = ["Shared Alias"]
+
+[[remote]]
+name = "Dev-Box"
+host = "b"
+aliases = ["Shared Alias"]
+"#;
+        assert!(Config::parse(bad_conflict).is_err());
+
+        let bad_name_clash = r#"
+[[remote]]
+name = "Work-Mac"
+host = "a"
+aliases = ["Dev-Box"]
+
+[[remote]]
+name = "Dev-Box"
+host = "b"
+"#;
+        assert!(Config::parse(bad_name_clash).is_err());
     }
 }

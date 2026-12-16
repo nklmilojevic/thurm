@@ -6867,6 +6867,7 @@ mod host_book_tests {
             host_keys: vec![],
             mosh_server: None,
             mosh_ports: None,
+            aliases: vec![],
         });
         let daemon = Daemon::new(
             cfg,

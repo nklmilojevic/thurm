@@ -319,9 +319,22 @@ extension SessionManager {
     /// connection and initial pane reconciliation are still pending, verifies placed panes with
     /// missing cached UIDs against `PaneInfo` on a connected UID-capable host without mutating the
     /// live `panes` cache, and never initiates a connection from the link.
+    /// Resolves an explicitly configured session-link host alias (`[[remote]].aliases`) to its
+    /// canonical macOS remote name before readiness, pane, and UID verification. Never guesses a
+    /// match by rewriting spaces or case.
+    func resolvingSessionLinkAlias(_ target: SessionLinkTarget) -> SessionLinkTarget {
+        guard target.pane.isRemote,
+              !config.remoteNames.contains(target.pane.host),
+              let canonical = config.remoteSessionLinkAliases[target.pane.host],
+              config.remoteNames.contains(canonical) else {
+            return target
+        }
+        return SessionLinkTarget(PaneKey(canonical, target.pane.id), uid: target.uid)
+    }
+
     @discardableResult
     func openSessionLinkWhenReady(
-        _ target: SessionLinkTarget,
+        _ rawTarget: SessionLinkTarget,
         toastTarget: TerminalView? = nil,
         toastHandler: (@MainActor (TerminalView, String) -> Void)? = nil,
         alertPresenter: (@MainActor (NSAlert) -> Void)? = nil,
@@ -329,6 +342,7 @@ extension SessionManager {
     ) -> ExternalRoute.SessionLinkResolution? {
         sessionLinkOpenToken &+= 1
         let openToken = sessionLinkOpenToken
+        let target = resolvingSessionLinkAlias(rawTarget)
         let pane = target.pane
         if pane.isRemote,
            target.uid != nil,
