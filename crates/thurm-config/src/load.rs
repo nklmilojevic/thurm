@@ -365,13 +365,14 @@ impl Config {
         }
         for r in &self.remote {
             for alias in &r.aliases {
-                if seen.contains(alias.as_str()) {
+                let nfc = crate::remote::normalize_session_link_alias_key(alias);
+                if seen.contains(nfc.as_str()) {
                     return Err(format!(
                         "remote {:?}: alias {:?} conflicts with a configured remote name",
                         r.name, alias
                     ));
                 }
-                if !seen_aliases.insert(alias.as_str()) {
+                if !seen_aliases.insert(nfc) {
                     return Err(format!(
                         "remote {:?}: alias {:?} is already claimed by another remote",
                         r.name, alias

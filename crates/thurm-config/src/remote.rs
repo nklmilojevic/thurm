@@ -338,13 +338,14 @@ impl RemoteConfig {
         for alias in &self.aliases {
             validate_session_link_alias(alias)
                 .map_err(|e| format!("remote {:?}: {e}", self.name))?;
-            if alias == &self.name {
+            let nfc = normalize_session_link_alias_key(alias);
+            if nfc == self.name {
                 return Err(format!(
                     "remote {:?}: alias {:?} duplicates remote name",
                     self.name, alias
                 ));
             }
-            if !seen_aliases.insert(alias.as_str()) {
+            if !seen_aliases.insert(nfc) {
                 return Err(format!(
                     "remote {:?}: duplicate alias {:?}",
                     self.name, alias
@@ -615,6 +616,15 @@ pub fn validate_new_remote_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonical NFC key for comparing session-link aliases consistently with Swift `String`
+/// canonical equivalence (so e.g. composed vs decomposed `"Café Mac"` or `"Kit"` vs `"Kit"`
+/// collide at config load time rather than silently dropping on macOS).
+pub(crate) fn normalize_session_link_alias_key(alias: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(alias)
+        .into_owned()
+}
+
 /// Checks an explicit session-link alias on `[[remote]].aliases`. Allows interior ASCII spaces
 /// (such as `"Work Mac"`) matching iOS `SessionDeepLink.isValidHost` while rejecting `"local"`,
 /// leading/trailing spaces, non-space whitespace, control/format/separator scalars, and `/`, `\`, `:`.
@@ -625,7 +635,7 @@ pub fn validate_session_link_alias(alias: &str) -> Result<(), String> {
             "session-link alias {alias:?} must be 1-253 characters"
         ));
     }
-    if alias == LOCAL_HOST {
+    if normalize_session_link_alias_key(alias) == LOCAL_HOST {
         return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
     }
     if alias.starts_with(' ') || alias.ends_with(' ') {
@@ -642,20 +652,7 @@ pub fn validate_session_link_alias(alias: &str) -> Result<(), String> {
         if ch == ' ' {
             continue;
         }
-        if ch.is_whitespace()
-            || ch.is_control()
-            || matches!(
-                ch,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FEFF}'
-                    | '\u{FFF9}'..='\u{FFFB}'
-            )
-        {
+        if ch.is_whitespace() || is_unsafe_unicode_scalar(ch) {
             return Err(format!(
                 "session-link alias {alias:?} contains disallowed whitespace or format character"
             ));
@@ -1799,5 +1796,17 @@ name = "Dev-Box"
 host = "b"
 "#;
         assert!(Config::parse(bad_name_clash).is_err());
+
+        // Unicode NFC canonical equivalence: composed vs decomposed "Café Mac" collide across
+        // remotes, and Kelvin sign "Kit" collides with canonical ASCII remote name "Kit".
+        let bad_unicode_dup = "[[remote]]\nname = \"A\"\nhost = \"a\"\naliases = [\"Caf\u{00E9} Mac\"]\n\n[[remote]]\nname = \"B\"\nhost = \"b\"\naliases = [\"Cafe\u{0301} Mac\"]\n";
+        assert!(Config::parse(bad_unicode_dup).is_err());
+
+        let bad_kelvin = "[[remote]]\nname = \"Kit\"\nhost = \"a\"\naliases = [\"\u{212A}it\"]\n";
+        assert!(Config::parse(bad_kelvin).is_err());
+
+        // Format scalar U+0600 is rejected consistently with Swift `.format`; unassigned U+2065 is not classified as format.
+        assert!(validate_session_link_alias("Work\u{0600} Mac").is_err());
+        assert!(validate_session_link_alias("Work\u{2065}Mac").is_ok());
     }
 }

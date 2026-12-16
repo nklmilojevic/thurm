@@ -15,6 +15,7 @@ toml_edit.workspace = true
 dirs.workspace = true
 regex.workspace = true
 thurm-proto.workspace = true
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
