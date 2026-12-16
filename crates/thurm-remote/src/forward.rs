@@ -183,8 +183,58 @@ impl HostPorts {
             .any(|(ports, _)| ports.iter().any(|p| p.port == port))
     }
 
+    /// Family-aware port lookup: for temporary V4/V6 forwards, matches only listeners whose
+    /// reported `address` can accept that loopback family (including matching wildcard listeners
+    /// and treating empty/unknown addresses conservatively). Ordinary and `Loopback::Any` forwards
+    /// keep number-only matching.
+    fn lists_for(&self, port: u16, at: Loopback, temporary: bool) -> bool {
+        if !temporary || at.is_any() {
+            return self.lists(port);
+        }
+        self.panes.values().any(|(ports, _)| {
+            ports
+                .iter()
+                .any(|p| p.port == port && address_matches_loopback(&p.address, at))
+        })
+    }
+
     fn all_complete(&self) -> bool {
         self.panes.values().all(|(_, complete)| *complete)
+    }
+}
+
+/// Whether a `PortEntry.address` can accept connections to loopback family `at` (`V4` or `V6`).
+/// Wildcards (`0.0.0.0` for V4; `::` and `*` for both V4 and V6 due to dual-stack sockets) match,
+/// and empty/unparseable addresses are treated conservatively as matching so unknown OS reports
+/// never trigger premature cleanup.
+fn address_matches_loopback(address: &str, at: Loopback) -> bool {
+    let raw = address.trim();
+    if raw.is_empty() || raw == "*" || raw.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let ip_str = unbracketed.split('%').next().unwrap_or(unbracketed);
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return true;
+    };
+    match at {
+        Loopback::Any => true,
+        Loopback::V4 => match ip {
+            std::net::IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified())
+            }
+        },
+        Loopback::V6 => match ip {
+            std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST || v6.is_unspecified(),
+            std::net::IpAddr::V4(_) => false,
+        },
     }
 }
 
@@ -790,12 +840,12 @@ impl Forwards {
         if let Some(hook) = self.before_reuse.lock().as_ref() {
             hook();
         }
-        {
+        let first_reuse = {
             let mut g = self.inner.lock();
             if let Some(why) = g.refuses(host, since) {
                 return Err(why);
             }
-            if let Some(reused) = reuse_locked(
+            reuse_locked(
                 &mut g,
                 host,
                 remote_port,
@@ -804,9 +854,16 @@ impl Forwards {
                 link,
                 temporary,
                 self.temp_ttl,
-            ) {
-                drop(g);
-                return self.reused(reused);
+            )
+        };
+        if let Some(reused) = first_reuse {
+            match reused? {
+                ReuseAction::Reused(outcome) => return Ok(self.finish_reuse(outcome)),
+                ReuseAction::Promote(plan) => {
+                    if let Some(promoted) = self.promote_temporary(plan, preferred, link, since)? {
+                        return Ok(promoted);
+                    }
+                }
             }
         }
         let listeners = match preferred {
@@ -853,7 +910,15 @@ impl Forwards {
             self.temp_ttl,
         ) {
             drop(g);
-            return self.reused(reused);
+            drop(listeners);
+            match reused? {
+                ReuseAction::Reused(outcome) => return Ok(self.finish_reuse(outcome)),
+                ReuseAction::Promote(plan) => {
+                    return self
+                        .promote_temporary(plan, preferred, link, since)?
+                        .ok_or_else(|| "that forward closed while being opened; try again".into());
+                }
+            }
         }
         g.next_id += 1;
         let forward = Forward {
@@ -868,7 +933,10 @@ impl Forwards {
         let active = Arc::new(AtomicUsize::new(0));
         let conns: Conns = Default::default();
         let live: Live = Default::default();
-        let listed = g.hosts.get(host).is_some_and(|h| h.lists(remote_port));
+        let listed = g
+            .hosts
+            .get(host)
+            .is_some_and(|h| h.lists_for(remote_port, at, temporary));
         let now = Instant::now();
         let temp_state = temporary.then(|| TempState {
             expires_at: now.checked_add(self.temp_ttl).unwrap_or(now),
@@ -957,9 +1025,48 @@ impl Forwards {
         format!("cannot listen on {target}: {err}")
     }
 
+    fn promotion_bind_error(
+        &self,
+        promoting_id: u64,
+        port: u16,
+        family: Loopback,
+        err: std::io::Error,
+    ) -> String {
+        let target = match family {
+            Loopback::V4 => format!("127.0.0.1:{port}"),
+            Loopback::V6 => format!("[::1]:{port}"),
+            Loopback::Any => format!("localhost:{port}"),
+        };
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            let g = self.inner.lock();
+            if let Some(other) = g.open.values().find(|e| {
+                e.forward.id != promoting_id
+                    && e.forward.local == port
+                    && match family {
+                        Loopback::V4 => e.bound_v4,
+                        Loopback::V6 => e.bound_v6,
+                        Loopback::Any => e.bound_v4 || e.bound_v6,
+                    }
+            }) {
+                return format!(
+                    "{target} is already forwarded to {}:{}; close that forward to use port {port}",
+                    other.forward.host, other.forward.remote_port
+                );
+            }
+        }
+        format!("cannot listen on {target}: {err}")
+    }
+
     /// Whether `host`'s daemon answers and carries streams: what a forward needs, checked
     /// before opening one so the user hears why it can't work.
     pub fn check(&self, host: &str) -> Result<(), String> {
+        self.check_for(host, Loopback::Any, false)
+    }
+
+    /// Like [`Forwards::check`], also requiring [`thurm_proto::CAP_DIAL_AT`] when opening an
+    /// exact-family (`V4` or `V6`) temporary callback forward so older streams-only daemons cannot
+    /// silently fall back to `DialBegin`.
+    pub fn check_for(&self, host: &str, at: Loopback, temporary: bool) -> Result<(), String> {
         let ep = match self.control(host, false) {
             Ok(ep) => ep,
             // Refused (the host moved meanwhile, another protocol): no use asking again.
@@ -969,48 +1076,280 @@ impl Forwards {
                 .control(host, true)
                 .map_err(|e| format!("{host} is not connected: {e}"))?,
         };
-        if ep.client.has_capability(thurm_proto::CAP_STREAMS) {
-            Ok(())
-        } else {
-            Err(format!(
+        if !ep.client.has_capability(thurm_proto::CAP_STREAMS) {
+            return Err(format!(
                 "Thurm on {host} is too old to forward ports; upgrade it (Thurm › Remotes…)"
-            ))
+            ));
         }
+        if temporary && !at.is_any() && !ep.client.has_capability(thurm_proto::CAP_DIAL_AT) {
+            let family = match at {
+                Loopback::V4 => "127.0.0.1",
+                Loopback::V6 => "[::1]",
+                Loopback::Any => "localhost",
+            };
+            return Err(format!(
+                "Thurm on {host} is too old to forward {family} callbacks precisely; upgrade it (Thurm › Remotes…)"
+            ));
+        }
+        Ok(())
     }
 
     /// Reports what reusing a forward changed, outside the lock.
-    fn reused(&self, r: Reused) -> Result<(Forward, bool), String> {
+    fn finish_reuse(&self, outcome: ReuseOutcome) -> (Forward, bool) {
         let ReuseOutcome {
             forward: f,
             linked,
             promoted,
-            attach_v4,
-        } = r?;
+        } = outcome;
         if promoted {
-            if let Some(shared) = attach_v4
-                && let Ok(listener) = bind_v4_only(f.local)
-            {
-                let me = self.clone();
-                let (h, accepting) = (f.host.clone(), f.clone());
-                let live = shared.live.clone();
-                *live.0.lock() += 1;
-                let spawned = std::thread::Builder::new()
-                    .name(format!("forward-{}-{}", f.host, f.remote_port))
-                    .spawn(move || me.accept_loop(listener, h, accepting, shared));
-                if spawned.is_ok() {
-                    if let Some(e) = self.inner.lock().open.get_mut(&f.id) {
-                        e.bound_v4 = true;
-                    }
-                } else {
-                    *live.0.lock() -= 1;
-                }
-            }
             self.remember(&f.host, f.remote_port, f.at, f.local);
         }
         if linked {
             self.changed(Change::Linked { forward: f.clone() });
         }
-        Ok((f, false))
+        (f, false)
+    }
+
+    /// If another thread finished promoting `plan` while our bind attempt got `AddrInUse`, reuse
+    /// that already-promoted entry instead of failing spuriously.
+    fn try_reuse_already_promoted(
+        &self,
+        plan: &PromotePlan,
+        preferred: Option<u16>,
+        link: Option<&str>,
+        since: u64,
+    ) -> Option<Result<(Forward, bool), String>> {
+        let mut g = self.inner.lock();
+        if let Some(why) = g.refuses(&plan.forward.host, since) {
+            return Some(Err(why));
+        }
+        let e = g.open.get_mut(&plan.id)?;
+        if e.temporary.is_some()
+            || (plan.need_v4 && !e.bound_v4)
+            || (plan.need_v6 && !e.bound_v6)
+        {
+            return None;
+        }
+        if let Err(err) = may_reuse(&e.forward, preferred) {
+            return Some(Err(err));
+        }
+        let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
+        if let Some(l) = link {
+            e.forward.link = Some(l.to_owned());
+        }
+        let forward = e.forward.clone();
+        drop(g);
+        Some(Ok(self.finish_reuse(ReuseOutcome {
+            forward,
+            linked,
+            promoted: false,
+        })))
+    }
+
+    /// Establishes any local loopback listeners missing from a temporary forward (`127.0.0.1` for a
+    /// V6-only callback forward, or `[::1]` for a V4-only callback forward when IPv6 loopback is
+    /// available) BEFORE clearing temporary state or remembering the port. Returns `Ok(None)` if
+    /// the temporary entry closed while setting up listeners so the caller can open a fresh one.
+    fn promote_temporary(
+        &self,
+        plan: PromotePlan,
+        preferred: Option<u16>,
+        link: Option<&str>,
+        since: u64,
+    ) -> Result<Option<(Forward, bool)>, String> {
+        let mut extra_v4 = None;
+        let mut extra_v6 = None;
+        if plan.need_v4 {
+            match bind_v4_only(plan.forward.local) {
+                Ok(v4) => extra_v4 = Some(v4),
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && let Some(res) =
+                            self.try_reuse_already_promoted(&plan, preferred, link, since)
+                    {
+                        return res.map(Some);
+                    }
+                    return Err(self.promotion_bind_error(
+                        plan.id,
+                        plan.forward.local,
+                        Loopback::V4,
+                        err,
+                    ));
+                }
+            }
+        }
+        if plan.need_v6 {
+            match bind_v6_only(plan.forward.local) {
+                Ok(v6) => extra_v6 = Some(v6),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    if let Some(res) =
+                        self.try_reuse_already_promoted(&plan, preferred, link, since)
+                    {
+                        return res.map(Some);
+                    }
+                    return Err(self.promotion_bind_error(
+                        plan.id,
+                        plan.forward.local,
+                        Loopback::V6,
+                        err,
+                    ));
+                }
+                // No IPv6 loopback on this host: `127.0.0.1` alone is the normal listener set,
+                // matching `bind_once`.
+                Err(_) => {}
+            }
+        }
+
+        // Revalidate under lock before spawning accept loops and reserve `live` slots so
+        // concurrent teardown waits for any thread we start.
+        let (to_spawn, shared, accepting) = {
+            let mut g = self.inner.lock();
+            if let Some(why) = g.refuses(&plan.forward.host, since) {
+                return Err(why);
+            }
+            let Some(e) = g.open.get(&plan.id) else {
+                return Ok(None);
+            };
+            may_reuse(&e.forward, preferred)?;
+            if e.bound_v4 {
+                extra_v4 = None;
+            }
+            if e.bound_v6 {
+                extra_v6 = None;
+            }
+            let mut list: Vec<(TcpListener, bool)> = Vec::new();
+            if let Some(v4) = extra_v4 {
+                list.push((v4, true));
+            }
+            if let Some(v6) = extra_v6 {
+                list.push((v6, false));
+            }
+            if list.is_empty() {
+                let host_lists_any = g
+                    .hosts
+                    .get(&plan.forward.host)
+                    .is_some_and(|h| h.lists(plan.forward.remote_port));
+                let e = g.open.get_mut(&plan.id).expect("checked present above");
+                let promoted = e.temporary.take().is_some();
+                let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
+                if let Some(l) = link {
+                    e.forward.link = Some(l.to_owned());
+                }
+                if promoted && host_lists_any {
+                    e.listed = true;
+                    e.missing_since = None;
+                }
+                let forward = e.forward.clone();
+                drop(g);
+                return Ok(Some(self.finish_reuse(ReuseOutcome {
+                    forward,
+                    linked,
+                    promoted,
+                })));
+            }
+            let shared = Shared {
+                stop: e.stop.clone(),
+                active: e.active.clone(),
+                conns: e.conns.clone(),
+                live: e.live.clone(),
+            };
+            let accepting = e.forward.clone();
+            *shared.live.0.lock() += list.len();
+            (list, shared, accepting)
+        };
+
+        let mut spawned_v4 = false;
+        let mut spawned_v6 = false;
+        let total = to_spawn.len();
+        for (idx, (listener, is_v4)) in to_spawn.into_iter().enumerate() {
+            let me = self.clone();
+            let (h, fwd) = (accepting.host.clone(), accepting.clone());
+            let sh = Shared {
+                stop: shared.stop.clone(),
+                active: shared.active.clone(),
+                conns: shared.conns.clone(),
+                live: shared.live.clone(),
+            };
+            let spawned = std::thread::Builder::new()
+                .name(format!("forward-{}-{}", accepting.host, accepting.remote_port))
+                .spawn(move || me.accept_loop(listener, h, fwd, sh));
+            if let Err(err) = spawned {
+                let remaining = total - idx;
+                let (count, released) = &*shared.live;
+                *count.lock() -= remaining;
+                released.notify_all();
+                return Err(format!("cannot start the forward: {err}"));
+            }
+            if is_v4 {
+                spawned_v4 = true;
+            } else {
+                spawned_v6 = true;
+            }
+        }
+
+        // Revalidate and commit promotion atomically under the lock.
+        let commit = {
+            let mut g = self.inner.lock();
+            if let Some(why) = g.refuses(&plan.forward.host, since) {
+                Err(Some(why))
+            } else if let Some(e) = g.open.get(&plan.id) {
+                if let Err(err) = may_reuse(&e.forward, preferred) {
+                    Err(Some(err))
+                } else {
+                    let host_lists_any = g
+                        .hosts
+                        .get(&plan.forward.host)
+                        .is_some_and(|h| h.lists(plan.forward.remote_port));
+                    let e = g.open.get_mut(&plan.id).expect("checked present above");
+                    if spawned_v4 {
+                        e.bound_v4 = true;
+                    }
+                    if spawned_v6 {
+                        e.bound_v6 = true;
+                    }
+                    let promoted = e.temporary.take().is_some();
+                    let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
+                    if let Some(l) = link {
+                        e.forward.link = Some(l.to_owned());
+                    }
+                    if promoted && host_lists_any {
+                        e.listed = true;
+                        e.missing_since = None;
+                    }
+                    Ok(ReuseOutcome {
+                        forward: e.forward.clone(),
+                        linked,
+                        promoted,
+                    })
+                }
+            } else {
+                Err(None)
+            }
+        };
+
+        match commit {
+            Ok(outcome) => Ok(Some(self.finish_reuse(outcome))),
+            Err(maybe_err) => {
+                // Entry closed or host moved while spawning; wake any newly spawned accept loops
+                // whose `stop` flag is already set so they exit promptly.
+                if shared.stop.load(Ordering::Acquire) {
+                    if spawned_v4 {
+                        let addr: std::net::SocketAddr =
+                            (std::net::Ipv4Addr::LOCALHOST, plan.forward.local).into();
+                        let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+                    }
+                    if spawned_v6 {
+                        let addr: std::net::SocketAddr =
+                            (std::net::Ipv6Addr::LOCALHOST, plan.forward.local).into();
+                        let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+                    }
+                }
+                match maybe_err {
+                    Some(err) => Err(err),
+                    None => Ok(None),
+                }
+            }
+        }
     }
 
     /// Closes forward `id` (by the user).
@@ -1313,10 +1652,9 @@ impl Forwards {
                 // Post-serve idle heuristic applies only when port polling has NOT observed the
                 // callback listener; while polling knows about the listener, rely on disappearance
                 // or the bounded TTL so a browser preconnection cannot close an active sign-in.
-                let currently_listed = g
-                    .hosts
-                    .get(&e.forward.host)
-                    .is_some_and(|h| h.lists(e.forward.remote_port));
+                let currently_listed = g.hosts.get(&e.forward.host).is_some_and(|h| {
+                    h.lists_for(e.forward.remote_port, e.forward.at, true)
+                });
                 if !currently_listed
                     && !e.listed
                     && temp.served_at.is_some_and(|t| {
@@ -1512,6 +1850,8 @@ impl Forwards {
                         None
                     } else {
                         let attempt_gen = entry.temporary.as_ref().map(|t| t.attempt_gen);
+                        let require_dial_at =
+                            entry.temporary.is_some() && !forward.at.is_any();
                         conns.lock().insert(
                             conn_id,
                             Conn {
@@ -1519,13 +1859,13 @@ impl Forwards {
                                 stream: None,
                             },
                         );
-                        Some(attempt_gen)
+                        Some((attempt_gen, require_dial_at))
                     }
                 } else {
                     None
                 }
             };
-            let Some(attempt_gen) = admitted else {
+            let Some((attempt_gen, require_dial_at)) = admitted else {
                 let _ = conn.shutdown(Shutdown::Both);
                 continue;
             };
@@ -1537,7 +1877,14 @@ impl Forwards {
             let spawned = std::thread::Builder::new()
                 .name(format!("forward-{host}-{port}-conn"))
                 .spawn(move || {
-                    match me.carry(&target, conn, &theirs_stop, &theirs_conns, conn_id) {
+                    match me.carry(
+                        &target,
+                        conn,
+                        &theirs_stop,
+                        &theirs_conns,
+                        conn_id,
+                        require_dial_at,
+                    ) {
                         CarryOutcome::Served { error } => {
                             if let Some(e) = error {
                                 log::info!("forward {host}:{port}: {e}");
@@ -1591,6 +1938,7 @@ impl Forwards {
         closed: &AtomicBool,
         conns: &Conns,
         conn_id: u64,
+        require_dial_at: bool,
     ) -> CarryOutcome {
         let (host, port) = (forward.host.as_str(), forward.remote_port);
         // A forward closed (by hand, the sweep, its host moving) between accepting this
@@ -1610,6 +1958,16 @@ impl Forwards {
             let ep = self.control(host, fresh).map_err(|e| e.to_string())?;
             if let Some(why) = gone() {
                 return Err(why);
+            }
+            if require_dial_at && !ep.client.has_capability(thurm_proto::CAP_DIAL_AT) {
+                let family = match forward.at {
+                    Loopback::V4 => "127.0.0.1",
+                    Loopback::V6 => "[::1]",
+                    Loopback::Any => "localhost",
+                };
+                return Err(format!(
+                    "Thurm on {host} is too old to forward {family} callbacks precisely; upgrade it (Thurm › Remotes…)"
+                ));
             }
             let ticket = ep
                 .client
@@ -1715,14 +2073,25 @@ struct ReuseOutcome {
     forward: Forward,
     linked: bool,
     promoted: bool,
-    attach_v4: Option<Shared>,
+}
+
+struct PromotePlan {
+    id: u64,
+    forward: Forward,
+    need_v4: bool,
+    need_v6: bool,
+}
+
+enum ReuseAction {
+    Reused(ReuseOutcome),
+    Promote(PromotePlan),
 }
 
 /// The forward of `host`'s `remote_port`, found and (when opened again for `link`) given that
 /// link in one step under the lock that closes forwards: what it returns is open when returned,
 /// never one a move, a close or the sweep took away meanwhile, whose local port may be another
 /// program's by now. `None`: there is none.
-type Reused = Result<ReuseOutcome, String>;
+type Reused = Result<ReuseAction, String>;
 
 fn needs_sweep(g: &Inner) -> bool {
     g.open
@@ -1741,26 +2110,35 @@ fn reuse_locked(
     temporary: bool,
     temp_ttl: Duration,
 ) -> Option<Reused> {
-    let host_lists_port = g.hosts.get(host).is_some_and(|h| h.lists(remote_port));
+    let host_lists_port = g
+        .hosts
+        .get(host)
+        .is_some_and(|h| h.lists_for(remote_port, at, temporary));
+    let host_lists_any = g.hosts.get(host).is_some_and(|h| h.lists(remote_port));
     let e = g.open.values_mut().find(|e| {
         e.forward.host == host && e.forward.remote_port == remote_port && e.forward.at == at
     })?;
     Some(may_reuse(&e.forward, preferred).map(|()| {
+        if !temporary && e.temporary.is_some() && (!e.bound_v4 || !e.bound_v6) {
+            // Do not clear temporary state or mutate the link until the full ordinary listener set
+            // has been bound and started outside the lock.
+            return ReuseAction::Promote(PromotePlan {
+                id: e.forward.id,
+                forward: e.forward.clone(),
+                need_v4: !e.bound_v4,
+                need_v6: !e.bound_v6,
+            });
+        }
         let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
         if let Some(l) = link {
             e.forward.link = Some(l.to_owned());
         }
-        let mut attach_v4 = None;
         let promoted = if !temporary {
-            // Explicitly opened by the user: promote so temporary sign-in cleanup won't close it.
+            // Explicitly opened by the user with both listeners already established: promote now.
             let was_temp = e.temporary.take().is_some();
-            if was_temp && !e.bound_v4 {
-                attach_v4 = Some(Shared {
-                    stop: e.stop.clone(),
-                    active: e.active.clone(),
-                    conns: e.conns.clone(),
-                    live: e.live.clone(),
-                });
+            if was_temp && host_lists_any {
+                e.listed = true;
+                e.missing_since = None;
             }
             was_temp
         } else {
@@ -1777,12 +2155,11 @@ fn reuse_locked(
             }
             false
         };
-        ReuseOutcome {
+        ReuseAction::Reused(ReuseOutcome {
             forward: e.forward.clone(),
             linked,
             promoted,
-            attach_v4,
-        }
+        })
     }))
 }
 
@@ -1817,7 +2194,7 @@ fn recompute(g: &mut Inner, host: &str, now: Instant) {
     let empty = HostPorts::default();
     let h = hosts.get(host).unwrap_or(&empty);
     for e in open.values_mut().filter(|e| e.forward.host == host) {
-        if h.lists(e.forward.remote_port) {
+        if h.lists_for(e.forward.remote_port, e.forward.at, e.temporary.is_some()) {
             e.listed = true;
             e.missing_since = None;
         } else if (e.listed
@@ -1846,18 +2223,21 @@ fn key_at(host: &str, port: u16, at: Loopback) -> String {
     }
 }
 
-/// The host's loopback address `link` names: `[::1]` and `127.0.0.1` one each, `localhost`
-/// and `0.0.0.0` (or no link) either.
+/// The host's loopback address `link` names: `[::1]` (`V6`), `127.0.0.1` / `[::ffff:127.0.0.1]`
+/// (`V4`), else `localhost` and `0.0.0.0` (or no link) either (`Any`).
 pub fn loopback_of(link: Option<&str>) -> Loopback {
     let Some(host) = link.and_then(crate::policy::LocalUrl::parse).map(|u| u.host) else {
         return Loopback::Any;
     };
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        && inner
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip == std::net::Ipv6Addr::LOCALHOST)
+        && let Ok(v6) = inner.parse::<std::net::Ipv6Addr>()
     {
-        return Loopback::V6;
+        if v6 == std::net::Ipv6Addr::LOCALHOST {
+            return Loopback::V6;
+        }
+        if v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::LOCALHOST) {
+            return Loopback::V4;
+        }
     }
     if host == "127.0.0.1" {
         return Loopback::V4;
@@ -2135,11 +2515,23 @@ fn splice(
 /// host and port swapped, user info, path, query and fragment kept. `localhost` stays
 /// `localhost`; other loopback addresses become `127.0.0.1`, where forwards listen.
 pub fn rewrite(url: &str, local: u16) -> Option<String> {
+    rewrite_for(url, local, Loopback::Any)
+}
+
+/// Like [`rewrite`], matching the forward's local listener family `at`: a `Loopback::V6` forward
+/// renders a bracketed `[::1]` URL so V6-only listeners never point at `127.0.0.1`.
+pub fn rewrite_for(url: &str, local: u16, at: Loopback) -> Option<String> {
     let u = crate::policy::LocalUrl::parse(url)?;
-    let host = if u.host.eq_ignore_ascii_case("localhost") {
-        "localhost"
-    } else {
-        "127.0.0.1"
+    let host = match at {
+        Loopback::V6 => "[::1]",
+        Loopback::V4 => "127.0.0.1",
+        Loopback::Any => {
+            if u.host.eq_ignore_ascii_case("localhost") {
+                "localhost"
+            } else {
+                "127.0.0.1"
+            }
+        }
     };
     Some(format!(
         "{}://{}{host}:{local}{}",
@@ -3792,5 +4184,232 @@ mod tests {
         assert_eq!(closed[0].id, fw5.id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporary_forward_tracks_disappearance_by_loopback_family() {
+        let dir = tempdir("temp-family-disappear");
+        let f = forwards(&dir)
+            .with_grace(Duration::from_secs(30))
+            .with_temp_grace(Duration::from_secs(2))
+            .with_temp_idle_after_serve(Duration::from_secs(10))
+            .with_temp_ttl(Duration::from_secs(60));
+
+        // Skip only if this machine has no IPv6 loopback at all.
+        if TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let port = private_port();
+        let t0 = Instant::now();
+        // Both V4 and V6 services share the same remote port.
+        let v4_entry = PortEntry {
+            port,
+            command: "v4-srv".into(),
+            pid: 201,
+            address: "127.0.0.1".into(),
+        };
+        let v6_entry = PortEntry {
+            port,
+            command: "v6-srv".into(),
+            pid: 202,
+            address: "::1".into(),
+        };
+        f.ports_changed_at(t0, "devbox", 1, vec![v4_entry.clone(), v6_entry], true);
+
+        let (fw_v4, _) = f
+            .open_temporary_at("devbox", port, Some(port), Loopback::V4)
+            .unwrap();
+        let (fw_v6, _) = f
+            .open_temporary_at("devbox", port, Some(port), Loopback::V6)
+            .unwrap();
+
+        // Both served; while both listeners are present, neither closes on post-serve idle.
+        f.note_temporary_served(fw_v4.id, 0, t0);
+        f.note_temporary_served(fw_v6.id, 0, t0);
+        assert!(f.sweep(t0 + Duration::from_secs(15)).is_empty());
+
+        // Remove ONLY the V6 listener (leaving 127.0.0.1 and even 0.0.0.0).
+        let t1 = t0 + Duration::from_secs(16);
+        let v4_wild = PortEntry {
+            port,
+            command: "v4-wild".into(),
+            pid: 203,
+            address: "0.0.0.0".into(),
+        };
+        f.ports_changed_at(t1, "devbox", 1, vec![v4_entry.clone(), v4_wild], true);
+        // Before TEMP_GONE_GRACE (2s), both stay open.
+        assert!(f.sweep(t1 + Duration::from_secs(1)).is_empty());
+        // After TEMP_GONE_GRACE (2s), ONLY the V6 temporary forward closes; V4 stays open.
+        let closed = f.sweep(t1 + Duration::from_secs(2));
+        assert_eq!(closed.len(), 1, "only V6 forward should close: {closed:?}");
+        assert_eq!(closed[0].id, fw_v6.id);
+        assert!(f.get(fw_v4.id).is_some(), "V4 forward must remain open");
+        assert!(f.get(fw_v6.id).is_none());
+
+        // Wildcard `::` and empty/unknown addresses conservatively keep a V6 temporary forward listed.
+        let port2 = private_port();
+        let t2 = Instant::now();
+        f.ports_changed_at(
+            t2,
+            "devbox",
+            2,
+            vec![PortEntry {
+                port: port2,
+                command: "dual".into(),
+                pid: 204,
+                address: "::".into(),
+            }],
+            true,
+        );
+        let (fw_dual, _) = f
+            .open_temporary_at("devbox", port2, Some(port2), Loopback::V6)
+            .unwrap();
+        f.note_temporary_served(fw_dual.id, 0, t2);
+        assert!(f.sweep(t2 + Duration::from_secs(15)).is_empty());
+        // Empty address is also conservative.
+        f.ports_changed_at(
+            t2 + Duration::from_secs(16),
+            "devbox",
+            2,
+            vec![PortEntry {
+                port: port2,
+                command: "unknown".into(),
+                pid: 205,
+                address: String::new(),
+            }],
+            true,
+        );
+        assert!(f.sweep(t2 + Duration::from_secs(20)).is_empty());
+
+        f.close(fw_v4.id).unwrap();
+        f.close(fw_dual.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promoting_temporary_forward_requires_complete_listener_set() {
+        if TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return;
+        }
+        let dir = tempdir("temp-promote-listeners");
+        let f = forwards(&dir)
+            .with_temp_grace(Duration::from_secs(2))
+            .with_temp_idle_after_serve(Duration::from_secs(10))
+            .with_temp_ttl(Duration::from_secs(60));
+
+        // Case 1: Temporary V6 forward on `p1`, while another service holds `127.0.0.1:p1`.
+        // Opening an ordinary forward MUST fail, keep the forward temporary, leave its link
+        // untouched, and NOT remember `p1` in forwards.json.
+        let p1 = private_port();
+        let busy_v4 = listen_soon((std::net::Ipv4Addr::LOCALHOST, p1)).unwrap();
+        let (temp_v6, new) = f
+            .open_temporary_at("devbox", p1, Some(p1), Loopback::V6)
+            .unwrap();
+        assert!(new);
+        let orig_link = format!("http://[::1]:{p1}/app");
+        let err = f
+            .open_for("devbox", p1, None, Some(&orig_link))
+            .unwrap_err();
+        assert!(err.contains(&format!("127.0.0.1:{p1}")), "{err}");
+        assert_eq!(
+            f.get(temp_v6.id).and_then(|fw| fw.link),
+            None,
+            "failed promotion must not mutate the temporary forward's link"
+        );
+        assert_eq!(
+            f.remembered().get(&key_at("devbox", p1, Loopback::V6)),
+            None,
+            "failed promotion must not remember the port"
+        );
+        // Release `127.0.0.1:p1` -> promotion now succeeds, binds V4, remembers port, clears temporary.
+        drop(busy_v4);
+        let (promoted_v6, new) = f.open_for("devbox", p1, None, Some(&orig_link)).unwrap();
+        assert!(!new);
+        assert_eq!(promoted_v6.id, temp_v6.id);
+        assert_eq!(promoted_v6.link.as_deref(), Some(orig_link.as_str()));
+        assert_eq!(
+            f.remembered().get(&key_at("devbox", p1, Loopback::V6)),
+            Some(&p1)
+        );
+        // Both `127.0.0.1:p1` and `[::1]:p1` are now bound by the promoted ordinary forward.
+        assert!(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p1)).is_err());
+        assert!(TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, p1)).is_err());
+        // No longer temporary: sweeping far past temp_ttl keeps it open.
+        assert!(f.sweep(Instant::now() + Duration::from_secs(3600)).is_empty());
+
+        // Case 2: Temporary V4 forward on `p2`, while another service holds `[::1]:p2`.
+        // Promoting must fail closed until `[::1]:p2` is free, then bind V6 and promote.
+        let p2 = private_port();
+        let busy_v6 = listen_soon((std::net::Ipv6Addr::LOCALHOST, p2)).unwrap();
+        let (temp_v4, new) = f
+            .open_temporary_at("devbox", p2, Some(p2), Loopback::V4)
+            .unwrap();
+        assert!(new);
+        let v4_link = format!("http://127.0.0.1:{p2}/panel");
+        let err = f.open_for("devbox", p2, None, Some(&v4_link)).unwrap_err();
+        assert!(err.contains(&format!("[::1]:{p2}")), "{err}");
+        assert_eq!(f.remembered().get(&key_at("devbox", p2, Loopback::V4)), None);
+        // Still temporary after failed promotion -> still expires at temp_ttl if left unpromoted.
+        // Drop busy_v6 and promote cleanly instead.
+        drop(busy_v6);
+        let (promoted_v4, new) = f.open_for("devbox", p2, None, Some(&v4_link)).unwrap();
+        assert!(!new);
+        assert_eq!(promoted_v4.id, temp_v4.id);
+        assert_eq!(promoted_v4.link.as_deref(), Some(v4_link.as_str()));
+        assert_eq!(
+            f.remembered().get(&key_at("devbox", p2, Loopback::V4)),
+            Some(&p2)
+        );
+        assert!(TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, p2)).is_err());
+        assert!(f.sweep(Instant::now() + Duration::from_secs(3600)).is_empty());
+
+        // Case 3: Verify a failed promotion actually leaves the entry temporary (sweeps at TTL).
+        let p3 = private_port();
+        let _busy_v4_3 = listen_soon((std::net::Ipv4Addr::LOCALHOST, p3)).unwrap();
+        let (temp_v6_3, _) = f
+            .open_temporary_at("devbox", p3, Some(p3), Loopback::V6)
+            .unwrap();
+        assert!(
+            f.open_for("devbox", p3, None, Some(&format!("http://[::1]:{p3}/x")))
+                .is_err()
+        );
+        let expired = f.sweep(Instant::now() + Duration::from_secs(61));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, temp_v6_3.id);
+
+        f.close(promoted_v6.id).unwrap();
+        f.close(promoted_v4.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_for_respects_loopback_family() {
+        assert_eq!(
+            rewrite_for("https://user:pw@[::1]:8443/cb?code=1#frag", 18443, Loopback::V6)
+                .as_deref(),
+            Some("https://user:pw@[::1]:18443/cb?code=1#frag")
+        );
+        assert_eq!(
+            rewrite_for("http://127.0.0.1:8080/a?x=1", 18080, Loopback::V4).as_deref(),
+            Some("http://127.0.0.1:18080/a?x=1")
+        );
+        assert_eq!(
+            rewrite_for("http://[::ffff:127.0.0.1]:8080/a", 18080, Loopback::V4).as_deref(),
+            Some("http://127.0.0.1:18080/a")
+        );
+        assert_eq!(
+            rewrite_for("http://localhost:8080/a", 18080, Loopback::Any).as_deref(),
+            Some("http://localhost:18080/a")
+        );
+        assert_eq!(
+            loopback_of(Some("http://[::ffff:127.0.0.1]:8080/cb")),
+            Loopback::V4
+        );
+        assert_eq!(
+            loopback_of(Some("http://[::ffff:7f00:1]:8080/cb")),
+            Loopback::V4
+        );
     }
 }

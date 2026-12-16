@@ -583,12 +583,14 @@ fn client_registry_provider_carries_reuses_and_honors_disconnect_and_move() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Process-scoped loopback port outside the OS ephemeral range, probing both `127.0.0.1` and
-/// `[::1]` by connecting (never binding a throwaway listener that another test could race on).
+/// Process-scoped loopback port outside both Linux (`32768..=60999`) and macOS (`49152..=65535`)
+/// default ephemeral ranges (and disjoint from unit tests' `21_000..=28_999`), probing both
+/// `127.0.0.1` and `[::1]` by connecting (never binding a throwaway listener that another test
+/// could race on).
 fn private_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 31_000 + (std::process::id() % 40) as u16 * 200;
+    let base = 13_000 + (std::process::id() % 40) as u16 * 200;
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(n < 200, "no private port left");
@@ -1030,5 +1032,143 @@ fn temporary_callback_forward_targets_distinct_ipv4_and_ipv6_remote_listeners() 
     assert_eq!(reused_v6.link.as_deref(), Some(orig_link.as_str()));
 
     f.close(existing_v6.id).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn streams_only_daemon_rejects_exact_family_temporary_callbacks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thurm_proto::stream::{Loopback, StreamClose, StreamFrame, read_frame, write_frame};
+    use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+    if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+        return;
+    }
+
+    let d = dir("streams-only-dial-at");
+    let socket = d.join("d.sock");
+    let dial_begin_hits = Arc::new(AtomicUsize::new(0));
+    let dial_begin_srv = dial_begin_hits.clone();
+    let ln = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for conn in ln.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let dial_begin_srv = dial_begin_srv.clone();
+            std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn) {
+                    let is_stream = matches!(env.request, Request::StreamOpen { .. });
+                    let result = match env.request {
+                        Request::Hello { .. } => Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: thurm_proto::BUILD.into(),
+                            // Streams supported, but CAP_DIAL_AT intentionally absent!
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .filter(|&c| c != thurm_proto::CAP_DIAL_AT)
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                        Request::DialBegin { port } => {
+                            dial_begin_srv.fetch_add(1, Ordering::AcqRel);
+                            Ok(Response::Ticket {
+                                ticket: format!("legacy-{port}"),
+                                expires_ms: 60_000,
+                            })
+                        }
+                        Request::DialAt { .. } => Err("unknown request".into()),
+                        _ => Ok(Response::Ok),
+                    };
+                    if codec::write_message(&mut conn, &ServerMessage::Response { id: env.id, result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if is_stream {
+                        let _ = read_frame(&mut conn);
+                        let _ = write_frame(&mut conn, &StreamFrame::Data(b"ok".to_vec()));
+                        let _ = write_frame(&mut conn, &StreamFrame::End);
+                        let _ = write_frame(&mut conn, &StreamFrame::Close(StreamClose::Ok));
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let theirs = socket.clone();
+    let f = Forwards::new(d.join("forwards.json"), move |_| theirs.clone())
+        .with_temp_ttl(Duration::from_secs(60));
+
+    // Preflight accepts ordinary forwards and Loopback::Any temporary forwards,
+    // but refuses exact-family (V4/V6) temporary callbacks with an upgrade error.
+    f.check("devbox").unwrap();
+    f.check_for("devbox", Loopback::Any, true).unwrap();
+    f.check_for("devbox", Loopback::V6, false).unwrap();
+    f.check_for("devbox", Loopback::V4, false).unwrap();
+    let err_v6 = f.check_for("devbox", Loopback::V6, true).unwrap_err();
+    assert!(
+        err_v6.contains("upgrade") && err_v6.contains("[::1]"),
+        "expected upgrade error for V6, got: {err_v6}"
+    );
+    let err_v4 = f.check_for("devbox", Loopback::V4, true).unwrap_err();
+    assert!(
+        err_v4.contains("upgrade") && err_v4.contains("127.0.0.1"),
+        "expected upgrade error for V4, got: {err_v4}"
+    );
+
+    // Defense in depth in the worker (e.g., after reconnect to an older streams-only daemon):
+    // an exact-family temporary forward must NEVER fall back to DialBegin.
+    let p_v6 = private_port();
+    let (fw_v6, _) = f
+        .open_temporary_at("devbox", p_v6, Some(p_v6), Loopback::V6)
+        .unwrap();
+    {
+        let mut conn = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, p_v6)).unwrap();
+        assert!(
+            ended(&mut conn),
+            "exact-family temporary forward must not relay through streams-only daemon"
+        );
+    }
+    assert_eq!(
+        dial_begin_hits.load(Ordering::Acquire),
+        0,
+        "streams-only daemon must never receive DialBegin for exact-family temporary V6 callback"
+    );
+    f.close(fw_v6.id).unwrap();
+
+    // Legacy fallback remains intact for Loopback::Any temporary forwards and ordinary forwards.
+    let p_any = private_port();
+    let (fw_any, _) = f
+        .open_temporary_at("devbox", p_any, Some(p_any), Loopback::Any)
+        .unwrap();
+    {
+        let mut conn = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, p_any)).unwrap();
+        conn.write_all(b"hi").unwrap();
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let mut got = [0u8; 2];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ok");
+    }
+    f.close(fw_any.id).unwrap();
+
+    let p_ord = private_port();
+    let (fw_ord, _) = f
+        .open_for("devbox", p_ord, Some(p_ord), Some(&format!("http://[::1]:{p_ord}/")))
+        .unwrap();
+    {
+        let mut conn = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, p_ord)).unwrap();
+        conn.write_all(b"hi").unwrap();
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let mut got = [0u8; 2];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ok");
+    }
+    assert_eq!(dial_begin_hits.load(Ordering::Acquire), 2);
+    f.close(fw_ord.id).unwrap();
+
     let _ = std::fs::remove_dir_all(&d);
 }

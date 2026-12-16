@@ -314,8 +314,8 @@ final class Extensions {
         pendingCallbackOpens[host] = nil
         if host == localHost {
             forwardRequests.cancelAll()
-            BrowserManager.shared.cancelAllExtRequests()
         }
+        BrowserManager.shared.cancelExtRequests(for: host)
         if let s = shown, s.host == host {
             shown = nil
             s.dismiss()
@@ -766,7 +766,7 @@ final class Extensions {
                 if host == localHost {
                     forwardRequests.cancel(.init(host: localHost, connection: conn, id: id))
                 }
-                BrowserManager.shared.cancelExtRequest(key: .init(connection: conn, id: id))
+                BrowserManager.shared.cancelExtRequest(key: .init(host: host, connection: conn, id: id))
             }
         default:
             break

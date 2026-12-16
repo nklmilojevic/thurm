@@ -248,7 +248,7 @@ fn forward_list(f: &Forwards) -> Vec<Value> {
 fn forward_json(fw: &forward::Forward, url: Option<&str>) -> Value {
     let url = url
         .or(fw.link.as_deref())
-        .and_then(|u| forward::rewrite(u, fw.local))
+        .and_then(|u| forward::rewrite_for(u, fw.local, fw.at))
         .unwrap_or_else(|| match fw.at {
             thurm_proto::stream::Loopback::V6 => format!("http://[::1]:{}/", fw.local),
             thurm_proto::stream::Loopback::V4 => format!("http://127.0.0.1:{}/", fw.local),
@@ -2326,7 +2326,7 @@ fn call(c: Call) -> Result<Value, String> {
                 (Some(explicit), None) => explicit,
                 (None, u) => forward::loopback_of(u),
             };
-            f.check(&host)?;
+            f.check_for(&host, at, temporary)?;
             // With its link from the start: the change it reports lists the URL it opens at.
             let (fw, new) = if temporary {
                 f.open_temporary_at_since(&host, port, local, at, url.as_deref(), since)?
@@ -3989,6 +3989,51 @@ mod tests {
             forward_json(&fw, Some("http://127.0.0.1:8443/b"))["url"],
             "http://127.0.0.1:18443/b"
         );
+    }
+
+    #[test]
+    fn temporary_v6_forward_with_link_keeps_ipv6_in_open_and_get_json() {
+        if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return;
+        }
+        let dir = PathBuf::from(format!(
+            "/tmp/thurm-ffi-v6-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock = dir.join("unused.sock");
+        let f = Forwards::new(dir.join("forwards.json"), move |_| sock.clone());
+        // Pick an exact port outside ephemeral ranges.
+        let mut port = 17_000 + (std::process::id() % 40) as u16 * 50;
+        while std::net::TcpStream::connect_timeout(
+            &(std::net::Ipv6Addr::LOCALHOST, port).into(),
+            std::time::Duration::from_millis(50),
+        )
+        .is_ok()
+        {
+            port += 1;
+        }
+        let link = format!("https://me:pw@[::1]:{port}/oauth/cb?code=1#done");
+        let since = f.epoch("devbox");
+        let (fw, new) = f
+            .open_temporary_at_since(
+                "devbox",
+                port,
+                Some(port),
+                thurm_proto::stream::Loopback::V6,
+                Some(&link),
+                since,
+            )
+            .unwrap();
+        assert!(new);
+        let open_json = forward_json(&fw, Some(&link));
+        assert_eq!(open_json["url"], link);
+        let fetched = f.get(fw.id).expect("temporary V6 forward is open");
+        let get_json = forward_json(&fetched, None);
+        assert_eq!(get_json["url"], link);
+        assert_eq!(get_json["local_port"], port);
+        f.close(fw.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

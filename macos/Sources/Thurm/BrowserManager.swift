@@ -198,6 +198,14 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         }
     }
 
+    func cancelExtRequests(for host: HostId) {
+        let keys = inFlightCancels.keys.filter { $0.host == host }
+        let cancels = keys.compactMap { inFlightCancels.removeValue(forKey: $0) }
+        for cancel in cancels {
+            cancel()
+        }
+    }
+
     func cancelAllExtRequests() {
         let cancels = Array(inFlightCancels.values)
         inFlightCancels.removeAll()
@@ -239,9 +247,9 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         case "browser_eval":
             handleEval(params: params, sourceHost: sourceHost, reply: reply)
         case "browser_click":
-            handleClick(params: params, sourceHost: sourceHost, key: ForwardRequests.Key(connection: connection, id: reqID), reply: reply)
+            handleClick(params: params, sourceHost: sourceHost, key: ForwardRequests.Key(host: sourceHost, connection: connection, id: reqID), reply: reply)
         case "browser_wait":
-            handleWait(params: params, sourceHost: sourceHost, key: ForwardRequests.Key(connection: connection, id: reqID), reply: reply)
+            handleWait(params: params, sourceHost: sourceHost, key: ForwardRequests.Key(host: sourceHost, connection: connection, id: reqID), reply: reply)
         default:
             reply(nil, "unsupported browser request kind: \(kind)")
         }

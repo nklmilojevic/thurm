@@ -505,7 +505,7 @@ extension SessionManager {
         completion: (@MainActor @Sendable (Bool, String?) -> Void)? = nil
     ) {
         guard TerminalURLPolicy.isAllowedWebURL(url), (1...65535).contains(port) else {
-            completion?(false, "cannot open \"\(url.absoluteString)\"")
+            completion?(false, "cannot open the sign-in URL")
             return
         }
         if let isRequestLive, !isRequestLive() {
@@ -566,7 +566,7 @@ extension SessionManager {
                         let opened = TerminalURLRouter.shared.open(url, sourceHost: host)
                         guard opened else {
                             Extensions.shared.userAbandonedForward(host, result: v)
-                            let error = "macOS could not open \"\(url.absoluteString)\" in the browser"
+                            let error = "macOS could not open the sign-in page in the default browser"
                             completion?(false, error)
                             SessionManager.show(
                                 ForwardNotice.signInFailure(host: host, port: port, error, onPane: pane != nil),

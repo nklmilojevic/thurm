@@ -467,7 +467,9 @@ final class ForwardsTests: XCTestCase {
             SessionManager.presentForwardNotice = savedPresenter
         }
 
-        let oauthURL = try XCTUnwrap(URL(string: "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb"))
+        let sensitiveToken = "SECRET_OAUTH_STATE_PLACEHOLDER"
+        let sensitiveFragment = "SECRET_FRAGMENT_PLACEHOLDER"
+        let oauthURL = try XCTUnwrap(URL(string: "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb&state=\(sensitiveToken)#\(sensitiveFragment)"))
         router.openURL = { _ in false }
 
         // Case 1: Newly created forward -> closed when browser refuses to launch; explicit error & failure notice.
@@ -513,10 +515,14 @@ final class ForwardsTests: XCTestCase {
         )
         wait(for: [doneNew, closedNewExp], timeout: 5)
         XCTAssertEqual(newResult?.0, false)
-        XCTAssertNotNil(newResult?.1, "browser launch failure must return an explicit error")
+        XCTAssertEqual(newResult?.1, "macOS could not open the sign-in page in the default browser")
+        XCTAssertFalse(newResult?.1?.contains(sensitiveToken) ?? false)
+        XCTAssertFalse(newResult?.1?.contains(sensitiveFragment) ?? false)
         XCTAssertEqual(notices.count, 1)
         if case .alert(let text, _) = notices.first {
             XCTAssertTrue(text.contains("Could not forward devbox:54321 for sign-in"), text)
+            XCTAssertFalse(text.contains(sensitiveToken), "notice must not leak OAuth query values: \(text)")
+            XCTAssertFalse(text.contains(sensitiveFragment), "notice must not leak OAuth URL fragments: \(text)")
         } else {
             XCTFail("expected signInFailure notice, got \(String(describing: notices.first))")
         }
@@ -565,7 +571,13 @@ final class ForwardsTests: XCTestCase {
         DispatchQueue.global(qos: .utility).async { drain.fulfill() }
         wait(for: [drain], timeout: 2)
         XCTAssertEqual(reusedResult?.0, false)
-        XCTAssertNotNil(reusedResult?.1)
+        XCTAssertEqual(reusedResult?.1, "macOS could not open the sign-in page in the default browser")
+        XCTAssertFalse(reusedResult?.1?.contains(sensitiveToken) ?? false)
+        XCTAssertFalse(reusedResult?.1?.contains(sensitiveFragment) ?? false)
+        if case .alert(let text, _) = notices.first {
+            XCTAssertFalse(text.contains(sensitiveToken), "reused notice must not leak OAuth query values: \(text)")
+            XCTAssertFalse(text.contains(sensitiveFragment), "reused notice must not leak OAuth URL fragments: \(text)")
+        }
         let closedAfterReused = closedIDs.withLock { $0 }
         XCTAssertTrue(closedAfterReused.isEmpty, "reused forward must not be closed on browser launch failure: \(closedAfterReused)")
     }

@@ -1214,6 +1214,130 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
         XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
     }
+
+    func testUiCancelScopesBrowserWaitToOriginatingHost() throws {
+        let mgr = BrowserManager.shared
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onCloseSurface, mgr.onFocusSurface, mgr.resolvePaneHost)
+        let savedExt = (ext.uiHostReplies, ext.isAppActive, ext.remoteCall)
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onCloseSurface = savedHooks.1
+            mgr.onFocusSurface = savedHooks.2
+            mgr.resolvePaneHost = savedHooks.3
+            mgr.resetAllForTesting()
+            ext.uiHostReplies = savedExt.0
+            ext.isAppActive = savedExt.1
+            ext.remoteCall = savedExt.2
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+            ext.disconnected(host: "box-a")
+            ext.disconnected(host: "box-b")
+        }
+
+        mgr.resetAllForTesting()
+        mgr.onOpenSurface = { _, _ in true }
+        mgr.resolvePaneHost = { _ in "box-a" }
+        ext.isAppActive = { true }
+
+        // Ensure both hosts start at the same fresh connection generation.
+        ext.disconnected(host: "box-a")
+        ext.disconnected(host: "box-b")
+
+        var sentReplies: [(HostId, [String: Any])] = []
+        let waitReplied = expectation(description: "box-a browser_wait replies after box-b cancel")
+        ext.uiHostReplies = { host, payload in
+            sentReplies.append((host, payload))
+            if host == "box-a", jsonUInt64(payload["id"]) == 8 {
+                waitReplied.fulfill()
+            }
+        }
+        SessionManager.presentForwardNotice = { _, _, _ in }
+
+        // Open a browser surface owned by `box-a` and start a `browser_wait` with request id 8.
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(7),
+                "kind": "browser_open",
+                "params": ["id": "scope-test", "url": "https://example.com/"],
+            ]),
+        ], host: "box-a")
+        sentReplies.removeAll()
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "browser_wait",
+                "params": ["id": "scope-test", "selector": "#never-matches", "timeout_ms": 250],
+            ]),
+        ], host: "box-a")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["scope-test"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // Start a deferred OAuth callback `ui.request` (`open`) on `box-b` with the SAME
+        // numeric request id (8) and connection generation, then cancel it on `box-b`.
+        let openEntered = expectation(description: "box-b forward_open entered")
+        let releaseOpen = DispatchSemaphore(value: 0)
+        var openedURLs: [URL] = []
+        router.openURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "link":
+                return JSON.encode(["action": "forward_callback", "port": 54321])
+            case "forward_open":
+                openEntered.fulfill()
+                releaseOpen.wait()
+                return JSON.encode([
+                    "id": 91, "host": "box-b", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": true,
+                ])
+            case "forward_close":
+                return JSON.encode(["id": 91])
+            default:
+                return nil
+            }
+        }
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "open",
+                "target": "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb",
+                "pane": UInt64(1),
+            ]),
+        ], host: "box-b")
+        wait(for: [openEntered], timeout: 5)
+
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": UInt64(8)])], host: "box-b")
+        releaseOpen.signal()
+
+        // `box-b`'s cancellation must NOT cancel `box-a`'s pending `browser_wait` with id 8.
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1, "box-b ui.cancel must not cancel box-a's browser_wait")
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // `box-a`'s browser_wait remains live and delivers its ui.reply on completion/timeout.
+        wait(for: [waitReplied], timeout: 5)
+        XCTAssertTrue(openedURLs.isEmpty, "cancelled box-b OAuth open must not launch browser")
+        XCTAssertTrue(
+            sentReplies.contains(where: { $0.0 == "box-a" && jsonUInt64($0.1["id"]) == 8 }),
+            "expected box-a reply for id 8, got \(sentReplies)"
+        )
+        XCTAssertFalse(
+            sentReplies.contains(where: { $0.0 == "box-b" }),
+            "cancelled box-b OAuth request must not emit a reply: \(sentReplies)"
+        )
+    }
 }
 
 private final class PaneActionView: NSView {

@@ -73,7 +73,7 @@ pub enum LinkAction {
     ForwardCallback {
         port: u16,
         /// Loopback family matching the callback host (`Any` for `localhost` / `*.localhost`,
-        /// `V4` for `127.0.0.1`, `V6` for `[::1]`).
+        /// `V4` for `127.0.0.1` / `[::ffff:127.0.0.1]`, `V6` for `[::1]`).
         #[serde(default, skip_serializing_if = "Loopback::is_any")]
         at: Loopback,
     },
@@ -252,18 +252,64 @@ fn classify_callback_param(name: &str) -> Option<CallbackParamTier> {
     }
 }
 
-/// Whether `name` in an enclosing query is direct evidence of an OAuth authorization request,
-/// permitting generic redirect keys (`redirect`, `redirect_url`, `return_to`, `continue`, `next`)
-/// to be treated as terminal callback URLs instead of ordinary web redirects.
-fn is_oauth_signal_param(name: &str) -> bool {
-    name.eq_ignore_ascii_case("client_id")
-        || name.eq_ignore_ascii_case("response_type")
-        || name.eq_ignore_ascii_case("code_challenge")
-        || name.eq_ignore_ascii_case("code_challenge_method")
-        || name.eq_ignore_ascii_case("oauth_token")
-        || name.eq_ignore_ascii_case("redirect_uri")
-        || name.eq_ignore_ascii_case("callback")
-        || name.eq_ignore_ascii_case("callback_url")
+/// Tracks direct OAuth protocol signals seen in one enclosing query string. Generic redirect keys
+/// (`redirect`, `redirect_url`, `return_to`, `continue`, `next`) only accept terminal loopback
+/// URLs when the enclosing query carries unambiguous OAuth authorization evidence:
+/// - OAuth 2.0 / OIDC authorization request (`client_id` + OAuth `response_type`),
+/// - OAuth 2.0 PKCE request (`code_challenge` paired with `code_challenge_method` or `client_id`),
+/// - or OAuth 1.0a authorization request (`oauth_token`).
+#[derive(Default)]
+struct OAuthSignals {
+    has_client_id: bool,
+    has_oauth_response_type: bool,
+    has_code_challenge: bool,
+    has_code_challenge_method: bool,
+    has_oauth_token: bool,
+}
+
+fn is_oauth_response_type(value: &str) -> bool {
+    let mut saw_token = false;
+    for part in value.split([' ', '+']) {
+        if part.is_empty() {
+            continue;
+        }
+        if matches!(part, "code" | "token" | "id_token") {
+            saw_token = true;
+        } else {
+            return false;
+        }
+    }
+    saw_token
+}
+
+impl OAuthSignals {
+    fn observe(&mut self, name: &str, raw_val: &str) {
+        if name.eq_ignore_ascii_case("client_id") {
+            self.has_client_id = true;
+        } else if name.eq_ignore_ascii_case("response_type") {
+            if let Some(decoded) = percent_decode_strict(raw_val)
+                && is_oauth_response_type(&decoded)
+            {
+                self.has_oauth_response_type = true;
+            }
+        } else if name.eq_ignore_ascii_case("code_challenge") {
+            self.has_code_challenge = true;
+        } else if name.eq_ignore_ascii_case("code_challenge_method") {
+            if let Some(decoded) = percent_decode_strict(raw_val)
+                && (decoded.eq_ignore_ascii_case("S256") || decoded.eq_ignore_ascii_case("plain"))
+            {
+                self.has_code_challenge_method = true;
+            }
+        } else if name.eq_ignore_ascii_case("oauth_token") {
+            self.has_oauth_token = true;
+        }
+    }
+
+    fn is_strong(&self) -> bool {
+        (self.has_client_id && self.has_oauth_response_type)
+            || (self.has_code_challenge && (self.has_code_challenge_method || self.has_client_id))
+            || self.has_oauth_token
+    }
 }
 
 fn percent_decode_strict(s: &str) -> Option<String> {
@@ -339,20 +385,22 @@ fn is_valid_http_outer_host(authority: &str) -> Option<&str> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParsedCallback {
-    /// Supported loopback callback (`localhost`/`*.localhost`, `127.0.0.1`, or `[::1]`).
+    /// Supported loopback callback (`localhost`/`*.localhost`, `127.0.0.1`, `[::ffff:127.0.0.1]`,
+    /// or `[::1]`).
     Supported(CallbackEndpoint),
     /// Recognized loopback literal that local forwards cannot bind verbatim (other `127.0.0.0/8`
-    /// addresses or IPv4-mapped IPv6 loopback literals): rejected explicitly rather than opening a
-    /// broken forward or falling through to another parameter.
+    /// addresses or IPv4-mapped IPv6 literals outside `127.0.0.1`): rejected explicitly rather than
+    /// opening a broken forward or falling through to another parameter.
     UnsupportedLoopback,
     /// Not a loopback callback URL (e.g. external wrapper URL, non-http(s), missing port).
     NotLoopback,
 }
 
 /// Parses an OAuth loopback callback URL (`http://` or `https://` targeting `localhost`,
-/// `*.localhost`, `127.0.0.1`, or `[::1]` with an explicit port `1..=65535`). Rejects userinfo,
-/// unspecified addresses, port 0, non-http(s) schemes, and malformed/unsafe URLs; explicitly
-/// distinguishes recognized-but-unsupported loopback literals (`127.0.0.2`, `::ffff:127.0.0.1`, ...).
+/// `*.localhost`, `127.0.0.1`, `[::ffff:127.0.0.1]` mapped to IPv4, or `[::1]` with an explicit
+/// port `1..=65535`). Rejects userinfo, unspecified addresses, port 0, non-http(s) schemes, and
+/// malformed/unsafe URLs; explicitly distinguishes recognized-but-unsupported loopback literals
+/// (`127.0.0.2`, `[::ffff:127.0.0.2]`, ...).
 fn parse_loopback_callback_endpoint(url: &str) -> ParsedCallback {
     if url.is_empty()
         || url.len() > MAX_OAUTH_URL_BYTES
@@ -409,6 +457,12 @@ fn parse_loopback_callback_endpoint(url: &str) -> ParsedCallback {
             return ParsedCallback::Supported(CallbackEndpoint {
                 port,
                 at: Loopback::V6,
+            });
+        }
+        if v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::LOCALHOST) {
+            return ParsedCallback::Supported(CallbackEndpoint {
+                port,
+                at: Loopback::V4,
             });
         }
         if is_strict_loopback_ip(std::net::IpAddr::V6(v6)) {
@@ -492,7 +546,7 @@ fn collect_callback_endpoints(
     primary: &mut TierCandidates,
     secondary: &mut TierCandidates,
 ) -> bool {
-    let mut has_oauth_signal = false;
+    let mut signals = OAuthSignals::default();
     let mut params: Vec<(CallbackParamTier, String)> = Vec::new();
     for pair in query.split('&') {
         if *remaining_params == 0 {
@@ -515,9 +569,7 @@ fn collect_callback_endpoints(
         } else {
             raw_key
         };
-        if is_oauth_signal_param(key) {
-            has_oauth_signal = true;
-        }
+        signals.observe(key, raw_val);
         let Some(tier) = classify_callback_param(key) else {
             continue;
         };
@@ -526,6 +578,8 @@ fn collect_callback_endpoints(
         };
         params.push((tier, decoded_val));
     }
+
+    let has_oauth_signal = signals.is_strong();
 
     for (tier, decoded_val) in params {
         match parse_loopback_callback_endpoint(&decoded_val) {
@@ -1487,34 +1541,52 @@ wireguard = "home"
             oauth_callback_endpoint("https://example.com/auth?CALLBACK_URL=https%3A%2F%2Flocalhost%3A8443%2Fcb"),
             Some(ep(8443, Loopback::Any))
         );
-        // Generic redirect keys require an OAuth signal in the enclosing query.
+        // Generic redirect keys require strong OAuth evidence in the enclosing query
+        // (`client_id` + OAuth `response_type`, PKCE `code_challenge` + method/`client_id`,
+        // or OAuth 1.0a `oauth_token`).
         assert_eq!(
-            oauth_callback_endpoint("https://example.com/auth?client_id=cli&redirect=http%3A%2F%2Flocalhost%3A4001"),
+            oauth_callback_endpoint(
+                "https://example.com/auth?client_id=cli&response_type=code&redirect=http%3A%2F%2Flocalhost%3A4001"
+            ),
             Some(ep(4001, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_endpoint("https://example.com/auth?response_type=code&redirect_url=http%3A%2F%2Flocalhost%3A4002%2F"),
+            oauth_callback_endpoint(
+                "https://example.com/auth?client_id=cli&response_type=code%20id_token&redirect_url=http%3A%2F%2Flocalhost%3A4002%2F"
+            ),
             Some(ep(4002, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_endpoint("https://example.com/auth?code_challenge=abc&return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone"),
+            oauth_callback_endpoint(
+                "https://example.com/auth?code_challenge=abc&code_challenge_method=S256&return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone"
+            ),
             Some(ep(4003, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_endpoint("https://example.com/auth?client_id=cli&continue=http%3A%2F%2Flocalhost%3A4004%2F"),
+            oauth_callback_endpoint(
+                "https://example.com/auth?client_id=cli&code_challenge=abc&continue=http%3A%2F%2Flocalhost%3A4004%2F"
+            ),
             Some(ep(4004, Loopback::Any))
         );
         assert_eq!(
-            oauth_callback_endpoint("https://example.com/auth?next=http%3A%2F%2Flocalhost%3A4005%2F&client_id=cli"),
+            oauth_callback_endpoint(
+                "https://example.com/auth?next=http%3A%2F%2Flocalhost%3A4005%2F&oauth_token=req123"
+            ),
             Some(ep(4005, Loopback::Any))
         );
-        // Generic redirect keys WITHOUT an OAuth signal are ordinary web links, not OAuth callbacks.
+        // Generic redirect keys WITHOUT strong OAuth evidence are ordinary web links, not OAuth callbacks.
         for ordinary in [
             "https://example.com/go?redirect=http%3A%2F%2Flocalhost%3A4001",
             "https://example.com/go?redirect_url=http%3A%2F%2Flocalhost%3A4002%2F",
             "https://example.com/login?return_to=http%3A%2F%2Flocalhost%3A4003%2Fdone",
             "https://example.com/login?continue=http%3A%2F%2Flocalhost%3A4004%2F",
             "https://example.com/login?next=http%3A%2F%2Flocalhost%3A4005%2F",
+            "https://example.com/login?client_id=web&next=http%3A%2F%2Flocalhost%3A4006%2F",
+            "https://example.com/login?response_type=code&next=http%3A%2F%2Flocalhost%3A4007%2F",
+            "https://example.com/api?client_id=web&response_type=json&redirect=http%3A%2F%2Flocalhost%3A4008%2F",
+            "https://example.com/api?code_challenge=abc&return_to=http%3A%2F%2Flocalhost%3A4009%2F",
+            "https://example.com/api?callback=jsonpFn&next=http%3A%2F%2Flocalhost%3A4010%2F",
+            "https://example.com/login?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&next=http%3A%2F%2Flocalhost%3A4011%2F",
         ] {
             assert_eq!(oauth_callback_endpoint(ordinary), None, "ordinary={ordinary}");
         }
@@ -1570,6 +1642,8 @@ wireguard = "home"
             ("http://app.localhost:3000/cb", 3000, Loopback::Any),
             ("https://a.b.LOCALHOST.:8443/cb", 8443, Loopback::Any),
             ("http://127.0.0.1:54321/cb", 54321, Loopback::V4),
+            ("http://[::ffff:127.0.0.1]:4002/cb", 4002, Loopback::V4),
+            ("http://[::ffff:7f00:1]:4004/cb", 4004, Loopback::V4),
             ("http://[::1]:4000/cb", 4000, Loopback::V6),
             ("https://[0:0:0:0:0:0:0:1]:4001/cb", 4001, Loopback::V6),
         ] {
@@ -1590,17 +1664,17 @@ wireguard = "home"
             );
         }
 
-        // Recognized-but-unsupported loopback literals (non-127.0.0.1 in 127/8, IPv4-mapped IPv6)
-        // are rejected explicitly rather than opening a broken forward or falling through.
+        // Recognized-but-unsupported loopback literals (non-127.0.0.1 in 127/8, or IPv4-mapped IPv6
+        // outside 127.0.0.1) are rejected explicitly rather than opening a broken forward or
+        // falling through.
         for unsupported_cb in [
             "http://127.0.0.2:8080/cb",
             "http://127.255.255.254:9090/cb",
-            "http://[::ffff:127.0.0.1]:4002/cb",
             "http://[::ffff:127.12.34.56]:4003/cb",
-            "http://[::ffff:7f00:1]:4004/cb",
+            "http://[::ffff:7f00:2]:4005/cb",
         ] {
             let outer = format!(
-                "https://auth.example.com/authorize?client_id=cli&redirect_uri={unsupported_cb}&next=http://localhost:3000/app"
+                "https://auth.example.com/authorize?client_id=cli&response_type=code&redirect_uri={unsupported_cb}&next=http://localhost:3000/app"
             );
             assert_eq!(
                 oauth_callback_endpoint(&outer),
@@ -1731,10 +1805,10 @@ wireguard = "home"
             ),
             None
         );
-        // Conflicting secondary params (with OAuth signal, no primary) are also refused.
+        // Conflicting secondary params (with strong OAuth signal, no primary) are also refused.
         assert_eq!(
             oauth_callback_port(
-                "https://auth.example.com/authorize?client_id=cli&continue=http://localhost:8080/a&next=http://localhost:9090/b"
+                "https://auth.example.com/authorize?client_id=cli&response_type=code&continue=http://localhost:8080/a&next=http://localhost:9090/b"
             ),
             None
         );
@@ -1810,12 +1884,20 @@ wireguard = "home"
             .unwrap(),
             serde_json::json!({ "action": "forward_callback", "port": 54321, "at": "V6" })
         );
-        // Ordinary remote link with `next=http://localhost:...` and no OAuth signal remains Open.
+        // Ordinary remote links with `next=http://localhost:...` and no strong OAuth evidence remain Open.
         assert_eq!(
             link(
                 &c,
                 Some("devbox"),
                 "https://docs.example.com/login?next=http%3A%2F%2Flocalhost%3A3000%2Fhome"
+            ),
+            LinkAction::Open
+        );
+        assert_eq!(
+            link(
+                &c,
+                Some("devbox"),
+                "https://app.example.com/login?client_id=web&next=http%3A%2F%2Flocalhost%3A3000%2Fhome"
             ),
             LinkAction::Open
         );
