@@ -2,11 +2,11 @@
   "nodes": {
     "crane": {
       "locked": {
-        "lastModified": 1797378667,
-        "narHash": "sha256-gsIF0VVIphiilGYkZGaG6r68wHTTf7CWZTg51lhYyQ0=",
+        "lastModified": 1797382045,
+        "narHash": "sha256-wR9Z41kgrnEBJ1cm2WZMIyCJ4Sso3nv/K/Lu5TP68kc=",
         "owner": "ipetkov",
         "repo": "crane",
-        "rev": "a6b5ffaf9bc8181ebe0676aef9117e68584bc0a8",
+        "rev": "2acc8197d07c4153192355d9bf89ced8f8c08bba",
         "type": "github"
       },
       "original": {
