@@ -3972,6 +3972,7 @@ mod tests {
             at: Default::default(),
             local: 18443,
             local_at: Default::default(),
+            local_v6_unavailable: false,
             link: None,
         };
         assert_eq!(forward_json(&fw, None)["url"], "http://localhost:18443/");
@@ -3995,6 +3996,7 @@ mod tests {
             at: thurm_proto::stream::Loopback::V6,
             local: 18443,
             local_at: thurm_proto::stream::Loopback::V4,
+            local_v6_unavailable: true,
             link: None,
         };
         assert_eq!(forward_json(&fw, None)["url"], "http://127.0.0.1:18443/");
@@ -4006,6 +4008,10 @@ mod tests {
         assert_eq!(
             forward_json(&fw, Some("http://[::1]:8443/other"))["url"],
             "http://127.0.0.1:18443/other"
+        );
+        assert_eq!(
+            forward_json(&fw, Some("https://localhost:8443/secure"))["url"],
+            "https://localhost:18443/secure"
         );
     }
 
