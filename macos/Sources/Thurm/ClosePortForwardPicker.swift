@@ -139,6 +139,16 @@ enum ClosePortForwardPicker {
     static let emptyDetail = "Use Forward Port… or Cmd-click a localhost link in a remote pane"
     static let emptySearchStatus = "No matching port forwards"
 
+    private static let bulkCloseAliases: Set<String> = [
+        "all",
+        "close all",
+        "stop all",
+        "close all forwards",
+        "close all port forwards",
+        "stop all forwards",
+        "stop all port forwards",
+    ]
+
     enum RowAction: Equatable, Sendable {
         case closeOne(ForwardInfo)
         case closeAll([ForwardInfo])
@@ -248,9 +258,10 @@ enum ClosePortForwardPicker {
                 detail = "across \(hosts.count) hosts · \(hosts.joined(separator: ", "))"
             }
             let title = "Close All Port Forwards (\(sorted.count))"
-            // Keep individual host names out of searchText so filtering for one host never
-            // surfaces a bulk action that would close forwards on other hosts.
-            let searchText = "\(title) close all stop all"
+            // `filterRows` only matches `.closeAll` against explicit bulk aliases for nonempty
+            // queries so numeric counts, host names, or partial queries never accidentally surface
+            // and auto-select the bulk close action.
+            let searchText = "close all stop all"
             out.append(Row(
                 title: title,
                 detail: detail,
@@ -262,14 +273,21 @@ enum ClosePortForwardPicker {
     }
 
     /// Token-aware fuzzy filter: every whitespace-separated query token must match (substring
-    /// hits rank ahead of subsequence hits, ties preserve deterministic row order).
+    /// hits rank ahead of subsequence hits, ties preserve deterministic row order). For nonempty
+    /// queries, `.closeAll` only matches an explicit bulk alias so typing a port digit or partial
+    /// host name never selects Close All by accident.
     static func filterRows(_ rows: [Row], query: String) -> [Row] {
         let tokens = query
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
         guard !tokens.isEmpty else { return rows }
+        let normalizedQuery = tokens.joined(separator: " ").lowercased()
 
         let scored: [(Int, Int, Row)] = rows.enumerated().compactMap { entry in
+            if case .closeAll = entry.element.action {
+                guard bulkCloseAliases.contains(normalizedQuery) else { return nil }
+                return (0, entry.offset, entry.element)
+            }
             var total = 0
             for token in tokens {
                 guard let score = fuzzyScore(entry.element.searchText, token) else { return nil }
@@ -310,10 +328,92 @@ enum ClosePortForwardPicker {
             }
         }
     }
+
+    @MainActor
+    static func show(
+        rows allRows: [Row],
+        in palette: CommandPalette = .shared,
+        over hostWindow: NSWindow?,
+        onSelect: @escaping @MainActor (RowAction) -> Void
+    ) {
+        let initialItems = paletteItems(from: allRows, onSelect: onSelect)
+        palette.show(
+            items: initialItems,
+            over: hostWindow,
+            placeholder: placeholder,
+            footer: footerHint,
+            onQuery: { query in
+                let matched = filterRows(allRows, query: query)
+                let items = paletteItems(from: matched, onSelect: onSelect)
+                palette.updateSearch(
+                    items: items,
+                    hint: items.isEmpty ? emptySearchStatus : footerHint,
+                    emptyStatus: emptySearchStatus
+                )
+            }
+        )
+    }
+
+    @MainActor
+    static func feedback(
+        for report: PortForwardCloseReport,
+        source: TerminalView?,
+        focusedView: TerminalView?,
+        preferredWindow: NSWindow?,
+        fallbackWindows: [NSWindow]? = nil,
+        canHostSheet: (NSWindow) -> Bool = {
+            !($0 is NSPanel) && FilePanelService.WindowSheetEligibility(window: $0).canHostSheet
+        }
+    ) -> PortForwardCloseFeedback {
+        let targetView = [source, focusedView]
+            .compactMap { $0 }
+            .first { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
+        if let targetView {
+            return .toast(targetView, message: report.toastMessage, duration: report.toastDuration)
+        }
+        let defaults = fallbackWindows ?? [NSApp?.keyWindow, NSApp?.mainWindow].compactMap { $0 }
+        let candidates = [preferredWindow].compactMap { $0 } + defaults
+        if let sheetWindow = candidates.first(where: canHostSheet) {
+            return .sheet(sheetWindow, message: report.toastMessage, isError: report.isError)
+        }
+        return .modalAlert(message: report.toastMessage, isError: report.isError)
+    }
+
+    @MainActor
+    static func makeCloseFeedbackAlert(message: String, isError: Bool) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.alertStyle = isError ? .warning : .informational
+        alert.addButton(withTitle: "OK")
+        return alert
+    }
+
+    @MainActor
+    static func deliverFeedback(_ feedback: PortForwardCloseFeedback) {
+        switch feedback {
+        case .toast(let view, let message, let duration):
+            view.showToast(message, duration: duration)
+        case .sheet(let window, let message, let isError):
+            let alert = makeCloseFeedbackAlert(message: message, isError: isError)
+            alert.beginSheetModal(for: window)
+        case .modalAlert(let message, let isError):
+            let alert = makeCloseFeedbackAlert(message: message, isError: isError)
+            alert.runModal()
+        }
+    }
+}
+
+/// How the user hears the result of closing one or more port forwards: a pane toast when a
+/// visible terminal target exists, otherwise a sheet on an eligible app window or an app alert.
+enum PortForwardCloseFeedback: Equatable {
+    case toast(TerminalView, message: String, duration: TimeInterval)
+    case sheet(NSWindow, message: String, isError: Bool)
+    case modalAlert(message: String, isError: Bool)
 }
 
 /// Coordinates single and batch port-forward closes off the main thread, coalescing concurrent
-/// closes for the same forward id and bounding parallel FFI worker load.
+/// closes for the same forward id (whether running or queued) and bounding total parallel FFI
+/// worker load across all overlapping requests.
 @MainActor
 final class PortForwardCloseCoordinator {
     typealias CloseHandler = @Sendable (UInt64) async -> ForwardCloseOutcome
@@ -325,7 +425,14 @@ final class PortForwardCloseCoordinator {
 
     private let closeHandler: CloseHandler
     private let maxConcurrency: Int
+    /// All queued and running close jobs keyed by forward id so overlapping calls share them.
     private var inFlight: [UInt64: Task<ForwardCloseOutcome, Never>] = [:]
+    private var activeWorkers = 0
+    private var pendingStarts: [CheckedContinuation<Void, Never>] = []
+
+    /// Test hook invoked on MainActor whenever a `close` call registers or joins an id.
+    /// Parameters: `(forwardID, joinedExisting)`.
+    var onRegisterForTesting: ((UInt64, Bool) -> Void)?
 
     init(closeHandler: @escaping CloseHandler, maxConcurrency: Int = 4) {
         self.closeHandler = closeHandler
@@ -351,31 +458,21 @@ final class PortForwardCloseCoordinator {
             return PortForwardCloseReport(requested: [], closed: [], alreadyClosed: [], failed: [])
         }
 
-        var outcomesByID: [UInt64: ForwardCloseOutcome] = [:]
-        var nextIndex = 0
+        let tasks: [(UInt64, Task<ForwardCloseOutcome, Never>)] = unique.map { forward in
+            (forward.id, taskForClosing(forward.id))
+        }
 
+        var outcomesByID: [UInt64: ForwardCloseOutcome] = [:]
         await withTaskGroup(of: (UInt64, ForwardCloseOutcome).self) { group in
-            @MainActor
-            func enqueueNext() {
-                guard nextIndex < unique.count else { return }
-                let forward = unique[nextIndex]
-                nextIndex += 1
-                let task = self.taskForClosing(forward.id)
-                let id = forward.id
+            for (id, task) in tasks {
                 group.addTask {
                     let outcome = await task.value
                     return (id, outcome)
                 }
             }
 
-            let initial = min(maxConcurrency, unique.count)
-            for _ in 0..<initial {
-                enqueueNext()
-            }
-
             for await (id, outcome) in group {
                 outcomesByID[id] = outcome
-                enqueueNext()
             }
         }
 
@@ -403,16 +500,45 @@ final class PortForwardCloseCoordinator {
 
     private func taskForClosing(_ id: UInt64) -> Task<ForwardCloseOutcome, Never> {
         if let existing = inFlight[id] {
+            onRegisterForTesting?(id, true)
             return existing
         }
         let handler = closeHandler
-        let task = Task<ForwardCloseOutcome, Never> { [weak self] in
+        let hasImmediateSlot = activeWorkers < maxConcurrency
+        if hasImmediateSlot {
+            activeWorkers += 1
+        }
+        let task = Task<ForwardCloseOutcome, Never> {
+            if !hasImmediateSlot {
+                await self.waitForWorkerSlot()
+            }
             let outcome = await handler(id)
-            self?.inFlight.removeValue(forKey: id)
+            self.finishWorker(for: id)
             return outcome
         }
         inFlight[id] = task
+        onRegisterForTesting?(id, false)
         return task
+    }
+
+    private func waitForWorkerSlot() async {
+        if activeWorkers < maxConcurrency {
+            activeWorkers += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            pendingStarts.append(continuation)
+        }
+    }
+
+    private func finishWorker(for id: UInt64) {
+        inFlight.removeValue(forKey: id)
+        if !pendingStarts.isEmpty {
+            let next = pendingStarts.removeFirst()
+            next.resume()
+        } else {
+            activeWorkers -= 1
+        }
     }
 }
 
@@ -447,51 +573,49 @@ extension SessionManager {
                 )
             }
         case .rows(let allRows):
-            let handleSelection: @MainActor (ClosePortForwardPicker.RowAction) -> Void = { [weak self, weak source] action in
+            let handleSelection: @MainActor (ClosePortForwardPicker.RowAction) -> Void = { [weak self, weak source, weak hostWindow] action in
                 guard let self else { return }
                 switch action {
                 case .closeOne(let forward):
-                    self.closePortForwards([forward], from: source)
+                    self.closePortForwards([forward], from: source, preferredWindow: hostWindow)
                 case .closeAll(let forwards):
-                    self.closePortForwards(forwards, from: source)
+                    self.closePortForwards(forwards, from: source, preferredWindow: hostWindow)
                 case .empty:
                     break
                 }
             }
 
-            let initialItems = ClosePortForwardPicker.paletteItems(from: allRows, onSelect: handleSelection)
-            CommandPalette.shared.show(
-                items: initialItems,
+            ClosePortForwardPicker.show(
+                rows: allRows,
+                in: CommandPalette.shared,
                 over: hostWindow,
-                placeholder: ClosePortForwardPicker.placeholder,
-                footer: ClosePortForwardPicker.footerHint,
-                onQuery: { query in
-                    let matched = ClosePortForwardPicker.filterRows(allRows, query: query)
-                    let items = ClosePortForwardPicker.paletteItems(from: matched, onSelect: handleSelection)
-                    CommandPalette.shared.updateSearch(
-                        items: items,
-                        hint: ClosePortForwardPicker.footerHint,
-                        emptyStatus: ClosePortForwardPicker.emptySearchStatus
-                    )
-                }
+                onSelect: handleSelection
             )
         }
     }
 
+    @discardableResult
     func closePortForwards(
         _ forwards: [ForwardInfo],
         from source: TerminalView?,
-        coordinator: PortForwardCloseCoordinator = .shared
-    ) {
-        Task { @MainActor [weak self, weak source] in
+        preferredWindow: NSWindow? = nil,
+        coordinator: PortForwardCloseCoordinator = .shared,
+        deliver: @escaping @MainActor (PortForwardCloseFeedback) -> Void = ClosePortForwardPicker.deliverFeedback
+    ) -> Task<PortForwardCloseReport, Never> {
+        let capturedWindow = preferredWindow ?? currentController?.window
+        return Task { @MainActor [weak self, weak source, weak capturedWindow] in
             let report = await coordinator.close(forwards)
-            let message = report.toastMessage
             if report.isError {
-                tlog("port forward close: \(message)")
+                tlog("port forward close: \(report.toastMessage)")
             }
-            let targetView = source.flatMap { $0.window == nil ? nil : $0 }
-                ?? self?.currentController?.content.focusedView
-            targetView?.showToast(message, duration: report.toastDuration)
+            let feedback = ClosePortForwardPicker.feedback(
+                for: report,
+                source: source,
+                focusedView: self?.currentController?.content.focusedView,
+                preferredWindow: self?.currentController?.window ?? capturedWindow
+            )
+            deliver(feedback)
+            return report
         }
     }
 }
