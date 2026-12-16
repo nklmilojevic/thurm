@@ -19343,4 +19343,220 @@ mod ai_and_replay_tests {
         daemon.close_pane(8);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pending_uid_promotion_skips_broadcast_while_policy_pending() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = test_dir("pending-uid-policy-pending");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = persist::Store::new(state_dir.clone());
+        let snap = persist::SessionSnapshot {
+            version: 1,
+            saved_at: persist::now_secs(),
+            next_pane_id: 8,
+            panes: vec![persist::PaneSnapshot {
+                id: 7,
+                uid: None,
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                title: "cat".into(),
+                command: Some(vec!["cat".into()]),
+                direct_launcher: false,
+                launcher_agent: None,
+                agent: None,
+                agent_session: None,
+                agent_resume: None,
+                program_resume: None,
+                sealed_scrollback: None,
+                size: PaneSize::default().into(),
+            }],
+            layout: None,
+        };
+        store.save(&snap).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("d.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon.restore_session();
+
+        let (client, rx) = daemon.add_client();
+        daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-ui".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let pane = daemon.pane(7).expect("pane 7 restored");
+        {
+            let mut st = pane.state.lock();
+            assert_eq!(st.uid, None);
+            assert!(st.pending_uid.is_some());
+            let pgrp = st.pty.foreground_pgrp();
+            st.agent.apply_hook(
+                pgrp,
+                "claude",
+                "Claude",
+                "permission-prompt",
+                None,
+                Some("Run command".into()),
+            );
+            let prompt_id = st
+                .agent
+                .hook_permission_id()
+                .expect("permission hook should assign prompt id");
+            st.agent.set_policy_pending(prompt_id, true);
+            st.info.agent = st.agent.state().cloned();
+            assert!(st.agent.is_policy_pending());
+        }
+
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        daemon.save_session_now().unwrap();
+
+        let promoted = pane
+            .state
+            .lock()
+            .uid
+            .clone()
+            .expect("UID must still be promoted in memory after successful save");
+        assert!(thurm_proto::is_valid_pane_uid(&promoted));
+        let saved = store.load().unwrap();
+        assert_eq!(saved.panes[0].uid.as_deref(), Some(promoted.as_str()));
+
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    msg,
+                    ServerMessage::Event(Event::PaneIdentity(_) | Event::PaneInfo(_))
+                ),
+                "UID promotion must not broadcast an unevaluated policy-pending prompt, got {msg:?}"
+            );
+        }
+
+        daemon.close_pane(7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_uid_promotion_never_broadcasts_after_pane_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = test_dir("pending-uid-close-order");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = persist::Store::new(state_dir.clone());
+        let snap = persist::SessionSnapshot {
+            version: 1,
+            saved_at: persist::now_secs(),
+            next_pane_id: 8,
+            panes: vec![persist::PaneSnapshot {
+                id: 7,
+                uid: None,
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                title: "cat".into(),
+                command: Some(vec!["cat".into()]),
+                direct_launcher: false,
+                launcher_agent: None,
+                agent: None,
+                agent_session: None,
+                agent_resume: None,
+                program_resume: None,
+                sealed_scrollback: None,
+                size: PaneSize::default().into(),
+            }],
+            layout: None,
+        };
+        store.save(&snap).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("d.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon.restore_session();
+
+        let (client, rx) = daemon.add_client();
+        daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-ui".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let pane = daemon.pane(7).expect("pane 7 restored");
+        let candidate = pane
+            .state
+            .lock()
+            .pending_uid
+            .clone()
+            .expect("pending UID should exist after failed pre-launch save");
+
+        // Race promotion against close_pane while holding a barrier so both contend on pane.state.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let d_close = Arc::clone(&daemon);
+        let b_close = Arc::clone(&barrier);
+        let closer = std::thread::spawn(move || {
+            b_close.wait();
+            d_close.close_pane(7);
+        });
+        barrier.wait();
+        daemon.promote_pending_uids(vec![(7, Arc::clone(&pane), candidate.clone())]);
+        closer.join().unwrap();
+
+        // Calling promotion again after PaneClosed must also be a no-op.
+        daemon.promote_pending_uids(vec![(7, Arc::clone(&pane), candidate)]);
+
+        let mut saw_closed = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerMessage::Event(Event::PaneClosed { pane: 7 }) => {
+                    saw_closed = true;
+                }
+                ServerMessage::Event(Event::PaneIdentity(ref pi)) if pi.info.id == 7 => {
+                    assert!(
+                        !saw_closed,
+                        "PaneIdentity from UID promotion must never arrive after PaneClosed"
+                    );
+                }
+                ServerMessage::Event(Event::PaneInfo(ref info)) if info.id == 7 => {
+                    assert!(
+                        !saw_closed,
+                        "PaneInfo from UID promotion must never arrive after PaneClosed"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_closed, "expected PaneClosed for pane 7");
+
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -347,23 +347,7 @@ impl Daemon {
             }
         });
         if res.is_ok() {
-            for (id, pane, candidate) in pending_uid_promotions {
-                if !self.pane(id).is_some_and(|cur| Arc::ptr_eq(&cur, &pane)) {
-                    continue;
-                }
-                let promoted_out = {
-                    let mut st = pane.state.lock();
-                    if st.uid.is_none() && st.pending_uid.as_deref() == Some(candidate.as_str()) {
-                        st.uid = st.pending_uid.take();
-                        Some(Outgoing::pane_info(&mut st))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(out) = promoted_out {
-                    self.broadcast_outgoing(out, true);
-                }
-            }
+            self.promote_pending_uids(pending_uid_promotions);
             if let Some(ref pstore) = persistent_store {
                 for file_name in superseded_files {
                     pstore.remove_persistent(&file_name);
@@ -371,6 +355,30 @@ impl Daemon {
             }
         }
         res
+    }
+
+    /// Promotes pending migrated UIDs after `Store::save` succeeds. Holds each pane's state lock
+    /// through the broadcast so promotion can never overtake `PaneClosed` or a concurrent hook
+    /// update, and skips broadcasting while an agent permission hook is awaiting policy evaluation.
+    pub(super) fn promote_pending_uids(&self, promotions: Vec<(PaneId, Arc<Pane>, String)>) {
+        for (id, pane, candidate) in promotions {
+            if !self.pane(id).is_some_and(|cur| Arc::ptr_eq(&cur, &pane)) {
+                continue;
+            }
+            let mut st = pane.state.lock();
+            if st.is_hidden() {
+                continue;
+            }
+            if st.uid.is_none() && st.pending_uid.as_deref() == Some(candidate.as_str()) {
+                st.uid = st.pending_uid.take();
+                if !st.agent.is_policy_pending() {
+                    // Under the pane's lock, as everywhere: a state taken before a hook or
+                    // `PaneClosed` must not reach clients after it.
+                    let out = Outgoing::pane_info(&mut st);
+                    self.broadcast_outgoing(out, true);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
