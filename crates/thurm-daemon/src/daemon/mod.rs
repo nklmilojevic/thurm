@@ -2502,6 +2502,12 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
             | Event::PaneExited { pane, .. }
             | Event::PaneClosed { pane },
         ) => Some(*pane),
+        ServerMessage::Event(
+            Event::PaneInfo(info)
+            | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
+            | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }),
+        ) => Some(info.id),
         _ => None,
     }
 }

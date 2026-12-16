@@ -19559,4 +19559,59 @@ mod ai_and_replay_tests {
         let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn queued_background_pane_identity_dequeues_before_pane_closed_after_focus_change() {
+        let dir = test_dir("pane-identity-bulk-close-order");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+        daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-ui".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // Mark pane 1 focused so pane 7 is a background pane (classified to Lane::Bulk).
+        client.set_focus(1, true);
+        let info = PaneInfo {
+            id: 7,
+            title: "bg".into(),
+            alive: true,
+            ..Default::default()
+        };
+        let uid = "0123456789abcdef0123456789abcdef".to_string();
+        client.send(ServerMessage::Event(Event::PaneIdentity(
+            thurm_proto::PaneIdentity::from_info(info, None, uid),
+        )));
+
+        // Switch focus to pane 7 right before closing so PaneClosed classifies to Lane::Normal;
+        // bulk_pane_counts must keep PaneClosed behind the queued PaneIdentity.
+        client.set_focus(7, true);
+        client.send(ServerMessage::Event(Event::PaneClosed { pane: 7 }));
+
+        let first = rx.try_recv().expect("expected first queued event");
+        let second = rx.try_recv().expect("expected second queued event");
+        assert!(
+            matches!(first, ServerMessage::Event(Event::PaneIdentity(ref pi)) if pi.info.id == 7),
+            "queued background PaneIdentity must dequeue ahead of PaneClosed, got {first:?}"
+        );
+        assert!(
+            matches!(second, ServerMessage::Event(Event::PaneClosed { pane: 7 })),
+            "PaneClosed must dequeue after queued PaneIdentity, got {second:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
