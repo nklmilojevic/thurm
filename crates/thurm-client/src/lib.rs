@@ -2167,15 +2167,65 @@ impl Client {
         size: u64,
         batch: Option<thurm_proto::UploadBatch>,
     ) -> Result<stream::Ticket, ClientError> {
+        self.upload_begin_with(
+            pane,
+            name,
+            size,
+            batch,
+            thurm_proto::UploadDestination::Drops,
+            thurm_proto::UploadEntryKind::File,
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Client::upload_begin`], specifying CWD destination, entry kind, permission mode,
+    /// and top-level root index for direct-to-CWD file and folder uploads
+    /// ([`thurm_proto::CAP_TRANSFER_CWD`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_begin_with(
+        &self,
+        pane: thurm_proto::PaneId,
+        name: &str,
+        size: u64,
+        batch: Option<thurm_proto::UploadBatch>,
+        destination: thurm_proto::UploadDestination,
+        entry_kind: thurm_proto::UploadEntryKind,
+        mode: Option<u32>,
+        root_index: Option<u32>,
+    ) -> Result<stream::Ticket, ClientError> {
         if !self.has_capability(thurm_proto::CAP_TRANSFER) {
             return Err(ClientError::Daemon(NO_TRANSFER.into()));
         }
-        match self.request(Request::UploadBegin {
-            pane,
-            name: name.to_owned(),
-            size,
-            batch,
-        })? {
+        let needs_cwd_cap = destination != thurm_proto::UploadDestination::Drops
+            || entry_kind != thurm_proto::UploadEntryKind::File
+            || mode.is_some()
+            || root_index.is_some();
+        if needs_cwd_cap && !self.has_capability(thurm_proto::CAP_TRANSFER_CWD) {
+            return Err(ClientError::Daemon(
+                "this host's thurmd needs an update to upload directly to the working directory or send folders".into(),
+            ));
+        }
+        let req = if needs_cwd_cap {
+            Request::UploadBeginCwd {
+                pane,
+                name: name.to_owned(),
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            }
+        } else {
+            Request::UploadBegin {
+                pane,
+                name: name.to_owned(),
+                size,
+                batch,
+            }
+        };
+        match self.request(req)? {
             Response::Ticket { ticket, expires_ms } => Ok(stream::Ticket { ticket, expires_ms }),
             _ => Err(ClientError::Daemon(UNREADABLE_ANSWER.into())),
         }

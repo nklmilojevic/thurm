@@ -2228,3 +2228,525 @@ fn smart_keep_free_does_not_evict_when_deficit_exceeds_kept_reclaimable() {
     assert!(b1.join("k1.txt").exists(), "undeletable batch must remain");
     assert!(b2.join("k2.txt").exists(), "deletable batch must not be evicted in vain");
 }
+
+#[test]
+fn cwd_upload_places_files_directly_without_overwriting_existing_entries() {
+    use thurm_proto::{CAP_TRANSFER_CWD, UploadDestination};
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-files");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    assert!(c.has_capability(CAP_TRANSFER_CWD));
+
+    let cwd = work_dir(&env);
+    std::fs::write(cwd.join("notes.txt"), b"original-notes").unwrap();
+    std::fs::create_dir_all(cwd.join("conflict")).unwrap();
+    std::fs::write(cwd.join("conflict/keep.txt"), b"original-dir-file").unwrap();
+    std::os::unix::fs::symlink(cwd.join("notes.txt"), cwd.join("sym.txt")).unwrap();
+
+    let src = env.dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let f1 = src.join("notes.txt");
+    let f2 = src.join("conflict");
+    let f3 = src.join("sym.txt");
+    let f4 = src.join("two words.txt");
+    std::fs::write(&f1, b"uploaded-notes").unwrap();
+    std::fs::set_permissions(&f1, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&f2, b"uploaded-conflict-file").unwrap();
+    std::fs::write(&f3, b"uploaded-sym-file").unwrap();
+    std::fs::write(&f4, b"spaces").unwrap();
+
+    let pane = cat_pane(&c, &cwd);
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let opts = UploadOptions {
+        destination: UploadDestination::PaneCwd,
+        allow_folders: true,
+    };
+    transfer::upload_with_options(
+        host,
+        pane,
+        &[
+            Upload::Path(f1),
+            Upload::Path(f2),
+            Upload::Path(f3),
+            Upload::Path(f4),
+        ],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    // Existing entries must be completely untouched.
+    assert_eq!(std::fs::read(cwd.join("notes.txt")).unwrap(), b"original-notes");
+    assert_eq!(
+        std::fs::read(cwd.join("conflict/keep.txt")).unwrap(),
+        b"original-dir-file"
+    );
+    assert!(
+        std::fs::symlink_metadata(cwd.join("sym.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Uploaded files land under collision-free names directly in CWD, not in <state>/drops.
+    assert!(batches(&env, pane).is_empty());
+    assert_eq!(
+        std::fs::read(cwd.join("notes (2).txt")).unwrap(),
+        b"uploaded-notes"
+    );
+    assert_eq!(mode(&cwd.join("notes (2).txt")), 0o755);
+    assert_eq!(
+        std::fs::read(cwd.join("conflict (2)")).unwrap(),
+        b"uploaded-conflict-file"
+    );
+    assert_eq!(
+        std::fs::read(cwd.join("sym (2).txt")).unwrap(),
+        b"uploaded-sym-file"
+    );
+    assert_eq!(std::fs::read(cwd.join("two words.txt")).unwrap(), b"spaces");
+
+    let expected = format!(
+        "'{}' '{}' '{}' '{}' \n",
+        cwd.join("notes (2).txt").display(),
+        cwd.join("conflict (2)").display(),
+        cwd.join("sym (2).txt").display(),
+        cwd.join("two words.txt").display(),
+    );
+    assert_eq!(typed(&c, pane, &cwd), expected);
+}
+
+#[test]
+fn cwd_recursive_folder_and_mixed_upload_preserves_tree_empty_dirs_and_no_overwrite() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-folders");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+
+    // Pre-existing folder with the same name must not be clobbered or merged into.
+    std::fs::create_dir_all(cwd.join("proj")).unwrap();
+    std::fs::write(cwd.join("proj/existing.txt"), b"keep-existing").unwrap();
+
+    // Local drop sources: file + folder (with nested files + empty subdir) + empty folder + second folder of same name.
+    let src_a = env.dir.join("src_a");
+    let src_b = env.dir.join("src_b");
+    std::fs::create_dir_all(src_a.join("proj/src/nested")).unwrap();
+    std::fs::create_dir_all(src_a.join("proj/empty_sub")).unwrap();
+    std::fs::create_dir_all(src_a.join("empty_root")).unwrap();
+    std::fs::create_dir_all(src_b.join("proj")).unwrap();
+
+    let intro = src_a.join("intro.txt");
+    std::fs::write(&intro, b"hello").unwrap();
+    std::fs::write(src_a.join("proj/README.md"), b"# proj").unwrap();
+    std::fs::write(src_a.join("proj/src/main.rs"), b"fn main() {}").unwrap();
+    std::fs::write(src_a.join("proj/src/nested/deep.txt"), b"deep").unwrap();
+    std::fs::write(src_b.join("proj/other.txt"), b"from-b").unwrap();
+
+    let pane = cat_pane(&c, &cwd);
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let opts = UploadOptions {
+        destination: UploadDestination::PaneCwd,
+        allow_folders: true,
+    };
+    transfer::upload_with_options(
+        host,
+        pane,
+        &[
+            Upload::Path(intro),
+            Upload::Path(src_a.join("proj")),
+            Upload::Path(src_a.join("empty_root")),
+            Upload::Path(src_b.join("proj")),
+        ],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    // Pre-existing proj/ stays untouched.
+    assert_eq!(
+        std::fs::read(cwd.join("proj/existing.txt")).unwrap(),
+        b"keep-existing"
+    );
+    assert!(!cwd.join("proj/README.md").exists());
+
+    // Uploaded entries landed cleanly under collision-free root names.
+    assert_eq!(std::fs::read(cwd.join("intro.txt")).unwrap(), b"hello");
+    assert_eq!(
+        std::fs::read(cwd.join("proj (2)/README.md")).unwrap(),
+        b"# proj"
+    );
+    assert_eq!(
+        std::fs::read(cwd.join("proj (2)/src/main.rs")).unwrap(),
+        b"fn main() {}"
+    );
+    assert_eq!(
+        std::fs::read(cwd.join("proj (2)/src/nested/deep.txt")).unwrap(),
+        b"deep"
+    );
+    assert!(cwd.join("proj (2)/empty_sub").is_dir());
+    assert!(cwd.join("empty_root").is_dir());
+    assert_eq!(
+        std::fs::read(cwd.join("proj (3)/other.txt")).unwrap(),
+        b"from-b"
+    );
+
+    // Only the 4 top-level uploaded paths are typed into the pane, in drop order.
+    let expected = format!(
+        "{} '{}' {} '{}' \n",
+        cwd.join("intro.txt").display(),
+        cwd.join("proj (2)").display(),
+        cwd.join("empty_root").display(),
+        cwd.join("proj (3)").display(),
+    );
+    assert_eq!(typed(&c, pane, &cwd), expected);
+}
+
+#[test]
+fn cwd_upload_rejects_symlinks_traversal_and_depth_and_count_caps() {
+    use thurm_proto::{MAX_UPLOAD_BATCH, MAX_UPLOAD_DEPTH, UploadDestination, UploadEntryKind};
+    use thurm_remote::transfer::{self, Cancel, Host, TransferError, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-security");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+    let pane = cat_pane(&c, &cwd);
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let opts = UploadOptions {
+        destination: UploadDestination::PaneCwd,
+        allow_folders: true,
+    };
+
+    let src = env.dir.join("sec_src");
+    std::fs::create_dir_all(&src).unwrap();
+    let secret = env.dir.join("secret.txt");
+    std::fs::write(&secret, b"top-secret").unwrap();
+
+    // 1. Top-level symlink rejected.
+    let top_link = src.join("top-link.txt");
+    std::os::unix::fs::symlink(&secret, &top_link).unwrap();
+    let e = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(top_link)],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, TransferError::Local(msg) if msg.contains("symbolic link")),
+        "{e}"
+    );
+
+    // 2. Symlink inside dropped folder rejected before any upload starts.
+    let sym_dir = src.join("has-link");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    std::fs::write(sym_dir.join("ok.txt"), b"ok").unwrap();
+    std::os::unix::fs::symlink(&secret, sym_dir.join("escape.txt")).unwrap();
+    let e = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(sym_dir)],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, TransferError::Local(msg) if msg.contains("symbolic link")),
+        "{e}"
+    );
+    assert!(!cwd.join("has-link").exists());
+
+    // 3. Symlink loop inside dropped folder rejected safely without hanging.
+    let loop_dir = src.join("has-loop");
+    std::fs::create_dir_all(&loop_dir).unwrap();
+    std::os::unix::fs::symlink("..", loop_dir.join("back")).unwrap();
+    let e = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(loop_dir)],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, TransferError::Local(msg) if msg.contains("symbolic link")),
+        "{e}"
+    );
+    assert!(!cwd.join("has-loop").exists());
+
+    // 4. Depth cap enforced (> MAX_UPLOAD_DEPTH).
+    let deep_root = src.join("too-deep");
+    let mut deep_cur = deep_root.clone();
+    for i in 0..=MAX_UPLOAD_DEPTH {
+        deep_cur = deep_cur.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep_cur).unwrap();
+    std::fs::write(deep_cur.join("leaf.txt"), b"x").unwrap();
+    let e = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(deep_root)],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, TransferError::Local(msg) if msg.contains("maximum depth")),
+        "{e}"
+    );
+    assert!(!cwd.join("too-deep").exists());
+
+    // 5. File count cap enforced (> MAX_UPLOAD_BATCH).
+    let many_dir = src.join("too-many");
+    std::fs::create_dir_all(&many_dir).unwrap();
+    for i in 0..=MAX_UPLOAD_BATCH {
+        std::fs::write(many_dir.join(format!("f{i}.txt")), b"x").unwrap();
+    }
+    let e = transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(many_dir)],
+        opts,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, TransferError::Local(msg) if msg.contains("at most 256")),
+        "{e}"
+    );
+    assert!(!cwd.join("too-many").exists());
+
+    // 6. Daemon-side direct RPC validation rejects traversal, absolute, NUL, backslash, control chars,
+    //    excessive depth, and non-zero directory payloads even if a malicious client bypasses sender checks.
+    let too_deep_rel = vec!["d"; MAX_UPLOAD_DEPTH + 1].join("/");
+    for bad in [
+        "../escape.txt",
+        "/etc/passwd",
+        "dir/../escape.txt",
+        "dir/./file.txt",
+        "dir\\file.txt",
+        "dir/a\0b.txt",
+        "dir/a\nb.txt",
+        "dir/\x1b[31m.txt",
+        too_deep_rel.as_str(),
+    ] {
+        let err = c
+            .upload_begin_with(
+                pane,
+                bad,
+                1,
+                None,
+                UploadDestination::PaneCwd,
+                UploadEntryKind::File,
+                None,
+                Some(0),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Daemon(_)), "expected daemon rejection for {bad:?}, got {err:?}");
+    }
+    let dir_with_bytes = c
+        .upload_begin_with(
+            pane,
+            "bad-dir",
+            5,
+            None,
+            UploadDestination::PaneCwd,
+            UploadEntryKind::Directory,
+            None,
+            Some(0),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(dir_with_bytes, ClientError::Daemon(ref m) if m.contains("directory")),
+        "{dir_with_bytes:?}"
+    );
+    assert!(!env.dir.join("escape.txt").exists());
+}
+
+#[test]
+fn cwd_upload_mid_transfer_cancel_rolls_back_without_touching_preexisting_files() {
+    use thurm_proto::{UploadDestination, UploadEntryKind};
+
+    let env = Env::new("transfer-cwd-cancel");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+
+    // Pre-existing files and folders that must survive cancellation untouched.
+    std::fs::write(cwd.join("keep.txt"), b"preexisting-file").unwrap();
+    std::fs::create_dir_all(cwd.join("proj")).unwrap();
+    std::fs::write(cwd.join("proj/existing.txt"), b"preexisting-dir-file").unwrap();
+
+    let pane = cat_pane(&c, &cwd);
+    let batch_id = "cancel-cwd-batch";
+
+    // File 0: top-level file colliding with keep.txt -> lands as `keep (2).txt`.
+    let t0 = c
+        .upload_begin_with(
+            pane,
+            "keep.txt",
+            4,
+            Some(UploadBatch {
+                id: batch_id.into(),
+                index: 0,
+                count: 3,
+            }),
+            UploadDestination::PaneCwd,
+            UploadEntryKind::File,
+            Some(0o644),
+            Some(0),
+        )
+        .unwrap();
+    let (r0, mut w0) = stream::open(&env.socket, &t0.ticket).unwrap();
+    w0.write_all(b"new0").unwrap();
+    w0.finish().unwrap();
+
+    // File 1: nested file inside folder `proj` -> creates `proj (2)/a.txt`.
+    let t1 = c
+        .upload_begin_with(
+            pane,
+            "proj/a.txt",
+            4,
+            Some(UploadBatch {
+                id: batch_id.into(),
+                index: 1,
+                count: 3,
+            }),
+            UploadDestination::PaneCwd,
+            UploadEntryKind::File,
+            Some(0o644),
+            Some(1),
+        )
+        .unwrap();
+    let (r1, mut w1) = stream::open(&env.socket, &t1.ticket).unwrap();
+    w1.write_all(b"new1").unwrap();
+    w1.finish().unwrap();
+
+    eventually(5, "first two files did not stage in CWD", || {
+        cwd.join("keep (2).txt").exists() && cwd.join("proj (2)/a.txt").exists()
+    });
+
+    // File 2: nested file inside `proj (2)` -> send partial bytes, then abort mid-transfer.
+    let t2 = c
+        .upload_begin_with(
+            pane,
+            "proj/b.bin",
+            100,
+            Some(UploadBatch {
+                id: batch_id.into(),
+                index: 2,
+                count: 3,
+            }),
+            UploadDestination::PaneCwd,
+            UploadEntryKind::File,
+            Some(0o644),
+            Some(1),
+        )
+        .unwrap();
+    let (r2, mut w2) = stream::open(&env.socket, &t2.ticket).unwrap();
+    w2.write_all(b"partial-bytes").unwrap();
+    w2.close(thurm_proto::stream::StreamClose::Aborted).unwrap();
+
+    for r in [r0, r1, r2] {
+        assert!(r.wait_closed().is_err());
+    }
+
+    // All files/folders created by the cancelled batch must be rolled back, including staging parts.
+    eventually(5, "rolled-back entries still present", || {
+        !cwd.join("keep (2).txt").exists() && !cwd.join("proj (2)").exists()
+    });
+    let leftover_parts: Vec<_> = std::fs::read_dir(&cwd)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".thurm-upload-"))
+        .collect();
+    assert!(leftover_parts.is_empty(), "{leftover_parts:?}");
+
+    // Pre-existing files/folders must remain completely intact, and nothing typed into the pane.
+    assert_eq!(
+        std::fs::read(cwd.join("keep.txt")).unwrap(),
+        b"preexisting-file"
+    );
+    assert_eq!(
+        std::fs::read(cwd.join("proj/existing.txt")).unwrap(),
+        b"preexisting-dir-file"
+    );
+    assert_eq!(typed(&c, pane, &cwd), "\n");
+}
+
+#[test]
+fn cwd_upload_uses_fish_safe_quoting_for_uploaded_folder_paths() {
+    use thurm_proto::UploadDestination;
+    use thurm_remote::transfer::{self, Cancel, Host, Upload, UploadOptions};
+
+    let env = Env::new("transfer-cwd-fish");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let cwd = work_dir(&env);
+    let fish = env.dir.join("fish");
+    std::fs::write(
+        &fish,
+        "#!/bin/sh\nprintf '\\033[?2004hREADY\\n'\nexec cat > out.txt\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fish, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![fish.display().to_string()]),
+            cwd: Some(cwd.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    eventually(5, "fish READY did not appear", || {
+        capture(&c, pane).contains("READY")
+    });
+
+    let src = env.dir.join("fish_src/a'b");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("inner.txt"), b"ok").unwrap();
+
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    transfer::upload_with_options(
+        host,
+        pane,
+        &[Upload::Path(src)],
+        UploadOptions {
+            destination: UploadDestination::PaneCwd,
+            allow_folders: true,
+        },
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read(cwd.join("a'b/inner.txt")).unwrap(), b"ok");
+    let expected = format!("\x1b[200~'{}/a\\'b' \x1b[201~\n", cwd.display());
+    assert_eq!(typed(&c, pane, &cwd), expected);
+}

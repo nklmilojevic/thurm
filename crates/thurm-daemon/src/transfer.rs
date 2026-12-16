@@ -12,8 +12,10 @@
 //! the one it names: paths are the daemon's user's own, `~` and relative ones under its home.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +26,10 @@ use parking_lot::{Condvar, Mutex};
 use thurm_proto::stream::{self, MAX_DATA, StreamClose, StreamFrame};
 
 use crate::server::DaemonStream;
-use thurm_proto::{DownloadInfo, PaneId, Principal, UploadBatch};
+use thurm_proto::{
+    DownloadInfo, MAX_UPLOAD_BATCH_BYTES, PaneId, Principal, UploadBatch, UploadDestination,
+    UploadEntryKind,
+};
 
 use crate::daemon::Daemon;
 use crate::streams::{Kind, OpenStream};
@@ -137,12 +142,90 @@ struct State {
 /// How long a walk of the kept drops is reused.
 const KEPT_FRESH: Duration = Duration::from_secs(1);
 
+enum BatchDest {
+    Drops {
+        dir: PathBuf,
+    },
+    PaneCwd {
+        dir: PathBuf,
+        dir_fd: Arc<OwnedFd>,
+        /// Top-level items allocated in `dir_fd`, ordered by `root_index` for typing.
+        roots: BTreeMap<u32, CwdRoot>,
+        /// Top-level files published into `dir_fd` during this batch, for safe rollback.
+        created_top_files: Vec<CreatedFile>,
+        /// Cumulative bytes reserved across this batch.
+        total_bytes: u64,
+    },
+}
+
+struct CreatedFile {
+    name: String,
+    dev: u64,
+    ino: u64,
+}
+
+enum CwdRoot {
+    File {
+        final_path: Option<PathBuf>,
+    },
+    Dir {
+        original_name: String,
+        allocated_name: String,
+        full_path: PathBuf,
+        dir_fd: Arc<OwnedFd>,
+        dev: u64,
+        ino: u64,
+    },
+}
+
+impl BatchDest {
+    fn is_drops(&self) -> bool {
+        matches!(self, Self::Drops { .. })
+    }
+
+    fn drops_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Drops { dir } => Some(dir.as_path()),
+            Self::PaneCwd { .. } => None,
+        }
+    }
+
+    fn cleanup(&self) {
+        match self {
+            Self::Drops { dir } => {
+                remove_batch(dir);
+            }
+            Self::PaneCwd {
+                dir_fd,
+                roots,
+                created_top_files,
+                ..
+            } => {
+                for f in created_top_files {
+                    unlink_if_same_file_at(dir_fd.as_raw_fd(), &f.name, f.dev, f.ino);
+                }
+                for root in roots.values() {
+                    if let CwdRoot::Dir {
+                        allocated_name,
+                        dev,
+                        ino,
+                        ..
+                    } = root
+                    {
+                        remove_tree_if_same_dir_at(dir_fd.as_raw_fd(), allocated_name, *dev, *ino);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Batch {
     pane: PaneId,
     client: u64,
     /// The client's name for it; `None` for a file sent alone.
     id: Option<String>,
-    dir: PathBuf,
+    dest: BatchDest,
     count: u32,
     files: BTreeMap<u32, Slot>,
     /// Names taken in `dir`.
@@ -189,8 +272,32 @@ impl Pulse {
     }
 }
 
+#[derive(Clone)]
+enum SlotTarget {
+    Drops {
+        path: PathBuf,
+    },
+    CwdTopFile {
+        root_index: u32,
+        name: String,
+        mode: u32,
+        cwd_fd: Arc<OwnedFd>,
+        cwd_path: PathBuf,
+    },
+    CwdNestedFile {
+        sub_path: Vec<String>,
+        mode: u32,
+        root_fd: Arc<OwnedFd>,
+    },
+    CwdDir {
+        sub_path: Vec<String>,
+        mode: u32,
+        root_fd: Arc<OwnedFd>,
+    },
+}
+
 struct Slot {
-    path: PathBuf,
+    target: SlotTarget,
     size: u64,
     state: SlotState,
     /// When its ticket was given: unused past the ticket's life, the file can never come.
@@ -259,7 +366,11 @@ impl Transfers {
         self.sweep(&mut st);
         st.kept_seen = None;
         let kept = self.kept(&mut st);
-        let busy = st.batches.values().filter(|b| b.busy()).count();
+        let busy = st
+            .batches
+            .values()
+            .filter(|b| b.dest.is_drops() && b.busy())
+            .count();
         self.make_room(kept, busy, 0, 0, 0);
         st.kept_seen = None;
     }
@@ -277,12 +388,58 @@ impl Transfers {
         size: u64,
         batch: Option<UploadBatch>,
     ) -> Result<(String, u32), String> {
+        self.upload_begin_with(
+            daemon,
+            client,
+            principal,
+            pane,
+            name,
+            size,
+            batch,
+            UploadDestination::Drops,
+            UploadEntryKind::File,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// [`thurm_proto::Request::UploadBegin`] with destination, entry kind, permissions, root
+    /// grouping, and resolved pane CWD for direct-to-CWD file and folder uploads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_begin_with(
+        &self,
+        daemon: &Daemon,
+        client: u64,
+        principal: Principal,
+        pane: PaneId,
+        name: &str,
+        size: u64,
+        batch: Option<UploadBatch>,
+        destination: UploadDestination,
+        entry_kind: UploadEntryKind,
+        mode: Option<u32>,
+        root_index: Option<u32>,
+        cwd: Option<&str>,
+    ) -> Result<(String, u32), String> {
         if size > MAX_FILE {
             return Err(format!(
                 "{name} is too large to send (at most {} GiB)",
                 MAX_FILE >> 30
             ));
         }
+        if entry_kind == UploadEntryKind::Directory && size != 0 {
+            return Err("a directory upload cannot carry file data".into());
+        }
+        if destination == UploadDestination::Drops && entry_kind == UploadEntryKind::Directory {
+            return Err("folder uploads require the pane working directory destination".into());
+        }
+        let rel_components: Option<Vec<String>> = if destination == UploadDestination::PaneCwd {
+            let parts = thurm_proto::validate_upload_rel_path(name)?;
+            Some(parts.into_iter().map(str::to_owned).collect())
+        } else {
+            None
+        };
         let (id, index, count) = match batch {
             Some(b) => (Some(b.id), b.index, b.count),
             None => (None, 0, 1),
@@ -322,26 +479,6 @@ impl Transfers {
                 self.max_waiting_files
             ));
         }
-        // What files on their way have yet to take: all of one not started, the rest of one
-        // being written (what it wrote is out of the free space already).
-        let pending: u64 = st
-            .batches
-            .values()
-            .flat_map(|b| {
-                b.files
-                    .iter()
-                    .filter(move |(_, f)| on_way(b, f))
-                    .map(move |(index, f)| (b, *index, f))
-            })
-            .map(|(b, index, f)| match f.state {
-                SlotState::Writing => {
-                    let written = std::fs::metadata(b.dir.join(PARTS).join(index.to_string()))
-                        .map_or(0, |m| m.len());
-                    charge(f.size.saturating_sub(written))
-                }
-                _ => charge(f.size),
-            })
-            .sum();
         // The batch this file joins, checked before anything changes for it.
         let existing = id.as_ref().and_then(|id| {
             st.batches
@@ -377,18 +514,280 @@ impl Transfers {
             if b.files.contains_key(&index) || b.pasting {
                 return Err(format!("file {index} of the batch is already on its way"));
             }
+            let same_dest = matches!(
+                (&b.dest, destination),
+                (BatchDest::Drops { .. }, UploadDestination::Drops)
+                    | (BatchDest::PaneCwd { .. }, UploadDestination::PaneCwd)
+            );
+            if !same_dest {
+                return Err("cannot mix upload destinations in one batch".into());
+            }
         }
+
+        if destination == UploadDestination::PaneCwd {
+            let components = rel_components.expect("validated for PaneCwd");
+            let root_idx = root_index.unwrap_or(index);
+            let is_top_file = components.len() == 1 && entry_kind == UploadEntryKind::File;
+            let file_mode = mode.map(|m| m & 0o777).unwrap_or(0o644);
+            let dir_mode = if entry_kind == UploadEntryKind::Directory {
+                mode.map(|m| (m & 0o777) | 0o700).unwrap_or(0o755)
+            } else {
+                0o755
+            };
+
+            // Enforce cumulative batch byte limit before allocating anything.
+            let prev_total = existing
+                .and_then(|serial| st.batches.get(&serial))
+                .map_or(0, |b| match &b.dest {
+                    BatchDest::PaneCwd { total_bytes, .. } => *total_bytes,
+                    BatchDest::Drops { .. } => 0,
+                });
+            let next_total = prev_total.saturating_add(size);
+            if next_total > MAX_UPLOAD_BATCH_BYTES {
+                return Err(format!(
+                    "{name} exceeds the maximum upload batch size ({} GiB)",
+                    MAX_UPLOAD_BATCH_BYTES >> 30
+                ));
+            }
+
+            // Validate root consistency if joining an existing batch.
+            if let Some(b) = existing.and_then(|serial| st.batches.get(&serial))
+                && let BatchDest::PaneCwd { roots, .. } = &b.dest
+                && let Some(existing_root) = roots.get(&root_idx)
+            {
+                if is_top_file {
+                    return Err("duplicate root index for top-level file upload".into());
+                }
+                match existing_root {
+                    CwdRoot::File { .. } => {
+                        return Err("cannot attach folder entries to a file root".into());
+                    }
+                    CwdRoot::Dir { original_name, .. } => {
+                        if original_name != &components[0] {
+                            return Err("mismatched folder root name in upload batch".into());
+                        }
+                    }
+                }
+            }
+
+            // Resolve and validate CWD when creating a new batch; reuse anchored CWD fd for
+            // existing batches so a concurrent `cd` cannot split one drop across two folders.
+            let new_cwd = if existing.is_none() {
+                let raw_cwd = cwd
+                    .filter(|c| c.starts_with('/') && !c.contains('\0'))
+                    .ok_or_else(|| {
+                        "the pane's working directory is not known; cannot upload files here"
+                            .to_owned()
+                    })?;
+                let (cwd_path, cwd_fd) = open_writable_cwd(raw_cwd)?;
+                Some((cwd_path, Arc::new(cwd_fd)))
+            } else {
+                None
+            };
+
+            let check_dir = match (&new_cwd, existing.and_then(|s| st.batches.get(&s))) {
+                (Some((p, _)), _) => p.clone(),
+                (
+                    None,
+                    Some(Batch {
+                        dest: BatchDest::PaneCwd { dir, .. },
+                        ..
+                    }),
+                ) => dir.clone(),
+                _ => return Err("the pane's working directory is not available".into()),
+            };
+            let pending_cwd: u64 = st
+                .batches
+                .values()
+                .filter(|b| !b.dest.is_drops())
+                .flat_map(|b| b.files.values().filter(move |f| on_way(b, f)))
+                .map(|f| charge(f.size))
+                .sum();
+            let free = free_space(&check_dir)?;
+            let need = if entry_kind == UploadEntryKind::Directory {
+                block()
+            } else {
+                charge(size)
+            }
+            .saturating_add(pending_cwd);
+            if free < need {
+                return Err(format!(
+                    "not enough free space in {} for {name}",
+                    check_dir.display()
+                ));
+            }
+
+            let serial = existing.unwrap_or_else(|| {
+                st.next += 1;
+                st.next
+            });
+            let claimant = principal.clone();
+            let ticket = daemon.streams.reserve(
+                Kind::Upload {
+                    batch: serial,
+                    index,
+                },
+                client,
+                principal,
+            )?;
+            let release = || {
+                let _ = daemon.streams.claim(&ticket.0, &claimant);
+            };
+
+            let created = existing.is_none();
+            if let Some((cwd_path, cwd_fd)) = new_cwd {
+                st.batches.insert(
+                    serial,
+                    Batch {
+                        pane,
+                        client,
+                        id,
+                        dest: BatchDest::PaneCwd {
+                            dir: cwd_path,
+                            dir_fd: cwd_fd,
+                            roots: BTreeMap::new(),
+                            created_top_files: Vec::new(),
+                            total_bytes: 0,
+                        },
+                        count,
+                        files: BTreeMap::new(),
+                        names: HashSet::new(),
+                        pasting: false,
+                        outcome: None,
+                        pulse: Pulse::new(self.epoch),
+                        writers: Vec::new(),
+                    },
+                );
+            }
+
+            let slot_res: Result<SlotTarget, String> = (|| {
+                let b = st.batches.get_mut(&serial).expect("batch just inserted");
+                let BatchDest::PaneCwd {
+                    dir,
+                    dir_fd,
+                    roots,
+                    total_bytes,
+                    ..
+                } = &mut b.dest
+                else {
+                    unreachable!("PaneCwd batch")
+                };
+                if is_top_file {
+                    roots.insert(root_idx, CwdRoot::File { final_path: None });
+                    *total_bytes = next_total;
+                    Ok(SlotTarget::CwdTopFile {
+                        root_index: root_idx,
+                        name: components[0].clone(),
+                        mode: file_mode,
+                        cwd_fd: dir_fd.clone(),
+                        cwd_path: dir.clone(),
+                    })
+                } else {
+                    let root_fd = if let Some(CwdRoot::Dir { dir_fd, .. }) = roots.get(&root_idx) {
+                        dir_fd.clone()
+                    } else {
+                        let (allocated_name, child_fd, dev, ino) = create_unique_dir_at(
+                            dir_fd.as_raw_fd(),
+                            &mut b.names,
+                            &components[0],
+                            dir_mode,
+                        )?;
+                        let child_fd = Arc::new(child_fd);
+                        let full_path = dir.join(&allocated_name);
+                        roots.insert(
+                            root_idx,
+                            CwdRoot::Dir {
+                                original_name: components[0].clone(),
+                                allocated_name,
+                                full_path,
+                                dir_fd: child_fd.clone(),
+                                dev,
+                                ino,
+                            },
+                        );
+                        child_fd
+                    };
+                    *total_bytes = next_total;
+                    let sub_path = components[1..].to_vec();
+                    if entry_kind == UploadEntryKind::Directory {
+                        Ok(SlotTarget::CwdDir {
+                            sub_path,
+                            mode: dir_mode,
+                            root_fd,
+                        })
+                    } else {
+                        Ok(SlotTarget::CwdNestedFile {
+                            sub_path,
+                            mode: file_mode,
+                            root_fd,
+                        })
+                    }
+                }
+            })();
+
+            let target = match slot_res {
+                Ok(t) => t,
+                Err(e) => {
+                    if created && let Some(b) = st.batches.remove(&serial) {
+                        b.dest.cleanup();
+                    }
+                    release();
+                    return Err(e);
+                }
+            };
+
+            let b = st.batches.get_mut(&serial).expect("batch just found");
+            b.files.insert(
+                index,
+                Slot {
+                    target,
+                    size,
+                    state: SlotState::Reserved,
+                    reserved: Instant::now(),
+                },
+            );
+            b.pulse.touch(self.epoch);
+            return Ok(ticket);
+        }
+
+        // Legacy / Drops destination: <state>/drops/<pane>/<batch>/<name>.
+        // What files on their way have yet to take: all of one not started, the rest of one
+        // being written (what it wrote is out of the free space already).
+        let pending: u64 = st
+            .batches
+            .values()
+            .filter(|b| b.dest.is_drops())
+            .flat_map(|b| {
+                b.files
+                    .iter()
+                    .filter(move |(_, f)| on_way(b, f))
+                    .map(move |(index, f)| (b, *index, f))
+            })
+            .map(|(b, index, f)| match (f.state, b.dest.drops_dir()) {
+                (SlotState::Writing, Some(dir)) => {
+                    let written = std::fs::metadata(dir.join(PARTS).join(index.to_string()))
+                        .map_or(0, |m| m.len());
+                    charge(f.size.saturating_sub(written))
+                }
+                _ => charge(f.size),
+            })
+            .sum();
         // Everything on its way or landed in a batch still open counts, with this file, against
         // what is kept: older drops make room, and what cannot fit is refused before a byte.
         let active: u64 = st
             .batches
             .values()
+            .filter(|b| b.dest.is_drops())
             .flat_map(|b| b.files.values().filter(move |f| b.occupies(f)))
             .map(|f| charge(f.size))
             .sum();
         // A batch on its way is not among the drops kept: its directories (its own and its
         // parts') and the record it leaves once complete count here, beside its files.
-        let on_way = st.batches.values().filter(|b| b.busy()).count() as u64;
+        let on_way = st
+            .batches
+            .values()
+            .filter(|b| b.dest.is_drops() && b.busy())
+            .count() as u64;
         let on_way_dirs = on_way.saturating_mul(3 * block());
         // With its directories and its record, should it be the batch's first.
         let dir_cost = if existing.is_none() { 2 * block() } else { 0 };
@@ -498,7 +897,7 @@ impl Transfers {
                     pane,
                     client,
                     id,
-                    dir,
+                    dest: BatchDest::Drops { dir },
                     count,
                     files: BTreeMap::new(),
                     names: HashSet::from([PARTS.to_owned(), DONE.to_owned()]),
@@ -511,14 +910,18 @@ impl Transfers {
         }
         let undo = |st: &mut State| {
             if created && let Some(b) = st.batches.remove(&serial) {
-                remove_batch(&b.dir);
+                b.dest.cleanup();
             }
             release();
         };
         // Only an admitted file makes older drops give way, and only what was deleted counts.
         // The drops looked at above, not walked again: the new batch is not among them.
         // Drops on their way count toward the drops kept, this new one included.
-        let busy = st.batches.values().filter(|b| b.busy()).count();
+        let busy = st
+            .batches
+            .values()
+            .filter(|b| b.dest.is_drops() && b.busy())
+            .count();
         let (room, deleted) =
             self.make_room_checked(kept_checked, busy, incoming, short, files_short);
         // The walk stands for the next file unless something in it went.
@@ -571,10 +974,11 @@ impl Transfers {
         }
         let b = st.batches.get_mut(&serial).expect("batch just found");
         let name = unique_name(&mut b.names, &clean_name(name));
+        let path = b.dest.drops_dir().expect("drops batch").join(&name);
         b.files.insert(
             index,
             Slot {
-                path: b.dir.join(&name),
+                target: SlotTarget::Drops { path },
                 size,
                 state: SlotState::Reserved,
                 reserved: Instant::now(),
@@ -857,7 +1261,7 @@ impl Transfers {
             let _ = socket.shutdown(std::net::Shutdown::Read);
         }
         if b.writers.is_empty() {
-            remove_batch(&b.dir);
+            b.dest.cleanup();
         }
         self.changed.notify_all();
     }
@@ -900,11 +1304,48 @@ impl Transfers {
     fn rename_slot(&self, serial: u64, index: u32, taken: &Path) -> Option<PathBuf> {
         let mut st = self.state.lock();
         let b = st.batches.get_mut(&serial)?;
+        let dir = b.dest.drops_dir()?.to_path_buf();
         let name = taken.file_name()?.to_string_lossy().into_owned();
         let renamed = unique_name(&mut b.names, &name);
-        let path = b.dir.join(renamed);
-        b.files.get_mut(&index)?.path = path.clone();
-        Some(path)
+        let path = dir.join(renamed);
+        if let SlotTarget::Drops { path: slot_path } = &mut b.files.get_mut(&index)?.target {
+            *slot_path = path.clone();
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// Records a published top-level CWD file (and its final path for typing) while the writer is
+    /// still active in `b.writers`, so concurrent rollback cannot miss it.
+    fn record_cwd_top_file(
+        &self,
+        serial: u64,
+        root_index: u32,
+        allocated_name: String,
+        full_path: PathBuf,
+        dev: u64,
+        ino: u64,
+    ) {
+        let mut st = self.state.lock();
+        let Some(b) = st.batches.get_mut(&serial) else {
+            return;
+        };
+        if let BatchDest::PaneCwd {
+            roots,
+            created_top_files,
+            ..
+        } = &mut b.dest
+        {
+            created_top_files.push(CreatedFile {
+                name: allocated_name,
+                dev,
+                ino,
+            });
+            if let Some(CwdRoot::File { final_path }) = roots.get_mut(&root_index) {
+                *final_path = Some(full_path);
+            }
+        }
     }
 
     /// The writer of file `index` of batch `serial` let go: a failed batch's file stops
@@ -927,7 +1368,7 @@ impl Transfers {
                 f.state = SlotState::Gone;
             }
             if b.writers.is_empty() {
-                remove_batch(&b.dir);
+                b.dest.cleanup();
             }
         }
         if failed {
@@ -992,7 +1433,7 @@ impl Transfers {
             .batches
             .values()
             .filter(|b| b.busy())
-            .map(|b| b.dir.as_path())
+            .filter_map(|b| b.dest.drops_dir())
             .collect();
         let mut kept = Vec::new();
         if let Ok(panes) = std::fs::read_dir(&self.root) {
@@ -1133,40 +1574,63 @@ impl Transfers {
             return;
         }
         b.pasting = true;
-        let paths: Vec<String> = b
-            .files
-            .values()
-            .map(|f| f.path.display().to_string())
-            .collect();
+        let paths: Vec<String> = match &b.dest {
+            BatchDest::Drops { .. } => b
+                .files
+                .values()
+                .filter_map(|f| match &f.target {
+                    SlotTarget::Drops { path } => Some(path.display().to_string()),
+                    _ => None,
+                })
+                .collect(),
+            BatchDest::PaneCwd { roots, .. } => roots
+                .values()
+                .filter_map(|r| match r {
+                    CwdRoot::File { final_path } => {
+                        final_path.as_ref().map(|p| p.display().to_string())
+                    }
+                    CwdRoot::Dir { full_path, .. } => Some(full_path.display().to_string()),
+                })
+                .collect(),
+        };
         let (client, pane) = (b.client, b.pane);
         drop(st);
         let shell = daemon.pane_shell(pane);
-        let quoted: Vec<String> = paths
+        let quoted: Result<Vec<String>, &'static str> = paths
             .iter()
-            .map(|p| {
-                shell.as_deref().map_or_else(
-                    || crate::shell::shell_quote(p),
-                    |sh| crate::shell::quote_for_shell(sh, p),
-                )
+            .map(|p| match shell.as_deref() {
+                Some(sh) => crate::shell::try_quote_for_shell_strict(sh, p),
+                None => crate::shell::try_shell_quote_strict(p),
             })
             .collect();
-        let text = quoted.join(" ") + " ";
-        let typed = daemon.paste_for(client, pane, &text);
+        let typed = match quoted {
+            Ok(quoted) => {
+                let text = quoted.join(" ") + " ";
+                daemon.paste_for(client, pane, &text)
+            }
+            Err(e) => Err(e.to_owned()),
+        };
         let mut st = self.state.lock();
         let mut uploaded = false;
+        let mut clear_kept = false;
         if let Some(b) = st.batches.get_mut(&serial) {
             b.pasting = false;
             b.pulse.touch(self.epoch);
             match typed {
                 Ok(()) => {
-                    record_done(&b.dir);
+                    if let BatchDest::Drops { dir } = &b.dest {
+                        record_done(dir);
+                        clear_kept = true;
+                    }
                     b.outcome = Some(Ok(()));
-                    st.kept_seen = None;
                     self.changed.notify_all();
                     uploaded = true;
                 }
                 Err(e) => self.fail(&mut st, serial, e),
             }
+        }
+        if clear_kept {
+            st.kept_seen = None;
         }
         drop(st);
         // Only once the paths were typed: a batch that failed, or whose sender left, is not.
@@ -1213,7 +1677,7 @@ impl Transfers {
                             f.state = SlotState::Writing;
                             b.pulse.touch(self.epoch);
                             b.writers.push((index, socket));
-                            Ok((f.path.clone(), f.size, b.pulse.clone()))
+                            Ok((f.target.clone(), f.size, b.pulse.clone()))
                         }
                         Err(e) => Err(format!("cannot take the file: {e}")),
                     },
@@ -1221,45 +1685,113 @@ impl Transfers {
                 },
             }
         };
-        let (path, size, pulse) = match slot {
+        let (target, size, pulse) = match slot {
             Ok(slot) => slot,
             Err(e) => return close(&mut writer, StreamClose::Refused(e)),
         };
-        let part = path
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .join(PARTS)
-            .join(index.to_string());
         // A sender that stops mid-file is not waited on past the batch's idle time.
         let _ = writer.set_read_timeout(Some(self.idle));
         let alive = || {
             pulse.touch(self.epoch);
             pulse.on_way.load(Ordering::Relaxed)
         };
-        let received = receive(&mut reader, &part, size, alive).and_then(|()| {
-            // Into its place without replacing anything there: a name the disk takes for one
-            // already kept (case, Unicode form) is numbered on, as names that match are.
-            let mut path = path.clone();
-            for _ in 0..100 {
-                match std::fs::hard_link(&part, &path) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&part);
-                        return Ok(());
+        let received = match target {
+            SlotTarget::Drops { path } => {
+                let part = path
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .join(PARTS)
+                    .join(index.to_string());
+                let res = receive(&mut reader, &part, size, alive).and_then(|()| {
+                    // Into its place without replacing anything there: a name the disk takes for
+                    // one already kept (case, Unicode form) is numbered on, as names that match are.
+                    let mut path = path.clone();
+                    for _ in 0..100 {
+                        match std::fs::hard_link(&part, &path) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&part);
+                                return Ok(());
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                path = self
+                                    .rename_slot(serial, index, &path)
+                                    .ok_or("the upload was cancelled")?;
+                            }
+                            Err(e) => return Err(format!("cannot keep {}: {e}", path.display())),
+                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        path = self
-                            .rename_slot(serial, index, &path)
-                            .ok_or("the upload was cancelled")?;
+                    Err(format!("no free name for {}", path.display()))
+                });
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                res
+            }
+            SlotTarget::CwdTopFile {
+                root_index,
+                name,
+                mode,
+                cwd_fd,
+                cwd_path,
+            } => {
+                let res = receive_to_cwd_unique(
+                    &mut reader,
+                    cwd_fd.as_raw_fd(),
+                    &cwd_path,
+                    &name,
+                    size,
+                    mode,
+                    &pulse,
+                    self.epoch,
+                );
+                match res {
+                    Ok((allocated_name, dev, ino)) => {
+                        let full_path = cwd_path.join(&allocated_name);
+                        self.record_cwd_top_file(
+                            serial,
+                            root_index,
+                            allocated_name,
+                            full_path,
+                            dev,
+                            ino,
+                        );
+                        Ok(())
                     }
-                    Err(e) => return Err(format!("cannot keep {}: {e}", path.display())),
+                    Err(e) => Err(e),
                 }
             }
-            Err(format!("no free name for {}", path.display()))
-        });
+            SlotTarget::CwdNestedFile {
+                sub_path,
+                mode,
+                root_fd,
+            } => receive_to_cwd_nested(
+                &mut reader,
+                root_fd.as_raw_fd(),
+                &sub_path,
+                size,
+                mode,
+                &pulse,
+                self.epoch,
+            ),
+            SlotTarget::CwdDir {
+                sub_path,
+                mode,
+                root_fd,
+            } => receive_empty(&mut reader, alive).and_then(|()| {
+                if !pulse.on_way.load(Ordering::Relaxed) {
+                    return Err("the upload was cancelled".into());
+                }
+                if sub_path.is_empty() {
+                    let _ = unsafe { libc::fchmod(root_fd.as_raw_fd(), mode as libc::mode_t) };
+                    Ok(())
+                } else {
+                    let leaf_fd = ensure_subdir_chain_at(root_fd.as_raw_fd(), &sub_path)?;
+                    let _ = unsafe { libc::fchmod(leaf_fd.as_raw_fd(), mode as libc::mode_t) };
+                    Ok(())
+                }
+            }),
+        };
         let _ = writer.set_read_timeout(None);
-        if received.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
         // Waiting for the rest of the batch holds no stream slot: a batch may be as large as
         // the daemon's limit on open streams.
         drop(open);
@@ -1972,6 +2504,476 @@ fn free_space(dir: &Path) -> Result<u64, String> {
     let s = statvfs(dir)?;
     #[allow(clippy::unnecessary_cast)]
     Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
+/// Opens `cwd` as an anchored directory descriptor and verifies it is writable by this user.
+fn open_writable_cwd(raw_cwd: &str) -> Result<(PathBuf, OwnedFd), String> {
+    let c_cwd = CString::new(raw_cwd.as_bytes())
+        .map_err(|_| "working directory contains NUL byte".to_owned())?;
+    let fd = unsafe {
+        libc::open(
+            c_cwd.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("cannot upload to {raw_cwd}: {e}"));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("cannot inspect {raw_cwd}: {e}"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!("{raw_cwd} is not a directory"));
+    }
+    if unsafe { libc::access(c_cwd.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("cannot write to {raw_cwd}: {e}"));
+    }
+    Ok((PathBuf::from(raw_cwd), owned))
+}
+
+/// Collision-free candidate name for a file: `name`, `stem (2).ext`, `stem (3).ext`…
+fn collision_free_file_name(name: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        let (stem, ext) = split_ext(name);
+        return fit(stem, ext, "");
+    }
+    let (stem, ext) = split_ext(name);
+    fit(stem, ext, &format!(" ({})", attempt + 1))
+}
+
+/// Collision-free candidate name for a folder: `name`, `name (2)`, `name (3)`…
+fn collision_free_dir_name(name: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return fit(name, "", "");
+    }
+    fit(name, "", &format!(" ({})", attempt + 1))
+}
+
+/// Atomically creates a new directory inside `parent_fd` without overwriting any existing entry,
+/// trying `name`, `name (2)`, `name (3)`… and opening it with `O_DIRECTORY | O_NOFOLLOW`.
+fn create_unique_dir_at(
+    parent_fd: libc::c_int,
+    taken: &mut HashSet<String>,
+    name: &str,
+    mode: u32,
+) -> Result<(String, OwnedFd, u64, u64), String> {
+    let uid = unsafe { libc::geteuid() };
+    for attempt in 0..10_000u32 {
+        let candidate = collision_free_dir_name(name, attempt);
+        if taken.contains(&candidate.to_lowercase()) {
+            continue;
+        }
+        let c_name = CString::new(candidate.as_bytes())
+            .map_err(|_| "folder name contains NUL byte".to_owned())?;
+        if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), mode as libc::mode_t) } == 0 {
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let e = std::io::Error::last_os_error();
+                unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(format!("cannot open created folder {candidate}: {e}"));
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+                let e = std::io::Error::last_os_error();
+                drop(owned);
+                unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(format!("cannot inspect created folder {candidate}: {e}"));
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+                drop(owned);
+                return Err(format!(
+                    "created folder {candidate} was replaced unexpectedly"
+                ));
+            }
+            taken.insert(candidate.to_lowercase());
+            #[allow(clippy::unnecessary_cast)]
+            return Ok((candidate, owned, st.st_dev as u64, st.st_ino as u64));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            taken.insert(candidate.to_lowercase());
+            continue;
+        }
+        return Err(format!("cannot create folder {candidate}: {e}"));
+    }
+    Err(format!("no free folder name for {name}"))
+}
+
+/// Ensures every directory segment in `segments` exists under `root_fd`, creating missing ones
+/// and opening every step with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` so symlinks are never
+/// followed.
+fn ensure_subdir_chain_at(root_fd: libc::c_int, segments: &[String]) -> Result<OwnedFd, String> {
+    let dup_fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(format!(
+            "cannot duplicate directory handle: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    for seg in segments {
+        let c_seg = CString::new(seg.as_bytes())
+            .map_err(|_| "subdirectory name contains NUL byte".to_owned())?;
+        if unsafe { libc::mkdirat(current.as_raw_fd(), c_seg.as_ptr(), 0o755) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("cannot create subdirectory {seg}: {e}"));
+            }
+        }
+        let next_fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("cannot open subdirectory {seg}: {e}"));
+        }
+        let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(next.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        {
+            return Err(format!("{seg} is not a directory"));
+        }
+        current = next;
+    }
+    Ok(current)
+}
+
+/// Creates a new hidden staging file inside `dir_fd` using `O_CREAT | O_EXCL | O_NOFOLLOW`.
+fn create_part_at(dir_fd: libc::c_int) -> Result<(String, File, u64, u64), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..1000 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".thurm-upload-{}-{n}.part", std::process::id());
+        let c_name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            let file = unsafe { File::from_raw_fd(fd) };
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("cannot inspect staging file {name}: {e}"))?;
+            return Ok((name, file, meta.dev(), meta.ino()));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) {
+            return Err(format!("not enough free space on this host: {e}"));
+        }
+        return Err(format!("cannot create staging file: {e}"));
+    }
+    Err("no free staging file name".into())
+}
+
+fn fstatat_matches_file(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) -> bool {
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let same_id = (st.st_dev as u64, st.st_ino as u64) == (dev, ino);
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG && same_id
+}
+
+fn unlink_if_same_file_at(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
+    if !fstatat_matches_file(dir_fd, name, dev, ino) {
+        return;
+    }
+    if let Ok(c_name) = CString::new(name.as_bytes()) {
+        unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) };
+    }
+}
+
+struct OwnedDirStream(*mut libc::DIR);
+
+impl Drop for OwnedDirStream {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn remove_tree_if_same_dir_at(parent_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+    {
+        return;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (st.st_dev as u64, st.st_ino as u64) != (dev, ino)
+    {
+        return;
+    }
+    remove_tree_at(parent_fd, &c_name, 0);
+}
+
+fn remove_tree_at(parent_fd: libc::c_int, name: &CString, depth: usize) {
+    if depth > thurm_proto::MAX_UPLOAD_DEPTH + 8 {
+        return;
+    }
+    let child_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if child_fd < 0 {
+        return;
+    }
+    let child = unsafe { OwnedFd::from_raw_fd(child_fd) };
+    let dup_fd = unsafe { libc::fcntl(child.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd >= 0 {
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            unsafe { libc::close(dup_fd) };
+        } else {
+            let _dir = OwnedDirStream(dir_ptr);
+            loop {
+                let ent = unsafe { libc::readdir(dir_ptr) };
+                if ent.is_null() {
+                    break;
+                }
+                let raw = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                let bytes = raw.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                let Ok(entry_c) = CString::new(bytes) else {
+                    continue;
+                };
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        child.as_raw_fd(),
+                        entry_c.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    continue;
+                }
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    remove_tree_at(child.as_raw_fd(), &entry_c, depth + 1);
+                } else {
+                    unsafe { libc::unlinkat(child.as_raw_fd(), entry_c.as_ptr(), 0) };
+                }
+            }
+        }
+    }
+    drop(child);
+    unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+}
+
+/// Atomically publishes staged `part_name` into `dir_fd` at `dest_name` without overwriting.
+/// Falls back to exclusive `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` copy when the filesystem does
+/// not support hard links.
+fn link_or_copy_new_at(
+    dir_fd: libc::c_int,
+    part_name: &str,
+    part_file: &mut File,
+    part_dev: u64,
+    part_ino: u64,
+    dest_name: &str,
+    mode: u32,
+) -> Result<(u64, u64), std::io::Error> {
+    let c_part = CString::new(part_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in part name"))?;
+    let c_dest = CString::new(dest_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dest name"))?;
+    if unsafe { libc::linkat(dir_fd, c_part.as_ptr(), dir_fd, c_dest.as_ptr(), 0) } == 0 {
+        return Ok((part_dev, part_ino));
+    }
+    let err = std::io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM) | Some(libc::EOPNOTSUPP) | Some(libc::EXDEV)
+    ) {
+        return Err(err);
+    }
+    // Hard links unsupported on this mount: atomically create dest with O_CREAT | O_EXCL.
+    let dst_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_dest.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            (mode & 0o777) as libc::c_uint,
+        )
+    };
+    if dst_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut dst_file = unsafe { File::from_raw_fd(dst_fd) };
+    let copy_res = (|| -> std::io::Result<(u64, u64)> {
+        part_file.seek(SeekFrom::Start(0))?;
+        std::io::copy(part_file, &mut dst_file)?;
+        dst_file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+        dst_file.sync_all()?;
+        let meta = dst_file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    })();
+    if copy_res.is_err()
+        && let Ok(meta) = dst_file.metadata()
+    {
+        drop(dst_file);
+        unlink_if_same_file_at(dir_fd, dest_name, meta.dev(), meta.ino());
+    }
+    copy_res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_to_cwd_unique<R: Read>(
+    reader: &mut R,
+    cwd_fd: libc::c_int,
+    cwd_path: &Path,
+    name: &str,
+    size: u64,
+    mode: u32,
+    pulse: &Pulse,
+    epoch: Instant,
+) -> Result<(String, u64, u64), String> {
+    let (part_name, mut part_file, part_dev, part_ino) = create_part_at(cwd_fd)?;
+    let part_display = cwd_path.join(&part_name);
+    let alive = || {
+        pulse.touch(epoch);
+        pulse.on_way.load(Ordering::Relaxed)
+    };
+    let result = (|| -> Result<(String, u64, u64), String> {
+        receive_into(reader, &mut part_file, &part_display, size, alive)?;
+        if !pulse.on_way.load(Ordering::Relaxed) {
+            return Err("the upload was cancelled".into());
+        }
+        part_file
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|e| format!("cannot set permissions on {name}: {e}"))?;
+        if !fstatat_matches_file(cwd_fd, &part_name, part_dev, part_ino) {
+            return Err(format!("{name} staging file was replaced during upload"));
+        }
+        for attempt in 0..10_000u32 {
+            let candidate = collision_free_file_name(name, attempt);
+            match link_or_copy_new_at(
+                cwd_fd,
+                &part_name,
+                &mut part_file,
+                part_dev,
+                part_ino,
+                &candidate,
+                mode,
+            ) {
+                Ok((dev, ino)) => return Ok((candidate, dev, ino)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(write_part_error(&cwd_path.join(&candidate), e)),
+            }
+        }
+        Err(format!("no free file name for {name}"))
+    })();
+    drop(part_file);
+    unlink_if_same_file_at(cwd_fd, &part_name, part_dev, part_ino);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_to_cwd_nested<R: Read>(
+    reader: &mut R,
+    root_fd: libc::c_int,
+    sub_path: &[String],
+    size: u64,
+    mode: u32,
+    pulse: &Pulse,
+    epoch: Instant,
+) -> Result<(), String> {
+    let (file_name, dirs) = sub_path
+        .split_last()
+        .ok_or_else(|| "missing file name in folder upload".to_owned())?;
+    let parent_fd = ensure_subdir_chain_at(root_fd, dirs)?;
+    let (part_name, mut part_file, part_dev, part_ino) = create_part_at(parent_fd.as_raw_fd())?;
+    let part_display = PathBuf::from(sub_path.join("/"));
+    let alive = || {
+        pulse.touch(epoch);
+        pulse.on_way.load(Ordering::Relaxed)
+    };
+    let result = (|| -> Result<(), String> {
+        receive_into(reader, &mut part_file, &part_display, size, alive)?;
+        if !pulse.on_way.load(Ordering::Relaxed) {
+            return Err("the upload was cancelled".into());
+        }
+        part_file
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|e| format!("cannot set permissions on {file_name}: {e}"))?;
+        if !fstatat_matches_file(parent_fd.as_raw_fd(), &part_name, part_dev, part_ino) {
+            return Err(format!(
+                "{file_name} staging file was replaced during upload"
+            ));
+        }
+        link_or_copy_new_at(
+            parent_fd.as_raw_fd(),
+            &part_name,
+            &mut part_file,
+            part_dev,
+            part_ino,
+            file_name,
+            mode,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("duplicate file in folder upload: {}", sub_path.join("/"))
+            } else {
+                write_part_error(&part_display, e)
+            }
+        })
+    })();
+    drop(part_file);
+    unlink_if_same_file_at(parent_fd.as_raw_fd(), &part_name, part_dev, part_ino);
+    result
+}
+
+/// Drains a 0-byte directory stream until `End`.
+fn receive_empty<R: Read>(
+    reader: &mut R,
+    mut progress: impl FnMut() -> bool,
+) -> Result<(), String> {
+    match stream::read_frame(reader) {
+        Ok(Some(StreamFrame::End)) => {
+            if !progress() {
+                return Err("the upload was cancelled".into());
+            }
+            Ok(())
+        }
+        Ok(Some(StreamFrame::Data(_))) => Err("more than the 0 bytes announced arrived".into()),
+        Ok(Some(StreamFrame::Close(_))) => Err("the upload was cancelled".into()),
+        Ok(None) | Err(_) => Err("the connection was lost".into()),
+    }
 }
 
 #[cfg(test)]

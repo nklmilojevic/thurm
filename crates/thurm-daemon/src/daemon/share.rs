@@ -1001,6 +1001,7 @@ impl Daemon {
             | Request::DialAt { .. }
             | Request::StreamOpen { .. }
             | Request::UploadBegin { .. }
+            | Request::UploadBeginCwd { .. }
             | Request::DownloadBegin { .. }
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }

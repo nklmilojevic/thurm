@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
+use thurm_proto::UploadDestination;
 use thurm_remote::transfer::{
-    self, Cancel, Downloaded, Progress, TransferError, TransferErrorKind, Upload,
+    self, Cancel, Downloaded, Progress, TransferError, TransferErrorKind, Upload, UploadOptions,
 };
 
 use crate::{Ctx, client_ref, opt_str, thurm_client};
@@ -26,16 +28,23 @@ fn report(cb: thurm_transfer_cb, ctx: Ctx, value: serde_json::Value) {
     }
 }
 
-/// Reports progress once per MiB and at the end, so a large file does not flood the
-/// app with callbacks.
+/// Reports progress at the start, end, every 256 KiB, or every 50 ms so the pane header progress
+/// bar stays smooth without flooding the UI thread.
 fn progress(cb: thurm_transfer_cb, ctx: Ctx) -> impl FnMut(Progress) {
-    let mut last = None;
+    let mut last_step: Option<u64> = None;
+    let mut last_emit: Option<Instant> = None;
+    let mut last_total: Option<u64> = None;
     move |p: Progress| {
-        let step = p.done / (1 << 20);
-        if last == Some(step) && p.done != p.total {
+        let step = p.done / (256 * 1024);
+        let now = Instant::now();
+        let due_by_time = last_emit.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
+        let force = p.done == 0 || p.done == p.total || last_total != Some(p.total);
+        if !force && last_step == Some(step) && !due_by_time {
             return;
         }
-        last = Some(step);
+        last_step = Some(step);
+        last_emit = Some(now);
+        last_total = Some(p.total);
         report(cb, ctx, json!({ "done": p.done, "total": p.total }));
     }
 }
@@ -103,6 +112,19 @@ struct FileSpec {
     name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UploadPayload {
+    Files(Vec<FileSpec>),
+    WithOptions {
+        files: Vec<FileSpec>,
+        #[serde(default)]
+        destination: UploadDestination,
+        #[serde(default)]
+        allow_folders: bool,
+    },
+}
+
 /// The connection and its stream opener, for a thread to use after the call returns.
 fn host_of(
     c: &thurm_client,
@@ -120,10 +142,11 @@ fn host_of(
     Ok((c.client.clone(), opener))
 }
 
-/// Sends files to `pane`'s host as one batch: `files_json` is an array of `{"path": ...}`,
-/// with `"name"` to send one under another name. Returns the transfer's id (for
-/// `thurm_upload_cancel`), or 0 when it could not start; either way `cb` hears the end: on the
-/// transfer's thread, or for a 0, on the calling thread before this returns.
+/// Sends files (and optionally folders) to `pane`'s host as one batch: `files_json` is either a
+/// legacy array of `{"path": ...}` (with optional `"name"`) or an object
+/// `{"destination": "pane_cwd"|"drops", "allow_folders": bool, "files": [...]}`. Returns the
+/// transfer's id (for `thurm_upload_cancel`), or 0 when it could not start; either way `cb` hears
+/// the end: on the transfer's thread, or for a 0, on the calling thread before this returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_upload(
     client: *mut thurm_client,
@@ -140,10 +163,24 @@ pub unsafe extern "C" fn thurm_upload(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return fail("not connected".into());
     };
-    let specs: Vec<FileSpec> = match unsafe { opt_str(files_json) }.map(serde_json::from_str) {
-        Some(Ok(specs)) => specs,
+    let payload: UploadPayload = match unsafe { opt_str(files_json) }.map(serde_json::from_str) {
+        Some(Ok(payload)) => payload,
         Some(Err(e)) => return fail(format!("bad file list: {e}")),
         None => return fail("no file list".into()),
+    };
+    let (specs, options) = match payload {
+        UploadPayload::Files(specs) => (specs, UploadOptions::default()),
+        UploadPayload::WithOptions {
+            files,
+            destination,
+            allow_folders,
+        } => (
+            files,
+            UploadOptions {
+                destination,
+                allow_folders,
+            },
+        ),
     };
     let files: Vec<Upload> = specs
         .into_iter()
@@ -157,8 +194,15 @@ pub unsafe extern "C" fn thurm_upload(
         Err(e) => return fail(e),
     };
     start(cb, ctx, move |cancel| {
-        let sent =
-            transfer::upload_on(&client, opener.as_ref(), pane, &files, cancel, progress(cb, ctx));
+        let sent = transfer::upload_on_with_options(
+            &client,
+            opener.as_ref(),
+            pane,
+            &files,
+            options,
+            cancel,
+            progress(cb, ctx),
+        );
         finished(sent.as_ref().err())
     })
 }

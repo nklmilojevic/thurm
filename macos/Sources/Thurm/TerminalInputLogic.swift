@@ -458,9 +458,19 @@ enum TerminalTextInputLogic {
         return .none
     }
 
-    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
-        let base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil,
+                                 hasFolders: Bool = false) -> String {
+        let base: String
+        if hasFolders && totalBytes == 0 {
+            base = fileCount <= 1 ? "Uploading folder" : "Uploading \(fileCount) items"
+        } else {
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
+            if hasFolders {
+                base = fileCount <= 1 ? "Uploading folder, \(size)" : "Uploading \(fileCount) items, \(size)"
+            } else {
+                base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+            }
+        }
         if let fraction {
             let pct = Int((min(1, max(0, fraction)) * 100).rounded())
             if pct > 0 {
@@ -468,5 +478,12 @@ enum TerminalTextInputLogic {
             }
         }
         return base
+    }
+
+    static func uploadItemTitle(urls: [URL]) -> String {
+        guard let first = urls.first else { return "Upload" }
+        let name = first.lastPathComponent.isEmpty ? first.path : first.lastPathComponent
+        if urls.count == 1 { return name }
+        return "\(name) and \(urls.count - 1) more"
     }
 }

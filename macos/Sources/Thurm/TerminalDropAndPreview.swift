@@ -201,12 +201,30 @@ extension TerminalView {
         pane.isRemote && (transfersFiles ?? Core.shared.canTransfer(pane.host))
     }
 
+    enum UploadItemKind: Equatable {
+        case file(UInt64)
+        case folder
+    }
+
+    /// Classifies a local file URL via `lstat` without following symlinks: accepts regular files
+    /// and folders, rejecting symlinks, FIFOs, sockets, and device nodes.
+    static func uploadableItemKind(_ url: URL) -> UploadItemKind? {
+        guard url.isFileURL else { return nil }
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        switch st.st_mode & S_IFMT {
+        case S_IFREG:
+            return .file(UInt64(max(0, st.st_size)))
+        case S_IFDIR:
+            return .folder
+        default:
+            return nil
+        }
+    }
+
     static func regularFileSize(_ url: URL) -> UInt64? {
-        guard url.isFileURL,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular
-        else { return nil }
-        return (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        guard case .file(let size)? = uploadableItemKind(url) else { return nil }
+        return size
     }
 
     func paste(from pb: NSPasteboard) {
@@ -341,15 +359,15 @@ extension TerminalView {
         return nil
     }
 
-    /// What `pb` sends to a remote pane's host. Files copied with Finder's filename text or
-    /// dropped directly upload as regular files; explicit non-filename text pastes as text.
+    /// What `pb` sends to a remote pane's host. Files and folders copied with Finder's filename
+    /// text or dropped directly upload; explicit non-filename text pastes as text.
     static func uploadPlan(_ pb: NSPasteboard, pasting: Bool) -> UploadPlan {
         TerminalTextInputLogic.uploadPlan(
             fileURLs: PasteboardCache.shared.fileURLs(pb),
             hasImage: PasteboardCache.shared.hasImage(pb),
             stringValue: PasteboardCache.shared.string(pb),
             pasting: pasting,
-            isRegularFile: { regularFileSize($0) != nil }
+            isRegularFile: { uploadableItemKind($0) != nil }
         )
     }
 
@@ -392,35 +410,46 @@ extension TerminalView {
         return "Could not upload to \(host): \(e)"
     }
 
-    /// Sends what `plan` names to the pane's host as one batch, with a toast that shows how far
-    /// it got and can cancel it.
-    func startUpload(_ plan: UploadPlan, from pb: NSPasteboard, owned ownedURLs: [URL] = []) {
+    /// Sends what `plan` names to the pane's host as one batch, with a toast and pane header
+    /// indicator showing progress and allowing cancellation.
+    func startUpload(_ plan: UploadPlan, from pb: NSPasteboard, owned ownedURLs: [URL] = [],
+                     destination overrideDestination: UploadDestination? = nil) {
         let cleanup = {
             for url in ownedURLs { try? FileManager.default.removeItem(at: url) }
         }
         var files: [(path: String, name: String?)] = []
         var totalBytes: UInt64 = 0
         var owned = ownedURLs
+        var hasFolders = false
+        var destination: UploadDestination = overrideDestination ?? .paneCwd
+        var allowFolders = false
+        var displayTitle = "Upload"
         switch plan {
         case .none:
             cleanup()
             return
         case .invalidFile(let name):
             cleanup()
-            showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+            showToast("\"\(name)\" can't be uploaded. Select regular files or folders.", duration: 5)
             return
         case .files(let urls):
             for url in urls {
-                guard let size = Self.regularFileSize(url) else {
+                switch Self.uploadableItemKind(url) {
+                case .file(let size)?:
+                    let (sum, overflow) = totalBytes.addingReportingOverflow(size)
+                    totalBytes = overflow ? .max : sum
+                case .folder?:
+                    hasFolders = true
+                case nil:
                     cleanup()
                     let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-                    showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+                    showToast("\"\(name)\" can't be uploaded. Select regular files or folders.", duration: 5)
                     return
                 }
-                let (sum, overflow) = totalBytes.addingReportingOverflow(size)
-                totalBytes = overflow ? .max : sum
             }
             files = urls.map { ($0.path, nil) }
+            allowFolders = (destination == .paneCwd)
+            displayTitle = TerminalTextInputLogic.uploadItemTitle(urls: urls)
         case .image:
             guard let path = Self.saveDroppedImage(pb) else {
                 cleanup()
@@ -431,12 +460,51 @@ extension TerminalView {
             totalBytes = Self.regularFileSize(url) ?? 0
             files = [(path, url.lastPathComponent)]
             owned = [url] + ownedURLs
+            destination = .drops
+            allowFolders = false
+            displayTitle = url.lastPathComponent
         }
+        let uploadID = UUID()
         let item = PaneTransfer(
-            text: TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: totalBytes),
+            text: TerminalTextInputLogic.uploadToastTitle(
+                fileCount: files.count, totalBytes: totalBytes, hasFolders: hasFolders
+            ),
             revealed: false
         )
-        uploadQueue.append((files, totalBytes, item, owned))
+        let queued = uploading
+        uploadQueue.append((
+            id: uploadID,
+            files: files,
+            totalBytes: totalBytes,
+            hasFolders: hasFolders,
+            destination: destination,
+            allowFolders: allowFolders,
+            item: item,
+            owned: owned
+        ))
+        let cancelQueued: () -> Void = { [weak self] in
+            guard let self else { return }
+            if let idx = self.uploadQueue.firstIndex(where: { $0.id == uploadID }) {
+                let removed = self.uploadQueue.remove(at: idx)
+                for url in removed.owned { try? FileManager.default.removeItem(at: url) }
+                self.endTransfer(removed.item)
+            }
+            self.uploadStore.remove(id: uploadID, pane: self.pane)
+        }
+        item.cancel = cancelQueued
+        uploadStore.add(
+            PaneUploadItem(
+                id: uploadID,
+                pane: pane,
+                title: displayTitle,
+                isFolder: hasFolders,
+                itemCount: files.count,
+                doneBytes: 0,
+                totalBytes: totalBytes,
+                queued: queued
+            ),
+            cancel: cancelQueued
+        )
         beginTransfer(item, revealDelay: transferRevealDelay)
         sendNextUpload()
     }
@@ -451,6 +519,7 @@ extension TerminalView {
             uploadQueue.removeAll()
             for batch in remaining {
                 for url in batch.owned { try? FileManager.default.removeItem(at: url) }
+                uploadStore.remove(id: batch.id, pane: pane)
                 endTransfer(batch.item)
             }
             if !isDetached {
@@ -458,24 +527,45 @@ extension TerminalView {
             }
             return
         }
-        let (files, totalBytes, item, owned) = uploadQueue.removeFirst()
+        let batch = uploadQueue.removeFirst()
         let host = pane.host
+        let targetPane = pane
         uploading = true
         var finished = false
-        updateTransfer(item, TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: totalBytes))
-        let cancel = uploader(pane, files, { [weak self] p in
-            guard !finished else { return }
-            let shownTotal = p.total > 0 ? p.total : totalBytes
+        var cancelledLocally = false
+        uploadStore.update(id: batch.id, pane: targetPane, doneBytes: 0, totalBytes: batch.totalBytes, queued: false)
+        updateTransfer(
+            batch.item,
+            TerminalTextInputLogic.uploadToastTitle(
+                fileCount: batch.files.count, totalBytes: batch.totalBytes, hasFolders: batch.hasFolders
+            )
+        )
+        let rawCancel = uploader(pane, batch.files, batch.destination, batch.allowFolders, { [weak self] p in
+            guard !finished, !cancelledLocally else { return }
+            let shownTotal = p.total > 0 ? p.total : batch.totalBytes
+            self?.uploadStore.update(
+                id: batch.id,
+                pane: targetPane,
+                doneBytes: p.done,
+                totalBytes: shownTotal,
+                queued: false
+            )
             self?.updateTransfer(
-                item,
-                TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: shownTotal, fraction: p.fraction),
+                batch.item,
+                TerminalTextInputLogic.uploadToastTitle(
+                    fileCount: batch.files.count,
+                    totalBytes: shownTotal,
+                    fraction: p.fraction,
+                    hasFolders: batch.hasFolders
+                ),
                 fraction: p.fraction
             )
         }, { [weak self] outcome in
             finished = true
-            for url in owned { try? FileManager.default.removeItem(at: url) }
+            for url in batch.owned { try? FileManager.default.removeItem(at: url) }
             guard let self else { return }
-            self.endTransfer(item)
+            self.uploadStore.remove(id: batch.id, pane: targetPane)
+            self.endTransfer(batch.item)
             if outcome.cancelled {
                 // Silent cancel: dismiss progress notice with no error toast.
             } else if outcome.folder {
@@ -486,7 +576,14 @@ extension TerminalView {
             self.uploading = false
             self.sendNextUpload()
         })
-        item.cancel = cancel ?? {}
+        let cancelActive: () -> Void = { [weak self] in
+            guard !cancelledLocally else { return }
+            cancelledLocally = true
+            rawCancel?()
+            self?.uploadStore.remove(id: batch.id, pane: targetPane)
+        }
+        batch.item.cancel = cancelActive
+        uploadStore.setCancel(id: batch.id, pane: targetPane, cancel: cancelActive)
     }
 
     /// Downloads the file at `path` on this pane's host into `dir` (`~/Downloads`) under a
@@ -531,6 +628,7 @@ extension TerminalView {
         }
         uploadQueue.removeAll()
         for transfer in transfers { transfer.cancel() }
+        uploadStore.removeAll(for: pane)
     }
 
     // MARK: Transfer toast
@@ -836,7 +934,7 @@ extension TerminalView {
         prompt: "Insert",
         allowsMultipleSelection: true,
         canChooseFiles: true,
-        canChooseDirectories: false,
+        canChooseDirectories: true,
         resolvesAliases: false
     )
 
@@ -869,12 +967,12 @@ extension TerminalView {
                 showToast("Not connected to \(pane.host).", duration: 5)
                 return
             }
-            for url in urls where Self.regularFileSize(url) == nil {
+            for url in urls where Self.uploadableItemKind(url) == nil {
                 let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-                showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+                showToast("\"\(name)\" can't be uploaded. Select regular files or folders.", duration: 5)
                 return
             }
-            startUpload(.files(urls), from: NSPasteboard.general)
+            startUpload(.files(urls), from: NSPasteboard.general, destination: .paneCwd)
             return
         }
         let escaped = urls.compactMap { Self.shellEscape($0.path) }
@@ -951,7 +1049,7 @@ extension TerminalView {
                 showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
                 return
             }
-            startUpload(.files(urls), from: NSPasteboard.general, owned: urls)
+            startUpload(.files(urls), from: NSPasteboard.general, owned: urls, destination: .drops)
             return
         }
         let escaped = urls.compactMap { Self.shellEscape($0.path) }

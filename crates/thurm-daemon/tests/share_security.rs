@@ -1309,6 +1309,16 @@ fn read_only_and_privileged_rpc_prohibition() {
                 size: 1,
                 batch: None,
             },
+            Request::UploadBeginCwd {
+                pane,
+                name: "x".into(),
+                size: 1,
+                batch: None,
+                destination: thurm_proto::UploadDestination::PaneCwd,
+                entry_kind: thurm_proto::UploadEntryKind::File,
+                mode: None,
+                root_index: Some(0),
+            },
             Request::DownloadBegin {
                 pane,
                 path: "x".into(),

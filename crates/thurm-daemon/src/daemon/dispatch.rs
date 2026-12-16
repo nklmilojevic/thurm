@@ -502,6 +502,7 @@ impl Daemon {
             | Request::Ports { .. }
             // An upload's admission may walk and prune the kept drops.
             | Request::UploadBegin { .. }
+            | Request::UploadBeginCwd { .. }
             | Request::DownloadBegin { .. }
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }
@@ -2531,6 +2532,28 @@ impl Daemon {
                 size,
                 batch,
             } => {
+                let _exit = client.exit.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("the app sending the files went away".into());
+                }
+                if !self.with_input_pane(client.id, pane, |_, st| st.info.alive)? {
+                    return Err("This terminal has closed.".into());
+                }
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .upload_begin(self, client.id, principal, pane, &name, size, batch)
+                    .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
+            }
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
                 // Admitted while the client is still here, or not at all: its leaving waits for
                 // this, then ends what was admitted. (The request runs off its connection, which
                 // may have closed while it waited to.)
@@ -2542,12 +2565,57 @@ impl Daemon {
                 // open) takes no files,
                 // nor one whose input another client's attached terminal holds: refused now, not
                 // when the files have come and their paths cannot be typed.
-                if !self.with_input_pane(client.id, pane, |_, st| st.info.alive)? {
+                let (alive, reported_cwd, pid, fg_pgrp) =
+                    self.with_input_pane(client.id, pane, |_, st| {
+                        (
+                            st.info.alive,
+                            st.info.cwd.clone(),
+                            st.info.pid,
+                            st.pty.foreground_pgrp(),
+                        )
+                    })?;
+                if !alive {
                     return Err("This terminal has closed.".into());
                 }
+                let resolved_cwd = if destination == thurm_proto::UploadDestination::PaneCwd {
+                    let live_cwd = fg_pgrp
+                        .map(procinfo::behind_proxy)
+                        .and_then(procinfo::cwd)
+                        .or_else(|| pid.and_then(procinfo::cwd));
+                    match (live_cwd, reported_cwd) {
+                        (Some(live), Some(reported)) => {
+                            let same = match (std::fs::metadata(&live), std::fs::metadata(&reported))
+                            {
+                                (Ok(a), Ok(b)) => {
+                                    use std::os::unix::fs::MetadataExt;
+                                    (a.dev(), a.ino()) == (b.dev(), b.ino())
+                                }
+                                _ => false,
+                            };
+                            Some(if same { reported } else { live })
+                        }
+                        (Some(live), None) => Some(live),
+                        (None, reported) => reported,
+                    }
+                } else {
+                    None
+                };
                 let principal = client.principal.lock().clone().unwrap_or_default();
                 self.transfers
-                    .upload_begin(self, client.id, principal, pane, &name, size, batch)
+                    .upload_begin_with(
+                        self,
+                        client.id,
+                        principal,
+                        pane,
+                        &name,
+                        size,
+                        batch,
+                        destination,
+                        entry_kind,
+                        mode,
+                        root_index,
+                        resolved_cwd.as_deref(),
+                    )
                     .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
             }
             Request::DownloadBegin {

@@ -124,12 +124,13 @@ bool thurm_has_capability(thurm_client *client, const char *cap);
  * arguments, or no thread to run on). */
 typedef void (*thurm_transfer_cb)(void *ctx, const char *json);
 
-/* Send files to `pane`'s host as one batch. `files_json`: [{"path":"/local/file"}, or with
- * "name" to send it under another name]. Once all have landed, the daemon types their paths
- * into the pane; if one fails, nothing is typed or kept there. A cancel that reaches the
- * daemon before the batch is complete does the same; once the paths are typed it is too late,
- * and the final callback says the upload went ("error":null). A folder is refused
- * ("folder":true) before anything is sent. */
+/* Send files (and optionally folders) to `pane`'s host as one batch. `files_json` is either a
+ * legacy array [{"path":"/local/file"}, or with "name" to send it under another name] or an
+ * object {"destination":"pane_cwd"|"drops","allow_folders":bool,"files":[...]}. Once all have
+ * landed, the daemon types their top-level paths into the pane; if one fails, nothing is typed or
+ * kept there (existing files in the pane CWD are never overwritten or deleted). A cancel that
+ * reaches the daemon before the batch is complete does the same; once the paths are typed it is
+ * too late, and the final callback says the upload went ("error":null). */
 uint64_t thurm_upload(thurm_client *client, thurm_pane_id pane, const char *files_json,
                       thurm_transfer_cb cb, void *ctx);
 void thurm_upload_cancel(uint64_t transfer);
