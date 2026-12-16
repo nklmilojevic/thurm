@@ -2565,23 +2565,33 @@ impl Daemon {
                 // open) takes no files,
                 // nor one whose input another client's attached terminal holds: refused now, not
                 // when the files have come and their paths cannot be typed.
-                let (alive, reported_cwd, pid, fg_pgrp) =
+                let (alive, reported_cwd, pid, raw_pgrp) =
                     self.with_input_pane(client.id, pane, |_, st| {
                         (
                             st.info.alive,
                             st.info.cwd.clone(),
                             st.info.pid,
-                            st.pty.foreground_pgrp(),
+                            st.pty.terminal_pgrp(),
                         )
                     })?;
                 if !alive {
                     return Err("This terminal has closed.".into());
                 }
                 let resolved_cwd = if destination == thurm_proto::UploadDestination::PaneCwd {
-                    let live_cwd = fg_pgrp
-                        .map(procinfo::behind_proxy)
-                        .and_then(procinfo::cwd)
-                        .or_else(|| pid.and_then(procinfo::cwd));
+                    let live_cwd = match procinfo::cwd_pid(pid, raw_pgrp)
+                        .and_then(procinfo::cwd_path)
+                    {
+                        Some(path) => match path.into_os_string().into_string() {
+                            Ok(s) => Some(s),
+                            Err(_) => {
+                                return Err(
+                                    "the pane's working directory path is not valid UTF-8 and cannot be used for uploads"
+                                        .into(),
+                                );
+                            }
+                        },
+                        None => None,
+                    };
                     match (live_cwd, reported_cwd) {
                         (Some(live), Some(reported)) => {
                             let same = match (std::fs::metadata(&live), std::fs::metadata(&reported))

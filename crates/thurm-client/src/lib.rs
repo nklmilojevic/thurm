@@ -2179,9 +2179,13 @@ impl Client {
         )
     }
 
-    /// Like [`Client::upload_begin`], specifying CWD destination, entry kind, permission mode,
+    /// Like [`Client::upload_begin`], specifying destination, entry kind, permission mode,
     /// and top-level root index for direct-to-CWD file and folder uploads
     /// ([`thurm_proto::CAP_TRANSFER_CWD`]).
+    ///
+    /// `entry_kind` (other than [`thurm_proto::UploadEntryKind::File`]), `mode`, and `root_index`
+    /// apply only to [`thurm_proto::UploadDestination::PaneCwd`] and are rejected when
+    /// `destination` is [`thurm_proto::UploadDestination::Drops`].
     #[allow(clippy::too_many_arguments)]
     pub fn upload_begin_with(
         &self,
@@ -2197,10 +2201,20 @@ impl Client {
         if !self.has_capability(thurm_proto::CAP_TRANSFER) {
             return Err(ClientError::Daemon(NO_TRANSFER.into()));
         }
-        let needs_cwd_cap = destination != thurm_proto::UploadDestination::Drops
-            || entry_kind != thurm_proto::UploadEntryKind::File
-            || mode.is_some()
-            || root_index.is_some();
+        if destination == thurm_proto::UploadDestination::Drops {
+            if entry_kind != thurm_proto::UploadEntryKind::File {
+                return Err(ClientError::Daemon(
+                    "folders can only be uploaded to the pane working directory".into(),
+                ));
+            }
+            if mode.is_some() || root_index.is_some() {
+                return Err(ClientError::Daemon(
+                    "mode and root_index are only supported for pane working directory uploads"
+                        .into(),
+                ));
+            }
+        }
+        let needs_cwd_cap = destination != thurm_proto::UploadDestination::Drops;
         if needs_cwd_cap && !self.has_capability(thurm_proto::CAP_TRANSFER_CWD) {
             return Err(ClientError::Daemon(
                 "this host's thurmd needs an update to upload directly to the working directory or send folders".into(),

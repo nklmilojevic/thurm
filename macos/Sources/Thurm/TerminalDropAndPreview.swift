@@ -201,6 +201,10 @@ extension TerminalView {
         pane.isRemote && (transfersFiles ?? Core.shared.canTransfer(pane.host))
     }
 
+    var hostTakesCwdUploads: Bool {
+        pane.isRemote && (transfersCwd ?? Core.shared.canTransferCwd(pane.host))
+    }
+
     enum UploadItemKind: Equatable {
         case file(UInt64)
         case folder
@@ -232,6 +236,21 @@ extension TerminalView {
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: true) {
             case .none: break
+            case .files(let urls):
+                let hasFolders = urls.contains { Self.uploadableItemKind($0) == .folder }
+                if hasFolders {
+                    guard hostTakesCwdUploads else {
+                        showToast("Update thurmd on \(pane.host) to upload folders.", duration: 5)
+                        return
+                    }
+                    guard confirmCwdPasteAllowed(urls) else { return }
+                    startUpload(.files(urls), from: pb, destination: .paneCwd)
+                } else {
+                    // Ordinary Finder file paste stays in private Drops so pasting into a shared
+                    // directory never silently widens file visibility with source permission bits.
+                    startUpload(.files(urls), from: pb, destination: .drops)
+                }
+                return
             case let plan:
                 startUpload(plan, from: pb)
                 return
@@ -359,6 +378,23 @@ extension TerminalView {
         return nil
     }
 
+    /// Confirms pasting Finder folders directly into the pane's working directory, explaining that
+    /// CWD uploads inherit directory/source permissions rather than private Drops isolation.
+    private func confirmCwdPasteAllowed(_ urls: [URL]) -> Bool {
+        if let confirmCwdPaste {
+            return confirmCwdPaste(urls, pane.host)
+        }
+        let alert = NSAlert()
+        alert.messageText = urls.count == 1
+            ? "Upload folder to \(pane.host)'s working directory?"
+            : "Upload \(urls.count) items to \(pane.host)'s working directory?"
+        alert.informativeText = "Folders are uploaded directly into the pane's working directory with their source permissions rather than Private Drops. Anyone who can access that directory on \(pane.host) may be able to read them."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Upload to Working Directory")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     /// What `pb` sends to a remote pane's host. Files and folders copied with Finder's filename
     /// text or dropped directly upload; explicit non-filename text pastes as text.
     static func uploadPlan(_ pb: NSPasteboard, pasting: Bool) -> UploadPlan {
@@ -367,11 +403,11 @@ extension TerminalView {
             hasImage: PasteboardCache.shared.hasImage(pb),
             stringValue: PasteboardCache.shared.string(pb),
             pasting: pasting,
-            isRegularFile: { uploadableItemKind($0) != nil }
+            isUploadableItem: { uploadableItemKind($0) != nil }
         )
     }
 
-    /// **Send Copied Files**: the files on the pasteboard go to the host.
+    /// **Send Copied Files**: the files/folders on the pasteboard go to the pane's working directory.
     @objc func sendCopiedFiles(_ sender: Any?) {
         sendCopiedFiles(from: NSPasteboard.general)
     }
@@ -380,7 +416,25 @@ extension TerminalView {
         guard !isOffline, hostTakesFiles else { return }
         switch Self.uploadPlan(pb, pasting: false) {
         case .files(let urls):
-            startUpload(.files(urls), from: pb)
+            startUpload(.files(urls), from: pb, destination: .paneCwd)
+        case .invalidFile(let name):
+            startUpload(.invalidFile(name), from: pb)
+        case .image, .none:
+            showToast("No files were copied.")
+        }
+    }
+
+    /// **Send Copied Files to Private Drops**: sends copied regular files to the daemon's private
+    /// Drops directory (useful when the shell's working directory is read-only or shared).
+    @objc func sendCopiedFilesPrivately(_ sender: Any?) {
+        sendCopiedFilesPrivately(from: NSPasteboard.general)
+    }
+
+    func sendCopiedFilesPrivately(from pb: NSPasteboard) {
+        guard !isOffline, hostTakesFiles else { return }
+        switch Self.uploadPlan(pb, pasting: false) {
+        case .files(let urls):
+            startUpload(.files(urls), from: pb, destination: .drops)
         case .invalidFile(let name):
             startUpload(.invalidFile(name), from: pb)
         case .image, .none:
@@ -447,6 +501,16 @@ extension TerminalView {
                     return
                 }
             }
+            if destination == .drops && hasFolders {
+                cleanup()
+                showToast("Only regular files can be sent to Private Drops, not folders.", duration: 5)
+                return
+            }
+            if destination == .paneCwd && hasFolders && !hostTakesCwdUploads {
+                cleanup()
+                showToast("Update thurmd on \(pane.host) to upload folders.", duration: 5)
+                return
+            }
             files = urls.map { ($0.path, nil) }
             allowFolders = (destination == .paneCwd)
             displayTitle = TerminalTextInputLogic.uploadItemTitle(urls: urls)
@@ -482,26 +546,29 @@ extension TerminalView {
             item: item,
             owned: owned
         ))
+        let store = uploadStore
+        let targetPane = pane
         let cancelQueued: () -> Void = { [weak self] in
+            store.remove(id: uploadID, pane: targetPane)
             guard let self else { return }
             if let idx = self.uploadQueue.firstIndex(where: { $0.id == uploadID }) {
                 let removed = self.uploadQueue.remove(at: idx)
                 for url in removed.owned { try? FileManager.default.removeItem(at: url) }
                 self.endTransfer(removed.item)
             }
-            self.uploadStore.remove(id: uploadID, pane: self.pane)
         }
         item.cancel = cancelQueued
-        uploadStore.add(
+        store.add(
             PaneUploadItem(
                 id: uploadID,
-                pane: pane,
+                pane: targetPane,
                 title: displayTitle,
                 isFolder: hasFolders,
                 itemCount: files.count,
                 doneBytes: 0,
                 totalBytes: totalBytes,
-                queued: queued
+                queued: queued,
+                totalKnown: false
             ),
             cancel: cancelQueued
         )
@@ -512,6 +579,8 @@ extension TerminalView {
     /// Starts the first waiting batch, unless one is being sent.
     func sendNextUpload() {
         guard !uploading, !uploadQueue.isEmpty else { return }
+        let store = uploadStore
+        let targetPane = pane
         if isDetached || isOffline || !hostTakesFiles || SessionManager.shared.panes[pane]?.alive == false {
             let closed = isDetached || SessionManager.shared.panes[pane]?.alive == false
             let host = pane.host
@@ -519,7 +588,7 @@ extension TerminalView {
             uploadQueue.removeAll()
             for batch in remaining {
                 for url in batch.owned { try? FileManager.default.removeItem(at: url) }
-                uploadStore.remove(id: batch.id, pane: pane)
+                store.remove(id: batch.id, pane: targetPane)
                 endTransfer(batch.item)
             }
             if !isDetached {
@@ -529,11 +598,17 @@ extension TerminalView {
         }
         let batch = uploadQueue.removeFirst()
         let host = pane.host
-        let targetPane = pane
         uploading = true
         var finished = false
         var cancelledLocally = false
-        uploadStore.update(id: batch.id, pane: targetPane, doneBytes: 0, totalBytes: batch.totalBytes, queued: false)
+        store.update(
+            id: batch.id,
+            pane: targetPane,
+            doneBytes: 0,
+            totalBytes: batch.totalBytes,
+            queued: false,
+            totalKnown: false
+        )
         updateTransfer(
             batch.item,
             TerminalTextInputLogic.uploadToastTitle(
@@ -543,28 +618,34 @@ extension TerminalView {
         let rawCancel = uploader(pane, batch.files, batch.destination, batch.allowFolders, { [weak self] p in
             guard !finished, !cancelledLocally else { return }
             let shownTotal = p.total > 0 ? p.total : batch.totalBytes
-            self?.uploadStore.update(
+            // Keep zero-byte batches indeterminate while active so the toast never shows 100%
+            // before the daemon confirms completion.
+            let activeFraction: Double? = shownTotal > 0
+                ? min(1, max(0, Double(p.done) / Double(shownTotal)))
+                : nil
+            store.update(
                 id: batch.id,
                 pane: targetPane,
                 doneBytes: p.done,
                 totalBytes: shownTotal,
-                queued: false
+                queued: false,
+                totalKnown: true
             )
             self?.updateTransfer(
                 batch.item,
                 TerminalTextInputLogic.uploadToastTitle(
                     fileCount: batch.files.count,
                     totalBytes: shownTotal,
-                    fraction: p.fraction,
+                    fraction: activeFraction,
                     hasFolders: batch.hasFolders
                 ),
-                fraction: p.fraction
+                fraction: activeFraction
             )
         }, { [weak self] outcome in
             finished = true
+            store.remove(id: batch.id, pane: targetPane)
             for url in batch.owned { try? FileManager.default.removeItem(at: url) }
             guard let self else { return }
-            self.uploadStore.remove(id: batch.id, pane: targetPane)
             self.endTransfer(batch.item)
             if outcome.cancelled {
                 // Silent cancel: dismiss progress notice with no error toast.
@@ -576,14 +657,14 @@ extension TerminalView {
             self.uploading = false
             self.sendNextUpload()
         })
-        let cancelActive: () -> Void = { [weak self] in
+        let cancelActive: () -> Void = {
             guard !cancelledLocally else { return }
             cancelledLocally = true
             rawCancel?()
-            self?.uploadStore.remove(id: batch.id, pane: targetPane)
+            store.remove(id: batch.id, pane: targetPane)
         }
         batch.item.cancel = cancelActive
-        uploadStore.setCancel(id: batch.id, pane: targetPane, cancel: cancelActive)
+        store.setCancel(id: batch.id, pane: targetPane, cancel: cancelActive)
     }
 
     /// Downloads the file at `path` on this pane's host into `dir` (`~/Downloads`) under a
@@ -1400,6 +1481,9 @@ extension TerminalView {
             let sendItem = menu.addItem(withTitle: "Send Copied Files to \(pane.host)…",
                                         action: #selector(sendCopiedFiles(_:)), keyEquivalent: "")
             sendItem.target = self
+            let privateItem = menu.addItem(withTitle: "Send Copied Files to Private Drops on \(pane.host)…",
+                                           action: #selector(sendCopiedFilesPrivately(_:)), keyEquivalent: "")
+            privateItem.target = self
         }
         let pathItem = menu.addItem(withTitle: "Insert Path…", action: #selector(insertPath(_:)), keyEquivalent: "")
         pathItem.target = self

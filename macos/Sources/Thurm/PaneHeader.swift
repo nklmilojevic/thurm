@@ -46,7 +46,15 @@ final class PaneHeader: NSView {
     )
     private let badgeStack = NSStackView()
     var widgetStore: PluginWidgetStore = Extensions.shared.widgets
-    var uploadStore: PaneUploadStore = .shared
+    var uploadStore: PaneUploadStore = .shared {
+        didSet {
+            if oldValue !== uploadStore {
+                observeUploadStore()
+                updateUploadsBadge()
+            }
+        }
+    }
+    private nonisolated(unsafe) var uploadStoreObserver: NSObjectProtocol?
     private let buttons = NSStackView()
     private var chatButton: HeaderButton?
     private var moreButton: HeaderButton?
@@ -237,11 +245,82 @@ final class PaneHeader: NSView {
         ])
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
                                        owner: self))
+        observeUploadStore()
         update(focused: false)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        if let uploadStoreObserver {
+            NotificationCenter.default.removeObserver(uploadStoreObserver)
+        }
+    }
+
+    private func observeUploadStore() {
+        if let uploadStoreObserver {
+            NotificationCenter.default.removeObserver(uploadStoreObserver)
+            self.uploadStoreObserver = nil
+        }
+        guard case .pane(let myPane) = surface else { return }
+        uploadStoreObserver = NotificationCenter.default.addObserver(
+            forName: PaneUploadStore.didChangeNotification,
+            object: uploadStore,
+            queue: .main
+        ) { [weak self] note in
+            let changedPane = note.userInfo?[PaneUploadStore.paneUserInfoKey] as? PaneKey
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if changedPane == nil || changedPane == myPane {
+                    self.updateUploadsBadge()
+                }
+            }
+        }
+    }
+
+    /// Updates only this pane header's uploads badge without refreshing sibling headers or backdrop.
+    private func updateUploadsBadge() {
+        guard case .pane(let pane) = surface else { return }
+        let cfg = SessionManager.shared.config
+        let labelFont = NSFont.monospacedDigitSystemFont(ofSize: HeaderBadgeButton.labelFontSize, weight: .medium)
+        let wasHidden = uploadsButton.isHidden
+        if let uploads = uploadStore.summary(for: pane) {
+            let accent = cfg.chrome.accent
+            let restTint = accent.withAlphaComponent(focused ? 0.92 : 0.72)
+            let hoverTint = accent.withAlphaComponent(1.0)
+            let text = uploads.badgeText
+            uploadsButton.configure(HeaderBadgeButton.Style(
+                symbolName: "arrow.up.circle.fill",
+                accessibilityDescription: "Uploads",
+                normalIconTint: restTint,
+                hoverIconTint: hoverTint,
+                normalText: NSAttributedString(
+                    string: text,
+                    attributes: [.font: labelFont, .foregroundColor: restTint]
+                ),
+                hoverText: NSAttributedString(
+                    string: text,
+                    attributes: [.font: labelFont, .foregroundColor: hoverTint]
+                ),
+                hoverFill: accent.withAlphaComponent(0.14)
+            ))
+            uploadsButton.toolTip = uploads.toolTipText
+            uploadsButton.setAccessibilityLabel(uploads.accessibilityLabelText)
+            if uploadsButton.isHidden {
+                uploadsButton.isHidden = false
+            }
+            uploadsPopover.applyThemeIfOpen()
+        } else {
+            if !uploadsButton.isHidden {
+                uploadsButton.isHidden = true
+            }
+            uploadsPopover.close()
+        }
+        if uploadsButton.isHidden != wasHidden {
+            updatePluginBadgeBudget()
+        }
     }
 
     override var isFlipped: Bool { true }
@@ -813,38 +892,7 @@ final class PaneHeader: NSView {
         } else if !todoButton.isHidden {
             todoButton.isHidden = true
         }
-        if let uploads = uploadStore.summary(for: pane) {
-            let accent = cfg.chrome.accent
-            let restTint = accent.withAlphaComponent(focused ? 0.92 : 0.72)
-            let hoverTint = accent.withAlphaComponent(1.0)
-            let text = uploads.badgeText
-            uploadsButton.configure(HeaderBadgeButton.Style(
-                symbolName: "arrow.up.circle.fill",
-                accessibilityDescription: "Active uploads",
-                normalIconTint: restTint,
-                hoverIconTint: hoverTint,
-                normalText: NSAttributedString(
-                    string: text,
-                    attributes: [.font: labelFont, .foregroundColor: restTint]
-                ),
-                hoverText: NSAttributedString(
-                    string: text,
-                    attributes: [.font: labelFont, .foregroundColor: hoverTint]
-                ),
-                hoverFill: accent.withAlphaComponent(0.14)
-            ))
-            uploadsButton.toolTip = uploads.toolTipText
-            uploadsButton.setAccessibilityLabel(uploads.accessibilityLabelText)
-            if uploadsButton.isHidden {
-                uploadsButton.isHidden = false
-            }
-            uploadsPopover.applyThemeIfOpen()
-        } else {
-            if !uploadsButton.isHidden {
-                uploadsButton.isHidden = true
-            }
-            uploadsPopover.close()
-        }
+        updateUploadsBadge()
         let pluginBadges = widgetStore.paneBadges(for: pane, target: .header)
         hasPluginBadges = !pluginBadges.isEmpty
         pluginBadgeStack.update(badges: pluginBadges, chrome: cfg.chrome)

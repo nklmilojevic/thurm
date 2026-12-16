@@ -28,24 +28,29 @@ fn report(cb: thurm_transfer_cb, ctx: Ctx, value: serde_json::Value) {
     }
 }
 
-/// Reports progress at the start, end, every 256 KiB, or every 50 ms so the pane header progress
-/// bar stays smooth without flooding the UI thread.
+/// Reports progress on the first update, whenever `total` changes, on completion, and at most
+/// once every 50 ms for ordinary intermediate updates so fast transfers never flood the UI thread.
 fn progress(cb: thurm_transfer_cb, ctx: Ctx) -> impl FnMut(Progress) {
-    let mut last_step: Option<u64> = None;
+    progress_with(move |p| {
+        report(cb, ctx, json!({ "done": p.done, "total": p.total }));
+    })
+}
+
+fn progress_with(mut emit: impl FnMut(Progress)) -> impl FnMut(Progress) {
     let mut last_emit: Option<Instant> = None;
     let mut last_total: Option<u64> = None;
     move |p: Progress| {
-        let step = p.done / (256 * 1024);
         let now = Instant::now();
-        let due_by_time = last_emit.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
-        let force = p.done == 0 || p.done == p.total || last_total != Some(p.total);
-        if !force && last_step == Some(step) && !due_by_time {
+        let first_or_boundary =
+            last_emit.is_none() || p.done == p.total || last_total != Some(p.total);
+        if !first_or_boundary
+            && last_emit.is_some_and(|t| now.duration_since(t) < Duration::from_millis(50))
+        {
             return;
         }
-        last_step = Some(step);
         last_emit = Some(now);
         last_total = Some(p.total);
-        report(cb, ctx, json!({ "done": p.done, "total": p.total }));
+        emit(p);
     }
 }
 
@@ -113,16 +118,20 @@ struct FileSpec {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadOptionsPayload {
+    files: Vec<FileSpec>,
+    #[serde(default)]
+    destination: UploadDestination,
+    #[serde(default)]
+    allow_folders: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum UploadPayload {
     Files(Vec<FileSpec>),
-    WithOptions {
-        files: Vec<FileSpec>,
-        #[serde(default)]
-        destination: UploadDestination,
-        #[serde(default)]
-        allow_folders: bool,
-    },
+    WithOptions(UploadOptionsPayload),
 }
 
 /// The connection and its stream opener, for a thread to use after the call returns.
@@ -170,11 +179,11 @@ pub unsafe extern "C" fn thurm_upload(
     };
     let (specs, options) = match payload {
         UploadPayload::Files(specs) => (specs, UploadOptions::default()),
-        UploadPayload::WithOptions {
+        UploadPayload::WithOptions(UploadOptionsPayload {
             files,
             destination,
             allow_folders,
-        } => (
+        }) => (
             files,
             UploadOptions {
                 destination,
@@ -481,5 +490,77 @@ mod tests {
 
         unsafe { crate::thurm_disconnect(client) };
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn upload_payload_rejects_unknown_option_keys_and_preserves_legacy_array() {
+        // Legacy array still parses.
+        let legacy: UploadPayload =
+            serde_json::from_str(r#"[{"path":"/tmp/a.txt"}]"#).expect("legacy array must parse");
+        assert!(matches!(legacy, UploadPayload::Files(v) if v.len() == 1));
+
+        // Valid options object with defaults omitted parses with Drops / allow_folders=false.
+        let defaults: UploadPayload = serde_json::from_str(r#"{"files":[{"path":"/tmp/a.txt"}]}"#)
+            .expect("options object with defaults must parse");
+        assert!(matches!(
+            defaults,
+            UploadPayload::WithOptions(UploadOptionsPayload {
+                destination: UploadDestination::Drops,
+                allow_folders: false,
+                ..
+            })
+        ));
+
+        // Misspelled `destination` key MUST be rejected instead of silently defaulting to Drops.
+        let err = serde_json::from_str::<UploadPayload>(
+            r#"{"destinaton":"pane_cwd","allow_folders":true,"files":[{"path":"/tmp/a.txt"}]}"#,
+        )
+        .err()
+        .expect("unknown option key must fail deserialization");
+        let _ = err;
+    }
+
+    #[test]
+    fn progress_throttles_fast_intermediate_updates_and_emits_boundaries() {
+        let emitted = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        let mut cb = progress_with(|p| emitted.borrow_mut().push((p.done, p.total)));
+
+        // First update emits immediately.
+        cb(Progress {
+            done: 0,
+            total: 10 * 1024 * 1024,
+        });
+        // Rapid multi-MiB intermediate updates within <50ms must be suppressed.
+        for mb in 1..=9 {
+            cb(Progress {
+                done: mb * 1024 * 1024,
+                total: 10 * 1024 * 1024,
+            });
+        }
+        assert_eq!(*emitted.borrow(), vec![(0, 10 * 1024 * 1024)]);
+
+        // Total change emits immediately.
+        cb(Progress {
+            done: 9 * 1024 * 1024,
+            total: 12 * 1024 * 1024,
+        });
+        assert_eq!(
+            *emitted.borrow(),
+            vec![(0, 10 * 1024 * 1024), (9 * 1024 * 1024, 12 * 1024 * 1024)]
+        );
+
+        // Completion emits immediately even within <50ms.
+        cb(Progress {
+            done: 12 * 1024 * 1024,
+            total: 12 * 1024 * 1024,
+        });
+        assert_eq!(
+            *emitted.borrow(),
+            vec![
+                (0, 10 * 1024 * 1024),
+                (9 * 1024 * 1024, 12 * 1024 * 1024),
+                (12 * 1024 * 1024, 12 * 1024 * 1024),
+            ]
+        );
     }
 }

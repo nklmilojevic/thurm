@@ -88,11 +88,16 @@ final class RemoteDropTests: XCTestCase {
     }
 
     /// A remote pane whose host takes files, its uploads going to a `FakeTransfers`.
-    private func remotePane(takesFiles: Bool = true, revealDelay: TimeInterval = 0) -> (TerminalView, FakeTransfers) {
+    private func remotePane(
+        takesFiles: Bool = true,
+        takesCwd: Bool? = nil,
+        revealDelay: TimeInterval = 0
+    ) -> (TerminalView, FakeTransfers) {
         let view = TerminalView(pane: PaneKey("devbox", 7))
         // No connection in the tests: the pane would show as offline and take no input.
         view.setOffline(nil)
         view.transfersFiles = takesFiles
+        view.transfersCwd = takesCwd ?? takesFiles
         view.transferRevealDelay = revealDelay
         view.uploadStore = PaneUploadStore(notifiesChrome: false)
         let fake = FakeTransfers()
@@ -335,20 +340,27 @@ final class RemoteDropTests: XCTestCase {
     func testAViewGoingAwayEndsItsTransfers() throws {
         let fake = FakeTransfers()
         let before = drops()
+        let pane = PaneKey("devbox", 8)
+        let store = PaneUploadStore(notifiesChrome: false)
         autoreleasepool {
-            let view = TerminalView(pane: PaneKey("devbox", 8))
+            let view = TerminalView(pane: pane)
             view.setOffline(nil)
             view.transfersFiles = true
+            view.transfersCwd = true
             view.transferRevealDelay = 0
+            view.uploadStore = store
             view.uploader = fake.upload
             pb.clearContents()
             pb.setData(png, forType: .png)
             view.paste(from: pb)
             view.paste(from: pb)
+            XCTAssertEqual(store.uploads(for: pane).count, 2)
         }
-        // The one being sent is cancelled; the one waiting is dropped with its image.
+        // The one being sent is cancelled; the one waiting is dropped with its image;
+        // both rows are removed from the shared store even though the view is gone.
         XCTAssertEqual(fake.started.count, 1)
         XCTAssertEqual(fake.cancels, 1)
+        XCTAssertTrue(store.uploads(for: pane).isEmpty, "upload rows must be cleared after view deallocation")
         let left = drops().subtracting(before)
         XCTAssertEqual(left.map(\.path), [fake.started[0][0]].map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         // The sent one's image goes when its upload ends, and the dropped one never starts.
@@ -357,6 +369,7 @@ final class RemoteDropTests: XCTestCase {
         fake.finish[0](cancelled)
         XCTAssertEqual(drops().subtracting(before), [])
         XCTAssertEqual(fake.started.count, 1)
+        XCTAssertTrue(store.uploads(for: pane).isEmpty)
     }
 
     func testAPreviewBeingFetchedShowsProgressAndCancels() throws {
@@ -858,18 +871,41 @@ final class RemoteDropTests: XCTestCase {
     }
 
     func testPaneHeaderUploadsBadgeAndPopoverProgressAndIndividualCancel() throws {
+        _ = NSApplication.shared
         let (view, fake) = remotePane()
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 520, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
         let header = PaneHeader(pane: view.pane)
         header.uploadStore = view.uploadStore
         header.frame = NSRect(x: 0, y: 0, width: 480, height: PaneHeader.height)
+        window.contentView?.addSubview(header)
+        window.orderFront(nil)
         header.update(focused: true)
+        window.layoutIfNeeded()
         XCTAssertFalse(header.isUploadsBadgeVisibleForTesting)
+
+        // A sibling header for a different pane sharing the store must stay unaffected.
+        let otherHeader = PaneHeader(pane: PaneKey("devbox", 99))
+        otherHeader.uploadStore = view.uploadStore
+        otherHeader.frame = NSRect(x: 0, y: 40, width: 480, height: PaneHeader.height)
+        window.contentView?.addSubview(otherHeader)
+        XCTAssertFalse(otherHeader.isUploadsBadgeVisibleForTesting)
 
         let firstFile = try file("report.pdf")
         let folder = dir.appendingPathComponent("my-project", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-        // Drop #1 starts immediately; Drop #2 queues behind it.
+        // Drop #1 starts immediately; Drop #2 queues behind it. Pane-scoped notifications update
+        // `header` automatically without calling `header.update(...)`.
         pb.clearContents()
         pb.writeObjects([firstFile] as [NSURL])
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
@@ -878,41 +914,50 @@ final class RemoteDropTests: XCTestCase {
         pb.writeObjects([folder] as [NSURL])
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
 
-        header.update(focused: true)
         XCTAssertTrue(header.isUploadsBadgeVisibleForTesting)
+        XCTAssertFalse(otherHeader.isUploadsBadgeVisibleForTesting)
         XCTAssertEqual(view.uploadStore.uploads(for: view.pane).count, 2)
 
-        // Progress updates reflect in both store and header badge.
+        // Progress updates reflect in the header badge automatically via pane-scoped observation.
         fake.progress[0](TransferProgress(done: 4, total: 10))
-        header.update(focused: true)
         XCTAssertEqual(header.uploadsBadgeTextForTesting, "2 · 40%")
+        XCTAssertTrue(header.uploadsBadgeToolTipForTesting?.contains("1 active, 1 waiting") == true)
 
-        // Open the uploads popover from the header button and inspect items.
+        // Lay out the header so `uploadsButton` has a real frame inside the visible window before
+        // opening the popover.
+        header.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+
+        // Open the real displayed popover from the header button and inspect rendered rows.
         header.clickUploadsBadgeForTesting()
+        let popover = try XCTUnwrap(header.uploadsPopoverForTesting)
+        XCTAssertTrue(popover.isShown, "popover must actually display when header is mounted in a window")
         let controller = try XCTUnwrap(header.uploadsPopoverControllerForTesting)
-        let items = controller.itemsForTesting
-        XCTAssertEqual(items.count, 2)
-        XCTAssertEqual(items[0].title, "report.pdf")
-        XCTAssertEqual(items[0].percentage, 40)
-        XCTAssertFalse(items[0].queued)
-        XCTAssertEqual(items[1].title, "my-project")
-        XCTAssertTrue(items[1].isFolder)
-        XCTAssertTrue(items[1].queued)
+        XCTAssertEqual(controller.headerCountTextForTesting, "1 active, 1 waiting")
+        XCTAssertEqual(controller.rowTitlesForTesting, ["report.pdf", "my-project"])
+        XCTAssertTrue(controller.rowDetailsForTesting[0].contains("40%"))
+        XCTAssertEqual(controller.rowDetailsForTesting[1], "Waiting…")
 
-        // Cancel the queued folder transfer directly from the popover before it ever starts.
-        controller.cancelItemForTesting(id: items[1].id)
+        // Click the real Cancel NSButton on the queued folder row before it ever starts.
+        let buttonsAfterOpen = controller.rowCancelButtonsForTesting
+        XCTAssertEqual(buttonsAfterOpen.count, 2)
+        buttonsAfterOpen[1].performClick(nil)
         XCTAssertEqual(view.uploadStore.uploads(for: view.pane).count, 1)
         XCTAssertEqual(fake.cancels, 0, "cancelling a queued item should not cancel the active FFI handle")
-        header.update(focused: true)
         XCTAssertEqual(header.uploadsBadgeTextForTesting, "40%")
+        XCTAssertEqual(controller.headerCountTextForTesting, "1 active")
+        XCTAssertTrue(popover.isShown)
 
-        // Cancel the active file transfer from the popover: immediately invokes Rust/FFI cancel and clears UI.
-        controller.cancelItemForTesting(id: items[0].id)
+        // Click the real Cancel NSButton on the active file row: immediately cancels Rust/FFI,
+        // clears UI, and closes the visible popover.
+        let remainingButtons = controller.rowCancelButtonsForTesting
+        XCTAssertEqual(remainingButtons.count, 1)
+        remainingButtons[0].performClick(nil)
         XCTAssertEqual(fake.cancels, 1)
         XCTAssertEqual(fake.cancelledIndices, [0])
         XCTAssertTrue(view.uploadStore.uploads(for: view.pane).isEmpty)
-        header.update(focused: true)
         XCTAssertFalse(header.isUploadsBadgeVisibleForTesting)
+        XCTAssertFalse(popover.isShown, "visible popover must close after the last row is cancelled")
         XCTAssertNil(header.uploadsPopoverForTesting)
 
         // Late completion from Rust finishes cleanly without starting the cancelled queued folder.
@@ -922,6 +967,175 @@ final class RemoteDropTests: XCTestCase {
         XCTAssertEqual(fake.started.count, 1)
         XCTAssertNil(view.shownTransfer)
         XCTAssertNil(view.shownMessage)
+    }
+
+    func testUploadSummaryDistinguishesQueuedFromActive() {
+        let loneQueued = PaneUploadSummary(
+            activeCount: 0,
+            queuedCount: 1,
+            doneBytes: 0,
+            totalBytes: 100,
+            leadingTitle: "archive.zip"
+        )
+        XCTAssertEqual(loneQueued.badgeText, "Waiting")
+        XCTAssertTrue(loneQueued.toolTipText.contains("Waiting to upload archive.zip"))
+        XCTAssertFalse(loneQueued.toolTipText.contains("Uploading"))
+        XCTAssertEqual(loneQueued.accessibilityLabelText, "Waiting to upload archive.zip")
+
+        let twoQueued = PaneUploadSummary(
+            activeCount: 0,
+            queuedCount: 2,
+            doneBytes: 0,
+            totalBytes: 200,
+            leadingTitle: "a.txt"
+        )
+        XCTAssertEqual(twoQueued.badgeText, "2 waiting")
+        XCTAssertTrue(twoQueued.toolTipText.contains("2 waiting uploads"))
+        XCTAssertEqual(twoQueued.accessibilityLabelText, "2 waiting uploads")
+
+        let mixed = PaneUploadSummary(
+            activeCount: 1,
+            queuedCount: 1,
+            doneBytes: 50,
+            totalBytes: 100,
+            leadingTitle: "a.txt"
+        )
+        XCTAssertEqual(mixed.badgeText, "2 · 50%")
+        XCTAssertTrue(mixed.toolTipText.contains("2 uploads (1 active, 1 waiting, 50%)"))
+        XCTAssertFalse(mixed.toolTipText.contains("2 active"))
+        XCTAssertTrue(mixed.accessibilityLabelText.contains("1 active, 1 waiting"))
+    }
+
+    func testSendCopiedFilesPrivatelyUsesDropsAndRejectsFolders() throws {
+        let regular = try file("secret.env")
+        let folder = dir.appendingPathComponent("src-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let (view, fake) = remotePane()
+
+        // Regular files go to private Drops with allowFolders == false.
+        pb.clearContents()
+        pb.writeObjects([regular] as [NSURL])
+        view.sendCopiedFilesPrivately(from: pb)
+        XCTAssertEqual(fake.started, [[regular.path]])
+        XCTAssertEqual(fake.startedDestinations, [.drops])
+        XCTAssertEqual(fake.startedAllowFolders, [false])
+        fake.finish[0](TransferOutcome())
+
+        // Folders are refused for Private Drops with a clear toast and zero uploader calls.
+        pb.clearContents()
+        pb.writeObjects([regular, folder] as [NSURL])
+        view.sendCopiedFilesPrivately(from: pb)
+        XCTAssertEqual(fake.started.count, 1)
+        XCTAssertEqual(view.shownMessage, "Only regular files can be sent to Private Drops, not folders.")
+    }
+
+    func testOlderDaemonWithoutTransferCwdRejectsFoldersWithUpgradeToastAndKeepsFileFallback() throws {
+        let regular = try file("note.txt")
+        let folder = dir.appendingPathComponent("proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        // 1. Host has `transfer` but NOT `transfer-cwd`.
+        let (olderView, olderFake) = remotePane(takesFiles: true, takesCwd: false)
+        pb.clearContents()
+        pb.writeObjects([regular, folder] as [NSURL])
+        XCTAssertTrue(olderView.performDragOperation(FakeDrag(pb)))
+        XCTAssertTrue(olderFake.started.isEmpty, "folder batch must be rejected before enqueueing")
+        XCTAssertTrue(olderView.uploadStore.uploads(for: olderView.pane).isEmpty)
+        XCTAssertEqual(olderView.shownMessage, "Update thurmd on devbox to upload folders.")
+
+        // Regular-file-only drops still reach the uploader so Rust falls back to private Drops.
+        pb.clearContents()
+        pb.writeObjects([regular] as [NSURL])
+        XCTAssertTrue(olderView.performDragOperation(FakeDrag(pb)))
+        XCTAssertEqual(olderFake.started, [[regular.path]])
+        XCTAssertEqual(olderFake.startedDestinations, [.paneCwd])
+        olderFake.finish[0](TransferOutcome())
+
+        // 2. Host with NO `transfer` capability at all rejects file drops outright.
+        let (noTransferView, noTransferFake) = remotePane(takesFiles: false, takesCwd: false)
+        pb.clearContents()
+        pb.writeObjects([regular] as [NSURL])
+        XCTAssertEqual(noTransferView.draggingEntered(FakeDrag(pb)), [])
+        XCTAssertFalse(noTransferView.performDragOperation(FakeDrag(pb)))
+        XCTAssertTrue(noTransferFake.started.isEmpty)
+    }
+
+    func testFinderPasteRoutingKeepsRegularFilesInDropsAndConfirmsFolderCwdPaste() throws {
+        let regular = try file("creds.txt")
+        let folder = dir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let (view, fake) = remotePane()
+
+        // Pasting regular Finder files preserves private Drops (does not silently widen visibility in CWD).
+        pb.clearContents()
+        pb.writeObjects([regular] as [NSURL])
+        pb.setString("creds.txt", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started, [[regular.path]])
+        XCTAssertEqual(fake.startedDestinations, [.drops])
+        XCTAssertEqual(fake.startedAllowFolders, [false])
+        fake.finish[0](TransferOutcome())
+
+        // Pasting a Finder folder asks explicit confirmation; declining starts nothing.
+        var confirmCalls = 0
+        view.confirmCwdPaste = { urls, host in
+            confirmCalls += 1
+            XCTAssertEqual(urls, [folder])
+            XCTAssertEqual(host, "devbox")
+            return false
+        }
+        pb.clearContents()
+        pb.writeObjects([folder] as [NSURL])
+        pb.setString("assets", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(fake.started.count, 1)
+
+        // Accepting confirmation uploads the folder to .paneCwd.
+        view.confirmCwdPaste = { _, _ in true }
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started.count, 2)
+        XCTAssertEqual(fake.startedDestinations.last, .paneCwd)
+        XCTAssertEqual(fake.startedAllowFolders.last, true)
+        fake.finish[1](TransferOutcome())
+
+        // Ordinary text paste and image paste remain unchanged.
+        pb.clearContents()
+        pb.setString("echo hello", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.typed, ["echo hello"])
+
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started.count, 3)
+        XCTAssertEqual(fake.startedDestinations.last, .drops)
+        fake.finish[2](TransferOutcome())
+    }
+
+    func testZeroByteUploadStaysIndeterminateUntilFinished() throws {
+        let emptyFolder = dir.appendingPathComponent("empty-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyFolder, withIntermediateDirectories: true)
+        let (view, fake) = remotePane()
+
+        pb.clearContents()
+        pb.writeObjects([emptyFolder] as [NSURL])
+        XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+
+        // Before first progress update: preparing.
+        let beforeItem = try XCTUnwrap(view.uploadStore.uploads(for: view.pane).first)
+        XCTAssertEqual(beforeItem.detailText, "Preparing…")
+
+        // First progress reports a known 0-byte total: neither toast nor popover may show 100% or stay on "Preparing…".
+        fake.progress[0](TransferProgress(done: 0, total: 0))
+        let activeItem = try XCTUnwrap(view.uploadStore.uploads(for: view.pane).first)
+        XCTAssertTrue(activeItem.totalKnown)
+        XCTAssertEqual(activeItem.detailText, "Uploading…")
+        XCTAssertEqual(activeItem.fraction, 0)
+        XCTAssertFalse(view.shownTransfer?.contains("100%") == true, "toast must not show 100% for active 0-byte upload: \(view.shownTransfer ?? "")")
+
+        fake.finish[0](TransferOutcome())
+        XCTAssertTrue(view.uploadStore.uploads(for: view.pane).isEmpty)
     }
 }
 

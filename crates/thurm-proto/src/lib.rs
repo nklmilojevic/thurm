@@ -178,8 +178,8 @@ pub const CAP_PORT_EVENTS_V2: &str = "port-events-v2";
 /// [`Request::UploadBegin`] and [`Request::DownloadBegin`]. Implies [`CAP_STREAMS`].
 pub const CAP_TRANSFER: &str = "transfer";
 
-/// The daemon accepts CWD-targeted and recursive folder uploads in [`Request::UploadBegin`]
-/// (`destination`, `entry_kind`, `mode`, `root_index`). Implies [`CAP_TRANSFER`].
+/// The daemon accepts CWD-targeted and recursive folder uploads via [`Request::UploadBeginCwd`].
+/// Implies [`CAP_TRANSFER`].
 pub const CAP_TRANSFER_CWD: &str = "transfer-cwd";
 
 /// The daemon copies files to and from paths its caller names: it answers [`Request::CopyTo`]
@@ -1644,6 +1644,11 @@ pub enum Request {
         entry_kind: UploadEntryKind,
         #[serde(default)]
         mode: Option<u32>,
+        /// Groups entries belonging to the same top-level dropped source (every file and
+        /// directory inside one dropped folder shares a `root_index`, while distinct top-level
+        /// sources use distinct indices). The daemon allocates one collision-free root per index
+        /// and pastes completed top-level paths in ascending `root_index` order. When omitted,
+        /// defaults to the entry's `batch.index` (or `0` when sent outside a batch).
         #[serde(default)]
         root_index: Option<u32>,
     },
@@ -6353,8 +6358,9 @@ mod tests {
 
     #[test]
     fn upload_begin_wire_compat_and_rel_path_validation() {
-        // UploadBeginCwd round-trips over postcard and JSON without shifting existing CAPABILITIES.
-        assert_eq!(CAPABILITIES.last(), Some(&CAP_TRANSFER_CWD));
+        // UploadBeginCwd round-trips over postcard and JSON, advertises CAP_TRANSFER_CWD,
+        // and keeps its Postcard enum tag pinned at 141.
+        assert!(CAPABILITIES.contains(&CAP_TRANSFER_CWD));
         let req = Request::UploadBeginCwd {
             pane: 1,
             name: "proj/src/main.rs".into(),
@@ -6369,28 +6375,79 @@ mod tests {
             mode: Some(0o644),
             root_index: Some(0),
         };
-        let encoded = postcard::to_stdvec(&req).unwrap();
+        let expected_tag = postcard::to_allocvec(&141u32).unwrap();
+        let encoded = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(
+            &encoded[..expected_tag.len()],
+            expected_tag.as_slice(),
+            "Request::UploadBeginCwd Postcard tag must stay 141"
+        );
         let decoded: Request = postcard::from_bytes(&encoded).unwrap();
         match decoded {
             Request::UploadBeginCwd {
                 pane,
                 name,
                 size,
+                batch,
                 destination,
                 entry_kind,
                 mode,
                 root_index,
-                ..
             } => {
                 assert_eq!(pane, 1);
                 assert_eq!(name, "proj/src/main.rs");
                 assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over postcard");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
                 assert_eq!(destination, UploadDestination::PaneCwd);
                 assert_eq!(entry_kind, UploadEntryKind::File);
                 assert_eq!(mode, Some(0o644));
                 assert_eq!(root_index, Some(0));
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Fixed JSON wire fixture contract.
+        let expected_json = concat!(
+            r#"{"UploadBeginCwd":{"#,
+            r#""pane":1,"#,
+            r#""name":"proj/src/main.rs","#,
+            r#""size":12,"#,
+            r#""batch":{"id":"b1","index":0,"count":2},"#,
+            r#""destination":"pane_cwd","#,
+            r#""entry_kind":"file","#,
+            r#""mode":420,"#,
+            r#""root_index":0"#,
+            r#"}}"#
+        );
+        assert_eq!(serde_json::to_string(&req).unwrap(), expected_json);
+        let from_json: Request = serde_json::from_str(expected_json).unwrap();
+        match from_json {
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
+                assert_eq!(pane, 1);
+                assert_eq!(name, "proj/src/main.rs");
+                assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over JSON");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
+                assert_eq!(destination, UploadDestination::PaneCwd);
+                assert_eq!(entry_kind, UploadEntryKind::File);
+                assert_eq!(mode, Some(0o644));
+                assert_eq!(root_index, Some(0));
+            }
+            other => panic!("unexpected JSON variant: {other:?}"),
         }
 
         // Relative path validation.

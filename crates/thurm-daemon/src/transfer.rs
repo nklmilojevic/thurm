@@ -1,10 +1,22 @@
-//! Files to and from this host on byte streams ([`thurm_proto::CAP_TRANSFER`]).
+//! Files to and from this host on byte streams ([`thurm_proto::CAP_TRANSFER`] and
+//! [`thurm_proto::CAP_TRANSFER_CWD`]).
 //!
-//! Uploads land in `<state>/drops/<pane>/<batch>/<name>`, written under `.parts/` and moved
-//! into place once exactly the size announced has arrived. When the last file of a batch lands,
-//! the daemon pastes their paths into the pane (bracketed paste applies) and only then closes
-//! the batch's streams `Ok`. A file that fails, or the client going away, deletes the batch and
-//! types nothing.
+//! Two upload destinations are supported:
+//! - **Private Drops** ([`thurm_proto::UploadDestination::Drops`], [`thurm_proto::CAP_TRANSFER`]):
+//!   files land in `<state>/drops/<pane>/<batch>/<name>`, staged under `.parts/` and moved into
+//!   place once exactly the announced bytes arrive. Completed Drops batches are automatically
+//!   pruned by age ([`KEEP`]) and quota ([`MAX_KEPT`]).
+//! - **Pane working directory** ([`thurm_proto::UploadDestination::PaneCwd`],
+//!   [`thurm_proto::CAP_TRANSFER_CWD`]): regular files and recursive folder trees are assembled in
+//!   a private `0o700` staging directory inside the pane's anchored working directory, have their
+//!   permissions applied once complete, and are published atomically without overwriting existing
+//!   entries (appending ` (2)`, ` (3)`…). Direct uploads remain in the working directory after
+//!   completion and are never pruned by Drops retention.
+//!
+//! When the last entry of a batch lands, the daemon verifies the published paths, pastes them
+//! into the pane (bracketed paste applies), and only then closes the batch's streams `Ok`. A
+//! failure, cancellation, or client disconnect before completion rolls back only tracked
+//! upload-created entries (never deleting unowned files) and types nothing.
 //!
 //! Downloads send one regular file, resolved against the pane's working directory.
 //!
@@ -14,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -149,32 +161,73 @@ enum BatchDest {
     PaneCwd {
         dir: PathBuf,
         dir_fd: Arc<OwnedFd>,
-        /// Top-level items allocated in `dir_fd`, ordered by `root_index` for typing.
+        cwd_dev: u64,
+        cwd_ino: u64,
+        /// Private `0o700` staging directory inside `dir_fd`, removed once published or rolled back.
+        stage_name: String,
+        stage_fd: Arc<OwnedFd>,
+        stage_dev: u64,
+        stage_ino: u64,
+        /// Top-level items ordered by `root_index` for publishing and typing.
         roots: BTreeMap<u32, CwdRoot>,
-        /// Top-level files published into `dir_fd` during this batch, for safe rollback.
-        created_top_files: Vec<CreatedFile>,
+        /// Distinct directory paths already counted in inode/block admission, keyed by `(root_idx, rel_path)`.
+        reserved_dirs: HashSet<(u32, Vec<String>)>,
         /// Cumulative bytes reserved across this batch.
         total_bytes: u64,
     },
 }
 
+#[derive(Clone)]
 struct CreatedFile {
     name: String,
     dev: u64,
     ino: u64,
 }
 
+struct CwdDirEntry {
+    fd: Arc<OwnedFd>,
+    dev: u64,
+    ino: u64,
+    rel_path: Vec<String>,
+}
+
+struct CwdCreatedFile {
+    rel_path: Vec<String>,
+    dev: u64,
+    ino: u64,
+}
+
+/// Synchronized per-folder-root staging and publication state for a `PaneCwd` batch.
+struct CwdRootStage {
+    stage_name: String,
+    stage_fd: Arc<OwnedFd>,
+    dev: u64,
+    ino: u64,
+    /// Allocated directories inside this root, keyed by exact source relative path (`[]` = root).
+    dirs_by_path: HashMap<Vec<String>, CwdDirEntry>,
+    /// Reverse `(dev, ino) -> exact relative path` map to detect case-insensitive dir collisions.
+    path_by_inode: HashMap<(u64, u64), Vec<String>>,
+    /// Recorded modes from explicit `CwdDir` entries, applied bottom-up after descendants land.
+    dir_modes: HashMap<Vec<String>, u32>,
+    /// Upload-created files inside this root, tracked by exact rel_path + `(dev, ino)` for rollback.
+    created_files: Vec<CwdCreatedFile>,
+    /// Final published directory name inside `cwd_fd` once atomically moved out of `stage_fd`.
+    published_name: Option<String>,
+}
+
+struct CwdFileStage {
+    original_name: String,
+    stage_name: String,
+    staged_id: Option<(u64, u64)>,
+    published: Option<CreatedFile>,
+}
+
+#[derive(Clone)]
 enum CwdRoot {
-    File {
-        final_path: Option<PathBuf>,
-    },
+    File(Arc<Mutex<CwdFileStage>>),
     Dir {
         original_name: String,
-        allocated_name: String,
-        full_path: PathBuf,
-        dir_fd: Arc<OwnedFd>,
-        dev: u64,
-        ino: u64,
+        stage: Arc<Mutex<CwdRootStage>>,
     },
 }
 
@@ -197,24 +250,42 @@ impl BatchDest {
             }
             Self::PaneCwd {
                 dir_fd,
+                stage_name,
+                stage_fd,
+                stage_dev,
+                stage_ino,
                 roots,
-                created_top_files,
                 ..
             } => {
-                for f in created_top_files {
-                    unlink_if_same_file_at(dir_fd.as_raw_fd(), &f.name, f.dev, f.ino);
-                }
                 for root in roots.values() {
-                    if let CwdRoot::Dir {
-                        allocated_name,
-                        dev,
-                        ino,
-                        ..
-                    } = root
-                    {
-                        remove_tree_if_same_dir_at(dir_fd.as_raw_fd(), allocated_name, *dev, *ino);
+                    match root {
+                        CwdRoot::File(file_stage) => {
+                            let fs = file_stage.lock();
+                            if let Some(ref f) = fs.published {
+                                unlink_if_same_file_at(dir_fd.as_raw_fd(), &f.name, f.dev, f.ino);
+                            }
+                            if let Some((dev, ino)) = fs.staged_id {
+                                unlink_if_same_file_at(
+                                    stage_fd.as_raw_fd(),
+                                    &fs.stage_name,
+                                    dev,
+                                    ino,
+                                );
+                            }
+                        }
+                        CwdRoot::Dir { stage, .. } => {
+                            let s = stage.lock();
+                            if let Some(ref published) = s.published_name {
+                                // Never recursively remove a visible directory: unlink only tracked
+                                // upload-created files and rmdir owned directories only when empty.
+                                cleanup_tracked_root_at(dir_fd.as_raw_fd(), published, &s);
+                            } else {
+                                cleanup_tracked_root_at(stage_fd.as_raw_fd(), &s.stage_name, &s);
+                            }
+                        }
                     }
                 }
+                rmdir_if_same_dir_at(dir_fd.as_raw_fd(), stage_name, *stage_dev, *stage_ino);
             }
         }
     }
@@ -225,6 +296,9 @@ struct Batch {
     client: u64,
     /// The client's name for it; `None` for a file sent alone.
     id: Option<String>,
+    /// Filesystem device ID (`st_dev`) of the batch's destination directory, used to group
+    /// pending disk-space and inode reservations per mount across both Drops and PaneCwd.
+    fs_id: u64,
     dest: BatchDest,
     count: u32,
     files: BTreeMap<u32, Slot>,
@@ -278,27 +352,30 @@ enum SlotTarget {
         path: PathBuf,
     },
     CwdTopFile {
-        root_index: u32,
-        name: String,
         mode: u32,
-        cwd_fd: Arc<OwnedFd>,
-        cwd_path: PathBuf,
+        stage_fd: Arc<OwnedFd>,
+        file_stage: Arc<Mutex<CwdFileStage>>,
     },
     CwdNestedFile {
         sub_path: Vec<String>,
         mode: u32,
-        root_fd: Arc<OwnedFd>,
+        root_stage: Arc<Mutex<CwdRootStage>>,
     },
     CwdDir {
         sub_path: Vec<String>,
         mode: u32,
-        root_fd: Arc<OwnedFd>,
+        root_stage: Arc<Mutex<CwdRootStage>>,
     },
 }
 
 struct Slot {
     target: SlotTarget,
     size: u64,
+    is_dir: bool,
+    /// Bytes already written to the staging file while in `SlotState::Writing`.
+    written: Arc<AtomicU64>,
+    /// Unallocated inodes reserved for this slot while still `SlotState::Reserved`.
+    pending_inodes: u64,
     state: SlotState,
     /// When its ticket was given: unused past the ticket's life, the file can never come.
     reserved: Instant,
@@ -431,8 +508,16 @@ impl Transfers {
         if entry_kind == UploadEntryKind::Directory && size != 0 {
             return Err("a directory upload cannot carry file data".into());
         }
-        if destination == UploadDestination::Drops && entry_kind == UploadEntryKind::Directory {
-            return Err("folder uploads require the pane working directory destination".into());
+        if destination == UploadDestination::Drops {
+            if entry_kind == UploadEntryKind::Directory {
+                return Err("folder uploads require the pane working directory destination".into());
+            }
+            if mode.is_some() || root_index.is_some() {
+                return Err(
+                    "mode and root_index are only supported for pane working directory uploads"
+                        .into(),
+                );
+            }
         }
         let rel_components: Option<Vec<String>> = if destination == UploadDestination::PaneCwd {
             let parts = thurm_proto::validate_upload_rel_path(name)?;
@@ -579,41 +664,90 @@ impl Transfers {
                         "the pane's working directory is not known; cannot upload files here"
                             .to_owned()
                     })?;
-                let (cwd_path, cwd_fd) = open_writable_cwd(raw_cwd)?;
-                Some((cwd_path, Arc::new(cwd_fd)))
+                let (cwd_path, cwd_fd, cwd_dev, cwd_ino) = open_writable_cwd(raw_cwd)?;
+                Some((cwd_path, Arc::new(cwd_fd), cwd_dev, cwd_ino))
             } else {
                 None
             };
 
-            let check_dir = match (&new_cwd, existing.and_then(|s| st.batches.get(&s))) {
-                (Some((p, _)), _) => p.clone(),
-                (
-                    None,
-                    Some(Batch {
-                        dest: BatchDest::PaneCwd { dir, .. },
-                        ..
-                    }),
-                ) => dir.clone(),
-                _ => return Err("the pane's working directory is not available".into()),
-            };
-            let pending_cwd: u64 = st
-                .batches
-                .values()
-                .filter(|b| !b.dest.is_drops())
-                .flat_map(|b| b.files.values().filter(move |f| on_way(b, f)))
-                .map(|f| charge(f.size))
-                .sum();
-            let free = free_space(&check_dir)?;
-            let need = if entry_kind == UploadEntryKind::Directory {
-                block()
-            } else {
-                charge(size)
+            let (check_dir, check_fd, fs_id) =
+                match (&new_cwd, existing.and_then(|s| st.batches.get(&s))) {
+                    (Some((p, fd, dev, _)), _) => (p.clone(), fd.clone(), *dev),
+                    (
+                        None,
+                        Some(Batch {
+                            fs_id,
+                            dest: BatchDest::PaneCwd { dir, dir_fd, .. },
+                            ..
+                        }),
+                    ) => (dir.clone(), dir_fd.clone(), *fs_id),
+                    _ => return Err("the pane's working directory is not available".into()),
+                };
+
+            // Compute new directories this slot will allocate (staging dir, root stage dir, and
+            // any not-yet-accounted nested directory prefixes).
+            let mut new_nested_dirs: Vec<Vec<String>> = Vec::new();
+            let mut new_root_dir = false;
+            if !is_top_file {
+                let existing_dest = existing.and_then(|s| st.batches.get(&s));
+                let has_root = existing_dest.is_some_and(|b| {
+                    matches!(&b.dest, BatchDest::PaneCwd { roots, .. } if roots.contains_key(&root_idx))
+                });
+                if !has_root {
+                    new_root_dir = true;
+                }
+                let dir_segs = if entry_kind == UploadEntryKind::Directory {
+                    &components[1..]
+                } else {
+                    &components[1..components.len().saturating_sub(1)]
+                };
+                for depth in 1..=dir_segs.len() {
+                    let prefix = dir_segs[..depth].to_vec();
+                    let already = existing_dest.is_some_and(|b| {
+                        matches!(
+                            &b.dest,
+                            BatchDest::PaneCwd { reserved_dirs, .. }
+                            if reserved_dirs.contains(&(root_idx, prefix.clone()))
+                        )
+                    });
+                    if !already {
+                        new_nested_dirs.push(prefix);
+                    }
+                }
             }
-            .saturating_add(pending_cwd);
-            if free < need {
+            let new_stage_dir = u64::from(existing.is_none());
+            let new_dirs_count =
+                new_stage_dir + u64::from(new_root_dir) + new_nested_dirs.len() as u64;
+            let slot_file_inode = u64::from(entry_kind == UploadEntryKind::File);
+            let slot_inodes = new_dirs_count.saturating_add(slot_file_inode);
+            let slot_bytes = new_dirs_count
+                .saturating_mul(block())
+                .saturating_add(if entry_kind == UploadEntryKind::File {
+                    charge(size)
+                } else {
+                    0
+                });
+
+            let (pending_bytes, pending_inodes) = pending_on_fs(&st.batches, fs_id);
+            let free_inodes = free_files_fd(check_fd.as_raw_fd(), &check_dir)?;
+            let needed_inodes = MIN_FREE_FILES
+                .saturating_add(pending_inodes)
+                .saturating_add(slot_inodes);
+            if free_inodes < needed_inodes {
                 return Err(format!(
-                    "not enough free space in {} for {name}",
-                    check_dir.display()
+                    "this host's disk can take too few more files ({free_inodes} left)"
+                ));
+            }
+            let free_bytes = free_space_fd(check_fd.as_raw_fd(), &check_dir)?;
+            let needed_bytes = MIN_FREE
+                .saturating_add(pending_bytes)
+                .saturating_add(slot_bytes);
+            if free_bytes < needed_bytes {
+                return Err(format!(
+                    "not enough free space in {} for {name}: {} MiB free, and {} GiB must stay free",
+                    check_dir.display(),
+                    free_bytes >> 20,
+                    MIN_FREE >> 30
                 ));
             }
 
@@ -635,18 +769,33 @@ impl Transfers {
             };
 
             let created = existing.is_none();
-            if let Some((cwd_path, cwd_fd)) = new_cwd {
+            if let Some((cwd_path, cwd_fd, cwd_dev, cwd_ino)) = new_cwd {
+                let (stage_name, stage_fd, stage_dev, stage_ino) =
+                    match create_private_stage_dir_at(cwd_fd.as_raw_fd()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            release();
+                            return Err(e);
+                        }
+                    };
                 st.batches.insert(
                     serial,
                     Batch {
                         pane,
                         client,
                         id,
+                        fs_id,
                         dest: BatchDest::PaneCwd {
                             dir: cwd_path,
                             dir_fd: cwd_fd,
+                            cwd_dev,
+                            cwd_ino,
+                            stage_name,
+                            stage_fd: Arc::new(stage_fd),
+                            stage_dev,
+                            stage_ino,
                             roots: BTreeMap::new(),
-                            created_top_files: Vec::new(),
+                            reserved_dirs: HashSet::new(),
                             total_bytes: 0,
                         },
                         count,
@@ -663,9 +812,9 @@ impl Transfers {
             let slot_res: Result<SlotTarget, String> = (|| {
                 let b = st.batches.get_mut(&serial).expect("batch just inserted");
                 let BatchDest::PaneCwd {
-                    dir,
-                    dir_fd,
+                    stage_fd,
                     roots,
+                    reserved_dirs,
                     total_bytes,
                     ..
                 } = &mut b.dest
@@ -673,53 +822,76 @@ impl Transfers {
                     unreachable!("PaneCwd batch")
                 };
                 if is_top_file {
-                    roots.insert(root_idx, CwdRoot::File { final_path: None });
+                    let file_stage = Arc::new(Mutex::new(CwdFileStage {
+                        original_name: components[0].clone(),
+                        stage_name: format!("f{root_idx}"),
+                        staged_id: None,
+                        published: None,
+                    }));
+                    roots.insert(root_idx, CwdRoot::File(file_stage.clone()));
                     *total_bytes = next_total;
                     Ok(SlotTarget::CwdTopFile {
-                        root_index: root_idx,
-                        name: components[0].clone(),
                         mode: file_mode,
-                        cwd_fd: dir_fd.clone(),
-                        cwd_path: dir.clone(),
+                        stage_fd: stage_fd.clone(),
+                        file_stage,
                     })
                 } else {
-                    let root_fd = if let Some(CwdRoot::Dir { dir_fd, .. }) = roots.get(&root_idx) {
-                        dir_fd.clone()
+                    let root_stage = if let Some(CwdRoot::Dir { stage, .. }) = roots.get(&root_idx)
+                    {
+                        stage.clone()
                     } else {
-                        let (allocated_name, child_fd, dev, ino) = create_unique_dir_at(
-                            dir_fd.as_raw_fd(),
-                            &mut b.names,
-                            &components[0],
-                            dir_mode,
-                        )?;
+                        let stage_name = format!("r{root_idx}");
+                        let (child_fd, dev, ino) =
+                            create_staged_root_dir_at(stage_fd.as_raw_fd(), &stage_name)?;
                         let child_fd = Arc::new(child_fd);
-                        let full_path = dir.join(&allocated_name);
+                        let mut dirs_by_path = HashMap::new();
+                        dirs_by_path.insert(
+                            Vec::new(),
+                            CwdDirEntry {
+                                fd: child_fd.clone(),
+                                dev,
+                                ino,
+                                rel_path: Vec::new(),
+                            },
+                        );
+                        let mut path_by_inode = HashMap::new();
+                        path_by_inode.insert((dev, ino), Vec::new());
+                        let stage = Arc::new(Mutex::new(CwdRootStage {
+                            stage_name,
+                            stage_fd: child_fd,
+                            dev,
+                            ino,
+                            dirs_by_path,
+                            path_by_inode,
+                            dir_modes: HashMap::new(),
+                            created_files: Vec::new(),
+                            published_name: None,
+                        }));
                         roots.insert(
                             root_idx,
                             CwdRoot::Dir {
                                 original_name: components[0].clone(),
-                                allocated_name,
-                                full_path,
-                                dir_fd: child_fd.clone(),
-                                dev,
-                                ino,
+                                stage: stage.clone(),
                             },
                         );
-                        child_fd
+                        stage
                     };
+                    for prefix in &new_nested_dirs {
+                        reserved_dirs.insert((root_idx, prefix.clone()));
+                    }
                     *total_bytes = next_total;
                     let sub_path = components[1..].to_vec();
                     if entry_kind == UploadEntryKind::Directory {
                         Ok(SlotTarget::CwdDir {
                             sub_path,
                             mode: dir_mode,
-                            root_fd,
+                            root_stage,
                         })
                     } else {
                         Ok(SlotTarget::CwdNestedFile {
                             sub_path,
                             mode: file_mode,
-                            root_fd,
+                            root_stage,
                         })
                     }
                 }
@@ -737,11 +909,18 @@ impl Transfers {
             };
 
             let b = st.batches.get_mut(&serial).expect("batch just found");
+            // Stage dir and root stage dir were already created on disk above; only nested dirs
+            // and the file itself remain pending until the writer runs.
+            let remaining_pending_inodes =
+                (new_nested_dirs.len() as u64).saturating_add(slot_file_inode);
             b.files.insert(
                 index,
                 Slot {
                     target,
                     size,
+                    is_dir: entry_kind == UploadEntryKind::Directory,
+                    written: Arc::new(AtomicU64::new(0)),
+                    pending_inodes: remaining_pending_inodes,
                     state: SlotState::Reserved,
                     reserved: Instant::now(),
                 },
@@ -751,27 +930,18 @@ impl Transfers {
         }
 
         // Legacy / Drops destination: <state>/drops/<pane>/<batch>/<name>.
-        // What files on their way have yet to take: all of one not started, the rest of one
-        // being written (what it wrote is out of the free space already).
-        let pending: u64 = st
-            .batches
-            .values()
-            .filter(|b| b.dest.is_drops())
-            .flat_map(|b| {
-                b.files
-                    .iter()
-                    .filter(move |(_, f)| on_way(b, f))
-                    .map(move |(index, f)| (b, *index, f))
-            })
-            .map(|(b, index, f)| match (f.state, b.dest.drops_dir()) {
-                (SlotState::Writing, Some(dir)) => {
-                    let written = std::fs::metadata(dir.join(PARTS).join(index.to_string()))
-                        .map_or(0, |m| m.len());
-                    charge(f.size.saturating_sub(written))
-                }
-                _ => charge(f.size),
-            })
-            .sum();
+        make_private_dir(&self.root)?;
+        let drops_fs_id = std::fs::metadata(&self.root)
+            .map(|m| m.dev())
+            .map_err(|e| format!("cannot inspect {}: {e}", self.root.display()))?;
+        // Validate strict shell-quoting compatibility before allocating a ticket or receiving bytes.
+        let cleaned_drop_name = clean_name(name);
+        crate::shell::try_shell_quote_strict(&self.root.join(&cleaned_drop_name).to_string_lossy())
+            .map_err(str::to_owned)?;
+        // What files on their way on this filesystem have yet to take: all of one not started,
+        // the rest of one being written (what it wrote is out of the free space already), across
+        // both Drops and PaneCwd batches sharing the same mount.
+        let (pending, pending_inodes) = pending_on_fs(&st.batches, drops_fs_id);
         // Everything on its way or landed in a batch still open counts, with this file, against
         // what is kept: older drops make room, and what cannot fit is refused before a byte.
         let active: u64 = st
@@ -808,7 +978,6 @@ impl Transfers {
         }
         // The disk keeps its floor: kept drops may give way for it, but only if enough of them
         // can, and only once the file is admitted.
-        make_private_dir(&self.root)?;
         let need = charge(size)
             .saturating_add(dir_cost)
             .saturating_add(pending)
@@ -841,7 +1010,7 @@ impl Transfers {
         } else {
             0
         };
-        let files_needed = new_dirs + u64::from(existing.is_none()) + 2;
+        let files_needed = new_dirs + u64::from(existing.is_none()) + 2 + pending_inodes;
         let files = free_files(&self.root)?;
         let files_short = (MIN_FREE_FILES + files_needed).saturating_sub(files);
         let too_few_files =
@@ -897,6 +1066,7 @@ impl Transfers {
                     pane,
                     client,
                     id,
+                    fs_id: drops_fs_id,
                     dest: BatchDest::Drops { dir },
                     count,
                     files: BTreeMap::new(),
@@ -973,13 +1143,16 @@ impl Transfers {
             }
         }
         let b = st.batches.get_mut(&serial).expect("batch just found");
-        let name = unique_name(&mut b.names, &clean_name(name));
+        let name = unique_name(&mut b.names, &cleaned_drop_name);
         let path = b.dest.drops_dir().expect("drops batch").join(&name);
         b.files.insert(
             index,
             Slot {
                 target: SlotTarget::Drops { path },
                 size,
+                is_dir: false,
+                written: Arc::new(AtomicU64::new(0)),
+                pending_inodes: 1,
                 state: SlotState::Reserved,
                 reserved: Instant::now(),
             },
@@ -1163,7 +1336,7 @@ impl Transfers {
         };
         // A sender that stops mid-file is not waited on for ever.
         let _ = writer.set_read_timeout(Some(self.idle));
-        let placed = receive_into(&mut reader, &mut file, &part, size, || true).and_then(|()| {
+        let placed = receive_into(&mut reader, &mut file, &part, size, |_| true).and_then(|()| {
             let unwritable = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
             // Through the file that was written, not its name: in a folder others can change,
             // the name may lead elsewhere by now, and a file of the user's must not get these
@@ -1313,38 +1486,6 @@ impl Transfers {
             Some(path)
         } else {
             None
-        }
-    }
-
-    /// Records a published top-level CWD file (and its final path for typing) while the writer is
-    /// still active in `b.writers`, so concurrent rollback cannot miss it.
-    fn record_cwd_top_file(
-        &self,
-        serial: u64,
-        root_index: u32,
-        allocated_name: String,
-        full_path: PathBuf,
-        dev: u64,
-        ino: u64,
-    ) {
-        let mut st = self.state.lock();
-        let Some(b) = st.batches.get_mut(&serial) else {
-            return;
-        };
-        if let BatchDest::PaneCwd {
-            roots,
-            created_top_files,
-            ..
-        } = &mut b.dest
-        {
-            created_top_files.push(CreatedFile {
-                name: allocated_name,
-                dev,
-                ino,
-            });
-            if let Some(CwdRoot::File { final_path }) = roots.get_mut(&root_index) {
-                *final_path = Some(full_path);
-            }
         }
     }
 
@@ -1574,41 +1715,64 @@ impl Transfers {
             return;
         }
         b.pasting = true;
-        let paths: Vec<String> = match &b.dest {
-            BatchDest::Drops { .. } => b
-                .files
-                .values()
-                .filter_map(|f| match &f.target {
-                    SlotTarget::Drops { path } => Some(path.display().to_string()),
-                    _ => None,
-                })
-                .collect(),
-            BatchDest::PaneCwd { roots, .. } => roots
-                .values()
-                .filter_map(|r| match r {
-                    CwdRoot::File { final_path } => {
-                        final_path.as_ref().map(|p| p.display().to_string())
-                    }
-                    CwdRoot::Dir { full_path, .. } => Some(full_path.display().to_string()),
-                })
-                .collect(),
+        let publish_plan = match &b.dest {
+            BatchDest::Drops { .. } => PublishPlan::Drops(
+                b.files
+                    .values()
+                    .filter_map(|f| match &f.target {
+                        SlotTarget::Drops { path } => Some(path.display().to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            BatchDest::PaneCwd {
+                dir,
+                dir_fd,
+                cwd_dev,
+                cwd_ino,
+                stage_name,
+                stage_fd,
+                stage_dev,
+                stage_ino,
+                roots,
+                ..
+            } => PublishPlan::PaneCwd(CwdPublishPlan {
+                initial_dir: dir.clone(),
+                cwd_fd: dir_fd.clone(),
+                cwd_dev: *cwd_dev,
+                cwd_ino: *cwd_ino,
+                stage_name: stage_name.clone(),
+                stage_fd: stage_fd.clone(),
+                stage_dev: *stage_dev,
+                stage_ino: *stage_ino,
+                roots: roots.values().cloned().collect(),
+            }),
         };
         let (client, pane) = (b.client, b.pane);
         drop(st);
+        let prepared_paths: Result<Vec<String>, String> = match publish_plan {
+            PublishPlan::Drops(paths) => Ok(paths),
+            PublishPlan::PaneCwd(plan) => publish_cwd_batch(&plan),
+        };
         let shell = daemon.pane_shell(pane);
-        let quoted: Result<Vec<String>, &'static str> = paths
-            .iter()
-            .map(|p| match shell.as_deref() {
-                Some(sh) => crate::shell::try_quote_for_shell_strict(sh, p),
-                None => crate::shell::try_shell_quote_strict(p),
-            })
-            .collect();
-        let typed = match quoted {
-            Ok(quoted) => {
-                let text = quoted.join(" ") + " ";
-                daemon.paste_for(client, pane, &text)
+        let typed = match &prepared_paths {
+            Ok(paths) => {
+                let quoted: Result<Vec<String>, &'static str> = paths
+                    .iter()
+                    .map(|p| match shell.as_deref() {
+                        Some(sh) => crate::shell::try_quote_for_shell_strict(sh, p),
+                        None => crate::shell::try_shell_quote_strict(p),
+                    })
+                    .collect();
+                match quoted {
+                    Ok(quoted) => {
+                        let text = quoted.join(" ") + " ";
+                        daemon.paste_for(client, pane, &text)
+                    }
+                    Err(e) => Err(e.to_owned()),
+                }
             }
-            Err(e) => Err(e.to_owned()),
+            Err(e) => Err(e.clone()),
         };
         let mut st = self.state.lock();
         let mut uploaded = false;
@@ -1634,7 +1798,7 @@ impl Transfers {
         }
         drop(st);
         // Only once the paths were typed: a batch that failed, or whose sender left, is not.
-        if uploaded {
+        if uploaded && let Ok(paths) = prepared_paths {
             daemon.files_uploaded(pane, paths);
         }
     }
@@ -1677,7 +1841,7 @@ impl Transfers {
                             f.state = SlotState::Writing;
                             b.pulse.touch(self.epoch);
                             b.writers.push((index, socket));
-                            Ok((f.target.clone(), f.size, b.pulse.clone()))
+                            Ok((f.target.clone(), f.size, f.written.clone(), b.pulse.clone()))
                         }
                         Err(e) => Err(format!("cannot take the file: {e}")),
                     },
@@ -1685,12 +1849,17 @@ impl Transfers {
                 },
             }
         };
-        let (target, size, pulse) = match slot {
+        let (target, size, slot_written, pulse) = match slot {
             Ok(slot) => slot,
             Err(e) => return close(&mut writer, StreamClose::Refused(e)),
         };
         // A sender that stops mid-file is not waited on past the batch's idle time.
         let _ = writer.set_read_timeout(Some(self.idle));
+        let alive_bytes = |written: u64| {
+            slot_written.store(written, Ordering::Relaxed);
+            pulse.touch(self.epoch);
+            pulse.on_way.load(Ordering::Relaxed)
+        };
         let alive = || {
             pulse.touch(self.epoch);
             pulse.on_way.load(Ordering::Relaxed)
@@ -1702,7 +1871,7 @@ impl Transfers {
                     .unwrap_or(Path::new("/"))
                     .join(PARTS)
                     .join(index.to_string());
-                let res = receive(&mut reader, &part, size, alive).and_then(|()| {
+                let res = receive(&mut reader, &part, size, alive_bytes).and_then(|()| {
                     // Into its place without replacing anything there: a name the disk takes for
                     // one already kept (case, Unicode form) is numbered on, as names that match are.
                     let mut path = path.clone();
@@ -1728,67 +1897,48 @@ impl Transfers {
                 res
             }
             SlotTarget::CwdTopFile {
-                root_index,
-                name,
                 mode,
-                cwd_fd,
-                cwd_path,
-            } => {
-                let res = receive_to_cwd_unique(
-                    &mut reader,
-                    cwd_fd.as_raw_fd(),
-                    &cwd_path,
-                    &name,
-                    size,
-                    mode,
-                    &pulse,
-                    self.epoch,
-                );
-                match res {
-                    Ok((allocated_name, dev, ino)) => {
-                        let full_path = cwd_path.join(&allocated_name);
-                        self.record_cwd_top_file(
-                            serial,
-                            root_index,
-                            allocated_name,
-                            full_path,
-                            dev,
-                            ino,
-                        );
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
+                stage_fd,
+                file_stage,
+            } => receive_to_cwd_staged_file(
+                &mut reader,
+                stage_fd.as_raw_fd(),
+                &file_stage,
+                size,
+                mode,
+                &slot_written,
+                &pulse,
+                self.epoch,
+            ),
             SlotTarget::CwdNestedFile {
                 sub_path,
                 mode,
-                root_fd,
+                root_stage,
             } => receive_to_cwd_nested(
                 &mut reader,
-                root_fd.as_raw_fd(),
+                &root_stage,
                 &sub_path,
                 size,
                 mode,
+                &slot_written,
                 &pulse,
                 self.epoch,
             ),
             SlotTarget::CwdDir {
                 sub_path,
                 mode,
-                root_fd,
+                root_stage,
             } => receive_empty(&mut reader, alive).and_then(|()| {
                 if !pulse.on_way.load(Ordering::Relaxed) {
                     return Err("the upload was cancelled".into());
                 }
-                if sub_path.is_empty() {
-                    let _ = unsafe { libc::fchmod(root_fd.as_raw_fd(), mode as libc::mode_t) };
-                    Ok(())
-                } else {
-                    let leaf_fd = ensure_subdir_chain_at(root_fd.as_raw_fd(), &sub_path)?;
-                    let _ = unsafe { libc::fchmod(leaf_fd.as_raw_fd(), mode as libc::mode_t) };
-                    Ok(())
+                if !sub_path.is_empty() {
+                    let _ = ensure_subdir_chain_tracked(&root_stage, &sub_path)?;
                 }
+                // Record the requested mode regardless of stream arrival order; modes are applied
+                // bottom-up once all descendants are staged and before publishing the tree.
+                root_stage.lock().dir_modes.insert(sub_path, mode);
+                Ok(())
             }),
         };
         let _ = writer.set_read_timeout(None);
@@ -2001,7 +2151,7 @@ fn receive<R: Read>(
     reader: &mut R,
     part: &Path,
     size: u64,
-    progress: impl FnMut() -> bool,
+    progress: impl FnMut(u64) -> bool,
 ) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -2055,7 +2205,7 @@ fn receive_into<R: Read>(
     file: &mut File,
     part: &Path,
     size: u64,
-    mut progress: impl FnMut() -> bool,
+    mut progress: impl FnMut(u64) -> bool,
 ) -> Result<(), String> {
     let mut written = 0u64;
     loop {
@@ -2067,7 +2217,7 @@ fn receive_into<R: Read>(
                 }
                 file.write_all(&data)
                     .map_err(|e| write_part_error(part, e))?;
-                if !progress() {
+                if !progress(written) {
                     return Err("the upload was cancelled".into());
                 }
             }
@@ -2228,11 +2378,15 @@ fn version(meta: &std::fs::Metadata) -> Option<String> {
     Some(format!("{:016x}", stamp(meta)))
 }
 
-/// The name a file gets: its last path component without control characters, at most
-/// [`NAME_MAX`] bytes; `file` when nothing is left.
+/// The name a file gets: its last path component without control or unsafe invisible-format
+/// characters (aligned with strict PTY shell quoting), at most [`NAME_MAX`] bytes; `file` when
+/// nothing is left.
 pub fn clean_name(name: &str) -> String {
     let last = name.rsplit('/').next().unwrap_or_default();
-    let cleaned: String = last.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !crate::shell::is_unsafe_shell_scalar(*c))
+        .collect();
     let cleaned = cleaned.trim();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return "file".into();
@@ -2449,6 +2603,64 @@ fn charge(len: u64) -> u64 {
     len.div_ceil(block()).max(1).saturating_mul(block())
 }
 
+enum PublishPlan {
+    Drops(Vec<String>),
+    PaneCwd(CwdPublishPlan),
+}
+
+struct CwdPublishPlan {
+    initial_dir: PathBuf,
+    cwd_fd: Arc<OwnedFd>,
+    cwd_dev: u64,
+    cwd_ino: u64,
+    stage_name: String,
+    stage_fd: Arc<OwnedFd>,
+    stage_dev: u64,
+    stage_ino: u64,
+    roots: Vec<CwdRoot>,
+}
+
+/// Remaining unwritten bytes and unallocated inodes across all active uploads (both `Drops` and
+/// `PaneCwd`) targeting filesystem `fs_id`.
+fn pending_on_fs(batches: &HashMap<u64, Batch>, fs_id: u64) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut inodes = 0u64;
+    for b in batches.values() {
+        if b.fs_id != fs_id {
+            continue;
+        }
+        for f in b.files.values() {
+            if !b.occupies(f) || f.state == SlotState::Landed {
+                continue;
+            }
+            let slot_bytes = match f.state {
+                SlotState::Writing => {
+                    if f.is_dir {
+                        0
+                    } else {
+                        let written = f.written.load(Ordering::Relaxed);
+                        let rem = f.size.saturating_sub(written);
+                        if rem == 0 { 0 } else { charge(rem) }
+                    }
+                }
+                SlotState::Reserved => {
+                    if f.is_dir {
+                        block()
+                    } else {
+                        charge(f.size)
+                    }
+                }
+                SlotState::Gone | SlotState::Landed => 0,
+            };
+            bytes = bytes.saturating_add(slot_bytes);
+            if f.state == SlotState::Reserved {
+                inodes = inodes.saturating_add(f.pending_inodes);
+            }
+        }
+    }
+    (bytes, inodes)
+}
+
 /// How many more files the disk holding `dir` can take; `THURM_TRANSFER_FREE_FILES` in tests
 /// (the count with no uploads kept; what is kept takes from it).
 fn free_files(dir: &Path) -> Result<u64, String> {
@@ -2460,6 +2672,45 @@ fn free_files(dir: &Path) -> Result<u64, String> {
     }
     #[allow(clippy::unnecessary_cast)]
     statvfs(dir).map(|s| s.f_favail as u64)
+}
+
+fn fstatvfs_fd(fd: libc::c_int, display: &Path) -> Result<libc::statvfs, String> {
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(fd, &mut s) } != 0 {
+        return Err(format!(
+            "cannot tell the free space of {}: {}",
+            display.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(s)
+}
+
+/// How many more files the disk holding anchored `fd` can take; honors `THURM_TRANSFER_FREE_FILES`
+/// in tests and queries `fstatvfs` directly on `fd` in production.
+fn free_files_fd(fd: libc::c_int, display: &Path) -> Result<u64, String> {
+    if let Some(free) = std::env::var("THURM_TRANSFER_FREE_FILES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Ok(free.saturating_sub(count_entries(display)));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    fstatvfs_fd(fd, display).map(|s| s.f_favail as u64)
+}
+
+/// Bytes free for this user on the disk holding anchored `fd`; honors `THURM_TRANSFER_FREE_BYTES`
+/// in tests and queries `fstatvfs` directly on `fd` in production.
+fn free_space_fd(fd: libc::c_int, display: &Path) -> Result<u64, String> {
+    if let Some(free) = std::env::var("THURM_TRANSFER_FREE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Ok(free.saturating_sub(dir_size(display)));
+    }
+    let s = fstatvfs_fd(fd, display)?;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
 fn count_entries(dir: &Path) -> u64 {
@@ -2506,8 +2757,9 @@ fn free_space(dir: &Path) -> Result<u64, String> {
     Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
-/// Opens `cwd` as an anchored directory descriptor and verifies it is writable by this user.
-fn open_writable_cwd(raw_cwd: &str) -> Result<(PathBuf, OwnedFd), String> {
+/// Opens `cwd` as an anchored directory descriptor, verifies it is writable by this user, and
+/// returns its path, descriptor, and `(dev, ino)` identity.
+fn open_writable_cwd(raw_cwd: &str) -> Result<(PathBuf, OwnedFd, u64, u64), String> {
     let c_cwd = CString::new(raw_cwd.as_bytes())
         .map_err(|_| "working directory contains NUL byte".to_owned())?;
     let fd = unsafe {
@@ -2533,7 +2785,13 @@ fn open_writable_cwd(raw_cwd: &str) -> Result<(PathBuf, OwnedFd), String> {
         let e = std::io::Error::last_os_error();
         return Err(format!("cannot write to {raw_cwd}: {e}"));
     }
-    Ok((PathBuf::from(raw_cwd), owned))
+    #[allow(clippy::unnecessary_cast)]
+    Ok((
+        PathBuf::from(raw_cwd),
+        owned,
+        st.st_dev as u64,
+        st.st_ino as u64,
+    ))
 }
 
 /// Collision-free candidate name for a file: `name`, `stem (2).ext`, `stem (3).ext`…
@@ -2554,79 +2812,126 @@ fn collision_free_dir_name(name: &str, attempt: u32) -> String {
     fit(name, "", &format!(" ({})", attempt + 1))
 }
 
-/// Atomically creates a new directory inside `parent_fd` without overwriting any existing entry,
-/// trying `name`, `name (2)`, `name (3)`… and opening it with `O_DIRECTORY | O_NOFOLLOW`.
-fn create_unique_dir_at(
-    parent_fd: libc::c_int,
-    taken: &mut HashSet<String>,
-    name: &str,
-    mode: u32,
-) -> Result<(String, OwnedFd, u64, u64), String> {
+/// Creates a private `0o700` staging directory inside `cwd_fd` for assembling an upload batch
+/// before atomic publication.
+fn create_private_stage_dir_at(cwd_fd: libc::c_int) -> Result<(String, OwnedFd, u64, u64), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let uid = unsafe { libc::geteuid() };
-    for attempt in 0..10_000u32 {
-        let candidate = collision_free_dir_name(name, attempt);
-        if taken.contains(&candidate.to_lowercase()) {
-            continue;
-        }
-        let c_name = CString::new(candidate.as_bytes())
-            .map_err(|_| "folder name contains NUL byte".to_owned())?;
-        if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), mode as libc::mode_t) } == 0 {
+    for _ in 0..1000 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".thurm-upload-{}-{n}.stage", std::process::id());
+        let c_name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        if unsafe { libc::mkdirat(cwd_fd, c_name.as_ptr(), 0o700) } == 0 {
             let fd = unsafe {
                 libc::openat(
-                    parent_fd,
+                    cwd_fd,
                     c_name.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
             if fd < 0 {
                 let e = std::io::Error::last_os_error();
-                unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
-                return Err(format!("cannot open created folder {candidate}: {e}"));
+                unsafe { libc::unlinkat(cwd_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(format!("cannot open upload staging directory: {e}"));
             }
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
                 let e = std::io::Error::last_os_error();
                 drop(owned);
-                unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
-                return Err(format!("cannot inspect created folder {candidate}: {e}"));
+                unsafe { libc::unlinkat(cwd_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(format!("cannot inspect upload staging directory: {e}"));
             }
             if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
                 drop(owned);
+                return Err("upload staging directory was replaced unexpectedly".into());
+            }
+            if unsafe { libc::fchmod(owned.as_raw_fd(), 0o700) } != 0 {
+                let e = std::io::Error::last_os_error();
+                drop(owned);
+                unsafe { libc::unlinkat(cwd_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
                 return Err(format!(
-                    "created folder {candidate} was replaced unexpectedly"
+                    "cannot set permissions on upload staging directory: {e}"
                 ));
             }
-            taken.insert(candidate.to_lowercase());
             #[allow(clippy::unnecessary_cast)]
-            return Ok((candidate, owned, st.st_dev as u64, st.st_ino as u64));
+            return Ok((name, owned, st.st_dev as u64, st.st_ino as u64));
         }
         let e = std::io::Error::last_os_error();
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            taken.insert(candidate.to_lowercase());
             continue;
         }
-        return Err(format!("cannot create folder {candidate}: {e}"));
+        if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) {
+            return Err(format!("not enough free space on this host: {e}"));
+        }
+        return Err(format!("cannot create upload staging directory: {e}"));
     }
-    Err(format!("no free folder name for {name}"))
+    Err("no free upload staging directory name".into())
 }
 
-/// Ensures every directory segment in `segments` exists under `root_fd`, creating missing ones
-/// and opening every step with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` so symlinks are never
-/// followed.
-fn ensure_subdir_chain_at(root_fd: libc::c_int, segments: &[String]) -> Result<OwnedFd, String> {
-    let dup_fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return Err(format!(
-            "cannot duplicate directory handle: {}",
-            std::io::Error::last_os_error()
-        ));
+/// Creates a `0o700` per-root folder directory inside the batch's private staging directory.
+fn create_staged_root_dir_at(
+    stage_fd: libc::c_int,
+    name: &str,
+) -> Result<(OwnedFd, u64, u64), String> {
+    let uid = unsafe { libc::geteuid() };
+    let c_name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+    if unsafe { libc::mkdirat(stage_fd, c_name.as_ptr(), 0o700) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) {
+            return Err(format!("not enough free space on this host: {e}"));
+        }
+        return Err(format!("cannot create staged folder {name}: {e}"));
     }
-    let mut current = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let fd = unsafe {
+        libc::openat(
+            stage_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::unlinkat(stage_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+        return Err(format!("cannot open staged folder {name}: {e}"));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let e = std::io::Error::last_os_error();
+        drop(owned);
+        unsafe { libc::unlinkat(stage_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+        return Err(format!("cannot inspect staged folder {name}: {e}"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+        drop(owned);
+        return Err(format!("staged folder {name} was replaced unexpectedly"));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((owned, st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Ensures every directory segment in `segments` exists inside `root_stage`, creating missing
+/// directories owner-only (`0o700`), tracking exact source paths and `(dev, ino)` identities, and
+/// rejecting collisions where two distinct source paths map to the same directory inode (e.g.
+/// `Data` and `data` on a case-insensitive filesystem).
+fn ensure_subdir_chain_tracked(
+    root_stage: &Mutex<CwdRootStage>,
+    segments: &[String],
+) -> Result<Arc<OwnedFd>, String> {
+    let mut stage = root_stage.lock();
+    let mut current_fd = stage.stage_fd.clone();
+    let mut prefix: Vec<String> = Vec::with_capacity(segments.len());
     for seg in segments {
+        prefix.push(seg.clone());
+        if let Some(existing) = stage.dirs_by_path.get(&prefix) {
+            current_fd = existing.fd.clone();
+            continue;
+        }
         let c_seg = CString::new(seg.as_bytes())
             .map_err(|_| "subdirectory name contains NUL byte".to_owned())?;
-        if unsafe { libc::mkdirat(current.as_raw_fd(), c_seg.as_ptr(), 0o755) } != 0 {
+        let created = unsafe { libc::mkdirat(current_fd.as_raw_fd(), c_seg.as_ptr(), 0o700) } == 0;
+        if !created {
             let e = std::io::Error::last_os_error();
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(format!("cannot create subdirectory {seg}: {e}"));
@@ -2634,7 +2939,7 @@ fn ensure_subdir_chain_at(root_fd: libc::c_int, segments: &[String]) -> Result<O
         }
         let next_fd = unsafe {
             libc::openat(
-                current.as_raw_fd(),
+                current_fd.as_raw_fd(),
                 c_seg.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
@@ -2643,16 +2948,42 @@ fn ensure_subdir_chain_at(root_fd: libc::c_int, segments: &[String]) -> Result<O
             let e = std::io::Error::last_os_error();
             return Err(format!("cannot open subdirectory {seg}: {e}"));
         }
-        let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        let next = Arc::new(unsafe { OwnedFd::from_raw_fd(next_fd) });
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(next.as_raw_fd(), &mut st) } != 0
             || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
         {
             return Err(format!("{seg} is not a directory"));
         }
-        current = next;
+        #[allow(clippy::unnecessary_cast)]
+        let id = (st.st_dev as u64, st.st_ino as u64);
+        if let Some(existing_path) = stage.path_by_inode.get(&id) {
+            if existing_path != &prefix {
+                return Err(format!(
+                    "folder upload has conflicting directory names on this filesystem: {} and {}",
+                    existing_path.join("/"),
+                    prefix.join("/")
+                ));
+            }
+        } else if !created {
+            return Err(format!(
+                "unexpected existing directory at {} during folder upload",
+                prefix.join("/")
+            ));
+        }
+        stage.path_by_inode.insert(id, prefix.clone());
+        stage.dirs_by_path.insert(
+            prefix.clone(),
+            CwdDirEntry {
+                fd: next.clone(),
+                dev: id.0,
+                ino: id.1,
+                rel_path: prefix.clone(),
+            },
+        );
+        current_fd = next;
     }
-    Ok(current)
+    Ok(current_fd)
 }
 
 /// Creates a new hidden staging file inside `dir_fd` using `O_CREAT | O_EXCL | O_NOFOLLOW`.
@@ -2702,6 +3033,19 @@ fn fstatat_matches_file(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) -> 
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG && same_id
 }
 
+fn fstatat_matches_dir(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) -> bool {
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let same_id = (st.st_dev as u64, st.st_ino as u64) == (dev, ino);
+    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR && same_id
+}
+
 fn unlink_if_same_file_at(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
     if !fstatat_matches_file(dir_fd, name, dev, ino) {
         return;
@@ -2711,108 +3055,187 @@ fn unlink_if_same_file_at(dir_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
     }
 }
 
-struct OwnedDirStream(*mut libc::DIR);
-
-impl Drop for OwnedDirStream {
-    fn drop(&mut self) {
-        unsafe { libc::closedir(self.0) };
+fn rmdir_if_same_dir_at(parent_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
+    if !fstatat_matches_dir(parent_fd, name, dev, ino) {
+        return;
+    }
+    if let Ok(c_name) = CString::new(name.as_bytes()) {
+        // `AT_REMOVEDIR` succeeds only if the directory is empty; any unowned file added by
+        // another process causes `ENOTEMPTY` and stays untouched.
+        unsafe { libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR) };
     }
 }
 
-fn remove_tree_if_same_dir_at(parent_fd: libc::c_int, name: &str, dev: u64, ino: u64) {
-    let Ok(c_name) = CString::new(name.as_bytes()) else {
+/// Opens a tracked directory path relative to `root_fd` verifying every component's `(dev, ino)`
+/// against `dirs_by_path` and never following symlinks.
+fn open_tracked_subdir_at(
+    root_fd: libc::c_int,
+    dirs_by_path: &HashMap<Vec<String>, CwdDirEntry>,
+    segments: &[String],
+) -> Option<OwnedFd> {
+    let dup_fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return None;
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let mut prefix = Vec::with_capacity(segments.len());
+    for seg in segments {
+        prefix.push(seg.clone());
+        let expected = dirs_by_path.get(&prefix)?;
+        let c_seg = CString::new(seg.as_bytes()).ok()?;
+        let next_fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return None;
+        }
+        let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(next.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (st.st_dev as u64, st.st_ino as u64) != (expected.dev, expected.ino) {
+            return None;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+/// Safely rolls back a tracked upload root directory under `parent_fd`: unlinks ONLY files
+/// recorded in `stage.created_files` (verified by exact `(dev, ino)`), then removes recorded
+/// subdirectories bottom-up via `rmdir` (`AT_REMOVEDIR`), so any unowned file placed into the
+/// directory by a user or another process is never deleted.
+fn cleanup_tracked_root_at(parent_fd: libc::c_int, root_name: &str, stage: &CwdRootStage) {
+    let Ok(c_root) = CString::new(root_name.as_bytes()) else {
         return;
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(parent_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
-    {
-        return;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (st.st_dev as u64, st.st_ino as u64) != (dev, ino)
-    {
-        return;
-    }
-    remove_tree_at(parent_fd, &c_name, 0);
-}
-
-fn remove_tree_at(parent_fd: libc::c_int, name: &CString, depth: usize) {
-    if depth > thurm_proto::MAX_UPLOAD_DEPTH + 8 {
-        return;
-    }
-    let child_fd = unsafe {
+    let root_fd = unsafe {
         libc::openat(
             parent_fd,
-            name.as_ptr(),
+            c_root.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
-    if child_fd < 0 {
+    if root_fd < 0 {
         return;
     }
-    let child = unsafe { OwnedFd::from_raw_fd(child_fd) };
-    let dup_fd = unsafe { libc::fcntl(child.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd >= 0 {
-        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
-        if dir_ptr.is_null() {
-            unsafe { libc::close(dup_fd) };
-        } else {
-            let _dir = OwnedDirStream(dir_ptr);
-            loop {
-                let ent = unsafe { libc::readdir(dir_ptr) };
-                if ent.is_null() {
-                    break;
-                }
-                let raw = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-                let bytes = raw.to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                let Ok(entry_c) = CString::new(bytes) else {
-                    continue;
-                };
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe {
-                    libc::fstatat(
-                        child.as_raw_fd(),
-                        entry_c.as_ptr(),
-                        &mut st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } != 0
-                {
-                    continue;
-                }
-                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-                    remove_tree_at(child.as_raw_fd(), &entry_c, depth + 1);
-                } else {
-                    unsafe { libc::unlinkat(child.as_raw_fd(), entry_c.as_ptr(), 0) };
-                }
-            }
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    #[allow(clippy::unnecessary_cast)]
+    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || (st.st_dev as u64, st.st_ino as u64) != (stage.dev, stage.ino)
+    {
+        return;
+    }
+
+    // 1. Unlink only files created by this upload.
+    for f in &stage.created_files {
+        let Some((leaf, parent_segs)) = f.rel_path.split_last() else {
+            continue;
+        };
+        if let Some(dir_fd) =
+            open_tracked_subdir_at(root_fd.as_raw_fd(), &stage.dirs_by_path, parent_segs)
+        {
+            unlink_if_same_file_at(dir_fd.as_raw_fd(), leaf, f.dev, f.ino);
         }
     }
-    drop(child);
-    unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+
+    // 2. Remove tracked subdirectories bottom-up only when empty.
+    let mut subdirs: Vec<&CwdDirEntry> = stage
+        .dirs_by_path
+        .values()
+        .filter(|e| !e.rel_path.is_empty())
+        .collect();
+    subdirs.sort_by_key(|a| std::cmp::Reverse(a.rel_path.len()));
+    for d in subdirs {
+        let Some((leaf, parent_segs)) = d.rel_path.split_last() else {
+            continue;
+        };
+        if let Some(dir_fd) =
+            open_tracked_subdir_at(root_fd.as_raw_fd(), &stage.dirs_by_path, parent_segs)
+        {
+            rmdir_if_same_dir_at(dir_fd.as_raw_fd(), leaf, d.dev, d.ino);
+        }
+    }
+
+    drop(root_fd);
+    // 3. Remove the root directory itself only if empty.
+    rmdir_if_same_dir_at(parent_fd, root_name, stage.dev, stage.ino);
 }
 
-/// Atomically publishes staged `part_name` into `dir_fd` at `dest_name` without overwriting.
-/// Falls back to exclusive `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` copy when the filesystem does
-/// not support hard links.
-fn link_or_copy_new_at(
-    dir_fd: libc::c_int,
-    part_name: &str,
-    part_file: &mut File,
-    part_dev: u64,
-    part_ino: u64,
-    dest_name: &str,
-    mode: u32,
-) -> Result<(u64, u64), std::io::Error> {
-    let c_part = CString::new(part_name.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in part name"))?;
-    let c_dest = CString::new(dest_name.as_bytes())
+/// Atomically renames `from_name` in `from_fd` to `to_name` in `to_fd` without replacing any
+/// existing entry (`RENAME_EXCL` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux).
+fn rename_noreplace_at(
+    from_fd: libc::c_int,
+    from_name: &str,
+    to_fd: libc::c_int,
+    to_name: &str,
+) -> std::io::Result<()> {
+    let c_from = CString::new(from_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in source name"))?;
+    let c_to = CString::new(to_name.as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dest name"))?;
-    if unsafe { libc::linkat(dir_fd, c_part.as_ptr(), dir_fd, c_dest.as_ptr(), 0) } == 0 {
-        return Ok((part_dev, part_ino));
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let r = unsafe {
+        libc::renameatx_np(
+            from_fd,
+            c_from.as_ptr(),
+            to_fd,
+            c_to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_fd,
+            c_from.as_ptr(),
+            to_fd,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    let r = {
+        let _ = (&c_from, &c_to, from_fd, to_fd);
+        return Err(std::io::ErrorKind::Unsupported.into());
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomically publishes a completed staged file (`from_name` in `from_fd`) to `to_name` in `to_fd`
+/// without overwriting any existing entry or exposing partial bytes.
+///
+/// Uses `linkat` + `unlinkat` first; when hard links are unsupported on the mount (`EPERM`,
+/// `EOPNOTSUPP`, `EXDEV`), falls back to atomic `rename_noreplace_at`. Fails if neither atomic
+/// no-replace primitive is supported.
+fn publish_new_file_at(
+    from_fd: libc::c_int,
+    from_name: &str,
+    to_fd: libc::c_int,
+    to_name: &str,
+) -> std::io::Result<()> {
+    let c_from = CString::new(from_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in part name"))?;
+    let c_to = CString::new(to_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dest name"))?;
+    if unsafe { libc::linkat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr(), 0) } == 0 {
+        unsafe { libc::unlinkat(from_fd, c_from.as_ptr(), 0) };
+        return Ok(());
     }
     let err = std::io::Error::last_os_error();
     if !matches!(
@@ -2821,104 +3244,282 @@ fn link_or_copy_new_at(
     ) {
         return Err(err);
     }
-    // Hard links unsupported on this mount: atomically create dest with O_CREAT | O_EXCL.
-    let dst_fd = unsafe {
-        libc::openat(
-            dir_fd,
-            c_dest.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            (mode & 0o777) as libc::c_uint,
-        )
-    };
-    if dst_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut dst_file = unsafe { File::from_raw_fd(dst_fd) };
-    let copy_res = (|| -> std::io::Result<(u64, u64)> {
-        part_file.seek(SeekFrom::Start(0))?;
-        std::io::copy(part_file, &mut dst_file)?;
-        dst_file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-        dst_file.sync_all()?;
-        let meta = dst_file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    })();
-    if copy_res.is_err()
-        && let Ok(meta) = dst_file.metadata()
+    rename_noreplace_at(from_fd, from_name, to_fd, to_name)
+}
+
+/// Queries the OS for the current canonical pathname of open directory descriptor `fd`.
+fn current_path_for_fd(fd: libc::c_int) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
     {
-        drop(dst_file);
-        unlink_if_same_file_at(dir_fd, dest_name, meta.dev(), meta.ino());
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if end == 0 {
+            return None;
+        }
+        buf.truncate(end);
+        Some(PathBuf::from(OsString::from_vec(buf)))
     }
-    copy_res
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// Resolves and verifies the current absolute pathname of anchored `cwd_fd` against `(cwd_dev,
+/// cwd_ino)`. Preserves `initial_dir` when it still names the same directory (keeping symlink
+/// spellings the shell knows), resolves the moved pathname if renamed, and fails if the current
+/// path cannot be verified or is not valid UTF-8.
+fn resolve_verified_cwd_path(
+    cwd_fd: libc::c_int,
+    initial_dir: &Path,
+    cwd_dev: u64,
+    cwd_ino: u64,
+) -> Result<PathBuf, String> {
+    let matches_cwd = |p: &Path| -> bool {
+        std::fs::metadata(p)
+            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (cwd_dev, cwd_ino))
+    };
+    if matches_cwd(initial_dir) {
+        return Ok(initial_dir.to_path_buf());
+    }
+    let resolved = current_path_for_fd(cwd_fd).ok_or_else(|| {
+        "the pane's working directory moved or was removed before the upload completed".to_owned()
+    })?;
+    let s = resolved.to_str().ok_or_else(|| {
+        "the pane's working directory moved to a non-UTF-8 path before the upload completed"
+            .to_owned()
+    })?;
+    if !s.starts_with('/') || !matches_cwd(&resolved) {
+        return Err(
+            "the pane's working directory moved or was removed before the upload completed".into(),
+        );
+    }
+    Ok(resolved)
+}
+
+/// Finalizes a staged `PaneCwd` batch: applies recorded directory permissions bottom-up, atomically
+/// publishes all top-level roots into `cwd_fd` without overwriting existing entries, removes the
+/// empty private staging directory, and verifies every resulting absolute path before typing.
+fn publish_cwd_batch(plan: &CwdPublishPlan) -> Result<Vec<String>, String> {
+    // 1. Apply recorded directory permissions bottom-up across every staged folder root.
+    for root in &plan.roots {
+        if let CwdRoot::Dir { stage, .. } = root {
+            let s = stage.lock();
+            let mut dirs: Vec<&CwdDirEntry> = s.dirs_by_path.values().collect();
+            dirs.sort_by_key(|a| std::cmp::Reverse(a.rel_path.len()));
+            for d in dirs {
+                let mode = s.dir_modes.get(&d.rel_path).copied().unwrap_or(0o755);
+                if unsafe { libc::fchmod(d.fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                    return Err(format!(
+                        "cannot set permissions on uploaded folder: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Atomically publish each root from the private staging directory into `cwd_fd`.
+    let mut published_roots: Vec<(String, u64, u64, bool)> = Vec::with_capacity(plan.roots.len());
+    for root in &plan.roots {
+        match root {
+            CwdRoot::File(file_stage) => {
+                let mut fs = file_stage.lock();
+                let (dev, ino) = fs
+                    .staged_id
+                    .ok_or_else(|| "uploaded file did not finish staging".to_owned())?;
+                let mut placed = None;
+                for attempt in 0..10_000u32 {
+                    let candidate = collision_free_file_name(&fs.original_name, attempt);
+                    match publish_new_file_at(
+                        plan.stage_fd.as_raw_fd(),
+                        &fs.stage_name,
+                        plan.cwd_fd.as_raw_fd(),
+                        &candidate,
+                    ) {
+                        Ok(()) => {
+                            placed = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(write_part_error(&plan.initial_dir.join(&candidate), e));
+                        }
+                    }
+                }
+                let candidate =
+                    placed.ok_or_else(|| format!("no free file name for {}", fs.original_name))?;
+                fs.staged_id = None;
+                fs.published = Some(CreatedFile {
+                    name: candidate.clone(),
+                    dev,
+                    ino,
+                });
+                published_roots.push((candidate, dev, ino, false));
+            }
+            CwdRoot::Dir {
+                original_name,
+                stage,
+            } => {
+                let mut s = stage.lock();
+                let mut placed = None;
+                for attempt in 0..10_000u32 {
+                    let candidate = collision_free_dir_name(original_name, attempt);
+                    match rename_noreplace_at(
+                        plan.stage_fd.as_raw_fd(),
+                        &s.stage_name,
+                        plan.cwd_fd.as_raw_fd(),
+                        &candidate,
+                    ) {
+                        Ok(()) => {
+                            placed = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(format!("cannot publish folder {candidate}: {e}"));
+                        }
+                    }
+                }
+                let candidate =
+                    placed.ok_or_else(|| format!("no free folder name for {original_name}"))?;
+                s.published_name = Some(candidate.clone());
+                published_roots.push((candidate, s.dev, s.ino, true));
+            }
+        }
+    }
+
+    // 3. Remove the now-empty private staging directory before pasting paths into the pane.
+    rmdir_if_same_dir_at(
+        plan.cwd_fd.as_raw_fd(),
+        &plan.stage_name,
+        plan.stage_dev,
+        plan.stage_ino,
+    );
+
+    // 4. Verify the current CWD pathname and every published root's identity before pasting.
+    let verified_cwd = resolve_verified_cwd_path(
+        plan.cwd_fd.as_raw_fd(),
+        &plan.initial_dir,
+        plan.cwd_dev,
+        plan.cwd_ino,
+    )?;
+    let mut paths = Vec::with_capacity(published_roots.len());
+    for (name, expected_dev, expected_ino, expected_is_dir) in published_roots {
+        let full = verified_cwd.join(&name);
+        let meta = std::fs::symlink_metadata(&full).map_err(|_| {
+            "the uploaded files could not be verified at the pane's working directory".to_owned()
+        })?;
+        if meta.file_type().is_symlink()
+            || meta.file_type().is_dir() != expected_is_dir
+            || (meta.dev(), meta.ino()) != (expected_dev, expected_ino)
+        {
+            return Err(
+                "the uploaded files could not be verified at the pane's working directory".into(),
+            );
+        }
+        let s = full.into_os_string().into_string().map_err(|_| {
+            "the uploaded file path is not valid UTF-8 and cannot be pasted".to_owned()
+        })?;
+        paths.push(s);
+    }
+    Ok(paths)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn receive_to_cwd_unique<R: Read>(
+fn receive_to_cwd_staged_file<R: Read>(
     reader: &mut R,
-    cwd_fd: libc::c_int,
-    cwd_path: &Path,
-    name: &str,
+    stage_fd: libc::c_int,
+    file_stage: &Mutex<CwdFileStage>,
     size: u64,
     mode: u32,
+    slot_written: &AtomicU64,
     pulse: &Pulse,
     epoch: Instant,
-) -> Result<(String, u64, u64), String> {
-    let (part_name, mut part_file, part_dev, part_ino) = create_part_at(cwd_fd)?;
-    let part_display = cwd_path.join(&part_name);
-    let alive = || {
+) -> Result<(), String> {
+    let (stage_name, original_name) = {
+        let fs = file_stage.lock();
+        (fs.stage_name.clone(), fs.original_name.clone())
+    };
+    let c_name = CString::new(stage_name.as_bytes()).map_err(|e| e.to_string())?;
+    let fd = unsafe {
+        libc::openat(
+            stage_fd,
+            c_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(write_part_error(Path::new(&original_name), e));
+    }
+    let mut part_file = unsafe { File::from_raw_fd(fd) };
+    let meta = part_file
+        .metadata()
+        .map_err(|e| format!("cannot inspect staging file for {original_name}: {e}"))?;
+    let (dev, ino) = (meta.dev(), meta.ino());
+    // Record immediately so rollback unlinks the staged file even if writes fail halfway.
+    file_stage.lock().staged_id = Some((dev, ino));
+
+    let part_display = PathBuf::from(&original_name);
+    let alive = |written: u64| {
+        slot_written.store(written, Ordering::Relaxed);
         pulse.touch(epoch);
         pulse.on_way.load(Ordering::Relaxed)
     };
-    let result = (|| -> Result<(String, u64, u64), String> {
+    let res = (|| -> Result<(), String> {
         receive_into(reader, &mut part_file, &part_display, size, alive)?;
         if !pulse.on_way.load(Ordering::Relaxed) {
             return Err("the upload was cancelled".into());
         }
         part_file
             .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
-            .map_err(|e| format!("cannot set permissions on {name}: {e}"))?;
-        if !fstatat_matches_file(cwd_fd, &part_name, part_dev, part_ino) {
-            return Err(format!("{name} staging file was replaced during upload"));
+            .map_err(|e| format!("cannot set permissions on {original_name}: {e}"))?;
+        if !fstatat_matches_file(stage_fd, &stage_name, dev, ino) {
+            return Err(format!(
+                "{original_name} staging file was replaced during upload"
+            ));
         }
-        for attempt in 0..10_000u32 {
-            let candidate = collision_free_file_name(name, attempt);
-            match link_or_copy_new_at(
-                cwd_fd,
-                &part_name,
-                &mut part_file,
-                part_dev,
-                part_ino,
-                &candidate,
-                mode,
-            ) {
-                Ok((dev, ino)) => return Ok((candidate, dev, ino)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(write_part_error(&cwd_path.join(&candidate), e)),
-            }
-        }
-        Err(format!("no free file name for {name}"))
+        Ok(())
     })();
     drop(part_file);
-    unlink_if_same_file_at(cwd_fd, &part_name, part_dev, part_ino);
-    result
+    if res.is_err() {
+        unlink_if_same_file_at(stage_fd, &stage_name, dev, ino);
+        file_stage.lock().staged_id = None;
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
 fn receive_to_cwd_nested<R: Read>(
     reader: &mut R,
-    root_fd: libc::c_int,
+    root_stage: &Mutex<CwdRootStage>,
     sub_path: &[String],
     size: u64,
     mode: u32,
+    slot_written: &AtomicU64,
     pulse: &Pulse,
     epoch: Instant,
 ) -> Result<(), String> {
     let (file_name, dirs) = sub_path
         .split_last()
         .ok_or_else(|| "missing file name in folder upload".to_owned())?;
-    let parent_fd = ensure_subdir_chain_at(root_fd, dirs)?;
+    let parent_fd = ensure_subdir_chain_tracked(root_stage, dirs)?;
     let (part_name, mut part_file, part_dev, part_ino) = create_part_at(parent_fd.as_raw_fd())?;
     let part_display = PathBuf::from(sub_path.join("/"));
-    let alive = || {
+    let alive = |written: u64| {
+        slot_written.store(written, Ordering::Relaxed);
         pulse.touch(epoch);
         pulse.on_way.load(Ordering::Relaxed)
     };
@@ -2935,23 +3536,25 @@ fn receive_to_cwd_nested<R: Read>(
                 "{file_name} staging file was replaced during upload"
             ));
         }
-        link_or_copy_new_at(
+        publish_new_file_at(
             parent_fd.as_raw_fd(),
             &part_name,
-            &mut part_file,
-            part_dev,
-            part_ino,
+            parent_fd.as_raw_fd(),
             file_name,
-            mode,
         )
-        .map(|_| ())
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 format!("duplicate file in folder upload: {}", sub_path.join("/"))
             } else {
                 write_part_error(&part_display, e)
             }
-        })
+        })?;
+        root_stage.lock().created_files.push(CwdCreatedFile {
+            rel_path: sub_path.to_vec(),
+            dev: part_dev,
+            ino: part_ino,
+        });
+        Ok(())
     })();
     drop(part_file);
     unlink_if_same_file_at(parent_fd.as_raw_fd(), &part_name, part_dev, part_ino);
@@ -3152,5 +3755,311 @@ mod tests {
             eio.contains("cannot write /tmp/part"),
             "expected generic cannot write error for EIO, got: {eio}"
         );
+    }
+
+    #[test]
+    fn clean_name_strips_unsafe_format_scalars() {
+        assert_eq!(clean_name("hello\u{200B}world.txt"), "helloworld.txt");
+        assert_eq!(clean_name("evil\u{202E}txt.exe"), "eviltxt.exe");
+        assert_eq!(clean_name("line\u{2028}sep.txt"), "linesep.txt");
+        assert_eq!(clean_name("\u{200B}\u{FEFF}"), "file");
+        assert!(crate::shell::try_shell_quote_strict(&clean_name("a\u{200B}b.txt")).is_ok());
+    }
+
+    #[test]
+    fn published_cwd_rollback_preserves_unowned_files_in_visible_root() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-rollback-unowned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (cwd_path, cwd_fd, cwd_dev, cwd_ino) =
+            open_writable_cwd(base.to_str().unwrap()).unwrap();
+        let cwd_fd = Arc::new(cwd_fd);
+        let (stage_name, stage_fd, stage_dev, stage_ino) =
+            create_private_stage_dir_at(cwd_fd.as_raw_fd()).unwrap();
+        let stage_fd = Arc::new(stage_fd);
+        let (root_fd, root_dev, root_ino) =
+            create_staged_root_dir_at(stage_fd.as_raw_fd(), "r0").unwrap();
+        let root_fd = Arc::new(root_fd);
+        let mut dirs_by_path = HashMap::new();
+        dirs_by_path.insert(
+            Vec::new(),
+            CwdDirEntry {
+                fd: root_fd.clone(),
+                dev: root_dev,
+                ino: root_ino,
+                rel_path: Vec::new(),
+            },
+        );
+        let mut path_by_inode = HashMap::new();
+        path_by_inode.insert((root_dev, root_ino), Vec::new());
+        let root_stage = Arc::new(Mutex::new(CwdRootStage {
+            stage_name: "r0".into(),
+            stage_fd: root_fd,
+            dev: root_dev,
+            ino: root_ino,
+            dirs_by_path,
+            path_by_inode,
+            dir_modes: HashMap::new(),
+            created_files: Vec::new(),
+            published_name: None,
+        }));
+
+        // Stage two subdirectories: `keep_sub` (where a user later drops an unowned file)
+        // and `empty_sub` (which only holds an uploaded file and should be removed cleanly).
+        let keep_dir_fd =
+            ensure_subdir_chain_tracked(&root_stage, &["keep_sub".to_string()]).unwrap();
+        let empty_dir_fd =
+            ensure_subdir_chain_tracked(&root_stage, &["empty_sub".to_string()]).unwrap();
+
+        for (dir_fd, sub, fname, body) in [
+            (keep_dir_fd, "keep_sub", "uploaded.txt", b"mine".as_slice()),
+            (empty_dir_fd, "empty_sub", "temp.txt", b"temp".as_slice()),
+        ] {
+            let (part_name, mut file, dev, ino) = create_part_at(dir_fd.as_raw_fd()).unwrap();
+            file.write_all(body).unwrap();
+            drop(file);
+            publish_new_file_at(dir_fd.as_raw_fd(), &part_name, dir_fd.as_raw_fd(), fname).unwrap();
+            root_stage.lock().created_files.push(CwdCreatedFile {
+                rel_path: vec![sub.to_string(), fname.to_string()],
+                dev,
+                ino,
+            });
+        }
+
+        // Publish the staged root into visible CWD.
+        rename_noreplace_at(
+            stage_fd.as_raw_fd(),
+            "r0",
+            cwd_fd.as_raw_fd(),
+            "visible_proj",
+        )
+        .unwrap();
+        root_stage.lock().published_name = Some("visible_proj".into());
+
+        // Simulate an external user or process adding an unowned file inside the visible root.
+        let unowned = base.join("visible_proj/keep_sub/user_important.txt");
+        std::fs::write(&unowned, b"do-not-delete").unwrap();
+
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            0,
+            CwdRoot::Dir {
+                original_name: "visible_proj".into(),
+                stage: root_stage,
+            },
+        );
+        let dest = BatchDest::PaneCwd {
+            dir: cwd_path,
+            dir_fd: cwd_fd,
+            cwd_dev,
+            cwd_ino,
+            stage_name,
+            stage_fd,
+            stage_dev,
+            stage_ino,
+            roots,
+            reserved_dirs: HashSet::new(),
+            total_bytes: 0,
+        };
+
+        // Rollback MUST delete only tracked upload-created files and empty directories, and MUST
+        // preserve the unowned file and its non-empty ancestor directories!
+        dest.cleanup();
+        assert!(
+            !base.join("visible_proj/keep_sub/uploaded.txt").exists(),
+            "tracked uploaded file must be removed"
+        );
+        assert!(
+            !base.join("visible_proj/empty_sub").exists(),
+            "empty tracked subdirectory must be removed"
+        );
+        assert_eq!(
+            std::fs::read(&unowned).unwrap(),
+            b"do-not-delete",
+            "unowned file added to visible root must survive rollback"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_on_fs_groups_by_mount_and_subtracts_written_bytes() {
+        let epoch = Instant::now();
+        let make_slot = |size: u64, written: u64, state: SlotState| Slot {
+            target: SlotTarget::Drops {
+                path: PathBuf::from("/tmp/x"),
+            },
+            size,
+            is_dir: false,
+            written: Arc::new(AtomicU64::new(written)),
+            pending_inodes: 1,
+            state,
+            reserved: Instant::now(),
+        };
+        let mut batches = HashMap::new();
+        // Batch 1 on mount 100 (Drops): 8192 bytes, 4096 already written -> 4096 remaining.
+        let mut files1 = BTreeMap::new();
+        files1.insert(0, make_slot(8192, 4096, SlotState::Writing));
+        batches.insert(
+            1,
+            Batch {
+                pane: 1,
+                client: 1,
+                id: None,
+                fs_id: 100,
+                dest: BatchDest::Drops {
+                    dir: PathBuf::from("/tmp/d1"),
+                },
+                count: 1,
+                files: files1,
+                names: HashSet::new(),
+                pasting: false,
+                outcome: None,
+                pulse: Pulse::new(epoch),
+                writers: Vec::new(),
+            },
+        );
+        // Batch 2 on mount 100 (Reserved): 4096 bytes, 1 pending inode.
+        let mut files2 = BTreeMap::new();
+        files2.insert(0, make_slot(4096, 0, SlotState::Reserved));
+        batches.insert(
+            2,
+            Batch {
+                pane: 2,
+                client: 1,
+                id: None,
+                fs_id: 100,
+                dest: BatchDest::Drops {
+                    dir: PathBuf::from("/tmp/d2"),
+                },
+                count: 1,
+                files: files2,
+                names: HashSet::new(),
+                pasting: false,
+                outcome: None,
+                pulse: Pulse::new(epoch),
+                writers: Vec::new(),
+            },
+        );
+        // Batch 3 on independent mount 200: 1_000_000 bytes, must not affect mount 100.
+        let mut files3 = BTreeMap::new();
+        files3.insert(0, make_slot(1_000_000, 0, SlotState::Reserved));
+        batches.insert(
+            3,
+            Batch {
+                pane: 3,
+                client: 1,
+                id: None,
+                fs_id: 200,
+                dest: BatchDest::Drops {
+                    dir: PathBuf::from("/tmp/d3"),
+                },
+                count: 1,
+                files: files3,
+                names: HashSet::new(),
+                pasting: false,
+                outcome: None,
+                pulse: Pulse::new(epoch),
+                writers: Vec::new(),
+            },
+        );
+
+        let (bytes_100, inodes_100) = pending_on_fs(&batches, 100);
+        assert_eq!(bytes_100, charge(4096) + charge(4096));
+        assert_eq!(inodes_100, 1);
+
+        let (bytes_200, inodes_200) = pending_on_fs(&batches, 200);
+        assert_eq!(bytes_200, charge(1_000_000));
+        assert_eq!(inodes_200, 1);
+
+        let (bytes_300, inodes_300) = pending_on_fs(&batches, 300);
+        assert_eq!((bytes_300, inodes_300), (0, 0));
+    }
+
+    #[test]
+    fn ensure_subdir_chain_tracked_rejects_case_colliding_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-case-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (_, cwd_fd, _, _) = open_writable_cwd(base.to_str().unwrap()).unwrap();
+        let (_, stage_fd, _, _) = create_private_stage_dir_at(cwd_fd.as_raw_fd()).unwrap();
+        let (root_fd, root_dev, root_ino) =
+            create_staged_root_dir_at(stage_fd.as_raw_fd(), "r0").unwrap();
+        let root_fd = Arc::new(root_fd);
+        let mut dirs_by_path = HashMap::new();
+        dirs_by_path.insert(
+            Vec::new(),
+            CwdDirEntry {
+                fd: root_fd.clone(),
+                dev: root_dev,
+                ino: root_ino,
+                rel_path: Vec::new(),
+            },
+        );
+        let mut path_by_inode = HashMap::new();
+        path_by_inode.insert((root_dev, root_ino), Vec::new());
+        let root_stage = Mutex::new(CwdRootStage {
+            stage_name: "r0".into(),
+            stage_fd: root_fd,
+            dev: root_dev,
+            ino: root_ino,
+            dirs_by_path,
+            path_by_inode,
+            dir_modes: HashMap::new(),
+            created_files: Vec::new(),
+            published_name: None,
+        });
+
+        let first = ensure_subdir_chain_tracked(&root_stage, &["Data".to_string()]).unwrap();
+        // Same exact path is idempotent.
+        let same = ensure_subdir_chain_tracked(&root_stage, &["Data".to_string()]).unwrap();
+        assert_eq!(first.as_raw_fd(), same.as_raw_fd());
+
+        // Check whether the host filesystem is case-insensitive; if so, `data` MUST fail with a
+        // conflicting directory error instead of silently merging into `Data`.
+        let is_case_insensitive = std::fs::metadata(base.join(".thurm-upload-probe-upper")).is_err()
+            && {
+                let probe = base.join("CaseProbeDir");
+                let _ = std::fs::create_dir(&probe);
+                let ci = base.join("caseprobedir").exists();
+                let _ = std::fs::remove_dir(&probe);
+                ci
+            };
+        if is_case_insensitive {
+            let err = ensure_subdir_chain_tracked(&root_stage, &["data".to_string()]).unwrap_err();
+            assert!(
+                err.contains("conflicting directory names"),
+                "expected case-collision error on case-insensitive FS, got: {err}"
+            );
+        } else {
+            // Even on case-sensitive Linux, verify that an already-present colliding inode under
+            // a different source path is rejected rather than merged.
+            let mut st = root_stage.lock();
+            let data_entry = st.dirs_by_path.get(&vec!["Data".to_string()]).unwrap();
+            let (dev, ino) = (data_entry.dev, data_entry.ino);
+            st.path_by_inode
+                .insert((dev, ino), vec!["Other".to_string()]);
+            st.dirs_by_path.remove(&vec!["Data".to_string()]);
+            drop(st);
+            let err = ensure_subdir_chain_tracked(&root_stage, &["Data".to_string()]).unwrap_err();
+            assert!(
+                err.contains("conflicting directory names"),
+                "expected conflicting directory error, got: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

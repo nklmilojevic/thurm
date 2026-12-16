@@ -288,9 +288,9 @@ enum TerminalRenderPolicy {
 enum TerminalUploadPlan: Equatable {
     /// Nothing: text, a link, or nothing usable.
     case none
-    /// Regular files on this Mac.
+    /// Regular files and folders on this Mac.
     case files([URL])
-    /// A non-regular file (directory, symlink, FIFO, socket, device) is among the files.
+    /// An unsupported item (symlink, FIFO, socket, device) is among the selected items.
     case invalidFile(String)
     /// Image data (a screenshot, an image dragged out of a browser).
     case image
@@ -441,12 +441,12 @@ enum TerminalTextInputLogic {
     }
 
     static func uploadPlan(fileURLs: [URL], hasImage: Bool, stringValue: String?, pasting: Bool,
-                           isRegularFile: (URL) -> Bool) -> TerminalUploadPlan {
+                           isUploadableItem: (URL) -> Bool) -> TerminalUploadPlan {
         if !fileURLs.isEmpty {
             if pasting, let text = stringValue, !isFinderFilenameText(text, fileURLs: fileURLs) {
                 return .none
             }
-            for url in fileURLs where !isRegularFile(url) {
+            for url in fileURLs where !isUploadableItem(url) {
                 let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
                 return .invalidFile(name)
             }

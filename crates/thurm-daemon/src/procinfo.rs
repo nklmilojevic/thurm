@@ -96,11 +96,17 @@ fn find_var<'a>(entries: impl Iterator<Item = &'a [u8]>, name: &str) -> Option<S
     })
 }
 
+/// Byte-preserving working directory of `pid`. Unlike [`cwd`], returns the exact OS path
+/// bytes without lossy UTF-8 replacement so filesystem operations never open a mismatched
+/// directory.
+#[cfg(target_os = "linux")]
+pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
 #[cfg(target_os = "linux")]
 pub fn cwd(pid: u32) -> Option<String> {
-    std::fs::read_link(format!("/proc/{pid}/cwd"))
-        .ok()
-        .map(|p| p.display().to_string())
+    cwd_path(pid).map(|p| p.display().to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -231,8 +237,14 @@ fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
     Some((argc, rest.to_vec()))
 }
 
+/// Byte-preserving working directory of `pid`. Unlike [`cwd`], returns the exact OS path
+/// bytes without lossy UTF-8 replacement so filesystem operations never open a mismatched
+/// directory.
 #[cfg(target_os = "macos")]
-pub fn cwd(pid: u32) -> Option<String> {
+pub fn cwd_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
     let n = unsafe {
@@ -255,7 +267,16 @@ pub fn cwd(pid: u32) -> Option<String> {
         .take_while(|&&c| c != 0)
         .map(|&c| c as u8)
         .collect();
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(OsString::from_vec(bytes)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn cwd(pid: u32) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    cwd_path(pid).map(|p| String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -265,6 +286,11 @@ fn name(_pid: u32) -> Option<String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn cwd_path(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
 
@@ -477,6 +503,50 @@ mod tests {
         };
         assert_eq!(behind_proxy_in(100, &table(103)), 103);
         assert_eq!(behind_proxy_in(100, &table(102)), 102);
+        // Active CWD resolution follows login + proxy to the inner shell (`fish`),
+        // never to the foreground job (`claude`) even when `claude` is in front.
+        assert_eq!(cwd_pid_in(Some(100), Some(100), &table(103)), Some(102));
+        assert_eq!(cwd_pid_in(Some(100), Some(100), &table(102)), Some(102));
+    }
+
+    #[test]
+    fn cwd_pid_keeps_shell_over_foreground_job_and_supports_command_panes() {
+        // Shell running a foreground job in its own process group keeps the shell PID.
+        let shell_with_job = Table(vec![
+            (200, 1, "zsh", on(200, PANE, 201), Some(PANE)),
+            (201, 200, "python3", on(201, PANE, 201), Some(PANE)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(200), Some(201), &shell_with_job),
+            Some(200)
+        );
+
+        // Login spawning a user shell that runs a foreground job resolves to the user shell.
+        let login_shell_with_job = Table(vec![
+            (210, 1, "login", None, None),
+            (211, 210, "zsh", on(211, PANE, 212), Some(PANE)),
+            (212, 211, "cat", on(212, PANE, 212), Some(PANE)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(210), Some(212), &login_shell_with_job),
+            Some(211)
+        );
+
+        // Interactive PTY proxy in its own foreground group resolves to the inner shell, not its job.
+        let interactive_proxy = Table(vec![
+            (220, 1, "zsh", on(220, PANE, 221), Some(PANE)),
+            (221, 220, "script", on(221, PANE, 221), Some(PANE)),
+            (222, 221, "bash", on(222, INNER, 223), Some(INNER)),
+            (223, 222, "vim", on(223, INNER, 223), Some(INNER)),
+        ]);
+        assert_eq!(
+            cwd_pid_in(Some(220), Some(221), &interactive_proxy),
+            Some(222)
+        );
+
+        // Deliberate non-shell command pane retains its own PID.
+        let command_pane = Table(vec![(230, 1, "cat", on(230, PANE, 230), Some(PANE))]);
+        assert_eq!(cwd_pid_in(Some(230), Some(230), &command_pane), Some(230));
     }
 
     #[test]
@@ -3995,6 +4065,90 @@ fn is_trusted_install_with(
     exe.ancestors()
         .skip(1)
         .all(|dir| meta(dir).is_some_and(|m| m.is_dir && ok(dir, &m)))
+}
+
+/// The process whose working directory represents a pane's active working directory.
+///
+/// Follows `login(1)` and active PTY proxies (e.g. `atuin pty-proxy`, `script`) to the inner
+/// shell they host, without letting a foreground job's private `chdir` override the shell's
+/// working directory. Panes deliberately launched with a non-shell command keep their own PID.
+pub fn cwd_pid(pane_pid: Option<u32>, raw_pgrp: Option<u32>) -> Option<u32> {
+    cwd_pid_in(pane_pid, raw_pgrp, &System)
+}
+
+fn cwd_pid_in(pane_pid: Option<u32>, raw_pgrp: Option<u32>, procs: &impl Procs) -> Option<u32> {
+    let mut current = match (pane_pid, raw_pgrp) {
+        (Some(p), Some(fg)) if fg != p => inner_proxy_child(fg, procs).unwrap_or(p),
+        (Some(p), _) => p,
+        (None, Some(fg)) => fg,
+        (None, None) => return None,
+    };
+
+    for _ in 0..4 {
+        if let Some(inner) = inner_proxy_child(current, procs)
+            && inner != current
+        {
+            current = inner;
+            continue;
+        }
+        if procs
+            .name(current)
+            .is_some_and(|n| n.trim_start_matches('-') == "login")
+            && let Some(shell) = procs.children(current).into_iter().find(|&c| {
+                procs
+                    .name(c)
+                    .is_some_and(|n| is_shell_program(&n) || PTY_PROXIES.contains(&n.as_str()))
+            })
+        {
+            current = shell;
+            continue;
+        }
+        break;
+    }
+    Some(current)
+}
+
+/// Like [`inner_foreground`], but returns the child process hosted on the proxy's inner terminal
+/// (the inner shell itself) rather than that terminal's foreground job group.
+fn inner_proxy_child(pgrp: u32, procs: &impl Procs) -> Option<u32> {
+    let mut tty = procs.job(pgrp).and_then(|j| j.tty);
+    let mut queue = vec![pgrp];
+    let mut visited = 0;
+    while let Some(pid) = queue.pop() {
+        visited += 1;
+        let Some(name) = procs.name(pid).filter(|_| visited <= 16) else {
+            continue;
+        };
+        let proxy = PTY_PROXIES.contains(&name.as_str());
+        if !proxy && !is_shell(&name) {
+            continue;
+        }
+        let (own, others): (Vec<_>, Vec<_>) = procs
+            .children(pid)
+            .into_iter()
+            .filter_map(|c| Some((c, procs.job(c)?)))
+            .partition(|(_, j)| j.pgrp == pgrp);
+        for (child, j) in own {
+            if let Some(t) = j.tty
+                && *tty.get_or_insert(t) == t
+            {
+                queue.push(child);
+            }
+        }
+        if !proxy || tty.is_none() {
+            continue;
+        }
+        let input = procs.stdin(pid);
+        if input != tty && input != procs.dev_tty() {
+            continue;
+        }
+        for (child, j) in others {
+            if j.tty.is_some() && j.tty != tty {
+                return Some(child);
+            }
+        }
+    }
+    None
 }
 
 /// The foreground group of the pane's terminal (`pgrp`), seen through PTY proxies. While a

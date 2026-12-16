@@ -230,6 +230,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     weak var previewPanel: QLPreviewPanel?
     /// Whether this pane's host takes files (tests set it).
     var transfersFiles: Bool?
+    /// Whether this pane's host accepts direct-to-CWD / folder uploads (`transfer-cwd`; tests set it).
+    var transfersCwd: Bool?
+    /// Optional confirmation hook when pasting Finder folders directly into the pane's working directory (tests set it).
+    var confirmCwdPaste: (([URL], HostId) -> Bool)?
     /// Where remote previews are fetched and kept (tests use their own).
     /// Taken on first use: a pane that never previews a remote file never opens the cache.
     lazy var previewCache = RemoteFileCache.shared

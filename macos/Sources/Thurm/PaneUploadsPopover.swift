@@ -11,6 +11,9 @@ struct PaneUploadItem: Identifiable, Equatable, Sendable {
     var doneBytes: UInt64
     var totalBytes: UInt64
     var queued: Bool
+    /// Whether the sender has reported the transfer's total byte size (distinguishing
+    /// "Preparing…" before the first progress update from a known 0-byte upload).
+    var totalKnown: Bool = false
 
     var fraction: Double {
         if queued { return 0 }
@@ -31,7 +34,7 @@ struct PaneUploadItem: Identifiable, Equatable, Sendable {
             return "Waiting…"
         }
         guard totalBytes > 0 else {
-            return "Preparing…"
+            return totalKnown ? "Uploading…" : "Preparing…"
         }
         let done = ByteCountFormatter.string(fromByteCount: Int64(clamping: min(doneBytes, totalBytes)), countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
@@ -41,13 +44,16 @@ struct PaneUploadItem: Identifiable, Equatable, Sendable {
 
 /// Aggregate upload state for a pane header indicator badge.
 struct PaneUploadSummary: Equatable, Sendable {
-    let count: Int
+    let activeCount: Int
+    let queuedCount: Int
     let doneBytes: UInt64
     let totalBytes: UInt64
     let leadingTitle: String
 
+    var count: Int { activeCount + queuedCount }
+
     var fraction: Double {
-        guard totalBytes > 0 else { return 0 }
+        guard activeCount > 0, totalBytes > 0 else { return 0 }
         return min(1, max(0, Double(doneBytes) / Double(totalBytes)))
     }
 
@@ -57,33 +63,62 @@ struct PaneUploadSummary: Equatable, Sendable {
 
     var badgeText: String {
         if count <= 1 {
+            if activeCount == 0 { return "Waiting" }
             return totalBytes > 0 ? "\(percentage)%" : "Uploading"
+        }
+        if activeCount == 0 {
+            return "\(queuedCount) waiting"
         }
         return totalBytes > 0 ? "\(count) · \(percentage)%" : "\(count)"
     }
 
     var toolTipText: String {
         if count <= 1 {
+            if activeCount == 0 {
+                return "Waiting to upload \(leadingTitle) — Click to view or cancel"
+            }
             if totalBytes > 0 {
                 return "Uploading \(leadingTitle) (\(percentage)%) — Click to view or cancel"
             }
             return "Uploading \(leadingTitle) — Click to view or cancel"
         }
-        if totalBytes > 0 {
-            return "\(count) active uploads (\(percentage)%) — Click to view or cancel"
+        if activeCount == 0 {
+            return "\(queuedCount) waiting uploads — Click to view or cancel"
         }
-        return "\(count) active uploads — Click to view or cancel"
+        if queuedCount > 0 {
+            let breakdown = "\(activeCount) active, \(queuedCount) waiting"
+            if totalBytes > 0 {
+                return "\(count) uploads (\(breakdown), \(percentage)%) — Click to view or cancel"
+            }
+            return "\(count) uploads (\(breakdown)) — Click to view or cancel"
+        }
+        if totalBytes > 0 {
+            return "\(count) uploads (\(percentage)%) — Click to view or cancel"
+        }
+        return "\(count) uploads — Click to view or cancel"
     }
 
     var accessibilityLabelText: String {
         if count <= 1 {
+            if activeCount == 0 {
+                return "Waiting to upload \(leadingTitle)"
+            }
             return totalBytes > 0
                 ? "Uploading \(leadingTitle), \(percentage) percent"
                 : "Uploading \(leadingTitle)"
         }
+        if activeCount == 0 {
+            return "\(queuedCount) waiting uploads"
+        }
+        if queuedCount > 0 {
+            let breakdown = "\(activeCount) active, \(queuedCount) waiting"
+            return totalBytes > 0
+                ? "\(count) uploads, \(breakdown), \(percentage) percent"
+                : "\(count) uploads, \(breakdown)"
+        }
         return totalBytes > 0
-            ? "\(count) active uploads, \(percentage) percent"
-            : "\(count) active uploads"
+            ? "\(count) uploads, \(percentage) percent"
+            : "\(count) uploads"
     }
 }
 
@@ -125,7 +160,14 @@ final class PaneUploadStore {
         byPane[pane] = entries
     }
 
-    func update(id: UUID, pane: PaneKey, doneBytes: UInt64, totalBytes: UInt64, queued: Bool? = nil) {
+    func update(
+        id: UUID,
+        pane: PaneKey,
+        doneBytes: UInt64,
+        totalBytes: UInt64,
+        queued: Bool? = nil,
+        totalKnown: Bool? = nil
+    ) {
         guard var entries = byPane[pane],
               let idx = entries.firstIndex(where: { $0.item.id == id })
         else { return }
@@ -133,6 +175,7 @@ final class PaneUploadStore {
         item.doneBytes = doneBytes
         item.totalBytes = totalBytes
         if let queued { item.queued = queued }
+        if let totalKnown { item.totalKnown = totalKnown }
         guard entries[idx].item != item else { return }
         entries[idx].item = item
         byPane[pane] = entries
@@ -183,7 +226,14 @@ final class PaneUploadStore {
         guard let entries = byPane[pane], !entries.isEmpty else { return nil }
         var done: UInt64 = 0
         var total: UInt64 = 0
+        var activeCount = 0
+        var queuedCount = 0
         for entry in entries {
+            if entry.item.queued {
+                queuedCount += 1
+            } else {
+                activeCount += 1
+            }
             let (dSum, dOver) = done.addingReportingOverflow(entry.item.doneBytes)
             done = dOver ? .max : dSum
             let (tSum, tOver) = total.addingReportingOverflow(entry.item.totalBytes)
@@ -191,7 +241,8 @@ final class PaneUploadStore {
         }
         let activeLead = entries.first(where: { !$0.item.queued })?.item.title ?? entries[0].item.title
         return PaneUploadSummary(
-            count: entries.count,
+            activeCount: activeCount,
+            queuedCount: queuedCount,
             doneBytes: done,
             totalBytes: total,
             leadingTitle: activeLead
@@ -199,16 +250,14 @@ final class PaneUploadStore {
     }
 
     private func notify(_ pane: PaneKey) {
+        // Each PaneHeader and open PaneUploadsViewController observes this notification and
+        // filters to its own PaneKey so progress ticks never refresh unrelated panes or windows.
+        let _ = notifiesChrome
         NotificationCenter.default.post(
             name: Self.didChangeNotification,
             object: self,
             userInfo: [Self.paneUserInfoKey: pane]
         )
-        if notifiesChrome {
-            for controller in SessionManager.shared.controllers {
-                controller.content.refreshHeaders()
-            }
-        }
     }
 }
 
@@ -306,6 +355,22 @@ final class PaneUploadsViewController: NSViewController {
         store.uploads(for: pane)
     }
 
+    var headerCountTextForTesting: String {
+        headerCount.stringValue
+    }
+
+    var rowTitlesForTesting: [String] {
+        orderedIDs.compactMap { rowViews[$0]?.titleTextForTesting }
+    }
+
+    var rowDetailsForTesting: [String] {
+        orderedIDs.compactMap { rowViews[$0]?.detailTextForTesting }
+    }
+
+    var rowCancelButtonsForTesting: [NSButton] {
+        orderedIDs.compactMap { rowViews[$0]?.cancelButtonForTesting }
+    }
+
     func cancelItemForTesting(id: UUID) {
         store.cancel(id: id, pane: pane)
     }
@@ -396,7 +461,15 @@ final class PaneUploadsViewController: NSViewController {
             onEmpty()
             return
         }
-        headerCount.stringValue = items.count == 1 ? "1 active" : "\(items.count) active"
+        let activeCount = items.filter { !$0.queued }.count
+        let queuedCount = items.count - activeCount
+        if queuedCount == 0 {
+            headerCount.stringValue = activeCount == 1 ? "1 active" : "\(activeCount) active"
+        } else if activeCount == 0 {
+            headerCount.stringValue = queuedCount == 1 ? "1 waiting" : "\(queuedCount) waiting"
+        } else {
+            headerCount.stringValue = "\(activeCount) active, \(queuedCount) waiting"
+        }
         let newIDs = items.map(\.id)
         if newIDs != orderedIDs {
             for sub in rowsStack.arrangedSubviews {
@@ -549,6 +622,10 @@ private final class PaneUploadRowView: NSView {
         fillLayer.frame = CGRect(x: 0, y: 0, width: width, height: trackView.bounds.height)
         CATransaction.commit()
     }
+
+    var titleTextForTesting: String { titleLabel.stringValue }
+    var detailTextForTesting: String { detailLabel.stringValue }
+    var cancelButtonForTesting: NSButton { cancelButton }
 
     @objc private func cancelTapped() {
         onCancel()
