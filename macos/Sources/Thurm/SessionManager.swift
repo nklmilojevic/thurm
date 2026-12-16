@@ -168,6 +168,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var nvimSpawnHandlerForTesting: (@MainActor (_ pane: PaneKey, _ command: [String], _ cwd: String?, _ mode: NeovimOpenMode) -> Void)?
     var isHostConnectedForTesting: (@MainActor (HostId) -> Bool)?
     var sessionLinkTransport = SessionLinkTransport.live
+    var sessionLinkCopyToken: UInt64 = 0
     var startupPendingRemoteHosts: Set<HostId> = []
     var reconcilingRemoteEpochs: [HostId: Int] = [:]
     var pendingRemoteSessionLinks: [HostId: [PendingRemoteSessionLink]] = [:]

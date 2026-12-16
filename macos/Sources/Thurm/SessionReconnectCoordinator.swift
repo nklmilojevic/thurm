@@ -71,17 +71,20 @@ extension SessionManager {
         if let err = config.loadError { tlog("config: \(err)") }
         Core.shared.delegate = self
         systemObservers.registerSecureInputObserver(target: self, selector: #selector(secureInputChanged(_:)))
-        guard connectOrAsk() else { return }
+        // Record configured remote hosts as awaiting initial startup pane reconciliation before
+        // connectOrAsk()/restoreSession() can signal onSessionReady so cold-launch remote deep
+        // links wait for finishRemoteConnected instead of failing while saved tabs lack UIDs.
+        startupPendingRemoteHosts = Set(config.remoteNames)
+        guard connectOrAsk() else {
+            startupPendingRemoteHosts.removeAll()
+            return
+        }
         systemObservers.setAppearanceObservation(NSApp.observe(\.effectiveAppearance) { _, _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }
             }
         })
         installWorkspaceDisplayObservers()
-        // Record configured remote hosts as awaiting initial startup pane reconciliation before
-        // restoreSession() signals onSessionReady so cold-launch remote deep links wait for
-        // finishRemoteConnected instead of failing while saved tabs lack UIDs.
-        startupPendingRemoteHosts = Set(config.remoteNames)
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
         if !sessionReady { restoreSession() }

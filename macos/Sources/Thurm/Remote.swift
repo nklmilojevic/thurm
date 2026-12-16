@@ -636,6 +636,10 @@ final class Remotes {
         statuses[host] = status
     }
 
+    func handleStatusForTesting(_ json: Any?) {
+        statusChanged(json)
+    }
+
     func phaseLabel(_ host: HostId) -> String {
         if Core.shared.isConnected(host) { return "connected" }
         return statuses[host]?.label ?? "connecting"
@@ -757,7 +761,7 @@ final class Remotes {
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
         }
-        if SessionManager.terminalRemoteReconciliationPhases.contains(s.phase) || s.phase == "reconnecting" {
+        if SessionManager.terminalRemoteReconciliationPhases.contains(s.phase) {
             SessionManager.shared.noteRemoteReconciliationFailed(host)
         }
         updateOverlays(host)
@@ -921,7 +925,6 @@ final class Remotes {
         updateOverlays(host)
         RemoteHosts.shared.reload()
         SessionManager.shared.refreshSidebars()
-        SessionManager.shared.noteRemoteReconciliationFailed(host)
         if let scheduleRetry {
             scheduleRetry(host, delay, token)
         } else {
@@ -938,7 +941,11 @@ final class Remotes {
     /// Connecting to `host`'s daemon through a tunnel that is up failed (or its panes could not
     /// be listed): try again after a growing delay, not straight away, which against a daemon
     /// this build cannot talk to would loop on the main thread.
-    func connectFailed(_ host: HostId, _ why: String) {
+    func connectFailed(
+        _ host: HostId,
+        _ why: String,
+        scheduleRetry: ((HostId, TimeInterval, Int) -> Void)? = nil
+    ) {
         DiagnosticsCollector.shared.recordEvent(
             direction: .event, host: host, kind: "ConnectFailed",
             isError: true, summary: "retry scheduled"
@@ -959,12 +966,15 @@ final class Remotes {
         tlog("connecting to \(host) through its tunnel: \(why); again in \(Int(delay)) s")
         updateOverlays(host)
         SessionManager.shared.refreshSidebars()
-        SessionManager.shared.noteRemoteReconciliationFailed(host)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            MainActor.assumeIsolated {
-                guard Remotes.shared.connectRetries[host] == token else { return }
-                Remotes.shared.connectRetries[host] = nil
-                thurm_remote_kick(host, true)
+        if let scheduleRetry {
+            scheduleRetry(host, delay, token)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    guard Remotes.shared.connectRetries[host] == token else { return }
+                    Remotes.shared.connectRetries[host] = nil
+                    thurm_remote_kick(host, true)
+                }
             }
         }
     }
@@ -1413,6 +1423,9 @@ extension SessionManager {
             guard let v = JSON.variant(barrier.panesResp), PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.resetRemoteLayoutState(for: host)
                 Remotes.shared.connectFailed(host, "its panes could not be listed")
                 return

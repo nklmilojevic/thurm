@@ -5,6 +5,7 @@ import AppKit
 struct SessionLinkTransport: Sendable {
     var isConnected: @MainActor @Sendable (HostId) -> Bool
     var isConnecting: @MainActor @Sendable (HostId) -> Bool
+    var hasPendingRetry: @MainActor @Sendable (HostId) -> Bool
     var supportsPaneUID: @MainActor @Sendable (HostId) -> Bool
     var connectionEpoch: @MainActor @Sendable (HostId) -> Int
     var remoteStatus: @MainActor @Sendable (HostId) -> RemoteStatus?
@@ -13,9 +14,31 @@ struct SessionLinkTransport: Sendable {
         @escaping @MainActor @Sendable (PaneInfo?) -> Void
     ) -> Void
 
+    init(
+        isConnected: @escaping @MainActor @Sendable (HostId) -> Bool,
+        isConnecting: @escaping @MainActor @Sendable (HostId) -> Bool,
+        hasPendingRetry: @escaping @MainActor @Sendable (HostId) -> Bool = { _ in false },
+        supportsPaneUID: @escaping @MainActor @Sendable (HostId) -> Bool,
+        connectionEpoch: @escaping @MainActor @Sendable (HostId) -> Int,
+        remoteStatus: @escaping @MainActor @Sendable (HostId) -> RemoteStatus?,
+        fetchPaneInfoAsync: @escaping @MainActor @Sendable (
+            PaneKey,
+            @escaping @MainActor @Sendable (PaneInfo?) -> Void
+        ) -> Void
+    ) {
+        self.isConnected = isConnected
+        self.isConnecting = isConnecting
+        self.hasPendingRetry = hasPendingRetry
+        self.supportsPaneUID = supportsPaneUID
+        self.connectionEpoch = connectionEpoch
+        self.remoteStatus = remoteStatus
+        self.fetchPaneInfoAsync = fetchPaneInfoAsync
+    }
+
     static let live = SessionLinkTransport(
         isConnected: { Core.shared.isConnected($0) },
         isConnecting: { Core.shared.isConnecting($0) },
+        hasPendingRetry: { Remotes.shared.connectRetries[$0] != nil },
         supportsPaneUID: { Core.shared.supportsPaneUID(host: $0) },
         connectionEpoch: { Core.shared.connectionEpoch(for: $0) },
         remoteStatus: { Remotes.shared.statuses[$0] },
@@ -23,6 +46,13 @@ struct SessionLinkTransport: Sendable {
             Core.shared.fetchPaneInfoAsync(pane, completion: completion)
         }
     )
+}
+
+/// Monotonic request token and initial pasteboard `changeCount` captured when Copy Session Link
+/// starts so a delayed async `PaneInfo` reply never overwrites a newer copy.
+struct SessionLinkCopyToken: Equatable, Sendable {
+    let id: UInt64
+    let initialChangeCount: Int
 }
 
 /// A UID-pinned remote `thurm://session` request held while its host finishes normal automatic
@@ -126,9 +156,9 @@ extension SessionManager {
             return true
         }
         if startupPendingRemoteHosts.contains(host) {
-            return phase != "reconnecting"
+            return true
         }
-        return sessionLinkTransport.isConnecting(host)
+        return sessionLinkTransport.isConnecting(host) || sessionLinkTransport.hasPendingRetry(host)
     }
 
     /// Readiness-aware entry point for `thurm://session` links (used by `AppDelegate.openExternal`).
@@ -208,10 +238,10 @@ extension SessionManager {
         let entry = queue.remove(at: idx)
         if queue.isEmpty {
             pendingRemoteSessionLinks.removeValue(forKey: host)
+            startupPendingRemoteHosts.remove(host)
         } else {
             pendingRemoteSessionLinks[host] = queue
         }
-        startupPendingRemoteHosts.remove(host)
         resolvePendingRemoteSessionLink(entry)
     }
 
@@ -339,17 +369,29 @@ extension SessionManager {
         )
     }
 
+    func beginSessionLinkCopy(changeCount: Int) -> SessionLinkCopyToken {
+        sessionLinkCopyToken &+= 1
+        return SessionLinkCopyToken(id: sessionLinkCopyToken, initialChangeCount: changeCount)
+    }
+
+    func isSessionLinkCopyCurrent(_ token: SessionLinkCopyToken, currentChangeCount: Int) -> Bool {
+        sessionLinkCopyToken == token.id && currentChangeCount == token.initialChangeCount
+    }
+
     /// Copies the canonical UID-pinned `thurm://session?...` URL for `pane` and shows a brief
     /// confirmation toast. Never silently falls back to an unpinned URL: if the pane's non-reused
     /// `uid` is not yet cached, fetches current `PaneInfo` asynchronously on an identity-capable
-    /// connection (guarded by connection epoch) or shows an explicit unavailable notice when the
-    /// daemon does not support `CAP_PANE_UID` or identity cannot be verified.
+    /// connection (guarded by connection epoch, copy request token, and pasteboard changeCount)
+    /// or shows an explicit unavailable notice when the daemon does not support `CAP_PANE_UID`
+    /// or identity cannot be verified.
     @discardableResult
     func copySessionLink(
         for pane: PaneKey,
         uid: String? = nil,
         toastIn view: TerminalView? = nil,
-        pasteboardWriter: @escaping @MainActor (String) -> Bool = { PasteboardCache.shared.writeString($0) },
+        pasteboard: NSPasteboard = .general,
+        pasteboardChangeCount: (@MainActor () -> Int)? = nil,
+        pasteboardWriter: (@MainActor (String) -> Bool)? = nil,
         toastHandler: (@MainActor (String) -> Void)? = nil,
         completion: (@MainActor (String?) -> Void)? = nil
     ) -> String? {
@@ -357,6 +399,15 @@ extension SessionManager {
             completion?(nil)
             return nil
         }
+
+        let pasteboardName = pasteboard.name
+        let readChangeCount: @MainActor () -> Int = pasteboardChangeCount ?? {
+            NSPasteboard(name: pasteboardName).changeCount
+        }
+        let writePasteboard: @MainActor (String) -> Bool = pasteboardWriter ?? { text in
+            PasteboardCache.shared.writeString(text, to: NSPasteboard(name: pasteboardName))
+        }
+        let copyToken = beginSessionLinkCopy(changeCount: readChangeCount())
 
         if let explicitUID = uid {
             guard ExternalRoute.isValidSessionUID(explicitUID),
@@ -374,7 +425,7 @@ extension SessionManager {
             return publishVerifiedSessionLink(
                 url.absoluteString,
                 in: view,
-                pasteboardWriter: pasteboardWriter,
+                pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
                 completion: completion
             )
@@ -386,7 +437,7 @@ extension SessionManager {
             return publishVerifiedSessionLink(
                 url.absoluteString,
                 in: view,
-                pasteboardWriter: pasteboardWriter,
+                pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
                 completion: completion
             )
@@ -421,6 +472,10 @@ extension SessionManager {
                 completion?(nil)
                 return
             }
+            guard self.isSessionLinkCopyCurrent(copyToken, currentChangeCount: readChangeCount()) else {
+                completion?(nil)
+                return
+            }
             guard self.sessionLinkTransport.connectionEpoch(host) == epoch,
                   self.isSessionHostConnected(host),
                   let info,
@@ -438,11 +493,10 @@ extension SessionManager {
                 completion?(nil)
                 return
             }
-            self.panes[pane] = info
             _ = self.publishVerifiedSessionLink(
                 url.absoluteString,
                 in: view,
-                pasteboardWriter: pasteboardWriter,
+                pasteboardWriter: writePasteboard,
                 toastHandler: toastHandler,
                 completion: completion
             )
