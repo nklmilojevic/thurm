@@ -453,6 +453,72 @@ extension TerminalView {
         !PasteboardCache.shared.fileURLs(pb).isEmpty
     }
 
+    /// Builds a persistent, non-clipped warning alert showing the daemon's partial-publication
+    /// details so the user can inspect (and copy) every entry that already landed in the remote
+    /// working directory before retrying.
+    @MainActor
+    static func makePartialPublishAlert(host: HostId, message: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Upload partially completed on \(host)"
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Copy Details")
+        if message.count > 200 {
+            alert.informativeText =
+                "Some entries were already placed in the working directory before the upload failed. Review the full list below before retrying."
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 364, height: 120))
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.drawsBackground = false
+            textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            textView.textContainer?.widthTracksTextView = true
+            textView.string = message
+            scroll.documentView = textView
+            alert.accessoryView = scroll
+        } else {
+            alert.informativeText = message
+        }
+        return alert
+    }
+
+    @MainActor
+    static func presentPartialPublishError(
+        host: HostId,
+        message: String,
+        preferredWindow: NSWindow?,
+        presenter: (@MainActor (NSAlert, NSWindow?) -> Void)? = nil
+    ) {
+        let alert = makePartialPublishAlert(host: host, message: message)
+        let eligibleWindow: NSWindow? = {
+            if let preferredWindow,
+               FilePanelService.WindowSheetEligibility(window: preferredWindow).canHostSheet {
+                return preferredWindow
+            }
+            let candidates = [NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 } + NSApp.windows
+            return candidates.first {
+                FilePanelService.WindowSheetEligibility(window: $0).canHostSheet
+            }
+        }()
+        if let presenter {
+            presenter(alert, eligibleWindow)
+            return
+        }
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .alertSecondButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(message, forType: .string)
+            }
+        }
+        if let eligibleWindow {
+            alert.beginSheetModal(for: eligibleWindow, completionHandler: handleResponse)
+        } else {
+            handleResponse(alert.runModal())
+        }
+    }
+
     static func uploadErrorMessage(_ outcome: TransferOutcome, host: HostId) -> String? {
         if let e = outcome.error, !e.isEmpty, outcome.partialPublish {
             return "Could not upload to \(host): \(e)"
@@ -607,6 +673,8 @@ extension TerminalView {
         }
         let batch = uploadQueue.removeFirst()
         let host = pane.host
+        let partialPresenter = partialPublishPresenter
+        let capturedWindow = window
         uploading = true
         var finished = false
         var cancelledLocally = false
@@ -650,10 +718,27 @@ extension TerminalView {
                 ),
                 fraction: activeFraction
             )
-        }, { [weak self] outcome in
+        }, { [weak self, weak hostWindow = capturedWindow] outcome in
             finished = true
             store.remove(id: batch.id, pane: targetPane)
             for url in batch.owned { try? FileManager.default.removeItem(at: url) }
+            if !outcome.cancelled,
+               outcome.partialPublish,
+               let msg = Self.uploadErrorMessage(outcome, host: host) {
+                self?.endTransfer(batch.item)
+                let preferredWindow = self?.window ?? hostWindow
+                Self.presentPartialPublishError(
+                    host: host,
+                    message: msg,
+                    preferredWindow: preferredWindow,
+                    presenter: self?.partialPublishPresenter ?? partialPresenter
+                )
+                if let self {
+                    self.uploading = false
+                    self.sendNextUpload()
+                }
+                return
+            }
             guard let self else { return }
             self.endTransfer(batch.item)
             if outcome.cancelled {

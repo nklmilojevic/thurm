@@ -781,8 +781,9 @@ commit has started, **Cancel** no longer stops publication or paste and does not
 undo the commit. For direct-to-CWD uploads, once top-level entries have been
 published into the working directory, a subsequent verification or paste failure
 (for example if the pane closes mid-commit) leaves those already-published
-entries in place rather than deleting by name in the working directory and
-reports which entries remain.
+entries in place rather than deleting by name in the working directory and shows
+which entries remain in a persistent warning alert (with a **Copy Details**
+button) so you can inspect them before retrying.
 
 Where uploads land depends on the destination and the remote daemon version:
 

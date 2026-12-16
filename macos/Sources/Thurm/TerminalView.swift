@@ -234,6 +234,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var transfersCwd: Bool?
     /// Optional confirmation hook when pasting Finder folders directly into the pane's working directory (tests set it).
     var confirmCwdPaste: (([URL], HostId) -> Bool)?
+    /// Optional alert presenter hook for partial-publication upload errors (tests set it).
+    var partialPublishPresenter: (@MainActor (NSAlert, NSWindow?) -> Void)?
     /// Where remote previews are fetched and kept (tests use their own).
     /// Taken on first use: a pane that never previews a remote file never opens the cache.
     lazy var previewCache = RemoteFileCache.shared

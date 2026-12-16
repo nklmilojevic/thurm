@@ -698,8 +698,13 @@ final class RemoteDropTests: XCTestCase {
             XCTAssertEqual(view.shownMessage, msg)
         }
 
-        // A mid-commit terminal-closed error that already published entries must preserve the
-        // daemon's published-names detail rather than substituting the generic toast.
+        // A mid-commit terminal-closed error that already published entries presents a persistent
+        // alert (not a clipped 6-second toast) so the full list of published entries stays
+        // readable and copyable before retrying, even if the pane closes mid-commit.
+        var presentedAlerts: [NSAlert] = []
+        view.partialPublishPresenter = { alert, _ in
+            presentedAlerts.append(alert)
+        }
         let partialDetail =
             "This terminal has closed. (2 already published in working directory: a.txt, folder)"
         let decodedPartial = TransferOutcome(json: [
@@ -714,7 +719,24 @@ final class RemoteDropTests: XCTestCase {
         pb.writeObjects([a] as [NSURL])
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         fake.finish[expectedMessages.count](decodedPartial)
-        XCTAssertEqual(view.shownMessage, "Could not upload to devbox: \(partialDetail)")
+        XCTAssertEqual(presentedAlerts.count, 1)
+        XCTAssertEqual(presentedAlerts[0].messageText, "Upload partially completed on devbox")
+        XCTAssertEqual(presentedAlerts[0].informativeText, "Could not upload to devbox: \(partialDetail)")
+
+        // Long multi-file partial-publication lists use a scrollable, selectable text accessory so
+        // no filenames are clipped to a narrow pane width.
+        let longNames = (1...20).map { "published_file_number_\($0)_with_long_name.txt" }.joined(separator: ", ")
+        let longPartialDetail =
+            "This terminal has closed. (20 already published in working directory: \(longNames))"
+        let longAlert = TerminalView.makePartialPublishAlert(
+            host: HostId("devbox"),
+            message: "Could not upload to devbox: \(longPartialDetail)"
+        )
+        let scroll = try XCTUnwrap(longAlert.accessoryView as? NSScrollView)
+        let textView = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertEqual(textView.string, "Could not upload to devbox: \(longPartialDetail)")
+        XCTAssertTrue(textView.isSelectable)
+        XCTAssertFalse(textView.isEditable)
 
         // A mid-commit terminal-closed error whose published filename contains the marker phrase
         // preserves the daemon's published-names detail via the FFI partial_publish flag.
@@ -732,6 +754,24 @@ final class RemoteDropTests: XCTestCase {
             TerminalView.uploadErrorMessage(decodedMarkerFilename, host: HostId("devbox")),
             "Could not upload to devbox: \(markerFilenameDetail)"
         )
+
+        // Even when the TerminalView is deallocated before the mid-commit partial-publish outcome
+        // arrives (e.g. pane closed mid-commit), the persistent alert is still presented.
+        var detachedAlerts: [NSAlert] = []
+        var detachedFinish: ((TransferOutcome) -> Void)?
+        do {
+            let (detachedView, detachedFake) = remotePane()
+            detachedView.partialPublishPresenter = { alert, _ in
+                detachedAlerts.append(alert)
+            }
+            pb.clearContents()
+            pb.writeObjects([a] as [NSURL])
+            XCTAssertTrue(detachedView.performDragOperation(FakeDrag(pb)))
+            detachedFinish = detachedFake.finish.first
+        }
+        try XCTUnwrap(detachedFinish)(decodedMarkerFilename)
+        XCTAssertEqual(detachedAlerts.count, 1)
+        XCTAssertEqual(detachedAlerts[0].informativeText, "Could not upload to devbox: \(markerFilenameDetail)")
     }
 
     func testInsertFilesAndPhotosMenuValidationCommandPaletteAndRouting() throws {
