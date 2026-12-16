@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use thurm_proto::{PaneId, PaneInfo};
+use thurm_proto::{PaneId, PaneIdentity};
 
 use super::idempotency::IdempotencyScope;
 use super::{Daemon, Pane, pane_title};
@@ -478,7 +478,7 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn undo_close(&self, client: &super::Client) -> Result<Vec<PaneInfo>, String> {
+    pub(super) fn undo_close(&self, client: &super::Client) -> Result<Vec<PaneIdentity>, String> {
         self.undo_close_at(client, Instant::now())
     }
 
@@ -486,7 +486,7 @@ impl Daemon {
         &self,
         client: &super::Client,
         now: Instant,
-    ) -> Result<Vec<PaneInfo>, String> {
+    ) -> Result<Vec<PaneIdentity>, String> {
         if self.shutting_down.load(Ordering::Acquire) || self.stopping.load(Ordering::Relaxed) {
             return Err("daemon is shutting down".into());
         }
@@ -596,17 +596,21 @@ impl Daemon {
                     .as_millis()
                     .min(u64::MAX as u128) as u64;
                 st.info.title = pane_title(&st, st.info.foreground.as_ref());
-                let info = st.info.clone();
+                let identity = PaneIdentity::from_info(
+                    st.info.clone(),
+                    st.shell_title.clone(),
+                    st.uid.clone(),
+                );
                 self.broadcast_pane_info(&mut st, false);
                 drop(st);
-                restored_infos.push(info);
+                restored_infos.push(identity);
             }
 
             if restored_infos.is_empty() {
                 continue;
             }
-            for info in &restored_infos {
-                let key = thurm_proto::TodoListKey::Pane(info.id);
+            for restored in &restored_infos {
+                let key = thurm_proto::TodoListKey::Pane(restored.info.id);
                 let list = self.todos.lock().get(&key);
                 if let Some(list) = list {
                     self.broadcast_todo_changed(key, Some(list));

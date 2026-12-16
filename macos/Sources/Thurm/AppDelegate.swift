@@ -307,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .workspace(let name):
             session.showWorkspace(named: name)
         case .session(let target):
-            session.openSessionLink(target)
+            session.openSessionLinkWhenReady(target)
         }
     }
 

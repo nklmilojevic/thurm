@@ -18669,4 +18669,229 @@ mod ai_and_replay_tests {
         daemon_fresh.close_pane(p1_fresh);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pane_uid_receives_title_only_broadcast_without_pane_titles_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pane-uid-titles-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let p = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = daemon.pane(p).unwrap();
+        let expected_uid = pane_arc.uid.clone();
+
+        // Normal UI client advertising CAP_PANE_UID WITHOUT CAP_PANE_TITLES.
+        let (uid_ui, rx_uid_ui) = daemon.add_client();
+        daemon
+            .dispatch(
+                &uid_ui,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-only-ui".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        assert!(uid_ui.pane_uid.load(Ordering::Relaxed));
+        assert!(!uid_ui.pane_titles.load(Ordering::Relaxed));
+
+        // Legacy UI client without CAP_PANE_UID or CAP_PANE_TITLES must not get title-only updates.
+        let (legacy_ui, rx_legacy_ui) = daemon.add_client();
+        daemon
+            .dispatch(
+                &legacy_ui,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "legacy-ui".into(),
+                    ui: true,
+                    capabilities: vec![],
+                },
+            )
+            .unwrap();
+
+        // Authenticated share client advertising CAP_PANE_UID WITHOUT CAP_PANE_TITLES, scoped to `p`.
+        let (share_uid, rx_share_uid) = daemon.add_client();
+        share_uid.pane_uid.store(true, Ordering::Relaxed);
+        share_uid.share_authenticated.store(true, Ordering::Release);
+        share_uid.share_pending.store(false, Ordering::Release);
+        *share_uid.share_scope.lock() = Some(thurm_proto::ShareScope::Workspace(1));
+        share_uid.share_allowed_panes.lock().insert(p);
+
+        // Authenticated share client scoped to another pane must NOT receive the update.
+        let (share_other, rx_share_other) = daemon.add_client();
+        share_other.pane_uid.store(true, Ordering::Relaxed);
+        share_other
+            .share_authenticated
+            .store(true, Ordering::Release);
+        share_other.share_pending.store(false, Ordering::Release);
+        *share_other.share_scope.lock() = Some(thurm_proto::ShareScope::Workspace(2));
+
+        let title_event = Event::PaneTitles(thurm_proto::PaneTitles::from_info(
+            pane_arc.state.lock().info.clone(),
+            Some("◓ Updated shell title".into()),
+        ));
+        daemon.broadcast(title_event, true);
+
+        match rx_uid_ui.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.info.id, p);
+                assert_eq!(pi.uid, expected_uid);
+                assert_eq!(pi.shell_title.as_deref(), Some("◓ Updated shell title"));
+            }
+            other => panic!("expected Event::PaneIdentity for uid-only UI client, got {other:?}"),
+        }
+        assert!(
+            rx_legacy_ui.try_recv().is_err(),
+            "legacy UI client must not receive title-only broadcast"
+        );
+        match rx_share_uid.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.info.id, p);
+                assert_eq!(pi.uid, expected_uid);
+                assert_eq!(pi.shell_title.as_deref(), Some("◓ Updated shell title"));
+            }
+            other => panic!("expected Event::PaneIdentity for uid-only share client, got {other:?}"),
+        }
+        assert!(
+            rx_share_other.try_recv().is_err(),
+            "out-of-scope share client must not receive title-only broadcast"
+        );
+
+        daemon.close_pane(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_close_returns_pane_identity_for_pane_uid_clients_and_legacy_for_others() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pane-uid-undo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 1. Held pane whose process exits before ClosePaneUndoable: monitor skips exited panes,
+        //    so UndoClose reply must carry PaneIdentity with the preserved UID and shell_title.
+        let (uid_client, _rx_uid) = daemon.add_client();
+        daemon
+            .dispatch(
+                &uid_client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-undo-client".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+
+        let p_held = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]),
+                    hold: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let held_arc = daemon.pane(p_held).unwrap();
+        let expected_uid = held_arc.uid.clone();
+        {
+            let mut st = held_arc.state.lock();
+            st.info.alive = false;
+            st.shell_title = Some("finished-job".into());
+        }
+
+        daemon
+            .dispatch(
+                &uid_client,
+                Request::ClosePaneUndoable {
+                    pane: p_held,
+                    undoable_for_secs: 60,
+                },
+            )
+            .unwrap();
+        assert!(daemon.pane(p_held).is_none());
+
+        let Response::UndoRestoredWithIdentity { panes: restored } = daemon
+            .dispatch(&uid_client, Request::UndoClose)
+            .unwrap()
+        else {
+            panic!("expected Response::UndoRestoredWithIdentity for CAP_PANE_UID client");
+        };
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].info.id, p_held);
+        assert!(!restored[0].info.alive);
+        assert_eq!(restored[0].uid, expected_uid);
+        assert_eq!(restored[0].shell_title.as_deref(), Some("finished-job"));
+
+        // 2. Legacy client without CAP_PANE_UID still receives Response::UndoRestored.
+        let (legacy_client, _rx_legacy) = daemon.add_client();
+        daemon
+            .dispatch(
+                &legacy_client,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "legacy-undo-client".into(),
+                    ui: true,
+                    capabilities: vec![],
+                },
+            )
+            .unwrap();
+        let p_legacy = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        daemon
+            .dispatch(
+                &legacy_client,
+                Request::ClosePaneUndoable {
+                    pane: p_legacy,
+                    undoable_for_secs: 60,
+                },
+            )
+            .unwrap();
+        let Response::UndoRestored {
+            panes: legacy_restored,
+        } = daemon
+            .dispatch(&legacy_client, Request::UndoClose)
+            .unwrap()
+        else {
+            panic!("expected legacy Response::UndoRestored without CAP_PANE_UID");
+        };
+        assert_eq!(legacy_restored.len(), 1);
+        assert_eq!(legacy_restored[0].id, p_legacy);
+
+        daemon.close_pane(p_held);
+        daemon.close_pane(p_legacy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -909,9 +909,15 @@ impl Daemon {
             } => self
                 .quarantine_panes(client, panes, undoable_for_secs)
                 .map(|()| Response::Ok),
-            Request::UndoClose => self
-                .undo_close(client)
-                .map(|panes| Response::UndoRestored { panes }),
+            Request::UndoClose => self.undo_close(client).map(|panes| {
+                if client.pane_uid.load(Ordering::Relaxed) {
+                    Response::UndoRestoredWithIdentity { panes }
+                } else {
+                    Response::UndoRestored {
+                        panes: panes.into_iter().map(|p| p.info).collect(),
+                    }
+                }
+            }),
             Request::SearchPaths { pane, query } => {
                 let (cwd, pid, foreground, alive) = self.with_pane(pane, |_, st| {
                     (

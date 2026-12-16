@@ -78,6 +78,10 @@ extension SessionManager {
             }
         })
         installWorkspaceDisplayObservers()
+        // Record configured remote hosts as awaiting initial startup pane reconciliation before
+        // restoreSession() signals onSessionReady so cold-launch remote deep links wait for
+        // finishRemoteConnected instead of failing while saved tabs lack UIDs.
+        startupPendingRemoteHosts = Set(config.remoteNames)
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
         if !sessionReady { restoreSession() }

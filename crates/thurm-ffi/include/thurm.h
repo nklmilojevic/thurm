@@ -49,6 +49,11 @@ typedef void (*thurm_event_cb)(void *ctx, const char *json);
  * refresh. Coalesced: called at most once per frame the daemon sends. */
 typedef void (*thurm_frame_cb)(void *ctx, thurm_pane_id pane);
 
+/* Optional client capability flags for `thurm_connect_with_flags` and
+ * `thurm_connect_socket_with_flags`. Combine with bitwise OR; pass 0 for the default
+ * `thurm_connect` / `thurm_connect_socket` capability set. */
+#define THURM_CONNECT_FLAG_PANE_UID ((uint64_t)1u << 0)
+
 /* Connect to the daemon, spawning `daemon_path` (the thurmd executable, e.g. inside the app
  * bundle) if no daemon is running. `daemon_path` may be NULL to never spawn.
  * `client_name` identifies the client in logs. Returns NULL on failure and, when `err` is
@@ -57,6 +62,11 @@ thurm_client *thurm_connect(const char *daemon_path, const char *client_name,
                             thurm_event_cb on_event, thurm_frame_cb on_frame, void *ctx,
                             char **err);
 
+/* Like `thurm_connect`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`). */
+thurm_client *thurm_connect_with_flags(const char *daemon_path, const char *client_name,
+                                       uint64_t flags, thurm_event_cb on_event,
+                                       thurm_frame_cb on_frame, void *ctx, char **err);
+
 /* Like thurm_connect, to the daemon listening on `socket`: a remote host's daemon through the
  * tunnel's local end (see thurm_remotes_start). Each connection has its own panes: pane ids
  * are only unique per connection. `ctx` comes back with every callback, so it can say which
@@ -64,6 +74,12 @@ thurm_client *thurm_connect(const char *daemon_path, const char *client_name,
 thurm_client *thurm_connect_socket(const char *socket, const char *daemon_path,
                                    const char *client_name, thurm_event_cb on_event,
                                    thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Like `thurm_connect_socket`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`). */
+thurm_client *thurm_connect_socket_with_flags(const char *socket, const char *daemon_path,
+                                              const char *client_name, uint64_t flags,
+                                              thurm_event_cb on_event, thurm_frame_cb on_frame,
+                                              void *ctx, char **err);
 
 /* Close the connection. Strictly non-blocking (`@MainActor`-safe); panes keep running inside
  * remote daemons, while in-process direct hosts are signalled to cancel and end their shells. */

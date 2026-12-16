@@ -197,6 +197,39 @@ fn two_daemons_one_app() {
     assert_eq!(panes[0]["info"]["id"], pa);
     assert!(panes[0]["updated_at_ms"].is_null());
 
+    // Opting into pane identity via `thurm_connect_socket_with_flags` returns `PanesWithIdentity`
+    // with a valid non-reused UID, without changing the legacy `thurm_connect_socket` response.
+    let a_uid = {
+        let sock = CString::new(local.socket.display().to_string()).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_connect_socket_with_flags(
+                sock.as_ptr(),
+                std::ptr::null(),
+                c"multi-daemon-uid-test".as_ptr(),
+                THURM_CONNECT_FLAG_PANE_UID,
+                Some(on_event),
+                Some(on_frame),
+                c"local-uid".as_ptr() as *mut c_void,
+                &mut err,
+            )
+        };
+        assert!(!c.is_null(), "uid-opted-in connect failed");
+        c
+    };
+    let uid_panes = request(a_uid, r#""ListPanes""#);
+    let uid_list = uid_panes["PanesWithIdentity"].as_array().unwrap();
+    assert_eq!(uid_list.len(), 1);
+    assert_eq!(uid_list[0]["info"]["id"], pa);
+    let uid_str = uid_list[0]["uid"].as_str().unwrap();
+    assert!(
+        thurm_proto::is_valid_pane_uid(uid_str),
+        "expected valid pane UID, got {uid_str:?}"
+    );
+    unsafe {
+        thurm_disconnect(a_uid);
+    }
+
     // The layout lives in the local daemon, remote leaves included (they survive its
     // pruning of panes it doesn't have); an unknown local pane is dropped as before.
     let remote_pane = 99;

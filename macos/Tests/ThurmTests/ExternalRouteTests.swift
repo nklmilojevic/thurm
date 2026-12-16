@@ -284,6 +284,15 @@ final class ExternalRouteTests: XCTestCase {
             ExternalRoute.resolveSession(pinnedTarget, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: true),
             .notFound(message: "Session not found")
         )
+        let pinnedRemote = SessionLinkTarget(remotePane, uid: "abc123")
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedRemote, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not connected")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedRemote, hasPane: true, liveUID: nil, isHostConfigured: false, isHostConnected: false),
+            .notFound(message: "Host \"devbox\" is not configured")
+        )
         XCTAssertEqual(
             ExternalRoute.resolveSession(remoteTarget, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: false),
             .focus(remotePane)

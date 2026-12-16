@@ -1183,6 +1183,22 @@ pub(crate) fn ignore_sigpipe() {
     }
 }
 
+/// Opt-in flag for `thurm_connect_with_flags` and `thurm_connect_socket_with_flags`: advertises
+/// [`thurm_proto::CAP_PANE_UID`] so pane snapshots and undo replies carry non-reused pane UIDs.
+pub const THURM_CONNECT_FLAG_PANE_UID: u64 = 1 << 0;
+
+const KNOWN_CONNECT_FLAGS: u64 = THURM_CONNECT_FLAG_PANE_UID;
+
+fn validate_connect_flags(flags: u64, err: *mut *mut c_char) -> bool {
+    if flags & !KNOWN_CONNECT_FLAGS != 0 {
+        if !err.is_null() {
+            unsafe { *err = into_c(format!("unknown connect flags: {flags:#x}")) };
+        }
+        return false;
+    }
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_connect(
     daemon_path: *const c_char,
@@ -1192,7 +1208,26 @@ pub unsafe extern "C" fn thurm_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_connect_with_flags(daemon_path, client_name, 0, on_event, on_frame, ctx, err)
+    }
+}
+
+/// Like `thurm_connect`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_connect_with_flags(
+    daemon_path: *const c_char,
+    client_name: *const c_char,
+    flags: u64,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     crate::ignore_sigpipe();
+    if !validate_connect_flags(flags, err) {
+        return std::ptr::null_mut();
+    }
     let socket = thurm_config::socket_path();
     #[cfg(feature = "desktop")]
     let caps: &[&str] = &[
@@ -1207,6 +1242,7 @@ pub unsafe extern "C" fn thurm_connect(
         // This Mac's daemon only: what a remote host's plugins ask goes to its own users.
         connect_to(
             caps,
+            flags,
             socket,
             daemon_path,
             client_name,
@@ -1231,7 +1267,36 @@ pub unsafe extern "C" fn thurm_connect_socket(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_connect_socket_with_flags(
+            socket,
+            daemon_path,
+            client_name,
+            0,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like `thurm_connect_socket`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_connect_socket_with_flags(
+    socket: *const c_char,
+    daemon_path: *const c_char,
+    client_name: *const c_char,
+    flags: u64,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     crate::ignore_sigpipe();
+    if !validate_connect_flags(flags, err) {
+        return std::ptr::null_mut();
+    }
     let Some(socket) = (unsafe { opt_str(socket) }) else {
         if !err.is_null() {
             unsafe { *err = into_c("no socket".into()) };
@@ -1242,6 +1307,7 @@ pub unsafe extern "C" fn thurm_connect_socket(
     unsafe {
         connect_to(
             remote_capabilities(),
+            flags,
             socket,
             daemon_path,
             client_name,
@@ -1284,6 +1350,7 @@ fn remote_capabilities() -> &'static [&'static str] {
 #[allow(clippy::too_many_arguments)]
 unsafe fn connect_to(
     capabilities: &[&str],
+    flags: u64,
     socket: std::path::PathBuf,
     daemon_path: *const c_char,
     client_name: *const c_char,
@@ -1300,7 +1367,9 @@ unsafe fn connect_to(
         .to_owned();
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
-    capabilities.push(thurm_proto::CAP_PANE_UID);
+    if flags & THURM_CONNECT_FLAG_PANE_UID != 0 {
+        capabilities.push(thurm_proto::CAP_PANE_UID);
+    }
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();
@@ -4313,8 +4382,16 @@ fn execute_daemon_request(
             if matches!(resp, Response::Ok) && !doomed_undoable.is_empty() {
                 evict_undoable_close_caches(shared, &doomed_undoable);
             }
-            if let Response::UndoRestored { ref panes } = resp {
-                evict_restored_pane_caches(shared, panes);
+            match &resp {
+                Response::UndoRestored { panes } => {
+                    evict_restored_pane_caches(shared, panes);
+                }
+                Response::UndoRestoredWithIdentity { panes } => {
+                    for ident in panes {
+                        evict_local_pane_cache(shared, ident.info.id);
+                    }
+                }
+                _ => {}
             }
             Ok(resp)
         }
@@ -4487,6 +4564,13 @@ pub unsafe extern "C" fn thurm_undo_close(client: *mut thurm_client) -> *mut c_c
             .ok()
             .map(into_c)
             .unwrap_or(std::ptr::null_mut()),
+        Ok(Response::UndoRestoredWithIdentity { panes }) if !panes.is_empty() => {
+            let infos: Vec<thurm_proto::PaneInfo> = panes.into_iter().map(|p| p.info).collect();
+            serde_json::to_string(&infos)
+                .ok()
+                .map(into_c)
+                .unwrap_or(std::ptr::null_mut())
+        }
         _ => std::ptr::null_mut(),
     }
 }
@@ -9657,6 +9741,7 @@ mod tests {
         let client = unsafe {
             connect_to(
                 remote_capabilities(),
+                0,
                 sock.clone(),
                 std::ptr::null(),
                 c"ThurmTest".as_ptr(),
@@ -16400,5 +16485,151 @@ command_glob = "sudo *"
             unsafe { thurm_disconnect(old_client) };
             old_server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn connect_with_flags_rejects_unknown_bits_and_undo_restored_with_identity_evicts_cache() {
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, PaneInfo, ServerMessage, codec};
+
+        // 1. Unknown flag bits fail closed before connecting.
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let bad = unsafe {
+            thurm_connect_socket_with_flags(
+                c"/nonexistent.sock".as_ptr(),
+                std::ptr::null(),
+                c"flag-test".as_ptr(),
+                1u64 << 63,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(bad.is_null());
+        assert!(!err.is_null());
+        let err_msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { thurm_string_free(err) };
+        assert!(err_msg.contains("unknown connect flags"), "{err_msg}");
+
+        // 2. UndoRestoredWithIdentity evicts local pane cache and works through thurm_undo_close.
+        let (c_stream, mut s_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let env: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            let Request::Hello { .. } = env.request else {
+                panic!("expected Hello");
+            };
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: env.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: vec![
+                            thurm_proto::CAP_ACTIVE_SIZE.into(),
+                            thurm_proto::CAP_UNDO_CLOSE.into(),
+                            thurm_proto::CAP_PANE_UID.into(),
+                        ],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::UndoClose => {
+                        let ident = thurm_proto::PaneIdentity::from_info(
+                            PaneInfo {
+                                id: 5,
+                                title: "zsh".into(),
+                                alive: false,
+                                ..Default::default()
+                            },
+                            Some("done".into()),
+                            "0123456789abcdef0123456789abcdef".into(),
+                        );
+                        codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::UndoRestoredWithIdentity {
+                                    panes: vec![ident],
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(
+                c_stream,
+                "undo-ident-ffi",
+                true,
+                &[thurm_proto::CAP_PANE_UID],
+                on_ev,
+                on_disc,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        let size = thurm_proto::PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: thurm_term::Terminal::new(size, thurm_term::EngineConfig::default()),
+            view: thurm_term::ClientView::new(),
+            seq: None,
+        });
+        unsafe {
+            let c_ref = &*client;
+            c_ref.shared.locals.lock().insert(5, entry);
+            let mut info = std::mem::zeroed::<thurm_grid_info>();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(thurm_grid_lock(client, 5, &mut info, &mut cells));
+            thurm_grid_unlock(client, 5);
+
+            let req = CString::new(r#""UndoClose""#).unwrap();
+            let raw = thurm_request_timeout(client, req.as_ptr(), 5000);
+            assert!(!raw.is_null());
+            let json = CStr::from_ptr(raw).to_str().unwrap().to_owned();
+            thurm_string_free(raw);
+            assert!(json.contains("UndoRestoredWithIdentity"), "{json}");
+            assert!(json.contains("0123456789abcdef0123456789abcdef"), "{json}");
+            assert!(
+                !thurm_grid_lock(client, 5, &mut info, &mut cells),
+                "UndoRestoredWithIdentity must evict stale local cache for restored pane"
+            );
+
+            // Legacy C helper `thurm_undo_close` also decodes UndoRestoredWithIdentity into [PaneInfo].
+            let c_ptr = thurm_undo_close(client);
+            assert!(!c_ptr.is_null());
+            let c_json = CStr::from_ptr(c_ptr).to_str().unwrap().to_owned();
+            thurm_string_free(c_ptr);
+            let parsed: Vec<PaneInfo> = serde_json::from_str(&c_json).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].id, 5);
+
+            thurm_disconnect(client);
+        }
+        server.join().unwrap();
     }
 }

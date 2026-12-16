@@ -2144,6 +2144,11 @@ pub enum Response {
     /// Pane list with non-reused per-pane identity, activity timestamps, and preserved shell
     /// titles ([`CAP_PANE_UID`]).
     PanesWithIdentity(Vec<PaneIdentity>),
+    /// Restored pane(s) with non-reused per-pane identity, activity timestamps, and preserved
+    /// shell titles returned by [`Request::UndoClose`] for [`CAP_PANE_UID`] clients.
+    UndoRestoredWithIdentity {
+        panes: Vec<PaneIdentity>,
+    },
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -6574,6 +6579,31 @@ mod tests {
         };
         assert_eq!(list_decoded.len(), 1);
         assert_eq!(list_decoded[0].uid, "0123456789abcdef0123456789abcdef");
+
+        let undo_resp = Response::UndoRestoredWithIdentity {
+            panes: vec![ident.clone()],
+        };
+        let undo_bytes = postcard::to_allocvec(&undo_resp).unwrap();
+        assert_eq!(
+            undo_bytes[0],
+            list_bytes[0] + 1,
+            "UndoRestoredWithIdentity must append right after PanesWithIdentity"
+        );
+        let Response::UndoRestoredWithIdentity {
+            panes: undo_decoded,
+        } = postcard::from_bytes(&undo_bytes).unwrap()
+        else {
+            panic!("expected Response::UndoRestoredWithIdentity");
+        };
+        assert_eq!(undo_decoded.len(), 1);
+        assert_eq!(undo_decoded[0].info.id, 7);
+        assert_eq!(undo_decoded[0].shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(undo_decoded[0].uid, "0123456789abcdef0123456789abcdef");
+        let undo_json = serde_json::to_value(&undo_resp).unwrap();
+        assert_eq!(
+            undo_json["UndoRestoredWithIdentity"]["panes"][0]["uid"].as_str(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
 
         let ev = Event::PaneIdentity(ident.clone());
         let ev_bytes = postcard::to_allocvec(&ev).unwrap();

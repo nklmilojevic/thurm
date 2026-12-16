@@ -171,9 +171,19 @@ enum ExternalRoute {
     ) -> SessionLinkResolution {
         if hasPane {
             if let expectedUID = target.uid {
-                guard liveUID == expectedUID else {
-                    return .notFound(message: "Session not found")
+                if liveUID == expectedUID {
+                    return .focus(target.pane)
                 }
+                if target.pane.isRemote && liveUID == nil {
+                    let label = displayHostLabel(target.pane.host)
+                    if !isHostConfigured {
+                        return .notFound(message: "Host \"\(label)\" is not configured")
+                    }
+                    if !isHostConnected {
+                        return .notFound(message: "Host \"\(label)\" is not connected")
+                    }
+                }
+                return .notFound(message: "Session not found")
             }
             return .focus(target.pane)
         }
@@ -213,7 +223,7 @@ enum ExternalRoute {
         return value
     }
 
-    private static func isValidSessionHost(_ host: String) -> Bool {
+    static func isValidSessionHost(_ host: String) -> Bool {
         let scalars = host.unicodeScalars
         guard !scalars.isEmpty, scalars.count <= maxSessionHostLength else { return false }
         for scalar in scalars {

@@ -167,6 +167,11 @@ final class SessionManager: NSObject, CoreDelegate {
     var nvimOpenRequesterForTesting: NvimOpenRequester?
     var nvimSpawnHandlerForTesting: (@MainActor (_ pane: PaneKey, _ command: [String], _ cwd: String?, _ mode: NeovimOpenMode) -> Void)?
     var isHostConnectedForTesting: (@MainActor (HostId) -> Bool)?
+    var sessionLinkTransport = SessionLinkTransport.live
+    var startupPendingRemoteHosts: Set<HostId> = []
+    var reconcilingRemoteEpochs: [HostId: Int] = [:]
+    var pendingRemoteSessionLinks: [HostId: [PendingRemoteSessionLink]] = [:]
+    var sessionLinkReconciliationTimeout: TimeInterval = 15.0
     var bundledThurmNvimPathForTesting: (@MainActor () -> String?)?
     var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?

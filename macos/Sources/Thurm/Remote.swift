@@ -621,6 +621,7 @@ final class Remotes {
             Core.shared.setDirectHost(host, isDirect: false)
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
             if configLoadError == nil {
                 AgentMediaLoader.shared.purgeHost(host)
                 AgentStreamStore.shared.discardTerminalDrafts(for: host)
@@ -755,6 +756,9 @@ final class Remotes {
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
+        }
+        if SessionManager.terminalRemoteReconciliationPhases.contains(s.phase) || s.phase == "reconnecting" {
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
         }
         updateOverlays(host)
         syncCountdown()
@@ -902,6 +906,7 @@ final class Remotes {
             syncCountdown()
             RemoteHosts.shared.reload()
             SessionManager.shared.refreshSidebars()
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
             return
         }
 
@@ -916,6 +921,7 @@ final class Remotes {
         updateOverlays(host)
         RemoteHosts.shared.reload()
         SessionManager.shared.refreshSidebars()
+        SessionManager.shared.noteRemoteReconciliationFailed(host)
         if let scheduleRetry {
             scheduleRetry(host, delay, token)
         } else {
@@ -953,6 +959,7 @@ final class Remotes {
         tlog("connecting to \(host) through its tunnel: \(why); again in \(Int(delay)) s")
         updateOverlays(host)
         SessionManager.shared.refreshSidebars()
+        SessionManager.shared.noteRemoteReconciliationFailed(host)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             MainActor.assumeIsolated {
                 guard Remotes.shared.connectRetries[host] == token else { return }
@@ -1381,6 +1388,7 @@ extension SessionManager {
     func remoteConnected(_ host: HostId) {
         let epoch = Core.shared.connectionEpoch(for: host)
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        reconcilingRemoteEpochs[host] = epoch
         Extensions.shared.connected(host: host)
         sendAppearance(to: host)
         resetRemoteLayoutState(for: host)
@@ -1394,6 +1402,9 @@ extension SessionManager {
         let maybeFinish: @MainActor () -> Void = { [weak self] in
             guard let self, barrier.panesDone, barrier.layoutDone else { return }
             guard self.isCurrentConnection(host, epoch: epoch) else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.remoteLayoutStates[host]?.fetchInFlight = false
                 self.remoteLayoutStates[host]?.pendingExternalSync = false
                 return
@@ -1549,6 +1560,8 @@ extension SessionManager {
         known.formUnion(workspaces.flatMap { $0.hiddenTabs.flatMap { $0.panes } })
         let unknown = infos.filter { !known.contains($0.key) }.map(\.key).sorted { $0.id < $1.id }
         if !unknown.isEmpty { adoptRemotePanes(unknown, host: host) }
+
+        noteRemoteReconciliationCompleted(host, epoch: epoch)
 
         Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
             guard let self, self.isCurrentConnection(host, epoch: epoch),

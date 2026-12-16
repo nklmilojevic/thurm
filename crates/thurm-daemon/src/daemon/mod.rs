@@ -2542,6 +2542,7 @@ fn classify_outbound(
                         | Response::PanesWithTitles(_)
                         | Response::PanesWithIdentity(_)
                         | Response::UndoRestored { .. }
+                        | Response::UndoRestoredWithIdentity { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
                         | Response::HostBookWriters(_)
@@ -2942,6 +2943,16 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::UndoRestored { panes } => {
                     panes.iter().map(pane_info_weight).sum::<usize>().max(256)
                 }
+                Response::UndoRestoredWithIdentity { panes } => panes
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(16)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                            .saturating_add(p.uid.len())
+                    })
+                    .sum::<usize>()
+                    .max(256),
                 Response::PolicyAudit(entries) => entries
                     .iter()
                     .map(policy_audit_entry_weight)
@@ -5278,21 +5289,19 @@ impl Daemon {
                     && c.share_permits_pane_cached(pane)
                 {
                     if pane_titles_only {
-                        if c.pane_titles.load(Ordering::Relaxed) {
-                            if c.pane_uid.load(Ordering::Relaxed)
-                                && let Some(ref uid) = pane_uid
-                                && let Event::PaneTitles(ref pt) = event
-                            {
-                                c.send(ServerMessage::Event(Event::PaneIdentity(
-                                    thurm_proto::PaneIdentity::from_info(
-                                        pt.info.clone(),
-                                        pt.shell_title.clone(),
-                                        uid.clone(),
-                                    ),
-                                )));
-                            } else {
-                                c.send(ServerMessage::Event(event.clone()));
-                            }
+                        if c.pane_uid.load(Ordering::Relaxed)
+                            && let Some(ref uid) = pane_uid
+                            && let Event::PaneTitles(ref pt) = event
+                        {
+                            c.send(ServerMessage::Event(Event::PaneIdentity(
+                                thurm_proto::PaneIdentity::from_info(
+                                    pt.info.clone(),
+                                    pt.shell_title.clone(),
+                                    uid.clone(),
+                                ),
+                            )));
+                        } else if c.pane_titles.load(Ordering::Relaxed) {
+                            c.send(ServerMessage::Event(event.clone()));
                         }
                     } else if pane_info
                         && c.pane_uid.load(Ordering::Relaxed)
@@ -5353,9 +5362,7 @@ impl Daemon {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
             if pane_titles_only {
-                if c.pane_titles.load(Ordering::Relaxed)
-                    && (!ui_only || app || c.state_events.load(Ordering::Relaxed))
-                {
+                if !ui_only || app || c.state_events.load(Ordering::Relaxed) {
                     if c.pane_uid.load(Ordering::Relaxed)
                         && let Some(ref uid) = pane_uid
                         && let Event::PaneTitles(ref pt) = event
@@ -5367,7 +5374,7 @@ impl Daemon {
                                 uid.clone(),
                             ),
                         )));
-                    } else {
+                    } else if c.pane_titles.load(Ordering::Relaxed) {
                         c.send(ServerMessage::Event(event.clone()));
                     }
                 }
