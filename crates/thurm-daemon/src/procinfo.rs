@@ -801,6 +801,10 @@ pub struct Listener {
     /// `127.0.0.1`, `::1`, `0.0.0.0`, `::`, or another address, spelled alike on Linux and
     /// macOS.
     pub address: String,
+    /// For an IPv6 wildcard (`::`) socket, whether `IPV6_V6ONLY` is enabled (`Some(true)` =
+    /// IPv6-only, cannot accept IPv4; `Some(false)` = dual-stack; `None` = unknown or not an
+    /// IPv6 wildcard).
+    pub v6_only: Option<bool>,
 }
 
 /// What [`listeners`] found.
@@ -824,6 +828,14 @@ pub fn listeners(pids: &[u32]) -> Option<Listening> {
 trait ProcFs {
     /// `/proc/<pid>/ns/net`: the network namespace, to read its tables once.
     fn netns(&self, pid: u32) -> Option<std::path::PathBuf>;
+    /// `/proc/self/ns/net`: the daemon's own network namespace (for `NETLINK_SOCK_DIAG`).
+    fn self_netns(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// `IPV6_V6ONLY` flags by socket inode for `AF_INET6` `LISTEN` sockets in `self_netns`.
+    fn v6_only_by_inode(&self) -> Option<std::collections::HashMap<u64, bool>> {
+        None
+    }
     /// `/proc/<pid>/net/<name>` (`tcp`, `tcp6`).
     fn table(&self, pid: u32, name: &str) -> std::io::Result<String>;
     /// The targets of `/proc/<pid>/fd/*`, each read on its own.
@@ -839,6 +851,14 @@ impl ProcFs for RealProc {
         std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()
     }
 
+    fn self_netns(&self) -> Option<std::path::PathBuf> {
+        std::fs::read_link("/proc/self/ns/net").ok()
+    }
+
+    fn v6_only_by_inode(&self) -> Option<std::collections::HashMap<u64, bool>> {
+        query_linux_v6_only_by_inode()
+    }
+
     fn table(&self, pid: u32, name: &str) -> std::io::Result<String> {
         std::fs::read_to_string(format!("/proc/{pid}/net/{name}"))
     }
@@ -848,6 +868,165 @@ impl ProcFs for RealProc {
             .map(|fd| fd.and_then(|fd| std::fs::read_link(fd.path())))
             .collect())
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const NLMSG_HDRLEN: usize = 16;
+#[cfg(any(target_os = "linux", test))]
+const NLMSG_ERROR: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
+const NLMSG_DONE: u16 = 3;
+#[cfg(any(target_os = "linux", test))]
+const SOCK_DIAG_BY_FAMILY: u16 = 20;
+#[cfg(any(target_os = "linux", test))]
+const INET_DIAG_MSG_LEN: usize = 72;
+#[cfg(any(target_os = "linux", test))]
+const INET_DIAG_INODE_OFFSET: usize = 68;
+#[cfg(any(target_os = "linux", test))]
+const INET_DIAG_SKV6ONLY: u16 = 11;
+
+/// Parses one `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`) datagram, recording
+/// `inode -> sk_ipv6only` for every `AF_INET6` listener carrying `INET_DIAG_SKV6ONLY`.
+/// Returns `Ok(true)` on `NLMSG_DONE`, `Ok(false)` when more datagrams follow, or `Err(())` on
+/// `NLMSG_ERROR` / malformed framing.
+#[cfg(any(target_os = "linux", test))]
+fn parse_inet_diag_v6only(
+    buf: &[u8],
+    out: &mut std::collections::HashMap<u64, bool>,
+) -> Result<bool, ()> {
+    let mut offset = 0usize;
+    while offset + NLMSG_HDRLEN <= buf.len() {
+        let nlmsg_len =
+            u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok().ok_or(())?) as usize;
+        let nlmsg_type =
+            u16::from_ne_bytes(buf[offset + 4..offset + 6].try_into().ok().ok_or(())?);
+        if nlmsg_len < NLMSG_HDRLEN
+            || offset.checked_add(nlmsg_len).is_none_or(|end| end > buf.len())
+        {
+            return Err(());
+        }
+        if nlmsg_type == NLMSG_DONE {
+            return Ok(true);
+        }
+        if nlmsg_type == NLMSG_ERROR {
+            return Err(());
+        }
+        if nlmsg_type == SOCK_DIAG_BY_FAMILY {
+            let payload = &buf[offset + NLMSG_HDRLEN..offset + nlmsg_len];
+            if payload.len() >= INET_DIAG_MSG_LEN {
+                let inode = u32::from_ne_bytes(
+                    payload[INET_DIAG_INODE_OFFSET..INET_DIAG_INODE_OFFSET + 4]
+                        .try_into()
+                        .ok()
+                        .ok_or(())?,
+                ) as u64;
+                if inode != 0 {
+                    let attrs = &payload[INET_DIAG_MSG_LEN..];
+                    let mut rta_pos = 0usize;
+                    while rta_pos + 4 <= attrs.len() {
+                        let rta_len = u16::from_ne_bytes(
+                            attrs[rta_pos..rta_pos + 2].try_into().ok().ok_or(())?,
+                        ) as usize;
+                        let rta_type = u16::from_ne_bytes(
+                            attrs[rta_pos + 2..rta_pos + 4].try_into().ok().ok_or(())?,
+                        );
+                        if rta_len < 4
+                            || rta_pos.checked_add(rta_len).is_none_or(|end| end > attrs.len())
+                        {
+                            break;
+                        }
+                        if (rta_type & 0x3fff) == INET_DIAG_SKV6ONLY && rta_len >= 5 {
+                            out.insert(inode, attrs[rta_pos + 4] != 0);
+                            break;
+                        }
+                        let step = (rta_len + 3) & !3;
+                        match rta_pos.checked_add(step) {
+                            Some(next) if next > rta_pos => rta_pos = next,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        let step = (nlmsg_len + 3) & !3;
+        match offset.checked_add(step) {
+            Some(next) if next > offset => offset = next,
+            _ => return Err(()),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_v6_only_by_inode() -> Option<std::collections::HashMap<u64, bool>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_DUMP: u16 = 0x0300;
+    const TCP_LISTEN_BIT: u32 = 1 << 10;
+
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            NETLINK_SOCK_DIAG,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    // nlmsghdr (16 bytes) + inet_diag_req_v2 (56 bytes) = 72 bytes.
+    let mut req = [0u8; 72];
+    req[0..4].copy_from_slice(&72u32.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[16] = libc::AF_INET6 as u8;
+    req[17] = libc::IPPROTO_TCP as u8;
+    req[20..24].copy_from_slice(&TCP_LISTEN_BIT.to_ne_bytes());
+
+    let sent = unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+    if sent != req.len() as isize {
+        return None;
+    }
+
+    let mut out = std::collections::HashMap::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    for _ in 0..256 {
+        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            return None;
+        }
+        match parse_inet_diag_v6only(&buf[..n as usize], &mut out) {
+            Ok(true) => return Some(out),
+            Ok(false) => continue,
+            Err(()) => return None,
+        }
+    }
+    None
 }
 
 /// Whether a failed read means the process, or the descriptor, has gone: `ENOENT` (a process
@@ -866,6 +1045,8 @@ fn listeners_in(pids: &[u32], fs: &impl ProcFs) -> Listening {
     use std::collections::HashMap;
     let mut out = Listening::default();
     let mut by_netns: HashMap<std::path::PathBuf, HashMap<u64, Listener>> = HashMap::new();
+    let self_netns = fs.self_netns();
+    let mut self_v6_only: Option<Option<HashMap<u64, bool>>> = None;
     for &pid in pids {
         let netns = fs.netns(pid);
         let cached = netns.as_ref().and_then(|ns| by_netns.get(ns));
@@ -890,10 +1071,23 @@ fn listeners_in(pids: &[u32], fs: &impl ProcFs) -> Listening {
                         continue;
                     }
                 };
-                let parsed: HashMap<u64, Listener> = tables
+                let mut parsed: HashMap<u64, Listener> = tables
                     .iter()
                     .flat_map(|t| listening_sockets_with_address(t))
                     .collect();
+                if netns.is_some()
+                    && netns == self_netns
+                    && parsed.values().any(|l| l.address == "::")
+                {
+                    let map = self_v6_only.get_or_insert_with(|| fs.v6_only_by_inode());
+                    if let Some(v6_map) = map.as_ref() {
+                        for (inode, l) in parsed.iter_mut() {
+                            if l.address == "::" {
+                                l.v6_only = v6_map.get(inode).copied();
+                            }
+                        }
+                    }
+                }
                 match netns {
                     Some(ns) => &*by_netns.entry(ns).or_insert(parsed),
                     None => {
@@ -972,7 +1166,14 @@ fn listening_sockets_with_address(table: &str) -> Vec<(u64, Listener)> {
             let port = u16::from_str_radix(port, 16).ok()?;
             let inode = f[9].parse::<u64>().ok()?;
             let address = proc_net_address(addr)?;
-            (inode != 0).then_some((inode, Listener { port, address }))
+            (inode != 0).then_some((
+                inode,
+                Listener {
+                    port,
+                    address,
+                    v6_only: None,
+                },
+            ))
         })
         .collect()
 }
@@ -1103,19 +1304,29 @@ fn listener_from_socket_fdinfo(si: &SocketFdInfo) -> Option<Listener> {
         ])
         .to_string()
     };
+    let mut v6_only = None;
     let address = match si.soi_family {
         libc::AF_INET if (si.insi_vflag & INI_IPV4) != 0 => v4(),
         libc::AF_INET6 if (si.insi_vflag & INI_IPV6) != 0 => {
             let v6 = std::net::Ipv6Addr::from(si.insi_laddr);
             match v6.to_ipv4_mapped() {
                 Some(mapped) => mapped.to_string(),
-                None => v6.to_string(),
+                None => {
+                    if v6.is_unspecified() {
+                        v6_only = Some((si.insi_vflag & INI_IPV4) == 0);
+                    }
+                    v6.to_string()
+                }
             }
         }
         libc::AF_INET6 if (si.insi_vflag & INI_IPV4) != 0 => v4(),
         _ => return None,
     };
-    Some(Listener { port, address })
+    Some(Listener {
+        port,
+        address,
+        v6_only,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1507,7 +1718,11 @@ fn parse_lsof_listeners(text: &str) -> std::collections::HashMap<u32, Vec<Listen
                 "*" => "0.0.0.0".to_owned(),
                 a => a.strip_prefix("::ffff:").unwrap_or(a).to_owned(),
             };
-            let l = Listener { port, address };
+            let l = Listener {
+                port,
+                address,
+                v6_only: None,
+            };
             let list = map.entry(current).or_default();
             if !list.contains(&l) {
                 list.push(l);
@@ -1943,7 +2158,8 @@ mod proc_tests {
         assert!(
             mine.contains(&Listener {
                 port,
-                address: "127.0.0.1".into()
+                address: "127.0.0.1".into(),
+                v6_only: None,
             }),
             "{mine:?}"
         );
@@ -1951,7 +2167,8 @@ mod proc_tests {
             assert!(
                 mine.contains(&Listener {
                     port: p6,
-                    address: "::1".into()
+                    address: "::1".into(),
+                    v6_only: None,
                 }),
                 "{mine:?}"
             );
@@ -2010,6 +2227,7 @@ mod proc_tests {
         let l = |port: u16, address: &str| Listener {
             port,
             address: address.into(),
+            v6_only: None,
         };
         assert_eq!(
             listening_sockets_with_address(v4),
@@ -2294,6 +2512,7 @@ mod proc_tests {
             Some(Listener {
                 port: 8080,
                 address: "0.0.0.0".into(),
+                v6_only: None,
             })
         );
 
@@ -2311,6 +2530,25 @@ mod proc_tests {
             Some(Listener {
                 port: 3000,
                 address: "::".into(),
+                v6_only: Some(false),
+            })
+        );
+
+        // IPv6-only [::] with only INI_IPV6 set (IPV6_V6ONLY = 1).
+        let si = make_si(
+            libc::AF_INET6,
+            SOCKINFO_TCP,
+            TSI_S_LISTEN,
+            3001,
+            INI_IPV6,
+            [0u8; 16],
+        );
+        assert_eq!(
+            listener_from_socket_fdinfo(&si),
+            Some(Listener {
+                port: 3001,
+                address: "::".into(),
+                v6_only: Some(true),
             })
         );
 
@@ -2331,6 +2569,7 @@ mod proc_tests {
             Some(Listener {
                 port: 5173,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             })
         );
 
@@ -2348,6 +2587,7 @@ mod proc_tests {
             Some(Listener {
                 port: 5174,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             })
         );
 
@@ -2541,6 +2781,7 @@ mod proc_tests {
             Some(&vec![Listener {
                 port: 8001,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             }])
         );
 
@@ -2574,6 +2815,7 @@ mod proc_tests {
             Some(&vec![Listener {
                 port: 8002,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             }])
         );
 
@@ -2608,6 +2850,7 @@ mod proc_tests {
             Some(&vec![Listener {
                 port: 8003,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             }])
         );
 
@@ -2648,6 +2891,7 @@ mod proc_tests {
                 Some(&vec![Listener {
                     port: 8010,
                     address: "127.0.0.1".into(),
+                    v6_only: None,
                 }])
             );
         }
@@ -2695,10 +2939,12 @@ mod proc_tests {
                 Listener {
                     port: 8020,
                     address: "127.0.0.1".into(),
+                    v6_only: None,
                 },
                 Listener {
                     port: 8021,
                     address: "127.0.0.1".into(),
+                    v6_only: None,
                 },
             ])
         );
@@ -2760,8 +3006,198 @@ mod proc_tests {
             mine.contains(&Listener {
                 port,
                 address: "127.0.0.1".into(),
+                v6_only: None,
             }),
             "fileport-only listener on port {port} missing from {mine:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_distinguishes_v6_only_and_dual_stack_wildcard_sockets() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        fn bind_wildcard_v6(v6only: i32) -> Option<(OwnedFd, u16)> {
+            let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+            if raw < 0 {
+                return None;
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&v6only as *const i32).cast(),
+                    std::mem::size_of::<i32>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt IPV6_V6ONLY={v6only} failed");
+            let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            addr.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            addr.sin6_family = libc::AF_INET6 as u8;
+            addr.sin6_port = 0;
+            let bound = unsafe {
+                libc::bind(
+                    fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            if bound != 0 {
+                return None;
+            }
+            assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
+            let mut actual: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockname(
+                        fd.as_raw_fd(),
+                        (&mut actual as *mut libc::sockaddr_in6).cast(),
+                        &mut len,
+                    )
+                },
+                0
+            );
+            Some((fd, u16::from_be(actual.sin6_port)))
+        }
+
+        let Some((_dual_fd, dual_port)) = bind_wildcard_v6(0) else {
+            return;
+        };
+        let Some((_v6only_fd, v6only_port)) = bind_wildcard_v6(1) else {
+            return;
+        };
+        let me = std::process::id();
+        let found = listeners(&[me]).expect("macos listeners");
+        let mine = found.by_pid.get(&me).cloned().unwrap_or_default();
+        assert!(
+            mine.contains(&Listener {
+                port: dual_port,
+                address: "::".into(),
+                v6_only: Some(false),
+            }),
+            "dual-stack wildcard missing or wrong v6_only in {mine:?}"
+        );
+        assert!(
+            mine.contains(&Listener {
+                port: v6only_port,
+                address: "::".into(),
+                v6_only: Some(true),
+            }),
+            "IPv6-only wildcard missing or wrong v6_only in {mine:?}"
+        );
+    }
+
+    #[test]
+    fn parse_inet_diag_v6only_extracts_wildcard_flags_and_handles_netns() {
+        fn diag_msg(inode: u32, v6only: Option<u8>) -> Vec<u8> {
+            let mut attrs = Vec::new();
+            if let Some(val) = v6only {
+                // rta_len = 5 (4 header + 1 byte), padded to 8 bytes.
+                attrs.extend_from_slice(&5u16.to_ne_bytes());
+                attrs.extend_from_slice(&INET_DIAG_SKV6ONLY.to_ne_bytes());
+                attrs.push(val);
+                attrs.extend_from_slice(&[0u8; 3]);
+            }
+            let total_len = (NLMSG_HDRLEN + INET_DIAG_MSG_LEN + attrs.len()) as u32;
+            let mut msg = vec![0u8; NLMSG_HDRLEN + INET_DIAG_MSG_LEN];
+            msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+            msg[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+            let inode_at = NLMSG_HDRLEN + INET_DIAG_INODE_OFFSET;
+            msg[inode_at..inode_at + 4].copy_from_slice(&inode.to_ne_bytes());
+            msg.extend_from_slice(&attrs);
+            msg
+        }
+        let mut frame = diag_msg(51235, Some(1));
+        frame.extend_from_slice(&diag_msg(51236, Some(0)));
+        // Append NLMSG_DONE.
+        let mut done = [0u8; NLMSG_HDRLEN];
+        done[0..4].copy_from_slice(&(NLMSG_HDRLEN as u32).to_ne_bytes());
+        done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
+        frame.extend_from_slice(&done);
+
+        let mut map = std::collections::HashMap::new();
+        assert_eq!(parse_inet_diag_v6only(&frame, &mut map), Ok(true));
+        assert_eq!(map.get(&51235), Some(&true));
+        assert_eq!(map.get(&51236), Some(&false));
+
+        // NLMSG_ERROR fails cleanly.
+        let mut err_frame = [0u8; NLMSG_HDRLEN];
+        err_frame[0..4].copy_from_slice(&(NLMSG_HDRLEN as u32).to_ne_bytes());
+        err_frame[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        assert_eq!(parse_inet_diag_v6only(&err_frame, &mut map), Err(()));
+
+        // listeners_in enriches `::` listeners in self_netns and leaves foreign netns as None.
+        struct FakeProc {
+            v6_map: std::collections::HashMap<u64, bool>,
+        }
+        impl ProcFs for FakeProc {
+            fn netns(&self, pid: u32) -> Option<std::path::PathBuf> {
+                Some(std::path::PathBuf::from(if pid == 100 {
+                    "net:[1]"
+                } else {
+                    "net:[2]"
+                }))
+            }
+            fn self_netns(&self) -> Option<std::path::PathBuf> {
+                Some(std::path::PathBuf::from("net:[1]"))
+            }
+            fn v6_only_by_inode(&self) -> Option<std::collections::HashMap<u64, bool>> {
+                Some(self.v6_map.clone())
+            }
+            fn table(&self, _pid: u32, name: &str) -> std::io::Result<String> {
+                if name == "tcp" {
+                    Ok("sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n".into())
+                } else {
+                    Ok("sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n\
+                        0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 51235\n\
+                        1: 00000000000000000000000000000000:0BB9 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 51236\n"
+                        .into())
+                }
+            }
+            fn fd_links(
+                &self,
+                _pid: u32,
+            ) -> std::io::Result<Vec<std::io::Result<std::path::PathBuf>>> {
+                Ok(vec![
+                    Ok(std::path::PathBuf::from("socket:[51235]")),
+                    Ok(std::path::PathBuf::from("socket:[51236]")),
+                ])
+            }
+        }
+        let found = listeners_in(&[100, 200], &FakeProc { v6_map: map });
+        assert_eq!(
+            found.by_pid[&100],
+            vec![
+                Listener {
+                    port: 3000,
+                    address: "::".into(),
+                    v6_only: Some(true),
+                },
+                Listener {
+                    port: 3001,
+                    address: "::".into(),
+                    v6_only: Some(false),
+                },
+            ]
+        );
+        // Foreign netns must NOT receive self_netns's v6_only flags.
+        assert_eq!(
+            found.by_pid[&200],
+            vec![
+                Listener {
+                    port: 3000,
+                    address: "::".into(),
+                    v6_only: None,
+                },
+                Listener {
+                    port: 3001,
+                    address: "::".into(),
+                    v6_only: None,
+                },
+            ]
         );
     }
 
@@ -2910,6 +3346,7 @@ mod proc_tests {
         let l = |port: u16, address: &str| Listener {
             port,
             address: address.into(),
+            v6_only: None,
         };
         assert_eq!(map[&100], vec![l(5173, "127.0.0.1"), l(5173, "::1")]);
         // As /proc/net/tcp{,6} spell them on Linux.

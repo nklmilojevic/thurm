@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use thurm_client::proto::stream::Loopback;
 use thurm_client::stream::{StreamOpener, UnixSocketOpener};
 use thurm_client::{Client, ClientError, ConnectOptions};
-use thurm_proto::{PaneId, PortEntry};
+use thurm_proto::{PaneId, PortEntry, PortEntryV2};
 
 /// How long a forward outlives its port's disappearance from every complete list.
 pub const GONE_GRACE: Duration = Duration::from_secs(30);
@@ -81,9 +81,46 @@ pub struct Forward {
     pub at: Loopback,
     /// The port on this Mac's `127.0.0.1`.
     pub local: u16,
+    /// Which local loopback families this forward currently listens on: `Any` (both `127.0.0.1`
+    /// and `[::1]`), `V4` (`127.0.0.1` only), or `V6` (`[::1]` only).
+    #[serde(default, skip_serializing_if = "Loopback::is_any")]
+    pub local_at: Loopback,
     /// The link it was last opened for (`https://localhost:8443/app`), to open it again as such.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+impl Forward {
+    /// Whether this forward listens locally on `127.0.0.1`.
+    pub fn listens_v4(&self) -> bool {
+        matches!(self.local_at, Loopback::Any | Loopback::V4)
+    }
+
+    /// Whether this forward listens locally on `[::1]`.
+    pub fn listens_v6(&self) -> bool {
+        matches!(self.local_at, Loopback::Any | Loopback::V6)
+    }
+
+    /// The local URL this forward opens at: `url` (or `self.link`) rewritten to match the bound
+    /// local listener families, else its root over `http` on a bound local loopback address.
+    pub fn local_url(&self, url: Option<&str>) -> String {
+        url.or(self.link.as_deref())
+            .and_then(|u| rewrite_for(u, self.local, self.local_at))
+            .unwrap_or_else(|| match self.local_at {
+                Loopback::V6 => format!("http://[::1]:{}/", self.local),
+                Loopback::V4 => format!("http://127.0.0.1:{}/", self.local),
+                Loopback::Any => format!("http://localhost:{}/", self.local),
+            })
+    }
+}
+
+fn local_loopback(bound_v4: bool, bound_v6: bool) -> Loopback {
+    match (bound_v4, bound_v6) {
+        (true, true) => Loopback::Any,
+        (true, false) => Loopback::V4,
+        (false, true) => Loopback::V6,
+        (false, false) => unreachable!("a live forward always binds at least one local loopback"),
+    }
 }
 
 /// What changed, for whoever shows forwards.
@@ -142,6 +179,9 @@ struct TempState {
     expires_at: Instant,
     /// When the most recent successfully dialled connection completed.
     served_at: Option<Instant>,
+    /// True once a post-serve dial was refused (`ConnectionRefused`), proving the target loopback
+    /// listener exited even if an ambiguous wildcard (`::` without `v6_only`) remains in reports.
+    refused_after_serve: bool,
     /// Monotonic sign-in attempt generation; prevents stale connections from an earlier attempt
     /// from mutating lifecycle state after a retried sign-in refreshes the forward.
     attempt_gen: u64,
@@ -159,9 +199,6 @@ struct Entry {
     conns: Conns,
     /// Its accept loops still running, each holding a listening socket: closing waits for none.
     live: Live,
-    /// Which local loopback families this forward currently listens on.
-    bound_v4: bool,
-    bound_v6: bool,
     /// The port was in one of the host's lists at some point: it may close on its own.
     listed: bool,
     /// Since when every complete list of the host has lacked the port.
@@ -170,10 +207,22 @@ struct Entry {
     temporary: Option<TempState>,
 }
 
+/// How confidently a host's reported port inventory matches a forward's `(port, at)` target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PortMatch {
+    /// No listener can serve this `(port, at)` target (including known `IPV6_V6ONLY` `::` for `V4`).
+    None,
+    /// Only an ambiguous wildcard/unknown address exists (e.g. `::` without `v6_only` for `V4`,
+    /// or empty/`*` address): treated conservatively unless a post-serve dial refusal proves exit.
+    Ambiguous,
+    /// A listener is known to accept this `(port, at)` target.
+    Definite,
+}
+
 #[derive(Default)]
 struct HostPorts {
     /// Each pane's latest list, and whether it was complete.
-    panes: BTreeMap<PaneId, (Vec<PortEntry>, bool)>,
+    panes: BTreeMap<PaneId, (Vec<PortEntryV2>, bool)>,
 }
 
 impl HostPorts {
@@ -183,19 +232,36 @@ impl HostPorts {
             .any(|(ports, _)| ports.iter().any(|p| p.port == port))
     }
 
-    /// Family-aware port lookup: for temporary V4/V6 forwards, matches only listeners whose
-    /// reported `address` can accept that loopback family (including matching wildcard listeners
-    /// and treating empty/unknown addresses conservatively). Ordinary and `Loopback::Any` forwards
-    /// keep number-only matching.
-    fn lists_for(&self, port: u16, at: Loopback, temporary: bool) -> bool {
+    /// Family-aware port lookup: for temporary V4/V6 forwards, classifies listeners by whether
+    /// their reported `address` and optional `v6_only` flag definitely accept that loopback
+    /// family, are ambiguous (`::` without `v6_only` for V4, or empty/unknown addresses), or
+    /// definitely do not match (including known `IPV6_V6ONLY` `::` for V4). Ordinary and
+    /// `Loopback::Any` forwards keep number-only matching.
+    fn match_for(&self, port: u16, at: Loopback, temporary: bool) -> PortMatch {
         if !temporary || at.is_any() {
-            return self.lists(port);
+            return if self.lists(port) {
+                PortMatch::Definite
+            } else {
+                PortMatch::None
+            };
         }
-        self.panes.values().any(|(ports, _)| {
-            ports
-                .iter()
-                .any(|p| p.port == port && address_matches_loopback(&p.address, at))
-        })
+        let mut best = PortMatch::None;
+        for (ports, _) in self.panes.values() {
+            for p in ports.iter().filter(|p| p.port == port) {
+                let m = entry_matches_loopback(p, at);
+                if m > best {
+                    best = m;
+                    if best == PortMatch::Definite {
+                        return PortMatch::Definite;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn lists_for(&self, port: u16, at: Loopback, temporary: bool) -> bool {
+        self.match_for(port, at, temporary) != PortMatch::None
     }
 
     fn all_complete(&self) -> bool {
@@ -203,14 +269,18 @@ impl HostPorts {
     }
 }
 
-/// Whether a `PortEntry.address` can accept connections to loopback family `at` (`V4` or `V6`).
-/// Wildcards (`0.0.0.0` for V4; `::` and `*` for both V4 and V6 due to dual-stack sockets) match,
-/// and empty/unparseable addresses are treated conservatively as matching so unknown OS reports
-/// never trigger premature cleanup.
-fn address_matches_loopback(address: &str, at: Loopback) -> bool {
-    let raw = address.trim();
+/// Classifies whether a `PortEntryV2` can accept connections to loopback family `at` (`V4` or `V6`).
+/// Known `IPV6_V6ONLY` wildcards (`::` with `v6_only == Some(true)`) are excluded from `V4`;
+/// known dual-stack wildcards (`::` with `v6_only == Some(false)`) match `V4` definitely; unknown
+/// wildcards (`::` with `v6_only == None`) and empty/unparseable addresses return `Ambiguous` so
+/// older daemons never trigger premature cleanup while post-serve dial refusals still verify exit.
+fn entry_matches_loopback(entry: &PortEntryV2, at: Loopback) -> PortMatch {
+    let raw = entry.address.trim();
     if raw.is_empty() || raw == "*" || raw.eq_ignore_ascii_case("localhost") {
-        return true;
+        return match at {
+            Loopback::Any => PortMatch::Definite,
+            Loopback::V4 | Loopback::V6 => PortMatch::Ambiguous,
+        };
     }
     let unbracketed = raw
         .strip_prefix('[')
@@ -218,22 +288,47 @@ fn address_matches_loopback(address: &str, at: Loopback) -> bool {
         .unwrap_or(raw);
     let ip_str = unbracketed.split('%').next().unwrap_or(unbracketed);
     let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
-        return true;
+        return match at {
+            Loopback::Any => PortMatch::Definite,
+            Loopback::V4 | Loopback::V6 => PortMatch::Ambiguous,
+        };
     };
     match at {
-        Loopback::Any => true,
+        Loopback::Any => PortMatch::Definite,
         Loopback::V4 => match ip {
-            std::net::IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified(),
+            std::net::IpAddr::V4(v4) => {
+                if v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified() {
+                    PortMatch::Definite
+                } else {
+                    PortMatch::None
+                }
+            }
             std::net::IpAddr::V6(v6) => {
-                v6.is_unspecified()
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified())
+                if v6.is_unspecified() {
+                    match entry.v6_only {
+                        Some(true) => PortMatch::None,
+                        Some(false) => PortMatch::Definite,
+                        None => PortMatch::Ambiguous,
+                    }
+                } else if v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified())
+                {
+                    PortMatch::Definite
+                } else {
+                    PortMatch::None
+                }
             }
         },
         Loopback::V6 => match ip {
-            std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST || v6.is_unspecified(),
-            std::net::IpAddr::V4(_) => false,
+            std::net::IpAddr::V6(v6) => {
+                if v6 == std::net::Ipv6Addr::LOCALHOST || v6.is_unspecified() {
+                    PortMatch::Definite
+                } else {
+                    PortMatch::None
+                }
+            }
+            std::net::IpAddr::V4(_) => PortMatch::None,
         },
     }
 }
@@ -695,7 +790,7 @@ impl Forwards {
             .flat_map(|(pane, (ports, _))| {
                 ports.iter().map(|p| KnownPort {
                     pane: *pane,
-                    entry: p.clone(),
+                    entry: p.to_v1(),
                 })
             })
             .collect();
@@ -889,8 +984,7 @@ impl Forwards {
             }
         };
         let local = listeners.port;
-        let bound_v4 = listeners.v4.is_some();
-        let bound_v6 = listeners.v6.is_some();
+        let local_at = local_loopback(listeners.v4.is_some(), listeners.v6.is_some());
         let mut g = self.inner.lock();
         // Checked again with the listener bound, under the lock `host_moved` takes: a forward
         // opened before a move is closed by it, one after it is refused here.
@@ -927,6 +1021,7 @@ impl Forwards {
             remote_port,
             at,
             local,
+            local_at,
             link: link.map(str::to_owned),
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -941,6 +1036,7 @@ impl Forwards {
         let temp_state = temporary.then(|| TempState {
             expires_at: now.checked_add(self.temp_ttl).unwrap_or(now),
             served_at: None,
+            refused_after_serve: false,
             attempt_gen: 0,
             draining: false,
         });
@@ -952,8 +1048,6 @@ impl Forwards {
                 active: active.clone(),
                 conns: conns.clone(),
                 live: live.clone(),
-                bound_v4,
-                bound_v6,
                 listed,
                 missing_since: None,
                 temporary: temp_state,
@@ -1014,7 +1108,9 @@ impl Forwards {
         if err.kind() == std::io::ErrorKind::AddrInUse {
             let g = self.inner.lock();
             if let Some(other) = g.open.values().find(|e| {
-                e.forward.local == port && ((wants_v4 && e.bound_v4) || (wants_v6 && e.bound_v6))
+                e.forward.local == port
+                    && ((wants_v4 && e.forward.listens_v4())
+                        || (wants_v6 && e.forward.listens_v6()))
             }) {
                 return format!(
                     "{target} is already forwarded to {}:{}; close that forward to use port {port}",
@@ -1043,9 +1139,9 @@ impl Forwards {
                 e.forward.id != promoting_id
                     && e.forward.local == port
                     && match family {
-                        Loopback::V4 => e.bound_v4,
-                        Loopback::V6 => e.bound_v6,
-                        Loopback::Any => e.bound_v4 || e.bound_v6,
+                        Loopback::V4 => e.forward.listens_v4(),
+                        Loopback::V6 => e.forward.listens_v6(),
+                        Loopback::Any => e.forward.listens_v4() || e.forward.listens_v6(),
                     }
             }) {
                 return format!(
@@ -1125,8 +1221,8 @@ impl Forwards {
         }
         let e = g.open.get_mut(&plan.id)?;
         if e.temporary.is_some()
-            || (plan.need_v4 && !e.bound_v4)
-            || (plan.need_v6 && !e.bound_v6)
+            || (plan.need_v4 && !e.forward.listens_v4())
+            || (plan.need_v6 && !e.forward.listens_v6())
         {
             return None;
         }
@@ -1211,10 +1307,10 @@ impl Forwards {
                 return Ok(None);
             };
             may_reuse(&e.forward, preferred)?;
-            if e.bound_v4 {
+            if e.forward.listens_v4() {
                 extra_v4 = None;
             }
-            if e.bound_v6 {
+            if e.forward.listens_v6() {
                 extra_v6 = None;
             }
             let mut list: Vec<(TcpListener, bool)> = Vec::new();
@@ -1301,12 +1397,10 @@ impl Forwards {
                         .get(&plan.forward.host)
                         .is_some_and(|h| h.lists(plan.forward.remote_port));
                     let e = g.open.get_mut(&plan.id).expect("checked present above");
-                    if spawned_v4 {
-                        e.bound_v4 = true;
-                    }
-                    if spawned_v6 {
-                        e.bound_v6 = true;
-                    }
+                    e.forward.local_at = local_loopback(
+                        e.forward.listens_v4() || spawned_v4,
+                        e.forward.listens_v6() || spawned_v6,
+                    );
                     let promoted = e.temporary.take().is_some();
                     let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
                     if let Some(l) = link {
@@ -1566,7 +1660,13 @@ impl Forwards {
 
     /// `host`'s pane `pane` listens on `ports` now (its whole list; `complete`: all of its
     /// process tree was read). Starts the clock on forwards whose port no list has any more.
-    pub fn ports_changed(&self, host: &str, pane: PaneId, ports: Vec<PortEntry>, complete: bool) {
+    pub fn ports_changed(
+        &self,
+        host: &str,
+        pane: PaneId,
+        ports: Vec<PortEntryV2>,
+        complete: bool,
+    ) {
         self.ports_changed_at(Instant::now(), host, pane, ports, complete);
         self.ensure_sweeping();
     }
@@ -1577,7 +1677,7 @@ impl Forwards {
         now: Instant,
         host: &str,
         pane: PaneId,
-        ports: Vec<PortEntry>,
+        ports: Vec<PortEntryV2>,
         complete: bool,
     ) {
         let mut g = self.inner.lock();
@@ -1712,6 +1812,7 @@ impl Forwards {
                 && temp.attempt_gen == attempt_gen
             {
                 temp.served_at = Some(now);
+                temp.refused_after_serve = false;
                 true
             } else {
                 false
@@ -1726,10 +1827,11 @@ impl Forwards {
         let should_sweep = {
             let mut g = self.inner.lock();
             if let Some(e) = g.open.get_mut(&id)
-                && e.temporary
-                    .as_ref()
-                    .is_some_and(|temp| temp.attempt_gen == attempt_gen && temp.served_at.is_some())
+                && let Some(temp) = e.temporary.as_mut()
+                && temp.attempt_gen == attempt_gen
+                && temp.served_at.is_some()
             {
+                temp.refused_after_serve = true;
                 e.missing_since.get_or_insert(now);
                 true
             } else {
@@ -2119,14 +2221,17 @@ fn reuse_locked(
         e.forward.host == host && e.forward.remote_port == remote_port && e.forward.at == at
     })?;
     Some(may_reuse(&e.forward, preferred).map(|()| {
-        if !temporary && e.temporary.is_some() && (!e.bound_v4 || !e.bound_v6) {
+        if !temporary
+            && e.temporary.is_some()
+            && (!e.forward.listens_v4() || !e.forward.listens_v6())
+        {
             // Do not clear temporary state or mutate the link until the full ordinary listener set
             // has been bound and started outside the lock.
             return ReuseAction::Promote(PromotePlan {
                 id: e.forward.id,
                 forward: e.forward.clone(),
-                need_v4: !e.bound_v4,
-                need_v6: !e.bound_v6,
+                need_v4: !e.forward.listens_v4(),
+                need_v6: !e.forward.listens_v6(),
             });
         }
         let linked = link.is_some_and(|l| e.forward.link.as_deref() != Some(l));
@@ -2148,6 +2253,7 @@ fn reuse_locked(
                 let now = Instant::now();
                 temp.expires_at = now.checked_add(temp_ttl).unwrap_or(now);
                 temp.served_at = None;
+                temp.refused_after_serve = false;
                 temp.draining = false;
                 temp.attempt_gen = temp.attempt_gen.wrapping_add(1);
                 e.missing_since = None;
@@ -2194,18 +2300,44 @@ fn recompute(g: &mut Inner, host: &str, now: Instant) {
     let empty = HostPorts::default();
     let h = hosts.get(host).unwrap_or(&empty);
     for e in open.values_mut().filter(|e| e.forward.host == host) {
-        if h.lists_for(e.forward.remote_port, e.forward.at, e.temporary.is_some()) {
-            e.listed = true;
-            e.missing_since = None;
-        } else if (e.listed
-            || e.temporary
-                .as_ref()
-                .is_some_and(|temp| temp.served_at.is_some()))
-            && h.all_complete()
-        {
-            e.missing_since.get_or_insert(now);
-        } else {
-            e.missing_since = None;
+        let matched = h.match_for(e.forward.remote_port, e.forward.at, e.temporary.is_some());
+        match matched {
+            PortMatch::Definite => {
+                e.listed = true;
+                e.missing_since = None;
+                if let Some(temp) = e.temporary.as_mut() {
+                    temp.refused_after_serve = false;
+                }
+            }
+            PortMatch::Ambiguous => {
+                // Ambiguous wildcard/unknown report: stay conservative unless a post-serve dial
+                // refusal has already proven this loopback family is no longer accepting traffic.
+                if e.temporary
+                    .as_ref()
+                    .is_some_and(|temp| temp.refused_after_serve)
+                {
+                    e.missing_since.get_or_insert(now);
+                } else {
+                    e.listed = true;
+                    e.missing_since = None;
+                }
+            }
+            PortMatch::None => {
+                if (e.listed
+                    || e.temporary
+                        .as_ref()
+                        .is_some_and(|temp| temp.served_at.is_some()))
+                    && h.all_complete()
+                {
+                    e.missing_since.get_or_insert(now);
+                } else if !e
+                    .temporary
+                    .as_ref()
+                    .is_some_and(|temp| temp.refused_after_serve)
+                {
+                    e.missing_since = None;
+                }
+            }
         }
     }
 }
@@ -2853,12 +2985,13 @@ impl Drop for SshAgentForward {
 mod tests {
     use super::*;
 
-    fn entry(port: u16) -> PortEntry {
-        PortEntry {
+    fn entry(port: u16) -> PortEntryV2 {
+        PortEntryV2 {
             port,
             address: "127.0.0.1".into(),
             pid: 42,
             command: "vite".into(),
+            v6_only: None,
         }
     }
 
@@ -4079,11 +4212,12 @@ mod tests {
             t0,
             "devbox",
             1,
-            vec![PortEntry {
+            vec![PortEntryV2 {
                 port: p1,
                 command: "claude".into(),
                 pid: 100,
                 address: String::new(),
+                v6_only: None,
             }],
             true,
         );
@@ -4110,11 +4244,12 @@ mod tests {
             t1b,
             "devbox",
             1,
-            vec![PortEntry {
+            vec![PortEntryV2 {
                 port: p1b,
                 command: "claude".into(),
                 pid: 101,
                 address: String::new(),
+                v6_only: None,
             }],
             true,
         );
@@ -4204,17 +4339,19 @@ mod tests {
         let port = private_port();
         let t0 = Instant::now();
         // Both V4 and V6 services share the same remote port.
-        let v4_entry = PortEntry {
+        let v4_entry = PortEntryV2 {
             port,
             command: "v4-srv".into(),
             pid: 201,
             address: "127.0.0.1".into(),
+            v6_only: None,
         };
-        let v6_entry = PortEntry {
+        let v6_entry = PortEntryV2 {
             port,
             command: "v6-srv".into(),
             pid: 202,
             address: "::1".into(),
+            v6_only: None,
         };
         f.ports_changed_at(t0, "devbox", 1, vec![v4_entry.clone(), v6_entry], true);
 
@@ -4232,11 +4369,12 @@ mod tests {
 
         // Remove ONLY the V6 listener (leaving 127.0.0.1 and even 0.0.0.0).
         let t1 = t0 + Duration::from_secs(16);
-        let v4_wild = PortEntry {
+        let v4_wild = PortEntryV2 {
             port,
             command: "v4-wild".into(),
             pid: 203,
             address: "0.0.0.0".into(),
+            v6_only: None,
         };
         f.ports_changed_at(t1, "devbox", 1, vec![v4_entry.clone(), v4_wild], true);
         // Before TEMP_GONE_GRACE (2s), both stay open.
@@ -4255,11 +4393,12 @@ mod tests {
             t2,
             "devbox",
             2,
-            vec![PortEntry {
+            vec![PortEntryV2 {
                 port: port2,
                 command: "dual".into(),
                 pid: 204,
                 address: "::".into(),
+                v6_only: Some(false),
             }],
             true,
         );
@@ -4273,11 +4412,12 @@ mod tests {
             t2 + Duration::from_secs(16),
             "devbox",
             2,
-            vec![PortEntry {
+            vec![PortEntryV2 {
                 port: port2,
                 command: "unknown".into(),
                 pid: 205,
                 address: String::new(),
+                v6_only: None,
             }],
             true,
         );
@@ -4285,6 +4425,145 @@ mod tests {
 
         f.close(fw_v4.id).unwrap();
         f.close(fw_dual.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporary_v4_forward_distinguishes_v6_only_wildcard_from_dual_stack_and_ambiguous() {
+        let dir = tempdir("temp-v6only-wildcard");
+        let f = forwards(&dir)
+            .with_grace(Duration::from_secs(30))
+            .with_temp_grace(Duration::from_secs(2))
+            .with_temp_idle_after_serve(Duration::from_secs(10))
+            .with_temp_ttl(Duration::from_secs(60));
+
+        // Case 1: IPv4 callback exits while a known IPV6_V6ONLY `[::]` listener remains on the
+        // same port -> complete port list starts missing_since immediately and closes after
+        // temp_grace without requiring a follow-up connection.
+        let p1 = private_port();
+        let t0 = Instant::now();
+        let v4_cb = PortEntryV2 {
+            port: p1,
+            command: "oauth-cb".into(),
+            pid: 301,
+            address: "127.0.0.1".into(),
+            v6_only: None,
+        };
+        let v6_only_wild = PortEntryV2 {
+            port: p1,
+            command: "v6only-srv".into(),
+            pid: 302,
+            address: "::".into(),
+            v6_only: Some(true),
+        };
+        f.ports_changed_at(
+            t0,
+            "devbox",
+            1,
+            vec![v4_cb, v6_only_wild.clone()],
+            true,
+        );
+        let (fw1, _) = f
+            .open_temporary_at("devbox", p1, Some(p1), Loopback::V4)
+            .unwrap();
+        f.note_temporary_served(fw1.id, 0, t0);
+        // IPv4 callback exits; only the known IPV6_V6ONLY wildcard remains.
+        let t1 = t0 + Duration::from_secs(1);
+        f.ports_changed_at(t1, "devbox", 1, vec![v6_only_wild], true);
+        assert!(f.sweep(t1 + Duration::from_secs(1)).is_empty());
+        let closed = f.sweep(t1 + Duration::from_secs(2));
+        assert_eq!(closed.len(), 1, "IPv4 forward must close when only IPV6_V6ONLY :: remains");
+        assert_eq!(closed[0].id, fw1.id);
+
+        // Case 2: Known dual-stack `[::]` (`v6_only == Some(false)`) DOES accept IPv4 -> stays
+        // open across served_at until the dual-stack listener actually disappears.
+        let p2 = private_port();
+        let t2 = Instant::now();
+        f.ports_changed_at(
+            t2,
+            "devbox",
+            2,
+            vec![PortEntryV2 {
+                port: p2,
+                command: "dual-stack".into(),
+                pid: 303,
+                address: "::".into(),
+                v6_only: Some(false),
+            }],
+            true,
+        );
+        let (fw2, _) = f
+            .open_temporary_at("devbox", p2, Some(p2), Loopback::V4)
+            .unwrap();
+        f.note_temporary_served(fw2.id, 0, t2);
+        assert!(f.sweep(t2 + Duration::from_secs(15)).is_empty());
+        assert!(f.get(fw2.id).is_some());
+        f.ports_changed_at(t2 + Duration::from_secs(16), "devbox", 2, vec![], true);
+        let closed = f.sweep(t2 + Duration::from_secs(18));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, fw2.id);
+
+        // Case 3: Ambiguous `[::]` (`v6_only == None`, e.g. older daemon): conservative before any
+        // refusal, but once a post-serve dial is refused, subsequent ambiguous `[::]` reports must
+        // NOT clear `missing_since`, while a definite `127.0.0.1` listener does clear it.
+        let p3 = private_port();
+        let t3 = Instant::now();
+        let ambiguous_wild = PortEntryV2 {
+            port: p3,
+            command: "older-daemon-wild".into(),
+            pid: 304,
+            address: "::".into(),
+            v6_only: None,
+        };
+        f.ports_changed_at(t3, "devbox", 3, vec![ambiguous_wild.clone()], true);
+        let (fw3, _) = f
+            .open_temporary_at("devbox", p3, Some(p3), Loopback::V4)
+            .unwrap();
+        f.note_temporary_served(fw3.id, 0, t3);
+        // Without a refusal, ambiguous `::` stays conservative so genuine dual-stack listeners on
+        // older daemons are never closed prematurely.
+        assert!(f.sweep(t3 + Duration::from_secs(15)).is_empty());
+        // Follow-up dial is refused: proves IPv4 listener is gone.
+        let t_refused = t3 + Duration::from_secs(16);
+        f.note_temporary_refused(fw3.id, 0, t_refused);
+        // Another complete port report with ONLY ambiguous `::` arrives during grace -> MUST NOT
+        // clear `missing_since`!
+        f.ports_changed_at(
+            t_refused + Duration::from_secs(1),
+            "devbox",
+            3,
+            vec![ambiguous_wild],
+            true,
+        );
+        let closed = f.sweep(t_refused + Duration::from_secs(2));
+        assert_eq!(closed.len(), 1, "ambiguous :: must not clear post-serve refusal");
+        assert_eq!(closed[0].id, fw3.id);
+
+        // Case 4: Definite IPv4 listener returning before grace expires DOES clear a refusal.
+        let p4 = private_port();
+        let t4 = Instant::now();
+        let (fw4, _) = f
+            .open_temporary_at("devbox", p4, Some(p4), Loopback::V4)
+            .unwrap();
+        f.note_temporary_served(fw4.id, 0, t4);
+        f.note_temporary_refused(fw4.id, 0, t4 + Duration::from_secs(1));
+        f.ports_changed_at(
+            t4 + Duration::from_secs(2),
+            "devbox",
+            4,
+            vec![PortEntryV2 {
+                port: p4,
+                command: "v4-back".into(),
+                pid: 305,
+                address: "127.0.0.1".into(),
+                v6_only: None,
+            }],
+            true,
+        );
+        assert!(f.sweep(t4 + Duration::from_secs(15)).is_empty());
+        assert!(f.get(fw4.id).is_some());
+
+        f.close(fw4.id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4308,6 +4587,7 @@ mod tests {
             .open_temporary_at("devbox", p1, Some(p1), Loopback::V6)
             .unwrap();
         assert!(new);
+        assert_eq!(temp_v6.local_at, Loopback::V6);
         let orig_link = format!("http://[::1]:{p1}/app");
         let err = f
             .open_for("devbox", p1, None, Some(&orig_link))
@@ -4328,6 +4608,8 @@ mod tests {
         let (promoted_v6, new) = f.open_for("devbox", p1, None, Some(&orig_link)).unwrap();
         assert!(!new);
         assert_eq!(promoted_v6.id, temp_v6.id);
+        assert_eq!(promoted_v6.local_at, Loopback::Any);
+        assert_eq!(f.get(promoted_v6.id).map(|fw| fw.local_at), Some(Loopback::Any));
         assert_eq!(promoted_v6.link.as_deref(), Some(orig_link.as_str()));
         assert_eq!(
             f.remembered().get(&key_at("devbox", p1, Loopback::V6)),
@@ -4347,6 +4629,7 @@ mod tests {
             .open_temporary_at("devbox", p2, Some(p2), Loopback::V4)
             .unwrap();
         assert!(new);
+        assert_eq!(temp_v4.local_at, Loopback::V4);
         let v4_link = format!("http://127.0.0.1:{p2}/panel");
         let err = f.open_for("devbox", p2, None, Some(&v4_link)).unwrap_err();
         assert!(err.contains(&format!("[::1]:{p2}")), "{err}");
@@ -4357,6 +4640,8 @@ mod tests {
         let (promoted_v4, new) = f.open_for("devbox", p2, None, Some(&v4_link)).unwrap();
         assert!(!new);
         assert_eq!(promoted_v4.id, temp_v4.id);
+        assert_eq!(promoted_v4.local_at, Loopback::Any);
+        assert_eq!(f.get(promoted_v4.id).map(|fw| fw.local_at), Some(Loopback::Any));
         assert_eq!(promoted_v4.link.as_deref(), Some(v4_link.as_str()));
         assert_eq!(
             f.remembered().get(&key_at("devbox", p2, Loopback::V4)),

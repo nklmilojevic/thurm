@@ -1284,6 +1284,8 @@ pub struct Client {
     pub mobile_ext_forwards: AtomicBool,
     /// Hears which ports panes listen on ([`thurm_proto::CAP_PORT_EVENTS`]).
     pub port_events: AtomicBool,
+    /// Hears v2 port events with wildcard reachability ([`thurm_proto::CAP_PORT_EVENTS_V2`]).
+    pub port_events_v2: AtomicBool,
     /// Understands native todo checklists (`Event::TodoChanged`, `UiCommand::TodoInspector`,
     /// [`thurm_proto::CAP_TODO`]).
     pub todo: AtomicBool,
@@ -1419,6 +1421,7 @@ impl Client {
             mobile_ext_ui: AtomicBool::new(false),
             mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),
+            port_events_v2: AtomicBool::new(false),
             todo: AtomicBool::new(false),
             browser: AtomicBool::new(false),
             ext_open_app: AtomicBool::new(false),
@@ -2427,6 +2430,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::AgentStream(_)
             | Event::AgentStreamV2(_)
             | Event::PortsChanged { .. }
+            | Event::PortsChangedV2 { .. }
             | Event::TodoChanged { .. }
             | Event::LayoutChanged
             | Event::ConfigReloaded
@@ -2541,6 +2545,7 @@ fn classify_outbound(
             | Event::ClipboardRequest { .. }
             | Event::Ext { .. }
             | Event::PortsChanged { .. }
+            | Event::PortsChangedV2 { .. }
             | Event::TodoChanged { .. }
             | Event::HostBookUpdated(_)
             | Event::NvimSplit { .. }
@@ -2626,6 +2631,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 (false, name.len().saturating_add(payload.len()).max(256))
             }
             Event::PortsChanged { ports, .. } => (false, port_entries_weight(ports)),
+            Event::PortsChangedV2 { ports, .. } => (false, port_entries_v2_weight(ports)),
             Event::ClipboardQuery { mime, .. } => {
                 (false, 64usize.saturating_add(mime.len()).max(256))
             }
@@ -3034,6 +3040,7 @@ fn event_pane_id(event: &Event) -> Option<PaneId> {
         | Event::Compressed { .. }
         | Event::Ext { .. }
         | Event::PortsChanged { .. }
+        | Event::PortsChangedV2 { .. }
         | Event::ClipboardQuery { .. }
         | Event::ClipboardWrite { .. }
         | Event::ClipboardSpoolReady { .. }
@@ -3135,6 +3142,14 @@ fn port_entries_weight(ports: &[thurm_proto::PortEntry]) -> usize {
     ports
         .iter()
         .map(|p| 32 + p.address.len() + p.command.len())
+        .sum::<usize>()
+        .max(256)
+}
+
+fn port_entries_v2_weight(ports: &[thurm_proto::PortEntryV2]) -> usize {
+    ports
+        .iter()
+        .map(|p| 33 + p.address.len() + p.command.len())
         .sum::<usize>()
         .max(256)
 }
@@ -6028,14 +6043,20 @@ impl crate::ports::Host for Daemon {
     }
 
     fn send_ports(&self, event: Event, except: &[u64]) {
-        self.ext_ports_changed(&event, except);
+        let v1 = crate::ports::to_v1_event(&event);
+        self.ext_ports_changed(&v1, except);
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         for c in clients {
             if !c.is_share_or_pending()
                 && c.port_events.load(Ordering::Relaxed)
                 && !except.contains(&c.id)
             {
-                c.send(ServerMessage::Event(event.clone()));
+                let msg = if c.port_events_v2.load(Ordering::Relaxed) {
+                    event.clone()
+                } else {
+                    v1.clone()
+                };
+                c.send(ServerMessage::Event(msg));
             }
         }
     }
@@ -6044,10 +6065,16 @@ impl crate::ports::Host for Daemon {
         let Some(c) = self.clients.lock().get(&client).cloned() else {
             return;
         };
+        let v1 = crate::ports::to_v1_event(&event);
         // A plugin (or socket client) that joined by subscribing to `ports_changed`.
-        self.ext_ports_to(&c, &event);
+        self.ext_ports_to(&c, &v1);
         if !c.is_share_or_pending() && c.port_events.load(Ordering::Relaxed) {
-            c.send(ServerMessage::Event(event));
+            let msg = if c.port_events_v2.load(Ordering::Relaxed) {
+                event
+            } else {
+                v1
+            };
+            c.send(ServerMessage::Event(msg));
         }
     }
 

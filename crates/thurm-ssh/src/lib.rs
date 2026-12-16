@@ -2923,6 +2923,7 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
     thurm_proto::CAP_PORT_EVENTS,
+    thurm_proto::CAP_PORT_EVENTS_V2,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -2939,6 +2940,7 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
     thurm_proto::CAP_PORT_EVENTS,
+    thurm_proto::CAP_PORT_EVENTS_V2,
 ];
 
 /// Connects to `target`, starts its daemon when none runs, and says Hello as a mobile client.

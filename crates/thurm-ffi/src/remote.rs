@@ -244,16 +244,10 @@ fn forward_list(f: &Forwards) -> Vec<Value> {
 }
 
 /// The forward's JSON for the app; `url` the link it opens at: `url` (the link it was just
-/// opened for) or the one it was last opened for, rewritten to it; else its root over http.
+/// opened for) or the one it was last opened for, rewritten to the forward's bound local
+/// listeners; else its root over http on a bound local loopback address.
 fn forward_json(fw: &forward::Forward, url: Option<&str>) -> Value {
-    let url = url
-        .or(fw.link.as_deref())
-        .and_then(|u| forward::rewrite_for(u, fw.local, fw.at))
-        .unwrap_or_else(|| match fw.at {
-            thurm_proto::stream::Loopback::V6 => format!("http://[::1]:{}/", fw.local),
-            thurm_proto::stream::Loopback::V4 => format!("http://127.0.0.1:{}/", fw.local),
-            thurm_proto::stream::Loopback::Any => format!("http://localhost:{}/", fw.local),
-        });
+    let url = fw.local_url(url);
     json!({
         "id": fw.id,
         "host": fw.host,
@@ -1163,7 +1157,7 @@ enum Call {
     PortsChanged {
         host: String,
         pane: u64,
-        ports: Vec<thurm_proto::PortEntry>,
+        ports: Vec<thurm_proto::PortEntryV2>,
         complete: bool,
     },
     /// The ports `host`'s panes listen on, as its last `PortsChanged` said.
@@ -3977,6 +3971,7 @@ mod tests {
             remote_port: 8443,
             at: Default::default(),
             local: 18443,
+            local_at: Default::default(),
             link: None,
         };
         assert_eq!(forward_json(&fw, None)["url"], "http://localhost:18443/");
@@ -3988,6 +3983,29 @@ mod tests {
         assert_eq!(
             forward_json(&fw, Some("http://127.0.0.1:8443/b"))["url"],
             "http://127.0.0.1:18443/b"
+        );
+    }
+
+    #[test]
+    fn remote_v6_ordinary_forward_with_local_v4_only_uses_ipv4_url() {
+        let mut fw = forward::Forward {
+            id: 2,
+            host: "devbox".into(),
+            remote_port: 8443,
+            at: thurm_proto::stream::Loopback::V6,
+            local: 18443,
+            local_at: thurm_proto::stream::Loopback::V4,
+            link: None,
+        };
+        assert_eq!(forward_json(&fw, None)["url"], "http://127.0.0.1:18443/");
+        fw.link = Some("https://[::1]:8443/app?x=1".into());
+        assert_eq!(
+            forward_json(&fw, None)["url"],
+            "https://127.0.0.1:18443/app?x=1"
+        );
+        assert_eq!(
+            forward_json(&fw, Some("http://[::1]:8443/other"))["url"],
+            "http://127.0.0.1:18443/other"
         );
     }
 

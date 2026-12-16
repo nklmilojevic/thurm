@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use thurm_proto::{Event, PaneId, PanePorts, PortEntry};
+use thurm_proto::{Event, PaneId, PanePorts, PortEntryV2};
 
 use crate::procinfo;
 
@@ -61,7 +61,7 @@ impl Backoff {
 /// What one look found for a pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
-    pub ports: Vec<PortEntry>,
+    pub ports: Vec<PortEntryV2>,
     pub complete: bool,
 }
 
@@ -117,7 +117,7 @@ impl Tracker {
             // Anything but an empty complete list (ports, or an incomplete look, sent or told a
             // joiner) leaves something behind: the empty complete list takes it down.
             if says_something(&known.sent) {
-                events.push(Event::PortsChanged {
+                events.push(Event::PortsChangedV2 {
                     pane,
                     ports: Vec::new(),
                     complete: true,
@@ -176,11 +176,30 @@ fn says_something(s: &Seen) -> bool {
 }
 
 fn event(pane: PaneId, s: &Seen, initial: bool) -> Event {
-    Event::PortsChanged {
+    Event::PortsChangedV2 {
         pane,
         ports: s.ports.clone(),
         complete: s.complete,
         initial,
+    }
+}
+
+/// Converts a [`Event::PortsChangedV2`] emitted by the watcher into a v1 [`Event::PortsChanged`]
+/// for clients without [`thurm_proto::CAP_PORT_EVENTS_V2`] and extension subscribers.
+pub fn to_v1_event(ev: &Event) -> Event {
+    match ev {
+        Event::PortsChangedV2 {
+            pane,
+            ports,
+            complete,
+            initial,
+        } => Event::PortsChanged {
+            pane: *pane,
+            ports: ports.iter().map(PortEntryV2::to_v1).collect(),
+            complete: *complete,
+            initial: *initial,
+        },
+        other => other.clone(),
     }
 }
 
@@ -222,11 +241,12 @@ fn seen_in(tree: &[procinfo::ProcRow], found: &procinfo::Listening) -> Seen {
             &procinfo::command_line(*pid).unwrap_or_else(|| command.clone()),
         );
         for l in listeners {
-            ports.push(PortEntry {
+            ports.push(PortEntryV2 {
                 port: l.port,
                 address: l.address.clone(),
                 pid: *pid,
                 command: full_command.clone(),
+                v6_only: l.v6_only,
             });
         }
     }
@@ -244,7 +264,7 @@ pub fn as_response(seen: HashMap<PaneId, Seen>) -> Vec<PanePorts> {
         .into_iter()
         .map(|(pane, s)| PanePorts {
             pane,
-            ports: s.ports,
+            ports: s.ports.into_iter().map(PortEntryV2::into_v1).collect(),
             complete: s.complete,
         })
         .collect();
@@ -499,12 +519,13 @@ fn run<H: Host>(h: Arc<H>) {
 mod tests {
     use super::*;
 
-    fn entry(port: u16, pid: u32) -> PortEntry {
-        PortEntry {
+    fn entry(port: u16, pid: u32) -> PortEntryV2 {
+        PortEntryV2 {
             port,
             address: "127.0.0.1".into(),
             pid,
             command: "vite".into(),
+            v6_only: None,
         }
     }
 
@@ -518,6 +539,12 @@ mod tests {
     fn ports_of(ev: &Event) -> (PaneId, Vec<u16>, bool) {
         match ev {
             Event::PortsChanged {
+                pane,
+                ports,
+                complete,
+                ..
+            } => (*pane, ports.iter().map(|p| p.port).collect(), *complete),
+            Event::PortsChangedV2 {
                 pane,
                 ports,
                 complete,
@@ -803,7 +830,9 @@ mod tests {
 
     fn initial_of(ev: &Event) -> bool {
         match ev {
-            Event::PortsChanged { initial, .. } => *initial,
+            Event::PortsChanged { initial, .. } | Event::PortsChangedV2 { initial, .. } => {
+                *initial
+            }
             other => panic!("{other:?}"),
         }
     }

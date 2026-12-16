@@ -111,7 +111,7 @@ impl MobileForwards {
         let Some(raw) = (unsafe { opt_str(ports_json) }) else {
             return;
         };
-        let ports: Vec<thurm_proto::PortEntry> = match serde_json::from_str(raw) {
+        let ports: Vec<thurm_proto::PortEntryV2> = match serde_json::from_str(raw) {
             Ok(p) => p,
             Err(e) => {
                 log::warn!("thurm_forwards_ports_changed: bad ports JSON: {e}");
@@ -337,10 +337,7 @@ fn forward_list(f: &Forwards) -> Vec<Value> {
 }
 
 fn forward_json(fw: &forward::Forward, url: Option<&str>) -> Value {
-    let url = url
-        .or(fw.link.as_deref())
-        .and_then(|u| forward::rewrite(u, fw.local))
-        .unwrap_or_else(|| format!("http://localhost:{}/", fw.local));
+    let url = fw.local_url(url);
     json!({
         "id": fw.id,
         "host": fw.host,

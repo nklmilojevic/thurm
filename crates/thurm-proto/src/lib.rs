@@ -168,6 +168,11 @@ pub const CAP_DIAL_AT: &str = "dial-at";
 /// hosts, `thurm remote forward`): while one is connected, the daemon watches its panes' ports.
 /// Not in [`CAPABILITIES`], so other clients don't start that watch.
 pub const CAP_PORT_EVENTS: &str = "port-events";
+/// Sent alongside [`CAP_PORT_EVENTS`] by a client that decodes [`Event::PortsChangedV2`] carrying
+/// [`PortEntryV2`] (optional wildcard `v6_only` reachability). Not in [`CAPABILITIES`], so other
+/// clients don't start port watching; older daemons ignore it and keep sending
+/// [`Event::PortsChanged`].
+pub const CAP_PORT_EVENTS_V2: &str = "port-events-v2";
 /// The daemon takes files on streams and sends its files back: it answers
 /// [`Request::UploadBegin`] and [`Request::DownloadBegin`]. Implies [`CAP_STREAMS`].
 pub const CAP_TRANSFER: &str = "transfer";
@@ -2422,6 +2427,14 @@ pub enum Event {
         pane: PaneId,
         peers: Vec<PeerPresence>,
     },
+    /// Like [`Event::PortsChanged`], carrying [`PortEntryV2`] with optional wildcard socket
+    /// reachability (`v6_only`). Sent only to clients with [`CAP_PORT_EVENTS_V2`].
+    PortsChangedV2 {
+        pane: PaneId,
+        ports: Vec<PortEntryV2>,
+        complete: bool,
+        initial: bool,
+    },
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -2640,6 +2653,58 @@ pub struct PortEntry {
     pub pid: u32,
     /// The listening process's command line.
     pub command: String,
+}
+
+/// Extended [`PortEntry`] carrying optional wildcard socket reachability
+/// ([`CAP_PORT_EVENTS_V2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PortEntryV2 {
+    pub port: u16,
+    /// The address it listens on: `127.0.0.1`, `::1`, `0.0.0.0`, `::`, or another; empty when
+    /// the system did not say.
+    pub address: String,
+    pub pid: u32,
+    /// The listening process's command line.
+    pub command: String,
+    /// For an IPv6 wildcard (`::`) listener, whether `IPV6_V6ONLY` is enabled (`Some(true)` =
+    /// IPv6-only, cannot accept IPv4; `Some(false)` = dual-stack, accepts both IPv4 and IPv6;
+    /// `None` = unknown or not an IPv6 wildcard).
+    /// Always encoded: postcard has no field tags, so `skip_serializing_if` would break wire
+    /// decoding when `None`.
+    #[serde(default)]
+    pub v6_only: Option<bool>,
+}
+
+impl From<PortEntry> for PortEntryV2 {
+    fn from(entry: PortEntry) -> Self {
+        Self {
+            port: entry.port,
+            address: entry.address,
+            pid: entry.pid,
+            command: entry.command,
+            v6_only: None,
+        }
+    }
+}
+
+impl PortEntryV2 {
+    pub fn to_v1(&self) -> PortEntry {
+        PortEntry {
+            port: self.port,
+            address: self.address.clone(),
+            pid: self.pid,
+            command: self.command.clone(),
+        }
+    }
+
+    pub fn into_v1(self) -> PortEntry {
+        PortEntry {
+            port: self.port,
+            address: self.address,
+            pid: self.pid,
+            command: self.command,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -6103,6 +6168,65 @@ mod tests {
         assert!(
             !CAPABILITIES.contains(&CAP_EXACT_GIT_ROOT),
             "CAP_EXACT_GIT_ROOT is daemon-advertised and intentionally omitted from shared CAPABILITIES"
+        );
+    }
+
+    #[test]
+    fn port_events_v2_postcard_and_json_compat() {
+        assert_eq!(CAP_PORT_EVENTS_V2, "port-events-v2");
+        assert!(!CAPABILITIES.contains(&CAP_PORT_EVENTS_V2));
+
+        let ev = Event::PortsChangedV2 {
+            pane: 9,
+            ports: vec![
+                PortEntryV2 {
+                    port: 8080,
+                    address: "::".into(),
+                    pid: 42,
+                    command: "node".into(),
+                    v6_only: Some(true),
+                },
+                PortEntryV2 {
+                    port: 8081,
+                    address: "::".into(),
+                    pid: 43,
+                    command: "python3".into(),
+                    v6_only: Some(false),
+                },
+                PortEntryV2 {
+                    port: 8082,
+                    address: "127.0.0.1".into(),
+                    pid: 44,
+                    command: "vite".into(),
+                    v6_only: None,
+                },
+            ],
+            complete: true,
+            initial: false,
+        };
+        let bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(bytes[0], 40, "Event::PortsChangedV2 must append at index 40");
+        let back: Event = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ev).unwrap()
+        );
+
+        // JSON compatibility: v1 JSON without `v6_only` decodes cleanly as `None`.
+        let v1_json = r#"{"port":5173,"address":"::","pid":9,"command":"vite"}"#;
+        let parsed: PortEntryV2 = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(parsed.v6_only, None);
+        let roundtrip: PortEntryV2 =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip, parsed);
+        assert_eq!(
+            parsed.to_v1(),
+            PortEntry {
+                port: 5173,
+                address: "::".into(),
+                pid: 9,
+                command: "vite".into(),
+            }
         );
     }
 }

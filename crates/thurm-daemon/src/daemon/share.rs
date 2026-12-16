@@ -769,6 +769,7 @@ impl Client {
         self.mobile_ext_ui.store(false, Ordering::Relaxed);
         self.mobile_ext_forwards.store(false, Ordering::Relaxed);
         self.port_events.store(false, Ordering::Relaxed);
+        self.port_events_v2.store(false, Ordering::Relaxed);
         self.todo.store(false, Ordering::Relaxed);
         self.browser.store(false, Ordering::Relaxed);
         self.ext_open_app.store(false, Ordering::Relaxed);
@@ -1543,7 +1544,8 @@ mod tests {
         CAP_FLOATING_MINIMIZE, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_HOST_BOOK_SYNC,
         CAP_IDEMPOTENCY, CAP_LAYOUT_SYNC, CAP_MOBILE, CAP_MOBILE_CLIPBOARD,
         CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_OWNER, CAP_PANE_PAGER,
-        CAP_PANE_TITLES, CAP_PASSIVE_UI, CAP_PENDING_PROMPT, CAP_PORT_EVENTS, CAP_PRESENCE,
+        CAP_PANE_TITLES, CAP_PASSIVE_UI, CAP_PENDING_PROMPT, CAP_PORT_EVENTS, CAP_PORT_EVENTS_V2,
+        CAP_PRESENCE,
         CAP_REMOTE_EXT_UI, CAP_SHARE, CAP_STATE_EVENTS, CAP_TODO, CAP_UI_LAYOUT, CAP_UI_WINDOW,
         CAP_UNDO_CLOSE, CAP_WIDGET_ACTIONS, CreatePane, Event, PROTOCOL_VERSION, Principal,
         PrincipalKind,
@@ -1720,6 +1722,7 @@ mod tests {
             CAP_REMOTE_EXT_UI,
             CAP_WIDGET_ACTIONS,
             CAP_PORT_EVENTS,
+            CAP_PORT_EVENTS_V2,
             CAP_CLIP_QUERY,
             CAP_CLIP_SPOOL,
             CAP_MOBILE_CLIPBOARD,
@@ -1766,6 +1769,7 @@ mod tests {
         assert!(!super::super::clip::shares_clipboard(&pending));
         assert!(!pending.active_size.load(Ordering::Relaxed));
         assert!(!pending.port_events.load(Ordering::Relaxed));
+        assert!(!pending.port_events_v2.load(Ordering::Relaxed));
         assert!(!daemon.wants_ports());
         assert!(!pending.todo.load(Ordering::Relaxed));
         assert!(!pending.agent_policy.load(Ordering::Relaxed));
