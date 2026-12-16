@@ -30,6 +30,7 @@ final class SessionDeepLinkTests: XCTestCase {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
+        BrowserManager.shared.resetAllForTesting()
         manager.config = savedConfig
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
@@ -48,6 +49,32 @@ final class SessionDeepLinkTests: XCTestCase {
         return c
     }
 
+    private func makePaneInfo(_ key: PaneKey, uid: String? = nil, title: String = "zsh") -> PaneInfo {
+        let json: [String: Any] = ["id": key.id, "title": title, "alive": true]
+        if let uid {
+            return PaneInfo(json: ["info": json, "uid": uid], host: key.host)!
+        }
+        return PaneInfo(json: json, host: key.host)!
+    }
+
+    func testPaneInfoDecodesPaneIdentityUID() throws {
+        let wrapped = try XCTUnwrap(PaneInfo(
+            json: [
+                "info": ["id": 7, "title": "zsh", "alive": true],
+                "updated_at_ms": 1234,
+                "shell_title": "zsh ~/code",
+                "uid": "0123456789abcdef0123456789abcdef",
+            ],
+            host: "devbox"
+        ))
+        XCTAssertEqual(wrapped.key, PaneKey("devbox", 7))
+        XCTAssertEqual(wrapped.uid, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(wrapped.shellTitle, "zsh ~/code")
+
+        let emptyUID = try XCTUnwrap(PaneInfo(json: ["info": ["id": 8], "uid": ""], host: localHost))
+        XCTAssertNil(emptyUID.uid)
+    }
+
     func testOpenSessionLinkFocusesExistingTabAndSplitPane() {
         let ws = Workspace(id: 9001, name: "Main", host: localHost)
         manager.workspaces = [ws]
@@ -55,6 +82,7 @@ final class SessionDeepLinkTests: XCTestCase {
         let p1 = PaneKey.local(101)
         let p2 = PaneKey.local(102)
         let p3 = PaneKey.local(103)
+        manager.panes[p3] = makePaneInfo(p3, uid: "uid-pane-103")
         let tab1 = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
         let tab2 = TabItem(
             root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p2), second: .leaf(p3)),
@@ -65,17 +93,70 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertTrue(controller.selectedTab === tab1)
         XCTAssertEqual(controller.focusedPane, p1)
 
-        var toasts: [String] = []
-        let resolution = manager.openSessionLink(p3, toastHandler: { toasts.append($0) })
+        var alerts: [NSAlert] = []
+        let resolution = manager.openSessionLink(
+            SessionLinkTarget(p3, uid: "uid-pane-103"),
+            alertPresenter: { alerts.append($0) }
+        )
         XCTAssertEqual(resolution, .focus(p3))
-        XCTAssertTrue(toasts.isEmpty)
+        XCTAssertTrue(alerts.isEmpty)
         XCTAssertTrue(controller.selectedTab === tab2)
         XCTAssertEqual(controller.focusedPane, p3)
+    }
+
+    func testStaleSessionLinkDoesNotFocusDifferentSessionReusingSamePaneID() throws {
+        let ws = Workspace(id: 9005, name: "Reuse", host: "ssh-box")
+        manager.workspaces = [ws]
+        manager.config.remoteNames = ["ssh-box"]
+        manager.isHostConnectedForTesting = { $0 == localHost || $0 == "ssh-box" }
+
+        let reusedKey = PaneKey("ssh-box", 1)
+        let otherKey = PaneKey("ssh-box", 2)
+        let firstUID = "aaaa1111bbbb2222cccc3333dddd4444"
+        let secondUID = "99998888777766665555444433332222"
+
+        // First session gets pane 1 with firstUID; copy its link.
+        manager.panes[reusedKey] = makePaneInfo(reusedKey, uid: firstUID, title: "session-1")
+        manager.panes[otherKey] = makePaneInfo(otherKey, uid: "other-pane-uid", title: "other")
+        let copied = try XCTUnwrap(manager.copySessionLink(
+            for: reusedKey,
+            pasteboardWriter: { _ in true },
+            toastHandler: { _ in }
+        ))
+        XCTAssertEqual(copied, "thurm://session?host=ssh-box&pane=1&uid=\(firstUID)")
+        guard case .session(let firstLinkTarget)? = ExternalRoute.parse(try XCTUnwrap(URL(string: copied))) else {
+            return XCTFail("Expected copied URL to parse as .session")
+        }
+
+        // Daemon restarts without snapshot or direct SSH reconnects: a new shell reuses pane ID 1
+        // with a different non-reused UID while tab 2 is focused.
+        manager.panes[reusedKey] = makePaneInfo(reusedKey, uid: secondUID, title: "session-2")
+        let reusedTab = TabItem(root: .leaf(reusedKey), focused: reusedKey, zoomed: nil)
+        let otherTab = TabItem(root: .leaf(otherKey), focused: otherKey, zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [reusedTab, otherTab], selectedIndex: 1)
+        XCTAssertTrue(controller.selectedTab === otherTab)
+        XCTAssertEqual(controller.focusedPane, otherKey)
+
+        var alerts: [NSAlert] = []
+        let staleResolution = manager.openSessionLink(firstLinkTarget, alertPresenter: { alerts.append($0) })
+        XCTAssertEqual(staleResolution, .notFound(message: "Session not found"))
+        XCTAssertEqual(alerts.map(\.messageText), ["Session not found"])
+        // Must NOT focus the newer shell that reused pane ID 1.
+        XCTAssertTrue(controller.selectedTab === otherTab)
+        XCTAssertEqual(controller.focusedPane, otherKey)
+
+        // When the same session is restored with its preserved UID, the original link still focuses it.
+        manager.panes[reusedKey] = makePaneInfo(reusedKey, uid: firstUID, title: "session-1-restored")
+        let restoredResolution = manager.openSessionLink(firstLinkTarget, alertPresenter: { alerts.append($0) })
+        XCTAssertEqual(restoredResolution, .focus(reusedKey))
+        XCTAssertTrue(controller.selectedTab === reusedTab)
+        XCTAssertEqual(controller.focusedPane, reusedKey)
     }
 
     func testOpenSessionLinkFocusesPaneInHiddenBackgroundWorkspace() {
         let activeWS = Workspace(id: 9010, name: "Local", host: localHost)
         let remotePane = PaneKey("devbox", 77)
+        manager.panes[remotePane] = makePaneInfo(remotePane, uid: "uid-remote-77")
         let hiddenTab = TabLayout(title: "Dev", root: .pane(remotePane), focused: remotePane.id, zoomed: nil)
         let hiddenWS = Workspace(id: 9011, name: "Devbox", hiddenTabs: [hiddenTab], hiddenSelectedTab: 0, host: "devbox")
         manager.workspaces = [activeWS, hiddenWS]
@@ -84,59 +165,100 @@ final class SessionDeepLinkTests: XCTestCase {
         let controller = makeSingleWindow(workspace: activeWS, tabs: [localTab], selectedIndex: 0)
         XCTAssertEqual(controller.workspaceID, activeWS.id)
 
-        var toasts: [String] = []
-        let resolution = manager.openSessionLink(remotePane, toastHandler: { toasts.append($0) })
+        var alerts: [NSAlert] = []
+        let resolution = manager.openSessionLink(
+            SessionLinkTarget(remotePane, uid: "uid-remote-77"),
+            alertPresenter: { alerts.append($0) }
+        )
         XCTAssertEqual(resolution, .focus(remotePane))
-        XCTAssertTrue(toasts.isEmpty)
+        XCTAssertTrue(alerts.isEmpty)
         XCTAssertEqual(controller.workspaceID, hiddenWS.id)
         XCTAssertEqual(controller.focusedPane, remotePane)
     }
 
-    func testOpenSessionLinkMissingLocalAndRemoteHostsShowNoticeWithoutCrashing() {
+    func testOpenSessionLinkMissingHostsAndOrderedOutWindowPresentAlertWithoutCreatingPane() throws {
         manager.config.remoteNames = ["offline-box", "online-box"]
         manager.isHostConnectedForTesting = { host in
             host == localHost || host == "online-box"
         }
 
-        var toasts: [String] = []
-        let localRes = manager.openSessionLink(.local(999), toastHandler: { toasts.append($0) })
+        // 1. No terminal windows open at all: production path presents warning alerts and never creates a pane.
+        var alerts: [NSAlert] = []
+        let localRes = manager.openSessionLink(.local(999), alertPresenter: { alerts.append($0) })
         XCTAssertEqual(localRes, .notFound(message: "Session not found"))
 
-        let unconfiguredRes = manager.openSessionLink(PaneKey("ghost", 1), toastHandler: { toasts.append($0) })
+        let unconfiguredRes = manager.openSessionLink(PaneKey("ghost", 1), alertPresenter: { alerts.append($0) })
         XCTAssertEqual(unconfiguredRes, .notFound(message: "Host \"ghost\" is not configured"))
 
-        let offlineRes = manager.openSessionLink(PaneKey("offline-box", 2), toastHandler: { toasts.append($0) })
+        let offlineRes = manager.openSessionLink(PaneKey("offline-box", 2), alertPresenter: { alerts.append($0) })
         XCTAssertEqual(offlineRes, .notFound(message: "Host \"offline-box\" is not connected"))
 
-        let onlineMissingRes = manager.openSessionLink(PaneKey("online-box", 3), toastHandler: { toasts.append($0) })
+        let onlineMissingRes = manager.openSessionLink(PaneKey("online-box", 3), alertPresenter: { alerts.append($0) })
         XCTAssertEqual(onlineMissingRes, .notFound(message: "Session not found"))
 
-        XCTAssertEqual(toasts, [
+        XCTAssertEqual(alerts.map(\.messageText), [
             "Session not found",
             "Host \"ghost\" is not configured",
             "Host \"offline-box\" is not connected",
             "Session not found",
         ])
+        XCTAssertTrue(alerts.allSatisfy { $0.alertStyle == .warning })
         XCTAssertTrue(manager.liveControllers.isEmpty)
+
+        // 2. An ordered-out (non-visible) terminal window must NOT swallow the notice in a hidden toast:
+        //    production `visibleToastView` rejects it and falls back to the warning alert without creating a pane.
+        let ws = Workspace(id: 9015, name: "HiddenWin", host: localHost)
+        manager.workspaces = [ws]
+        let existingTab = TabItem(root: .leaf(.local(1)), focused: .local(1), zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [existingTab], selectedIndex: 0)
+        controller.window?.orderOut(nil)
+        XCTAssertFalse(try XCTUnwrap(controller.window).isVisible)
+        XCTAssertNil(SessionManager.visibleToastView(preferred: controller.content.focusedView))
+
+        alerts.removeAll()
+        var toastedViews: [TerminalView] = []
+        let orderedOutRes = manager.openSessionLink(
+            .local(404),
+            toastTarget: controller.content.focusedView,
+            toastHandler: { view, _ in toastedViews.append(view) },
+            alertPresenter: { alerts.append($0) }
+        )
+        XCTAssertEqual(orderedOutRes, .notFound(message: "Session not found"))
+        XCTAssertTrue(toastedViews.isEmpty, "Ordered-out terminal view must not receive an invisible toast")
+        XCTAssertEqual(alerts.map(\.messageText), ["Session not found"])
+        XCTAssertEqual(manager.liveControllers.count, 1)
+        XCTAssertEqual(controller.tabs.count, 1)
     }
 
-    func testCopySessionLinkWritesCanonicalURLAndShowsToast() {
+    func testCopySessionLinkWritesCanonicalURLWithUIDAndShowsToast() {
         var copied: [String] = []
         var toasts: [String] = []
+        let localUID = "11112222333344445555666677778888"
+        let remoteUID = "abcdef0123456789abcdef0123456789"
+        manager.panes[.local(42)] = makePaneInfo(.local(42), uid: localUID)
+        manager.panes[PaneKey("devbox", 7)] = makePaneInfo(PaneKey("devbox", 7), uid: remoteUID)
 
         let localResult = manager.copySessionLink(
             for: .local(42),
             pasteboardWriter: { copied.append($0); return true },
             toastHandler: { toasts.append($0) }
         )
-        XCTAssertEqual(localResult, "thurm://session?pane=42")
+        XCTAssertEqual(localResult, "thurm://session?pane=42&uid=\(localUID)")
 
         let remoteResult = manager.copySessionLink(
             for: PaneKey("devbox", 7),
             pasteboardWriter: { copied.append($0); return true },
             toastHandler: { toasts.append($0) }
         )
-        XCTAssertEqual(remoteResult, "thurm://session?host=devbox&pane=7")
+        XCTAssertEqual(remoteResult, "thurm://session?host=devbox&pane=7&uid=\(remoteUID)")
+
+        // Older daemon without UID still produces a valid URL without `uid=`.
+        let legacyResult = manager.copySessionLink(
+            for: .local(99),
+            pasteboardWriter: { copied.append($0); return true },
+            toastHandler: { toasts.append($0) }
+        )
+        XCTAssertEqual(legacyResult, "thurm://session?pane=99")
 
         let invalidResult = manager.copySessionLink(
             for: .local(0),
@@ -146,16 +268,18 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertNil(invalidResult)
 
         XCTAssertEqual(copied, [
-            "thurm://session?pane=42",
-            "thurm://session?host=devbox&pane=7",
+            "thurm://session?pane=42&uid=\(localUID)",
+            "thurm://session?host=devbox&pane=7&uid=\(remoteUID)",
+            "thurm://session?pane=99",
         ])
         XCTAssertEqual(toasts, [
+            "Copied session link",
             "Copied session link",
             "Copied session link",
         ])
     }
 
-    func testMainMenuAndCommandPaletteExposeCopySessionLink() throws {
+    func testMainMenuAndCommandPaletteExposeCopySessionLinkAndRejectClosedBrowserCompanion() throws {
         let ws = Workspace(id: 9020, name: "Palette", host: localHost)
         manager.workspaces = [ws]
         let paneTab = TabItem(root: .leaf(.local(55)), focused: .local(55), zoomed: nil)
@@ -167,11 +291,55 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertEqual(item.action, #selector(TerminalWindowController.copySessionLink(_:)))
         XCTAssertTrue(controller.validateMenuItem(item))
 
-        // Browser-only tab has sentinel focusedPane .local(0): Copy Session Link must be disabled.
+        // Browser-only tab with sentinel focusedPane .local(0): Copy Session Link must be disabled.
         let browserSpec = BrowserSurfaceSpec(id: "b-deep-link", url: "https://example.com")
         let browserTab = TabItem(root: .browser(browserSpec), focused: .local(0), zoomed: nil, focusedBrowser: browserSpec.id)
         let browserController = makeSingleWindow(workspace: ws, tabs: [browserTab], selectedIndex: 0)
         XCTAssertFalse(browserController.validateMenuItem(item))
+
+        // Browser-only tab with a nonzero pairedPaneKey whose companion shell is closed/absent:
+        // focusedPane falls back to .local(42), but sessionLinkPane must reject it across
+        // Shell menu, TabStrip pill menu, and sidebar.
+        let orphanedSpec = BrowserSurfaceSpec(
+            id: "b-orphaned-companion",
+            url: "https://example.com",
+            host: localHost,
+            pane: 42
+        )
+        let orphanedTab = TabItem(
+            root: .browser(orphanedSpec),
+            focused: .local(0),
+            zoomed: nil,
+            focusedBrowser: orphanedSpec.id
+        )
+        let orphanedController = makeSingleWindow(workspace: ws, tabs: [orphanedTab], selectedIndex: 0)
+        XCTAssertEqual(orphanedTab.focusedPane, .local(42))
+        XCTAssertNil(orphanedTab.sessionLinkPane)
+        XCTAssertFalse(orphanedController.validateMenuItem(item))
+
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: orphanedController.window?.windowNumber ?? 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let orphanPill = TabPill()
+        orphanPill.tab = TabTrack.Tab(
+            window: orphanedController.window,
+            title: "Browser",
+            icon: .shell,
+            behind: [],
+            status: nil,
+            selected: true
+        )
+        let orphanPillMenu = try XCTUnwrap(orphanPill.menu(for: event))
+        let orphanPillCopy = try XCTUnwrap(orphanPillMenu.items.first { $0.title == "Copy Session Link" })
+        XCTAssertFalse(orphanPillCopy.isEnabled)
 
         // Command Palette discovers Copy Session Link from the main menu with deep-link search metadata.
         item.target = controller
@@ -183,7 +351,125 @@ final class SessionDeepLinkTests: XCTestCase {
         }
     }
 
-    func testPaneHeaderSidebarTabStripAndTerminalContextMenusExposeCopySessionLink() throws {
+    func testSidebarContextMenuValidatesAndCopiesClickedNonSelectedAndHiddenTabRows() throws {
+        manager.config.sidebarAllWorkspaces = true
+
+        let activeWS = Workspace(id: 9030, name: "LocalWS", host: localHost)
+        let selectedPane = PaneKey.local(88)
+        let otherVisiblePane = PaneKey.local(89)
+        let hiddenPane = PaneKey.local(77)
+
+        manager.panes[selectedPane] = makePaneInfo(selectedPane, uid: "uid-selected-88", title: "selected")
+        manager.panes[otherVisiblePane] = makePaneInfo(otherVisiblePane, uid: "uid-other-89", title: "other")
+        manager.panes[hiddenPane] = makePaneInfo(hiddenPane, uid: "uid-hidden-77", title: "hidden-shell")
+
+        let orphanedSpec = BrowserSurfaceSpec(
+            id: "b-sidebar-orphan",
+            url: "https://example.com",
+            host: localHost,
+            pane: 42
+        )
+
+        let hiddenBrowserSpec = BrowserSurfaceSpec(
+            id: "b-sidebar-hidden",
+            url: "https://example.com",
+            host: localHost,
+            pane: 78
+        )
+        let hiddenTerminalTab = TabLayout(
+            title: "HiddenTerminal",
+            root: .pane(hiddenPane),
+            focused: hiddenPane.id,
+            zoomed: nil
+        )
+        let hiddenBrowserTab = TabLayout(
+            title: "HiddenBrowser",
+            root: .browser(hiddenBrowserSpec),
+            focused: 0,
+            zoomed: nil,
+            focusedBrowser: hiddenBrowserSpec.id
+        )
+        let hiddenWS = Workspace(
+            id: 9031,
+            name: "HiddenWS",
+            hiddenTabs: [hiddenTerminalTab, hiddenBrowserTab],
+            hiddenSelectedTab: 0,
+            host: localHost
+        )
+        manager.workspaces = [activeWS, hiddenWS]
+
+        let selectedTab = TabItem(root: .leaf(selectedPane), focused: selectedPane, zoomed: nil)
+        let otherVisibleTab = TabItem(root: .leaf(otherVisiblePane), focused: otherVisiblePane, zoomed: nil)
+        let browserOnlyTab = TabItem(
+            root: .browser(orphanedSpec),
+            focused: .local(0),
+            zoomed: nil,
+            focusedBrowser: orphanedSpec.id
+        )
+        let controller = makeSingleWindow(
+            workspace: activeWS,
+            tabs: [selectedTab, otherVisibleTab, browserOnlyTab],
+            selectedIndex: 0
+        )
+        let sidebar = try XCTUnwrap(controller.sidebar)
+        sidebar.reload()
+
+        func rowIndex(matching predicate: (SidebarTab) -> Bool) -> Int? {
+            for row in 0..<sidebar.outline.numberOfRows {
+                if let box = sidebar.outline.item(atRow: row) as? TabBox, predicate(box.tab) {
+                    return row
+                }
+            }
+            return nil
+        }
+
+        let otherVisibleRow = try XCTUnwrap(rowIndex { $0.tab === otherVisibleTab })
+        let browserVisibleRow = try XCTUnwrap(rowIndex { $0.tab === browserOnlyTab })
+        let hiddenTerminalRow = try XCTUnwrap(rowIndex {
+            $0.hidden?.workspace == hiddenWS.id && $0.hidden?.index == 0
+        })
+        let hiddenBrowserRow = try XCTUnwrap(rowIndex {
+            $0.hidden?.workspace == hiddenWS.id && $0.hidden?.index == 1
+        })
+
+        let rowMenu = sidebar.rowMenu()
+        let copyItem = try XCTUnwrap(rowMenu.items.first { $0.title == "Copy Session Link" })
+
+        var written: [String] = []
+        sidebar.sessionLinkPasteboardWriterForTesting = { value in
+            written.append(value)
+            return true
+        }
+
+        // 1. Clicking a hidden background-workspace terminal tab copies that hidden tab's pane,
+        //    NOT the currently selected pane (.local(88)).
+        sidebar.clickedRowOverrideForTesting = hiddenTerminalRow
+        XCTAssertTrue(sidebar.validateMenuItem(copyItem))
+        sidebar.copySessionLinkClicked(copyItem)
+        XCTAssertEqual(written, ["thurm://session?pane=77&uid=uid-hidden-77"])
+
+        // 2. Clicking a non-selected visible tab copies that tab's pane, NOT the selected pane.
+        written.removeAll()
+        sidebar.clickedRowOverrideForTesting = otherVisibleRow
+        XCTAssertTrue(sidebar.validateMenuItem(copyItem))
+        sidebar.copySessionLinkClicked(copyItem)
+        XCTAssertEqual(written, ["thurm://session?pane=89&uid=uid-other-89"])
+
+        // 3. Clicking a visible browser-only tab with closed companion pane 42 is disabled and writes nothing.
+        written.removeAll()
+        sidebar.clickedRowOverrideForTesting = browserVisibleRow
+        XCTAssertFalse(sidebar.validateMenuItem(copyItem))
+        sidebar.copySessionLinkClicked(copyItem)
+        XCTAssertTrue(written.isEmpty)
+
+        // 4. Clicking a hidden browser-only tab is disabled and writes nothing.
+        sidebar.clickedRowOverrideForTesting = hiddenBrowserRow
+        XCTAssertFalse(sidebar.validateMenuItem(copyItem))
+        sidebar.copySessionLinkClicked(copyItem)
+        XCTAssertTrue(written.isEmpty)
+    }
+
+    func testPaneHeaderTabStripAndTerminalContextMenusExposeCopySessionLink() throws {
         // 1. PaneHeader menu: enabled for terminal pane, omitted for browser surface.
         let paneHeader = PaneHeader(pane: PaneKey("devbox", 8))
         let paneMenu = paneHeader.buildMoreMenu()
@@ -193,17 +479,12 @@ final class SessionDeepLinkTests: XCTestCase {
         let browserHeader = PaneHeader(surface: .browser("b-1"))
         XCTAssertNil(browserHeader.buildMoreMenu().items.first { $0.title == "Copy Session Link" })
 
-        // 2. Sidebar tab context menu includes Copy Session Link.
-        let ws = Workspace(id: 9030, name: "Menus", host: localHost)
+        // 2. TabStrip pill context menu includes enabled Copy Session Link for terminal tabs.
+        let ws = Workspace(id: 9040, name: "Menus", host: localHost)
         manager.workspaces = [ws]
         let pane = PaneKey.local(88)
         let tab = TabItem(root: .leaf(pane), focused: pane, zoomed: nil)
         let controller = makeSingleWindow(workspace: ws, tabs: [tab], selectedIndex: 0)
-        let sidebar = try XCTUnwrap(controller.sidebar)
-        let rowMenu = sidebar.rowMenu()
-        XCTAssertNotNil(rowMenu.items.first { $0.title == "Copy Session Link" })
-
-        // 3. TabStrip pill context menu includes enabled Copy Session Link for terminal tabs.
         let event = try XCTUnwrap(NSEvent.mouseEvent(
             with: .rightMouseDown,
             location: .zero,
@@ -228,7 +509,7 @@ final class SessionDeepLinkTests: XCTestCase {
         let pillCopyItem = try XCTUnwrap(pillMenu.items.first { $0.title == "Copy Session Link" })
         XCTAssertTrue(pillCopyItem.isEnabled)
 
-        // 4. TerminalView right-click menu includes Copy Session Link and validates it.
+        // 3. TerminalView right-click menu includes Copy Session Link and validates it.
         let tv = try XCTUnwrap(tab.content.views[pane])
         let tvMenu = tv.contextMenu(link: nil)
         let tvCopyItem = try XCTUnwrap(tvMenu.items.first { $0.title == "Copy Session Link" })

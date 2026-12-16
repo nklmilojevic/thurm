@@ -1100,6 +1100,7 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1116,6 +1117,7 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
@@ -1262,6 +1264,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1278,6 +1281,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
@@ -1506,6 +1510,7 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1522,6 +1527,7 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
@@ -1671,6 +1677,7 @@ fn close_and_shutdown_skip_old_mosh_pids_after_ssh_reconnect() {
             id,
             Arc::new(Mutex::new(Pane {
                 id,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -2817,6 +2824,7 @@ fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session: mosh_session,
@@ -2833,6 +2841,7 @@ fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(1),
         created: Condvar::new(),
@@ -2895,6 +2904,7 @@ fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session: mosh_session2,
@@ -2911,6 +2921,7 @@ fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(1),
         created: Condvar::new(),

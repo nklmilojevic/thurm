@@ -130,13 +130,23 @@ impl Daemon {
         req: CreatePane,
         restore: Option<PaneId>,
     ) -> anyhow::Result<PaneId> {
-        self.create_pane_with_resume(req, restore, RestoreLaunch::Normal)
+        self.create_pane_with_resume_and_uid(req, restore, None, RestoreLaunch::Normal)
     }
 
     pub(super) fn create_pane_with_resume(
         self: &Arc<Self>,
         req: CreatePane,
         restore: Option<PaneId>,
+        resume_launch: RestoreLaunch<'_>,
+    ) -> anyhow::Result<PaneId> {
+        self.create_pane_with_resume_and_uid(req, restore, None, resume_launch)
+    }
+
+    pub(super) fn create_pane_with_resume_and_uid(
+        self: &Arc<Self>,
+        req: CreatePane,
+        restore: Option<PaneId>,
+        restore_uid: Option<String>,
         resume_launch: RestoreLaunch<'_>,
     ) -> anyhow::Result<PaneId> {
         let id = match restore {
@@ -284,11 +294,15 @@ impl Daemon {
             .as_ref()
             .and_then(|c| c.first().cloned())
             .or_else(|| Some(shell::interactive_shell(&cfg).0));
+        let uid = restore_uid
+            .filter(|u| thurm_proto::is_valid_pane_uid(u))
+            .unwrap_or_else(generate_pane_uid);
         self.install_pane(
             InstallPane {
                 term,
                 pty,
                 info,
+                uid,
                 command,
                 direct_launcher: direct_exec,
                 direct_launcher_agent,
@@ -311,9 +325,12 @@ impl Daemon {
         if restore.is_none()
             && let Some(p) = self.pane(id)
         {
-            let info = p.state.lock().info.clone();
+            let (info, out) = {
+                let mut st = p.state.lock();
+                (st.info.clone(), Outgoing::pane_info(&mut st))
+            };
             self.emit("pane_created", Some(&info), serde_json::json!({}));
-            self.broadcast(Event::PaneInfo(info), true);
+            self.broadcast_outgoing(out, true);
         }
         Ok(id)
     }
@@ -338,8 +355,10 @@ impl Daemon {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
         let initial_size = p.info.size;
+        let pane_uid = p.uid;
         let pane = Arc::new(Pane {
             id,
+            uid: pane_uid.clone(),
             agent_stream: Mutex::new(None),
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
@@ -365,6 +384,7 @@ impl Daemon {
                 term: p.term,
                 pty: p.pty,
                 info: p.info,
+                uid: pane_uid,
                 command: p.command,
                 direct_launcher: p.direct_launcher,
                 direct_launcher_agent: p.direct_launcher_agent,
@@ -1272,13 +1292,7 @@ impl Daemon {
                     && st.info.agent.is_none()
                     && st.shell_title != st.last_broadcast_shell_title
                 {
-                    st.last_broadcast_shell_title = st.shell_title.clone();
-                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                        Event::PaneTitles(thurm_proto::PaneTitles::from_info(
-                            st.info.clone(),
-                            st.shell_title.clone(),
-                        )),
-                    ))));
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_titles(st))));
                 }
                 for item in outgoing {
                     match item {
@@ -1668,6 +1682,27 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
         .and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|e| anyhow::anyhow!("no random source for the shell token: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars).
+pub(super) fn generate_pane_uid() -> String {
+    use std::io::Read;
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_err()
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let pid = std::process::id() as u128;
+        let mixed = now ^ (seq.rotate_left(41)) ^ (pid << 96);
+        bytes = mixed.to_be_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// PTY/socket threads run at interactive priority: on Apple Silicon, daemon threads otherwise may

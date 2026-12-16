@@ -136,6 +136,11 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     private var reloadHeld = false
     /// Counts full `reload()` passes (excluding `holdReloads`/unloaded early returns) for tests.
     private(set) var reloadCount = 0
+    /// Test seam overriding `outline.clickedRow` when AppKit context-click hit testing is not
+    /// running in headless unit tests.
+    var clickedRowOverrideForTesting: Int?
+    /// Test seam intercepting pasteboard writes from sidebar "Copy Session Link".
+    var sessionLinkPasteboardWriterForTesting: ((String) -> Bool)?
     /// The rows as last shown: agents retitle their panes several times a second, which
     /// mostly changes nothing the sidebar shows.
     private var shown: (

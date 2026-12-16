@@ -1,5 +1,19 @@
 import Foundation
 
+/// Target of a `thurm://session` deep link. When `uid` is present (always included by
+/// Copy Session Link on daemons/direct sessions supporting `CAP_PANE_UID`), resolution requires
+/// the live pane's non-reused `uid` to match so stale links never focus a newer shell that
+/// reused the numeric pane ID.
+struct SessionLinkTarget: Equatable, Sendable {
+    let pane: PaneKey
+    let uid: String?
+
+    init(_ pane: PaneKey, uid: String? = nil) {
+        self.pane = pane
+        self.uid = uid
+    }
+}
+
 /// What a `thurm://` URL or a Finder open asks Thurm to do. A request only chooses where a new
 /// shell starts or which existing workspace/session to focus: any app can open a URL, so no
 /// request carries a command or input for a pane.
@@ -9,7 +23,7 @@ enum ExternalRequest: Equatable {
     case newWorkspace(cwd: String?)
     case settings
     case workspace(name: String)
-    case session(PaneKey)
+    case session(SessionLinkTarget)
 }
 
 /// Where a request lands in the window. A local path never lands in a remote workspace or
@@ -21,7 +35,7 @@ enum Placement: Equatable {
     case newWorkspace(cwd: String?)
     case settings
     case workspace(name: String)
-    case session(PaneKey)
+    case session(SessionLinkTarget)
 }
 
 enum ItemKind {
@@ -33,6 +47,7 @@ enum ItemKind {
 enum ExternalRoute {
     static let scheme = "thurm"
     static let maxSessionHostLength = 253
+    static let maxSessionUIDLength = 64
 
     enum SessionLinkResolution: Equatable, Sendable {
         case focus(PaneKey)
@@ -45,23 +60,24 @@ enum ExternalRoute {
         return isDirectory.boolValue ? .directory : .file
     }
 
-    /// Canonical `thurm://session` link for a live pane: omits `host` for local panes and
-    /// includes `host=<name>` for remote panes. Returns nil for sentinel pane ID 0 or invalid hosts.
-    static func sessionURL(for pane: PaneKey) -> URL? {
+    /// Canonical `thurm://session` link for a live pane: omits `host` for local panes, includes
+    /// `host=<name>` for remote panes, and appends `uid=<uid>` when a non-reused pane identity is
+    /// known. Returns nil for sentinel pane ID 0, invalid hosts, or invalid UIDs.
+    static func sessionURL(for pane: PaneKey, uid: String? = nil) -> URL? {
         guard pane.id > 0, isValidSessionHost(pane.host) else { return nil }
+        if let uid, !isValidSessionUID(uid) { return nil }
         var components = URLComponents()
         components.scheme = scheme
         components.host = "session"
+        var queryItems: [URLQueryItem] = []
         if pane.isRemote {
-            components.queryItems = [
-                URLQueryItem(name: "host", value: pane.host),
-                URLQueryItem(name: "pane", value: String(pane.id)),
-            ]
-        } else {
-            components.queryItems = [
-                URLQueryItem(name: "pane", value: String(pane.id)),
-            ]
+            queryItems.append(URLQueryItem(name: "host", value: pane.host))
         }
+        queryItems.append(URLQueryItem(name: "pane", value: String(pane.id)))
+        if let uid {
+            queryItems.append(URLQueryItem(name: "uid", value: uid))
+        }
+        components.queryItems = queryItems
         return components.url
     }
 
@@ -100,16 +116,23 @@ enum ExternalRoute {
             let name = String(components.path.dropFirst())
             guard !name.isEmpty, !name.contains("/") else { return nil }
             return .workspace(name: name)
-        case "session" where noSubpath && names.isSubset(of: ["host", "pane"]):
+        case "session" where noSubpath && names.isSubset(of: ["host", "pane", "uid"]):
             guard let rawPane = params["pane"], let paneID = parseSessionPaneID(rawPane) else { return nil }
             let host: HostId
             if let rawHost = params["host"] {
                 guard isValidSessionHost(rawHost) else { return nil }
-                host = rawHost.caseInsensitiveCompare(localHost) == .orderedSame ? localHost : rawHost
+                host = rawHost
             } else {
                 host = localHost
             }
-            return .session(PaneKey(host, paneID))
+            let uid: String?
+            if let rawUID = params["uid"] {
+                guard isValidSessionUID(rawUID) else { return nil }
+                uid = rawUID
+            } else {
+                uid = nil
+            }
+            return .session(SessionLinkTarget(PaneKey(host, paneID), uid: uid))
         default:
             return nil
         }
@@ -137,18 +160,25 @@ enum ExternalRoute {
     }
 
     /// Pure routing decision for a parsed `thurm://session` target. Never auto-connects to an
-    /// unconfigured or offline remote host.
+    /// unconfigured or offline remote host, and rejects stale links whose `uid` does not match
+    /// the live pane's identity (preventing reused numeric pane IDs from focusing another shell).
     static func resolveSession(
-        _ pane: PaneKey,
+        _ target: SessionLinkTarget,
         hasPane: Bool,
+        liveUID: String? = nil,
         isHostConfigured: Bool,
         isHostConnected: Bool
     ) -> SessionLinkResolution {
         if hasPane {
-            return .focus(pane)
+            if let expectedUID = target.uid {
+                guard liveUID == expectedUID else {
+                    return .notFound(message: "Session not found")
+                }
+            }
+            return .focus(target.pane)
         }
-        if pane.isRemote {
-            let label = displayHostLabel(pane.host)
+        if target.pane.isRemote {
+            let label = displayHostLabel(target.pane.host)
             if !isHostConfigured {
                 return .notFound(message: "Host \"\(label)\" is not configured")
             }
@@ -198,6 +228,18 @@ enum ExternalRoute {
             }
         }
         return true
+    }
+
+    static func isValidSessionUID(_ uid: String) -> Bool {
+        let bytes = uid.utf8
+        guard !bytes.isEmpty, bytes.count <= maxSessionUIDLength else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2D
+                || b == 0x5F
+        }
     }
 
     private static func displayHostLabel(_ host: HostId, maxScalars: Int = 48) -> String {

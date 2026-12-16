@@ -66,7 +66,7 @@ final class PendingPermissionStore: ObservableObject {
             ) { resp in
                 guard Core.shared.connectionEpoch(for: pane.host) == epoch,
                       let v = JSON.variant(resp),
-                      ["PaneInfo", "PaneActivity"].contains(v.name),
+                      PaneInfo.singleVariantNames.contains(v.name),
                       let info = PaneInfo(json: v.payload, host: pane.host)
                 else { return }
                 SessionManager.shared.paneInfoUpdated(info)

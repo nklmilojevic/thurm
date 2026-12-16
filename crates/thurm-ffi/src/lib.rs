@@ -1300,6 +1300,7 @@ unsafe fn connect_to(
         .to_owned();
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
+    capabilities.push(thurm_proto::CAP_PANE_UID);
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();

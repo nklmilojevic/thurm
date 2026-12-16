@@ -1399,7 +1399,7 @@ extension SessionManager {
                 return
             }
             self.remoteLayoutStates[host]?.fetchInFlight = false
-            guard let v = JSON.variant(barrier.panesResp), ["Panes", "PanesWithActivity"].contains(v.name),
+            guard let v = JSON.variant(barrier.panesResp), PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else {
                 self.resetRemoteLayoutState(for: host)
@@ -1416,7 +1416,7 @@ extension SessionManager {
         let panesStart = CACurrentMediaTime()
         Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
             let elapsedMs = max(0, (CACurrentMediaTime() - panesStart) * 1000)
-            let ok = JSON.variant(resp).map { ["Panes", "PanesWithActivity"].contains($0.name) } ?? false
+            let ok = JSON.variant(resp).map { PaneInfo.listVariantNames.contains($0.name) } ?? false
             DiagnosticsCollector.shared.recordRPC(
                 host: host, method: "ListPanes", durationMs: elapsedMs,
                 isError: !ok, summary: ok ? "ok" : "failed"
@@ -1625,7 +1625,7 @@ extension SessionManager {
             Core.shared.requestAsync(object: ["PaneInfo": ["pane": key.number]], host: host,
                                      timeout: Core.mainThreadTimeout) { [weak self] infoResp in
                 guard let self, self.isCurrentConnection(host, epoch: epoch),
-                      let iv = JSON.variant(infoResp), ["PaneInfo", "PaneActivity"].contains(iv.name),
+                      let iv = JSON.variant(infoResp), PaneInfo.singleVariantNames.contains(iv.name),
                       let info = PaneInfo(json: iv.payload, host: host)
                 else { return }
                 self.paneInfoUpdated(info)

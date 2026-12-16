@@ -98,7 +98,7 @@ final class AgentPromptQueue: ObservableObject {
             timeout: 4
         ) { resp in
             guard let v = JSON.variant(resp),
-                  ["PaneInfo", "PaneActivity"].contains(v.name),
+                  PaneInfo.singleVariantNames.contains(v.name),
                   let info = PaneInfo(json: v.payload, host: pane.host) else { return }
             SessionManager.shared.paneInfoUpdated(info)
         }

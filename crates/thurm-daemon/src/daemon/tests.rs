@@ -5910,6 +5910,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                     alive: false,
                     ..Default::default()
                 },
+                uid: panes::generate_pane_uid(),
                 command: None,
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -6004,6 +6005,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let pane = Arc::new(Pane {
             id: 9100,
+            uid: panes::generate_pane_uid(),
             agent_stream: Mutex::new(None),
             wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
@@ -6027,6 +6029,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 term: Terminal::new(PaneSize::default(), EngineConfig::default()),
                 pty,
                 info: PaneInfo::default(),
+                uid: panes::generate_pane_uid(),
                 shell_title: None,
                 last_broadcast_shell_title: None,
                 command: None,
@@ -6505,6 +6508,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
     };
     let pane = Arc::new(Pane {
         id: pane_id,
+        uid: panes::generate_pane_uid(),
         agent_stream: Mutex::new(None),
         wake_lock: Mutex::new(()),
         transcript_poll_queued: AtomicBool::new(false),
@@ -6528,6 +6532,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             term: Terminal::new(initial_size, EngineConfig::default()),
             pty,
             info,
+            uid: panes::generate_pane_uid(),
             shell_title: None,
             last_broadcast_shell_title: None,
             command: None,
@@ -7634,6 +7639,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                     size,
                     ..Default::default()
                 },
+                uid: panes::generate_pane_uid(),
                 command: Some(vec!["/opt/homebrew/bin/fish".into()]),
                 direct_launcher: false,
                 direct_launcher_agent: None,
@@ -18523,6 +18529,144 @@ mod ai_and_replay_tests {
         );
 
         daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_uid_preserved_across_restore_and_handoff_and_distinct_on_fresh_reuse() {
+        let dir = std::env::temp_dir().join(format!("thurm-pane-uid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        let state_dir = dir.join("state");
+
+        // 1. Create pane 1 in daemon A, verify CAP_PANE_UID returns a valid UID on ListPanes,
+        //    PaneInfo, and broadcasts.
+        let daemon_a = Daemon::new(
+            cfg.clone(),
+            dir.join("a.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client_uid, rx_uid) = daemon_a.add_client();
+        let hello = daemon_a
+            .dispatch(
+                &client_uid,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-client".into(),
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_ACTIVE_SIZE.into(),
+                        thurm_proto::CAP_PANE_UID.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        let Response::Hello { capabilities, .. } = hello else {
+            panic!("expected Hello");
+        };
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PANE_UID));
+
+        let p1 = daemon_a
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(p1, 1);
+
+        let Response::PaneIdentity(pi) = daemon_a
+            .dispatch(&client_uid, Request::PaneInfo { pane: p1 })
+            .unwrap()
+        else {
+            panic!("expected Response::PaneIdentity");
+        };
+        assert!(thurm_proto::is_valid_pane_uid(&pi.uid));
+        let original_uid = pi.uid.clone();
+
+        let Response::PanesWithIdentity(list) =
+            daemon_a.dispatch(&client_uid, Request::ListPanes).unwrap()
+        else {
+            panic!("expected Response::PanesWithIdentity");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].uid, original_uid);
+
+        // Broadcast from pane_created should arrive as Event::PaneIdentity with the same UID.
+        let mut saw_ident_event = false;
+        while let Ok(msg) = rx_uid.try_recv() {
+            if let ServerMessage::Event(Event::PaneIdentity(ev)) = msg
+                && ev.info.id == p1
+            {
+                assert_eq!(ev.uid, original_uid);
+                saw_ident_event = true;
+            }
+        }
+        assert!(saw_ident_event, "expected Event::PaneIdentity on pane creation");
+
+        // 2. Snapshot save + cold restore preserves the exact same UID for pane 1.
+        daemon_a.save_session_now().unwrap();
+        let daemon_restored = Daemon::new(
+            cfg.clone(),
+            dir.join("restored.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon_restored.restore_session();
+        let restored_pane = daemon_restored.pane(p1).expect("pane 1 should be restored");
+        assert_eq!(restored_pane.uid, original_uid);
+        assert_eq!(restored_pane.state.lock().uid, original_uid);
+        daemon_restored.close_pane(p1);
+
+        // 3. In-place upgrade handoff + adopt preserves the exact same UID for pane 1.
+        let handoff = daemon_a.handoff(-1, false, None);
+        assert_eq!(handoff.panes.len(), 1);
+        assert_eq!(handoff.panes[0].uid.as_deref(), Some(original_uid.as_str()));
+        // Keep `daemon_a` from closing inherited master fd twice by adopting into a fresh daemon
+        // on a duplicated master fd.
+        let mut handoff_dup = handoff;
+        handoff_dup.panes[0].fd = unsafe { libc::dup(handoff_dup.panes[0].fd) };
+        let daemon_adopted = Daemon::new(
+            Config::default(),
+            dir.join("adopted.sock"),
+            dir.join("state-adopted"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon_adopted.adopt(handoff_dup);
+        let adopted_pane = daemon_adopted.pane(p1).expect("pane 1 should be adopted");
+        assert_eq!(adopted_pane.uid, original_uid);
+        assert_eq!(adopted_pane.state.lock().uid, original_uid);
+        daemon_adopted.close_pane(p1);
+        daemon_a.close_pane(p1);
+
+        // 4. Fresh daemon without a saved snapshot allocates pane ID 1 again, with a DIFFERENT UID.
+        let daemon_fresh = Daemon::new(
+            Config::default(),
+            dir.join("fresh.sock"),
+            dir.join("state-fresh"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let p1_fresh = daemon_fresh
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(p1_fresh, 1);
+        let fresh_uid = daemon_fresh.pane(p1_fresh).unwrap().uid.clone();
+        assert!(thurm_proto::is_valid_pane_uid(&fresh_uid));
+        assert_ne!(
+            fresh_uid, original_uid,
+            "fresh daemon reusing pane ID 1 must mint a distinct UID"
+        );
+        daemon_fresh.close_pane(p1_fresh);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

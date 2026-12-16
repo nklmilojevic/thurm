@@ -120,32 +120,58 @@ final class ExternalRouteTests: XCTestCase {
         let localPane = PaneKey.local(42)
         let localURL = try XCTUnwrap(ExternalRoute.sessionURL(for: localPane))
         XCTAssertEqual(localURL.absoluteString, "thurm://session?pane=42")
-        XCTAssertEqual(ExternalRoute.parse(localURL, kind: kind), .session(localPane))
+        XCTAssertEqual(ExternalRoute.parse(localURL, kind: kind), .session(SessionLinkTarget(localPane)))
+
+        let uid = "0123456789abcdef0123456789abcdef"
+        let localUIDURL = try XCTUnwrap(ExternalRoute.sessionURL(for: localPane, uid: uid))
+        XCTAssertEqual(localUIDURL.absoluteString, "thurm://session?pane=42&uid=\(uid)")
+        XCTAssertEqual(
+            ExternalRoute.parse(localUIDURL, kind: kind),
+            .session(SessionLinkTarget(localPane, uid: uid))
+        )
 
         let largePane = PaneKey.local(UInt64(UInt32.max) + 9)
         let largeURL = try XCTUnwrap(ExternalRoute.sessionURL(for: largePane))
-        XCTAssertEqual(ExternalRoute.parse(largeURL, kind: kind), .session(largePane))
+        XCTAssertEqual(ExternalRoute.parse(largeURL, kind: kind), .session(SessionLinkTarget(largePane)))
 
         let maxPane = PaneKey.local(UInt64.max)
         let maxURL = try XCTUnwrap(ExternalRoute.sessionURL(for: maxPane))
-        XCTAssertEqual(ExternalRoute.parse(maxURL, kind: kind), .session(maxPane))
+        XCTAssertEqual(ExternalRoute.parse(maxURL, kind: kind), .session(SessionLinkTarget(maxPane)))
 
         let remotePane = PaneKey("devbox", 7)
         let remoteURL = try XCTUnwrap(ExternalRoute.sessionURL(for: remotePane))
         XCTAssertEqual(remoteURL.absoluteString, "thurm://session?host=devbox&pane=7")
-        XCTAssertEqual(ExternalRoute.parse(remoteURL, kind: kind), .session(remotePane))
+        XCTAssertEqual(ExternalRoute.parse(remoteURL, kind: kind), .session(SessionLinkTarget(remotePane)))
+
+        let remoteUIDURL = try XCTUnwrap(ExternalRoute.sessionURL(for: remotePane, uid: uid))
+        XCTAssertEqual(remoteUIDURL.absoluteString, "thurm://session?host=devbox&pane=7&uid=\(uid)")
+        XCTAssertEqual(
+            ExternalRoute.parse(remoteUIDURL, kind: kind),
+            .session(SessionLinkTarget(remotePane, uid: uid))
+        )
 
         let dottedRemote = PaneKey("build-01_prod.internal", 1024)
         let dottedURL = try XCTUnwrap(ExternalRoute.sessionURL(for: dottedRemote))
-        XCTAssertEqual(ExternalRoute.parse(dottedURL, kind: kind), .session(dottedRemote))
+        XCTAssertEqual(ExternalRoute.parse(dottedURL, kind: kind), .session(SessionLinkTarget(dottedRemote)))
 
-        // Explicit local host normalizes to localHost, parameter order is flexible, route is case-insensitive.
-        XCTAssertEqual(parse("thurm://session?host=local&pane=42"), .session(.local(42)))
-        XCTAssertEqual(parse("thurm://session?host=LOCAL&pane=42"), .session(.local(42)))
-        XCTAssertEqual(parse("thurm://session?pane=7&host=devbox"), .session(PaneKey("devbox", 7)))
-        XCTAssertEqual(parse("THURM://SESSION?pane=9"), .session(.local(9)))
+        // Legacy remote names like `LOCAL` and `Local` preserve exact case rather than collapsing
+        // into `localHost`; omitted host or exact `local` selects the local daemon.
+        let legacyUpper = PaneKey("LOCAL", 42)
+        let legacyUpperURL = try XCTUnwrap(ExternalRoute.sessionURL(for: legacyUpper))
+        XCTAssertEqual(legacyUpperURL.absoluteString, "thurm://session?host=LOCAL&pane=42")
+        XCTAssertEqual(ExternalRoute.parse(legacyUpperURL, kind: kind), .session(SessionLinkTarget(legacyUpper)))
+        let legacyTitle = PaneKey("Local", 42)
+        let legacyTitleURL = try XCTUnwrap(ExternalRoute.sessionURL(for: legacyTitle))
+        XCTAssertEqual(ExternalRoute.parse(legacyTitleURL, kind: kind), .session(SessionLinkTarget(legacyTitle)))
 
-        // Builder rejects sentinel pane id 0 and invalid host names.
+        XCTAssertEqual(parse("thurm://session?host=local&pane=42"), .session(SessionLinkTarget(.local(42))))
+        XCTAssertEqual(
+            parse("thurm://session?uid=\(uid)&pane=7&host=devbox"),
+            .session(SessionLinkTarget(PaneKey("devbox", 7), uid: uid))
+        )
+        XCTAssertEqual(parse("THURM://SESSION?pane=9"), .session(SessionLinkTarget(.local(9))))
+
+        // Builder rejects sentinel pane id 0, invalid host names, and invalid UIDs.
         XCTAssertNil(ExternalRoute.sessionURL(for: .local(0)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad/host", 1)))
@@ -155,6 +181,10 @@ final class ExternalRouteTests: XCTestCase {
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\nhost", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\u{200B}host", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey(String(repeating: "a", count: 254), 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: localPane, uid: ""))
+        XCTAssertNil(ExternalRoute.sessionURL(for: localPane, uid: "bad/uid"))
+        XCTAssertNil(ExternalRoute.sessionURL(for: localPane, uid: "bad uid"))
+        XCTAssertNil(ExternalRoute.sessionURL(for: localPane, uid: String(repeating: "a", count: 65)))
     }
 
     func testSessionRouteRefusesMalformedAndHostileURLs() {
@@ -183,6 +213,13 @@ final class ExternalRouteTests: XCTestCase {
             "thurm://session?pane=1&extra=1",
             "thurm://session?pane=1&pane=2",
             "thurm://session?host=a&host=b&pane=1",
+            "thurm://session?pane=1&uid=a&uid=b",
+            "thurm://session?pane=1&uid=",
+            "thurm://session?pane=1&uid",
+            "thurm://session?pane=1&uid=bad%20uid",
+            "thurm://session?pane=1&uid=bad%2Fuid",
+            "thurm://session?pane=1&uid=bad%0Auid",
+            "thurm://session?pane=1&uid=\(String(repeating: "a", count: 65))",
             "thurm://session?pane=1&",
             // Invalid host names
             "thurm://session?host=&pane=1",
@@ -218,44 +255,59 @@ final class ExternalRouteTests: XCTestCase {
     func testSessionPlacementAndResolution() {
         let localPane = PaneKey.local(5)
         let remotePane = PaneKey("devbox", 12)
+        let localTarget = SessionLinkTarget(localPane)
+        let remoteTarget = SessionLinkTarget(remotePane)
+        let pinnedTarget = SessionLinkTarget(localPane, uid: "abc123")
 
         XCTAssertEqual(
-            ExternalRoute.placement(for: .session(localPane), focusedIsRemote: true, hasWindow: false),
-            .session(localPane)
+            ExternalRoute.placement(for: .session(localTarget), focusedIsRemote: true, hasWindow: false),
+            .session(localTarget)
         )
         XCTAssertEqual(
-            ExternalRoute.placement(for: .session(remotePane), focusedIsRemote: false, hasWindow: true),
-            .session(remotePane)
+            ExternalRoute.placement(for: .session(remoteTarget), focusedIsRemote: false, hasWindow: true),
+            .session(remoteTarget)
         )
 
         XCTAssertEqual(
-            ExternalRoute.resolveSession(localPane, hasPane: true, isHostConfigured: true, isHostConnected: true),
+            ExternalRoute.resolveSession(localTarget, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: true),
             .focus(localPane)
         )
         XCTAssertEqual(
-            ExternalRoute.resolveSession(remotePane, hasPane: true, isHostConfigured: true, isHostConnected: false),
+            ExternalRoute.resolveSession(pinnedTarget, hasPane: true, liveUID: "abc123", isHostConfigured: true, isHostConnected: true),
+            .focus(localPane)
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedTarget, hasPane: true, liveUID: "different-uid", isHostConfigured: true, isHostConnected: true),
+            .notFound(message: "Session not found")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(pinnedTarget, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: true),
+            .notFound(message: "Session not found")
+        )
+        XCTAssertEqual(
+            ExternalRoute.resolveSession(remoteTarget, hasPane: true, liveUID: nil, isHostConfigured: true, isHostConnected: false),
             .focus(remotePane)
         )
         XCTAssertEqual(
-            ExternalRoute.resolveSession(localPane, hasPane: false, isHostConfigured: true, isHostConnected: true),
+            ExternalRoute.resolveSession(localTarget, hasPane: false, liveUID: nil, isHostConfigured: true, isHostConnected: true),
             .notFound(message: "Session not found")
         )
         XCTAssertEqual(
-            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: false, isHostConnected: false),
+            ExternalRoute.resolveSession(remoteTarget, hasPane: false, liveUID: nil, isHostConfigured: false, isHostConnected: false),
             .notFound(message: "Host \"devbox\" is not configured")
         )
         XCTAssertEqual(
-            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: true, isHostConnected: false),
+            ExternalRoute.resolveSession(remoteTarget, hasPane: false, liveUID: nil, isHostConfigured: true, isHostConnected: false),
             .notFound(message: "Host \"devbox\" is not connected")
         )
         XCTAssertEqual(
-            ExternalRoute.resolveSession(remotePane, hasPane: false, isHostConfigured: true, isHostConnected: true),
+            ExternalRoute.resolveSession(remoteTarget, hasPane: false, liveUID: nil, isHostConfigured: true, isHostConnected: true),
             .notFound(message: "Session not found")
         )
 
-        let longHost = PaneKey(String(repeating: "x", count: 80), 3)
+        let longHost = SessionLinkTarget(PaneKey(String(repeating: "x", count: 80), 3))
         if case .notFound(let msg) = ExternalRoute.resolveSession(
-            longHost, hasPane: false, isHostConfigured: false, isHostConnected: false
+            longHost, hasPane: false, liveUID: nil, isHostConfigured: false, isHostConnected: false
         ) {
             XCTAssertTrue(msg.contains("…"))
             XCTAssertLessThan(msg.count, 90)

@@ -449,13 +449,7 @@ impl Daemon {
                         if info_changed || programs_changed || tick.is_multiple_of(4) {
                             events.push(Outgoing::pane_info(&mut st));
                         } else if st.shell_title != st.last_broadcast_shell_title {
-                            st.last_broadcast_shell_title = st.shell_title.clone();
-                            events.push(Outgoing::from(Event::PaneTitles(
-                                thurm_proto::PaneTitles::from_info(
-                                    st.info.clone(),
-                                    st.shell_title.clone(),
-                                ),
-                            )));
+                            events.push(Outgoing::pane_titles(&mut st));
                         }
                     }
                     // Under the pane's lock, as everywhere: a state taken before a hook's must

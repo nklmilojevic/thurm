@@ -8,7 +8,7 @@ extension SessionManager {
         let dict = payload as? [String: Any]
         let key = jsonUInt64(dict?["pane"]).map { PaneKey(host, $0) }
         switch name {
-        case "PaneInfo", "PaneActivity":
+        case "PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity":
             if let info = PaneInfo(json: payload, host: host) { paneInfoUpdated(info) }
         case "PaneExited":
             if let id = key {

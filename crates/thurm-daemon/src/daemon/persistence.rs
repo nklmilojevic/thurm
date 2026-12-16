@@ -284,6 +284,7 @@ impl Daemon {
             };
             panes.push(PaneSnapshot {
                 id: pane.id,
+                uid: Some(st.uid.clone()),
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
@@ -712,6 +713,7 @@ impl Daemon {
             let state = st.term.serialize_state();
             panes.push(upgrade::PaneHandoff {
                 id: pane.id,
+                uid: Some(st.uid.clone()),
                 fd: st.pty.master_fd(),
                 pid: st.pty.pid(),
                 size: st.info.size.into(),
@@ -784,6 +786,7 @@ impl Daemon {
     pub fn adopt(self: &Arc<Self>, h: upgrade::Handoff) {
         self.loading.store(true, Ordering::Relaxed);
         let mut adopted = 0;
+        let mut seen_uids: HashSet<String> = HashSet::new();
         for p in h.panes {
             let mut size = sanitize_size(p.size.into());
             let pty = match Pty::adopt(p.fd, p.pid, p.exited, p.slave_rdev) {
@@ -834,11 +837,20 @@ impl Daemon {
             if let Some(rs) = p.resume_state {
                 resume.restore_handoff(rs);
             }
+            let uid = p
+                .uid
+                .filter(|u| thurm_proto::is_valid_pane_uid(u) && seen_uids.insert(u.clone()))
+                .unwrap_or_else(|| {
+                    let fresh = panes::generate_pane_uid();
+                    seen_uids.insert(fresh.clone());
+                    fresh
+                });
             let installed = self.install_pane(
                 InstallPane {
                     term,
                     pty,
                     info,
+                    uid,
                     command: if p.direct_launcher {
                         p.launcher_command
                     } else {
@@ -1322,6 +1334,7 @@ impl Daemon {
         let mut restored = 0;
         let now_secs = persist::now_secs();
         let mut referenced_seals = HashSet::new();
+        let mut seen_uids: HashSet<String> = HashSet::new();
         for (((p, plan), tried_before), restored_info) in snap
             .panes
             .iter()
@@ -1329,6 +1342,11 @@ impl Daemon {
             .zip(tried_before)
             .zip(restored_records)
         {
+            let restored_uid = p
+                .uid
+                .as_ref()
+                .filter(|u| thurm_proto::is_valid_pane_uid(u) && seen_uids.insert((*u).clone()))
+                .cloned();
             let mut created_pane: Option<(PaneId, bool)> = None;
             if let Some(plan) = plan {
                 let exe = thurmd_exe.as_ref().expect("checked above");
@@ -1371,7 +1389,12 @@ impl Daemon {
                     } else {
                         RestoreLaunch::Normal
                     };
-                    match self.create_pane_with_resume(req, Some(p.id), launch) {
+                    match self.create_pane_with_resume_and_uid(
+                        req,
+                        Some(p.id),
+                        restored_uid.clone(),
+                        launch,
+                    ) {
                         Ok(id) => {
                             restored += 1;
                             log::info!(
@@ -1428,7 +1451,12 @@ impl Daemon {
                     size: p.size.into(),
                     ..Default::default()
                 };
-                match self.create_pane(req, Some(p.id)) {
+                match self.create_pane_with_resume_and_uid(
+                    req,
+                    Some(p.id),
+                    restored_uid.clone(),
+                    RestoreLaunch::Normal,
+                ) {
                     Ok(id) => {
                         restored += 1;
                         created_pane = Some((id, false));
@@ -1452,7 +1480,12 @@ impl Daemon {
                     size: p.size.into(),
                     ..Default::default()
                 };
-                match self.create_pane(req, Some(p.id)) {
+                match self.create_pane_with_resume_and_uid(
+                    req,
+                    Some(p.id),
+                    restored_uid.clone(),
+                    RestoreLaunch::Normal,
+                ) {
                     Ok(id) => {
                         restored += 1;
                         if let Some(argv) = reported_resume {

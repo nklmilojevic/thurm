@@ -370,7 +370,7 @@ extension TabSidebarViewController {
     }
 
     private func clickedRow() -> SidebarTab? {
-        let row = outline.clickedRow
+        let row = clickedRowOverrideForTesting ?? outline.clickedRow
         guard row >= 0, let box = outline.item(atRow: row) as? TabBox else { return nil }
         return box.tab
     }
@@ -446,16 +446,16 @@ extension TabSidebarViewController {
             return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
         }
         if let tab = clickedTabItem() {
-            let pane = tab.focusedPane
-            return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
+            return tab.sessionLinkPane
         }
         if let hidden = row.hidden,
            let ws = SessionManager.shared.workspace(hidden.workspace),
            ws.hiddenTabs.indices.contains(hidden.index) {
             let layout = ws.hiddenTabs[hidden.index]
-            guard !layout.panes.isEmpty else { return nil }
             let pane = layout.focusedKey
-            return ExternalRoute.sessionURL(for: pane) != nil ? pane : nil
+            guard layout.panes.contains(pane),
+                  ExternalRoute.sessionURL(for: pane) != nil else { return nil }
+            return pane
         }
         return nil
     }
@@ -465,9 +465,17 @@ extension TabSidebarViewController {
         SessionManager.shared.floatTab(src, into: dst)
     }
 
-    @objc private func copySessionLinkClicked(_ sender: Any?) {
+    @objc func copySessionLinkClicked(_ sender: Any?) {
         guard let pane = clickedSessionPane() else { return }
-        SessionManager.shared.copySessionLink(for: pane, toastIn: controller?.content.focusedView)
+        if let writer = sessionLinkPasteboardWriterForTesting {
+            SessionManager.shared.copySessionLink(
+                for: pane,
+                toastIn: controller?.content.focusedView,
+                pasteboardWriter: writer
+            )
+        } else {
+            SessionManager.shared.copySessionLink(for: pane, toastIn: controller?.content.focusedView)
+        }
     }
 
     func cardDrop(at windowPoint: NSPoint, for pane: PaneKey) -> (gap: TabGap, line: CGRect)? {

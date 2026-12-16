@@ -404,7 +404,7 @@ extension SessionManager {
                   Core.shared.isConnected(host),
                   Core.shared.connectionEpoch(for: host) == epoch,
                   let v = JSON.variant(resp),
-                  ["Panes", "PanesWithActivity"].contains(v.name),
+                  PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else { return }
             let infos = list.compactMap { PaneInfo(json: $0, host: host) }

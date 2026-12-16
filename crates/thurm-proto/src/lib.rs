@@ -481,6 +481,24 @@ pub const CAP_AGENT_ACTIVITY: &str = "agent-activity";
 /// preserving `shell_title` alongside generated agent topics.
 pub const CAP_PANE_TITLES: &str = "pane-titles";
 
+/// The client accepts `PaneIdentity` events and responses in place of `PaneInfo` /
+/// `PaneActivity` / `PaneTitles`, carrying a non-reused per-pane `uid` alongside
+/// `updated_at_ms` and `shell_title`.
+pub const CAP_PANE_UID: &str = "pane-uid";
+
+/// Maximum UTF-8 byte length of a per-pane session identity (`PaneIdentity::uid`).
+pub const MAX_PANE_UID_BYTES: usize = 64;
+
+/// Validates a non-reused per-pane session identifier (`[0-9A-Za-z_-]`, 1..=64 bytes).
+pub fn is_valid_pane_uid(uid: &str) -> bool {
+    let bytes = uid.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_PANE_UID_BYTES
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The daemon answers [`Request::GetPendingPrompt`] with [`Response::PendingPrompt`], and sends
 /// [`Event::NotifyPrompt`] (carrying the optional verbatim permission request) in place of
 /// [`Event::Notify`] to clients that advertise this capability. Older clients receive
@@ -2120,6 +2138,12 @@ pub enum Response {
     /// Safe, server-resolved agent launch options for the caller
     /// ([`Request::ListAgentLaunchOptions`]).
     AgentLaunchOptions(Vec<AgentLaunchOption>),
+    /// Pane snapshot with non-reused per-pane identity, activity timestamp, and preserved shell
+    /// title ([`CAP_PANE_UID`]).
+    PaneIdentity(PaneIdentity),
+    /// Pane list with non-reused per-pane identity, activity timestamps, and preserved shell
+    /// titles ([`CAP_PANE_UID`]).
+    PanesWithIdentity(Vec<PaneIdentity>),
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -2561,6 +2585,35 @@ pub enum Event {
         complete: bool,
         initial: bool,
     },
+    /// Pane snapshot with non-reused per-pane identity, activity timestamp, and preserved shell
+    /// title ([`CAP_PANE_UID`]).
+    PaneIdentity(PaneIdentity),
+}
+
+/// An extended pane snapshot carrying a non-reused per-pane session identity (`uid`) alongside
+/// `PaneInfo`, activity timestamp, and preserved `shell_title`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PaneIdentity {
+    pub info: PaneInfo,
+    pub updated_at_ms: Option<u64>,
+    /// Raw terminal/shell title (OSC 0/2) when non-empty, preserved even when
+    /// `info.title` carries an agent's generated or renamed `topic`.
+    pub shell_title: Option<String>,
+    /// Non-reused per-pane identifier preserved across snapshot restore, undo-close, and
+    /// in-place daemon upgrade handoff, but newly generated for every fresh pane.
+    pub uid: String,
+}
+
+impl PaneIdentity {
+    pub fn from_info(info: PaneInfo, shell_title: Option<String>, uid: String) -> Self {
+        let updated_at_ms = info.agent.as_ref().and_then(|a| a.updated_at_ms);
+        Self {
+            info,
+            updated_at_ms,
+            shell_title,
+            uid,
+        }
+    }
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -6484,5 +6537,62 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn pane_identity_wire_compat_and_uid_validation() {
+        assert_eq!(CAP_PANE_UID, "pane-uid");
+        assert!(
+            !CAPABILITIES.contains(&CAP_PANE_UID),
+            "CAP_PANE_UID is opt-in and must stay outside shared CAPABILITIES"
+        );
+        let info = PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        };
+        let ident = PaneIdentity::from_info(
+            info,
+            Some("zsh ~/code".into()),
+            "0123456789abcdef0123456789abcdef".into(),
+        );
+        let resp = Response::PaneIdentity(ident.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        let Response::PaneIdentity(decoded) = postcard::from_bytes(&resp_bytes).unwrap() else {
+            panic!("expected Response::PaneIdentity");
+        };
+        assert_eq!(decoded.info.id, 7);
+        assert_eq!(decoded.shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(decoded.uid, "0123456789abcdef0123456789abcdef");
+
+        let list_resp = Response::PanesWithIdentity(vec![ident.clone()]);
+        let list_bytes = postcard::to_allocvec(&list_resp).unwrap();
+        let Response::PanesWithIdentity(list_decoded) = postcard::from_bytes(&list_bytes).unwrap()
+        else {
+            panic!("expected Response::PanesWithIdentity");
+        };
+        assert_eq!(list_decoded.len(), 1);
+        assert_eq!(list_decoded[0].uid, "0123456789abcdef0123456789abcdef");
+
+        let ev = Event::PaneIdentity(ident.clone());
+        let ev_bytes = postcard::to_allocvec(&ev).unwrap();
+        let Event::PaneIdentity(ev_decoded) = postcard::from_bytes(&ev_bytes).unwrap() else {
+            panic!("expected Event::PaneIdentity");
+        };
+        assert_eq!(ev_decoded.uid, "0123456789abcdef0123456789abcdef");
+
+        let json_val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            json_val["PaneIdentity"]["uid"].as_str(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        assert!(is_valid_pane_uid("0123456789abcdef0123456789abcdef"));
+        assert!(is_valid_pane_uid("pane_1-abc"));
+        assert!(!is_valid_pane_uid(""));
+        assert!(!is_valid_pane_uid("bad/uid"));
+        assert!(!is_valid_pane_uid("bad uid"));
+        assert!(!is_valid_pane_uid(&"a".repeat(MAX_PANE_UID_BYTES + 1)));
     }
 }

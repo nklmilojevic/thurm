@@ -34,7 +34,7 @@ struct ManagedSupervisor {
 
 /// Capabilities sent in `Hello` when connecting to an in-process `thurm-direct` host on desktop:
 /// intentionally empty (desktop has no mobile pager/relay capabilities and no plugin-UI/forwards).
-const DIRECT_DESKTOP_CAPABILITIES: &[&str] = &[];
+const DIRECT_DESKTOP_CAPABILITIES: &[&str] = &[thurm_proto::CAP_PANE_UID];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectHostPhase {

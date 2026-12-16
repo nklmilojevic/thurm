@@ -149,6 +149,7 @@ final class TabItem {
     }
 
     var focusedPane: PaneKey { content.focusedPane }
+    var sessionLinkPane: PaneKey? { content.sessionLinkPane }
     var host: HostId { content.host }
     var workspaceID: UInt64 { windowController?.workspaceID ?? 0 }
     var isQuick: Bool { windowController?.isQuick ?? false }
@@ -1604,7 +1605,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func copySessionLink(_ sender: Any?) {
-        SessionManager.shared.copySessionLink(for: focusedPane, toastIn: content.focusedView)
+        guard let pane = sessionLinkPane else { return }
+        SessionManager.shared.copySessionLink(for: pane, toastIn: content.focusedView)
+    }
+
+    var sessionLinkPane: PaneKey? {
+        isClosed ? nil : selectedTab.sessionLinkPane
     }
 
     @objc func toggleZoom(_ sender: Any?) {
@@ -1938,7 +1944,7 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(moveFloatingPaneToNewTab(_:)):
             return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
         case #selector(copySessionLink(_:)):
-            return !isClosed && ExternalRoute.sessionURL(for: focusedPane) != nil
+            return sessionLinkPane != nil
         case #selector(toggleZoom(_:)):
             if let card = content.floating.first(where: { $0.surfaceKey == content.focusedSurface }) {
                 menuItem.title = card.zoomed ? "Unzoom Split" : "Zoom Split"
