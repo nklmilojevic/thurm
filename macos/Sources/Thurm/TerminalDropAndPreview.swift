@@ -453,22 +453,8 @@ extension TerminalView {
         !PasteboardCache.shared.fileURLs(pb).isEmpty
     }
 
-    private static func hasPartialPublishDetail(_ message: String) -> Bool {
-        let marker = " already published in working directory"
-        guard message.hasSuffix(")") else { return false }
-        let body = message.dropLast()
-        guard let markerRange = body.range(of: marker, options: .backwards) else { return false }
-        let after = body[markerRange.upperBound...]
-        guard after.isEmpty || after.hasPrefix(": ") else { return false }
-        let before = body[..<markerRange.lowerBound]
-        guard let openRange = before.range(of: " (", options: .backwards) else { return false }
-        let count = before[openRange.upperBound...]
-        return !count.isEmpty && count.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
-    }
-
     static func uploadErrorMessage(_ outcome: TransferOutcome, host: HostId) -> String? {
-        if let e = outcome.error, !e.isEmpty,
-           outcome.partialPublish || Self.hasPartialPublishDetail(e) {
+        if let e = outcome.error, !e.isEmpty, outcome.partialPublish {
             return "Could not upload to \(host): \(e)"
         }
         if let kind = outcome.errorKind {

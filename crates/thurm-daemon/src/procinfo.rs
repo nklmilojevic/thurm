@@ -632,6 +632,8 @@ mod tests {
             assert!(is_linux_tty_device(mkdev(5, 0), Some(b"/dev/tty")));
             assert!(is_linux_tty_device(mkdev(5, 1), Some(b"/dev/console")));
             assert!(is_linux_tty_device(mkdev(4, 0), Some(b"/dev/tty0")));
+            assert!(is_linux_tty_device(mkdev(229, 0), Some(b"/dev/hvc0")));
+            assert!(is_linux_tty_device(mkdev(229, 0), None));
             assert!(is_linux_tty_device(mkdev(188, 0), Some(b"/dev/ttyUSB0")));
             assert!(!is_linux_tty_device(mkdev(1, 3), Some(b"/dev/null")));
             assert!(!is_linux_tty_device(mkdev(1, 5), Some(b"/dev/zero")));
@@ -5029,8 +5031,9 @@ fn is_linux_tty_device(rdev: u64, link_target: Option<&[u8]>) -> bool {
     #[allow(clippy::unnecessary_cast)]
     let dev = rdev as libc::dev_t;
     match libc::major(dev) {
-        // Legacy BSD PTY slaves (3), virtual/serial TTYs (4), Unix98 PTY slaves (136..=143).
-        3 | 4 | 136..=143 => true,
+        // Legacy BSD PTY slaves (3), virtual/serial TTYs (4), Unix98 PTY slaves (136..=143),
+        // and Linux hypervisor console TTYs (`hvc*`, major 229).
+        3 | 4 | 136..=143 | 229 => true,
         // `/dev/tty` (5, 0) and `/dev/console` (5, 1); explicitly excludes `/dev/ptmx` (5, 2).
         5 => matches!(libc::minor(dev), 0 | 1),
         // USB/ACM/ARM/Xen/virtio serial TTY drivers whose procfs link names a terminal device.

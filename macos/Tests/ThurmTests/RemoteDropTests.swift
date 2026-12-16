@@ -716,12 +716,21 @@ final class RemoteDropTests: XCTestCase {
         fake.finish[expectedMessages.count](decodedPartial)
         XCTAssertEqual(view.shownMessage, "Could not upload to devbox: \(partialDetail)")
 
-        // Even without the JSON flag (e.g. direct TransferOutcome construction), the detail suffix
-        // is still preserved instead of replaced by the generic terminal-closed message.
-        let directPartial = TransferOutcome(error: partialDetail, errorKind: .terminalClosed)
+        // A mid-commit terminal-closed error whose published filename contains the marker phrase
+        // preserves the daemon's published-names detail via the FFI partial_publish flag.
+        let markerFilenameDetail =
+            "This terminal has closed. (1 already published in working directory: notes already published in working directory.txt)"
+        let decodedMarkerFilename = TransferOutcome(json: [
+            "finished": true,
+            "error": markerFilenameDetail,
+            "error_kind": "terminal_closed",
+            "partial_publish": true,
+        ])
+        XCTAssertEqual(decodedMarkerFilename.errorKind, .terminalClosed)
+        XCTAssertTrue(decodedMarkerFilename.partialPublish)
         XCTAssertEqual(
-            TerminalView.uploadErrorMessage(directPartial, host: HostId("devbox")),
-            "Could not upload to devbox: \(partialDetail)"
+            TerminalView.uploadErrorMessage(decodedMarkerFilename, host: HostId("devbox")),
+            "Could not upload to devbox: \(markerFilenameDetail)"
         )
     }
 

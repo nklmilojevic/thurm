@@ -252,19 +252,21 @@ fn is_partial_publish_message(msg: &str) -> bool {
     let Some(rest) = msg.strip_suffix(')') else {
         return false;
     };
-    let Some(marker) = rest.rfind(MARKER) else {
-        return false;
-    };
-    let after = &rest[marker + MARKER.len()..];
-    if !after.is_empty() && !after.starts_with(": ") {
-        return false;
-    }
-    let before = &rest[..marker];
-    let Some(open) = before.rfind(" (") else {
-        return false;
-    };
-    let count = &before[open + 2..];
-    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+    // Scan every occurrence of the marker so a published filename containing the marker phrase
+    // inside the display list cannot shadow the daemon's count-prefixed header:
+    // `"<error> (<n> already published in working directory[: <names>])"`.
+    rest.match_indices(MARKER).any(|(marker, _)| {
+        let after = &rest[marker + MARKER.len()..];
+        if !after.is_empty() && !after.starts_with(": ") {
+            return false;
+        }
+        let before = &rest[..marker];
+        let Some(open) = before.rfind(" (") else {
+            return false;
+        };
+        let count = &before[open + 2..];
+        !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 impl std::fmt::Display for TransferError {
@@ -3881,6 +3883,14 @@ mod tests {
         assert!(
             TransferError::Remote(
                 "This terminal has closed. (256 already published in working directory)".into()
+            )
+            .has_partial_publish_detail()
+        );
+        // A published filename that itself contains the marker phrase must not shadow the
+        // count-prefixed partial-publication header.
+        assert!(
+            TransferError::Remote(
+                "This terminal has closed. (1 already published in working directory: notes already published in working directory.txt)".into()
             )
             .has_partial_publish_detail()
         );
