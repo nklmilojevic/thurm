@@ -164,6 +164,13 @@ final class ExternalRouteTests: XCTestCase {
         let legacyTitleURL = try XCTUnwrap(ExternalRoute.sessionURL(for: legacyTitle))
         XCTAssertEqual(ExternalRoute.parse(legacyTitleURL, kind: kind), .session(SessionLinkTarget(legacyTitle)))
 
+        // Configured host aliases with interior ASCII spaces (e.g. from iOS direct hosts) round-trip
+        // through percent-encoded query values while leading/trailing/non-ASCII whitespace stays rejected.
+        let spacedHost = PaneKey("Work Mac", 42)
+        let spacedURL = try XCTUnwrap(ExternalRoute.sessionURL(for: spacedHost, uid: uid))
+        XCTAssertEqual(spacedURL.absoluteString, "thurm://session?host=Work%20Mac&pane=42&uid=\(uid)")
+        XCTAssertEqual(ExternalRoute.parse(spacedURL, kind: kind), .session(SessionLinkTarget(spacedHost, uid: uid)))
+
         XCTAssertEqual(parse("thurm://session?host=local&pane=42"), .session(SessionLinkTarget(.local(42))))
         XCTAssertEqual(
             parse("thurm://session?uid=\(uid)&pane=7&host=devbox"),
@@ -177,7 +184,9 @@ final class ExternalRouteTests: XCTestCase {
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad/host", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\\host", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad:host", 1)))
-        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad host", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey(" badhost", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("badhost ", 1)))
+        XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\u{00A0}host", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\nhost", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey("bad\u{200B}host", 1)))
         XCTAssertNil(ExternalRoute.sessionURL(for: PaneKey(String(repeating: "a", count: 254), 1)))
@@ -228,7 +237,9 @@ final class ExternalRouteTests: XCTestCase {
             "thurm://session?host=dev%2Fbox&pane=1",
             "thurm://session?host=dev%5Cbox&pane=1",
             "thurm://session?host=dev:box&pane=1",
-            "thurm://session?host=dev%20box&pane=1",
+            "thurm://session?host=%20devbox&pane=1",
+            "thurm://session?host=devbox%20&pane=1",
+            "thurm://session?host=dev%C2%A0box&pane=1",
             "thurm://session?host=dev%09box&pane=1",
             "thurm://session?host=dev%0Abox&pane=1",
             "thurm://session?host=dev%0Dbox&pane=1",

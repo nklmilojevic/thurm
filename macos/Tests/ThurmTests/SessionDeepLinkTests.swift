@@ -2084,4 +2084,71 @@ final class SessionDeepLinkTests: XCTestCase {
         XCTAssertEqual(notices, ["Host \"disabled-direct\" is not connected"])
         XCTAssertNil(manager.pendingRemoteSessionLinks["disabled-direct"])
     }
+
+    func testIncomingSpacedAliasSessionLinkResolvesConfiguredCanonicalRemoteWithoutGuessing() throws {
+        let uid = "abcdef0123456789abcdef0123456789"
+        let canonicalKey = PaneKey("Work-Mac", 7)
+        let localKey = PaneKey.local(1)
+
+        let cfg = AppConfig()
+        cfg.apply([
+            "config": [
+                "remote": [
+                    ["name": "Work-Mac", "host": "work.internal", "aliases": ["Work Mac"]],
+                    ["name": "Dev-Box", "host": "dev.internal"],
+                ],
+            ],
+        ])
+        XCTAssertEqual(cfg.remoteSessionLinkAliases["Work Mac"], "Work-Mac")
+        manager.config = cfg
+
+        let ws = Workspace(id: 1, name: "Main", host: localHost)
+        manager.panes[localKey] = makePaneInfo(localKey, uid: "11111111111111111111111111111111", title: "local")
+        manager.panes[canonicalKey] = makePaneInfo(canonicalKey, uid: uid, title: "work-shell")
+        let localTab = TabItem(root: .leaf(localKey), focused: localKey, zoomed: nil)
+        let remoteTab = TabItem(root: .leaf(canonicalKey), focused: canonicalKey, zoomed: nil)
+        let controller = makeSingleWindow(workspace: ws, tabs: [localTab, remoteTab], selectedIndex: 0)
+
+        manager.isHostConnectedForTesting = { $0 == "Work-Mac" || $0 == "Dev-Box" || $0 == localHost }
+        manager.sessionLinkTransport = SessionLinkTransport(
+            isConnected: { $0 == "Work-Mac" || $0 == "Dev-Box" || $0 == localHost },
+            isConnecting: { _ in false },
+            supportsPaneUID: { _ in true },
+            connectionEpoch: { _ in 1 },
+            remoteStatus: { _ in nil },
+            fetchPaneInfoAsync: { _, completion in completion(nil) }
+        )
+
+        // Incoming percent-encoded alias from iOS ("Work Mac") resolves through explicit alias
+        // mapping to canonical "Work-Mac" and focuses the UID-matching pane.
+        let url = try XCTUnwrap(URL(string: "thurm://session?host=Work%20Mac&pane=7&uid=\(uid)"))
+        guard case .session(let target)? = ExternalRoute.parse(url) else {
+            return XCTFail("Expected ExternalRoute.parse to accept percent-encoded spaced alias")
+        }
+        XCTAssertEqual(target.pane.host, "Work Mac")
+
+        var resolved: [ExternalRoute.SessionLinkResolution] = []
+        let outcome = manager.openSessionLinkWhenReady(
+            target,
+            toastHandler: { _, _ in },
+            alertPresenter: { _ in },
+            onResolved: { resolved.append($0) }
+        )
+        XCTAssertEqual(outcome, .focus(canonicalKey))
+        XCTAssertEqual(resolved, [.focus(canonicalKey)])
+        XCTAssertTrue(controller.selectedTab === remoteTab)
+        XCTAssertEqual(controller.selectedTab.focusedPane, canonicalKey)
+
+        // Unmapped spaced alias ("Dev Box") must NOT guess "Dev-Box" by replacing spaces.
+        let unmappedURL = try XCTUnwrap(URL(string: "thurm://session?host=Dev%20Box&pane=7&uid=\(uid)"))
+        guard case .session(let unmappedTarget)? = ExternalRoute.parse(unmappedURL) else {
+            return XCTFail("Expected ExternalRoute.parse to decode Dev%20Box")
+        }
+        let unmappedOutcome = manager.openSessionLinkWhenReady(
+            unmappedTarget,
+            toastHandler: { _, _ in },
+            alertPresenter: { _ in }
+        )
+        XCTAssertEqual(unmappedOutcome, .notFound(message: "Host \"Dev Box\" is not configured"))
+    }
 }

@@ -348,6 +348,7 @@ impl Config {
         validate_wireguard_listen(&self.wireguard_listen)?;
         validate_iroh_listen(&self.iroh_listen)?;
         let mut seen = std::collections::HashSet::new();
+        let mut seen_aliases = std::collections::HashSet::new();
         for r in &self.remote {
             r.validate()?;
             if !seen.insert(r.name.as_str()) {
@@ -360,6 +361,23 @@ impl Config {
                     "remote {:?} references unknown wireguard profile {:?}",
                     r.name, wg_name
                 ));
+            }
+        }
+        for r in &self.remote {
+            for alias in &r.aliases {
+                let nfc = crate::remote::normalize_session_link_alias_key(alias);
+                if seen.contains(nfc.as_str()) {
+                    return Err(format!(
+                        "remote {:?}: alias {:?} conflicts with a configured remote name",
+                        r.name, alias
+                    ));
+                }
+                if !seen_aliases.insert(nfc) {
+                    return Err(format!(
+                        "remote {:?}: alias {:?} is already claimed by another remote",
+                        r.name, alias
+                    ));
+                }
             }
         }
         Ok(())

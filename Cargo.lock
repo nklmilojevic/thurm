@@ -4530,6 +4530,7 @@ name = "thurm-config"
 version = "0.40.0"
 dependencies = [
  "dirs",
+ "icu_normalizer",
  "libc",
  "regex",
  "serde",
