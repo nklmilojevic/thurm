@@ -270,30 +270,32 @@ impl AgentTracker {
         })
     }
 
-    /// Records the terminal generation and whether any permission menu already existed anywhere in
-    /// the screen tail when synchronous permission prompt `prompt` opened. If a stale menu was
-    /// already present (even above extra footer lines), screen heuristics are disabled for this
-    /// prompt and readiness waits for Claude Code's authoritative `Notification(permission_prompt)`.
-    pub fn set_permission_open_baseline(&mut self, prompt: u64, term_gen: u64, screen_tail: &str) {
+    /// Records the terminal generation and whether any permission menu already existed anywhere on
+    /// the visible screen when synchronous permission prompt `prompt` opened.
+    pub fn set_permission_open_baseline(&mut self, prompt: u64, term_gen: u64, screen: &str) {
         if let Some(h) = &mut self.hook
             && h.permission == Some(prompt)
             && h.permission_from_request
         {
             h.permission_opened_term_gen = Some(term_gen);
-            h.permission_opened_had_dialog = screen_has_any_permission_menu(screen_tail);
+            h.permission_opened_had_dialog = screen_has_any_permission_menu(screen);
         }
     }
 
     /// Confirms that a pending synchronous `PermissionRequest` prompt has mounted its interactive
-    /// dialog on `screen_tail`, requiring both fresh post-hook terminal output and that no stale
-    /// permission menu existed anywhere in the tail when the hook opened.
-    pub fn confirm_permission_dialog_from_screen(&mut self, term_gen: u64, screen_tail: &str) -> bool {
+    /// dialog on the full visible `screen`:
+    /// - If a stale permission menu already existed anywhere on the visible screen at hook entry,
+    ///   it must be completely erased from the full visible screen first (extra footer lines
+    ///   pushing it up cannot masquerade as erasure), recording that cleared generation and
+    ///   returning `false` on that frame.
+    /// - Only on a subsequent terminal generation (`term_gen > opened`) with a trailing approval
+    ///   dialog does screen readiness confirm.
+    pub fn confirm_permission_dialog_from_screen(&mut self, term_gen: u64, screen: &str) -> bool {
         let Some(h) = &mut self.hook else {
             return false;
         };
         if !h.permission_from_request
             || h.permission_dialog_confirmed
-            || h.permission_opened_had_dialog
             || h.status != AgentStatus::NeedsInput
             || h.permission.is_none()
         {
@@ -304,7 +306,16 @@ impl AgentTracker {
         {
             return false;
         }
-        if !screen_shows_permission_dialog(screen_tail) {
+        if h.permission_opened_had_dialog {
+            if !screen_has_any_permission_menu(screen) {
+                // Full visible screen is now menu-free: record this cleared generation and wait
+                // for a subsequent generation that renders the new trailing dialog.
+                h.permission_opened_had_dialog = false;
+                h.permission_opened_term_gen = Some(term_gen);
+            }
+            return false;
+        }
+        if !screen_shows_permission_dialog(screen) {
             return false;
         }
         h.permission_dialog_confirmed = true;
@@ -459,7 +470,7 @@ impl AgentTracker {
         term_gen: u64,
         screen: &str,
     ) -> Result<&'static [u8], &'static str> {
-        let _ = self.confirm_permission_dialog_from_screen(term_gen, &tail(screen, 20));
+        let _ = self.confirm_permission_dialog_from_screen(term_gen, screen);
         self.ensure_pty_answer_ready(prompt)?;
         let keys: &'static [u8] = if allow { b"\r" } else { b"\x1b" };
         self.prompt.interrupted();
@@ -3169,18 +3180,18 @@ mod tests {
             true,
         ));
         let p1 = t.hook_permission_id().expect("initial PermissionRequest id");
-        t.set_permission_open_baseline(p1, 10, &tail(stale_dialog, 20));
+        t.set_permission_open_baseline(p1, 10, stale_dialog);
         t.refresh();
 
         // Stale dialog already on screen at open time — even if footer lines temporarily push it
-        // past the 4-line trailing window and then disappear — must NEVER confirm via screen
-        // heuristics; it waits for Claude Code's authoritative Notification(permission_prompt).
+        // past the 4-line trailing window and then disappear — must NOT be treated as erased or
+        // falsely confirm readiness.
         let stale_occluded_by_footers = format!(
             "{stale_dialog}footer 1\nfooter 2\nfooter 3\nfooter 4\nfooter 5\n"
         );
-        assert!(!t.confirm_permission_dialog_from_screen(10, &tail(stale_dialog, 20)));
-        assert!(!t.confirm_permission_dialog_from_screen(11, &tail(&stale_occluded_by_footers, 20)));
-        assert!(!t.confirm_permission_dialog_from_screen(12, &tail(stale_dialog, 20)));
+        assert!(!t.confirm_permission_dialog_from_screen(10, stale_dialog));
+        assert!(!t.confirm_permission_dialog_from_screen(11, &stale_occluded_by_footers));
+        assert!(!t.confirm_permission_dialog_from_screen(12, stale_dialog));
         assert!(t.pending_prompt(7).is_none());
         assert!(t.answer_permission_on_screen(p1, true, 12, stale_dialog).is_err());
         assert!(
@@ -3206,28 +3217,28 @@ mod tests {
             Some(p1),
             "early PTY answer must leave prompt active"
         );
-        // Authoritative delayed Notification confirms the stale-baseline prompt cleanly.
-        assert!(!t.apply_hook_with_options(
-            Some(10),
-            "claude",
-            "Claude Code",
-            "permission-prompt",
-            Some("sess-a".into()),
-            Some("Claude needs your permission to use Bash".into()),
-            false,
-        ));
+
+        // Once the old menu is genuinely erased from the full visible screen, screen confirmation
+        // resumes: the cleared frame itself returns false, and a subsequent generation rendering
+        // the new trailing dialog confirms readiness without requiring Notification.
+        let mounted_screen =
+            "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
+        assert!(!t.confirm_permission_dialog_from_screen(13, "Working...\nPreparing next prompt"));
+        assert!(t.pending_prompt(7).is_none());
+        assert!(!t.confirm_permission_dialog_from_screen(13, mounted_screen));
+        assert!(t.confirm_permission_dialog_from_screen(14, mounted_screen));
         t.refresh();
         assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p1));
         assert_eq!(
-            t.answer_permission_on_screen(p1, true, 12, stale_dialog)
+            t.answer_permission_on_screen(p1, true, 14, mounted_screen)
                 .unwrap(),
             b"\r"
         );
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
 
-        // Even when a stale menu was ALREADY buried under 5 footer lines at open time, baseline
-        // detection catches it and refuses to confirm when the footers vanish.
+        // Even when a stale menu was ALREADY buried under 5 footer lines at open time, full-screen
+        // baseline detection catches it and refuses to confirm when the footers vanish.
         assert!(t.apply_hook_with_options(
             Some(10),
             "claude",
@@ -3238,12 +3249,12 @@ mod tests {
             true,
         ));
         let p_buried = t.hook_permission_id().expect("buried baseline id");
-        t.set_permission_open_baseline(p_buried, 20, &tail(&stale_occluded_by_footers, 20));
+        t.set_permission_open_baseline(p_buried, 20, &stale_occluded_by_footers);
         t.refresh();
-        assert!(!t.confirm_permission_dialog_from_screen(21, &tail(stale_dialog, 20)));
+        assert!(!t.confirm_permission_dialog_from_screen(21, stale_dialog));
         assert!(t.pending_prompt(7).is_none());
 
-        // Clean baseline (no menu anywhere in tail) confirms immediately on fresh post-hook dialog.
+        // Clean baseline (no menu anywhere on screen) confirms immediately on fresh post-hook dialog.
         assert!(t.apply_hook_with_options(
             Some(10),
             "claude",
@@ -3254,12 +3265,10 @@ mod tests {
             true,
         ));
         let p_clean = t.hook_permission_id().expect("clean baseline id");
-        t.set_permission_open_baseline(p_clean, 30, &tail("Working...\nRunning tools", 20));
+        t.set_permission_open_baseline(p_clean, 30, "Working...\nRunning tools");
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
-        let mounted_screen =
-            "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
-        assert!(t.confirm_permission_dialog_from_screen(31, &tail(mounted_screen, 20)));
+        assert!(t.confirm_permission_dialog_from_screen(31, mounted_screen));
         t.refresh();
         assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p_clean));
         assert_eq!(

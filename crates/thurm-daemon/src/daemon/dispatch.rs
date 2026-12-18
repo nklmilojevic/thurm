@@ -2129,10 +2129,9 @@ impl Daemon {
                     |p, st| {
                         let screen = st.term.screen_text();
                         let term_gen = st.term.generation();
-                        let _ = st.agent.confirm_permission_dialog_from_screen(
-                            term_gen,
-                            &crate::agents::tail(&screen, 20),
-                        );
+                        let _ = st
+                            .agent
+                            .confirm_permission_dialog_from_screen(term_gen, &screen);
                         let keys = st
                             .agent
                             .answer_permission_with(prompt, &action, &screen, |text| {
@@ -2995,9 +2994,9 @@ impl Daemon {
             if let Some(pid) = opened_prompt_id {
                 st.agent.set_policy_pending(pid, true);
                 if native_decision {
-                    let baseline_tail = crate::agents::tail(&st.term.screen_text(), 20);
+                    let baseline_screen = st.term.screen_text();
                     st.agent
-                        .set_permission_open_baseline(pid, st.term.generation(), &baseline_tail);
+                        .set_permission_open_baseline(pid, st.term.generation(), &baseline_screen);
                 }
             }
             // Hooks without a path (Notification) keep following the current file.

@@ -874,7 +874,7 @@ impl Daemon {
                         pane_st.agent.saw_title(pane_st.term.title());
                         let _ = pane_st
                             .agent
-                            .confirm_permission_dialog_from_screen(term_gen, &tail);
+                            .confirm_permission_dialog_from_screen(term_gen, &screen);
                         if let Some(new) = st.agent.update_without_transcript_io(
                             &defs,
                             fg.as_ref(),
