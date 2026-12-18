@@ -19234,6 +19234,41 @@ mod ai_and_replay_tests {
             )
         });
         assert!(both_failed.is_err(), "must fail closed when both OS randomness sources fail");
+
+        // Verify the Linux `getrandom(2)` fill loop handles short reads, EINTR retries,
+        // unexpected 0-byte returns, and over-long returns cleanly.
+        let mut partial = [0u8; 16];
+        let mut step = 0usize;
+        panes::fill_getrandom_with(&mut partial, |rest| {
+            step += 1;
+            match step {
+                1 => {
+                    rest[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                    Ok(6)
+                }
+                2 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                3 => {
+                    for (i, b) in rest.iter_mut().enumerate() {
+                        *b = (i as u8) + 7;
+                    }
+                    Ok(rest.len())
+                }
+                _ => unreachable!("should finish in three steps"),
+            }
+        })
+        .expect("short read + EINTR retry should fill full buffer");
+        assert_eq!(partial, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+        let mut eof_buf = [0u8; 16];
+        let eof_err = panes::fill_getrandom_with(&mut eof_buf, |_| Ok(0))
+            .expect_err("0-byte return must error instead of looping");
+        assert_eq!(eof_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut overlong_buf = [0u8; 8];
+        assert!(
+            panes::fill_getrandom_with(&mut overlong_buf, |rest| Ok(rest.len() + 1)).is_err(),
+            "over-long return must error"
+        );
     }
 
     #[test]
