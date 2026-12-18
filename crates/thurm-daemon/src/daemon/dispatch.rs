@@ -2097,10 +2097,17 @@ impl Daemon {
                     },
                     |p, st| {
                         let screen = st.term.screen_text();
-                        let term_gen = st.term.generation();
+                        let output_gen = st.term.output_generation();
+                        let resize_gen = st.term.resize_generation();
                         let keys = st
                             .agent
-                            .answer_permission_on_screen(prompt, allow, term_gen, &screen)
+                            .answer_permission_on_screen(
+                                prompt,
+                                allow,
+                                output_gen,
+                                resize_gen,
+                                &screen,
+                            )
                             .map_err(str::to_owned)?;
                         self.used_by(client, st);
                         p.write(keys.to_vec());
@@ -2128,10 +2135,13 @@ impl Daemon {
                     },
                     |p, st| {
                         let screen = st.term.screen_text();
-                        let term_gen = st.term.generation();
-                        let _ = st
-                            .agent
-                            .confirm_permission_dialog_from_screen(term_gen, &screen);
+                        let output_gen = st.term.output_generation();
+                        let resize_gen = st.term.resize_generation();
+                        let _ = st.agent.confirm_permission_dialog_from_screen(
+                            output_gen,
+                            resize_gen,
+                            &screen,
+                        );
                         let keys = st
                             .agent
                             .answer_permission_with(prompt, &action, &screen, |text| {
@@ -2995,8 +3005,12 @@ impl Daemon {
                 st.agent.set_policy_pending(pid, true);
                 if native_decision {
                     let baseline_screen = st.term.screen_text();
-                    st.agent
-                        .set_permission_open_baseline(pid, st.term.generation(), &baseline_screen);
+                    st.agent.set_permission_open_baseline(
+                        pid,
+                        st.term.output_generation(),
+                        st.term.resize_generation(),
+                        &baseline_screen,
+                    );
                 }
             }
             // Hooks without a path (Notification) keep following the current file.

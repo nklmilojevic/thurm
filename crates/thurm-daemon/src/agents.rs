@@ -146,13 +146,9 @@ struct HookState {
     /// True once a synchronous `PermissionRequest` prompt has been confirmed as mounted (either by
     /// a delayed `Notification(permission_prompt)` follow-up or fresh screen output after opening).
     permission_dialog_confirmed: bool,
-    /// Terminal generation captured when a synchronous `PermissionRequest` prompt opened (or
-    /// when a pre-existing stale dialog cleared), so stale dialogs cannot falsely confirm it.
-    permission_opened_term_gen: Option<u64>,
-    /// True if a permission menu was already visible on screen when a synchronous
-    /// `PermissionRequest` prompt opened; requires that stale menu to disappear before screen
-    /// confirmation can accept a newly rendered dialog.
-    permission_opened_had_dialog: bool,
+    /// Screen-readiness state for synchronous `PermissionRequest` prompts while waiting for their
+    /// interactive TUI dialog to mount.
+    permission_screen_confirm: PermissionScreenConfirm,
     /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
     /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
     policy_pending: bool,
@@ -169,6 +165,33 @@ struct HookState {
     /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
     /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
     conversation_path: Option<std::path::PathBuf>,
+}
+
+/// Screen-readiness state for a synchronous `PermissionRequest` prompt while waiting for its
+/// interactive TUI dialog to mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PermissionScreenConfirm {
+    /// Prompt was not opened via synchronous `PermissionRequest`, or no baseline has been recorded.
+    #[default]
+    None,
+    /// Baseline had no permission menu anywhere on the visible screen at `(since_output_gen,
+    /// resize_gen)`. Confirms on a later `output_gen > since_output_gen` with unchanged
+    /// `resize_gen` showing a trailing approval dialog.
+    AwaitDialog {
+        since_output_gen: u64,
+        resize_gen: u64,
+    },
+    /// Baseline already had a permission menu somewhere on the visible screen at
+    /// `(opened_output_gen, resize_gen)`. Must first observe a menu-free full visible screen on a
+    /// later `output_gen` with unchanged `resize_gen`, then transition to `AwaitDialog`.
+    AwaitStaleErase {
+        opened_output_gen: u64,
+        resize_gen: u64,
+    },
+    /// Terminal geometry changed while waiting for screen confirmation (which can push a stale
+    /// menu into scrollback and later restore it on grow). Screen confirmation stays disabled for
+    /// this prompt; only a matching `Notification` hook can confirm readiness.
+    Disabled,
 }
 
 impl AgentTracker {
@@ -199,8 +222,7 @@ impl AgentTracker {
             h.permission_request = None;
             h.permission_from_request = false;
             h.permission_dialog_confirmed = false;
-            h.permission_opened_term_gen = None;
-            h.permission_opened_had_dialog = false;
+            h.permission_screen_confirm = PermissionScreenConfirm::None;
             h.policy_pending = false;
             h.permission_escalated = false;
             h.policy_rule = None;
@@ -270,27 +292,51 @@ impl AgentTracker {
         })
     }
 
-    /// Records the terminal generation and whether any permission menu already existed anywhere on
-    /// the visible screen when synchronous permission prompt `prompt` opened.
-    pub fn set_permission_open_baseline(&mut self, prompt: u64, term_gen: u64, screen: &str) {
+    /// Records the terminal output/resize generations and whether any permission menu already
+    /// existed anywhere on the visible screen when synchronous permission prompt `prompt` opened.
+    pub fn set_permission_open_baseline(
+        &mut self,
+        prompt: u64,
+        output_gen: u64,
+        resize_gen: u64,
+        screen: &str,
+    ) {
         if let Some(h) = &mut self.hook
             && h.permission == Some(prompt)
             && h.permission_from_request
         {
-            h.permission_opened_term_gen = Some(term_gen);
-            h.permission_opened_had_dialog = screen_has_any_permission_menu(screen);
+            h.permission_screen_confirm = if screen_has_any_permission_menu(screen) {
+                PermissionScreenConfirm::AwaitStaleErase {
+                    opened_output_gen: output_gen,
+                    resize_gen,
+                }
+            } else {
+                PermissionScreenConfirm::AwaitDialog {
+                    since_output_gen: output_gen,
+                    resize_gen,
+                }
+            };
         }
     }
 
     /// Confirms that a pending synchronous `PermissionRequest` prompt has mounted its interactive
     /// dialog on the full visible `screen`:
+    /// - Any terminal geometry change (`resize_gen` differing from baseline) while unconfirmed
+    ///   disables screen confirmation for this prompt (shrinking can hide an old menu into
+    ///   scrollback and growing can pull it back), leaving the matching `Notification` hook as the
+    ///   readiness path.
     /// - If a stale permission menu already existed anywhere on the visible screen at hook entry,
-    ///   it must be completely erased from the full visible screen first (extra footer lines
-    ///   pushing it up cannot masquerade as erasure), recording that cleared generation and
-    ///   returning `false` on that frame.
-    /// - Only on a subsequent terminal generation (`term_gen > opened`) with a trailing approval
-    ///   dialog does screen readiness confirm.
-    pub fn confirm_permission_dialog_from_screen(&mut self, term_gen: u64, screen: &str) -> bool {
+    ///   it must be completely erased from the full visible screen after real PTY output
+    ///   (`output_gen > opened`) first, recording that cleared output generation and returning
+    ///   `false` on that frame.
+    /// - Only on a subsequent PTY output generation (`output_gen > since`) with unchanged geometry
+    ///   and a trailing approval dialog does screen readiness confirm.
+    pub fn confirm_permission_dialog_from_screen(
+        &mut self,
+        output_gen: u64,
+        resize_gen: u64,
+        screen: &str,
+    ) -> bool {
         let Some(h) = &mut self.hook else {
             return false;
         };
@@ -301,25 +347,44 @@ impl AgentTracker {
         {
             return false;
         }
-        if h.permission_opened_term_gen
-            .is_none_or(|opened| term_gen <= opened)
-        {
-            return false;
-        }
-        if h.permission_opened_had_dialog {
-            if !screen_has_any_permission_menu(screen) {
-                // Full visible screen is now menu-free: record this cleared generation and wait
-                // for a subsequent generation that renders the new trailing dialog.
-                h.permission_opened_had_dialog = false;
-                h.permission_opened_term_gen = Some(term_gen);
+        match h.permission_screen_confirm {
+            PermissionScreenConfirm::None | PermissionScreenConfirm::Disabled => false,
+            PermissionScreenConfirm::AwaitStaleErase {
+                opened_output_gen,
+                resize_gen: base_resize_gen,
+            } => {
+                if resize_gen != base_resize_gen {
+                    h.permission_screen_confirm = PermissionScreenConfirm::Disabled;
+                    return false;
+                }
+                if output_gen <= opened_output_gen {
+                    return false;
+                }
+                if !screen_has_any_permission_menu(screen) {
+                    // Full visible screen is now menu-free after real PTY output on unchanged
+                    // geometry: wait for a subsequent output generation rendering the new dialog.
+                    h.permission_screen_confirm = PermissionScreenConfirm::AwaitDialog {
+                        since_output_gen: output_gen,
+                        resize_gen: base_resize_gen,
+                    };
+                }
+                false
             }
-            return false;
+            PermissionScreenConfirm::AwaitDialog {
+                since_output_gen,
+                resize_gen: base_resize_gen,
+            } => {
+                if resize_gen != base_resize_gen {
+                    h.permission_screen_confirm = PermissionScreenConfirm::Disabled;
+                    return false;
+                }
+                if output_gen <= since_output_gen || !screen_shows_permission_dialog(screen) {
+                    return false;
+                }
+                h.permission_dialog_confirmed = true;
+                true
+            }
         }
-        if !screen_shows_permission_dialog(screen) {
-            return false;
-        }
-        h.permission_dialog_confirmed = true;
-        true
     }
 
     /// Exact un-summarized permission request text for the active untouched permission prompt,
@@ -467,10 +532,11 @@ impl AgentTracker {
         &mut self,
         prompt: u64,
         allow: bool,
-        term_gen: u64,
+        output_gen: u64,
+        resize_gen: u64,
         screen: &str,
     ) -> Result<&'static [u8], &'static str> {
-        let _ = self.confirm_permission_dialog_from_screen(term_gen, screen);
+        let _ = self.confirm_permission_dialog_from_screen(output_gen, resize_gen, screen);
         self.ensure_pty_answer_ready(prompt)?;
         let keys: &'static [u8] = if allow { b"\r" } else { b"\x1b" };
         self.prompt.interrupted();
@@ -759,8 +825,7 @@ impl AgentTracker {
                 permission_request: None,
                 permission_from_request: false,
                 permission_dialog_confirmed: false,
-                permission_opened_term_gen: None,
-                permission_opened_had_dialog: false,
+                permission_screen_confirm: PermissionScreenConfirm::None,
                 policy_pending: false,
                 permission_escalated: false,
                 policy_rule: None,
@@ -775,8 +840,7 @@ impl AgentTracker {
         h.permission_request = None;
         h.permission_from_request = false;
         h.permission_dialog_confirmed = false;
-        h.permission_opened_term_gen = None;
-        h.permission_opened_had_dialog = false;
+        h.permission_screen_confirm = PermissionScreenConfirm::None;
         h.policy_pending = false;
         h.permission_escalated = false;
         h.policy_rule = None;
@@ -3180,7 +3244,7 @@ mod tests {
             true,
         ));
         let p1 = t.hook_permission_id().expect("initial PermissionRequest id");
-        t.set_permission_open_baseline(p1, 10, stale_dialog);
+        t.set_permission_open_baseline(p1, 10, 1, stale_dialog);
         t.refresh();
 
         // Stale dialog already on screen at open time — even if footer lines temporarily push it
@@ -3189,11 +3253,14 @@ mod tests {
         let stale_occluded_by_footers = format!(
             "{stale_dialog}footer 1\nfooter 2\nfooter 3\nfooter 4\nfooter 5\n"
         );
-        assert!(!t.confirm_permission_dialog_from_screen(10, stale_dialog));
-        assert!(!t.confirm_permission_dialog_from_screen(11, &stale_occluded_by_footers));
-        assert!(!t.confirm_permission_dialog_from_screen(12, stale_dialog));
+        assert!(!t.confirm_permission_dialog_from_screen(10, 1, stale_dialog));
+        assert!(!t.confirm_permission_dialog_from_screen(11, 1, &stale_occluded_by_footers));
+        assert!(!t.confirm_permission_dialog_from_screen(12, 1, stale_dialog));
         assert!(t.pending_prompt(7).is_none());
-        assert!(t.answer_permission_on_screen(p1, true, 12, stale_dialog).is_err());
+        assert!(
+            t.answer_permission_on_screen(p1, true, 12, 1, stale_dialog)
+                .is_err()
+        );
         assert!(
             t.answer_permission_with(
                 p1,
@@ -3218,19 +3285,24 @@ mod tests {
             "early PTY answer must leave prompt active"
         );
 
-        // Once the old menu is genuinely erased from the full visible screen, screen confirmation
-        // resumes: the cleared frame itself returns false, and a subsequent generation rendering
-        // the new trailing dialog confirms readiness without requiring Notification.
+        // Once the old menu is genuinely erased from the full visible screen on unchanged
+        // geometry, screen confirmation resumes: the cleared frame itself returns false, and a
+        // subsequent output generation rendering the new trailing dialog confirms readiness
+        // without requiring Notification.
         let mounted_screen =
             "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
-        assert!(!t.confirm_permission_dialog_from_screen(13, "Working...\nPreparing next prompt"));
+        assert!(!t.confirm_permission_dialog_from_screen(
+            13,
+            1,
+            "Working...\nPreparing next prompt"
+        ));
         assert!(t.pending_prompt(7).is_none());
-        assert!(!t.confirm_permission_dialog_from_screen(13, mounted_screen));
-        assert!(t.confirm_permission_dialog_from_screen(14, mounted_screen));
+        assert!(!t.confirm_permission_dialog_from_screen(13, 1, mounted_screen));
+        assert!(t.confirm_permission_dialog_from_screen(14, 1, mounted_screen));
         t.refresh();
         assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p1));
         assert_eq!(
-            t.answer_permission_on_screen(p1, true, 14, mounted_screen)
+            t.answer_permission_on_screen(p1, true, 14, 1, mounted_screen)
                 .unwrap(),
             b"\r"
         );
@@ -3249,9 +3321,9 @@ mod tests {
             true,
         ));
         let p_buried = t.hook_permission_id().expect("buried baseline id");
-        t.set_permission_open_baseline(p_buried, 20, &stale_occluded_by_footers);
+        t.set_permission_open_baseline(p_buried, 20, 1, &stale_occluded_by_footers);
         t.refresh();
-        assert!(!t.confirm_permission_dialog_from_screen(21, stale_dialog));
+        assert!(!t.confirm_permission_dialog_from_screen(21, 1, stale_dialog));
         assert!(t.pending_prompt(7).is_none());
 
         // Clean baseline (no menu anywhere on screen) confirms immediately on fresh post-hook dialog.
@@ -3265,14 +3337,14 @@ mod tests {
             true,
         ));
         let p_clean = t.hook_permission_id().expect("clean baseline id");
-        t.set_permission_open_baseline(p_clean, 30, "Working...\nRunning tools");
+        t.set_permission_open_baseline(p_clean, 30, 1, "Working...\nRunning tools");
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
-        assert!(t.confirm_permission_dialog_from_screen(31, mounted_screen));
+        assert!(t.confirm_permission_dialog_from_screen(31, 1, mounted_screen));
         t.refresh();
         assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p_clean));
         assert_eq!(
-            t.answer_permission_on_screen(p_clean, true, 31, mounted_screen)
+            t.answer_permission_on_screen(p_clean, true, 31, 1, mounted_screen)
                 .unwrap(),
             b"\r"
         );
@@ -3332,6 +3404,156 @@ mod tests {
         let p_new_sess = t.pending_prompt(7).expect("new prompt on session mismatch");
         assert_ne!(p_new_sess.prompt, p3);
         assert_eq!(p_new_sess.request, None);
+    }
+
+    #[test]
+    fn resize_hidden_stale_menu_does_not_confirm_after_grow() {
+        let tall = thurm_proto::PaneSize {
+            cols: 80,
+            rows: 12,
+            ..thurm_proto::PaneSize::default()
+        };
+        let short = thurm_proto::PaneSize {
+            cols: 80,
+            rows: 3,
+            ..thurm_proto::PaneSize::default()
+        };
+        let mut term = thurm_term::Terminal::new(tall, thurm_term::EngineConfig::default());
+        // Render an old permission menu and leave the cursor on the bottom row so shrinking pushes
+        // the old menu into scrollback and growing pulls the exact same rows back.
+        term.advance(
+            b"line 1\r\nline 2\r\nline 3\r\nline 4\r\n\
+              Bash: old command\r\n\
+              Do you want to proceed?\r\n\
+              \xe2\x9d\xaf 1. Yes\r\n\
+                2. Yes, don't ask again\r\n\
+                3. No\r\n\
+              status footer\r\n\
+              hint line\r\n\
+              prompt>",
+        );
+        let baseline = term.screen_text();
+        assert!(
+            screen_has_any_permission_menu(&baseline),
+            "baseline must contain old menu: {baseline:?}"
+        );
+
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(10));
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-resize".into()),
+            Some("Bash: new command".into()),
+            true,
+        ));
+        let pid = t.hook_permission_id().expect("new prompt id");
+        t.set_permission_open_baseline(
+            pid,
+            term.output_generation(),
+            term.resize_generation(),
+            &baseline,
+        );
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Shrink the pane so the old menu moves out of the visible rows into scrollback, then
+        // sample the menu-free smaller screen.
+        term.resize(short);
+        let shrunk = term.screen_text();
+        assert!(
+            !screen_has_any_permission_menu(&shrunk),
+            "shrunk screen should have moved old menu into scrollback: {shrunk:?}"
+        );
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &shrunk,
+        ));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Grow the pane back: scrollback restores the old menu onto the visible screen, and
+        // `Terminal::resize` advances `generation`. Neither the resize nor subsequent PTY output
+        // may publish the new prompt or permit a PTY answer.
+        term.resize(tall);
+        let restored = term.screen_text();
+        assert!(
+            screen_shows_permission_dialog(&restored),
+            "growing pane should restore old menu from scrollback: {restored:?}"
+        );
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &restored,
+        ));
+        term.advance(b" ");
+        let after_tick = term.screen_text();
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &after_tick,
+        ));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+        assert!(
+            t.answer_permission_on_screen(
+                pid,
+                true,
+                term.output_generation(),
+                term.resize_generation(),
+                &after_tick,
+            )
+            .is_err()
+        );
+        assert!(
+            t.answer_permission_with(
+                pid,
+                &thurm_proto::PermissionAction::AllowOnce,
+                &after_tick,
+                |s| s.as_bytes().to_vec(),
+            )
+            .is_err()
+        );
+
+        // Matching delayed Notification still confirms readiness and makes the prompt actionable.
+        assert!(!t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-resize".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let ready = t.pending_prompt(7).expect("matching notification confirms");
+        assert_eq!(ready.prompt, pid);
+        assert_eq!(ready.request.as_deref(), Some("Bash: new command"));
+        assert_eq!(
+            t.answer_permission_on_screen(
+                pid,
+                true,
+                term.output_generation(),
+                term.resize_generation(),
+                &after_tick,
+            )
+            .unwrap(),
+            b"\r"
+        );
+
+        // Non-PTY generation bumps (focus change, title-only OSC) do not advance
+        // `output_generation` and therefore cannot confirm a clean-baseline prompt.
+        let mut clean_term = thurm_term::Terminal::new(tall, thurm_term::EngineConfig::default());
+        clean_term.advance(b"Working...\r\n");
+        let base_out = clean_term.output_generation();
+        let base_gen = clean_term.generation();
+        let _ = clean_term.focus(false);
+        clean_term.advance(b"\x1b]0;Claude Code\x07");
+        assert!(clean_term.generation() > base_gen);
+        assert_eq!(clean_term.output_generation(), base_out);
     }
 
     #[test]

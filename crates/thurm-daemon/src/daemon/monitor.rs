@@ -283,6 +283,8 @@ impl Daemon {
                             .as_ref()
                             .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
                         let generation = st.term.generation();
+                        let output_gen = st.term.output_generation();
+                        let resize_gen = st.term.resize_generation();
                         let need_full_screen =
                             ai_cfg.enabled || st.agent.is_permission_dialog_pending();
                         let (screen, tail) = if is_agent || st.agent.state().is_some() {
@@ -298,9 +300,11 @@ impl Daemon {
                         };
                         let pane_st = &mut *st;
                         pane_st.agent.saw_title(pane_st.term.title());
-                        let _ = pane_st
-                            .agent
-                            .confirm_permission_dialog_from_screen(generation, screen);
+                        let _ = pane_st.agent.confirm_permission_dialog_from_screen(
+                            output_gen,
+                            resize_gen,
+                            screen,
+                        );
                         if let Some(new) = st.agent.update_without_transcript_io(
                             &defs,
                             fg.as_ref(),

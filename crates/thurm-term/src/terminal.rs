@@ -559,6 +559,10 @@ pub struct Terminal {
     titles: crate::filter::TitleScan,
     /// Frame counter bumped whenever the screen may have changed.
     generation: u64,
+    /// Monotonic counter bumped on non-title PTY output fed via [`Self::advance`].
+    output_generation: u64,
+    /// Monotonic counter bumped on geometry changes via [`Self::resize`].
+    resize_generation: u64,
     /// Latest explicit TUI scroll-region hint received via OSC 7502.
     scroll_hint: Option<ScrollHint>,
     /// Monotonic sequence number for `scroll_hint` (0 = none).
@@ -957,6 +961,8 @@ impl Terminal {
             last_output: Instant::now(),
             titles: Default::default(),
             generation: 0,
+            output_generation: 0,
+            resize_generation: 0,
             scroll_hint: None,
             scroll_hint_seq: 0,
             copy_mode: None,
@@ -1089,6 +1095,14 @@ impl Terminal {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn output_generation(&self) -> u64 {
+        self.output_generation
+    }
+
+    pub fn resize_generation(&self) -> u64 {
+        self.resize_generation
     }
 
     pub fn blocks_generation(&self) -> u64 {
@@ -1363,6 +1377,9 @@ impl Terminal {
         let title_only = self.titles.only_titles(bytes);
         if !title_only {
             self.last_output = self.now();
+            if !bytes.is_empty() {
+                self.output_generation += 1;
+            }
         }
         self.generation += 1;
         let pre_fold_pin = if self.fold_projection_active() {
@@ -1670,6 +1687,7 @@ impl Terminal {
         if size == self.size {
             return;
         }
+        self.resize_generation += 1;
         self.scrollback_join_intact = false;
         self.size = size;
         self.scroll_hint = None;
