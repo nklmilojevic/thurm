@@ -122,6 +122,7 @@ impl AgentTracker {
             permission: None,
             permission_request: None,
             permission_from_request: false,
+            permission_dialog_confirmed: false,
             policy_pending: false,
             permission_escalated: saved.permission_escalated,
             policy_rule: saved.policy_rule,

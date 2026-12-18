@@ -919,6 +919,7 @@ struct PreparedAgentHook {
     session_output: Option<String>,
     request: Option<Request>,
     supports_decision: bool,
+    cwd: Option<String>,
 }
 
 fn prepare_agent_hook(
@@ -949,6 +950,17 @@ fn prepare_agent_hook(
     let is_claude_permission_request = agent == "claude"
         && event == "permission-prompt"
         && hooks::is_claude_permission_request(payload);
+    // Exact tool working directory reported by Claude Code's hook payload (never trimmed so
+    // directory names with edge spaces aren't silently rewritten).
+    let cwd = is_claude_permission_request
+        .then(|| {
+            payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+        })
+        .flatten();
     // The prompt, on prompt-submit: it names the session when the agent doesn't.
     // On Claude Code's synchronous PermissionRequest hook, build the verbatim `<Tool>: <Detail>`
     // string (or a non-verbatim tool-name fallback if formatting fails closed).
@@ -1004,6 +1016,7 @@ fn prepare_agent_hook(
         session_output,
         request,
         supports_decision: is_claude_permission_request && !suppress,
+        cwd,
     }
 }
 
@@ -1012,8 +1025,15 @@ fn finalize_agent_hook_request(
     supports_decision: bool,
     has_hook_decision_cap: bool,
     agent_pgrp: Option<u32>,
-) -> Request {
-    match req {
+    hook_cwd: Option<String>,
+) -> Option<Request> {
+    if supports_decision && !has_hook_decision_cap {
+        // Legacy daemons without CAP_HOOK_DECISION answer policy rules via PTY keystrokes, which
+        // would race Claude Code before its permission dialog mounts. Skip the synchronous hook
+        // and let Claude Code's delayed Notification(permission_prompt) handle legacy daemons.
+        return None;
+    }
+    Some(match req {
         Request::AgentHook {
             pane,
             agent,
@@ -1022,7 +1042,7 @@ fn finalize_agent_hook_request(
             message,
             transcript_path,
             ..
-        } if supports_decision && has_hook_decision_cap => Request::AgentHookWithDecision {
+        } if supports_decision => Request::AgentHookWithDecision {
             pane,
             agent,
             event,
@@ -1030,6 +1050,7 @@ fn finalize_agent_hook_request(
             message,
             transcript_path,
             pgrp: agent_pgrp,
+            cwd: hook_cwd,
         },
         Request::AgentHook {
             pane,
@@ -1049,7 +1070,7 @@ fn finalize_agent_hook_request(
             pgrp: agent_pgrp,
         },
         other => other,
-    }
+    })
 }
 
 fn format_hook_decision_stdout(resp: &Response) -> Option<String> {
@@ -1100,12 +1121,15 @@ fn agent_hook(agent: Option<String>, event: Option<String>) {
         }
         _ => None,
     };
-    let req = finalize_agent_hook_request(
+    let Some(req) = finalize_agent_hook_request(
         req,
         prepared.supports_decision,
         c.has_capability(thurm_proto::CAP_HOOK_DECISION),
         pgrp,
-    );
+        prepared.cwd,
+    ) else {
+        return;
+    };
     if let Ok(resp) = c.request(req)
         && let Some(output) = format_hook_decision_stdout(&resp)
     {
@@ -3783,6 +3807,7 @@ mod tests {
             "hook_event_name": "PermissionRequest",
             "session_id": "ses-1",
             "transcript_path": "/tmp/claude.jsonl",
+            "cwd": "/repo/subproject",
             "tool_name": "Bash",
             "tool_input": { "command": "git push origin main" }
         });
@@ -3797,6 +3822,7 @@ mod tests {
         );
         assert!(prepared.supports_decision);
         assert!(prepared.session_output.is_none());
+        assert_eq!(prepared.cwd.as_deref(), Some("/repo/subproject"));
         let req = prepared.request.expect("request");
         assert!(matches!(
             req,
@@ -3815,29 +3841,23 @@ mod tests {
                 && tp == "/tmp/claude.jsonl"
         ));
 
-        // Modern daemon with CAP_HOOK_DECISION receives AgentHookWithDecision.
-        let modern = finalize_agent_hook_request(req.clone(), true, true, Some(999));
+        // Modern daemon with CAP_HOOK_DECISION receives AgentHookWithDecision including hook cwd.
+        let modern =
+            finalize_agent_hook_request(req.clone(), true, true, Some(999), prepared.cwd.clone());
         assert!(matches!(
             modern,
-            Request::AgentHookWithDecision {
+            Some(Request::AgentHookWithDecision {
                 pane: 42,
                 pgrp: Some(999),
                 message: Some(ref msg),
+                cwd: Some(ref cwd),
                 ..
-            } if msg == "Bash: git push origin main"
+            }) if msg == "Bash: git push origin main" && cwd == "/repo/subproject"
         ));
 
-        // Older daemon without CAP_HOOK_DECISION gracefully falls back to AgentHook.
-        let legacy = finalize_agent_hook_request(req, true, false, Some(999));
-        assert!(matches!(
-            legacy,
-            Request::AgentHook {
-                pane: 42,
-                pgrp: Some(999),
-                message: Some(ref msg),
-                ..
-            } if msg == "Bash: git push origin main"
-        ));
+        // Older daemon without CAP_HOOK_DECISION receives NO synchronous PermissionRequest RPC
+        // (avoiding pre-dialog PTY keystrokes; delayed Notification(permission_prompt) handles it).
+        assert!(finalize_agent_hook_request(req, true, false, Some(999), prepared.cwd).is_none());
 
         // Malformed PermissionRequest fails closed to non-verbatim fallback (never arbitrary `message`).
         let bad_payload = serde_json::json!({
@@ -3864,7 +3884,8 @@ mod tests {
             }) if msg == "Claude needs your permission to use Bash"
         ));
 
-        // Delayed Notification(permission_prompt) keeps supports_decision = false.
+        // Delayed Notification(permission_prompt) keeps supports_decision = false and still sends
+        // Request::AgentHook even to legacy daemons without CAP_HOOK_DECISION.
         let notif_payload = serde_json::json!({
             "hook_event_name": "Notification",
             "notification_type": "permission_prompt",
@@ -3880,10 +3901,18 @@ mod tests {
             None,
         );
         assert!(!notif.supports_decision);
+        let notif_req = finalize_agent_hook_request(
+            notif.request.expect("notif request"),
+            notif.supports_decision,
+            false,
+            Some(999),
+            notif.cwd,
+        );
         assert!(matches!(
-            notif.request,
+            notif_req,
             Some(Request::AgentHook {
                 ref event,
+                pgrp: Some(999),
                 message: Some(ref msg),
                 ..
             }) if event == "permission-prompt" && msg == "Claude needs your permission to use Bash"

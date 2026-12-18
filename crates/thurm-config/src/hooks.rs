@@ -333,12 +333,30 @@ fn bounded_permission_request(formatted: String) -> Option<String> {
 
 fn compact_json_permission_request(tool_name: &str, tool_input: &Value) -> Option<String> {
     let json = serde_json::to_string(tool_input).ok()?;
+    if json.chars().any(char::is_control) {
+        return None;
+    }
     bounded_permission_request(format!("{tool_name}: {json}"))
 }
 
+fn single_line_permission_path(val: Option<&Value>) -> Option<&str> {
+    let raw = val?.as_str()?;
+    // Reject surrounding whitespace instead of normalizing it away, because downstream policy
+    // matching trims and would otherwise evaluate a different filename than the tool executes.
+    if raw.is_empty() || raw.trim() != raw || raw.starts_with('{') || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(raw)
+}
+
 fn single_line_permission_scalar(val: Option<&Value>) -> Option<&str> {
-    let s = val?.as_str()?.trim();
-    if s.is_empty() || s.starts_with('{') || s.chars().any(char::is_control) {
+    let raw = val?.as_str()?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('{') {
         return None;
     }
     Some(s)
@@ -356,15 +374,18 @@ pub fn format_claude_permission_request(payload: &Value) -> Option<String> {
         return None;
     }
     let tool_input = payload.get("tool_input")?;
-    if tool_input.is_null() {
-        return None;
-    }
+    let obj = tool_input.as_object()?;
 
     match tool_name.to_ascii_lowercase().as_str() {
         "bash" => {
-            let obj = tool_input.as_object()?;
-            let cmd = obj.get("command").and_then(Value::as_str)?.trim();
-            if cmd.is_empty() || cmd.contains('\0') {
+            let raw_cmd = obj.get("command").and_then(Value::as_str)?;
+            // Reject control characters other than LF before trimming so terminal control bytes
+            // (e.g. ESC, CR, NUL) are never stored or echoed as verbatim review text.
+            if raw_cmd.chars().any(|c| c.is_control() && c != '\n') {
+                return None;
+            }
+            let cmd = raw_cmd.trim();
+            if cmd.is_empty() {
                 return None;
             }
             let only_benign_keys = obj.iter().all(|(k, v)| match k.as_str() {
@@ -383,24 +404,20 @@ pub fn format_claude_permission_request(payload: &Value) -> Option<String> {
             }
         }
         "read" | "edit" | "write" => {
-            let obj = tool_input.as_object()?;
-            let path = single_line_permission_scalar(obj.get("file_path"))?;
+            let path = single_line_permission_path(obj.get("file_path"))?;
             bounded_permission_request(format!("{tool_name}: {path}"))
         }
         "notebookedit" => {
-            let obj = tool_input.as_object()?;
-            let path = single_line_permission_scalar(
+            let path = single_line_permission_path(
                 obj.get("notebook_path").or_else(|| obj.get("file_path")),
             )?;
             bounded_permission_request(format!("{tool_name}: {path}"))
         }
         "webfetch" => {
-            let obj = tool_input.as_object()?;
             let url = single_line_permission_scalar(obj.get("url"))?;
             bounded_permission_request(format!("{tool_name}: {url}"))
         }
         "websearch" => {
-            let obj = tool_input.as_object()?;
             let query = single_line_permission_scalar(obj.get("query"))?;
             let only_query = obj.iter().all(|(k, v)| k == "query" || v.is_null());
             if only_query {
@@ -870,8 +887,19 @@ mod tests {
             })),
             None
         );
+        // Terminal control bytes (ESC, CR, BEL) in Bash commands fail closed.
+        for bad_cmd in ["echo \x1b[31mred", "echo hi\rls", "\x1b]0;title\x07ls"] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": bad_cmd }
+                })),
+                None,
+                "control-byte Bash command must fail closed: {bad_cmd:?}"
+            );
+        }
 
-        // File tools format cleanly as `<Tool>: <path>` and reject control chars.
+        // File tools format cleanly as `<Tool>: <path>` and reject control chars or surrounding whitespace.
         assert_eq!(
             format_claude_permission_request(&json!({
                 "tool_name": "Edit",
@@ -904,10 +932,20 @@ mod tests {
             .as_deref(),
             Some("NotebookEdit: /repo/analysis.ipynb")
         );
+        for bad_path in ["/repo/a\nb.rs", "/repo/src/lib.rs ", " /repo/src/lib.rs"] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": bad_path }
+                })),
+                None,
+                "whitespace/control file_path must fail closed: {bad_path:?}"
+            );
+        }
         assert_eq!(
             format_claude_permission_request(&json!({
-                "tool_name": "Edit",
-                "tool_input": { "file_path": "/repo/a\nb.rs" }
+                "tool_name": "NotebookEdit",
+                "tool_input": { "notebook_path": "/repo/nb.ipynb " }
             })),
             None
         );
@@ -936,7 +974,7 @@ mod tests {
         .unwrap();
         assert!(scoped_search.starts_with("WebSearch: {"));
 
-        // MCP and other tools preserve compact JSON.
+        // MCP and other tools preserve compact JSON, but reject non-object tool_input.
         assert_eq!(
             format_claude_permission_request(&json!({
                 "tool_name": "mcp__github__create_issue",
@@ -945,6 +983,15 @@ mod tests {
             .as_deref(),
             Some("mcp__github__create_issue: {\"title\":\"bug\"}")
         );
+        for non_obj in [json!(["a", "b"]), json!("scalar"), json!(42), json!(true)] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Glob",
+                    "tool_input": non_obj
+                })),
+                None
+            );
+        }
 
         // Invalid tool names and oversized inputs fail closed (never truncated).
         assert_eq!(

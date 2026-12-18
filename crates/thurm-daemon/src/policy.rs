@@ -63,6 +63,7 @@ pub struct ParsedPermissionTarget {
     pub command_args: Vec<String>,
     pub short_slash_candidates: Vec<(String, String, String)>,
     pub paths_ambiguous: bool,
+    pub sandbox_disabled: bool,
     pub is_path_tool: bool,
     pub is_exec_tool: bool,
 }
@@ -226,6 +227,7 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     let mut command_args: Vec<String> = Vec::new();
     let mut short_slash_candidates: Vec<(String, String, String)> = Vec::new();
     let mut paths_ambiguous = false;
+    let mut sandbox_disabled = false;
 
     if raw_arg.starts_with('{') {
         match serde_json::from_str::<serde_json::Value>(raw_arg) {
@@ -251,9 +253,9 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
                     .get("dangerouslyDisableSandbox")
                     .is_some_and(|v| !matches!(v, serde_json::Value::Bool(false) | serde_json::Value::Null))
                 {
-                    // Sandbox-disabling flags must never be auto-allowed silently by Allow rules,
-                    // while Deny rules and destructive command checks still inspect `command`.
-                    paths_ambiguous = true;
+                    // Sandbox-disabling flags block Allow rules in `check_allow_safety` without
+                    // tainting `paths_ambiguous`, so in-repo Deny selectors still match.
+                    sandbox_disabled = true;
                 }
                 for key in [
                     "file_path",
@@ -324,6 +326,7 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
         command_args,
         short_slash_candidates,
         paths_ambiguous,
+        sandbox_disabled,
         is_path_tool,
         is_exec_tool,
     })
@@ -2039,6 +2042,9 @@ fn check_allow_safety(
     parsed: &ParsedPermissionTarget,
     repo_ctx: &RepoContext,
 ) -> Option<&'static str> {
+    if parsed.sandbox_disabled {
+        return Some("sandbox_disabled");
+    }
     if parsed.is_exec_tool && parsed.command.is_none() {
         return Some("missing_command");
     }
@@ -2862,7 +2868,8 @@ mod tests {
         )
         .expect("parsed unsandboxed Bash");
         assert_eq!(unsandboxed.command.as_deref(), Some("cargo test"));
-        assert!(unsandboxed.paths_ambiguous);
+        assert!(unsandboxed.sandbox_disabled);
+        assert!(!unsandboxed.paths_ambiguous);
 
         let base = std::env::temp_dir().join(format!(
             "thurm-policy-sandbox-flag-{}",
@@ -2874,9 +2881,10 @@ mod tests {
         let mut allow_cargo = base_rule("allow-cargo", PolicyAction::Allow);
         allow_cargo.tools = vec!["Bash".into()];
         allow_cargo.command_glob = Some("cargo *".into());
-        let mut deny_cargo = base_rule("deny-cargo", PolicyAction::Deny);
-        deny_cargo.tools = vec!["Bash".into()];
-        deny_cargo.command_glob = Some("cargo *".into());
+        let mut deny_in_repo = base_rule("deny-in-repo-cargo", PolicyAction::Deny);
+        deny_in_repo.tools = vec!["Bash".into()];
+        deny_in_repo.command_glob = Some("cargo *".into());
+        deny_in_repo.within_repo = Some(true);
 
         let allow_cfg = AgentPolicyConfig {
             default: PolicyDefault::Ask,
@@ -2897,29 +2905,28 @@ mod tests {
             evaluate_permission_policy(&allow_cfg, &eval_ctx("Bash: cargo test")).decision,
             PolicyDecisionKind::Allow
         );
-        // Sandbox-disabling cargo test cannot be auto-allowed.
-        assert_ne!(
-            evaluate_permission_policy(
-                &allow_cfg,
-                &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#)
-            )
-            .decision,
-            PolicyDecisionKind::Allow
+        // Sandbox-disabling cargo test escalates with `sandbox_disabled` (never auto-allowed).
+        let unsandboxed_allow = evaluate_permission_policy(
+            &allow_cfg,
+            &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#),
         );
-        // Deny rules still fire even when `dangerouslyDisableSandbox: true` is set.
+        assert_eq!(unsandboxed_allow.decision, PolicyDecisionKind::Escalate);
+        assert_eq!(
+            unsandboxed_allow.safety_override.as_deref(),
+            Some("sandbox_disabled")
+        );
+        // Deny rules with `within_repo = true` and no `path_glob` still match unambiguous in-repo commands.
         let deny_cfg = AgentPolicyConfig {
             default: PolicyDefault::Ask,
-            rules: vec![deny_cargo],
+            rules: vec![deny_in_repo],
             ..Default::default()
         };
-        assert_eq!(
-            evaluate_permission_policy(
-                &deny_cfg,
-                &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#)
-            )
-            .decision,
-            PolicyDecisionKind::Deny
+        let deny_res = evaluate_permission_policy(
+            &deny_cfg,
+            &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#),
         );
+        assert_eq!(deny_res.decision, PolicyDecisionKind::Deny);
+        assert_eq!(deny_res.rule_name.as_deref(), Some("deny-in-repo-cargo"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

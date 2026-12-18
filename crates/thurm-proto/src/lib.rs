@@ -1690,6 +1690,10 @@ pub enum Request {
         message: Option<String>,
         transcript_path: Option<String>,
         pgrp: Option<u32>,
+        /// Working directory reported by the tool/hook payload (used for policy evaluation instead
+        /// of the pane shell's cached cwd).
+        #[serde(default)]
+        cwd: Option<String>,
     },
 }
 
@@ -6685,13 +6689,20 @@ mod tests {
             message: Some("Bash: cargo test".into()),
             transcript_path: None,
             pgrp: Some(1234),
+            cwd: Some("/repo/app".into()),
         };
         let bytes = postcard::to_allocvec(&req).unwrap();
+        let expected_tag = postcard::to_allocvec(&142u32).unwrap();
+        assert!(
+            bytes.starts_with(&expected_tag),
+            "Request::AgentHookWithDecision Postcard tag must stay pinned at 142"
+        );
         let Request::AgentHookWithDecision {
             pane,
             agent,
             event,
             message,
+            cwd,
             ..
         } = postcard::from_bytes(&bytes).unwrap()
         else {
@@ -6701,6 +6712,7 @@ mod tests {
         assert_eq!(agent, "claude");
         assert_eq!(event, "permission-prompt");
         assert_eq!(message.as_deref(), Some("Bash: cargo test"));
+        assert_eq!(cwd.as_deref(), Some("/repo/app"));
 
         let allow = Response::HookDecision(HookDecision::Allow);
         let allow_bytes = postcard::to_allocvec(&allow).unwrap();

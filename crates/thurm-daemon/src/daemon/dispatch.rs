@@ -1912,6 +1912,7 @@ impl Daemon {
                 message,
                 transcript_path,
                 pgrp,
+                None,
                 false,
             ),
             Request::AgentHookWithDecision {
@@ -1922,6 +1923,7 @@ impl Daemon {
                 message,
                 transcript_path,
                 pgrp,
+                cwd,
             } => self.handle_agent_hook(
                 pane,
                 agent,
@@ -1930,6 +1932,7 @@ impl Daemon {
                 message,
                 transcript_path,
                 pgrp,
+                cwd,
                 true,
             ),
             Request::AgentExplain { pane } => {
@@ -2091,12 +2094,11 @@ impl Daemon {
                         Ok(())
                     },
                     |p, st| {
+                        let screen = st.term.screen_text();
                         let keys = st
                             .agent
-                            .answer_permission(prompt, allow)
-                            .ok_or_else(|| {
-                                "that permission prompt is no longer showing".to_owned()
-                            })?;
+                            .answer_permission_on_screen(prompt, allow, &screen)
+                            .map_err(str::to_owned)?;
                         self.used_by(client, st);
                         p.write(keys.to_vec());
                         Ok(Vec::new())
@@ -2841,7 +2843,37 @@ impl Daemon {
         message: Option<String>,
         transcript_path: Option<String>,
         pgrp: Option<u32>,
+        hook_cwd: Option<String>,
         native_decision: bool,
+    ) -> Result<Response, String> {
+        self.handle_agent_hook_inner(
+            pane,
+            agent,
+            event,
+            session_id,
+            message,
+            transcript_path,
+            pgrp,
+            hook_cwd,
+            native_decision,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_agent_hook_inner(
+        self: &Arc<Self>,
+        pane: PaneId,
+        agent: String,
+        event: String,
+        session_id: Option<String>,
+        message: Option<String>,
+        transcript_path: Option<String>,
+        pgrp: Option<u32>,
+        hook_cwd: Option<String>,
+        native_decision: bool,
+        #[cfg(test)] after_poll: Option<Box<dyn FnOnce()>>,
     ) -> Result<Response, String> {
         if agent == "agy" && event != "session-title" {
             self.pane(pane)
@@ -2875,6 +2907,7 @@ impl Daemon {
             Poll {
                 generation: u64,
                 reader: crate::transcript::TitleReader,
+                opened_prompt_id: Option<u64>,
                 before_agent: Option<AgentState>,
                 before_notice: Option<NoticeState>,
             },
@@ -2927,9 +2960,10 @@ impl Daemon {
                 }
                 return HookPhase::Done(!st.agent_subscribers.is_empty());
             }
-            if event == "permission-prompt"
-                && let Some(pid) = st.agent.hook_permission_id()
-            {
+            let opened_prompt_id = (event == "permission-prompt")
+                .then(|| st.agent.hook_permission_id())
+                .flatten();
+            if let Some(pid) = opened_prompt_id {
                 st.agent.set_policy_pending(pid, true);
             }
             // Hooks without a path (Notification) keep following the current file.
@@ -2942,25 +2976,36 @@ impl Daemon {
                 return HookPhase::Poll {
                     generation,
                     reader,
+                    opened_prompt_id,
                     before_agent,
                     before_notice,
                 };
             }
             let refreshed = st.agent.refresh();
-            if event == "permission-prompt"
-                && let Some(prompt_id) = st.agent.permission_prompt()
+            if let Some(prompt_id) = opened_prompt_id
+                && st.agent.permission_prompt() == Some(prompt_id)
             {
                 st.agent.set_policy_pending(prompt_id, true);
                 if let Some(new) = refreshed {
                     st.info.agent = new;
                     st.info.title = pane_title(st, st.info.foreground.as_ref());
                 }
+                // Synchronous PermissionRequest hooks must evaluate in the tool's own reported
+                // working directory (failing closed if absent) rather than the pane shell's cwd.
+                let (eval_cwd, eval_repo_root) = if native_decision {
+                    (hook_cwd.clone(), None)
+                } else {
+                    (
+                        st.info.cwd.clone(),
+                        st.info.git.as_ref().map(|g| g.root.clone()),
+                    )
+                };
                 let snap = PolicyEvalSnapshot {
                     prompt_id,
                     agent_kind: agent.clone(),
                     verbatim_request: st.agent.permission_request(),
-                    cwd: st.info.cwd.clone(),
-                    cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
+                    cwd: eval_cwd,
+                    cached_repo_root: eval_repo_root,
                     consecutive_auto_denies: st.agent.consecutive_auto_denies(),
                     before_agent,
                     before_notice,
@@ -2970,7 +3015,11 @@ impl Daemon {
                     subs: !st.agent_subscribers.is_empty(),
                 };
             }
-            st.agent.clear_policy_pending();
+            if let Some(pid) = opened_prompt_id {
+                st.agent.set_policy_pending(pid, false);
+            } else {
+                st.agent.clear_policy_pending();
+            }
             if let Some(new) = refreshed {
                 let events = self.agent_notifications_with_notice(
                     pane,
@@ -2996,39 +3045,61 @@ impl Daemon {
             HookPhase::Poll {
                 generation,
                 mut reader,
+                opened_prompt_id,
                 before_agent,
                 before_notice,
             } => {
                 reader.poll();
+                #[cfg(test)]
+                if let Some(f) = after_poll {
+                    f();
+                }
                 self.with_awake_pane(pane, |p, st| {
                     self.flush_pending_meta(p, st);
                     if !st.info.alive
                         || (st.agent.public_report_active() && event != "session-title")
                     {
-                        st.agent.clear_policy_pending();
+                        if let Some(pid) = opened_prompt_id {
+                            st.agent.set_policy_pending(pid, false);
+                        } else {
+                            st.agent.clear_policy_pending();
+                        }
                         return (false, None);
                     }
                     st.agent.apply_polled_transcript(generation, reader, true);
                     let refreshed = st.agent.refresh();
-                    if event == "permission-prompt"
-                        && let Some(prompt_id) = st.agent.permission_prompt()
-                    {
-                        st.agent.set_policy_pending(prompt_id, true);
-                        if let Some(new) = refreshed {
-                            st.info.agent = new;
-                            st.info.title = pane_title(st, st.info.foreground.as_ref());
+                    if let Some(prompt_id) = opened_prompt_id {
+                        if st.agent.permission_prompt() == Some(prompt_id) {
+                            st.agent.set_policy_pending(prompt_id, true);
+                            if let Some(new) = refreshed {
+                                st.info.agent = new;
+                                st.info.title = pane_title(st, st.info.foreground.as_ref());
+                            }
+                            let (eval_cwd, eval_repo_root) = if native_decision {
+                                (hook_cwd.clone(), None)
+                            } else {
+                                (
+                                    st.info.cwd.clone(),
+                                    st.info.git.as_ref().map(|g| g.root.clone()),
+                                )
+                            };
+                            let snap = PolicyEvalSnapshot {
+                                prompt_id,
+                                agent_kind: agent.clone(),
+                                verbatim_request: st.agent.permission_request(),
+                                cwd: eval_cwd,
+                                cached_repo_root: eval_repo_root,
+                                consecutive_auto_denies: st.agent.consecutive_auto_denies(),
+                                before_agent,
+                                before_notice,
+                            };
+                            return (!st.agent_subscribers.is_empty(), Some(snap));
                         }
-                        let snap = PolicyEvalSnapshot {
-                            prompt_id,
-                            agent_kind: agent.clone(),
-                            verbatim_request: st.agent.permission_request(),
-                            cwd: st.info.cwd.clone(),
-                            cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
-                            consecutive_auto_denies: st.agent.consecutive_auto_denies(),
-                            before_agent,
-                            before_notice,
-                        };
-                        return (!st.agent_subscribers.is_empty(), Some(snap));
+                        // This hook's prompt was superseded or answered while polling the
+                        // transcript: clear pending only if it still owns the ID and bail out
+                        // without touching a newer prompt.
+                        st.agent.set_policy_pending(prompt_id, false);
+                        return (!st.agent_subscribers.is_empty(), None);
                     }
                     st.agent.clear_policy_pending();
                     if let Some(new) = refreshed {
@@ -3168,7 +3239,7 @@ impl Daemon {
                                 }
                                 self.state_notify.notify();
                             } else {
-                                st.agent.clear_policy_pending();
+                                st.agent.set_policy_pending(snap.prompt_id, false);
                             }
                         });
                     }
@@ -3178,7 +3249,7 @@ impl Daemon {
                     if st.agent.permission_prompt() != Some(snap.prompt_id)
                         || !st.agent.is_policy_pending()
                     {
-                        st.agent.clear_policy_pending();
+                        st.agent.set_policy_pending(snap.prompt_id, false);
                         return;
                     }
                     st.agent.set_policy_pending(snap.prompt_id, false);
@@ -3210,6 +3281,10 @@ impl Daemon {
             }
 
             if record_audit && policy_cfg.audit_enabled {
+                // Synchronous PermissionRequest hooks carry raw tool arguments (e.g. Bash commands
+                // or MCP inputs that may hold literal tokens/credentials). Keep them in memory for
+                // live review and policy matching, but omit raw arguments from plaintext audit logs.
+                let audit_verbatim = (!native_decision).then_some(snap.verbatim_request).flatten();
                 let entry = self
                     .policy_audit
                     .lock()
@@ -3219,7 +3294,7 @@ impl Daemon {
                         workspace,
                         repo_root: eval.repo_root,
                         tool: eval.tool,
-                        verbatim_request: snap.verbatim_request,
+                        verbatim_request: audit_verbatim,
                         decision: audit_decision,
                         rule_name: eval.rule_name,
                         safety_override: audit_override,

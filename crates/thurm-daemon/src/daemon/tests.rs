@@ -15156,15 +15156,6 @@ fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
             limit: Some(10),
         }),
         Request::ClearPolicyAudit,
-        Request::AgentHookWithDecision {
-            pane: 1,
-            agent: "claude".into(),
-            event: "permission-prompt".into(),
-            session_id: None,
-            message: Some("Bash: echo hi".into()),
-            transcript_path: None,
-            pgrp: None,
-        },
         Request::RegisterPushDevice {
             device: "d-wg".into(),
             relay: "http://127.0.0.1:8080".into(),
@@ -15178,6 +15169,24 @@ fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
             "WireGuard caller must be denied privileged request"
         );
     }
+    assert_eq!(
+        daemon
+            .dispatch(
+                &wg_client,
+                Request::AgentHookWithDecision {
+                    pane: 1,
+                    agent: "claude".into(),
+                    event: "permission-prompt".into(),
+                    session_id: None,
+                    message: Some("Bash: echo hi".into()),
+                    transcript_path: None,
+                    pgrp: None,
+                    cwd: None,
+                },
+            )
+            .unwrap_err(),
+        "not allowed over wireguard"
+    );
     assert!(!daemon.shutdown.load(Ordering::Acquire));
 
     // Extension APIs: SETTINGS_GET, ACTIONS_REGISTER, plugins.* mutations, and running local desktop actions fail closed.
@@ -19621,6 +19630,117 @@ mod ai_and_replay_tests {
             "PaneClosed must dequeue after queued PaneIdentity, got {second:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_hook_polling_interleaving_never_steals_newer_prompt_decision() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-hook-poll-interleave-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let transcript = dir.join("claude.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"message\":\"hi\"}\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.policy.default = thurm_config::PolicyDefault::Ask;
+        cfg.agents.policy.rules.push(thurm_config::AgentPolicyRule {
+            name: "allow-cargo".into(),
+            action: thurm_config::PolicyAction::Allow,
+            agents: Vec::new(),
+            tools: vec!["Bash".into()],
+            command_glob: Some("cargo *".into()),
+            command_regex: None,
+            path_glob: None,
+            workspace: None,
+            repo: None,
+            within_repo: None,
+            allow_outside_repo: false,
+            allow_shell_operators: false,
+            allow_destructive: false,
+        });
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    cwd: Some(repo.display().to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let fg = daemon
+            .with_pane(pane, |_, st| st.pty.foreground_pgrp())
+            .unwrap();
+
+        let replaced_prompt_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let daemon_for_interleave = Arc::clone(&daemon);
+        let replaced_for_interleave = Arc::clone(&replaced_prompt_id);
+        let first_resp = daemon
+            .handle_agent_hook_inner(
+                pane,
+                "claude".into(),
+                "permission-prompt".into(),
+                Some("sess-1".into()),
+                Some("Bash: git push".into()),
+                Some(transcript.display().to_string()),
+                fg,
+                Some(repo.display().to_string()),
+                true,
+                Some(Box::new(move || {
+                    daemon_for_interleave
+                        .with_pane(pane, |_, st| {
+                            assert!(st.agent.apply_hook_with_options(
+                                fg,
+                                "claude",
+                                "Claude Code",
+                                "permission-prompt",
+                                Some("sess-1".into()),
+                                Some("Bash: cargo test".into()),
+                                true,
+                            ));
+                            let new_pid = st.agent.hook_permission_id().expect("new prompt id");
+                            st.agent.set_policy_pending(new_pid, true);
+                            let _ = st.agent.refresh();
+                            replaced_for_interleave.store(new_pid, Ordering::SeqCst);
+                        })
+                        .unwrap();
+                })),
+            )
+            .unwrap();
+
+        // Hook 1's prompt was superseded during transcript polling: it must return Response::Ok
+        // and must never steal Hook 2's policy-Allow decision or clear Hook 2's policy_pending flag.
+        assert!(
+            matches!(first_resp, Response::Ok),
+            "superseded hook must return Response::Ok, got {first_resp:?}"
+        );
+        let new_pid = replaced_prompt_id.load(Ordering::SeqCst);
+        assert_ne!(new_pid, 0);
+        daemon
+            .with_pane(pane, |_, st| {
+                assert_eq!(st.agent.permission_prompt(), Some(new_pid));
+                assert_eq!(
+                    st.agent.permission_request().as_deref(),
+                    Some("Bash: cargo test")
+                );
+                assert!(
+                    st.agent.is_policy_pending(),
+                    "superseded hook must not clear newer prompt's policy_pending flag"
+                );
+            })
+            .unwrap();
+
+        daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
