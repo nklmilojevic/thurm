@@ -869,8 +869,12 @@ impl Daemon {
                             String::new()
                         };
                         let tail = crate::agents::tail(&screen, 20);
+                        let term_gen = st.term.generation();
                         let pane_st = &mut *st;
                         pane_st.agent.saw_title(pane_st.term.title());
+                        let _ = pane_st
+                            .agent
+                            .confirm_permission_dialog_from_screen(term_gen, &tail);
                         if let Some(new) = st.agent.update_without_transcript_io(
                             &defs,
                             fg.as_ref(),
@@ -970,7 +974,7 @@ impl Daemon {
         after: Option<&AgentState>,
         after_notice: Option<NoticeState>,
     ) -> Vec<Outgoing> {
-        if st.agent.is_policy_pending() {
+        if st.agent.is_policy_pending() || st.agent.is_permission_dialog_pending() {
             return Vec::new();
         }
         let (n, ai_cfg) = {

@@ -887,8 +887,11 @@ fn claude_permission_request_native_decision_and_notification_dedup() {
     ));
     let _ = std::fs::remove_dir_all(&base);
     let repo = base.join("allowed-repo");
+    let space_dir = base.join("allowed-repo ");
     let other_dir = base.join("outside-dir");
+    let trigger_path = base.join("emit-dialog.txt");
     std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&space_dir).unwrap();
     std::fs::create_dir_all(&other_dir).unwrap();
     run_git(&repo, &["init"]);
 
@@ -933,15 +936,16 @@ command_glob = "rm *"
         "daemon must advertise CAP_HOOK_DECISION"
     );
 
-    // Raw-mode PTY fixture that prints every received byte as `<xx>` so stray `\r` (`<0d>`)
-    // or Escape (`<1b>`) bytes cannot hide behind blank-line capture trimming.
+    // Raw-mode PTY fixture that prints every received byte as `<xx>` (so stray `\r` / Escape
+    // bytes cannot hide behind blank-line capture trimming) and also emits any bytes dropped into
+    // `trigger_path` so tests can simulate Claude mounting a TUI dialog without sending PTY input.
+    let py_script = format!(
+        "import os, select, tty\ntrig = {:?}\ntty.setraw(0)\nos.write(1, b'READY\\r\\n')\nwhile True:\n r, _, _ = select.select([0], [], [], 0.02)\n if r:\n  b = os.read(0, 1)\n  if not b: break\n  os.write(1, ('<%02x>' % b[0]).encode())\n if os.path.exists(trig):\n  with open(trig, 'rb') as f: data = f.read()\n  os.unlink(trig)\n  os.write(1, data)\n",
+        trigger_path.display().to_string()
+    );
     let Response::PaneCreated { pane } = client
         .request(Request::CreatePane(CreatePane {
-            command: Some(vec![
-                "python3".into(),
-                "-c".into(),
-                "import os, tty; tty.setraw(0); os.write(1, b'READY\\r\\n')\nwhile True:\n b = os.read(0, 1)\n if not b: break\n os.write(1, ('<%02x>' % b[0]).encode())\n".into(),
-            ]),
+            command: Some(vec!["python3".into(), "-c".into(), py_script]),
             cwd: Some(repo.display().to_string()),
             size: PaneSize {
                 cols: 120,
@@ -1013,9 +1017,8 @@ command_glob = "rm *"
             .is_err()
     );
 
-    // 2. Ask decision returns Response::Ok, stores verbatim request, emits NotifyPrompt,
-    //    rejects early PTY answers before the dialog mounts, and suppresses delayed generic
-    //    Notification(permission_prompt) follow-ups.
+    // 2. Ask decision returns Response::Ok and MUST NOT advertise an actionable PendingPrompt or
+    //    NotifyPrompt before Claude Code actually mounts its permission dialog on fresh output.
     let secret_marker = "sk-secret-audit-marker-9999";
     let ask_cmd = format!("Bash: curl -H \"Authorization: Bearer {secret_marker}\" https://example.com");
     let resp = client
@@ -1032,113 +1035,62 @@ command_glob = "rm *"
         .unwrap();
     assert!(matches!(resp, Response::Ok), "{resp:?}");
 
-    let Response::PendingPromptV2(Some(first_prompt)) = client
-        .request(Request::GetPendingPromptV2 { pane })
-        .unwrap()
-    else {
-        panic!("expected PendingPromptV2 for Ask");
-    };
-    assert_eq!(first_prompt.request.as_deref(), Some(ask_cmd.as_str()));
+    assert!(
+        matches!(
+            client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+            Response::PendingPromptV2(None)
+        ),
+        "must not advertise actionable PendingPrompt before dialog mounts"
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let early_events = drain_events(&rx);
+    assert!(
+        !early_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "must not emit premature NotifyPrompt before dialog mounts: {early_events:?}"
+    );
 
-    // Wait for the initial NotifyPrompt matching pane, prompt ID, and verbatim request.
+    // Now Claude mounts its dialog on fresh PTY output: monitor confirms readiness and broadcasts
+    // Event::NotifyPrompt carrying the verbatim request and actionable prompt ID.
+    std::fs::write(
+        &trigger_path,
+        b"Bash: curl example.com\r\nDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. Yes, don't ask again\r\n  3. No\r\n",
+    )
+    .unwrap();
+    let _ = wait_screen_contains("1. Yes");
+
     let notify_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_initial_notify = false;
+    let mut first_prompt_id = None;
     while Instant::now() < notify_deadline {
         if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
             && let Event::NotifyPrompt {
                 pane: p,
-                permission,
+                permission: Some(pid),
                 request,
                 ..
             } = ev
             && p == pane
-            && permission == Some(first_prompt.prompt)
         {
             assert_eq!(request.as_deref(), Some(ask_cmd.as_str()));
-            saw_initial_notify = true;
+            first_prompt_id = Some(pid);
             break;
         }
     }
-    assert!(
-        saw_initial_notify,
-        "expected initial Event::NotifyPrompt before checking deduplication"
-    );
+    let first_prompt_id = first_prompt_id.expect("expected Event::NotifyPrompt once dialog mounted");
 
-    // Early PTY answer before the dialog has mounted must fail without clearing the prompt or
-    // writing keystrokes to the PTY.
-    assert!(
-        client
-            .request(Request::AnswerPermission {
-                pane,
-                prompt: first_prompt.prompt,
-                allow: true,
-            })
-            .is_err(),
-        "early AnswerPermission must fail before dialog mounts"
-    );
-    assert!(
-        client
-            .request(Request::AnswerPermissionWith {
-                pane,
-                prompt: first_prompt.prompt,
-                action: PermissionAction::AllowOnce,
-            })
-            .is_err(),
-        "early AnswerPermissionWith must fail before dialog mounts"
-    );
-    client
-        .request(Request::Input {
-            pane,
-            data: b"E".to_vec(),
-        })
-        .unwrap();
-    let after_early = wait_screen_contains("<45>");
-    assert!(
-        !after_early.contains("<0d>") && !after_early.contains("<1b>"),
-        "early PTY answer must not write CR or Esc: {after_early:?}"
-    );
-    // Input cleared the pending prompt; reopen a fresh native Ask to test Notification dedup.
-    let resp = client
-        .request(Request::AgentHookWithDecision {
-            pane,
-            agent: "claude".into(),
-            event: "permission-prompt".into(),
-            session_id: Some("sess-claude".into()),
-            message: Some("Bash: git push origin main".into()),
-            transcript_path: None,
-            pgrp,
-            cwd: Some(repo.display().to_string()),
-        })
-        .unwrap();
-    assert!(matches!(resp, Response::Ok), "{resp:?}");
-    let Response::PendingPromptV2(Some(dedup_prompt)) = client
+    let Response::PendingPromptV2(Some(first_prompt)) = client
         .request(Request::GetPendingPromptV2 { pane })
         .unwrap()
     else {
-        panic!("expected PendingPromptV2 for dedup test");
+        panic!("expected PendingPromptV2 after dialog mounted");
     };
-    let notify_deadline2 = Instant::now() + Duration::from_secs(5);
-    let mut saw_dedup_notify = false;
-    while Instant::now() < notify_deadline2 {
-        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
-            && let Event::NotifyPrompt {
-                pane: p,
-                permission,
-                request,
-                ..
-            } = ev
-            && p == pane
-            && permission == Some(dedup_prompt.prompt)
-        {
-            assert_eq!(request.as_deref(), Some("Bash: git push origin main"));
-            saw_dedup_notify = true;
-            break;
-        }
-    }
-    assert!(saw_dedup_notify, "expected NotifyPrompt for dedup prompt");
+    assert_eq!(first_prompt.prompt, first_prompt_id);
+    assert_eq!(first_prompt.request.as_deref(), Some(ask_cmd.as_str()));
 
     // Delayed generic Notification(permission_prompt) with matching session_id and pgrp must NOT
-    // clobber verbatim request or re-notify, and confirms the dialog is ready for PTY answers.
+    // clobber verbatim request or broadcast a duplicate notification.
     let _ = client
         .request(Request::AgentHook {
             pane,
@@ -1156,11 +1108,8 @@ command_glob = "rm *"
     else {
         panic!("expected preserved PendingPromptV2 after generic Notification");
     };
-    assert_eq!(after_notif.prompt, dedup_prompt.prompt);
-    assert_eq!(
-        after_notif.request.as_deref(),
-        Some("Bash: git push origin main")
-    );
+    assert_eq!(after_notif.prompt, first_prompt_id);
+    assert_eq!(after_notif.request.as_deref(), Some(ask_cmd.as_str()));
     std::thread::sleep(Duration::from_millis(120));
     let follow_events = drain_events(&rx);
     assert!(
@@ -1171,27 +1120,94 @@ command_glob = "rm *"
         "generic Notification follow-up must not broadcast duplicate NotifyPrompt: {follow_events:?}"
     );
 
-    // Once the delayed Notification confirms the dialog is mounted, retrying AnswerPermission
-    // succeeds and delivers Enter (`<0d>`) to the PTY.
+    // Answering the now-mounted prompt succeeds and delivers Enter (`<0d>`) to the PTY.
     client
         .request(Request::AnswerPermission {
             pane,
-            prompt: dedup_prompt.prompt,
+            prompt: first_prompt_id,
             allow: true,
         })
         .unwrap();
     let _ = wait_screen_contains("<0d>");
-    client
-        .request(Request::Input {
-            pane,
-            data: b"R".to_vec(),
-        })
-        .unwrap();
-    let _ = wait_screen_contains("<52>");
     send_hook(&client, pane, "claude", "tool-complete", None);
 
-    // 3. Cross-repo / missing cwd must NOT reuse the pane shell's `allowed-repo` cwd to auto-allow.
-    for outside_cwd in [Some(other_dir.display().to_string()), None] {
+    // 3. Stale-screen protection: the prior dialog text (`1. Yes / 3. No`) is STILL on screen,
+    //    so a second synchronous PermissionRequest must NOT confirm prematurely against it, and
+    //    instead waits until fresh output or delayed Notification(permission_prompt) confirms it.
+    let _ = drain_events(&rx);
+    let resp2 = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: git push origin main".into()),
+            transcript_path: None,
+            pgrp,
+            cwd: Some(repo.display().to_string()),
+        })
+        .unwrap();
+    assert!(matches!(resp2, Response::Ok), "{resp2:?}");
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        matches!(
+            client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+            Response::PendingPromptV2(None)
+        ),
+        "stale dialog on screen must not prematurely confirm a new PermissionRequest"
+    );
+    let stale_events = drain_events(&rx);
+    assert!(
+        !stale_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "stale dialog on screen must not emit NotifyPrompt: {stale_events:?}"
+    );
+    // Delayed Notification(permission_prompt) confirms readiness and publishes the preserved
+    // verbatim request once.
+    let _ = client
+        .request(Request::AgentHook {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Claude needs your permission to use Bash".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    let notify_deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_fallback_notify = false;
+    while Instant::now() < notify_deadline2 {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
+            && let Event::NotifyPrompt {
+                pane: p,
+                permission: Some(_),
+                request,
+                ..
+            } = ev
+            && p == pane
+        {
+            assert_eq!(request.as_deref(), Some("Bash: git push origin main"));
+            saw_fallback_notify = true;
+            break;
+        }
+    }
+    assert!(
+        saw_fallback_notify,
+        "delayed Notification fallback must publish preserved verbatim NotifyPrompt"
+    );
+    send_hook(&client, pane, "claude", "tool-complete", None);
+
+    // 4. Cross-repo, trailing-space, relative, and missing cwd must NOT reuse the pane shell's
+    //    `allowed-repo` cwd to auto-allow.
+    for outside_cwd in [
+        Some(other_dir.display().to_string()),
+        Some(space_dir.display().to_string()),
+        Some(".".to_owned()),
+        None,
+    ] {
         let outside_resp = client
             .request(Request::AgentHookWithDecision {
                 pane,
@@ -1211,7 +1227,16 @@ command_glob = "rm *"
         send_hook(&client, pane, "claude", "tool-complete", None);
     }
 
-    // 4. Policy Allow returns Response::HookDecision(Allow) and writes ZERO PTY bytes.
+    // Mark baseline before native Allow / Deny byte checks.
+    client
+        .request(Request::Input {
+            pane,
+            data: b"R".to_vec(),
+        })
+        .unwrap();
+    let _ = wait_screen_contains("<52>");
+
+    // 5. Policy Allow returns Response::HookDecision(Allow) and writes ZERO PTY bytes.
     let allow_resp = client
         .request(Request::AgentHookWithDecision {
             pane,
@@ -1251,7 +1276,7 @@ command_glob = "rm *"
         "native Allow wrote unexpected PTY bytes: {between_retry_and_allow:?}"
     );
 
-    // 5. Policy Deny returns Response::HookDecision(Deny { message }) and writes ZERO PTY bytes.
+    // 6. Policy Deny returns Response::HookDecision(Deny { message }) and writes ZERO PTY bytes.
     let deny_resp = client
         .request(Request::AgentHookWithDecision {
             pane,
@@ -1290,7 +1315,7 @@ command_glob = "rm *"
         "native Deny wrote unexpected PTY bytes: {between_allow_and_deny:?}"
     );
 
-    // 6. Verify policy audit recorded Ask, Allow, and Deny metadata while omitting raw tool
+    // 7. Verify policy audit recorded Ask, Allow, and Deny metadata while omitting raw tool
     //    arguments (including synthetic secrets) from both RPC responses and persisted disk JSON.
     let Response::PolicyAudit(audit) = client
         .request(Request::GetPolicyAudit(PolicyAuditQuery {

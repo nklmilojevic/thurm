@@ -19728,9 +19728,9 @@ mod ai_and_replay_tests {
         assert_ne!(new_pid, 0);
         daemon
             .with_pane(pane, |_, st| {
-                assert_eq!(st.agent.permission_prompt(), Some(new_pid));
+                assert_eq!(st.agent.active_permission_prompt_id(), Some(new_pid));
                 assert_eq!(
-                    st.agent.permission_request().as_deref(),
+                    st.agent.active_permission_request().as_deref(),
                     Some("Bash: cargo test")
                 );
                 assert!(

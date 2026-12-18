@@ -282,8 +282,8 @@ impl Daemon {
                         let is_agent = fg
                             .as_ref()
                             .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
+                        let generation = st.term.generation();
                         let (screen, tail) = if is_agent || st.agent.state().is_some() {
-                            let generation = st.term.generation();
                             screen_cache.get_or_extract(
                                 pane.id,
                                 generation,
@@ -296,6 +296,9 @@ impl Daemon {
                         };
                         let pane_st = &mut *st;
                         pane_st.agent.saw_title(pane_st.term.title());
+                        let _ = pane_st
+                            .agent
+                            .confirm_permission_dialog_from_screen(generation, tail);
                         if let Some(new) = st.agent.update_without_transcript_io(
                             &defs,
                             fg.as_ref(),

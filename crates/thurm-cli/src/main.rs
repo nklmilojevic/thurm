@@ -950,14 +950,18 @@ fn prepare_agent_hook(
     let is_claude_permission_request = agent == "claude"
         && event == "permission-prompt"
         && hooks::is_claude_permission_request(payload);
-    // Exact tool working directory reported by Claude Code's hook payload (never trimmed so
-    // directory names with edge spaces aren't silently rewritten).
+    // Exact absolute tool working directory reported by Claude Code's hook payload (never trimmed
+    // so directory names with leading/trailing spaces are never rewritten to another directory).
     let cwd = is_claude_permission_request
         .then(|| {
             payload
                 .get("cwd")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.chars().any(char::is_control)
+                        && std::path::Path::new(s).is_absolute()
+                })
                 .map(str::to_owned)
         })
         .flatten();

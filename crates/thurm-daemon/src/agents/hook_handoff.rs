@@ -123,6 +123,8 @@ impl AgentTracker {
             permission_request: None,
             permission_from_request: false,
             permission_dialog_confirmed: false,
+            permission_opened_term_gen: None,
+            permission_opened_tail_hash: None,
             policy_pending: false,
             permission_escalated: saved.permission_escalated,
             policy_rule: saved.policy_rule,

@@ -1564,7 +1564,14 @@ struct RepoContext {
 }
 
 fn resolve_repo_context(cwd: Option<&str>, cached_repo: Option<&str>) -> RepoContext {
-    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+    // Preserve exact directory names (never trim surrounding whitespace, which could rewrite
+    // `/tmp/repo ` into `/tmp/repo`) and require an absolute path without control chars so
+    // relative paths are never resolved against `thurmd`'s own working directory.
+    let Some(cwd_str) = cwd.filter(|s| {
+        !s.is_empty()
+            && !s.chars().any(char::is_control)
+            && Path::new(s).is_absolute()
+    }) else {
         return RepoContext {
             canonical_cwd: None,
             canonical_repo: None,
@@ -2928,6 +2935,48 @@ mod tests {
         assert_eq!(deny_res.decision, PolicyDecisionKind::Deny);
         assert_eq!(deny_res.rule_name.as_deref(), Some("deny-in-repo-cargo"));
 
+        // `resolve_repo_context` must preserve exact directory names (never trimming a trailing
+        // space onto an allowed repo) and reject relative paths.
+        let space_dir = std::env::temp_dir().join(format!(
+            "thurm-policy-sandbox-flag-{} ",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&space_dir);
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let space_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(space_dir.to_string_lossy().into_owned()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_ne!(
+            space_res.decision,
+            PolicyDecisionKind::Allow,
+            "trailing-space directory must not normalize into the allowed repo"
+        );
+        let rel_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(".".into()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_ne!(
+            rel_res.decision,
+            PolicyDecisionKind::Allow,
+            "relative cwd must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&space_dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

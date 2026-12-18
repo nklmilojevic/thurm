@@ -144,8 +144,14 @@ struct HookState {
     /// follow-up does not clobber it or broadcast a duplicate notification.
     permission_from_request: bool,
     /// True once a synchronous `PermissionRequest` prompt has been confirmed as mounted (either by
-    /// a delayed `Notification(permission_prompt)` follow-up or screen inspection).
+    /// a delayed `Notification(permission_prompt)` follow-up or fresh screen output after opening).
     permission_dialog_confirmed: bool,
+    /// Terminal generation captured when a synchronous `PermissionRequest` prompt opened, so
+    /// stale permission dialogs left on screen before the hook fired cannot falsely confirm it.
+    permission_opened_term_gen: Option<u64>,
+    /// Hash of the screen tail captured when a synchronous `PermissionRequest` prompt opened,
+    /// ensuring screen confirmation requires visible dialog changes after the hook fired.
+    permission_opened_tail_hash: Option<u64>,
     /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
     /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
     policy_pending: bool,
@@ -192,6 +198,8 @@ impl AgentTracker {
             h.permission_request = None;
             h.permission_from_request = false;
             h.permission_dialog_confirmed = false;
+            h.permission_opened_term_gen = None;
+            h.permission_opened_tail_hash = None;
             h.policy_pending = false;
             h.permission_escalated = false;
             h.policy_rule = None;
@@ -227,9 +235,10 @@ impl AgentTracker {
         }
     }
 
-    /// The hooked agent's permission prompt, while it shows untouched: what a notification
-    /// offers to answer.
-    pub fn permission_prompt(&self) -> Option<u64> {
+    /// The hooked agent's active permission prompt ID, including a synchronous
+    /// `PermissionRequest` prompt whose interactive TUI dialog has not mounted yet.
+    /// Use [`Self::permission_prompt`] when advertising or accepting PTY-backed approvals.
+    pub fn active_permission_prompt_id(&self) -> Option<u64> {
         let h = self.hook.as_ref()?;
         let shown = self
             .current
@@ -237,6 +246,76 @@ impl AgentTracker {
             .is_some_and(|s| s.hooked && s.kind == h.kind && s.status == AgentStatus::NeedsInput);
         h.permission
             .filter(|_| shown && h.status == AgentStatus::NeedsInput)
+    }
+
+    /// The hooked agent's permission prompt, while it shows untouched and is ready to accept
+    /// PTY-backed approval actions (what a notification / `PendingPrompt` advertises).
+    pub fn permission_prompt(&self) -> Option<u64> {
+        let h = self.hook.as_ref()?;
+        if h.permission_from_request && !h.permission_dialog_confirmed {
+            return None;
+        }
+        self.active_permission_prompt_id()
+    }
+
+    /// True while a synchronous `PermissionRequest` prompt is waiting for its interactive TUI
+    /// dialog to mount before advertising actionable approval prompts/notifications.
+    pub fn is_permission_dialog_pending(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| {
+            h.status == AgentStatus::NeedsInput
+                && h.permission.is_some()
+                && h.permission_from_request
+                && !h.permission_dialog_confirmed
+        })
+    }
+
+    /// Records the terminal generation and screen-tail hash observed when synchronous permission
+    /// prompt `prompt` opened, so only fresh post-hook screen output can confirm the dialog.
+    pub fn set_permission_open_baseline(&mut self, prompt: u64, term_gen: u64, screen_tail: &str) {
+        if let Some(h) = &mut self.hook
+            && h.permission == Some(prompt)
+            && h.permission_from_request
+        {
+            h.permission_opened_term_gen = Some(term_gen);
+            h.permission_opened_tail_hash = Some(screen_hash(screen_tail));
+        }
+    }
+
+    /// Confirms that a pending synchronous `PermissionRequest` prompt has mounted its interactive
+    /// dialog on `screen_tail`, requiring both a newer terminal generation and changed tail text
+    /// relative to when the hook arrived so stale dialogs from prior prompts never trigger early
+    /// readiness.
+    pub fn confirm_permission_dialog_from_screen(&mut self, term_gen: u64, screen_tail: &str) -> bool {
+        let Some(h) = &mut self.hook else {
+            return false;
+        };
+        if !h.permission_from_request
+            || h.permission_dialog_confirmed
+            || h.status != AgentStatus::NeedsInput
+            || h.permission.is_none()
+        {
+            return false;
+        }
+        if h.permission_opened_term_gen
+            .is_none_or(|opened| term_gen <= opened)
+        {
+            return false;
+        }
+        if h.permission_opened_tail_hash == Some(screen_hash(screen_tail)) {
+            return false;
+        }
+        if !screen_shows_permission_dialog(screen_tail) {
+            return false;
+        }
+        h.permission_dialog_confirmed = true;
+        true
+    }
+
+    /// Exact un-summarized permission request text for the active untouched permission prompt,
+    /// including unconfirmed synchronous prompts (for internal policy evaluation).
+    pub fn active_permission_request(&self) -> Option<String> {
+        self.active_permission_prompt_id()?;
+        self.hook.as_ref()?.permission_request.clone()
     }
 
     /// Exact un-summarized permission request text for the active untouched permission prompt,
@@ -310,7 +389,7 @@ impl AgentTracker {
         escalated: bool,
         rule_name: Option<String>,
     ) {
-        if self.permission_prompt() == Some(prompt)
+        if self.active_permission_prompt_id() == Some(prompt)
             && let Some(h) = &mut self.hook
         {
             h.permission_escalated = escalated;
@@ -348,19 +427,14 @@ impl AgentTracker {
         }
     }
 
-    fn ensure_pty_answer_ready(&self, prompt: u64, screen: &str) -> Result<(), &'static str> {
-        if self.permission_prompt() != Some(prompt) {
-            return Err("that permission prompt is no longer showing");
+    fn ensure_pty_answer_ready(&self, prompt: u64) -> Result<(), &'static str> {
+        if self.permission_prompt() == Some(prompt) {
+            return Ok(());
         }
-        if self
-            .hook
-            .as_ref()
-            .is_some_and(|h| h.permission_from_request && !h.permission_dialog_confirmed)
-            && !screen_shows_permission_dialog(screen)
-        {
+        if self.active_permission_prompt_id() == Some(prompt) && self.is_permission_dialog_pending() {
             return Err("permission dialog is not ready yet; try again in a moment");
         }
-        Ok(())
+        Err("that permission prompt is no longer showing")
     }
 
     /// Answer permission prompt `prompt` if it still shows: the bytes to type, Enter for the
@@ -376,15 +450,17 @@ impl AgentTracker {
     }
 
     /// Answer permission prompt `prompt` over the PTY, confirming that synchronous
-    /// `PermissionRequest`-origin prompts have actually mounted their dialog on `screen` before
-    /// clearing the prompt or emitting keystrokes.
+    /// `PermissionRequest`-origin prompts have actually mounted their dialog on fresh post-hook
+    /// screen output before clearing the prompt or emitting keystrokes.
     pub fn answer_permission_on_screen(
         &mut self,
         prompt: u64,
         allow: bool,
+        term_gen: u64,
         screen: &str,
     ) -> Result<&'static [u8], &'static str> {
-        self.ensure_pty_answer_ready(prompt, screen)?;
+        let _ = self.confirm_permission_dialog_from_screen(term_gen, &tail(screen, 20));
+        self.ensure_pty_answer_ready(prompt)?;
         let keys: &'static [u8] = if allow { b"\r" } else { b"\x1b" };
         self.prompt.interrupted();
         self.user_answer(keys);
@@ -394,7 +470,7 @@ impl AgentTracker {
     /// Complete permission prompt `prompt` via a synchronous native hook decision (no PTY bytes
     /// written), transitioning `NeedsInput -> Working` and clearing the active prompt.
     pub fn complete_hook_decision(&mut self, prompt: u64) -> bool {
-        if self.permission_prompt() != Some(prompt) {
+        if self.active_permission_prompt_id() != Some(prompt) {
             return false;
         }
         self.mark_permission_answered();
@@ -417,7 +493,7 @@ impl AgentTracker {
         screen: &str,
         encode_paste: impl FnOnce(&str) -> Vec<u8>,
     ) -> Result<Vec<u8>, &'static str> {
-        self.ensure_pty_answer_ready(prompt, screen)?;
+        self.ensure_pty_answer_ready(prompt)?;
         match action {
             thurm_proto::PermissionAction::AllowOnce => {
                 self.mark_permission_answered();
@@ -672,6 +748,8 @@ impl AgentTracker {
                 permission_request: None,
                 permission_from_request: false,
                 permission_dialog_confirmed: false,
+                permission_opened_term_gen: None,
+                permission_opened_tail_hash: None,
                 policy_pending: false,
                 permission_escalated: false,
                 policy_rule: None,
@@ -686,6 +764,8 @@ impl AgentTracker {
         h.permission_request = None;
         h.permission_from_request = false;
         h.permission_dialog_confirmed = false;
+        h.permission_opened_term_gen = None;
+        h.permission_opened_tail_hash = None;
         h.policy_pending = false;
         h.permission_escalated = false;
         h.policy_rule = None;
@@ -1000,7 +1080,10 @@ impl AgentTracker {
             state.turn_ms = h.turn_ms;
             state.turns = h.turns;
             state.hooked = true;
-            state.permission = h.permission.filter(|_| h.status == AgentStatus::NeedsInput);
+            state.permission = h.permission.filter(|_| {
+                h.status == AgentStatus::NeedsInput
+                    && (!h.permission_from_request || h.permission_dialog_confirmed)
+            });
             state.topic = h
                 .transcript
                 .as_ref()
@@ -2956,12 +3039,21 @@ mod tests {
             true,
         ));
         t.refresh();
-        let first = t.pending_prompt(7).expect("active verbatim prompt");
-        assert_eq!(first.request.as_deref(), Some("Bash: cargo test"));
-        t.set_permission_policy_meta(first.prompt, true, Some("review-bash".into()));
+        // Before the interactive dialog mounts, the prompt is tracked internally (for policy /
+        // native hook completion) but NOT advertised as an actionable pending_prompt yet.
+        assert!(t.pending_prompt(7).is_none());
+        assert_eq!(t.state().unwrap().permission, None);
+        assert!(t.is_permission_dialog_pending());
+        let first_id = t.active_permission_prompt_id().expect("internal prompt id");
+        assert_eq!(
+            t.active_permission_request().as_deref(),
+            Some("Bash: cargo test")
+        );
+        t.set_permission_policy_meta(first_id, true, Some("review-bash".into()));
 
-        // ~6s later Claude fires generic Notification(permission_prompt): must be suppressed
-        // without changing prompt_id, verbatim request, or policy metadata.
+        // ~6s later Claude fires generic Notification(permission_prompt): must be deduplicated
+        // without changing prompt_id, verbatim request, or policy metadata, while confirming
+        // dialog readiness so pending_prompt_v2 is now advertised.
         assert!(!t.apply_hook_with_options(
             Some(1),
             "claude",
@@ -2972,14 +3064,16 @@ mod tests {
             false,
         ));
         t.refresh();
-        let after = t.pending_prompt_v2(7).expect("preserved prompt");
-        assert_eq!(after.prompt, first.prompt);
+        assert!(!t.is_permission_dialog_pending());
+        let after = t.pending_prompt_v2(7).expect("confirmed prompt");
+        assert_eq!(after.prompt, first_id);
         assert_eq!(after.request.as_deref(), Some("Bash: cargo test"));
         assert_eq!(after.body, "Bash: cargo test");
         assert!(after.escalated);
         assert_eq!(after.policy_rule.as_deref(), Some("review-bash"));
 
-        // A new synchronous PermissionRequest replaces the prompt with a fresh prompt_id.
+        // A new synchronous PermissionRequest replaces the prompt with a fresh prompt_id and
+        // can complete natively via complete_hook_decision before the dialog ever mounts.
         assert!(t.apply_hook_with_options(
             Some(1),
             "claude",
@@ -2990,13 +3084,17 @@ mod tests {
             true,
         ));
         t.refresh();
-        let second = t.pending_prompt(7).expect("replaced prompt");
-        assert_ne!(second.prompt, first.prompt);
-        assert_eq!(second.request.as_deref(), Some("Edit: /repo/src/lib.rs"));
+        let second_id = t.active_permission_prompt_id().expect("replaced prompt id");
+        assert_ne!(second_id, first_id);
+        assert_eq!(
+            t.active_permission_request().as_deref(),
+            Some("Edit: /repo/src/lib.rs")
+        );
+        assert!(t.pending_prompt(7).is_none());
 
         // Completing via native hook decision transitions NeedsInput -> Working with no PTY bytes.
-        assert!(t.complete_hook_decision(second.prompt));
-        assert!(!t.complete_hook_decision(second.prompt));
+        assert!(t.complete_hook_decision(second_id));
+        assert!(!t.complete_hook_decision(second_id));
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
         assert_eq!(t.state().unwrap().status, AgentStatus::Working);
@@ -3013,7 +3111,7 @@ mod tests {
         ));
         t.refresh();
         let third = t.pending_prompt(7).expect("fresh generic prompt");
-        assert_ne!(third.prompt, second.prompt);
+        assert_ne!(third.prompt, second_id);
         assert_eq!(third.request, None);
     }
 
@@ -3021,6 +3119,8 @@ mod tests {
     fn dedup_rejects_mismatched_pgrp_or_session_and_gates_early_pty_answers() {
         let mut t = AgentTracker::default();
         t.saw_foreground(Some(10));
+        let stale_dialog =
+            "Bash: old command\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
         assert!(t.apply_hook_with_options(
             Some(10),
             "claude",
@@ -3030,39 +3130,50 @@ mod tests {
             Some("Bash: cargo test".into()),
             true,
         ));
+        let p1 = t.hook_permission_id().expect("initial PermissionRequest id");
+        t.set_permission_open_baseline(p1, 10, &tail(stale_dialog, 20));
         t.refresh();
-        let p1 = t.pending_prompt(7).expect("initial PermissionRequest prompt");
 
-        // Early PTY answers (legacy and extended) fail without clearing the prompt before dialog mounts.
-        assert!(t.answer_permission_on_screen(p1.prompt, true, "Working...").is_err());
+        // Stale dialog already on screen at open time (same term_gen or unchanged tail hash)
+        // must NOT confirm readiness or allow early PTY answers.
+        assert!(!t.confirm_permission_dialog_from_screen(10, &tail(stale_dialog, 20)));
+        assert!(!t.confirm_permission_dialog_from_screen(11, &tail(stale_dialog, 20)));
+        assert!(t.pending_prompt(7).is_none());
+        assert!(t.answer_permission_on_screen(p1, true, 10, stale_dialog).is_err());
+        assert!(t.answer_permission_on_screen(p1, true, 11, stale_dialog).is_err());
         assert!(
             t.answer_permission_with(
-                p1.prompt,
+                p1,
                 &thurm_proto::PermissionAction::AllowOnce,
-                "Working...",
+                stale_dialog,
                 |s| s.as_bytes().to_vec(),
             )
             .is_err()
         );
         assert!(
             t.answer_permission_with(
-                p1.prompt,
+                p1,
                 &thurm_proto::PermissionAction::Deny,
-                "Working...",
+                stale_dialog,
                 |s| s.as_bytes().to_vec(),
             )
             .is_err()
         );
         assert_eq!(
-            t.pending_prompt(7).map(|p| p.prompt),
-            Some(p1.prompt),
+            t.active_permission_prompt_id(),
+            Some(p1),
             "early PTY answer must leave prompt active"
         );
 
-        // Once the permission dialog mounts on screen, PTY answers succeed.
-        let mounted_screen = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
+        // Once fresh post-hook output renders the current dialog (newer term_gen AND changed tail),
+        // readiness confirms, pending_prompt is advertised, and PTY answers succeed.
+        let mounted_screen =
+            "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
+        assert!(t.confirm_permission_dialog_from_screen(12, &tail(mounted_screen, 20)));
+        t.refresh();
+        assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p1));
         assert_eq!(
-            t.answer_permission_on_screen(p1.prompt, true, mounted_screen)
+            t.answer_permission_on_screen(p1, true, 12, mounted_screen)
                 .unwrap(),
             b"\r"
         );
@@ -3081,7 +3192,7 @@ mod tests {
             true,
         ));
         t.refresh();
-        let p2 = t.pending_prompt(7).expect("p2");
+        let p2 = t.active_permission_prompt_id().expect("p2");
         t.saw_foreground(Some(20));
         assert!(t.apply_hook_with_options(
             Some(20),
@@ -3094,7 +3205,7 @@ mod tests {
         ));
         t.refresh();
         let p_new_pgrp = t.pending_prompt(7).expect("new prompt on pgrp mismatch");
-        assert_ne!(p_new_pgrp.prompt, p2.prompt);
+        assert_ne!(p_new_pgrp.prompt, p2);
         assert_eq!(p_new_pgrp.request, None);
 
         // Conflicting session_id must NOT be deduplicated onto the previous prompt.
@@ -3108,7 +3219,7 @@ mod tests {
             true,
         ));
         t.refresh();
-        let p3 = t.pending_prompt(7).expect("p3");
+        let p3 = t.active_permission_prompt_id().expect("p3");
         assert!(t.apply_hook_with_options(
             Some(20),
             "claude",
@@ -3120,7 +3231,7 @@ mod tests {
         ));
         t.refresh();
         let p_new_sess = t.pending_prompt(7).expect("new prompt on session mismatch");
-        assert_ne!(p_new_sess.prompt, p3.prompt);
+        assert_ne!(p_new_sess.prompt, p3);
         assert_eq!(p_new_sess.request, None);
     }
 

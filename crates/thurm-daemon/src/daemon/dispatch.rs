@@ -2088,16 +2088,19 @@ impl Daemon {
                     client.id,
                     pane,
                     |st| {
-                        if st.agent.permission_prompt() != Some(prompt) {
+                        if st.agent.permission_prompt() != Some(prompt)
+                            && st.agent.active_permission_prompt_id() != Some(prompt)
+                        {
                             return Err("that permission prompt is no longer showing".into());
                         }
                         Ok(())
                     },
                     |p, st| {
                         let screen = st.term.screen_text();
+                        let term_gen = st.term.generation();
                         let keys = st
                             .agent
-                            .answer_permission_on_screen(prompt, allow, &screen)
+                            .answer_permission_on_screen(prompt, allow, term_gen, &screen)
                             .map_err(str::to_owned)?;
                         self.used_by(client, st);
                         p.write(keys.to_vec());
@@ -2116,13 +2119,20 @@ impl Daemon {
                     client.id,
                     pane,
                     |st| {
-                        if st.agent.permission_prompt() != Some(prompt) {
+                        if st.agent.permission_prompt() != Some(prompt)
+                            && st.agent.active_permission_prompt_id() != Some(prompt)
+                        {
                             return Err("that permission prompt is no longer showing".into());
                         }
                         Ok(())
                     },
                     |p, st| {
                         let screen = st.term.screen_text();
+                        let term_gen = st.term.generation();
+                        let _ = st.agent.confirm_permission_dialog_from_screen(
+                            term_gen,
+                            &crate::agents::tail(&screen, 20),
+                        );
                         let keys = st
                             .agent
                             .answer_permission_with(prompt, &action, &screen, |text| {
@@ -2912,6 +2922,11 @@ impl Daemon {
                 before_notice: Option<NoticeState>,
             },
         }
+        let validated_hook_cwd = hook_cwd.filter(|p| {
+            !p.is_empty()
+                && !p.chars().any(char::is_control)
+                && std::path::Path::new(p).is_absolute()
+        });
         let titles = self.config.read().agents.session_titles;
         let name = self
             .agent_defs
@@ -2952,11 +2967,25 @@ impl Daemon {
             if !applied {
                 // Redundant generic permission-prompt follow-up (e.g. Claude Code's delayed
                 // `Notification(permission_prompt)` after `PermissionRequest`): keep the active
-                // prompt, verbatim request, and policy state untouched without re-notifying.
+                // prompt, verbatim request, and policy state untouched. If this notification was
+                // the first event confirming that the dialog mounted, publish the now-ready prompt
+                // once; if it was already confirmed, `is_agent_news_for` emits nothing.
                 if let Some(new) = st.agent.refresh() {
+                    let events = self.agent_notifications_with_notice(
+                        pane,
+                        st,
+                        before_agent.as_ref(),
+                        before_notice,
+                        new.as_ref(),
+                        st.agent.notice_state_for(new.as_ref()),
+                    );
                     st.info.agent = new;
                     st.info.title = pane_title(st, st.info.foreground.as_ref());
                     self.broadcast_pane_info(st, false);
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
+                    self.state_notify.notify();
                 }
                 return HookPhase::Done(!st.agent_subscribers.is_empty());
             }
@@ -2965,6 +2994,11 @@ impl Daemon {
                 .flatten();
             if let Some(pid) = opened_prompt_id {
                 st.agent.set_policy_pending(pid, true);
+                if native_decision {
+                    let baseline_tail = crate::agents::tail(&st.term.screen_text(), 20);
+                    st.agent
+                        .set_permission_open_baseline(pid, st.term.generation(), &baseline_tail);
+                }
             }
             // Hooks without a path (Notification) keep following the current file.
             // Followed even without titles: it is where interrupts show up.
@@ -2983,7 +3017,7 @@ impl Daemon {
             }
             let refreshed = st.agent.refresh();
             if let Some(prompt_id) = opened_prompt_id
-                && st.agent.permission_prompt() == Some(prompt_id)
+                && st.agent.active_permission_prompt_id() == Some(prompt_id)
             {
                 st.agent.set_policy_pending(prompt_id, true);
                 if let Some(new) = refreshed {
@@ -2993,7 +3027,7 @@ impl Daemon {
                 // Synchronous PermissionRequest hooks must evaluate in the tool's own reported
                 // working directory (failing closed if absent) rather than the pane shell's cwd.
                 let (eval_cwd, eval_repo_root) = if native_decision {
-                    (hook_cwd.clone(), None)
+                    (validated_hook_cwd.clone(), None)
                 } else {
                     (
                         st.info.cwd.clone(),
@@ -3003,7 +3037,7 @@ impl Daemon {
                 let snap = PolicyEvalSnapshot {
                     prompt_id,
                     agent_kind: agent.clone(),
-                    verbatim_request: st.agent.permission_request(),
+                    verbatim_request: st.agent.active_permission_request(),
                     cwd: eval_cwd,
                     cached_repo_root: eval_repo_root,
                     consecutive_auto_denies: st.agent.consecutive_auto_denies(),
@@ -3069,14 +3103,14 @@ impl Daemon {
                     st.agent.apply_polled_transcript(generation, reader, true);
                     let refreshed = st.agent.refresh();
                     if let Some(prompt_id) = opened_prompt_id {
-                        if st.agent.permission_prompt() == Some(prompt_id) {
+                        if st.agent.active_permission_prompt_id() == Some(prompt_id) {
                             st.agent.set_policy_pending(prompt_id, true);
                             if let Some(new) = refreshed {
                                 st.info.agent = new;
                                 st.info.title = pane_title(st, st.info.foreground.as_ref());
                             }
                             let (eval_cwd, eval_repo_root) = if native_decision {
-                                (hook_cwd.clone(), None)
+                                (validated_hook_cwd.clone(), None)
                             } else {
                                 (
                                     st.info.cwd.clone(),
@@ -3086,7 +3120,7 @@ impl Daemon {
                             let snap = PolicyEvalSnapshot {
                                 prompt_id,
                                 agent_kind: agent.clone(),
-                                verbatim_request: st.agent.permission_request(),
+                                verbatim_request: st.agent.active_permission_request(),
                                 cwd: eval_cwd,
                                 cached_repo_root: eval_repo_root,
                                 consecutive_auto_denies: st.agent.consecutive_auto_denies(),
@@ -3159,7 +3193,7 @@ impl Daemon {
                         if !st.info.alive {
                             return Err("pane is no longer running".into());
                         }
-                        if st.agent.permission_prompt() != Some(snap.prompt_id)
+                        if st.agent.active_permission_prompt_id() != Some(snap.prompt_id)
                             || !st.agent.is_policy_pending()
                         {
                             return Err("prompt_stale".into());
@@ -3207,7 +3241,7 @@ impl Daemon {
                         // PTY unavailable): if the prompt is still active, coerce to
                         // `Escalate` with `delivery_failed` and notify the user.
                         let _ = self.with_pane(pane, |_, st| {
-                            if st.agent.permission_prompt() == Some(snap.prompt_id)
+                            if st.agent.active_permission_prompt_id() == Some(snap.prompt_id)
                                 && st.agent.is_policy_pending()
                             {
                                 st.agent.set_policy_pending(snap.prompt_id, false);
@@ -3246,7 +3280,7 @@ impl Daemon {
                 }
             } else {
                 let _ = self.with_pane(pane, |_, st| {
-                    if st.agent.permission_prompt() != Some(snap.prompt_id)
+                    if st.agent.active_permission_prompt_id() != Some(snap.prompt_id)
                         || !st.agent.is_policy_pending()
                     {
                         st.agent.set_policy_pending(snap.prompt_id, false);
