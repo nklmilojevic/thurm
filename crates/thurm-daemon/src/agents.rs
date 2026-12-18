@@ -139,6 +139,10 @@ struct HookState {
     permission: Option<u64>,
     /// Exact, un-summarized permission request text from the hook, when it carried real detail.
     permission_request: Option<String>,
+    /// True when the active permission prompt originated from a synchronous `PermissionRequest`
+    /// hook (`Request::AgentHookWithDecision`), so a delayed generic `Notification(permission_prompt)`
+    /// follow-up does not clobber it or broadcast a duplicate notification.
+    permission_from_request: bool,
     /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
     /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
     policy_pending: bool,
@@ -183,6 +187,7 @@ impl AgentTracker {
         if let Some(h) = &mut self.hook {
             h.permission = None;
             h.permission_request = None;
+            h.permission_from_request = false;
             h.policy_pending = false;
             h.permission_escalated = false;
             h.policy_rule = None;
@@ -349,6 +354,16 @@ impl AgentTracker {
         self.prompt.interrupted();
         self.user_answer(keys);
         Some(keys)
+    }
+
+    /// Complete permission prompt `prompt` via a synchronous native hook decision (no PTY bytes
+    /// written), transitioning `NeedsInput -> Working` and clearing the active prompt.
+    pub fn complete_hook_decision(&mut self, prompt: u64) -> bool {
+        if self.permission_prompt() != Some(prompt) {
+            return false;
+        }
+        self.mark_permission_answered();
+        true
     }
 
     /// Explicitly mark the active permission prompt answered (transitioning `NeedsInput -> Working`)
@@ -540,9 +555,30 @@ impl AgentTracker {
         session_id: Option<String>,
         message: Option<String>,
     ) {
+        self.apply_hook_with_options(pgrp, kind, name, event, session_id, message, false);
+    }
+
+    /// Apply an agent hook event, marking whether a `permission-prompt` came from a synchronous
+    /// `PermissionRequest` hook (`from_permission_request = true`).
+    ///
+    /// Returns `false` when a delayed generic `Notification(permission_prompt)` follow-up
+    /// (`from_permission_request = false`) arrives while an untouched prompt opened by a
+    /// synchronous `PermissionRequest` hook is already active, preserving the active prompt ID,
+    /// verbatim request, and policy state unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_hook_with_options(
+        &mut self,
+        pgrp: Option<u32>,
+        kind: &str,
+        name: &str,
+        event: &str,
+        session_id: Option<String>,
+        message: Option<String>,
+        from_permission_request: bool,
+    ) -> bool {
         if event == "session-title" {
             self.session_title = message.as_deref().and_then(crate::transcript::clean);
-            return;
+            return true;
         }
         if matches!(event, "session-start" | "session-end") {
             self.prompt.reset();
@@ -551,7 +587,31 @@ impl AgentTracker {
         }
         if event == "session-end" {
             self.hook = None;
-            return;
+            return true;
+        }
+        if event == "permission-prompt"
+            && !from_permission_request
+            && verbatim_permission_request(message.as_deref()).is_none()
+            && let Some(h) = &mut self.hook
+            && h.kind == kind
+            && h.status == AgentStatus::NeedsInput
+            && !h.answered
+            && h.permission.is_some()
+            && h.permission_from_request
+        {
+            if pgrp.is_some() {
+                h.pgrp = pgrp;
+            }
+            if session_id.is_some() {
+                if h.session_id != session_id {
+                    h.conversation_path = None;
+                }
+                h.session_id = session_id;
+            }
+            if h.message.is_none() {
+                h.message = message;
+            }
+            return false;
         }
         let h = match &mut self.hook {
             Some(h) if h.kind == kind => {
@@ -577,6 +637,7 @@ impl AgentTracker {
                 pgrp: None,
                 permission: None,
                 permission_request: None,
+                permission_from_request: false,
                 policy_pending: false,
                 permission_escalated: false,
                 policy_rule: None,
@@ -589,6 +650,7 @@ impl AgentTracker {
         h.answered = false;
         h.permission = None;
         h.permission_request = None;
+        h.permission_from_request = false;
         h.policy_pending = false;
         h.permission_escalated = false;
         h.policy_rule = None;
@@ -664,6 +726,7 @@ impl AgentTracker {
             "permission-prompt" => {
                 h.status = AgentStatus::NeedsInput;
                 h.permission_request = verbatim_permission_request(message.as_deref());
+                h.permission_from_request = from_permission_request;
                 h.message = message;
                 h.permission = Some(next_prompt_id());
             }
@@ -680,6 +743,7 @@ impl AgentTracker {
             }
             _ => {}
         }
+        true
     }
 
     /// Pure in-memory transcript setup for a hooked agent (`None` clears it). Returns a cloned
@@ -2831,6 +2895,81 @@ mod tests {
                 "unexpectedly accepted generic text: {generic:?}"
             );
         }
+    }
+
+    #[test]
+    fn delayed_generic_notification_preserves_verbatim_permission_request() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Bash: cargo test".into()),
+            true,
+        ));
+        t.refresh();
+        let first = t.pending_prompt(7).expect("active verbatim prompt");
+        assert_eq!(first.request.as_deref(), Some("Bash: cargo test"));
+        t.set_permission_policy_meta(first.prompt, true, Some("review-bash".into()));
+
+        // ~6s later Claude fires generic Notification(permission_prompt): must be suppressed
+        // without changing prompt_id, verbatim request, or policy metadata.
+        assert!(!t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let after = t.pending_prompt_v2(7).expect("preserved prompt");
+        assert_eq!(after.prompt, first.prompt);
+        assert_eq!(after.request.as_deref(), Some("Bash: cargo test"));
+        assert_eq!(after.body, "Bash: cargo test");
+        assert!(after.escalated);
+        assert_eq!(after.policy_rule.as_deref(), Some("review-bash"));
+
+        // A new synchronous PermissionRequest replaces the prompt with a fresh prompt_id.
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Edit: /repo/src/lib.rs".into()),
+            true,
+        ));
+        t.refresh();
+        let second = t.pending_prompt(7).expect("replaced prompt");
+        assert_ne!(second.prompt, first.prompt);
+        assert_eq!(second.request.as_deref(), Some("Edit: /repo/src/lib.rs"));
+
+        // Completing via native hook decision transitions NeedsInput -> Working with no PTY bytes.
+        assert!(t.complete_hook_decision(second.prompt));
+        assert!(!t.complete_hook_decision(second.prompt));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+
+        // Once answered, a subsequent generic Notification(permission_prompt) opens a fresh prompt.
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let third = t.pending_prompt(7).expect("fresh generic prompt");
+        assert_ne!(third.prompt, second.prompt);
+        assert_eq!(third.request, None);
     }
 
     #[test]

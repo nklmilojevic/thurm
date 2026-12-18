@@ -337,6 +337,7 @@ impl Daemon {
                         | Request::Ext { .. }
                         | Request::GetPolicyAudit(_)
                         | Request::ClearPolicyAudit
+                        | Request::AgentHookWithDecision { .. }
                         | Request::ExportReplay { .. }
                         | Request::RetiredManagedChat { .. }
                         | Request::RetiredAgentHistory { .. }

@@ -137,6 +137,7 @@ impl Daemon {
                 | Request::ListShares
                 | Request::RevokeShare { .. }
                 | Request::AnswerShareControl { .. }
+                | Request::AgentHookWithDecision { .. }
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err(Self::remote_not_allowed_error(client));
@@ -1903,362 +1904,34 @@ impl Daemon {
                 message,
                 transcript_path,
                 pgrp,
-            } => {
-                if agent == "agy" && event != "session-title" {
-                    self.pane(pane)
-                        .ok_or_else(|| format!("no such pane: {pane}"))?;
-                    if thurm_config::hooks::is_agy_subagent(
-                        None,
-                        &event,
-                        session_id.as_deref(),
-                        message.as_deref(),
-                        transcript_path.as_deref(),
-                    ) {
-                        return Ok(Response::Ok);
-                    }
-                }
-                struct PolicyEvalSnapshot {
-                    prompt_id: u64,
-                    agent_kind: String,
-                    verbatim_request: Option<String>,
-                    cwd: Option<String>,
-                    cached_repo_root: Option<String>,
-                    consecutive_auto_denies: u8,
-                    before_agent: Option<AgentState>,
-                    before_notice: Option<NoticeState>,
-                }
-                enum HookPhase {
-                    Done(bool),
-                    EvaluatePolicy {
-                        snap: PolicyEvalSnapshot,
-                        subs: bool,
-                    },
-                    Poll {
-                        generation: u64,
-                        reader: crate::transcript::TitleReader,
-                        before_agent: Option<AgentState>,
-                        before_notice: Option<NoticeState>,
-                    },
-                }
-                let titles = self.config.read().agents.session_titles;
-                let name = self
-                    .agent_defs
-                    .read()
-                    .iter()
-                    .find(|d| d.kind == agent)
-                    .map_or_else(|| agent.clone(), |d| d.name.clone());
-                let phase = self.with_pane(pane, |p, st| {
-                    self.flush_pending_meta(p, st);
-                    // Late from an agent that has exited with its (held) pane.
-                    if !st.info.alive {
-                        return HookPhase::Done(false);
-                    }
-                    let before_agent = st.info.agent.clone();
-                    let before_notice = st.agent.notice_state_for(before_agent.as_ref());
-                    let invalidated = st.agent.invalidate_dead_report_owner();
-                    if invalidated {
-                        st.info.agent = st.agent.state().cloned();
-                        self.broadcast_pane_info(st, false);
-                    }
-                    st.agent.saw_foreground(st.pty.foreground_pgrp());
-                    if st.agent.public_report_active() && event != "session-title" {
-                        if invalidated {
-                            self.state_notify.notify();
-                        }
-                        return HookPhase::Done(false);
-                    }
-                    st.agent
-                        .apply_hook(pgrp, &agent, &name, &event, session_id, message);
-                    st.agent.titles = titles;
-                    if event == "permission-prompt"
-                        && let Some(pid) = st.agent.hook_permission_id()
-                    {
-                        st.agent.set_policy_pending(pid, true);
-                    }
-                    // Hooks without a path (Notification) keep following the current file.
-                    // Followed even without titles: it is where interrupts show up.
-                    if event != "session-title"
-                        && (transcript_path.is_some() || event == "session-start" || agent == "agy")
-                        && let Some((generation, reader)) =
-                            st.agent.prepare_transcript(transcript_path.as_deref())
-                    {
-                        return HookPhase::Poll {
-                            generation,
-                            reader,
-                            before_agent,
-                            before_notice,
-                        };
-                    }
-                    let refreshed = st.agent.refresh();
-                    if event == "permission-prompt"
-                        && let Some(prompt_id) = st.agent.permission_prompt()
-                    {
-                        st.agent.set_policy_pending(prompt_id, true);
-                        if let Some(new) = refreshed {
-                            st.info.agent = new;
-                            st.info.title = pane_title(st, st.info.foreground.as_ref());
-                        }
-                        let snap = PolicyEvalSnapshot {
-                            prompt_id,
-                            agent_kind: agent.clone(),
-                            verbatim_request: st.agent.permission_request(),
-                            cwd: st.info.cwd.clone(),
-                            cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
-                            consecutive_auto_denies: st.agent.consecutive_auto_denies(),
-                            before_agent,
-                            before_notice,
-                        };
-                        return HookPhase::EvaluatePolicy {
-                            snap,
-                            subs: !st.agent_subscribers.is_empty(),
-                        };
-                    }
-                    st.agent.clear_policy_pending();
-                    if let Some(new) = refreshed {
-                        let events = self.agent_notifications_with_notice(
-                            pane,
-                            st,
-                            before_agent.as_ref(),
-                            before_notice,
-                            new.as_ref(),
-                            st.agent.notice_state_for(new.as_ref()),
-                        );
-                        st.info.agent = new;
-                        st.info.title = pane_title(st, st.info.foreground.as_ref());
-                        self.broadcast_pane_info(st, false);
-                        for ev in events {
-                            self.broadcast_outgoing(ev, true);
-                        }
-                    }
-                    self.state_notify.notify();
-                    HookPhase::Done(!st.agent_subscribers.is_empty())
-                })?;
-                let (has_agent_subs, policy_snap) = match phase {
-                    HookPhase::Done(subs) => (subs, None),
-                    HookPhase::EvaluatePolicy { snap, subs } => (subs, Some(snap)),
-                    HookPhase::Poll {
-                        generation,
-                        mut reader,
-                        before_agent,
-                        before_notice,
-                    } => {
-                        reader.poll();
-                        self.with_awake_pane(pane, |p, st| {
-                            self.flush_pending_meta(p, st);
-                            if !st.info.alive
-                                || (st.agent.public_report_active() && event != "session-title")
-                            {
-                                st.agent.clear_policy_pending();
-                                return (false, None);
-                            }
-                            st.agent.apply_polled_transcript(generation, reader, true);
-                            let refreshed = st.agent.refresh();
-                            if event == "permission-prompt"
-                                && let Some(prompt_id) = st.agent.permission_prompt()
-                            {
-                                st.agent.set_policy_pending(prompt_id, true);
-                                if let Some(new) = refreshed {
-                                    st.info.agent = new;
-                                    st.info.title = pane_title(st, st.info.foreground.as_ref());
-                                }
-                                let snap = PolicyEvalSnapshot {
-                                    prompt_id,
-                                    agent_kind: agent.clone(),
-                                    verbatim_request: st.agent.permission_request(),
-                                    cwd: st.info.cwd.clone(),
-                                    cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
-                                    consecutive_auto_denies: st.agent.consecutive_auto_denies(),
-                                    before_agent,
-                                    before_notice,
-                                };
-                                return (!st.agent_subscribers.is_empty(), Some(snap));
-                            }
-                            st.agent.clear_policy_pending();
-                            if let Some(new) = refreshed {
-                                let events = self.agent_notifications_with_notice(
-                                    pane,
-                                    st,
-                                    before_agent.as_ref(),
-                                    before_notice,
-                                    new.as_ref(),
-                                    st.agent.notice_state_for(new.as_ref()),
-                                );
-                                st.info.agent = new;
-                                st.info.title = pane_title(st, st.info.foreground.as_ref());
-                                self.broadcast_pane_info(st, false);
-                                for ev in events {
-                                    self.broadcast_outgoing(ev, true);
-                                }
-                            }
-                            self.state_notify.notify();
-                            (!st.agent_subscribers.is_empty(), None)
-                        })?
-                    }
-                };
-                if let Some(snap) = policy_snap {
-                    let workspace = self.workspace_name_of(pane);
-                    let policy_cfg = self.config.read().agents.policy.clone();
-                    let eval = crate::policy::evaluate_permission_policy(
-                        &policy_cfg,
-                        &crate::policy::PolicyEvalContext {
-                            agent: snap.agent_kind.clone(),
-                            verbatim_request: snap.verbatim_request.clone(),
-                            cwd: snap.cwd,
-                            cached_repo_root: snap.cached_repo_root,
-                            workspace: workspace.clone(),
-                            consecutive_auto_denies: snap.consecutive_auto_denies,
-                        },
-                    );
-                    let mut audit_decision = eval.decision;
-                    let mut audit_override = eval.safety_override.clone();
-                    let mut audit_escalated = eval.escalated;
-                    let mut record_audit = false;
-
-                    if matches!(
-                        eval.decision,
-                        thurm_proto::PolicyDecisionKind::Allow | thurm_proto::PolicyDecisionKind::Deny
-                    ) {
-                        let allow = eval.decision == thurm_proto::PolicyDecisionKind::Allow;
-                        let auto_res = self.update_awake_agent(
-                            0,
-                            pane,
-                            |st| {
-                                if !st.info.alive {
-                                    return Err("pane is no longer running".into());
-                                }
-                                if st.agent.permission_prompt() != Some(snap.prompt_id)
-                                    || !st.agent.is_policy_pending()
-                                {
-                                    return Err("prompt_stale".into());
-                                }
-                                Ok(())
-                            },
-                            |p, st| {
-                                st.agent.set_policy_pending(snap.prompt_id, false);
-                                let keys = st
-                                    .agent
-                                    .answer_permission(snap.prompt_id, allow)
-                                    .ok_or_else(|| "prompt_stale".to_owned())?;
-                                if allow {
-                                    st.agent.reset_consecutive_auto_denies();
-                                } else {
-                                    st.agent
-                                        .increment_consecutive_auto_denies(snap.consecutive_auto_denies);
-                                }
-                                p.write(keys.to_vec());
-                                Ok(Vec::new())
-                            },
-                        );
-                        match auto_res {
-                            Ok(()) => {
-                                self.pane_read(pane);
-                                record_audit = true;
-                            }
-                            Err(_) => {
-                                // Delivery-failure fallback (e.g. `terminal_attachment` held or
-                                // PTY unavailable): if the prompt is still active, coerce to
-                                // `Escalate` with `delivery_failed` and notify the user.
-                                let _ = self.with_pane(pane, |_, st| {
-                                    if st.agent.permission_prompt() == Some(snap.prompt_id)
-                                        && st.agent.is_policy_pending()
-                                    {
-                                        st.agent.set_policy_pending(snap.prompt_id, false);
-                                        st.agent.reset_consecutive_auto_denies();
-                                        st.agent.set_permission_policy_meta(
-                                            snap.prompt_id,
-                                            true,
-                                            eval.rule_name.clone(),
-                                        );
-                                        if let Some(new) = st.agent.refresh() {
-                                            st.info.agent = new;
-                                        }
-                                        st.info.title =
-                                            pane_title(st, st.info.foreground.as_ref());
-                                        audit_decision = thurm_proto::PolicyDecisionKind::Escalate;
-                                        audit_escalated = true;
-                                        audit_override = Some("delivery_failed".to_owned());
-                                        record_audit = true;
-                                        let events = self.agent_notifications_with_notice(
-                                            pane,
-                                            st,
-                                            snap.before_agent.as_ref(),
-                                            snap.before_notice,
-                                            st.info.agent.as_ref(),
-                                            st.agent.notice_state_for(st.info.agent.as_ref()),
-                                        );
-                                        self.broadcast_pane_info(st, false);
-                                        for ev in events {
-                                            self.broadcast_outgoing(ev, true);
-                                        }
-                                        self.state_notify.notify();
-                                    } else {
-                                        st.agent.clear_policy_pending();
-                                    }
-                                });
-                            }
-                        }
-                    } else {
-                        let _ = self.with_pane(pane, |_, st| {
-                            if st.agent.permission_prompt() != Some(snap.prompt_id)
-                                || !st.agent.is_policy_pending()
-                            {
-                                st.agent.clear_policy_pending();
-                                return;
-                            }
-                            st.agent.set_policy_pending(snap.prompt_id, false);
-                            st.agent.reset_consecutive_auto_denies();
-                            st.agent.set_permission_policy_meta(
-                                snap.prompt_id,
-                                eval.escalated,
-                                eval.rule_name.clone(),
-                            );
-                            if let Some(new) = st.agent.refresh() {
-                                st.info.agent = new;
-                            }
-                            st.info.title = pane_title(st, st.info.foreground.as_ref());
-                            record_audit = true;
-                            let events = self.agent_notifications_with_notice(
-                                pane,
-                                st,
-                                snap.before_agent.as_ref(),
-                                snap.before_notice,
-                                st.info.agent.as_ref(),
-                                st.agent.notice_state_for(st.info.agent.as_ref()),
-                            );
-                            self.broadcast_pane_info(st, false);
-                            for ev in events {
-                                self.broadcast_outgoing(ev, true);
-                            }
-                            self.state_notify.notify();
-                        });
-                    }
-
-                    if record_audit && policy_cfg.audit_enabled {
-                        let entry = self.policy_audit.lock().record(
-                            crate::policy_audit::NewAuditEntry {
-                                pane,
-                                agent: snap.agent_kind,
-                                workspace,
-                                repo_root: eval.repo_root,
-                                tool: eval.tool,
-                                verbatim_request: snap.verbatim_request,
-                                decision: audit_decision,
-                                rule_name: eval.rule_name,
-                                safety_override: audit_override,
-                                escalated: audit_escalated,
-                            },
-                        );
-                        self.schedule_policy_audit_save();
-                        self.broadcast_outgoing(Outgoing::from(Event::PolicyAuditAdded(entry)), true);
-                    }
-                }
-                if has_agent_subs && let Some(p) = self.pane(pane) {
-                    let _ = self.push_agent_stream_delta(&p, false);
-                    self.drain_deferred_agent_stream(&p);
-                }
-                self.session_dirty.store(true, Ordering::Relaxed);
-                Ok(Response::Ok)
-            }
+            } => self.handle_agent_hook(
+                pane,
+                agent,
+                event,
+                session_id,
+                message,
+                transcript_path,
+                pgrp,
+                false,
+            ),
+            Request::AgentHookWithDecision {
+                pane,
+                agent,
+                event,
+                session_id,
+                message,
+                transcript_path,
+                pgrp,
+            } => self.handle_agent_hook(
+                pane,
+                agent,
+                event,
+                session_id,
+                message,
+                transcript_path,
+                pgrp,
+                true,
+            ),
             Request::AgentExplain { pane } => {
                 let defs = self.agent_defs.read().clone();
                 let cfg = self.config.read();
@@ -3156,6 +2829,412 @@ impl Daemon {
                 self.update_presence(client, pane, col, row)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_agent_hook(
+        self: &Arc<Self>,
+        pane: PaneId,
+        agent: String,
+        event: String,
+        session_id: Option<String>,
+        message: Option<String>,
+        transcript_path: Option<String>,
+        pgrp: Option<u32>,
+        native_decision: bool,
+    ) -> Result<Response, String> {
+        if agent == "agy" && event != "session-title" {
+            self.pane(pane)
+                .ok_or_else(|| format!("no such pane: {pane}"))?;
+            if thurm_config::hooks::is_agy_subagent(
+                None,
+                &event,
+                session_id.as_deref(),
+                message.as_deref(),
+                transcript_path.as_deref(),
+            ) {
+                return Ok(Response::Ok);
+            }
+        }
+        struct PolicyEvalSnapshot {
+            prompt_id: u64,
+            agent_kind: String,
+            verbatim_request: Option<String>,
+            cwd: Option<String>,
+            cached_repo_root: Option<String>,
+            consecutive_auto_denies: u8,
+            before_agent: Option<AgentState>,
+            before_notice: Option<NoticeState>,
+        }
+        enum HookPhase {
+            Done(bool),
+            EvaluatePolicy {
+                snap: PolicyEvalSnapshot,
+                subs: bool,
+            },
+            Poll {
+                generation: u64,
+                reader: crate::transcript::TitleReader,
+                before_agent: Option<AgentState>,
+                before_notice: Option<NoticeState>,
+            },
+        }
+        let titles = self.config.read().agents.session_titles;
+        let name = self
+            .agent_defs
+            .read()
+            .iter()
+            .find(|d| d.kind == agent)
+            .map_or_else(|| agent.clone(), |d| d.name.clone());
+        let phase = self.with_pane(pane, |p, st| {
+            self.flush_pending_meta(p, st);
+            // Late from an agent that has exited with its (held) pane.
+            if !st.info.alive {
+                return HookPhase::Done(false);
+            }
+            let before_agent = st.info.agent.clone();
+            let before_notice = st.agent.notice_state_for(before_agent.as_ref());
+            let invalidated = st.agent.invalidate_dead_report_owner();
+            if invalidated {
+                st.info.agent = st.agent.state().cloned();
+                self.broadcast_pane_info(st, false);
+            }
+            st.agent.saw_foreground(st.pty.foreground_pgrp());
+            if st.agent.public_report_active() && event != "session-title" {
+                if invalidated {
+                    self.state_notify.notify();
+                }
+                return HookPhase::Done(false);
+            }
+            let applied = st.agent.apply_hook_with_options(
+                pgrp,
+                &agent,
+                &name,
+                &event,
+                session_id,
+                message,
+                native_decision,
+            );
+            st.agent.titles = titles;
+            if !applied {
+                // Redundant generic permission-prompt follow-up (e.g. Claude Code's delayed
+                // `Notification(permission_prompt)` after `PermissionRequest`): keep the active
+                // prompt, verbatim request, and policy state untouched without re-notifying.
+                if let Some(new) = st.agent.refresh() {
+                    st.info.agent = new;
+                    st.info.title = pane_title(st, st.info.foreground.as_ref());
+                    self.broadcast_pane_info(st, false);
+                }
+                return HookPhase::Done(!st.agent_subscribers.is_empty());
+            }
+            if event == "permission-prompt"
+                && let Some(pid) = st.agent.hook_permission_id()
+            {
+                st.agent.set_policy_pending(pid, true);
+            }
+            // Hooks without a path (Notification) keep following the current file.
+            // Followed even without titles: it is where interrupts show up.
+            if event != "session-title"
+                && (transcript_path.is_some() || event == "session-start" || agent == "agy")
+                && let Some((generation, reader)) =
+                    st.agent.prepare_transcript(transcript_path.as_deref())
+            {
+                return HookPhase::Poll {
+                    generation,
+                    reader,
+                    before_agent,
+                    before_notice,
+                };
+            }
+            let refreshed = st.agent.refresh();
+            if event == "permission-prompt"
+                && let Some(prompt_id) = st.agent.permission_prompt()
+            {
+                st.agent.set_policy_pending(prompt_id, true);
+                if let Some(new) = refreshed {
+                    st.info.agent = new;
+                    st.info.title = pane_title(st, st.info.foreground.as_ref());
+                }
+                let snap = PolicyEvalSnapshot {
+                    prompt_id,
+                    agent_kind: agent.clone(),
+                    verbatim_request: st.agent.permission_request(),
+                    cwd: st.info.cwd.clone(),
+                    cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
+                    consecutive_auto_denies: st.agent.consecutive_auto_denies(),
+                    before_agent,
+                    before_notice,
+                };
+                return HookPhase::EvaluatePolicy {
+                    snap,
+                    subs: !st.agent_subscribers.is_empty(),
+                };
+            }
+            st.agent.clear_policy_pending();
+            if let Some(new) = refreshed {
+                let events = self.agent_notifications_with_notice(
+                    pane,
+                    st,
+                    before_agent.as_ref(),
+                    before_notice,
+                    new.as_ref(),
+                    st.agent.notice_state_for(new.as_ref()),
+                );
+                st.info.agent = new;
+                st.info.title = pane_title(st, st.info.foreground.as_ref());
+                self.broadcast_pane_info(st, false);
+                for ev in events {
+                    self.broadcast_outgoing(ev, true);
+                }
+            }
+            self.state_notify.notify();
+            HookPhase::Done(!st.agent_subscribers.is_empty())
+        })?;
+        let (has_agent_subs, policy_snap) = match phase {
+            HookPhase::Done(subs) => (subs, None),
+            HookPhase::EvaluatePolicy { snap, subs } => (subs, Some(snap)),
+            HookPhase::Poll {
+                generation,
+                mut reader,
+                before_agent,
+                before_notice,
+            } => {
+                reader.poll();
+                self.with_awake_pane(pane, |p, st| {
+                    self.flush_pending_meta(p, st);
+                    if !st.info.alive
+                        || (st.agent.public_report_active() && event != "session-title")
+                    {
+                        st.agent.clear_policy_pending();
+                        return (false, None);
+                    }
+                    st.agent.apply_polled_transcript(generation, reader, true);
+                    let refreshed = st.agent.refresh();
+                    if event == "permission-prompt"
+                        && let Some(prompt_id) = st.agent.permission_prompt()
+                    {
+                        st.agent.set_policy_pending(prompt_id, true);
+                        if let Some(new) = refreshed {
+                            st.info.agent = new;
+                            st.info.title = pane_title(st, st.info.foreground.as_ref());
+                        }
+                        let snap = PolicyEvalSnapshot {
+                            prompt_id,
+                            agent_kind: agent.clone(),
+                            verbatim_request: st.agent.permission_request(),
+                            cwd: st.info.cwd.clone(),
+                            cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
+                            consecutive_auto_denies: st.agent.consecutive_auto_denies(),
+                            before_agent,
+                            before_notice,
+                        };
+                        return (!st.agent_subscribers.is_empty(), Some(snap));
+                    }
+                    st.agent.clear_policy_pending();
+                    if let Some(new) = refreshed {
+                        let events = self.agent_notifications_with_notice(
+                            pane,
+                            st,
+                            before_agent.as_ref(),
+                            before_notice,
+                            new.as_ref(),
+                            st.agent.notice_state_for(new.as_ref()),
+                        );
+                        st.info.agent = new;
+                        st.info.title = pane_title(st, st.info.foreground.as_ref());
+                        self.broadcast_pane_info(st, false);
+                        for ev in events {
+                            self.broadcast_outgoing(ev, true);
+                        }
+                    }
+                    self.state_notify.notify();
+                    (!st.agent_subscribers.is_empty(), None)
+                })?
+            }
+        };
+        let mut hook_decision: Option<thurm_proto::HookDecision> = None;
+        if let Some(snap) = policy_snap {
+            let workspace = self.workspace_name_of(pane);
+            let policy_cfg = self.config.read().agents.policy.clone();
+            let eval = crate::policy::evaluate_permission_policy(
+                &policy_cfg,
+                &crate::policy::PolicyEvalContext {
+                    agent: snap.agent_kind.clone(),
+                    verbatim_request: snap.verbatim_request.clone(),
+                    cwd: snap.cwd,
+                    cached_repo_root: snap.cached_repo_root,
+                    workspace: workspace.clone(),
+                    consecutive_auto_denies: snap.consecutive_auto_denies,
+                },
+            );
+            let mut audit_decision = eval.decision;
+            let mut audit_override = eval.safety_override.clone();
+            let mut audit_escalated = eval.escalated;
+            let mut record_audit = false;
+
+            if matches!(
+                eval.decision,
+                thurm_proto::PolicyDecisionKind::Allow | thurm_proto::PolicyDecisionKind::Deny
+            ) {
+                let allow = eval.decision == thurm_proto::PolicyDecisionKind::Allow;
+                let deny_message = (!allow).then(|| match eval.rule_name.as_deref() {
+                    Some(rule) => format!("Denied by Thurm policy rule '{rule}'"),
+                    None => "Denied by Thurm policy".to_owned(),
+                });
+                let auto_res = self.update_awake_agent(
+                    0,
+                    pane,
+                    |st| {
+                        if !st.info.alive {
+                            return Err("pane is no longer running".into());
+                        }
+                        if st.agent.permission_prompt() != Some(snap.prompt_id)
+                            || !st.agent.is_policy_pending()
+                        {
+                            return Err("prompt_stale".into());
+                        }
+                        Ok(())
+                    },
+                    |p, st| {
+                        st.agent.set_policy_pending(snap.prompt_id, false);
+                        if native_decision {
+                            if !st.agent.complete_hook_decision(snap.prompt_id) {
+                                return Err("prompt_stale".to_owned());
+                            }
+                        } else {
+                            let keys = st
+                                .agent
+                                .answer_permission(snap.prompt_id, allow)
+                                .ok_or_else(|| "prompt_stale".to_owned())?;
+                            p.write(keys.to_vec());
+                        }
+                        if allow {
+                            st.agent.reset_consecutive_auto_denies();
+                        } else {
+                            st.agent
+                                .increment_consecutive_auto_denies(snap.consecutive_auto_denies);
+                        }
+                        Ok(Vec::new())
+                    },
+                );
+                match auto_res {
+                    Ok(()) => {
+                        self.pane_read(pane);
+                        record_audit = true;
+                        if native_decision {
+                            hook_decision = Some(if allow {
+                                thurm_proto::HookDecision::Allow
+                            } else {
+                                thurm_proto::HookDecision::Deny {
+                                    message: deny_message,
+                                }
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // Delivery-failure fallback (e.g. `terminal_attachment` held or
+                        // PTY unavailable): if the prompt is still active, coerce to
+                        // `Escalate` with `delivery_failed` and notify the user.
+                        let _ = self.with_pane(pane, |_, st| {
+                            if st.agent.permission_prompt() == Some(snap.prompt_id)
+                                && st.agent.is_policy_pending()
+                            {
+                                st.agent.set_policy_pending(snap.prompt_id, false);
+                                st.agent.reset_consecutive_auto_denies();
+                                st.agent.set_permission_policy_meta(
+                                    snap.prompt_id,
+                                    true,
+                                    eval.rule_name.clone(),
+                                );
+                                if let Some(new) = st.agent.refresh() {
+                                    st.info.agent = new;
+                                }
+                                st.info.title = pane_title(st, st.info.foreground.as_ref());
+                                audit_decision = thurm_proto::PolicyDecisionKind::Escalate;
+                                audit_escalated = true;
+                                audit_override = Some("delivery_failed".to_owned());
+                                record_audit = true;
+                                let events = self.agent_notifications_with_notice(
+                                    pane,
+                                    st,
+                                    snap.before_agent.as_ref(),
+                                    snap.before_notice,
+                                    st.info.agent.as_ref(),
+                                    st.agent.notice_state_for(st.info.agent.as_ref()),
+                                );
+                                self.broadcast_pane_info(st, false);
+                                for ev in events {
+                                    self.broadcast_outgoing(ev, true);
+                                }
+                                self.state_notify.notify();
+                            } else {
+                                st.agent.clear_policy_pending();
+                            }
+                        });
+                    }
+                }
+            } else {
+                let _ = self.with_pane(pane, |_, st| {
+                    if st.agent.permission_prompt() != Some(snap.prompt_id)
+                        || !st.agent.is_policy_pending()
+                    {
+                        st.agent.clear_policy_pending();
+                        return;
+                    }
+                    st.agent.set_policy_pending(snap.prompt_id, false);
+                    st.agent.reset_consecutive_auto_denies();
+                    st.agent.set_permission_policy_meta(
+                        snap.prompt_id,
+                        eval.escalated,
+                        eval.rule_name.clone(),
+                    );
+                    if let Some(new) = st.agent.refresh() {
+                        st.info.agent = new;
+                    }
+                    st.info.title = pane_title(st, st.info.foreground.as_ref());
+                    record_audit = true;
+                    let events = self.agent_notifications_with_notice(
+                        pane,
+                        st,
+                        snap.before_agent.as_ref(),
+                        snap.before_notice,
+                        st.info.agent.as_ref(),
+                        st.agent.notice_state_for(st.info.agent.as_ref()),
+                    );
+                    self.broadcast_pane_info(st, false);
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
+                    self.state_notify.notify();
+                });
+            }
+
+            if record_audit && policy_cfg.audit_enabled {
+                let entry = self
+                    .policy_audit
+                    .lock()
+                    .record(crate::policy_audit::NewAuditEntry {
+                        pane,
+                        agent: snap.agent_kind,
+                        workspace,
+                        repo_root: eval.repo_root,
+                        tool: eval.tool,
+                        verbatim_request: snap.verbatim_request,
+                        decision: audit_decision,
+                        rule_name: eval.rule_name,
+                        safety_override: audit_override,
+                        escalated: audit_escalated,
+                    });
+                self.schedule_policy_audit_save();
+                self.broadcast_outgoing(Outgoing::from(Event::PolicyAuditAdded(entry)), true);
+            }
+        }
+        if has_agent_subs && let Some(p) = self.pane(pane) {
+            let _ = self.push_agent_stream_delta(&p, false);
+            self.drain_deferred_agent_stream(&p);
+        }
+        self.session_dirty.store(true, Ordering::Relaxed);
+        Ok(hook_decision.map_or(Response::Ok, Response::HookDecision))
     }
 
     /// Creates a pane idempotently when `idempotency_key` is `Some`, validating the key and

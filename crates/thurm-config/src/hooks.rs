@@ -149,6 +149,7 @@ pub const CODEX_EVENTS: &[(&str, &str)] = &[
 pub const CLAUDE_EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session-start"),
     ("UserPromptSubmit", "prompt-submit"),
+    ("PermissionRequest", "permission-prompt"),
     ("Notification", "notification"),
     ("PostToolUse", "tool-complete"),
     ("Stop", "stop"),
@@ -288,6 +289,146 @@ fn opencode_settings() -> PathBuf {
 /// Claude Code signals a permission prompt as a notification with this type.
 fn claude_permission(payload: &Value) -> bool {
     payload.get("notification_type").and_then(Value::as_str) == Some("permission_prompt")
+}
+
+/// Maximum serialized size (bytes) of a verbatim permission request built from a Claude Code
+/// `PermissionRequest` payload. Oversized requests fail closed (`None`) rather than truncating.
+pub const MAX_CLAUDE_PERMISSION_REQUEST_BYTES: usize = 64 * 1024;
+
+fn is_valid_claude_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= 64
+        && tool.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Whether `payload` came from Claude Code's synchronous `PermissionRequest` hook (which carries
+/// `tool_name` / `tool_input` and accepts a structured stdout decision) rather than the delayed
+/// `Notification(permission_prompt)` hook.
+pub fn is_claude_permission_request(payload: &Value) -> bool {
+    if let Some(name) = payload.get("hook_event_name").and_then(Value::as_str) {
+        return name == "PermissionRequest";
+    }
+    payload.get("tool_name").and_then(Value::as_str).is_some()
+        && payload.get("notification_type").is_none()
+}
+
+/// Non-verbatim fallback notification text for a `PermissionRequest` payload whose arguments failed
+/// closed in [`format_claude_permission_request`]. Because valid tool names never contain `:` or
+/// `(`, `verbatim_permission_request` rejects this text as generic, keeping policy and Lock Screen
+/// Allow fail-closed while still naming the tool immediately.
+pub fn claude_permission_fallback_message(payload: &Value) -> Option<String> {
+    let tool = payload.get("tool_name").and_then(Value::as_str)?.trim();
+    if !is_valid_claude_tool_name(tool) {
+        return None;
+    }
+    Some(format!("Claude needs your permission to use {tool}"))
+}
+
+fn bounded_permission_request(formatted: String) -> Option<String> {
+    (formatted.len() <= MAX_CLAUDE_PERMISSION_REQUEST_BYTES).then_some(formatted)
+}
+
+fn compact_json_permission_request(tool_name: &str, tool_input: &Value) -> Option<String> {
+    let json = serde_json::to_string(tool_input).ok()?;
+    bounded_permission_request(format!("{tool_name}: {json}"))
+}
+
+fn single_line_permission_scalar(val: Option<&Value>) -> Option<&str> {
+    let s = val?.as_str()?.trim();
+    if s.is_empty() || s.starts_with('{') || s.chars().any(char::is_control) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Formats a Claude Code `PermissionRequest` hook payload (`{"tool_name": ..., "tool_input": ...}`)
+/// into an exact, un-truncated verbatim `<Tool>: <Detail>` string for policy evaluation,
+/// notifications, and Lock Screen / mobile approval.
+///
+/// Fails closed (`None`) on invalid tool names, missing/malformed inputs, or requests larger than
+/// [`MAX_CLAUDE_PERMISSION_REQUEST_BYTES`]. Never truncates.
+pub fn format_claude_permission_request(payload: &Value) -> Option<String> {
+    let tool_name = payload.get("tool_name").and_then(Value::as_str)?.trim();
+    if !is_valid_claude_tool_name(tool_name) {
+        return None;
+    }
+    let tool_input = payload.get("tool_input")?;
+    if tool_input.is_null() {
+        return None;
+    }
+
+    match tool_name.to_ascii_lowercase().as_str() {
+        "bash" => {
+            let obj = tool_input.as_object()?;
+            let cmd = obj.get("command").and_then(Value::as_str)?.trim();
+            if cmd.is_empty() || cmd.contains('\0') {
+                return None;
+            }
+            let only_benign_keys = obj.iter().all(|(k, v)| match k.as_str() {
+                "command" => true,
+                "description" => v.is_string() || v.is_null(),
+                "timeout" => v.is_number() || v.is_null(),
+                "dangerouslyDisableSandbox" | "run_in_background" => {
+                    matches!(v, Value::Bool(false) | Value::Null)
+                }
+                _ => false,
+            });
+            if only_benign_keys && !cmd.starts_with('{') {
+                bounded_permission_request(format!("{tool_name}: {cmd}"))
+            } else {
+                compact_json_permission_request(tool_name, tool_input)
+            }
+        }
+        "read" | "edit" | "write" => {
+            let obj = tool_input.as_object()?;
+            let path = single_line_permission_scalar(obj.get("file_path"))?;
+            bounded_permission_request(format!("{tool_name}: {path}"))
+        }
+        "notebookedit" => {
+            let obj = tool_input.as_object()?;
+            let path = single_line_permission_scalar(
+                obj.get("notebook_path").or_else(|| obj.get("file_path")),
+            )?;
+            bounded_permission_request(format!("{tool_name}: {path}"))
+        }
+        "webfetch" => {
+            let obj = tool_input.as_object()?;
+            let url = single_line_permission_scalar(obj.get("url"))?;
+            bounded_permission_request(format!("{tool_name}: {url}"))
+        }
+        "websearch" => {
+            let obj = tool_input.as_object()?;
+            let query = single_line_permission_scalar(obj.get("query"))?;
+            let only_query = obj.iter().all(|(k, v)| k == "query" || v.is_null());
+            if only_query {
+                bounded_permission_request(format!("{tool_name}: {query}"))
+            } else {
+                compact_json_permission_request(tool_name, tool_input)
+            }
+        }
+        _ => compact_json_permission_request(tool_name, tool_input),
+    }
+}
+
+/// Claude Code `PermissionRequest` stdout JSON for a native policy allow/deny decision.
+pub fn claude_permission_decision_output(allow: bool, deny_message: Option<&str>) -> String {
+    let decision = if allow {
+        json!({ "behavior": "allow" })
+    } else if let Some(msg) = deny_message.map(str::trim).filter(|m| !m.is_empty()) {
+        json!({ "behavior": "deny", "message": msg })
+    } else {
+        json!({ "behavior": "deny" })
+    };
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": decision,
+        }
+    })
+    .to_string()
 }
 
 /// Default: a notification is never a permission prompt.
@@ -623,6 +764,264 @@ mod tests {
         assert_eq!(installed(codex, &claude_only), 0);
         assert_eq!(installed(&AGENTS[0], &claude_only), CLAUDE_EVENTS.len());
         assert!(both.contains("agent-hook codex stop"));
+    }
+
+    #[test]
+    fn claude_install_includes_permission_request_and_upgrades_existing() {
+        // Legacy settings with the original 6 Claude events (before PermissionRequest).
+        let legacy = r#"{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude session-start; true" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude prompt-submit; true" }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude notification; true" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude tool-complete; true" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude stop; true" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude session-end; true" }] }]
+  }
+}"#;
+        let claude = &AGENTS[0];
+        assert_eq!(installed(claude, legacy), CLAUDE_EVENTS.len() - 1);
+        let upgraded = apply(claude, legacy, true).unwrap();
+        assert_eq!(installed(claude, &upgraded), CLAUDE_EVENTS.len());
+        let v: Value = serde_json::from_str(&upgraded).unwrap();
+        let cmd = v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains("agent-hook claude permission-prompt"));
+        assert_eq!(claude.normalize("PermissionRequest"), "permission-prompt");
+    }
+
+    #[test]
+    fn format_claude_permission_request_handles_tools_and_fails_closed() {
+        // Simple Bash with benign metadata formats cleanly as `Bash: <command>`.
+        let bash = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "cargo test --workspace",
+                "description": "Run test suite",
+                "timeout": 120000
+            }
+        });
+        assert!(is_claude_permission_request(&bash));
+        assert_eq!(
+            format_claude_permission_request(&bash).as_deref(),
+            Some("Bash: cargo test --workspace")
+        );
+
+        // Multiline Bash command is preserved verbatim.
+        let multiline_bash = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": { "command": "set -e\ncargo test" }
+        });
+        assert_eq!(
+            format_claude_permission_request(&multiline_bash).as_deref(),
+            Some("Bash: set -e\ncargo test")
+        );
+
+        // Security-relevant flag (`dangerouslyDisableSandbox: true`) is never hidden.
+        let unsandboxed = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "cargo test",
+                "dangerouslyDisableSandbox": true
+            }
+        });
+        let formatted_unsandboxed = format_claude_permission_request(&unsandboxed).unwrap();
+        assert!(formatted_unsandboxed.starts_with("Bash: {"));
+        assert!(formatted_unsandboxed.contains("\"dangerouslyDisableSandbox\":true"));
+
+        // `dangerouslyDisableSandbox: false` is benign default -> plain form.
+        let sandboxed = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "git status",
+                "dangerouslyDisableSandbox": false,
+                "run_in_background": false
+            }
+        });
+        assert_eq!(
+            format_claude_permission_request(&sandboxed).as_deref(),
+            Some("Bash: git status")
+        );
+
+        // Bash missing or empty command fails closed.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": {}
+            })),
+            None
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "   " }
+            })),
+            None
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "echo hi\0bad" }
+            })),
+            None
+        );
+
+        // File tools format cleanly as `<Tool>: <path>` and reject control chars.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "/repo/src/lib.rs", "old_string": "a", "new_string": "b" }
+            }))
+            .as_deref(),
+            Some("Edit: /repo/src/lib.rs")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": "/repo/new.txt", "content": "hello" }
+            }))
+            .as_deref(),
+            Some("Write: /repo/new.txt")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": "/repo/Cargo.toml" }
+            }))
+            .as_deref(),
+            Some("Read: /repo/Cargo.toml")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "NotebookEdit",
+                "tool_input": { "notebook_path": "/repo/analysis.ipynb", "new_source": "x = 1" }
+            }))
+            .as_deref(),
+            Some("NotebookEdit: /repo/analysis.ipynb")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "/repo/a\nb.rs" }
+            })),
+            None
+        );
+
+        // WebFetch and WebSearch.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "WebFetch",
+                "tool_input": { "url": "https://example.com/docs", "prompt": "summarize" }
+            }))
+            .as_deref(),
+            Some("WebFetch: https://example.com/docs")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "WebSearch",
+                "tool_input": { "query": "rust postcard enum encoding" }
+            }))
+            .as_deref(),
+            Some("WebSearch: rust postcard enum encoding")
+        );
+        let scoped_search = format_claude_permission_request(&json!({
+            "tool_name": "WebSearch",
+            "tool_input": { "query": "rust", "allowed_domains": ["docs.rs"] }
+        }))
+        .unwrap();
+        assert!(scoped_search.starts_with("WebSearch: {"));
+
+        // MCP and other tools preserve compact JSON.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "mcp__github__create_issue",
+                "tool_input": { "title": "bug" }
+            }))
+            .as_deref(),
+            Some("mcp__github__create_issue: {\"title\":\"bug\"}")
+        );
+
+        // Invalid tool names and oversized inputs fail closed (never truncated).
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash: injected",
+                "tool_input": { "command": "ls" }
+            })),
+            None
+        );
+        let huge = "a".repeat(MAX_CLAUDE_PERMISSION_REQUEST_BYTES + 1);
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": huge }
+            })),
+            None
+        );
+        assert_eq!(
+            claude_permission_fallback_message(&json!({
+                "tool_name": "Bash",
+                "tool_input": {}
+            }))
+            .as_deref(),
+            Some("Claude needs your permission to use Bash")
+        );
+
+        // Notification payloads are not treated as PermissionRequest.
+        assert!(!is_claude_permission_request(&json!({
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use Bash"
+        })));
+    }
+
+    #[test]
+    fn claude_permission_decision_output_matches_schema() {
+        let allow: Value =
+            serde_json::from_str(&claude_permission_decision_output(true, None)).unwrap();
+        assert_eq!(
+            allow,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow" }
+                }
+            })
+        );
+
+        let deny: Value = serde_json::from_str(&claude_permission_decision_output(
+            false,
+            Some("Denied by Thurm policy rule 'no-push'"),
+        ))
+        .unwrap();
+        assert_eq!(
+            deny,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "deny",
+                        "message": "Denied by Thurm policy rule 'no-push'"
+                    }
+                }
+            })
+        );
+
+        let deny_no_msg: Value =
+            serde_json::from_str(&claude_permission_decision_output(false, Some("  "))).unwrap();
+        assert_eq!(
+            deny_no_msg,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "deny" }
+                }
+            })
+        );
     }
 
     #[test]

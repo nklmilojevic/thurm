@@ -121,6 +121,7 @@ impl AgentTracker {
             pgrp: Some(saved.pgrp),
             permission: None,
             permission_request: None,
+            permission_from_request: false,
             policy_pending: false,
             permission_escalated: saved.permission_escalated,
             policy_rule: saved.policy_rule,

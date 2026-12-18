@@ -199,7 +199,7 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     let tool_lower = tool.to_ascii_lowercase();
     let mut is_exec_tool = matches!(
         tool_lower.as_str(),
-        "bash" | "shell" | "sh" | "run" | "command" | "execute" | "terminal"
+        "bash" | "shell" | "sh" | "run" | "run_command" | "command" | "execute" | "terminal"
     );
     let mut is_path_tool = matches!(
         tool_lower.as_str(),
@@ -230,7 +230,11 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     if raw_arg.starts_with('{') {
         match serde_json::from_str::<serde_json::Value>(raw_arg) {
             Ok(serde_json::Value::Object(map)) => {
-                if let Some(cmd_val) = map.get("command").or_else(|| map.get("cmd")) {
+                if let Some(cmd_val) = map
+                    .get("command")
+                    .or_else(|| map.get("cmd"))
+                    .or_else(|| map.get("CommandLine"))
+                {
                     is_exec_tool = true;
                     if let Some(cmd) = cmd_val.as_str() {
                         if !cmd.trim().is_empty() {
@@ -242,6 +246,14 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
                         // Non-string command/cmd (e.g. `{"cmd":["rm","-rf","/"]}`) must fail closed.
                         paths_ambiguous = true;
                     }
+                }
+                if map
+                    .get("dangerouslyDisableSandbox")
+                    .is_some_and(|v| !matches!(v, serde_json::Value::Bool(false) | serde_json::Value::Null))
+                {
+                    // Sandbox-disabling flags must never be auto-allowed silently by Allow rules,
+                    // while Deny rules and destructive command checks still inspect `command`.
+                    paths_ambiguous = true;
                 }
                 for key in [
                     "file_path",
@@ -2831,6 +2843,82 @@ mod tests {
         assert_eq!(
             eval(&cfg_tmp, "Read: /tmp/leak.txt").rule_name.as_deref(),
             Some("deny-tmp")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dangerously_disable_sandbox_fails_allow_closed_and_run_command_parses() {
+        let parsed =
+            parse_permission_target(r#"run_command: {"CommandLine":"cargo test --workspace"}"#)
+                .expect("parsed run_command");
+        assert_eq!(parsed.tool, "run_command");
+        assert_eq!(parsed.command.as_deref(), Some("cargo test --workspace"));
+        assert!(!parsed.paths_ambiguous);
+
+        let unsandboxed = parse_permission_target(
+            r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#,
+        )
+        .expect("parsed unsandboxed Bash");
+        assert_eq!(unsandboxed.command.as_deref(), Some("cargo test"));
+        assert!(unsandboxed.paths_ambiguous);
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-policy-sandbox-flag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+
+        let mut allow_cargo = base_rule("allow-cargo", PolicyAction::Allow);
+        allow_cargo.tools = vec!["Bash".into()];
+        allow_cargo.command_glob = Some("cargo *".into());
+        let mut deny_cargo = base_rule("deny-cargo", PolicyAction::Deny);
+        deny_cargo.tools = vec!["Bash".into()];
+        deny_cargo.command_glob = Some("cargo *".into());
+
+        let allow_cfg = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![allow_cargo],
+            ..Default::default()
+        };
+        let eval_ctx = |req: &str| PolicyEvalContext {
+            agent: "claude".into(),
+            verbatim_request: Some(req.into()),
+            cwd: Some(base.to_string_lossy().into_owned()),
+            cached_repo_root: Some(base.to_string_lossy().into_owned()),
+            workspace: Some("dev".into()),
+            consecutive_auto_denies: 0,
+        };
+
+        // Sandboxed cargo test is allowed.
+        assert_eq!(
+            evaluate_permission_policy(&allow_cfg, &eval_ctx("Bash: cargo test")).decision,
+            PolicyDecisionKind::Allow
+        );
+        // Sandbox-disabling cargo test cannot be auto-allowed.
+        assert_ne!(
+            evaluate_permission_policy(
+                &allow_cfg,
+                &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#)
+            )
+            .decision,
+            PolicyDecisionKind::Allow
+        );
+        // Deny rules still fire even when `dangerouslyDisableSandbox: true` is set.
+        let deny_cfg = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![deny_cargo],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_permission_policy(
+                &deny_cfg,
+                &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#)
+            )
+            .decision,
+            PolicyDecisionKind::Deny
         );
 
         let _ = std::fs::remove_dir_all(&base);

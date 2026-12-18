@@ -15156,6 +15156,15 @@ fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
             limit: Some(10),
         }),
         Request::ClearPolicyAudit,
+        Request::AgentHookWithDecision {
+            pane: 1,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: None,
+            message: Some("Bash: echo hi".into()),
+            transcript_path: None,
+            pgrp: None,
+        },
         Request::RegisterPushDevice {
             device: "d-wg".into(),
             relay: "http://127.0.0.1:8080".into(),

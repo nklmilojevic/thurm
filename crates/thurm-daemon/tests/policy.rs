@@ -878,3 +878,224 @@ command_glob = "rm *"
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn claude_permission_request_native_decision_and_notification_dedup() {
+    let repo = std::env::temp_dir().join(format!(
+        "thurm-policy-claude-permreq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init"]);
+
+    let cfg = r#"
+[agents.policy]
+default = "ask"
+audit_enabled = true
+
+[[agents.policy.rules]]
+name = "allow-cargo"
+action = "allow"
+tools = ["Bash"]
+command_glob = "cargo *"
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+"#;
+
+    let env = Env::new("claude-permreq", cfg);
+    let _daemon = env.start();
+    let (client, rx) = env.connect();
+    assert!(
+        client.has_capability(CAP_HOOK_DECISION),
+        "daemon must advertise CAP_HOOK_DECISION"
+    );
+    let pane = create_cat_pane(&client, &repo);
+    let pgrp = fg_pgrp(&client, pane);
+
+    send_hook(&client, pane, "claude", "session-start", None);
+    let _ = drain_events(&rx);
+
+    // 1. Extension API must reject AgentHookWithDecision.
+    assert!(
+        client
+            .request(Request::Ext {
+                method: thurm_proto::ext::method::REQUEST.into(),
+                params: serde_json::json!({
+                    "request": {
+                        "AgentHookWithDecision": {
+                            "pane": pane,
+                            "agent": "claude",
+                            "event": "permission-prompt",
+                            "session_id": null,
+                            "message": "Bash: cargo test",
+                            "transcript_path": null,
+                            "pgrp": pgrp
+                        }
+                    }
+                })
+                .to_string(),
+            })
+            .is_err()
+    );
+
+    // 2. Ask decision returns Response::Ok, stores verbatim request, emits NotifyPromptV2,
+    //    and suppresses a delayed generic Notification(permission_prompt) follow-up.
+    let resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: git push origin main".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    assert!(matches!(resp, Response::Ok), "{resp:?}");
+
+    let Response::PendingPromptV2(Some(first_prompt)) = client
+        .request(Request::GetPendingPromptV2 { pane })
+        .unwrap()
+    else {
+        panic!("expected PendingPromptV2 for Ask");
+    };
+    assert_eq!(
+        first_prompt.request.as_deref(),
+        Some("Bash: git push origin main")
+    );
+    let _ = drain_events(&rx);
+
+    // Delayed generic Notification(permission_prompt) must NOT clobber verbatim request or re-notify.
+    send_hook(
+        &client,
+        pane,
+        "claude",
+        "permission-prompt",
+        Some("Claude needs your permission to use Bash"),
+    );
+    let Response::PendingPromptV2(Some(after_notif)) = client
+        .request(Request::GetPendingPromptV2 { pane })
+        .unwrap()
+    else {
+        panic!("expected preserved PendingPromptV2 after generic Notification");
+    };
+    assert_eq!(after_notif.prompt, first_prompt.prompt);
+    assert_eq!(
+        after_notif.request.as_deref(),
+        Some("Bash: git push origin main")
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let follow_events = drain_events(&rx);
+    assert!(
+        !follow_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "generic Notification follow-up must not broadcast duplicate NotifyPrompt: {follow_events:?}"
+    );
+
+    // Dismiss prompt before testing native auto-allow and auto-deny.
+    send_hook(&client, pane, "claude", "tool-complete", None);
+
+    // Capture baseline screen before native policy decisions.
+    let Response::Text(before_screen) = client
+        .request(Request::Capture {
+            pane,
+            opts: CaptureOpts::default(),
+        })
+        .unwrap()
+    else {
+        panic!("expected Capture");
+    };
+
+    // 3. Policy Allow returns Response::HookDecision(Allow) and writes ZERO PTY bytes.
+    let allow_resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: cargo test".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    assert!(
+        matches!(allow_resp, Response::HookDecision(HookDecision::Allow)),
+        "expected HookDecision::Allow, got: {allow_resp:?}"
+    );
+    assert!(matches!(
+        client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+        Response::PendingPromptV2(None)
+    ));
+
+    // 4. Policy Deny returns Response::HookDecision(Deny { message }) and writes ZERO PTY bytes.
+    let deny_resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: rm -rf target/tmp".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    match deny_resp {
+        Response::HookDecision(HookDecision::Deny { message }) => {
+            let msg = message.expect("deny message");
+            assert!(msg.contains("deny-rm"), "unexpected deny message: {msg}");
+        }
+        other => panic!("expected HookDecision::Deny, got: {other:?}"),
+    }
+
+    // Verify /bin/cat received ZERO PTY bytes (no `\r` or `\x1b` echoed).
+    std::thread::sleep(Duration::from_millis(120));
+    let Response::Text(after_screen) = client
+        .request(Request::Capture {
+            pane,
+            opts: CaptureOpts::default(),
+        })
+        .unwrap()
+    else {
+        panic!("expected Capture");
+    };
+    assert_eq!(
+        after_screen, before_screen,
+        "native hook decisions must not write PTY bytes"
+    );
+
+    // 5. Verify policy audit recorded Ask, Allow, and Deny entries.
+    let Response::PolicyAudit(audit) = client
+        .request(Request::GetPolicyAudit(PolicyAuditQuery {
+            pane: Some(pane),
+            ..Default::default()
+        }))
+        .unwrap()
+    else {
+        panic!("expected PolicyAudit");
+    };
+    assert!(
+        audit.iter().any(|e| {
+            e.decision == PolicyDecisionKind::Allow
+                && e.rule_name.as_deref() == Some("allow-cargo")
+                && e.verbatim_request.as_deref() == Some("Bash: cargo test")
+        }),
+        "missing Allow audit entry: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| {
+            e.decision == PolicyDecisionKind::Deny
+                && e.rule_name.as_deref() == Some("deny-rm")
+                && e.verbatim_request.as_deref() == Some("Bash: rm -rf target/tmp")
+        }),
+        "missing Deny audit entry: {audit:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
