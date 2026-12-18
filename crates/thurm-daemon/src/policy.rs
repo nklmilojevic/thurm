@@ -1552,8 +1552,9 @@ fn resolve_git_toplevel_off_lock(cwd: &str) -> Option<String> {
     }
     let out = reader.join().ok()?;
     let line = String::from_utf8(out).ok()?;
-    let trimmed = line.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    // Strip only line terminators so worktrees/repos whose names end in spaces are preserved.
+    let path = line.trim_end_matches(&['\n', '\r'][..]);
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 #[derive(Debug)]
@@ -1597,8 +1598,7 @@ fn resolve_repo_context(cwd: Option<&str>, cached_repo: Option<&str>) -> RepoCon
     // `canonical_cwd`. If `cwd` `cd`ed out of the repo or into a submodule/different repo,
     // `cached_repo` is stale and we re-resolve via git.
     let cached_canonical = cached_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control) && Path::new(s).is_absolute())
         .and_then(|r| std::fs::canonicalize(r).ok());
 
     let nearest_git_ancestor = canonical_cwd
@@ -2977,6 +2977,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&space_dir);
+
+        // A real Git worktree/repo whose directory name literally ends in a space must preserve
+        // that trailing space when resolving `git rev-parse --show-toplevel`.
+        let space_repo = std::env::temp_dir().join(format!(
+            "thurm-policy-space-repo-{} ",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&space_repo);
+        std::fs::create_dir_all(&space_repo).unwrap();
+        run_git(&space_repo, &["init", "-q"]);
+        let space_repo_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(space_repo.to_string_lossy().into_owned()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_eq!(
+            space_repo_res.decision,
+            PolicyDecisionKind::Allow,
+            "git repo whose name ends in a space must resolve its own toplevel without trimming"
+        );
+        let _ = std::fs::remove_dir_all(&space_repo);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

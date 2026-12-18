@@ -1132,8 +1132,9 @@ command_glob = "rm *"
     send_hook(&client, pane, "claude", "tool-complete", None);
 
     // 3. Stale-screen protection: the prior dialog text (`1. Yes / 3. No`) is STILL on screen,
-    //    so a second synchronous PermissionRequest must NOT confirm prematurely against it, and
-    //    instead waits until fresh output or delayed Notification(permission_prompt) confirms it.
+    //    so a second synchronous PermissionRequest must NOT confirm prematurely against it even
+    //    after unrelated output changes the tail; it waits until the old menu clears or delayed
+    //    Notification(permission_prompt) confirms it.
     let _ = drain_events(&rx);
     let resp2 = client
         .request(Request::AgentHookWithDecision {
@@ -1148,6 +1149,8 @@ command_glob = "rm *"
         })
         .unwrap();
     assert!(matches!(resp2, Response::Ok), "{resp2:?}");
+    std::fs::write(&trigger_path, b"status: syncing...\r\n").unwrap();
+    let _ = wait_screen_contains("status: syncing...");
     std::thread::sleep(Duration::from_millis(450));
     assert!(
         matches!(

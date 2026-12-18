@@ -146,12 +146,13 @@ struct HookState {
     /// True once a synchronous `PermissionRequest` prompt has been confirmed as mounted (either by
     /// a delayed `Notification(permission_prompt)` follow-up or fresh screen output after opening).
     permission_dialog_confirmed: bool,
-    /// Terminal generation captured when a synchronous `PermissionRequest` prompt opened, so
-    /// stale permission dialogs left on screen before the hook fired cannot falsely confirm it.
+    /// Terminal generation captured when a synchronous `PermissionRequest` prompt opened (or
+    /// when a pre-existing stale dialog cleared), so stale dialogs cannot falsely confirm it.
     permission_opened_term_gen: Option<u64>,
-    /// Hash of the screen tail captured when a synchronous `PermissionRequest` prompt opened,
-    /// ensuring screen confirmation requires visible dialog changes after the hook fired.
-    permission_opened_tail_hash: Option<u64>,
+    /// True if a permission menu was already visible on screen when a synchronous
+    /// `PermissionRequest` prompt opened; requires that stale menu to disappear before screen
+    /// confirmation can accept a newly rendered dialog.
+    permission_opened_had_dialog: bool,
     /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
     /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
     policy_pending: bool,
@@ -199,7 +200,7 @@ impl AgentTracker {
             h.permission_from_request = false;
             h.permission_dialog_confirmed = false;
             h.permission_opened_term_gen = None;
-            h.permission_opened_tail_hash = None;
+            h.permission_opened_had_dialog = false;
             h.policy_pending = false;
             h.permission_escalated = false;
             h.policy_rule = None;
@@ -269,21 +270,22 @@ impl AgentTracker {
         })
     }
 
-    /// Records the terminal generation and screen-tail hash observed when synchronous permission
-    /// prompt `prompt` opened, so only fresh post-hook screen output can confirm the dialog.
+    /// Records the terminal generation and whether a stale dialog was already visible when
+    /// synchronous permission prompt `prompt` opened, so only a fresh `no-dialog -> dialog`
+    /// transition after the hook arrived can confirm readiness from the screen.
     pub fn set_permission_open_baseline(&mut self, prompt: u64, term_gen: u64, screen_tail: &str) {
         if let Some(h) = &mut self.hook
             && h.permission == Some(prompt)
             && h.permission_from_request
         {
             h.permission_opened_term_gen = Some(term_gen);
-            h.permission_opened_tail_hash = Some(screen_hash(screen_tail));
+            h.permission_opened_had_dialog = screen_shows_permission_dialog(screen_tail);
         }
     }
 
     /// Confirms that a pending synchronous `PermissionRequest` prompt has mounted its interactive
-    /// dialog on `screen_tail`, requiring both a newer terminal generation and changed tail text
-    /// relative to when the hook arrived so stale dialogs from prior prompts never trigger early
+    /// dialog on `screen_tail`, requiring a genuine `no-dialog -> dialog` transition on newer
+    /// post-hook terminal output so an old menu plus unrelated tail edits can never trigger early
     /// readiness.
     pub fn confirm_permission_dialog_from_screen(&mut self, term_gen: u64, screen_tail: &str) -> bool {
         let Some(h) = &mut self.hook else {
@@ -301,10 +303,16 @@ impl AgentTracker {
         {
             return false;
         }
-        if h.permission_opened_tail_hash == Some(screen_hash(screen_tail)) {
+        let has_dialog = screen_shows_permission_dialog(screen_tail);
+        if h.permission_opened_had_dialog {
+            if !has_dialog {
+                // The prior dialog cleared after the hook opened; wait for a fresh dialog to render.
+                h.permission_opened_had_dialog = false;
+                h.permission_opened_term_gen = Some(term_gen);
+            }
             return false;
         }
-        if !screen_shows_permission_dialog(screen_tail) {
+        if !has_dialog {
             return false;
         }
         h.permission_dialog_confirmed = true;
@@ -749,7 +757,7 @@ impl AgentTracker {
                 permission_from_request: false,
                 permission_dialog_confirmed: false,
                 permission_opened_term_gen: None,
-                permission_opened_tail_hash: None,
+                permission_opened_had_dialog: false,
                 policy_pending: false,
                 permission_escalated: false,
                 policy_rule: None,
@@ -765,7 +773,7 @@ impl AgentTracker {
         h.permission_from_request = false;
         h.permission_dialog_confirmed = false;
         h.permission_opened_term_gen = None;
-        h.permission_opened_tail_hash = None;
+        h.permission_opened_had_dialog = false;
         h.policy_pending = false;
         h.permission_escalated = false;
         h.policy_rule = None;
@@ -3134,18 +3142,24 @@ mod tests {
         t.set_permission_open_baseline(p1, 10, &tail(stale_dialog, 20));
         t.refresh();
 
-        // Stale dialog already on screen at open time (same term_gen or unchanged tail hash)
-        // must NOT confirm readiness or allow early PTY answers.
+        // Stale dialog already on screen at open time — even after unrelated status/spinner lines
+        // change the tail text and advance term_gen — must NOT confirm readiness until the old
+        // menu clears and a fresh dialog renders.
+        let stale_with_unrelated_status =
+            "Spinner 12:00:01\nBash: old command\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
         assert!(!t.confirm_permission_dialog_from_screen(10, &tail(stale_dialog, 20)));
-        assert!(!t.confirm_permission_dialog_from_screen(11, &tail(stale_dialog, 20)));
+        assert!(!t.confirm_permission_dialog_from_screen(11, &tail(stale_with_unrelated_status, 20)));
         assert!(t.pending_prompt(7).is_none());
         assert!(t.answer_permission_on_screen(p1, true, 10, stale_dialog).is_err());
-        assert!(t.answer_permission_on_screen(p1, true, 11, stale_dialog).is_err());
+        assert!(
+            t.answer_permission_on_screen(p1, true, 11, stale_with_unrelated_status)
+                .is_err()
+        );
         assert!(
             t.answer_permission_with(
                 p1,
                 &thurm_proto::PermissionAction::AllowOnce,
-                stale_dialog,
+                stale_with_unrelated_status,
                 |s| s.as_bytes().to_vec(),
             )
             .is_err()
@@ -3154,7 +3168,7 @@ mod tests {
             t.answer_permission_with(
                 p1,
                 &thurm_proto::PermissionAction::Deny,
-                stale_dialog,
+                stale_with_unrelated_status,
                 |s| s.as_bytes().to_vec(),
             )
             .is_err()
@@ -3165,15 +3179,17 @@ mod tests {
             "early PTY answer must leave prompt active"
         );
 
-        // Once fresh post-hook output renders the current dialog (newer term_gen AND changed tail),
+        // Once the stale menu clears (`no-dialog`) and a new dialog mounts on subsequent output,
         // readiness confirms, pending_prompt is advertised, and PTY answers succeed.
+        assert!(!t.confirm_permission_dialog_from_screen(12, &tail("Working...", 20)));
+        assert!(t.pending_prompt(7).is_none());
         let mounted_screen =
             "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
-        assert!(t.confirm_permission_dialog_from_screen(12, &tail(mounted_screen, 20)));
+        assert!(t.confirm_permission_dialog_from_screen(13, &tail(mounted_screen, 20)));
         t.refresh();
         assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p1));
         assert_eq!(
-            t.answer_permission_on_screen(p1, true, 12, mounted_screen)
+            t.answer_permission_on_screen(p1, true, 13, mounted_screen)
                 .unwrap(),
             b"\r"
         );
