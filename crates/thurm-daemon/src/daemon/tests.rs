@@ -19234,9 +19234,10 @@ mod ai_and_replay_tests {
             )
         });
         assert!(both_failed.is_err(), "must fail closed when both OS randomness sources fail");
+    }
 
-        // Verify the Linux `getrandom(2)` fill loop handles short reads, EINTR retries,
-        // unexpected 0-byte returns, and over-long returns cleanly.
+    #[test]
+    fn fill_getrandom_handles_short_reads_and_invalid_returns() {
         let mut partial = [0u8; 16];
         let mut step = 0usize;
         panes::fill_getrandom_with(&mut partial, |rest| {
@@ -19260,8 +19261,13 @@ mod ai_and_replay_tests {
         assert_eq!(partial, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
         let mut eof_buf = [0u8; 16];
-        let eof_err = panes::fill_getrandom_with(&mut eof_buf, |_| Ok(0))
-            .expect_err("0-byte return must error instead of looping");
+        let mut eof_called = false;
+        let eof_err = panes::fill_getrandom_with(&mut eof_buf, |_| {
+            assert!(!eof_called, "fill loop must not retry after 0-byte return");
+            eof_called = true;
+            Ok(0)
+        })
+        .expect_err("0-byte return must error instead of looping");
         assert_eq!(eof_err.kind(), std::io::ErrorKind::UnexpectedEof);
 
         let mut overlong_buf = [0u8; 8];
@@ -19269,6 +19275,34 @@ mod ai_and_replay_tests {
             panes::fill_getrandom_with(&mut overlong_buf, |rest| Ok(rest.len() + 1)).is_err(),
             "over-long return must error"
         );
+    }
+
+    #[test]
+    fn fill_os_random_overwrites_entire_buffer_after_partial_getrandom_failure() {
+        let mut out = [0u8; 16];
+        let mut step = 0usize;
+        panes::fill_os_random_with(
+            &mut out,
+            |buf| {
+                panes::fill_getrandom_with(buf, |rest| {
+                    step += 1;
+                    match step {
+                        1 => {
+                            rest[..5].fill(0xaa);
+                            Ok(5)
+                        }
+                        2 => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                        _ => unreachable!("should stop on non-EINTR error"),
+                    }
+                })
+            },
+            |fb| {
+                fb.fill(0x55);
+                Ok(())
+            },
+        )
+        .expect("fallback must succeed after partial getrandom failure");
+        assert_eq!(out, [0x55; 16]);
     }
 
     #[test]
