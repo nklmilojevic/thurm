@@ -146,6 +146,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PRESENCE,
     CAP_AGENT_LAUNCHER,
     CAP_TRANSFER_CWD,
+    CAP_HOOK_DECISION,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -652,6 +653,12 @@ pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
 /// single trailing `\n` output delimiter so `GitInfo.root` preserves path whitespace verbatim.
 /// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
 pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
+
+/// The daemon accepts [`Request::AgentHookWithDecision`] and answers [`Response::HookDecision`]
+/// when `[agents.policy]` auto-allows or auto-denies a synchronous permission hook (such as
+/// Claude Code's `PermissionRequest`), letting the hook apply the decision natively without
+/// injecting PTY keystrokes before the prompt UI mounts.
+pub const CAP_HOOK_DECISION: &str = "hook-decision";
 
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
 pub const MAX_BROWSER_URL_BYTES: usize = 8192;
@@ -1670,6 +1677,24 @@ pub enum Request {
         #[serde(default)]
         root_index: Option<u32>,
     },
+    /// Like [`Request::AgentHook`], for synchronous permission hooks (such as Claude Code's
+    /// `PermissionRequest`) that can apply an allow/deny policy decision natively on stdout
+    /// without PTY keystroke injection. Answers [`Response::HookDecision`] when `[agents.policy]`
+    /// auto-allows or auto-denies, or [`Response::Ok`] to fall through to interactive approval.
+    /// Local verified peers only. Requires [`CAP_HOOK_DECISION`].
+    AgentHookWithDecision {
+        pane: PaneId,
+        agent: String,
+        event: String,
+        session_id: Option<String>,
+        message: Option<String>,
+        transcript_path: Option<String>,
+        pgrp: Option<u32>,
+        /// Working directory reported by the tool/hook payload (used for policy evaluation instead
+        /// of the pane shell's cached cwd).
+        #[serde(default)]
+        cwd: Option<String>,
+    },
 }
 
 /// Allowlisted execution mode for [`Request::LaunchAgentPane`], mapped strictly server-side to
@@ -2148,6 +2173,20 @@ pub enum Response {
     /// shell titles returned by [`Request::UndoClose`] for [`CAP_PANE_UID`] clients.
     UndoRestoredWithIdentity {
         panes: Vec<PaneIdentity>,
+    },
+    /// Native allow/deny outcome returned to a synchronous permission hook
+    /// ([`Request::AgentHookWithDecision`], [`CAP_HOOK_DECISION`]).
+    HookDecision(HookDecision),
+}
+
+/// Native allow/deny decision returned by [`Request::AgentHookWithDecision`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDecision {
+    Allow,
+    Deny {
+        #[serde(default)]
+        message: Option<String>,
     },
 }
 
@@ -6635,5 +6674,66 @@ mod tests {
         assert!(!is_valid_pane_uid("bad/uid"));
         assert!(!is_valid_pane_uid("bad uid"));
         assert!(!is_valid_pane_uid(&"a".repeat(MAX_PANE_UID_BYTES + 1)));
+    }
+
+    #[test]
+    fn hook_decision_wire_tags_and_roundtrip() {
+        assert_eq!(CAP_HOOK_DECISION, "hook-decision");
+        assert!(CAPABILITIES.contains(&CAP_HOOK_DECISION));
+
+        let req = Request::AgentHookWithDecision {
+            pane: 7,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-1".into()),
+            message: Some("Bash: cargo test".into()),
+            transcript_path: None,
+            pgrp: Some(1234),
+            cwd: Some("/repo/app".into()),
+        };
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        let expected_tag = postcard::to_allocvec(&142u32).unwrap();
+        assert!(
+            bytes.starts_with(&expected_tag),
+            "Request::AgentHookWithDecision Postcard tag must stay pinned at 142"
+        );
+        let Request::AgentHookWithDecision {
+            pane,
+            agent,
+            event,
+            message,
+            cwd,
+            ..
+        } = postcard::from_bytes(&bytes).unwrap()
+        else {
+            panic!("expected Request::AgentHookWithDecision");
+        };
+        assert_eq!(pane, 7);
+        assert_eq!(agent, "claude");
+        assert_eq!(event, "permission-prompt");
+        assert_eq!(message.as_deref(), Some("Bash: cargo test"));
+        assert_eq!(cwd.as_deref(), Some("/repo/app"));
+
+        let allow = Response::HookDecision(HookDecision::Allow);
+        let allow_bytes = postcard::to_allocvec(&allow).unwrap();
+        assert_eq!(
+            allow_bytes[0], 62,
+            "Response::HookDecision postcard wire tag must stay pinned at 62"
+        );
+        assert!(matches!(
+            postcard::from_bytes::<Response>(&allow_bytes).unwrap(),
+            Response::HookDecision(HookDecision::Allow)
+        ));
+
+        let deny = Response::HookDecision(HookDecision::Deny {
+            message: Some("Blocked by policy".into()),
+        });
+        let deny_bytes = postcard::to_allocvec(&deny).unwrap();
+        let Response::HookDecision(HookDecision::Deny { message: reason }) =
+            postcard::from_bytes(&deny_bytes).unwrap()
+        else {
+            panic!("expected HookDecision::Deny");
+        };
+        assert_eq!(reason.as_deref(), Some("Blocked by policy"));
     }
 }

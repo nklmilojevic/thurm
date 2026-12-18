@@ -878,3 +878,512 @@ command_glob = "rm *"
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn claude_permission_request_native_decision_and_notification_dedup() {
+    let base = std::env::temp_dir().join(format!(
+        "thurm-policy-claude-permreq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("allowed-repo");
+    let space_dir = base.join("allowed-repo ");
+    let other_dir = base.join("outside-dir");
+    let trigger_path = base.join("emit-dialog.txt");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&space_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    run_git(&repo, &["init"]);
+
+    let cfg = r#"
+[agents.policy]
+default = "ask"
+audit_enabled = true
+
+[[agents.policy.rules]]
+name = "allow-cargo"
+action = "allow"
+tools = ["Bash"]
+command_glob = "cargo *"
+within_repo = true
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+"#;
+
+    let env = Env::new("claude-permreq", cfg);
+    let _daemon = env.start();
+    let (tx, rx) = unbounded();
+    let client = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "policy-e2e",
+            ui: true,
+        },
+        &[CAP_PENDING_PROMPT, CAP_AGENT_POLICY],
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        || {},
+    )
+    .expect("connect");
+    assert!(
+        client.has_capability(CAP_HOOK_DECISION),
+        "daemon must advertise CAP_HOOK_DECISION"
+    );
+
+    // Raw-mode PTY fixture that prints every received byte as `<xx>` (so stray `\r` / Escape
+    // bytes cannot hide behind blank-line capture trimming) and also emits any bytes dropped into
+    // `trigger_path` so tests can simulate Claude mounting a TUI dialog without sending PTY input.
+    let py_script = format!(
+        "import os, select, tty\ntrig = {:?}\ntty.setraw(0)\nos.write(1, b'READY\\r\\n')\nwhile True:\n r, _, _ = select.select([0], [], [], 0.02)\n if r:\n  b = os.read(0, 1)\n  if not b: break\n  os.write(1, ('<%02x>' % b[0]).encode())\n if os.path.exists(trig):\n  with open(trig, 'rb') as f: data = f.read()\n  os.unlink(trig)\n  os.write(1, data)\n",
+        trigger_path.display().to_string()
+    );
+    let Response::PaneCreated { pane } = client
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["python3".into(), "-c".into(), py_script]),
+            cwd: Some(repo.display().to_string()),
+            size: PaneSize {
+                cols: 120,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        }))
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+
+    let wait_screen_contains = |needle: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Response::Text(text) = client
+                .request(Request::Capture {
+                    pane,
+                    opts: CaptureOpts::default(),
+                })
+                .unwrap()
+                && text.contains(needle)
+            {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for screen to contain {needle:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let _ = wait_screen_contains("READY");
+    let fg_deadline = Instant::now() + Duration::from_secs(10);
+    let pgrp = loop {
+        if let Some(pid) = fg_pgrp(&client, pane) {
+            break Some(pid);
+        }
+        assert!(Instant::now() < fg_deadline, "fixture did not report foreground pgrp");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    send_hook(&client, pane, "claude", "session-start", None);
+    let _ = drain_events(&rx);
+
+    // 1. Extension API must reject AgentHookWithDecision.
+    assert!(
+        client
+            .request(Request::Ext {
+                method: thurm_proto::ext::method::REQUEST.into(),
+                params: serde_json::json!({
+                    "request": {
+                        "AgentHookWithDecision": {
+                            "pane": pane,
+                            "agent": "claude",
+                            "event": "permission-prompt",
+                            "session_id": null,
+                            "message": "Bash: cargo test",
+                            "transcript_path": null,
+                            "pgrp": pgrp,
+                            "cwd": repo.display().to_string()
+                        }
+                    }
+                })
+                .to_string(),
+            })
+            .is_err()
+    );
+
+    // 2. Ask decision returns Response::Ok and MUST NOT advertise an actionable PendingPrompt or
+    //    NotifyPrompt before Claude Code actually mounts its permission dialog on fresh output.
+    let secret_marker = "sk-secret-audit-marker-9999";
+    let ask_cmd = format!("Bash: curl -H \"Authorization: Bearer {secret_marker}\" https://example.com");
+    let resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some(ask_cmd.clone()),
+            transcript_path: None,
+            pgrp,
+            cwd: Some(repo.display().to_string()),
+        })
+        .unwrap();
+    assert!(matches!(resp, Response::Ok), "{resp:?}");
+
+    assert!(
+        matches!(
+            client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+            Response::PendingPromptV2(None)
+        ),
+        "must not advertise actionable PendingPrompt before dialog mounts"
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let early_events = drain_events(&rx);
+    assert!(
+        !early_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "must not emit premature NotifyPrompt before dialog mounts: {early_events:?}"
+    );
+
+    // Now Claude mounts its dialog on fresh PTY output: monitor confirms readiness and broadcasts
+    // Event::NotifyPrompt carrying the verbatim request and actionable prompt ID.
+    std::fs::write(
+        &trigger_path,
+        b"Bash: curl example.com\r\nDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. Yes, don't ask again\r\n  3. No\r\n",
+    )
+    .unwrap();
+    let _ = wait_screen_contains("1. Yes");
+
+    let notify_deadline = Instant::now() + Duration::from_secs(5);
+    let mut first_prompt_id = None;
+    while Instant::now() < notify_deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
+            && let Event::NotifyPrompt {
+                pane: p,
+                permission: Some(pid),
+                request,
+                ..
+            } = ev
+            && p == pane
+        {
+            assert_eq!(request.as_deref(), Some(ask_cmd.as_str()));
+            first_prompt_id = Some(pid);
+            break;
+        }
+    }
+    let first_prompt_id = first_prompt_id.expect("expected Event::NotifyPrompt once dialog mounted");
+
+    let Response::PendingPromptV2(Some(first_prompt)) = client
+        .request(Request::GetPendingPromptV2 { pane })
+        .unwrap()
+    else {
+        panic!("expected PendingPromptV2 after dialog mounted");
+    };
+    assert_eq!(first_prompt.prompt, first_prompt_id);
+    assert_eq!(first_prompt.request.as_deref(), Some(ask_cmd.as_str()));
+
+    // Delayed generic Notification(permission_prompt) with matching session_id and pgrp must NOT
+    // clobber verbatim request or broadcast a duplicate notification.
+    let _ = client
+        .request(Request::AgentHook {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Claude needs your permission to use Bash".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    let Response::PendingPromptV2(Some(after_notif)) = client
+        .request(Request::GetPendingPromptV2 { pane })
+        .unwrap()
+    else {
+        panic!("expected preserved PendingPromptV2 after generic Notification");
+    };
+    assert_eq!(after_notif.prompt, first_prompt_id);
+    assert_eq!(after_notif.request.as_deref(), Some(ask_cmd.as_str()));
+    std::thread::sleep(Duration::from_millis(120));
+    let follow_events = drain_events(&rx);
+    assert!(
+        !follow_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "generic Notification follow-up must not broadcast duplicate NotifyPrompt: {follow_events:?}"
+    );
+
+    // Answering the now-mounted prompt succeeds and delivers Enter (`<0d>`) to the PTY.
+    client
+        .request(Request::AnswerPermission {
+            pane,
+            prompt: first_prompt_id,
+            allow: true,
+        })
+        .unwrap();
+    let _ = wait_screen_contains("<0d>");
+    send_hook(&client, pane, "claude", "tool-complete", None);
+
+    // 3. Stale-screen protection: the prior dialog text (`1. Yes / 3. No`) is STILL on screen,
+    //    so a second synchronous PermissionRequest must NOT confirm prematurely against it even
+    //    after unrelated output changes the tail; it waits until the old menu clears or delayed
+    //    Notification(permission_prompt) confirms it.
+    let _ = drain_events(&rx);
+    let resp2 = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: git push origin main".into()),
+            transcript_path: None,
+            pgrp,
+            cwd: Some(repo.display().to_string()),
+        })
+        .unwrap();
+    assert!(matches!(resp2, Response::Ok), "{resp2:?}");
+    std::fs::write(&trigger_path, b"status: syncing...\r\n").unwrap();
+    let _ = wait_screen_contains("status: syncing...");
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        matches!(
+            client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+            Response::PendingPromptV2(None)
+        ),
+        "stale dialog on screen must not prematurely confirm a new PermissionRequest"
+    );
+    let stale_events = drain_events(&rx);
+    assert!(
+        !stale_events.iter().any(|ev| matches!(
+            ev,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        )),
+        "stale dialog on screen must not emit NotifyPrompt: {stale_events:?}"
+    );
+    // Delayed Notification(permission_prompt) confirms readiness and publishes the preserved
+    // verbatim request once.
+    let _ = client
+        .request(Request::AgentHook {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Claude needs your permission to use Bash".into()),
+            transcript_path: None,
+            pgrp,
+        })
+        .unwrap();
+    let notify_deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_fallback_notify = false;
+    while Instant::now() < notify_deadline2 {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
+            && let Event::NotifyPrompt {
+                pane: p,
+                permission: Some(_),
+                request,
+                ..
+            } = ev
+            && p == pane
+        {
+            assert_eq!(request.as_deref(), Some("Bash: git push origin main"));
+            saw_fallback_notify = true;
+            break;
+        }
+    }
+    assert!(
+        saw_fallback_notify,
+        "delayed Notification fallback must publish preserved verbatim NotifyPrompt"
+    );
+    send_hook(&client, pane, "claude", "tool-complete", None);
+
+    // 4. Cross-repo, trailing-space, relative, and missing cwd must NOT reuse the pane shell's
+    //    `allowed-repo` cwd to auto-allow.
+    for outside_cwd in [
+        Some(other_dir.display().to_string()),
+        Some(space_dir.display().to_string()),
+        Some(".".to_owned()),
+        None,
+    ] {
+        let outside_resp = client
+            .request(Request::AgentHookWithDecision {
+                pane,
+                agent: "claude".into(),
+                event: "permission-prompt".into(),
+                session_id: Some("sess-claude".into()),
+                message: Some("Bash: cargo test".into()),
+                transcript_path: None,
+                pgrp,
+                cwd: outside_cwd.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(outside_resp, Response::Ok),
+            "native hook with cwd={outside_cwd:?} must fail closed instead of using pane shell cwd: {outside_resp:?}"
+        );
+        send_hook(&client, pane, "claude", "tool-complete", None);
+    }
+
+    // Mark baseline before native Allow / Deny byte checks.
+    client
+        .request(Request::Input {
+            pane,
+            data: b"R".to_vec(),
+        })
+        .unwrap();
+    let _ = wait_screen_contains("<52>");
+
+    // 5. Policy Allow returns Response::HookDecision(Allow) and writes ZERO PTY bytes.
+    let allow_resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: cargo test".into()),
+            transcript_path: None,
+            pgrp,
+            cwd: Some(repo.display().to_string()),
+        })
+        .unwrap();
+    assert!(
+        matches!(allow_resp, Response::HookDecision(HookDecision::Allow)),
+        "expected HookDecision::Allow, got: {allow_resp:?}"
+    );
+    assert!(matches!(
+        client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+        Response::PendingPromptV2(None)
+    ));
+    client
+        .request(Request::Input {
+            pane,
+            data: b"A".to_vec(),
+        })
+        .unwrap();
+    let after_allow = wait_screen_contains("<41>");
+    let between_retry_and_allow = after_allow
+        .split("<52>")
+        .nth(1)
+        .unwrap()
+        .split("<41>")
+        .next()
+        .unwrap();
+    assert!(
+        between_retry_and_allow.trim().is_empty(),
+        "native Allow wrote unexpected PTY bytes: {between_retry_and_allow:?}"
+    );
+
+    // 6. Policy Deny returns Response::HookDecision(Deny { message }) and writes ZERO PTY bytes.
+    let deny_resp = client
+        .request(Request::AgentHookWithDecision {
+            pane,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-claude".into()),
+            message: Some("Bash: rm -rf target/tmp".into()),
+            transcript_path: None,
+            pgrp,
+            cwd: Some(repo.display().to_string()),
+        })
+        .unwrap();
+    match deny_resp {
+        Response::HookDecision(HookDecision::Deny { message }) => {
+            let msg = message.expect("deny message");
+            assert!(msg.contains("deny-rm"), "unexpected deny message: {msg}");
+        }
+        other => panic!("expected HookDecision::Deny, got: {other:?}"),
+    }
+    client
+        .request(Request::Input {
+            pane,
+            data: b"D".to_vec(),
+        })
+        .unwrap();
+    let after_deny = wait_screen_contains("<44>");
+    let between_allow_and_deny = after_deny
+        .split("<41>")
+        .nth(1)
+        .unwrap()
+        .split("<44>")
+        .next()
+        .unwrap();
+    assert!(
+        between_allow_and_deny.trim().is_empty(),
+        "native Deny wrote unexpected PTY bytes: {between_allow_and_deny:?}"
+    );
+
+    // 7. Verify policy audit recorded Ask, Allow, and Deny metadata while omitting raw tool
+    //    arguments (including synthetic secrets) from both RPC responses and persisted disk JSON.
+    let Response::PolicyAudit(audit) = client
+        .request(Request::GetPolicyAudit(PolicyAuditQuery {
+            pane: Some(pane),
+            ..Default::default()
+        }))
+        .unwrap()
+    else {
+        panic!("expected PolicyAudit");
+    };
+    assert!(
+        audit.iter().any(|e| {
+            e.decision == PolicyDecisionKind::Ask
+                && e.tool.as_deref() == Some("Bash")
+                && e.rule_name.is_none()
+                && e.verbatim_request.is_none()
+        }),
+        "missing Ask audit entry without raw args: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| {
+            e.decision == PolicyDecisionKind::Allow
+                && e.tool.as_deref() == Some("Bash")
+                && e.rule_name.as_deref() == Some("allow-cargo")
+                && e.verbatim_request.is_none()
+        }),
+        "missing Allow audit entry without raw args: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| {
+            e.decision == PolicyDecisionKind::Deny
+                && e.tool.as_deref() == Some("Bash")
+                && e.rule_name.as_deref() == Some("deny-rm")
+                && e.verbatim_request.is_none()
+        }),
+        "missing Deny audit entry without raw args: {audit:?}"
+    );
+    assert!(
+        audit.iter().all(|e| e.verbatim_request.is_none()),
+        "native PermissionRequest audit entries must omit raw request arguments: {audit:?}"
+    );
+
+    // Persist audit store via graceful Shutdown and verify the on-disk JSON contains no secret.
+    let _ = client.request(Request::Shutdown { kill_panes: true });
+    let audit_path = env.dir.join("state/policy-audit.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut disk_text = String::new();
+    while Instant::now() < deadline {
+        if let Ok(t) = std::fs::read_to_string(&audit_path)
+            && !t.is_empty()
+        {
+            disk_text = t;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !disk_text.is_empty(),
+        "expected persisted policy-audit.json at {}",
+        audit_path.display()
+    );
+    assert!(
+        !disk_text.contains(secret_marker),
+        "persisted policy-audit.json leaked synthetic secret marker: {disk_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

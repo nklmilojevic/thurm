@@ -3028,6 +3028,12 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     })
                     .sum::<usize>()
                     .max(256),
+                Response::HookDecision(d) => match d {
+                    thurm_proto::HookDecision::Allow => 64,
+                    thurm_proto::HookDecision::Deny { message } => {
+                        64usize.saturating_add(message.as_ref().map_or(0, String::len))
+                    }
+                },
             };
             (false, w)
         }

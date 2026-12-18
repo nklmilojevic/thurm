@@ -1023,6 +1023,7 @@ impl Daemon {
             | Request::ResumeRecordsV2 { .. }
             | Request::TakeResume { .. }
             | Request::AgentHook { .. }
+            | Request::AgentHookWithDecision { .. }
             | Request::AgentReport { .. }
             | Request::AgentRelease { .. }
             | Request::AgentExplain { .. }

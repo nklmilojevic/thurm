@@ -63,6 +63,7 @@ pub struct ParsedPermissionTarget {
     pub command_args: Vec<String>,
     pub short_slash_candidates: Vec<(String, String, String)>,
     pub paths_ambiguous: bool,
+    pub sandbox_disabled: bool,
     pub is_path_tool: bool,
     pub is_exec_tool: bool,
 }
@@ -199,7 +200,7 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     let tool_lower = tool.to_ascii_lowercase();
     let mut is_exec_tool = matches!(
         tool_lower.as_str(),
-        "bash" | "shell" | "sh" | "run" | "command" | "execute" | "terminal"
+        "bash" | "shell" | "sh" | "run" | "run_command" | "command" | "execute" | "terminal"
     );
     let mut is_path_tool = matches!(
         tool_lower.as_str(),
@@ -226,11 +227,16 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     let mut command_args: Vec<String> = Vec::new();
     let mut short_slash_candidates: Vec<(String, String, String)> = Vec::new();
     let mut paths_ambiguous = false;
+    let mut sandbox_disabled = false;
 
     if raw_arg.starts_with('{') {
         match serde_json::from_str::<serde_json::Value>(raw_arg) {
             Ok(serde_json::Value::Object(map)) => {
-                if let Some(cmd_val) = map.get("command").or_else(|| map.get("cmd")) {
+                if let Some(cmd_val) = map
+                    .get("command")
+                    .or_else(|| map.get("cmd"))
+                    .or_else(|| map.get("CommandLine"))
+                {
                     is_exec_tool = true;
                     if let Some(cmd) = cmd_val.as_str() {
                         if !cmd.trim().is_empty() {
@@ -242,6 +248,14 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
                         // Non-string command/cmd (e.g. `{"cmd":["rm","-rf","/"]}`) must fail closed.
                         paths_ambiguous = true;
                     }
+                }
+                if map
+                    .get("dangerouslyDisableSandbox")
+                    .is_some_and(|v| !matches!(v, serde_json::Value::Bool(false) | serde_json::Value::Null))
+                {
+                    // Sandbox-disabling flags block Allow rules in `check_allow_safety` without
+                    // tainting `paths_ambiguous`, so in-repo Deny selectors still match.
+                    sandbox_disabled = true;
                 }
                 for key in [
                     "file_path",
@@ -312,6 +326,7 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
         command_args,
         short_slash_candidates,
         paths_ambiguous,
+        sandbox_disabled,
         is_path_tool,
         is_exec_tool,
     })
@@ -1537,8 +1552,9 @@ fn resolve_git_toplevel_off_lock(cwd: &str) -> Option<String> {
     }
     let out = reader.join().ok()?;
     let line = String::from_utf8(out).ok()?;
-    let trimmed = line.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    // Strip only line terminators so worktrees/repos whose names end in spaces are preserved.
+    let path = line.trim_end_matches(&['\n', '\r'][..]);
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 #[derive(Debug)]
@@ -1549,7 +1565,14 @@ struct RepoContext {
 }
 
 fn resolve_repo_context(cwd: Option<&str>, cached_repo: Option<&str>) -> RepoContext {
-    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+    // Preserve exact directory names (never trim surrounding whitespace, which could rewrite
+    // `/tmp/repo ` into `/tmp/repo`) and require an absolute path without control chars so
+    // relative paths are never resolved against `thurmd`'s own working directory.
+    let Some(cwd_str) = cwd.filter(|s| {
+        !s.is_empty()
+            && !s.chars().any(char::is_control)
+            && Path::new(s).is_absolute()
+    }) else {
         return RepoContext {
             canonical_cwd: None,
             canonical_repo: None,
@@ -1575,8 +1598,7 @@ fn resolve_repo_context(cwd: Option<&str>, cached_repo: Option<&str>) -> RepoCon
     // `canonical_cwd`. If `cwd` `cd`ed out of the repo or into a submodule/different repo,
     // `cached_repo` is stale and we re-resolve via git.
     let cached_canonical = cached_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control) && Path::new(s).is_absolute())
         .and_then(|r| std::fs::canonicalize(r).ok());
 
     let nearest_git_ancestor = canonical_cwd
@@ -2027,6 +2049,9 @@ fn check_allow_safety(
     parsed: &ParsedPermissionTarget,
     repo_ctx: &RepoContext,
 ) -> Option<&'static str> {
+    if parsed.sandbox_disabled {
+        return Some("sandbox_disabled");
+    }
     if parsed.is_exec_tool && parsed.command.is_none() {
         return Some("missing_command");
     }
@@ -2833,6 +2858,152 @@ mod tests {
             Some("deny-tmp")
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dangerously_disable_sandbox_fails_allow_closed_and_run_command_parses() {
+        let parsed =
+            parse_permission_target(r#"run_command: {"CommandLine":"cargo test --workspace"}"#)
+                .expect("parsed run_command");
+        assert_eq!(parsed.tool, "run_command");
+        assert_eq!(parsed.command.as_deref(), Some("cargo test --workspace"));
+        assert!(!parsed.paths_ambiguous);
+
+        let unsandboxed = parse_permission_target(
+            r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#,
+        )
+        .expect("parsed unsandboxed Bash");
+        assert_eq!(unsandboxed.command.as_deref(), Some("cargo test"));
+        assert!(unsandboxed.sandbox_disabled);
+        assert!(!unsandboxed.paths_ambiguous);
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-policy-sandbox-flag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+
+        let mut allow_cargo = base_rule("allow-cargo", PolicyAction::Allow);
+        allow_cargo.tools = vec!["Bash".into()];
+        allow_cargo.command_glob = Some("cargo *".into());
+        let mut deny_in_repo = base_rule("deny-in-repo-cargo", PolicyAction::Deny);
+        deny_in_repo.tools = vec!["Bash".into()];
+        deny_in_repo.command_glob = Some("cargo *".into());
+        deny_in_repo.within_repo = Some(true);
+
+        let allow_cfg = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![allow_cargo],
+            ..Default::default()
+        };
+        let eval_ctx = |req: &str| PolicyEvalContext {
+            agent: "claude".into(),
+            verbatim_request: Some(req.into()),
+            cwd: Some(base.to_string_lossy().into_owned()),
+            cached_repo_root: Some(base.to_string_lossy().into_owned()),
+            workspace: Some("dev".into()),
+            consecutive_auto_denies: 0,
+        };
+
+        // Sandboxed cargo test is allowed.
+        assert_eq!(
+            evaluate_permission_policy(&allow_cfg, &eval_ctx("Bash: cargo test")).decision,
+            PolicyDecisionKind::Allow
+        );
+        // Sandbox-disabling cargo test escalates with `sandbox_disabled` (never auto-allowed).
+        let unsandboxed_allow = evaluate_permission_policy(
+            &allow_cfg,
+            &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#),
+        );
+        assert_eq!(unsandboxed_allow.decision, PolicyDecisionKind::Escalate);
+        assert_eq!(
+            unsandboxed_allow.safety_override.as_deref(),
+            Some("sandbox_disabled")
+        );
+        // Deny rules with `within_repo = true` and no `path_glob` still match unambiguous in-repo commands.
+        let deny_cfg = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![deny_in_repo],
+            ..Default::default()
+        };
+        let deny_res = evaluate_permission_policy(
+            &deny_cfg,
+            &eval_ctx(r#"Bash: {"command":"cargo test","dangerouslyDisableSandbox":true}"#),
+        );
+        assert_eq!(deny_res.decision, PolicyDecisionKind::Deny);
+        assert_eq!(deny_res.rule_name.as_deref(), Some("deny-in-repo-cargo"));
+
+        // `resolve_repo_context` must preserve exact directory names (never trimming a trailing
+        // space onto an allowed repo) and reject relative paths.
+        let space_dir = std::env::temp_dir().join(format!(
+            "thurm-policy-sandbox-flag-{} ",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&space_dir);
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let space_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(space_dir.to_string_lossy().into_owned()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_ne!(
+            space_res.decision,
+            PolicyDecisionKind::Allow,
+            "trailing-space directory must not normalize into the allowed repo"
+        );
+        let rel_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(".".into()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_ne!(
+            rel_res.decision,
+            PolicyDecisionKind::Allow,
+            "relative cwd must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&space_dir);
+
+        // A real Git worktree/repo whose directory name literally ends in a space must preserve
+        // that trailing space when resolving `git rev-parse --show-toplevel`.
+        let space_repo = std::env::temp_dir().join(format!(
+            "thurm-policy-space-repo-{} ",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&space_repo);
+        std::fs::create_dir_all(&space_repo).unwrap();
+        run_git(&space_repo, &["init", "-q"]);
+        let space_repo_res = evaluate_permission_policy(
+            &allow_cfg,
+            &PolicyEvalContext {
+                agent: "claude".into(),
+                verbatim_request: Some("Bash: cargo test".into()),
+                cwd: Some(space_repo.to_string_lossy().into_owned()),
+                cached_repo_root: None,
+                workspace: Some("dev".into()),
+                consecutive_auto_denies: 0,
+            },
+        );
+        assert_eq!(
+            space_repo_res.decision,
+            PolicyDecisionKind::Allow,
+            "git repo whose name ends in a space must resolve its own toplevel without trimming"
+        );
+        let _ = std::fs::remove_dir_all(&space_repo);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
