@@ -438,6 +438,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
     private var _arenaBannerBar: ArenaBannerBar?
     var arenaBannerBarIfLoaded: ArenaBannerBar? { _arenaBannerBar }
+    private var _waitingAgentOverlay: WaitingAgentOverlayHostView?
+    var waitingAgentOverlayIfLoaded: WaitingAgentOverlayHostView? { _waitingAgentOverlay }
 
     func syncCursorEffectOverlay() {
         guard cursorEffectRouter.hasActivePipeline else {
@@ -540,6 +542,42 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if bar.frame != frame {
             bar.frame = frame
         }
+    }
+
+    func syncWaitingAgentOverlay(visible: Bool) {
+        guard !isQuick else { return }
+        if !visible {
+            if let existing = _waitingAgentOverlay {
+                existing.isHidden = true
+                existing.removeFromSuperview()
+            }
+            return
+        }
+        let overlay: WaitingAgentOverlayHostView
+        if let existing = _waitingAgentOverlay {
+            overlay = existing
+        } else {
+            overlay = WaitingAgentOverlayHostView(coordinator: BringToMiddleCoordinator.shared)
+            _waitingAgentOverlay = overlay
+        }
+        let target = content
+        overlay.isHidden = false
+        if overlay.superview !== target {
+            overlay.removeFromSuperview()
+            target.addSubview(overlay, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+        layoutWaitingAgentOverlay()
+    }
+
+    func layoutWaitingAgentOverlay() {
+        guard let overlay = _waitingAgentOverlay, overlay.superview === content, !overlay.isHidden else { return }
+        let area = content.paneArea
+        guard area.width > 0 && area.height > 0 else { return }
+        if overlay.frame != area {
+            overlay.frame = area
+        }
+        overlay.refreshLayout()
     }
 
     func layoutCursorOverlay() {
@@ -718,6 +756,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.needsLayout = true
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     func syncTodoInspectorFocus() {
@@ -745,6 +785,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if changed { cursorEffectRouter.resetForTabSwitch() }
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
 
         if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
@@ -889,6 +931,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
         if let window, let responder = active.content.activeResponder(for: active.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -919,6 +963,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
         if let window, let responder = selectedTab.content.activeResponder(for: selectedTab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -1061,6 +1107,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.needsLayout = true
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     required init?(coder: NSCoder) {
@@ -1114,6 +1162,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.applyConfig(cfg)
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     /// Behind-window blur for translucent windows. With `window.blur` it is an untinted visual
@@ -1512,6 +1562,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             bar.removeFromSuperview()
             _arenaBannerBar = nil
         }
+        if let waiting = _waitingAgentOverlay {
+            waiting.removeFromSuperview()
+            _waitingAgentOverlay = nil
+        }
         if let overlay = _cursorEffectOverlay {
             overlay.stopAndHide()
             overlay.removeFromSuperview()
@@ -1560,6 +1614,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         layoutArenaBar()
+        layoutWaitingAgentOverlay()
         SessionManager.shared.scheduleLayoutSave()
     }
 

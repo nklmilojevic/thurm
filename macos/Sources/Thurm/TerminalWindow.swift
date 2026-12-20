@@ -612,6 +612,12 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             chatHost.claimFocusIfNeeded(in: self)
         }
         if event.type == .keyDown,
+           event.keyCode == 53,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           BringToMiddleCoordinator.shared.handleEscapeKey(in: self) {
+            return
+        }
+        if event.type == .keyDown,
            (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
             return
         }

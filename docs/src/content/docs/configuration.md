@@ -149,6 +149,7 @@ configuration loads and keeps the defaults.
 | `switch_workspace` | Shell > Switch Workspace… |
 | `switch_agent` | Shell > Switch to Agent… |
 | `agent_attention_inbox` | Shell > Agent Attention Inbox… |
+| `peek_next_waiting_agent` | Shell > Peek Next Waiting Agent |
 | `go_to_anything` | Shell > Go to Anything… |
 | `agent_wall` | Shell > Agent Wall |
 | `rename_workspace` | Shell > Rename Workspace… |

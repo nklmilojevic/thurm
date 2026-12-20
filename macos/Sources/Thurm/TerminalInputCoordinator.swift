@@ -511,6 +511,9 @@ extension TerminalView {
             return
         }
         if handleCompletionKey(event) { return }
+        if !flags.contains(.control) {
+            BringToMiddleCoordinator.shared.recordUserTyping()
+        }
 
         let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
         let hadMarked = hasMarkedText()

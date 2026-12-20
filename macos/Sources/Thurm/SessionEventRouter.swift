@@ -14,6 +14,7 @@ extension SessionManager {
             if let id = key {
                 Notifications.shared.withdraw(pane: id)
                 PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 panes[id]?.alive = false
                 notePaneExited(id, code: jsonInt(dict?["code"]))
                 updateDockBadge()
@@ -22,6 +23,7 @@ extension SessionManager {
         case "PaneClosed":
             if let id = key {
                 PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 PostRebootResumeBannerStore.shared.clearPane(id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
@@ -192,6 +194,15 @@ extension SessionManager {
         PendingPermissionStore.shared.syncPaneInfo(info)
         AgentPromptQueue.shared.handlePaneInfoUpdated(info)
         AgentStreamStore.shared.notePaneInfoUpdated(info)
+        if old?.agent?.status != info.agent?.status
+            || old?.agent?.permission != info.agent?.permission
+            || old?.blockedKind != info.blockedKind
+            || old?.alive != info.alive
+            || old?.agent?.updatedAtMs != info.agent?.updatedAtMs
+            || old?.agent?.message != info.agent?.message
+        {
+            BringToMiddleCoordinator.shared.refresh()
+        }
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {
             if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }

@@ -1765,6 +1765,7 @@ final class SessionManager: NSObject, CoreDelegate {
         }()
         Extensions.shared.setActiveHost(activeHost)
         HandoffCoordinator.shared.refreshFromSession()
+        BringToMiddleCoordinator.shared.handleFocusChanged()
     }
 
     // MARK: - Browser Surface Integration

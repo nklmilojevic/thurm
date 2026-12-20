@@ -996,6 +996,7 @@ extension SessionManager {
         updateDockBadge()
         updateSecureInput()
         MenuBarController.shared.applyConfig(config)
+        BringToMiddleCoordinator.shared.applyConfig()
         SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
         ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
         SettingsWindow.shared.reload()
