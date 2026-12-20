@@ -224,12 +224,13 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
       command "$cli" "$@"
       return $?
     fi
-    if [[ ",${THURM_ACP_KEEP_TUI// /,}," == *",$cli,"* ]]; then
+    local _thurm_keep="${THURM_ACP_KEEP_TUI-}"
+    if [[ ",${_thurm_keep// /,}," == *",$cli,"* ]]; then
       command "$cli" "$@"
       return $?
     fi
     if command -v thurm >/dev/null 2>&1; then
-      command thurm acp "$cli" --typed="$cli" "$@"
+      command thurm acp "$cli" --typed="$cli" -- "$@"
     else
       command "$cli" "$@"
     fi

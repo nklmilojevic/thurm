@@ -926,6 +926,9 @@ pub fn method_blocks(method: &str) -> bool {
             | method::BROWSER_CLICK
             | method::BROWSER_WAIT
             | method::UI_PANEL_ACTION
+            | method::ACP_START
+            | method::ACP_CLOSE
+            | method::ACP_AGENTS
     )
 }
 
@@ -1704,6 +1707,14 @@ pub struct AcpSubagentInfo {
     pub state: String,
 }
 
+/// Maps a normalized user `AgentItem.seq` to its ACP rewindable `message_id`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpRewindTarget {
+    pub seq: u64,
+    pub message_id: String,
+}
+
 /// Live ACP session state notice broadcast via [`notice::ACP_STATE_CHANGED`].
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -1717,6 +1728,9 @@ pub struct AcpStateNotice {
     pub supports_message_cut: bool,
     pub turn_active: bool,
     pub stopping: bool,
+    /// True when the ACP session has closed and clients should clear cached state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     pub queue_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_permission_id: Option<u64>,
@@ -1726,6 +1740,8 @@ pub struct AcpStateNotice {
     pub subagents: Vec<AcpSubagentInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rewindable_message_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewind_targets: Vec<AcpRewindTarget>,
 }
 
 #[cfg(test)]
@@ -1969,6 +1985,9 @@ mod tests {
         assert!(!method_blocks(method::UI_PANEL_CLEAR));
         assert!(!method_blocks(method::UI_WIDGETS_LIST));
         assert!(method_blocks(method::UI_PANEL_ACTION));
+        assert!(method_blocks(method::ACP_START));
+        assert!(method_blocks(method::ACP_CLOSE));
+        assert!(method_blocks(method::ACP_AGENTS));
 
         assert_eq!(notice::UI_WIDGETS_CHANGED, "ui.widgets_changed");
         assert_eq!(notice::UI_PANEL_ACTION, "ui.panel.action");

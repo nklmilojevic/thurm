@@ -68,7 +68,7 @@ pub struct PlainArgs {
 pub fn resolve_start_request(args: &AcpArgs) -> Option<AcpStartRequest> {
     if let Some(cli) = args.typed.as_deref() {
         let spec = parse_typed(cli, &args.args)?;
-        return Some(request_from_spec(spec, args));
+        return request_from_spec(spec, args);
     }
     Some(AcpStartRequest {
         agent: args.agent.clone(),
@@ -90,14 +90,15 @@ pub fn resolve_start_request(args: &AcpArgs) -> Option<AcpStartRequest> {
     })
 }
 
-fn request_from_spec(spec: AcpLaunchSpec, args: &AcpArgs) -> AcpStartRequest {
+fn request_from_spec(spec: AcpLaunchSpec, args: &AcpArgs) -> Option<AcpStartRequest> {
     let (resume, continue_last) = match spec.start {
         AcpStart::New => (args.resume.clone(), args.continue_last),
         AcpStart::Continue => (None, true),
         AcpStart::Resume { session_id } => (Some(session_id), false),
-        AcpStart::Pick { query } => (query, false),
+        // A pick query is a fuzzy search term, not a session id; pass through to the CLI picker.
+        AcpStart::Pick { .. } => return None,
     };
-    AcpStartRequest {
+    Some(AcpStartRequest {
         agent: args.agent.clone(),
         cwd: spec
             .cwd
@@ -125,7 +126,7 @@ fn request_from_spec(spec: AcpLaunchSpec, args: &AcpArgs) -> AcpStartRequest {
         },
         forward_args: spec.forward_args,
         pane: None,
-    }
+    })
 }
 
 pub fn run_acp(args: AcpArgs, json_out: bool) -> R {
@@ -207,6 +208,109 @@ mod tests {
 
         let codex_exec = base_args("codex", Some("codex"), &["exec", "ls"]);
         assert!(resolve_start_request(&codex_exec).is_none());
+    }
+
+    #[test]
+    fn clap_forwards_double_dash_args_verbatim_for_typed_wrappers() {
+        use clap::Parser;
+
+        let parsed = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "claude",
+            "--typed=claude",
+            "--",
+            "-p",
+            "hi",
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(a) = parsed.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        assert_eq!(a.agent, "claude");
+        assert_eq!(a.typed.as_deref(), Some("claude"));
+        assert_eq!(a.args, vec!["-p", "hi"]);
+        assert!(resolve_start_request(&a).is_none());
+
+        let help = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "claude",
+            "--typed=claude",
+            "--",
+            "--help",
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(help_args) = help.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        assert_eq!(help_args.args, vec!["--help"]);
+        assert!(resolve_start_request(&help_args).is_none());
+
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let resume = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "claude",
+            "--typed=claude",
+            "--",
+            "--resume",
+            uuid,
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(resume_args) = resume.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        let resume_req = resolve_start_request(&resume_args).unwrap();
+        assert_eq!(resume_req.resume.as_deref(), Some(uuid));
+
+        // Bare `--resume` or non-UUID query (`Pick`) falls back to native CLI instead of
+        // treating a search query as a session id.
+        let pick_query = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "claude",
+            "--typed=claude",
+            "--",
+            "--resume",
+            "my-search-term",
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(pick_query_args) = pick_query.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        assert!(resolve_start_request(&pick_query_args).is_none());
+
+        // Bare `--resume` (Pick) falls back to native CLI instead of treating query as session id.
+        let pick = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "claude",
+            "--typed=claude",
+            "--",
+            "--resume",
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(pick_args) = pick.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        assert!(resolve_start_request(&pick_args).is_none());
+
+        let codex = crate::Cli::try_parse_from([
+            "thurm",
+            "acp",
+            "codex",
+            "--typed=codex",
+            "--",
+            "--yolo",
+        ])
+        .unwrap();
+        let crate::Cmd::Acp(codex_args) = codex.cmd else {
+            panic!("expected Cmd::Acp");
+        };
+        assert_eq!(codex_args.agent, "codex");
+        assert_eq!(codex_args.typed.as_deref(), Some("codex"));
+        assert_eq!(codex_args.args, vec!["--yolo"]);
     }
 
     #[test]

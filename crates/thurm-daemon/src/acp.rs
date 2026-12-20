@@ -5,7 +5,7 @@
 //! diffs, subagent notices, and permission prompts flow through `AgentItemV2`,
 //! `AgentState`, and `Event::Ext { name: "acp.state_changed", .. }`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,14 +15,14 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use thurm_acp::{
     AcpClient, AcpEvent, AgentCapabilities, CustomAgent, Delivery, Lane, PendingSteer,
-    PermissionOption, PermissionOutcome, PromptGate, QueuedPrompt, SteerOutcome, SubagentEvent,
-    SubagentState, catalog, enqueue_prompt, fingerprint,
+    PermissionOption, PermissionOutcome, PromptGate, QueuedPrompt, RequestKind, SteerOutcome,
+    SubagentEvent, SubagentState, catalog, enqueue_prompt,
 };
 use thurm_config::Config;
 use thurm_proto::ext::{
     AcpAgentInfo, AcpForkRequest, AcpPermissionOptionInfo, AcpPermissionRequest, AcpRewindRequest,
-    AcpStartRequest, AcpStartResponse, AcpStateNotice, AcpSteerRequest, AcpSteerResponse,
-    AcpSubagentInfo,
+    AcpRewindTarget, AcpStartRequest, AcpStartResponse, AcpStateNotice, AcpSteerRequest,
+    AcpSteerResponse, AcpSubagentInfo,
 };
 use thurm_proto::{AgentItemKind, AgentStatus, CreatePane, Event, PaneId};
 
@@ -32,6 +32,9 @@ const MAX_BUFFER_FLUSH_BYTES: usize = 512;
 const MAX_REWIND_IDS: usize = 256;
 const MAX_SUBAGENTS: usize = 128;
 const MAX_ACP_SESSIONS: usize = 64;
+const MAX_PENDING_PERMISSIONS: usize = 32;
+const MAX_QUEUE_LEN: usize = 64;
+const MAX_PROMPT_BYTES: usize = 256 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn now_ms() -> u64 {
@@ -80,6 +83,16 @@ impl AcpManager {
             .collect()
     }
 
+    pub fn notice_for_pane(&self, pane: PaneId) -> Option<AcpStateNotice> {
+        let session = self.get(pane)?;
+        Some(session.snapshot_notice())
+    }
+
+    pub fn active_notices(&self) -> Vec<AcpStateNotice> {
+        let sessions: Vec<Arc<AcpSession>> = self.sessions.lock().values().cloned().collect();
+        sessions.into_iter().map(|s| s.snapshot_notice()).collect()
+    }
+
     pub fn start(
         &self,
         daemon: &Arc<Daemon>,
@@ -88,6 +101,7 @@ impl AcpManager {
         if req.agent.trim().is_empty() {
             return Err("missing agent id".into());
         }
+        validate_start_request(&req)?;
         {
             let guard = self.sessions.lock();
             if guard.len() >= MAX_ACP_SESSIONS {
@@ -117,8 +131,19 @@ impl AcpManager {
             .unwrap_or_else(|| PathBuf::from("/"));
 
         let cmd = catalog::build_command(&agent, &path_env, Some(&cwd), &req.forward_args, &[])?;
+        self.start_with_command(daemon, req, agent, cwd, cmd)
+    }
 
+    fn start_with_command(
+        &self,
+        daemon: &Arc<Daemon>,
+        req: AcpStartRequest,
+        agent: thurm_acp::AgentInfo,
+        cwd: PathBuf,
+        cmd: std::process::Command,
+    ) -> Result<AcpStartResponse, String> {
         // Ensure we have a pane to attach the ACP session to.
+        let created_pane = req.pane.is_none();
         let pane_id = match req.pane {
             Some(id) => {
                 if daemon.pane(id).is_none() {
@@ -137,16 +162,27 @@ impl AcpManager {
                 )
                 .map_err(|e| format!("failed to create ACP pane: {e}"))?,
         };
+        let cleanup_created_pane = || {
+            if created_pane {
+                let _ = daemon.close_pane(pane_id);
+            }
+        };
 
         // Close any previous ACP session on this pane outside all locks.
-        self.close_pane(pane_id);
+        self.close_pane_and_notify(daemon.as_ref(), pane_id);
 
-        let client = Arc::new(AcpClient::spawn(cmd).map_err(|e| e.to_string())?);
+        let client = match AcpClient::spawn_with(cmd, crate::pty::spawn_locked) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                cleanup_created_pane();
+                return Err(e.to_string());
+            }
+        };
         let session = Arc::new(AcpSession::new(
             pane_id,
             agent.id.clone(),
             agent.name.clone(),
-            cwd.clone(),
+            cwd,
             agent.supports_message_cut,
             Arc::clone(&client),
         ));
@@ -169,29 +205,32 @@ impl AcpManager {
         let initial_prompt = req.prompt.clone();
         let start_mode = StartMode::from_req(&req);
         {
-            let daemon = Arc::clone(daemon);
-            let session = Arc::clone(&session);
+            let d = Arc::clone(daemon);
+            let s = Arc::clone(&session);
             let spawned = std::thread::Builder::new()
                 .name(format!("acp-pane-{pane_id}"))
                 .spawn(move || {
-                    run_session_loop(daemon, session, start_mode, initial_prompt, Some(ready_tx));
+                    run_session_loop(d, s, start_mode, initial_prompt, Some(ready_tx));
                 });
             if let Err(err) = spawned {
-                self.close_pane(pane_id);
+                self.close_pane_and_notify(daemon.as_ref(), pane_id);
+                cleanup_created_pane();
                 return Err(format!("failed to start ACP event thread: {err}"));
             }
         }
 
         // Send initialize outside locks.
         if let Err(err) = client.initialize("thurm", env!("CARGO_PKG_VERSION")) {
-            self.close_pane(pane_id);
+            self.close_pane_and_notify(daemon.as_ref(), pane_id);
+            cleanup_created_pane();
             return Err(format!("ACP initialize failed: {err}"));
         }
 
         let session_id = match ready_rx.recv_timeout(INIT_TIMEOUT) {
             Ok(Ok(sid)) => sid,
             Ok(Err(err)) => {
-                self.close_pane(pane_id);
+                self.close_pane_and_notify(daemon.as_ref(), pane_id);
+                cleanup_created_pane();
                 return Err(err);
             }
             Err(_) => {
@@ -216,6 +255,11 @@ impl AcpManager {
         daemon: &Arc<Daemon>,
         req: AcpSteerRequest,
     ) -> Result<AcpSteerResponse, String> {
+        if req.text.len() > MAX_PROMPT_BYTES {
+            return Err(format!(
+                "prompt text exceeds maximum size ({MAX_PROMPT_BYTES} bytes)"
+            ));
+        }
         let text = req.text.trim();
         if text.is_empty() {
             return Err("prompt text must not be empty".into());
@@ -253,6 +297,9 @@ impl AcpManager {
                     SendAction::Steer { sid, text: text.to_owned() }
                 }
                 Lane::Interrupt => {
+                    if st.queue.len() >= MAX_QUEUE_LEN {
+                        return Err(format!("ACP prompt queue is full (max {MAX_QUEUE_LEN})"));
+                    }
                     let sid = st.session_id.clone();
                     st.stopping = true;
                     enqueue_prompt(
@@ -265,6 +312,9 @@ impl AcpManager {
                     SendAction::Cancel { sid }
                 }
                 Lane::Queue => {
+                    if st.queue.len() >= MAX_QUEUE_LEN {
+                        return Err(format!("ACP prompt queue is full (max {MAX_QUEUE_LEN})"));
+                    }
                     enqueue_prompt(
                         &mut st.queue,
                         QueuedPrompt {
@@ -284,12 +334,14 @@ impl AcpManager {
                 sid: Some(sid),
                 text,
             } => {
-                push_stream_item(
+                if let Some(seq) = push_stream_item(
                     daemon,
                     req.pane,
                     AgentItemKind::User { text: text.clone() },
                     Some(now_ms()),
-                );
+                ) {
+                    session.state.lock().last_user_seq = Some(seq);
+                }
                 update_pane_agent(
                     daemon,
                     req.pane,
@@ -300,7 +352,21 @@ impl AcpManager {
                     None,
                 );
                 if let Err(err) = session.client.session_prompt(&sid, &text) {
-                    session.state.lock().turn_active = false;
+                    let notice = {
+                        let mut st = session.state.lock();
+                        st.turn_active = false;
+                        st.to_notice(req.pane)
+                    };
+                    update_pane_agent(
+                        daemon,
+                        req.pane,
+                        &session.agent_id,
+                        &session.agent_name,
+                        AgentStatus::Error,
+                        Some(&sid),
+                        None,
+                    );
+                    broadcast_acp_notice(daemon, &notice);
                     return Err(format!("ACP prompt failed: {err}"));
                 }
             }
@@ -311,7 +377,9 @@ impl AcpManager {
                 if let Err(err) = session.client.session_steer(&sid, &text) {
                     let mut st = session.state.lock();
                     st.steering_in_flight = false;
-                    if let Some(p) = st.pending_steer.take() {
+                    if let Some(p) = st.pending_steer.take()
+                        && st.queue.len() < MAX_QUEUE_LEN
+                    {
                         p.requeue(&mut st.queue);
                     }
                     return Err(format!("ACP steer failed: {err}"));
@@ -344,9 +412,9 @@ impl AcpManager {
         let session = self
             .get(req.pane)
             .ok_or_else(|| format!("pane {} has no active ACP session", req.pane))?;
-        let (rpc_id, outcome, sid, notice) = {
+        let (rpc_id, outcome, sid, next_prompt, notice) = {
             let mut st = session.state.lock();
-            let Some(active) = st.active_permission.as_ref() else {
+            let Some(active) = st.pending_permissions.front() else {
                 return Err("no active ACP permission request".into());
             };
             if active.prompt_id != req.prompt_id {
@@ -365,9 +433,13 @@ impl AcpManager {
                 PermissionOutcome::Cancelled
             };
             let rpc_id = active.rpc_id.clone();
-            st.active_permission = None;
+            st.pending_permissions.pop_front();
+            let next_prompt = st
+                .pending_permissions
+                .front()
+                .map(|p| (p.prompt_id, p.title.clone(), p.request_text.clone()));
             let sid = st.session_id.clone();
-            (rpc_id, outcome, sid, st.to_notice(req.pane))
+            (rpc_id, outcome, sid, next_prompt, st.to_notice(req.pane))
         };
 
         session
@@ -375,15 +447,38 @@ impl AcpManager {
             .answer_permission(rpc_id, outcome)
             .map_err(|e| format!("failed to answer ACP permission: {e}"))?;
 
-        update_pane_agent(
-            daemon,
-            req.pane,
-            &session.agent_id,
-            &session.agent_name,
-            AgentStatus::Working,
-            sid.as_deref(),
-            None,
-        );
+        if let Some((next_id, next_title, next_request)) = next_prompt {
+            update_pane_agent(
+                daemon,
+                req.pane,
+                &session.agent_id,
+                &session.agent_name,
+                AgentStatus::NeedsInput,
+                sid.as_deref(),
+                Some(next_id),
+            );
+            daemon.broadcast(
+                Event::NotifyPrompt {
+                    pane: req.pane,
+                    title: session.agent_name.clone(),
+                    body: next_title,
+                    permission: Some(next_id),
+                    sound: None,
+                    request: Some(next_request),
+                },
+                false,
+            );
+        } else {
+            update_pane_agent(
+                daemon,
+                req.pane,
+                &session.agent_id,
+                &session.agent_name,
+                AgentStatus::Working,
+                sid.as_deref(),
+                None,
+            );
+        }
         broadcast_acp_notice(daemon, &notice);
         Ok(())
     }
@@ -405,35 +500,49 @@ impl AcpManager {
                 .clone()
                 .ok_or_else(|| "ACP session is not initialized yet".to_owned())?
         };
-        let fp = req
-            .fingerprint
-            .clone()
-            .unwrap_or_else(|| fingerprint(&req.message_id));
-        session
+        let (tx, rx) = crossbeam_channel::bounded::<Result<String, String>>(1);
+        let req_id = session
             .client
             .session_fork(
                 &sid,
                 &session.cwd,
-                Some((&req.message_id, Some(&fp), req.occurrence)),
+                Some((&req.message_id, req.fingerprint.as_deref(), req.occurrence)),
             )
             .map_err(|e| format!("ACP rewind failed: {e}"))?;
-        let notice = session.snapshot_notice();
-        push_stream_item(
-            daemon,
-            req.pane,
-            AgentItemKind::Notice {
-                text: format!("Rewinding to message {}", req.message_id),
-                is_error: false,
-            },
-            Some(now_ms()),
-        );
-        broadcast_acp_notice(daemon, &notice);
-        Ok(notice)
+        session.state.lock().pending_forks.insert(req_id, tx);
+
+        match rx.recv_timeout(INIT_TIMEOUT) {
+            Ok(Ok(new_sid)) => {
+                let notice = {
+                    let mut st = session.state.lock();
+                    st.session_id = Some(new_sid.clone());
+                    st.turn_active = false;
+                    st.stopping = false;
+                    st.to_notice(req.pane)
+                };
+                push_stream_item(
+                    daemon,
+                    req.pane,
+                    AgentItemKind::Notice {
+                        text: format!("Rewound to message {}", req.message_id),
+                        is_error: false,
+                    },
+                    Some(now_ms()),
+                );
+                broadcast_acp_notice(daemon, &notice);
+                Ok(notice)
+            }
+            Ok(Err(err)) => Err(format!("ACP rewind failed: {err}")),
+            Err(_) => {
+                session.state.lock().pending_forks.remove(&req_id);
+                Err("ACP rewind timed out waiting for agent response".into())
+            }
+        }
     }
 
     pub fn fork(
         &self,
-        daemon: &Arc<Daemon>,
+        _daemon: &Arc<Daemon>,
         req: AcpForkRequest,
     ) -> Result<AcpStartResponse, String> {
         let session = self
@@ -457,15 +566,25 @@ impl AcpManager {
             .message_id
             .as_deref()
             .map(|id| (id, req.fingerprint.as_deref(), req.occurrence));
-        session
+        let (tx, rx) = crossbeam_channel::bounded::<Result<String, String>>(1);
+        let req_id = session
             .client
             .session_fork(&sid, &session.cwd, cut)
             .map_err(|e| format!("ACP fork failed: {e}"))?;
-        let _ = daemon;
+        session.state.lock().pending_forks.insert(req_id, tx);
+
+        let forked_sid = match rx.recv_timeout(INIT_TIMEOUT) {
+            Ok(Ok(new_sid)) => new_sid,
+            Ok(Err(err)) => return Err(format!("ACP fork failed: {err}")),
+            Err(_) => {
+                session.state.lock().pending_forks.remove(&req_id);
+                return Err("ACP fork timed out waiting for agent response".into());
+            }
+        };
         Ok(AcpStartResponse {
             pane: req.pane,
             agent: session.agent_id.clone(),
-            session_id: Some(sid),
+            session_id: Some(forked_sid),
             supports_steering,
             supports_fork,
             supports_message_cut,
@@ -498,10 +617,28 @@ impl AcpManager {
         session.stop();
     }
 
+    pub fn close_pane_and_notify(&self, daemon: &Daemon, pane: PaneId) {
+        let Some(session) = self.sessions.lock().remove(&pane) else {
+            return;
+        };
+        let notice = session.closed_notice();
+        session.stop();
+        daemon.broadcast_acp_notice(&notice);
+    }
+
     pub fn close_all(&self) {
         let drained: Vec<Arc<AcpSession>> = self.sessions.lock().drain().map(|(_, s)| s).collect();
         for session in drained {
             session.stop();
+        }
+    }
+
+    fn remove_if_same(&self, session: &Arc<AcpSession>) {
+        let mut guard = self.sessions.lock();
+        if let Some(existing) = guard.get(&session.pane)
+            && Arc::ptr_eq(existing, session)
+        {
+            guard.remove(&session.pane);
         }
     }
 
@@ -514,6 +651,28 @@ impl AcpManager {
     }
 }
 
+fn validate_start_request(req: &AcpStartRequest) -> Result<(), String> {
+    if req.continue_last {
+        return Err("continue_last is not supported for ACP start yet".into());
+    }
+    if req.fork && req.resume.as_deref().is_none_or(str::is_empty) {
+        return Err("fork requires a resume session id".into());
+    }
+    if req.model.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err("model override is not supported for ACP start yet".into());
+    }
+    if req.effort.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err("effort override is not supported for ACP start yet".into());
+    }
+    if req.mode.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err("mode override is not supported for ACP start yet".into());
+    }
+    if !req.add_dirs.is_empty() {
+        return Err("add_dirs is not supported for ACP start yet".into());
+    }
+    Ok(())
+}
+
 enum SendAction {
     None,
     Prompt { sid: Option<String>, text: String },
@@ -524,13 +683,15 @@ enum SendAction {
 enum StartMode {
     New,
     Resume(String),
+    Fork(String),
 }
 
 impl StartMode {
     fn from_req(req: &AcpStartRequest) -> Self {
-        match req.resume.as_deref().filter(|s| !s.is_empty()) {
-            Some(id) => Self::Resume(id.to_owned()),
-            None => Self::New,
+        match (req.resume.as_deref().filter(|s| !s.is_empty()), req.fork) {
+            (Some(id), true) => Self::Fork(id.to_owned()),
+            (Some(id), false) => Self::Resume(id.to_owned()),
+            (None, _) => Self::New,
         }
     }
 }
@@ -538,6 +699,8 @@ impl StartMode {
 struct ActivePermission {
     prompt_id: u64,
     rpc_id: Value,
+    title: String,
+    request_text: String,
     options: Vec<PermissionOption>,
 }
 
@@ -578,9 +741,12 @@ impl AcpSession {
                 steering_in_flight: false,
                 pending_steer: None,
                 queue: Vec::new(),
-                active_permission: None,
+                pending_permissions: VecDeque::new(),
+                pending_forks: HashMap::new(),
                 subagents: HashMap::new(),
                 rewindable_message_ids: Vec::new(),
+                rewind_targets: Vec::new(),
+                last_user_seq: None,
                 assistant_buf: String::new(),
                 thinking_buf: String::new(),
             }),
@@ -591,12 +757,42 @@ impl AcpSession {
         self.state.lock().to_notice(self.pane)
     }
 
+    fn closed_notice(&self) -> AcpStateNotice {
+        let mut notice = self.state.lock().to_notice(self.pane);
+        notice.closed = true;
+        notice.turn_active = false;
+        notice.stopping = false;
+        notice.pending_permission_id = None;
+        notice.permission_options.clear();
+        notice
+    }
+
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        let sid = self.state.lock().session_id.clone();
+        let (sid, perms, forks) = {
+            let mut st = self.state.lock();
+            st.turn_active = false;
+            st.stopping = false;
+            let perms: Vec<Value> = st
+                .pending_permissions
+                .drain(..)
+                .map(|p| p.rpc_id)
+                .collect();
+            let forks: Vec<_> = st.pending_forks.drain().map(|(_, tx)| tx).collect();
+            (st.session_id.clone(), perms, forks)
+        };
+        for tx in forks {
+            let _ = tx.send(Err("ACP session closed".into()));
+        }
+        for rpc_id in perms {
+            let _ = self
+                .client
+                .answer_permission(rpc_id, PermissionOutcome::Cancelled);
+        }
         if let Some(sid) = sid {
             let _ = self.client.session_close(&sid);
         }
+        let _ = self.client.close();
     }
 }
 
@@ -611,9 +807,12 @@ struct AcpSessionState {
     steering_in_flight: bool,
     pending_steer: Option<PendingSteer>,
     queue: Vec<QueuedPrompt>,
-    active_permission: Option<ActivePermission>,
+    pending_permissions: VecDeque<ActivePermission>,
+    pending_forks: HashMap<u64, crossbeam_channel::Sender<Result<String, String>>>,
     subagents: HashMap<String, AcpSubagentInfo>,
     rewindable_message_ids: Vec<String>,
+    rewind_targets: Vec<AcpRewindTarget>,
+    last_user_seq: Option<u64>,
     assistant_buf: String,
     thinking_buf: String,
 }
@@ -633,6 +832,19 @@ impl AcpSessionState {
         if id.is_empty() {
             return;
         }
+        if let Some(seq) = self.last_user_seq {
+            if let Some(existing) = self.rewind_targets.iter_mut().find(|t| t.seq == seq) {
+                existing.message_id = id.clone();
+            } else {
+                if self.rewind_targets.len() >= MAX_REWIND_IDS {
+                    self.rewind_targets.remove(0);
+                }
+                self.rewind_targets.push(AcpRewindTarget {
+                    seq,
+                    message_id: id.clone(),
+                });
+            }
+        }
         if self.rewindable_message_ids.last().map(String::as_str) == Some(id.as_str()) {
             return;
         }
@@ -643,7 +855,7 @@ impl AcpSessionState {
     }
 
     fn to_notice(&self, pane: PaneId) -> AcpStateNotice {
-        let (pending_permission_id, permission_options) = match &self.active_permission {
+        let (pending_permission_id, permission_options) = match self.pending_permissions.front() {
             Some(p) => (
                 Some(p.prompt_id),
                 p.options
@@ -666,11 +878,13 @@ impl AcpSessionState {
             supports_message_cut: self.supports_message_cut,
             turn_active: self.turn_active,
             stopping: self.stopping,
+            closed: false,
             queue_count: self.queue.len(),
             pending_permission_id,
             permission_options,
             subagents: self.subagents.values().cloned().collect(),
             rewindable_message_ids: self.rewindable_message_ids.clone(),
+            rewind_targets: self.rewind_targets.clone(),
         }
     }
 }
@@ -709,6 +923,9 @@ fn run_session_loop(
             AcpEvent::Initialized { capabilities, .. } => {
                 apply_capabilities(&session, &capabilities);
                 let res = match &start_mode {
+                    StartMode::Fork(sid) => {
+                        session.client.session_fork(sid, &session.cwd, None)
+                    }
                     StartMode::Resume(sid) => {
                         session.client.session_resume(sid, &session.cwd, vec![])
                     }
@@ -718,6 +935,54 @@ fn run_session_loop(
                     && let Some(tx) = ready_tx.take()
                 {
                     let _ = tx.send(Err(format!("ACP session start failed: {err}")));
+                }
+            }
+            AcpEvent::SessionForked { id, session_id, .. } => {
+                let waiter = session.state.lock().pending_forks.remove(&id);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(Ok(session_id));
+                } else if ready_tx.is_some() {
+                    // Initial StartMode::Fork completes session startup.
+                    let notice = {
+                        let mut st = session.state.lock();
+                        st.session_id = Some(session_id.clone());
+                        st.to_notice(session.pane)
+                    };
+                    reset_pane_stream(&daemon, session.pane, &session.agent_id, Some(&session_id));
+                    update_pane_agent(
+                        &daemon,
+                        session.pane,
+                        &session.agent_id,
+                        &session.agent_name,
+                        AgentStatus::Idle,
+                        Some(&session_id),
+                        None,
+                    );
+                    broadcast_acp_notice(&daemon, &notice);
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Ok(Some(session_id.clone())));
+                    }
+                    if let Some(prompt) = initial_prompt.take().filter(|s| !s.trim().is_empty()) {
+                        if let Some(seq) = push_stream_item(
+                            &daemon,
+                            session.pane,
+                            AgentItemKind::User {
+                                text: prompt.clone(),
+                            },
+                            Some(now_ms()),
+                        ) {
+                            let mut st = session.state.lock();
+                            st.turn_active = true;
+                            st.last_user_seq = Some(seq);
+                        } else {
+                            session.state.lock().turn_active = true;
+                        }
+                        if session.client.session_prompt(&session_id, &prompt).is_err() {
+                            session.state.lock().turn_active = false;
+                        }
+                    } else {
+                        drain_next_queued(&daemon, &session);
+                    }
                 }
             }
             AcpEvent::SessionCreated { session_id, .. } => {
@@ -741,16 +1006,23 @@ fn run_session_loop(
                     let _ = tx.send(Ok(Some(session_id.clone())));
                 }
                 if let Some(prompt) = initial_prompt.take().filter(|s| !s.trim().is_empty()) {
-                    session.state.lock().turn_active = true;
-                    push_stream_item(
+                    if let Some(seq) = push_stream_item(
                         &daemon,
                         session.pane,
                         AgentItemKind::User {
                             text: prompt.clone(),
                         },
                         Some(now_ms()),
-                    );
-                    let _ = session.client.session_prompt(&session_id, &prompt);
+                    ) {
+                        let mut st = session.state.lock();
+                        st.turn_active = true;
+                        st.last_user_seq = Some(seq);
+                    } else {
+                        session.state.lock().turn_active = true;
+                    }
+                    if session.client.session_prompt(&session_id, &prompt).is_err() {
+                        session.state.lock().turn_active = false;
+                    }
                 } else {
                     drain_next_queued(&daemon, &session);
                 }
@@ -809,72 +1081,119 @@ fn run_session_loop(
                 broadcast_acp_notice(&daemon, &notice);
             }
             AcpEvent::PermissionRequest(req) => {
-                let prompt_id = daemon.acp.next_permission_id();
-                let notice = {
-                    let mut st = session.state.lock();
-                    flush_buffers_locked(&daemon, session.pane, &mut st);
-                    st.active_permission = Some(ActivePermission {
-                        prompt_id,
-                        rpc_id: req.rpc_id,
-                        options: req.options,
-                    });
-                    st.to_notice(session.pane)
-                };
                 let request_text = req
                     .detail
                     .clone()
                     .unwrap_or_else(|| req.title.clone());
-                update_pane_agent(
-                    &daemon,
-                    session.pane,
-                    &session.agent_id,
-                    &session.agent_name,
-                    AgentStatus::NeedsInput,
-                    Some(&req.session_id),
-                    Some(prompt_id),
-                );
-                daemon.broadcast(
-                    Event::NotifyPrompt {
-                        pane: session.pane,
-                        title: session.agent_name.clone(),
-                        body: req.title,
-                        permission: Some(prompt_id),
-                        sound: None,
-                        request: Some(request_text),
-                    },
-                    false,
-                );
+                let prompt_id = daemon.acp.next_permission_id();
+                let (buffered, overflowed, became_front, notice) = {
+                    let mut st = session.state.lock();
+                    let mut buffered = Vec::new();
+                    take_buffered_items(&mut st, &mut buffered);
+                    if st.pending_permissions.len() >= MAX_PENDING_PERMISSIONS {
+                        (buffered, Some(req.rpc_id.clone()), false, st.to_notice(session.pane))
+                    } else {
+                        let was_empty = st.pending_permissions.is_empty();
+                        st.pending_permissions.push_back(ActivePermission {
+                            prompt_id,
+                            rpc_id: req.rpc_id,
+                            title: req.title.clone(),
+                            request_text: request_text.clone(),
+                            options: req.options,
+                        });
+                        (buffered, None, was_empty, st.to_notice(session.pane))
+                    }
+                };
+                emit_items(&daemon, session.pane, buffered);
+                if let Some(rpc_id) = overflowed {
+                    let _ = session
+                        .client
+                        .answer_permission(rpc_id, PermissionOutcome::Cancelled);
+                    continue;
+                }
+                if became_front {
+                    update_pane_agent(
+                        &daemon,
+                        session.pane,
+                        &session.agent_id,
+                        &session.agent_name,
+                        AgentStatus::NeedsInput,
+                        Some(&req.session_id),
+                        Some(prompt_id),
+                    );
+                    daemon.broadcast(
+                        Event::NotifyPrompt {
+                            pane: session.pane,
+                            title: session.agent_name.clone(),
+                            body: req.title,
+                            permission: Some(prompt_id),
+                            sound: None,
+                            request: Some(request_text),
+                        },
+                        false,
+                    );
+                }
                 broadcast_acp_notice(&daemon, &notice);
             }
             AcpEvent::SteerResult { outcome, error, .. } => {
                 let accepted = outcome.is_some_and(SteerOutcome::accepted) && error.is_none();
-                let (requeued, notice) = {
+                let started_new_turn =
+                    accepted && outcome == Some(SteerOutcome::StartedNewTurn);
+                let (accepted_text, requeued, sid, notice) = {
                     let mut st = session.state.lock();
                     st.steering_in_flight = false;
                     let mut requeued = false;
+                    let mut accepted_text = None;
                     if let Some(pending) = st.pending_steer.take() {
                         if accepted {
-                            // Accepted steer joins the running turn immediately.
-                        } else {
+                            accepted_text = Some(pending.prompt.text);
+                            if started_new_turn {
+                                st.turn_active = true;
+                                st.stopping = false;
+                            }
+                        } else if st.queue.len() < MAX_QUEUE_LEN {
                             pending.requeue(&mut st.queue);
                             requeued = true;
                         }
                     }
-                    (requeued, st.to_notice(session.pane))
+                    (accepted_text, requeued, st.session_id.clone(), st.to_notice(session.pane))
                 };
+                if let Some(text) = accepted_text {
+                    if let Some(seq) = push_stream_item(
+                        &daemon,
+                        session.pane,
+                        AgentItemKind::User { text },
+                        Some(now_ms()),
+                    ) {
+                        session.state.lock().last_user_seq = Some(seq);
+                    }
+                    if started_new_turn {
+                        update_pane_agent(
+                            &daemon,
+                            session.pane,
+                            &session.agent_id,
+                            &session.agent_name,
+                            AgentStatus::Working,
+                            sid.as_deref(),
+                            None,
+                        );
+                    }
+                }
                 broadcast_acp_notice(&daemon, &notice);
                 if requeued {
                     drain_next_queued(&daemon, &session);
                 }
             }
             AcpEvent::PromptCompleted { stop_reason, .. } => {
-                let (sid, notice) = {
+                let (buffered, sid, notice) = {
                     let mut st = session.state.lock();
-                    flush_buffers_locked(&daemon, session.pane, &mut st);
+                    let mut buffered = Vec::new();
+                    take_buffered_items(&mut st, &mut buffered);
                     st.turn_active = false;
                     st.stopping = false;
-                    (st.session_id.clone(), st.to_notice(session.pane))
+                    (buffered, st.session_id.clone(), st.to_notice(session.pane))
                 };
+                emit_items(&daemon, session.pane, buffered);
                 let status = if stop_reason.as_deref() == Some("cancelled") {
                     AgentStatus::Idle
                 } else {
@@ -892,8 +1211,23 @@ fn run_session_loop(
                 broadcast_acp_notice(&daemon, &notice);
                 drain_next_queued(&daemon, &session);
             }
-            AcpEvent::ErrorResponse { error, .. } => {
-                if let Some(tx) = ready_tx.take() {
+            AcpEvent::ErrorResponse { id, kind, error } => {
+                if kind == RequestKind::SessionFork {
+                    let waiter = session.state.lock().pending_forks.remove(&id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(Err(error.to_string()));
+                        continue;
+                    }
+                }
+                if matches!(
+                    kind,
+                    RequestKind::Initialize
+                        | RequestKind::SessionNew
+                        | RequestKind::SessionLoad
+                        | RequestKind::SessionResume
+                        | RequestKind::SessionFork
+                ) && let Some(tx) = ready_tx.take()
+                {
                     let _ = tx.send(Err(error.to_string()));
                 }
                 push_stream_item(
@@ -905,21 +1239,25 @@ fn run_session_loop(
                     },
                     Some(now_ms()),
                 );
-                let sid = {
-                    let mut st = session.state.lock();
-                    st.turn_active = false;
-                    st.stopping = false;
-                    st.session_id.clone()
-                };
-                update_pane_agent(
-                    &daemon,
-                    session.pane,
-                    &session.agent_id,
-                    &session.agent_name,
-                    AgentStatus::Error,
-                    sid.as_deref(),
-                    None,
-                );
+                if kind == RequestKind::SessionPrompt {
+                    let (sid, notice) = {
+                        let mut st = session.state.lock();
+                        st.turn_active = false;
+                        st.stopping = false;
+                        (st.session_id.clone(), st.to_notice(session.pane))
+                    };
+                    update_pane_agent(
+                        &daemon,
+                        session.pane,
+                        &session.agent_id,
+                        &session.agent_name,
+                        AgentStatus::Error,
+                        sid.as_deref(),
+                        None,
+                    );
+                    broadcast_acp_notice(&daemon, &notice);
+                    drain_next_queued(&daemon, &session);
+                }
             }
             AcpEvent::AuthStatus { status } => {
                 push_stream_item(
@@ -955,13 +1293,32 @@ fn run_session_loop(
                     };
                     let _ = tx.send(Err(msg));
                 }
-                let mut st = session.state.lock();
-                flush_buffers_locked(&daemon, session.pane, &mut st);
-                st.turn_active = false;
-                st.stopping = false;
-                st.active_permission = None;
-                let notice = st.to_notice(session.pane);
-                drop(st);
+                let (buffered, perms, forks, notice) = {
+                    let mut st = session.state.lock();
+                    let mut buffered = Vec::new();
+                    take_buffered_items(&mut st, &mut buffered);
+                    st.turn_active = false;
+                    st.stopping = false;
+                    let perms: Vec<Value> = st
+                        .pending_permissions
+                        .drain(..)
+                        .map(|p| p.rpc_id)
+                        .collect();
+                    let forks: Vec<_> = st.pending_forks.drain().map(|(_, tx)| tx).collect();
+                    let mut notice = st.to_notice(session.pane);
+                    notice.closed = true;
+                    (buffered, perms, forks, notice)
+                };
+                emit_items(&daemon, session.pane, buffered);
+                for tx in forks {
+                    let _ = tx.send(Err("ACP session closed".into()));
+                }
+                for rpc_id in perms {
+                    let _ = session
+                        .client
+                        .answer_permission(rpc_id, PermissionOutcome::Cancelled);
+                }
+                daemon.acp.remove_if_same(&session);
                 broadcast_acp_notice(&daemon, &notice);
                 update_pane_agent(
                     &daemon,
@@ -976,6 +1333,8 @@ fn run_session_loop(
             }
         }
     }
+    // Always remove this exact session Arc on loop exit (stop, EOF, or closed client).
+    daemon.acp.remove_if_same(&session);
 }
 
 fn apply_capabilities(session: &AcpSession, caps: &AgentCapabilities) {
@@ -999,12 +1358,14 @@ fn drain_next_queued(daemon: &Arc<Daemon>, session: &Arc<AcpSession>) {
         (sid, queued.text, st.to_notice(session.pane))
     };
     let (sid, text, notice) = next;
-    push_stream_item(
+    if let Some(seq) = push_stream_item(
         daemon,
         session.pane,
         AgentItemKind::User { text: text.clone() },
         Some(now_ms()),
-    );
+    ) {
+        session.state.lock().last_user_seq = Some(seq);
+    }
     update_pane_agent(
         daemon,
         session.pane,
@@ -1015,7 +1376,23 @@ fn drain_next_queued(daemon: &Arc<Daemon>, session: &Arc<AcpSession>) {
         None,
     );
     broadcast_acp_notice(daemon, &notice);
-    let _ = session.client.session_prompt(&sid, &text);
+    if session.client.session_prompt(&sid, &text).is_err() {
+        let notice = {
+            let mut st = session.state.lock();
+            st.turn_active = false;
+            st.to_notice(session.pane)
+        };
+        update_pane_agent(
+            daemon,
+            session.pane,
+            &session.agent_id,
+            &session.agent_name,
+            AgentStatus::Error,
+            Some(&sid),
+            None,
+        );
+        broadcast_acp_notice(daemon, &notice);
+    }
 }
 
 fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update: &Value) {
@@ -1128,9 +1505,10 @@ fn take_buffered_items(st: &mut AcpSessionState, out: &mut Vec<AgentItemKind>) {
     }
 }
 
-fn flush_buffers_locked(daemon: &Arc<Daemon>, pane: PaneId, st: &mut AcpSessionState) {
-    let mut items = Vec::new();
-    take_buffered_items(st, &mut items);
+fn emit_items(daemon: &Arc<Daemon>, pane: PaneId, items: Vec<AgentItemKind>) {
+    if items.is_empty() {
+        return;
+    }
     let ts = Some(now_ms());
     for kind in items {
         push_stream_item(daemon, pane, kind, ts);
@@ -1244,8 +1622,8 @@ fn push_stream_item(
     pane_id: PaneId,
     kind: AgentItemKind,
     timestamp_ms: Option<u64>,
-) {
-    daemon.push_acp_stream_item(pane_id, kind, timestamp_ms);
+) -> Option<u64> {
+    daemon.push_acp_stream_item(pane_id, kind, timestamp_ms)
 }
 
 fn update_pane_agent(
@@ -1333,22 +1711,28 @@ mod tests {
                 text: "next".into(),
                 delivery: Delivery::FollowUp,
             }],
-            active_permission: Some(ActivePermission {
+            pending_permissions: VecDeque::from([ActivePermission {
                 prompt_id: 7,
                 rpc_id: json!("rpc-1"),
+                title: "Run test".into(),
+                request_text: "cargo test".into(),
                 options: vec![PermissionOption {
                     option_id: "allow_once".into(),
                     name: "Allow once".into(),
                     kind: thurm_acp::PermissionOptionKind::AllowOnce,
                 }],
-            }),
+            }]),
+            pending_forks: HashMap::new(),
             subagents: HashMap::new(),
             rewindable_message_ids: Vec::new(),
+            rewind_targets: Vec::new(),
+            last_user_seq: Some(3),
             assistant_buf: String::new(),
             thinking_buf: String::new(),
         };
         st.record_rewindable_id("m1".into());
         st.record_rewindable_id("m1".into()); // dedupes consecutive
+        st.last_user_seq = Some(8);
         st.record_rewindable_id("m2".into());
 
         let notice = st.to_notice(42);
@@ -1359,5 +1743,321 @@ mod tests {
         assert_eq!(notice.pending_permission_id, Some(7));
         assert_eq!(notice.permission_options.len(), 1);
         assert_eq!(notice.rewindable_message_ids, vec!["m1", "m2"]);
+        assert_eq!(
+            notice.rewind_targets,
+            vec![
+                AcpRewindTarget {
+                    seq: 3,
+                    message_id: "m1".into(),
+                },
+                AcpRewindTarget {
+                    seq: 8,
+                    message_id: "m2".into(),
+                },
+            ]
+        );
+    }
+
+    const DAEMON_MOCK_ENV: &str = "THURM_DAEMON_ACP_MOCK_SERVER";
+
+    fn run_daemon_mock_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use serde_json::json;
+
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut stdout = std::io::stdout();
+        let mut send = |v: Value| {
+            let line = serde_json::to_string(&v).unwrap();
+            writeln!(stdout, "{line}").unwrap();
+            stdout.flush().unwrap();
+        };
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let id = msg.get("id").cloned();
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "fork": {}, "resume": {}, "close": {} }
+                        },
+                        "_meta": { "steering": { "supported": true } }
+                    }
+                })),
+                "session/new" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "sessionId": "dsess-1" }
+                })),
+                "session/prompt" => {
+                    let prompt_text = msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if prompt_text == "crash" {
+                        std::process::exit(0);
+                    }
+                    if prompt_text == "two_perms" {
+                        for pid in ["p1", "p2"] {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": pid,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "dsess-1",
+                                    "toolCall": { "title": format!("Perm {pid}") },
+                                    "options": [
+                                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                                    ]
+                                }
+                            }));
+                        }
+                        // Read both permission replies before finishing the turn.
+                        for _ in 0..2 {
+                            let mut reply = String::new();
+                            let _ = reader.read_line(&mut reply);
+                        }
+                    }
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }));
+                }
+                "session/fork" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "sessionId": "dsess-fork-1" }
+                })),
+                "session/close" => {
+                    send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_acp_manager_round_trip_permissions_fork_queue_cap_and_eof_cleanup() {
+        if std::env::var_os(DAEMON_MOCK_ENV).is_some() {
+            run_daemon_mock_server();
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("thurm-daemon-acp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "acp::tests::daemon_acp_manager_round_trip_permissions_fork_queue_cap_and_eof_cleanup",
+            "--nocapture",
+        ]);
+        cmd.env(DAEMON_MOCK_ENV, "1");
+
+        let agent = thurm_acp::AgentInfo {
+            id: "mock".into(),
+            name: "Mock ACP".into(),
+            cli: None,
+            cli_path: None,
+            launch: thurm_acp::Launch::Command {
+                program: "/bin/true".into(),
+                args: vec![],
+                env: vec![],
+            },
+            source: thurm_acp::Source::Custom,
+            available: true,
+            supports_message_cut: false,
+        };
+        let req = AcpStartRequest {
+            agent: "mock".into(),
+            cwd: Some(base.to_string_lossy().into_owned()),
+            pane: Some(pane_id),
+            ..Default::default()
+        };
+
+        // Unsupported options rejected cleanly.
+        let bad = AcpStartRequest {
+            continue_last: true,
+            ..req.clone()
+        };
+        assert!(validate_start_request(&bad).is_err());
+
+        let resp = daemon
+            .acp
+            .start_with_command(&daemon, req, agent, base.clone(), cmd)
+            .unwrap();
+        assert_eq!(resp.session_id.as_deref(), Some("dsess-1"));
+
+        // Fork correlates forked session_id without overwriting original pane session_id.
+        let forked = daemon
+            .acp
+            .fork(
+                &daemon,
+                AcpForkRequest {
+                    pane: pane_id,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(forked.session_id.as_deref(), Some("dsess-fork-1"));
+        assert_eq!(
+            daemon.acp.notice_for_pane(pane_id).unwrap().session_id.as_deref(),
+            Some("dsess-1")
+        );
+
+        // Parallel permissions queue and promote cleanly when answered in FIFO order.
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "two_perms".into(),
+                    delivery: Some("interrupt".into()),
+                },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let first_pid = loop {
+            let n = daemon.acp.notice_for_pane(pane_id).unwrap();
+            if let Some(pid) = n.pending_permission_id
+                && daemon.acp.get(pane_id).unwrap().state.lock().pending_permissions.len() == 2
+            {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for 2 permissions");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Queue cap rejects follow-ups beyond MAX_QUEUE_LEN.
+        for i in 0..MAX_QUEUE_LEN {
+            daemon
+                .acp
+                .steer(
+                    &daemon,
+                    AcpSteerRequest {
+                        pane: pane_id,
+                        text: format!("q-{i}"),
+                        delivery: Some("follow_up".into()),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            daemon
+                .acp
+                .steer(
+                    &daemon,
+                    AcpSteerRequest {
+                        pane: pane_id,
+                        text: "overflow".into(),
+                        delivery: Some("follow_up".into()),
+                    },
+                )
+                .is_err()
+        );
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "x".repeat(MAX_PROMPT_BYTES + 1),
+                    delivery: None,
+                },
+            )
+            .unwrap_err();
+
+        // Clear queued items before answering perms so the test finishes fast.
+        daemon.acp.get(pane_id).unwrap().state.lock().queue.clear();
+
+        daemon
+            .acp
+            .answer_permission(
+                &daemon,
+                AcpPermissionRequest {
+                    pane: pane_id,
+                    prompt_id: first_pid,
+                    option_id: Some("allow_once".into()),
+                    cancelled: false,
+                },
+            )
+            .unwrap();
+        let second_pid = daemon.acp.notice_for_pane(pane_id).unwrap().pending_permission_id.unwrap();
+        assert_ne!(second_pid, first_pid);
+        daemon
+            .acp
+            .answer_permission(
+                &daemon,
+                AcpPermissionRequest {
+                    pane: pane_id,
+                    prompt_id: second_pid,
+                    option_id: Some("allow_once".into()),
+                    cancelled: false,
+                },
+            )
+            .unwrap();
+
+        // Wait for turn to finish, then trigger crash/EOF and verify map entry is removed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.acp.notice_for_pane(pane_id).is_some_and(|n| n.turn_active) {
+            assert!(std::time::Instant::now() < deadline, "turn did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "crash".into(),
+                    delivery: Some("interrupt".into()),
+                },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.acp.notice_for_pane(pane_id).is_some() {
+            assert!(std::time::Instant::now() < deadline, "session was not removed on EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

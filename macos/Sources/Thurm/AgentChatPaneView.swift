@@ -622,7 +622,11 @@ final class AgentChatPaneViewModel: ObservableObject {
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
         composerDraft.composerBannerError = nil
-        if let acp = store.acpState(for: pane) {
+        if let acp = paneState.acpState {
+            if !attachments.isEmpty {
+                composerDraft.composerBannerError = "Attachments are not supported in ACP steering mode yet."
+                return false
+            }
             let delivery: AcpPromptDelivery = acp.turnActive ? .interrupt : .followUp
             let draftState = composerDraft
             draftState.clearDraft()
@@ -1240,11 +1244,14 @@ struct AgentChatPaneView: View {
                         viewModel.beginEditAndResend(text: text)
                     },
                     onForkSession: forkAgentSession,
-                    onRewindAndEdit: store.acpState(for: pane).flatMap { acp -> ((String) -> Void)? in
-                        guard acp.canRewind, let msgId = acp.latestRewindableMessageId() else {
+                    onRewindAndEdit: paneState.acpState.flatMap { acp -> ((UInt64, String) -> Void)? in
+                        guard acp.canRewind else {
                             return nil
                         }
-                        return { text in
+                        return { seq, text in
+                            guard let msgId = paneState.acpState?.rewindMessageId(forUserSeq: seq) else {
+                                return
+                            }
                             store.rewindAcpSession(pane: pane, messageId: msgId) { err in
                                 if let err {
                                     viewModel.composerDraft.composerBannerError = err
@@ -1426,7 +1433,7 @@ private struct AgentChatTimelineView: View {
     let scrollToItemRequest: (id: String, token: Int)?
     let onResend: (String) -> Void
     let onForkSession: () -> Void
-    var onRewindAndEdit: ((String) -> Void)? = nil
+    var onRewindAndEdit: ((UInt64, String) -> Void)? = nil
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
     let onQuickLookPath: (String) -> Void
@@ -1544,6 +1551,7 @@ private struct AgentChatTimelineView: View {
                                     item: item,
                                     stream: stream,
                                     store: store,
+                                    paneState: paneState,
                                     turnSummary: summaries[item.id],
                                     isSearchActiveMatch: activeFindMatchID == item.id,
                                     isLiveWorking: liveToolState.isLiveWorking,
@@ -1759,6 +1767,7 @@ private struct AgentMacTimelineRowView: View {
     let item: AgentChatDisplayItem
     let stream: PaneAgentStream
     let store: AgentStreamStore
+    let paneState: AgentPaneLiveState
     let turnSummary: AgentTurnSummary?
     let isSearchActiveMatch: Bool
     let isLiveWorking: Bool
@@ -1773,7 +1782,7 @@ private struct AgentMacTimelineRowView: View {
     @Binding var expandedTools: Set<String>
     let onResend: (String) -> Void
     let onForkSession: () -> Void
-    var onRewindAndEdit: ((String) -> Void)? = nil
+    var onRewindAndEdit: ((UInt64, String) -> Void)? = nil
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
     let onQuickLookPath: (String) -> Void
@@ -1794,7 +1803,14 @@ private struct AgentMacTimelineRowView: View {
                     isSearchMatch: isSearchActiveMatch,
                     onResend: onResend,
                     onForkSession: onForkSession,
-                    onRewindAndEdit: onRewindAndEdit,
+                    onRewindAndEdit: {
+                        guard let onRewindAndEdit,
+                              let acp = paneState.acpState,
+                              acp.canRewind,
+                              acp.rewindMessageId(forUserSeq: seq) != nil
+                        else { return nil }
+                        return { value in onRewindAndEdit(seq, value) }
+                    }(),
                     onOpenLightbox: onOpenLightbox,
                     onQuickLookMedia: onQuickLookMedia
                 )
@@ -1939,7 +1955,7 @@ private struct AgentChatBottomStackView: View {
 
         VStack(spacing: 8) {
             if let prompt = permissionState.prompt {
-                if let acp = store.acpState(for: pane),
+                if let acp = paneState.acpState,
                    acp.pendingPermissionId == prompt.id,
                    !acp.permissionOptions.isEmpty
                 {
@@ -2007,7 +2023,7 @@ private struct AgentChatBottomStackView: View {
                 typography: currentTypography
             )
 
-            if let acp = store.acpState(for: pane), acp.turnActive {
+            if let acp = paneState.acpState, acp.turnActive {
                 HStack(spacing: 8) {
                     Text(acp.supportsSteering ? "Turn running — send steers mid-turn" : "Turn running")
                         .font(.system(size: typography.caption))

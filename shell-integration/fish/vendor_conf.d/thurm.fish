@@ -169,7 +169,7 @@ if status is-interactive; and test "$THURM_ACP_AUTO" = 1; and test "$THURM_PLAIN
             end
         end
         if command -sq thurm
-            command thurm acp $cli --typed=$cli $argv
+            command thurm acp $cli --typed=$cli -- $argv
         else
             command env -- $cli $argv
         end

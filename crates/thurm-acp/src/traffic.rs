@@ -20,24 +20,19 @@ pub const MAX_JSON: usize = 64 * 1024;
 /// Placeholder replacing redacted secret values.
 pub const REDACTED: &str = "<redacted>";
 
-/// Keys whose values are always redacted anywhere in a message, compared
-/// ignoring ASCII case, `-`, and `_`.
-const SECRET_KEYS: &[&str] = &[
+/// Secret key substrings matched as components or suffixes after normalizing
+/// ASCII case and stripping `-` / `_`.
+const SECRET_KEY_SUFFIXES: &[&str] = &[
     "apikey",
-    "xapikey",
     "token",
-    "accesstoken",
-    "refreshtoken",
-    "idtoken",
-    "authtoken",
-    "sessiontoken",
-    "bearertoken",
     "password",
     "secret",
-    "clientsecret",
+    "privatekey",
+    "passphrase",
     "authorization",
-    "proxyauthorization",
     "cookie",
+    "credential",
+    "credentials",
 ];
 
 /// Direction of a recorded wire message.
@@ -105,11 +100,16 @@ impl TrafficRecorder {
         self.push(direction, method, id, error, raw_bytes, json);
     }
 
-    /// Record a non-JSON line received from stdout.
+    /// Record a non-JSON line received from stdout without storing raw content verbatim.
     pub fn record_raw_line(&self, direction: Direction, line: &str) {
         let bytes = line.len();
-        let json = clip(line);
-        self.push(direction, None, None, false, bytes, json);
+        let note = format!("[non-json output: {bytes} bytes redacted]");
+        self.push(direction, None, None, false, bytes, note);
+    }
+
+    /// Record a pre-redacted diagnostic note (for example, dropped oversized line).
+    pub fn record_note(&self, direction: Direction, raw_bytes: usize, note: String) {
+        self.push(direction, None, None, false, raw_bytes, clip(&note));
     }
 
     fn push(
@@ -182,15 +182,21 @@ pub fn redact(value: &mut Value) {
 }
 
 fn is_secret_key(key: &str) -> bool {
-    SECRET_KEYS.iter().any(|name| same_name(key, name))
-}
-
-fn same_name(key: &str, name: &str) -> bool {
-    let mut letters = key
+    let normalized: String = key
         .bytes()
         .filter(|b| !matches!(b, b'-' | b'_'))
-        .map(|b| b.to_ascii_lowercase());
-    name.bytes().all(|b| letters.next() == Some(b)) && letters.next().is_none()
+        .map(|b| (b.to_ascii_lowercase()) as char)
+        .collect();
+    if SECRET_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+    {
+        return true;
+    }
+    key.split(['-', '_', '.']).any(|part| {
+            let low = part.to_ascii_lowercase();
+            SECRET_KEY_SUFFIXES.contains(&low.as_str())
+        })
 }
 
 fn holds_pairs(key: &str) -> bool {
@@ -282,6 +288,36 @@ mod tests {
         assert_eq!(all.first().unwrap().seq, 6);
         let tail = rec.since((CAPACITY + 3) as u64);
         assert_eq!(tail.len(), 2);
+    }
+
+    #[test]
+    fn redacts_secret_suffixes_components_and_raw_lines() {
+        let mut msg = json!({
+            "params": {
+                "service_token": "tok-1",
+                "myPrivateKey": "pem",
+                "dbPassphrase": "pw",
+                "aws_credential": "cred",
+                "awsCredentials": "creds",
+                "token_value": "tok-2",
+                "safe_label": "ok",
+            }
+        });
+        redact(&mut msg);
+        assert_eq!(msg["params"]["service_token"], REDACTED);
+        assert_eq!(msg["params"]["myPrivateKey"], REDACTED);
+        assert_eq!(msg["params"]["dbPassphrase"], REDACTED);
+        assert_eq!(msg["params"]["aws_credential"], REDACTED);
+        assert_eq!(msg["params"]["awsCredentials"], REDACTED);
+        assert_eq!(msg["params"]["token_value"], REDACTED);
+        assert_eq!(msg["params"]["safe_label"], "ok");
+
+        let rec = TrafficRecorder::new();
+        rec.record_raw_line(Direction::In, "Bearer super-secret-value");
+        let entries = rec.since(0);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].json.contains("super-secret-value"));
+        assert!(entries[0].json.contains("bytes redacted"));
     }
 
     #[test]

@@ -277,18 +277,21 @@ final class AgentPaneLiveState {
     private(set) var isSending: Bool = false
     private(set) var isEditingQueuedPrompt: Bool = false
     private(set) var suppressedThroughToolSeq: UInt64 = 0
+    private(set) var acpState: AcpSessionState? = nil
 
     init(
         pane: PaneKey,
         info: PaneInfo? = nil,
         promptQueue: AgentPanePromptQueue = .empty,
         isSending: Bool = false,
-        isEditingQueuedPrompt: Bool = false
+        isEditingQueuedPrompt: Bool = false,
+        acpState: AcpSessionState? = nil
     ) {
         self.pane = pane
         self.promptQueue = promptQueue
         self.isSending = isSending
         self.isEditingQueuedPrompt = isEditingQueuedPrompt
+        self.acpState = acpState
         sync(info: info, bumpRevision: false)
     }
 
@@ -350,6 +353,12 @@ final class AgentPaneLiveState {
     func resetSuppressedToolSeq() {
         if suppressedThroughToolSeq != 0 {
             suppressedThroughToolSeq = 0
+        }
+    }
+
+    func setAcpState(_ state: AcpSessionState?) {
+        if acpState != state {
+            acpState = state
         }
     }
 }
@@ -858,7 +867,8 @@ final class AgentStreamStore: ObservableObject {
             info: lastKnownPaneInfo[pane] ?? SessionManager.shared.panes[pane],
             promptQueue: promptQueues[pane] ?? .empty,
             isSending: sendingPanes.contains(pane),
-            isEditingQueuedPrompt: editingQueuePanes.contains(pane)
+            isEditingQueuedPrompt: editingQueuePanes.contains(pane),
+            acpState: acpStates[pane]
         )
         paneStates[pane] = created
         notifyPaneStateObservers(for: pane, state: created)
@@ -1562,7 +1572,13 @@ final class AgentStreamStore: ObservableObject {
     func recordAcpState(host: String, payload: [String: Any]) {
         guard let state = AcpSessionState(json: payload) else { return }
         let key = PaneKey(host, state.pane)
-        acpStates[key] = state
+        if state.closed {
+            acpStates.removeValue(forKey: key)
+            paneStates[key]?.setAcpState(nil)
+        } else {
+            acpStates[key] = state
+            paneStates[key]?.setAcpState(state)
+        }
     }
 
     private func sendAcpExt(
@@ -2862,6 +2878,7 @@ final class AgentStreamStore: ObservableObject {
             state.setPromptQueue(.empty)
             state.setIsSending(false)
             state.setIsEditingQueuedPrompt(false)
+            state.setAcpState(nil)
         }
         turnSummaryCaches.removeValue(forKey: pane)
         AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
@@ -2932,6 +2949,7 @@ final class AgentStreamStore: ObservableObject {
             .union(pendingErrorResumePanes)
             .union(inFlightQueuedSends.keys)
             .union(pendingPrompts.keys)
+            .union(acpStates.keys)
             .union(promptQueues.keys)
             .union(queuedPrompts.keys)
             .union(activeSendTokens.keys)
@@ -3000,6 +3018,7 @@ final class AgentStreamStore: ObservableObject {
                 state.setPromptQueue(promptQueues[key] ?? .empty)
                 state.setIsSending(false)
                 state.setIsEditingQueuedPrompt(editingQueuePanes.contains(key))
+                state.setAcpState(nil)
             }
             turnSummaryCaches.removeValue(forKey: key)
             cleanupQLTempFiles(for: key)

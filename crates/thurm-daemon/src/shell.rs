@@ -626,6 +626,18 @@ fn build_pane_env(l: &PaneLaunch<'_>) -> Vec<(String, String)> {
         env.push((k.clone(), v.clone()));
     }
     env.extend(l.extra_env.iter().cloned());
+    // Host-controlled ACP shell-interception settings always override `[terminal.env]` and
+    // client `extra_env` so remote/untrusted env cannot enable or suppress interception.
+    env.retain(|(k, _)| k != "THURM_ACP_AUTO" && k != "THURM_ACP_KEEP_TUI");
+    if cfg.agents.acp.auto_intercept {
+        env.push(("THURM_ACP_AUTO".into(), "1".into()));
+    }
+    if !cfg.agents.acp.keep_tui.is_empty() {
+        env.push((
+            "THURM_ACP_KEEP_TUI".into(),
+            cfg.agents.acp.keep_tui.join(","),
+        ));
+    }
     // OSC 7577 token is set after `[terminal.env]` and client `extra_env` so config/clients
     // can never override or share a pane's per-terminal secret token.
     env.retain(|(k, _)| k != ENV_OSC7577_TOKEN);

@@ -165,6 +165,11 @@ pub enum AcpEvent {
         session_id: String,
         result: Value,
     },
+    SessionForked {
+        id: u64,
+        session_id: String,
+        result: Value,
+    },
     PromptCompleted {
         id: u64,
         stop_reason: Option<String>,
@@ -232,7 +237,15 @@ pub struct AcpClient {
 impl AcpClient {
     /// Spawn an ACP agent command and wrap it in a client.
     pub fn spawn(command: Command) -> Result<Self, RpcTransportError> {
-        let conn = Connection::spawn(command)?;
+        Self::spawn_with(command, |cmd| cmd.spawn())
+    }
+
+    /// Spawn an ACP agent command using caller-supplied `spawn_fn` (e.g., daemon `SPAWN_LOCK`).
+    pub fn spawn_with<F>(command: Command, spawn_fn: F) -> Result<Self, RpcTransportError>
+    where
+        F: FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+    {
+        let conn = Connection::spawn_with(command, spawn_fn)?;
         Ok(Self {
             conn,
             pending: Mutex::new(HashMap::new()),
@@ -368,14 +381,21 @@ impl AcpClient {
 
     /// Block for up to `timeout` waiting for the next decoded [`AcpEvent`].
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<AcpEvent> {
-        let incoming = self.conn.incoming().recv_timeout(timeout).ok()?;
+        let rx = self.conn.incoming()?;
+        let incoming = rx.recv_timeout(timeout).ok()?;
         self.decode_incoming(incoming)
     }
 
     /// Non-blocking poll for the next decoded [`AcpEvent`].
     pub fn try_recv_event(&self) -> Option<AcpEvent> {
-        let incoming = self.conn.incoming().try_recv().ok()?;
+        let rx = self.conn.incoming()?;
+        let incoming = rx.try_recv().ok()?;
         self.decode_incoming(incoming)
+    }
+
+    /// Gracefully shut down the agent process through `&self` (closes stdin, waits, signals if needed).
+    pub fn close(&self) -> Option<ExitStatus> {
+        self.conn.close(SHUTDOWN_GRACE)
     }
 
     /// Gracefully shut down the agent process (closes stdin, waits, signals if needed).
@@ -389,8 +409,12 @@ impl AcpClient {
         method: &str,
         params: Value,
     ) -> Result<u64, RpcTransportError> {
-        let id = self.conn.request(method, params)?;
+        let id = self.conn.next_request_id();
         self.pending.lock().insert(id, kind);
+        if let Err(err) = self.conn.request_with_id(id, method, params) {
+            self.pending.lock().remove(&id);
+            return Err(err);
+        }
         Ok(id)
     }
 
@@ -451,8 +475,7 @@ impl AcpClient {
                     (
                         RequestKind::SessionNew
                         | RequestKind::SessionLoad
-                        | RequestKind::SessionResume
-                        | RequestKind::SessionFork,
+                        | RequestKind::SessionResume,
                         Ok(val),
                     ) => {
                         let session_id = val
@@ -461,6 +484,18 @@ impl AcpClient {
                             .unwrap_or_default()
                             .to_owned();
                         Some(AcpEvent::SessionCreated {
+                            id,
+                            session_id,
+                            result: val,
+                        })
+                    }
+                    (RequestKind::SessionFork, Ok(val)) => {
+                        let session_id = val
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        Some(AcpEvent::SessionForked {
                             id,
                             session_id,
                             result: val,
@@ -667,7 +702,7 @@ mod tests {
             .session_fork(&session_id, &cwd, Some(("msg-9", Some(&fp), Some(1))))
             .unwrap();
         match client.recv_event_timeout(Duration::from_secs(5)).unwrap() {
-            AcpEvent::SessionCreated {
+            AcpEvent::SessionForked {
                 session_id, result, ..
             } => {
                 assert_eq!(session_id, "sess-fork-1");

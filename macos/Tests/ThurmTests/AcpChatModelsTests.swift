@@ -99,4 +99,68 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertNil(minimal?.latestRewindableMessageId())
         XCTAssertTrue(minimal?.permissionOptions.isEmpty ?? false)
     }
+
+    func testSessionStateRejectsBooleansAndClampsNegativesAndMapsRewindTargets() {
+        XCTAssertNil(AcpSessionState(json: ["pane": true, "agent": "claude"]))
+        XCTAssertNil(AcpSessionState(json: ["pane": false, "agent": "claude"]))
+        XCTAssertNil(AcpSessionState(json: ["pane": Double.nan, "agent": "claude"]))
+
+        let neg = AcpSessionState(json: [
+            "pane": -5,
+            "agent": "claude",
+            "pending_permission_id": true,
+            "supports_fork": true,
+            "rewind_targets": [
+                ["seq": 4, "message_id": "msg-turn-1"],
+                ["seq": true, "message_id": "bad"],
+                ["seq": -2, "message_id": "clamped"],
+            ],
+        ])
+        XCTAssertNotNil(neg)
+        XCTAssertEqual(neg?.pane, 0)
+        XCTAssertNil(neg?.pendingPermissionId)
+        XCTAssertTrue(neg?.canRewind ?? false)
+        XCTAssertEqual(neg?.rewindMessageId(forUserSeq: 4), "msg-turn-1")
+        XCTAssertNil(neg?.rewindMessageId(forUserSeq: 99))
+    }
+
+    @MainActor
+    func testAgentStreamStoreUpdatesClearsAndDisconnectsAcpState() {
+        let store = AgentStreamStore.shared
+        let host = "acp-test-host-\(UUID().uuidString)"
+        let pane = PaneKey(host, 77)
+        defer { store.clearHost(host) }
+        let live = store.paneState(for: pane)
+        XCTAssertNil(live.acpState)
+
+        store.recordAcpState(host: host, payload: [
+            "pane": 77,
+            "agent": "claude",
+            "session_id": "s1",
+            "turn_active": true,
+            "supports_steering": true,
+        ])
+        XCTAssertEqual(store.acpState(for: pane)?.sessionId, "s1")
+        XCTAssertEqual(live.acpState?.turnActive, true)
+
+        // closed: true clears cached and observed state.
+        store.recordAcpState(host: host, payload: [
+            "pane": 77,
+            "agent": "claude",
+            "closed": true,
+        ])
+        XCTAssertNil(store.acpState(for: pane))
+        XCTAssertNil(live.acpState)
+
+        // Re-record and verify disconnect clears it too.
+        store.recordAcpState(host: host, payload: [
+            "pane": 77,
+            "agent": "claude",
+            "session_id": "s2",
+        ])
+        XCTAssertEqual(live.acpState?.sessionId, "s2")
+        store.clearHost(host)
+        XCTAssertNil(store.acpState(for: pane))
+        XCTAssertNil(live.acpState)
+    }
 }

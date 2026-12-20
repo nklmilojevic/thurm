@@ -226,20 +226,6 @@ impl ChildOwner {
         None
     }
 
-    fn wait_bounded(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        if let Some(st) = self.try_reap() {
-            return Some(st);
-        }
-        let deadline = Instant::now().checked_add(timeout)?;
-        while Instant::now() < deadline {
-            if let Some(st) = self.try_reap() {
-                return Some(st);
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        self.try_reap()
-    }
-
     fn force_reap(&mut self) -> Option<ExitStatus> {
         if let Some(st) = self.try_reap() {
             return Some(st);
@@ -263,18 +249,74 @@ struct Shared {
     closed: AtomicBool,
 }
 
+impl Shared {
+    fn lock_child(&self) -> std::sync::MutexGuard<'_, ChildOwner> {
+        match self.child.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Wait for the child to exit up to `timeout` without holding `self.child` across sleeps.
+    fn wait_bounded(&self, timeout: Duration) -> Option<ExitStatus> {
+        let mut owner = self.lock_child();
+        if let Some(st) = owner.try_reap() {
+            self.reaped_cv.notify_all();
+            return Some(st);
+        }
+        let deadline = Instant::now().checked_add(timeout)?;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let st = owner.try_reap();
+                if st.is_some() {
+                    self.reaped_cv.notify_all();
+                }
+                return st;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_for = remaining.min(Duration::from_millis(15));
+            let (guard, _) = match self.reaped_cv.wait_timeout(owner, wait_for) {
+                Ok(pair) => pair,
+                Err(p) => p.into_inner(),
+            };
+            owner = guard;
+            if let Some(st) = owner.try_reap() {
+                self.reaped_cv.notify_all();
+                return Some(st);
+            }
+        }
+    }
+
+    fn force_reap(&self) -> Option<ExitStatus> {
+        let st = self.lock_child().force_reap();
+        self.reaped_cv.notify_all();
+        st
+    }
+}
+
 /// Running ACP agent subprocess and line-delimited JSON-RPC connection.
 pub struct Connection {
-    out_tx: Option<Sender<Vec<u8>>>,
+    out_tx: Mutex<Option<Sender<Vec<u8>>>>,
+    stop_tx: Mutex<Option<Sender<()>>>,
     next_id: AtomicU64,
     shared: Arc<Shared>,
-    incoming_rx: Receiver<Incoming>,
+    incoming_rx: Mutex<Option<Receiver<Incoming>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Connection {
     /// Spawn `command` with piped stdio and start bounded reader/writer/stderr threads.
-    pub fn spawn(mut command: Command) -> Result<Self, RpcTransportError> {
+    pub fn spawn(command: Command) -> Result<Self, RpcTransportError> {
+        Self::spawn_with(command, |cmd| cmd.spawn())
+    }
+
+    /// Spawn `command` using caller-supplied `spawn_fn` (e.g., daemon `SPAWN_LOCK` wrapper)
+    /// so no concurrent descriptor escapes into the child process.
+    pub fn spawn_with<F>(mut command: Command, spawn_fn: F) -> Result<Self, RpcTransportError>
+    where
+        F: FnOnce(&mut Command) -> io::Result<Child>,
+    {
         let program = command.get_program().to_string_lossy().into_owned();
         command
             .stdin(Stdio::piped())
@@ -282,8 +324,7 @@ impl Connection {
             .stderr(Stdio::piped());
         command.process_group(0);
 
-        let mut child = command
-            .spawn()
+        let mut child = spawn_fn(&mut command)
             .map_err(|source| RpcTransportError::Spawn { program, source })?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -308,46 +349,95 @@ impl Connection {
 
         let (out_tx, out_rx) = bounded::<Vec<u8>>(OUTBOUND_QUEUE_CAP);
         let (in_tx, in_rx) = bounded::<Incoming>(OUTBOUND_QUEUE_CAP);
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(3);
+        let cleanup_on_err = |out_tx: Sender<Vec<u8>>,
+                              stop_tx: Sender<()>,
+                              in_rx: Receiver<Incoming>,
+                              shared: &Arc<Shared>,
+                              handles: Vec<JoinHandle<()>>,
+                              err: io::Error| {
+            drop(out_tx);
+            drop(stop_tx);
+            drop(in_rx);
+            shared.force_reap();
+            for handle in handles {
+                let _ = handle.join();
+            }
+            RpcTransportError::Thread(err)
+        };
 
         let writer_handle = {
-            let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
+            let s = Arc::clone(&shared);
+            match std::thread::Builder::new()
                 .name("acp-writer".into())
-                .spawn(move || writer_loop(stdin, out_rx, shared))
-                .map_err(RpcTransportError::Thread)?
+                .spawn(move || writer_loop(stdin, out_rx, s))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                }
+            }
         };
+        handles.push(writer_handle);
+
         let stderr_handle = {
-            let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
+            let s = Arc::clone(&shared);
+            match std::thread::Builder::new()
                 .name("acp-stderr".into())
-                .spawn(move || stderr_loop(stderr, shared))
-                .map_err(RpcTransportError::Thread)?
+                .spawn(move || stderr_loop(stderr, s))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                }
+            }
         };
+        handles.push(stderr_handle);
+
         let reader_handle = {
-            let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
+            let s = Arc::clone(&shared);
+            match std::thread::Builder::new()
                 .name("acp-reader".into())
-                .spawn(move || reader_loop(stdout, in_tx, shared))
-                .map_err(RpcTransportError::Thread)?
+                .spawn(move || reader_loop(stdout, in_tx, stop_rx, s))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                }
+            }
         };
+        handles.push(reader_handle);
 
         Ok(Self {
-            out_tx: Some(out_tx),
+            out_tx: Mutex::new(Some(out_tx)),
+            stop_tx: Mutex::new(Some(stop_tx)),
             next_id: AtomicU64::new(1),
             shared,
-            incoming_rx: in_rx,
-            threads: Mutex::new(vec![writer_handle, stderr_handle, reader_handle]),
+            incoming_rx: Mutex::new(Some(in_rx)),
+            threads: Mutex::new(handles),
         })
     }
 
-    /// Receiver for decoded incoming JSON-RPC messages and `Incoming::Closed`.
-    pub fn incoming(&self) -> &Receiver<Incoming> {
-        &self.incoming_rx
+    /// Cloned receiver for decoded incoming JSON-RPC messages and `Incoming::Closed`.
+    /// Returns `None` after shutdown/close.
+    pub fn incoming(&self) -> Option<Receiver<Incoming>> {
+        self.incoming_rx.lock().clone()
     }
 
-    /// Send a JSON-RPC request and return its assigned numeric id.
-    pub fn request(&self, method: &str, params: Value) -> Result<u64, RpcTransportError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    /// Reserve the next outbound JSON-RPC request id before sending.
+    pub fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Send a JSON-RPC request using a pre-allocated numeric `id`.
+    pub fn request_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<(), RpcTransportError> {
         let mut obj = Map::new();
         obj.insert("jsonrpc".into(), Value::String(JSONRPC.into()));
         obj.insert("id".into(), Value::from(id));
@@ -355,7 +445,13 @@ impl Connection {
         if !params.is_null() {
             obj.insert("params".into(), params);
         }
-        self.send_value(Value::Object(obj))?;
+        self.send_value(Value::Object(obj))
+    }
+
+    /// Send a JSON-RPC request and return its assigned numeric id.
+    pub fn request(&self, method: &str, params: Value) -> Result<u64, RpcTransportError> {
+        let id = self.next_request_id();
+        self.request_with_id(id, method, params)?;
         Ok(id)
     }
 
@@ -388,7 +484,8 @@ impl Connection {
     }
 
     fn send_value(&self, value: Value) -> Result<(), RpcTransportError> {
-        let tx = self.out_tx.as_ref().ok_or(RpcTransportError::Disconnected)?;
+        let guard = self.out_tx.lock();
+        let tx = guard.as_ref().ok_or(RpcTransportError::Disconnected)?;
         let mut line = serde_json::to_vec(&value).map_err(RpcTransportError::Serialize)?;
         self.shared
             .traffic
@@ -409,25 +506,23 @@ impl Connection {
         self.shared.closed.load(Ordering::Acquire)
     }
 
-    /// Close stdin and gracefully terminate/reap the agent subprocess.
-    pub fn shutdown(&mut self, grace: Duration) -> Option<ExitStatus> {
-        self.out_tx.take();
-        let status = {
-            let mut owner = match self.shared.child.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(st) = owner.wait_bounded(grace) {
-                self.shared.reaped_cv.notify_all();
-                Some(st)
-            } else {
-                owner.signal_group(libc::SIGTERM);
-                let st = owner
-                    .wait_bounded(KILL_GRACE)
-                    .or_else(|| owner.force_reap());
-                self.shared.reaped_cv.notify_all();
-                st
-            }
+    /// Close stdin, signal reader teardown, drop `incoming_rx`, and terminate/reap the child.
+    /// Safe to invoke through `&self` (e.g. from `Arc<AcpClient>`) and idempotent.
+    pub fn close(&self, grace: Duration) -> Option<ExitStatus> {
+        self.out_tx.lock().take();
+        // Drop stop_tx and incoming_rx before joining reader_handle so a full incoming buffer
+        // can never deadlock teardown.
+        self.stop_tx.lock().take();
+        self.incoming_rx.lock().take();
+        self.shared.closed.store(true, Ordering::Release);
+
+        let status = if let Some(st) = self.shared.wait_bounded(grace) {
+            Some(st)
+        } else {
+            self.shared.lock_child().signal_group(libc::SIGTERM);
+            self.shared
+                .wait_bounded(KILL_GRACE)
+                .or_else(|| self.shared.force_reap())
         };
         let handles = std::mem::take(&mut *self.threads.lock());
         for handle in handles {
@@ -435,24 +530,16 @@ impl Connection {
         }
         status
     }
+
+    /// Close stdin and gracefully terminate/reap the agent subprocess.
+    pub fn shutdown(&mut self, grace: Duration) -> Option<ExitStatus> {
+        self.close(grace)
+    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.out_tx.take();
-        if let Ok(mut owner) = self.shared.child.lock() {
-            if owner.try_reap().is_none() {
-                owner.signal_group(libc::SIGTERM);
-                let _ = owner
-                    .wait_bounded(Duration::from_millis(250))
-                    .or_else(|| owner.force_reap());
-            }
-            self.shared.reaped_cv.notify_all();
-        }
-        let handles = std::mem::take(&mut *self.threads.lock());
-        for handle in handles {
-            let _ = handle.join();
-        }
+        self.close(Duration::from_millis(250));
     }
 }
 
@@ -491,16 +578,31 @@ fn stderr_loop(stderr: impl std::io::Read, shared: Arc<Shared>) {
     }
 }
 
-fn reader_loop(stdout: impl std::io::Read, tx: Sender<Incoming>, shared: Arc<Shared>) {
+fn reader_loop(
+    stdout: impl std::io::Read,
+    tx: Sender<Incoming>,
+    stop_rx: Receiver<()>,
+    shared: Arc<Shared>,
+) {
+    let send_or_stop = |msg: Incoming| -> bool {
+        crossbeam_channel::select! {
+            send(tx, msg) -> res => res.is_ok(),
+            recv(stop_rx) -> _ => false,
+        }
+    };
     let mut reader = BufReader::new(stdout);
     loop {
+        if shared.closed.load(Ordering::Acquire) {
+            break;
+        }
         match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
             Ok(LineRead::Eof) => break,
             Ok(LineRead::TooLong(n)) => {
                 log::warn!("acp stdout line exceeded {MAX_LINE_BYTES} bytes ({n} bytes); dropped");
-                shared.traffic.record_raw_line(
+                shared.traffic.record_note(
                     Direction::In,
-                    &format!("[dropped oversized line: {n} bytes]"),
+                    n,
+                    format!("[dropped oversized line: {n} bytes]"),
                 );
             }
             Ok(LineRead::Line(bytes)) => {
@@ -517,7 +619,7 @@ fn reader_loop(stdout: impl std::io::Read, tx: Sender<Incoming>, shared: Arc<Sha
                     Ok(val) => {
                         shared.traffic.record_value(Direction::In, bytes.len(), val.clone());
                         if let Some(msg) = classify_incoming(val)
-                            && tx.send(msg).is_err()
+                            && !send_or_stop(msg)
                         {
                             break;
                         }
@@ -535,16 +637,11 @@ fn reader_loop(stdout: impl std::io::Read, tx: Sender<Incoming>, shared: Arc<Sha
     }
 
     shared.closed.store(true, Ordering::Release);
-    let status = {
-        let mut owner = match shared.child.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        owner.wait_bounded(SHUTDOWN_GRACE).or_else(|| owner.force_reap())
-    };
-    shared.reaped_cv.notify_all();
+    let status = shared
+        .wait_bounded(SHUTDOWN_GRACE)
+        .or_else(|| shared.force_reap());
     let stderr = shared.stderr.lock().iter().cloned().collect();
-    let _ = tx.send(Incoming::Closed { status, stderr });
+    let _ = send_or_stop(Incoming::Closed { status, stderr });
 }
 
 fn classify_incoming(val: Value) -> Option<Incoming> {
@@ -608,6 +705,26 @@ mod tests {
             LineRead::Line(b"short".to_vec())
         );
         assert_eq!(read_bounded_line(&mut c, 8).unwrap(), LineRead::Eof);
+    }
+
+    #[test]
+    fn shutdown_does_not_deadlock_when_incoming_buffer_is_full() {
+        let mut cmd = Command::new("/bin/sh");
+        // Emit well over OUTBOUND_QUEUE_CAP (1024) JSON notifications without reading stdin.
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 2500 ]; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"i\":%d}}\\n' $i; i=$((i+1)); done; sleep 10",
+        ]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        // Wait briefly so the 1024-item incoming buffer fills and blocks reader_loop.
+        std::thread::sleep(Duration::from_millis(250));
+        let start = Instant::now();
+        let _ = conn.shutdown(Duration::from_millis(200));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "shutdown took too long: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

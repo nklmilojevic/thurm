@@ -194,6 +194,28 @@ fn is_isolated_web_or_mobile(c: &Client) -> bool {
             || c.widget_actions.load(Ordering::Relaxed))
 }
 
+fn client_can_manage_acp(client: &Client) -> bool {
+    client.is_verified_local_peer()
+        && !client.mobile.load(Ordering::Relaxed)
+        && !client.mobile_ext_ui.load(Ordering::Relaxed)
+        && !client.remote_ext_ui.load(Ordering::Relaxed)
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !client.widget_actions.load(Ordering::Relaxed)
+}
+
+fn client_can_control_acp(client: &Client) -> bool {
+    if client.is_share_or_pending() {
+        return false;
+    }
+    if client_is_remote(client) {
+        return client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed);
+    }
+    client.is_verified_local_peer()
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !is_non_promptable_web_or_mobile(client)
+}
+
 fn is_non_promptable_web_or_mobile(c: &Client) -> bool {
     (c.mobile.load(Ordering::Relaxed) || c.widget_actions.load(Ordering::Relaxed))
         && !c.ext_ui.load(Ordering::Relaxed)
@@ -1124,7 +1146,7 @@ impl Daemon {
                 serde_json::to_value(agents).map_err(|e| e.to_string())
             }
             method::ACP_START => {
-                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                if !client_can_manage_acp(client) {
                     return Err("acp.start is local-only".into());
                 }
                 let req: ext::AcpStartRequest = params(p)?;
@@ -1132,17 +1154,23 @@ impl Daemon {
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACP_STEER => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.steer is not permitted for this client".into());
+                }
                 let req: ext::AcpSteerRequest = params(p)?;
                 let resp = self.acp.steer(self, req)?;
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACP_PERMISSION => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.permission is not permitted for this client".into());
+                }
                 let req: ext::AcpPermissionRequest = params(p)?;
                 self.acp.answer_permission(self, req)?;
                 Ok(json!({ "ok": true }))
             }
             method::ACP_REWIND => {
-                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                if !client_can_manage_acp(client) {
                     return Err("acp.rewind is local-only".into());
                 }
                 let req: ext::AcpRewindRequest = params(p)?;
@@ -1150,7 +1178,7 @@ impl Daemon {
                 serde_json::to_value(notice).map_err(|e| e.to_string())
             }
             method::ACP_FORK => {
-                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                if !client_can_manage_acp(client) {
                     return Err("acp.fork is local-only".into());
                 }
                 let req: ext::AcpForkRequest = params(p)?;
@@ -1158,16 +1186,19 @@ impl Daemon {
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACP_CANCEL => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.cancel is not permitted for this client".into());
+                }
                 let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
                 self.acp.cancel(self, pane)?;
                 Ok(json!({ "ok": true }))
             }
             method::ACP_CLOSE => {
-                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                if !client_can_manage_acp(client) {
                     return Err("acp.close is local-only".into());
                 }
                 let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
-                self.acp.close_pane(pane);
+                self.acp.close_pane_and_notify(self, pane);
                 Ok(json!({ "ok": true }))
             }
             other => self.plugin_method(client, other, p),
@@ -3194,5 +3225,142 @@ mod tests {
         ] {
             assert!(!over_tailnet(&authorized, m), "local-only {m} must never be allowed over tailnet");
         }
+    }
+
+    #[test]
+    fn ext_call_fails_closed_for_acp_auth_and_broadcast_excludes_share() {
+        let base = std::env::temp_dir().join(format!("thurm-acp-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("daemon.sock");
+        let daemon = crate::daemon::Daemon::new(
+            thurm_config::Config::default(),
+            sock,
+            base.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let uid = unsafe { libc::getuid() };
+
+        let make_local = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(id, crate::daemon::ClientSendQueue::new()));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                uid: Some(uid),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        // None principal fails closed for ALL mutating ACP methods.
+        let none_principal =
+            Arc::new(Client::new_with_queue(10, crate::daemon::ClientSendQueue::new()));
+        for m in [
+            method::ACP_START,
+            method::ACP_STEER,
+            method::ACP_PERMISSION,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CANCEL,
+            method::ACP_CLOSE,
+        ] {
+            assert!(
+                daemon.ext_call(&none_principal, m, json!({ "pane": 1 })).is_err(),
+                "None principal must be rejected on {m}"
+            );
+        }
+
+        // Share client fails closed on all mutating ACP methods even with local principal.
+        let share = make_local(11);
+        share.share_authenticated.store(true, Ordering::Release);
+        for m in [
+            method::ACP_START,
+            method::ACP_STEER,
+            method::ACP_PERMISSION,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CANCEL,
+            method::ACP_CLOSE,
+        ] {
+            assert!(
+                daemon.ext_call(&share, m, json!({ "pane": 1 })).is_err(),
+                "Share client must be rejected on {m}"
+            );
+        }
+
+        // passive_ui fails closed on both manage and control methods.
+        let passive = make_local(12);
+        passive.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&passive));
+        assert!(!client_can_control_acp(&passive));
+
+        // mobile_ext_ui and remote_ext_ui cannot manage, only control when remote.
+        let local_mobile_ext = make_local(13);
+        local_mobile_ext.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_mobile_ext));
+
+        let local_remote_ext = make_local(14);
+        local_remote_ext.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_remote_ext));
+
+        let remote_ui = Arc::new(Client::new_with_queue(15, crate::daemon::ClientSendQueue::new()));
+        *remote_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_ui.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_ui));
+        assert!(client_can_control_acp(&remote_ui));
+
+        let remote_mobile_ui =
+            Arc::new(Client::new_with_queue(16, crate::daemon::ClientSendQueue::new()));
+        *remote_mobile_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_mobile_ui.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_mobile_ui));
+        assert!(client_can_control_acp(&remote_mobile_ui));
+
+        // Verified plain local peer can manage and control.
+        let local_ok = make_local(17);
+        assert!(client_can_manage_acp(&local_ok));
+        assert!(client_can_control_acp(&local_ok));
+
+        // broadcast_acp_notice delivers to eligible UI/ext clients and excludes Share guests.
+        let ui_client = Arc::new(Client::new_with_queue(20, crate::daemon::ClientSendQueue::new()));
+        ui_client.ext_ui.store(true, Ordering::Relaxed);
+        let share_client =
+            Arc::new(Client::new_with_queue(21, crate::daemon::ClientSendQueue::new()));
+        share_client.ext_ui.store(true, Ordering::Relaxed);
+        share_client.share_authenticated.store(true, Ordering::Release);
+        let plain_client =
+            Arc::new(Client::new_with_queue(22, crate::daemon::ClientSendQueue::new()));
+        {
+            let mut clients = daemon.clients.lock();
+            clients.insert(ui_client.id, Arc::clone(&ui_client));
+            clients.insert(share_client.id, Arc::clone(&share_client));
+            clients.insert(plain_client.id, Arc::clone(&plain_client));
+        }
+        daemon.broadcast_acp_notice(&ext::AcpStateNotice {
+            pane: 9,
+            agent: "claude".into(),
+            ..Default::default()
+        });
+        let ui_msgs = ui_client.queue.close();
+        assert!(ui_msgs.iter().any(|m| matches!(
+            m.msg,
+            crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
+                if name == notice::ACP_STATE_CHANGED
+        )));
+        assert!(
+            share_client.queue.close().is_empty(),
+            "Share guest must never receive acp.state_changed"
+        );
+        assert!(
+            plain_client.queue.close().is_empty(),
+            "Plain non-ext client must not receive acp.state_changed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

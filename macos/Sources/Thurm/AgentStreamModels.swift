@@ -22,6 +22,34 @@ func jsonOptionalClampedUInt32(_ v: Any?) -> UInt32? {
     return nil
 }
 
+/// Decodes a JSON numeric value into `UInt64`, rejecting booleans and non-finite values,
+/// and clamping negative or overflowing numbers rather than trapping.
+func jsonOptionalClampedUInt64(_ v: Any?) -> UInt64? {
+    if let n = v as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+        let objCType = String(cString: n.objCType)
+        switch objCType {
+        case "Q", "L":
+            return n.uint64Value
+        case "q", "i", "l", "s", "c":
+            let s = n.int64Value
+            return s <= 0 ? 0 : UInt64(s)
+        case "B":
+            return nil
+        default:
+            let d = n.doubleValue
+            guard d.isFinite else { return nil }
+            if d <= 0 { return 0 }
+            if d >= Double(UInt64.max) { return UInt64.max }
+            return UInt64(d.rounded(.towardZero))
+        }
+    }
+    if let i = v as? Int { return UInt64(clamping: i) }
+    if let i = v as? Int64 { return UInt64(clamping: i) }
+    if let u = v as? UInt64 { return u }
+    return nil
+}
+
 /// Thread-safe FIFO-bounded value cache keyed by any `Hashable & Sendable` key.
 ///
 /// Replaces bare dictionaries on streaming render paths (`SyntaxHighlightCache`,
@@ -3075,11 +3103,13 @@ struct AcpSessionState: Equatable, Sendable {
     let supportsMessageCut: Bool
     let turnActive: Bool
     let stopping: Bool
+    let closed: Bool
     let queueCount: Int
     let pendingPermissionId: UInt64?
     let permissionOptions: [AcpPermissionOption]
     let subagents: [AcpSubagentInfo]
     let rewindableMessageIds: [String]
+    let rewindMessageIdsBySeq: [UInt64: String]
 
     init(
         pane: UInt64,
@@ -3090,11 +3120,13 @@ struct AcpSessionState: Equatable, Sendable {
         supportsMessageCut: Bool = false,
         turnActive: Bool = false,
         stopping: Bool = false,
+        closed: Bool = false,
         queueCount: Int = 0,
         pendingPermissionId: UInt64? = nil,
         permissionOptions: [AcpPermissionOption] = [],
         subagents: [AcpSubagentInfo] = [],
-        rewindableMessageIds: [String] = []
+        rewindableMessageIds: [String] = [],
+        rewindMessageIdsBySeq: [UInt64: String] = [:]
     ) {
         self.pane = pane
         self.agent = agent
@@ -3104,18 +3136,20 @@ struct AcpSessionState: Equatable, Sendable {
         self.supportsMessageCut = supportsMessageCut
         self.turnActive = turnActive
         self.stopping = stopping
+        self.closed = closed
         self.queueCount = queueCount
         self.pendingPermissionId = pendingPermissionId
         self.permissionOptions = permissionOptions
         self.subagents = subagents
         self.rewindableMessageIds = rewindableMessageIds
+        self.rewindMessageIdsBySeq = rewindMessageIdsBySeq
     }
 
     init?(json: [String: Any]) {
-        guard let paneVal = jsonOptionalClampedUInt32(json["pane"]).map(UInt64.init),
+        guard let paneVal = jsonOptionalClampedUInt64(json["pane"]),
               let agent = json["agent"] as? String, !agent.isEmpty
         else { return nil }
-        self.pane = (json["pane"] as? NSNumber)?.uint64Value ?? paneVal
+        self.pane = paneVal
         self.agent = agent
         self.sessionId = (json["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.supportsSteering = json["supports_steering"] as? Bool ?? false
@@ -3123,21 +3157,28 @@ struct AcpSessionState: Equatable, Sendable {
         self.supportsMessageCut = json["supports_message_cut"] as? Bool ?? false
         self.turnActive = json["turn_active"] as? Bool ?? false
         self.stopping = json["stopping"] as? Bool ?? false
+        self.closed = json["closed"] as? Bool ?? false
         self.queueCount = Int(jsonClampedUInt32(json["queue_count"]))
-        if let pid = json["pending_permission_id"] as? NSNumber {
-            self.pendingPermissionId = pid.uint64Value
-        } else {
-            self.pendingPermissionId = nil
-        }
+        self.pendingPermissionId = jsonOptionalClampedUInt64(json["pending_permission_id"])
         self.permissionOptions = (json["permission_options"] as? [[String: Any]] ?? [])
             .compactMap(AcpPermissionOption.init(json:))
         self.subagents = (json["subagents"] as? [[String: Any]] ?? [])
             .compactMap(AcpSubagentInfo.init(json:))
         self.rewindableMessageIds = json["rewindable_message_ids"] as? [String] ?? []
+        var bySeq: [UInt64: String] = [:]
+        for entry in (json["rewind_targets"] as? [[String: Any]] ?? []) {
+            if let seq = jsonOptionalClampedUInt64(entry["seq"]),
+               let msgId = entry["message_id"] as? String,
+               !msgId.isEmpty
+            {
+                bySeq[seq] = msgId
+            }
+        }
+        self.rewindMessageIdsBySeq = bySeq
     }
 
     var canRewind: Bool {
-        (supportsMessageCut || supportsFork) && !rewindableMessageIds.isEmpty
+        (supportsMessageCut || supportsFork) && (!rewindableMessageIds.isEmpty || !rewindMessageIdsBySeq.isEmpty)
     }
 
     var promptGate: AcpPromptGate {
@@ -3148,6 +3189,10 @@ struct AcpSessionState: Equatable, Sendable {
             steering: false,
             steers: supportsSteering
         )
+    }
+
+    func rewindMessageId(forUserSeq seq: UInt64) -> String? {
+        rewindMessageIdsBySeq[seq]
     }
 
     func latestRewindableMessageId() -> String? {

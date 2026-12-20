@@ -1117,23 +1117,24 @@ impl Daemon {
     }
 
     /// Append a normalized ACP item to `pane`'s `AgentStream` and broadcast incremental deltas.
+    /// Returns the assigned monotonic `seq` for correlating rewindable user turns.
     pub(crate) fn push_acp_stream_item(
         &self,
         pane_id: PaneId,
         kind: thurm_proto::AgentItemKind,
         timestamp_ms: Option<u64>,
-    ) {
-        let Some(pane) = self.pane(pane_id) else {
-            return;
-        };
+    ) -> Option<u64> {
+        let pane = self.pane(pane_id)?;
         let mut guard = pane.agent_stream.lock();
         let cached = guard.get_or_insert_with(|| CachedAgentStream {
             stream: crate::agent_stream::AgentStream::new(),
             last_used: Instant::now(),
         });
         let (v1, v2) = cached.stream.push_acp_item(pane_id, kind, timestamp_ms);
+        let seq = v2.items.first().map(|item| item.seq);
         cached.last_used = Instant::now();
         self.broadcast_agent_stream_delta(&pane, v1, v2, None);
+        seq
     }
 
     /// Update `pane`'s `AgentState` from a live ACP session and broadcast `PaneInfo`.
@@ -1177,7 +1178,16 @@ impl Daemon {
         self.broadcast_pane_info(&mut st, false);
     }
 
-    /// Broadcast an `Event::Ext` notice to all connected, non-disconnected clients.
+    fn client_receives_acp_notices(c: &Client) -> bool {
+        !c.gone.load(Ordering::Relaxed)
+            && !c.is_share_or_pending()
+            && (c.ext.load(Ordering::Relaxed)
+                || c.ext_ui.load(Ordering::Relaxed)
+                || c.remote_ext_ui.load(Ordering::Relaxed)
+                || c.mobile_ext_ui.load(Ordering::Relaxed))
+    }
+
+    /// Broadcast an `Event::Ext` notice to eligible connected extension/UI clients (never Share guests).
     pub(crate) fn broadcast_acp_notice(&self, state: &thurm_proto::ext::AcpStateNotice) {
         let Ok(payload) = serde_json::to_string(state) else {
             return;
@@ -1186,7 +1196,7 @@ impl Daemon {
             .clients
             .lock()
             .values()
-            .filter(|c| !c.gone.load(Ordering::Relaxed))
+            .filter(|c| Self::client_receives_acp_notices(c))
             .cloned()
             .collect();
         for c in clients {
@@ -1194,6 +1204,38 @@ impl Daemon {
                 name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
                 payload: payload.clone(),
             }));
+        }
+    }
+
+    /// Replay the active ACP notice for `pane` to `client` if eligible.
+    pub(crate) fn send_acp_notice_for_pane_to(&self, client: &Client, pane: PaneId) {
+        if !Self::client_receives_acp_notices(client) {
+            return;
+        }
+        let Some(state) = self.acp.notice_for_pane(pane) else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_string(&state) else {
+            return;
+        };
+        client.send(ServerMessage::Event(Event::Ext {
+            name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+            payload,
+        }));
+    }
+
+    /// Replay all active ACP notices to a newly connected eligible client.
+    pub(crate) fn send_active_acp_notices_to(&self, client: &Client) {
+        if !Self::client_receives_acp_notices(client) {
+            return;
+        }
+        for state in self.acp.active_notices() {
+            if let Ok(payload) = serde_json::to_string(&state) {
+                client.send(ServerMessage::Event(Event::Ext {
+                    name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+                    payload,
+                }));
+            }
         }
     }
 
@@ -1402,6 +1444,7 @@ impl Daemon {
         if deferred || (will_subscribe && subscribed) {
             self.schedule_agent_stream_delta(&p);
         }
+        self.send_acp_notice_for_pane_to(client, pane);
         Ok(snap)
     }
 

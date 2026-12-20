@@ -16,6 +16,7 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "launcher_allow_full_access"
                     | "launcher_allow_remote_full_access"
                     | "launcher_models"
+                    | "acp"
             )
         })
 }
@@ -856,6 +857,7 @@ impl Daemon {
                     },
                 );
                 *client.name.lock() = name;
+                self.send_active_acp_notices_to(client);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -1887,8 +1889,8 @@ impl Daemon {
                 self.flush_host_book_best_effort();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
+                self.acp.close_all();
                 if kill_panes {
-                    self.acp.close_all();
                     self.hangup_all_panes();
                 }
                 // `handle` sets `shutdown` after queuing this reply.
