@@ -324,6 +324,15 @@ final class Extensions {
         let hadWidgets = widgets.clearHost(host)
         blockTypesByHost.removeValue(forKey: host)
         blocksByHost.removeValue(forKey: host)
+        if self === Extensions.shared {
+            for wc in SessionManager.shared.liveControllers {
+                for tab in wc.tabs {
+                    for ctrl in tab.content.blockControllers.values where ctrl.spec.effectiveHost == host {
+                        ctrl.setDisconnected(true)
+                    }
+                }
+            }
+        }
         if host == localHost {
             appActions = []
         }
@@ -540,24 +549,48 @@ final class Extensions {
                   let info = try? JSONDecoder().decode(PluginBlockInfo.self, from: data),
                   !info.id.isEmpty else { return }
             self.blocksByHost[host, default: [:]][info.id] = info
-            let spec = info.toSpec(host: host)
-            if let wc = SessionManager.shared.liveControllers.first(where: { $0.window?.isKeyWindow == true })
-                ?? SessionManager.shared.liveControllers.first
-            {
-                if let split {
-                    let target = wc.content.focusedSurface
-                    wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: target, direction: split))
-                    wc.content.focusSurface(.pluginBlock(spec.id))
-                } else if wc.usesSingleWindowTabs {
-                    let item = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil)
-                    wc.insertTab(item, at: wc.selectedTabIndex + 1, select: true)
-                    item.content.focusSurface(.pluginBlock(spec.id))
-                } else {
-                    wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: wc.content.focusedSurface, direction: .right))
-                    wc.content.focusSurface(.pluginBlock(spec.id))
-                }
+            self.mountPluginBlock(info, host: host, split: split, background: false)
+        }
+    }
+
+    private func mountPluginBlock(
+        _ info: PluginBlockInfo,
+        host: HostId,
+        split: SplitDirName?,
+        background: Bool
+    ) {
+        guard self === Extensions.shared else { return }
+        let alreadyMounted = SessionManager.shared.liveControllers.contains { wc in
+            wc.tabs.contains { $0.content.containsPluginBlock(info.id, host: host) }
+        }
+        if alreadyMounted {
+            notifyBlockUpdated(info, host: host)
+            return
+        }
+        let spec = info.toSpec(host: host)
+        guard let wc = SessionManager.shared.liveControllers.first(where: { $0.window?.isKeyWindow == true })
+            ?? SessionManager.shared.liveControllers.first
+        else { return }
+        if let split {
+            let target = wc.content.focusedSurface
+            wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: target, direction: split))
+            if !background {
+                wc.content.focusSurface(.pluginBlock(spec.id))
+            }
+        } else if wc.usesSingleWindowTabs {
+            let item = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil, focusedPluginBlock: spec.id)
+            wc.insertTab(item, at: wc.selectedTabIndex + 1, select: !background)
+            if !background {
+                item.content.focusSurface(.pluginBlock(spec.id))
+            }
+        } else {
+            wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: wc.content.focusedSurface, direction: .right))
+            if !background {
+                wc.content.focusSurface(.pluginBlock(spec.id))
             }
         }
+        SessionManager.shared.focusChanged()
+        SessionManager.shared.scheduleLayoutSave()
     }
 
     func closeBlock(host: HostId = localHost, id: String) {
@@ -590,7 +623,8 @@ final class Extensions {
         guard self === Extensions.shared else { return }
         for wc in SessionManager.shared.liveControllers {
             for tab in wc.tabs {
-                if let ctrl = tab.content.blockControllers[info.id] {
+                if let ctrl = tab.content.blockControllers[info.id],
+                   ctrl.spec.effectiveHost == host {
                     ctrl.update(block: info)
                 }
             }
@@ -599,13 +633,7 @@ final class Extensions {
 
     private func notifyBlockClosed(id: String, host: HostId) {
         guard self === Extensions.shared else { return }
-        for wc in SessionManager.shared.liveControllers {
-            for tab in wc.tabs {
-                if tab.content.blockControllers[id] != nil {
-                    _ = tab.content.removeSurface(.pluginBlock(id), teardownBrowser: false)
-                }
-            }
-        }
+        SessionManager.shared.removePluginBlockFromUI(id: id, host: host)
     }
 
     /// Invokes a declarative plugin inspector button (`ui.panel.action`) on `host`.
@@ -886,7 +914,13 @@ final class Extensions {
                   let info = try? JSONDecoder().decode(PluginBlockInfo.self, from: data),
                   !info.id.isEmpty else { break }
             blocksByHost[host, default: [:]][info.id] = info
-            notifyBlockUpdated(info, host: host)
+            if payload["open"] as? Bool == true {
+                let splitDir = jsonString(payload["split"]).flatMap(SplitDirName.init(rawValue:))
+                let background = payload["background"] as? Bool ?? false
+                mountPluginBlock(info, host: host, split: splitDir, background: background)
+            } else {
+                notifyBlockUpdated(info, host: host)
+            }
         case "block_closed":
             if let id = jsonString(payload["id"]) {
                 blocksByHost[host]?.removeValue(forKey: id)

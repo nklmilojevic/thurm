@@ -1969,6 +1969,164 @@ dialog.chat-lightbox::backdrop {
 .widget-btn:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .widget-btn-icon { flex: none; font-size: 11px; }
 
+.widget-block-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+}
+.widget-block-dock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--overlay);
+  background: var(--surface);
+}
+.widget-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--overlay);
+  border-radius: 8px;
+}
+.widget-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.widget-table th,
+.widget-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--overlay);
+  text-align: left;
+}
+.widget-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--overlay) 55%, transparent);
+}
+.widget-table tr:last-child td { border-bottom: 0; }
+.widget-table tr.selected td {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.widget-table tr.selectable { cursor: pointer; }
+.widget-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--overlay) 55%, transparent);
+  overflow-x: auto;
+}
+.widget-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.widget-tab.active {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.widget-code {
+  border: 1px solid var(--overlay);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.widget-code-lang {
+  padding: 4px 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted);
+  border-bottom: 1px solid var(--overlay);
+  background: color-mix(in srgb, var(--overlay) 55%, transparent);
+}
+.widget-code pre {
+  margin: 0;
+  padding: 10px;
+  overflow-x: auto;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.widget-code-line { display: inline-flex; gap: 10px; }
+.widget-code-lineno {
+  min-width: 24px;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+}
+.widget-diff {
+  border: 1px solid var(--overlay);
+  border-radius: 8px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+.widget-diff-path {
+  padding: 5px 10px;
+  font-weight: 600;
+  color: var(--text);
+  border-bottom: 1px solid var(--overlay);
+  background: color-mix(in srgb, var(--overlay) 55%, transparent);
+}
+.widget-diff-line {
+  padding: 1px 10px;
+  white-space: pre;
+}
+.widget-diff-line.hunk {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.widget-diff-line.add {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.widget-diff-line.del {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+.widget-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+.widget-stat-card {
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--overlay);
+  background: color-mix(in srgb, var(--overlay) 45%, transparent);
+}
+.widget-stat-label { font-size: 11px; color: var(--muted); }
+.widget-stat-value-row { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; }
+.widget-stat-value { font-size: 16px; font-weight: 600; }
+.widget-stat-delta { font-size: 11px; font-weight: 600; }
+.widget-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.widget-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--overlay);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
 @media (max-width: 700px) {
   #app { flex-direction: column; }
   #sidebar { width: 100%; max-height: 35%; border-right: 0; border-bottom: 1px solid var(--overlay); }

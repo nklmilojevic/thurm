@@ -94,7 +94,7 @@ pub fn frames(root: &LayoutNode) -> Vec<(PaneId, NormRect)> {
     fn walk(node: &LayoutNode, rect: NormRect, out: &mut Vec<(PaneId, NormRect)>) {
         match node {
             LayoutNode::Pane { id, host: None } => out.push((*id, rect)),
-            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => {}
             LayoutNode::Split {
                 dir,
                 ratio,
@@ -284,7 +284,7 @@ mod tests {
                         node.clone()
                     }
                 }
-                LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => node.clone(),
+                LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => node.clone(),
                 LayoutNode::Split {
                     dir,
                     ratio,

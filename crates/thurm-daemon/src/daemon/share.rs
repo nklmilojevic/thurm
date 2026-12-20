@@ -604,7 +604,7 @@ fn strip_non_local_panes(node: LayoutNode, allowed: &HashSet<PaneId>) -> Option<
         LayoutNode::Pane { id, host: None } => {
             allowed.contains(&id).then_some(LayoutNode::local(id))
         }
-        LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => None,
+        LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => None,
         LayoutNode::Split {
             dir,
             ratio,
@@ -1453,6 +1453,9 @@ impl Daemon {
                             floating_browsers: Vec::new(),
                             focused_browser: None,
                             zoomed_browser: None,
+                            floating_plugin_blocks: Vec::new(),
+                            focused_plugin_block: None,
+                            zoomed_plugin_block: None,
                         }],
                         selected_tab: 0,
                         fullscreen: false,

@@ -85,9 +85,16 @@ enum RemoteLayoutTransform {
             next.host = targetHost == localHost ? nil : targetHost
             return next
         }
+        var floatingPluginBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).compactMap { card in
+            guard card.effectiveHost == expectedHost else { return nil }
+            var next = card
+            next.host = targetHost == localHost ? nil : targetHost
+            return next
+        }
         guard let root = rewriteNode(tab.root, onlyHost: expectedHost, to: targetHost)
             ?? floating.popLast().map({ .pane($0.pane) })
             ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
         else { return nil }
 
         let tiledIDs = root.panes.map(\.id)
@@ -100,6 +107,10 @@ enum RemoteLayoutTransform {
         let allBrowserIDs = tiledBrowserIDs.union(floatingBrowsers.map(\.id))
         let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
         let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
+        let tiledBlockIDs = Set(root.pluginBlockIDs)
+        let allBlockIDs = tiledBlockIDs.union(floatingPluginBlocks.map(\.id))
+        let focusedPluginBlock = tab.focusedPluginBlock.flatMap { allBlockIDs.contains($0) ? $0 : nil }
+        let zoomedPluginBlock = tab.zoomedPluginBlock.flatMap { tiledBlockIDs.contains($0) ? $0 : nil }
         let wall: [WallOrigin]? = tab.wall.map { origins in
             origins.compactMap { origin in
                 rewriteTab(origin.tab, onlyHost: expectedHost, to: targetHost, stripHandoff: stripHandoff).map {
@@ -107,7 +118,7 @@ enum RemoteLayoutTransform {
                 }
             }
         }
-        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty
+        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty
         return TabLayout(
             title: tab.title,
             root: root,
@@ -117,9 +128,12 @@ enum RemoteLayoutTransform {
             wall: wall?.isEmpty == true ? nil : wall,
             floating: floating.isEmpty ? nil : floating,
             floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
+            floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
             floatingHidden: noFloating ? nil : tab.floatingHidden,
             focusedBrowser: focusedBrowser,
             zoomedBrowser: zoomedBrowser,
+            focusedPluginBlock: focusedPluginBlock,
+            zoomedPluginBlock: zoomedPluginBlock,
             pinned: tab.pinned,
             muted: tab.muted,
             unread: tab.unread

@@ -942,6 +942,8 @@ pub fn method_blocks(method: &str) -> bool {
             | method::BROWSER_CLICK
             | method::BROWSER_WAIT
             | method::UI_PANEL_ACTION
+            | method::BLOCKS_CLOSE
+            | method::BLOCKS_STATE_SAVE
     )
 }
 
@@ -1955,6 +1957,7 @@ fn validate_widget_node<'a>(
             if let Some(selected_row) = selected_row {
                 validate_widget_id(selected_row)?;
             }
+            let mut row_ids = std::collections::HashSet::with_capacity(rows.len());
             for row in rows {
                 state.node_count += 1;
                 if state.node_count > state.max_nodes {
@@ -1965,6 +1968,9 @@ fn validate_widget_node<'a>(
                 }
                 if let Some(ref id) = row.id {
                     validate_widget_id(id)?;
+                    if !row_ids.insert(id.as_str()) {
+                        return Err(format!("duplicate table row id {id:?}"));
+                    }
                 }
                 if row.cells.len() > columns.len() {
                     return Err("table.row.cells exceeds table.columns length".into());
@@ -2186,12 +2192,11 @@ pub fn validate_block_render_params(params: &BlockRenderParams) -> Result<(), St
     for node in &params.nodes {
         validate_widget_node(node, 1, &mut state)?;
     }
-    let mut dock_state = WidgetValidationState {
-        max_nodes: BLOCK_MAX_DOCK_NODES,
-        ..Default::default()
-    };
+    // Separate node count cap for dock while sharing control ID uniqueness sets across nodes + dock.
+    state.node_count = 0;
+    state.max_nodes = BLOCK_MAX_DOCK_NODES;
     for node in &params.dock {
-        validate_widget_node(node, 1, &mut dock_state)?;
+        validate_widget_node(node, 1, &mut state)?;
     }
     Ok(())
 }

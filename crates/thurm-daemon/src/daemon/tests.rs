@@ -9037,6 +9037,9 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
         floating_browsers: Vec::new(),
         focused_browser: None,
         zoomed_browser: None,
+        floating_plugin_blocks: Vec::new(),
+        focused_plugin_block: None,
+        zoomed_plugin_block: None,
     })
     .unwrap();
     let Response::LayoutResult(res) = daemon
@@ -9245,6 +9248,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_browsers: Vec::new(),
                 focused_browser: None,
                 zoomed_browser: None,
+                floating_plugin_blocks: Vec::new(),
+                focused_plugin_block: None,
+                zoomed_plugin_block: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -9307,6 +9313,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_browsers: Vec::new(),
                 focused_browser: None,
                 zoomed_browser: None,
+                floating_plugin_blocks: Vec::new(),
+                focused_plugin_block: None,
+                zoomed_plugin_block: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -9368,6 +9377,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_browsers: Vec::new(),
                 focused_browser: None,
                 zoomed_browser: None,
+                floating_plugin_blocks: Vec::new(),
+                focused_plugin_block: None,
+                zoomed_plugin_block: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -19739,6 +19751,72 @@ mod ai_and_replay_tests {
                 );
             })
             .unwrap();
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_layout_roundtrips_plugin_block_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-plugin-block-layout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (caller, _rx) = make_desktop_app_client(&daemon);
+        let layout_json = serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "title": "Board",
+                    "root": {
+                        "type": "plugin_block",
+                        "id": "blk-1",
+                        "plugin": "plugin:demo",
+                        "kind": "board",
+                        "title": "Board",
+                        "icon": "chart.bar"
+                    },
+                    "focused": 0,
+                    "focused_plugin_block": "blk-1",
+                    "zoomed_plugin_block": "blk-1",
+                    "floating_plugin_blocks": [{
+                        "id": "blk-float",
+                        "plugin": "plugin:demo",
+                        "kind": "notes",
+                        "title": "Notes",
+                        "frame": [0.1, 0.1, 0.4, 0.4]
+                    }]
+                }]
+            }]
+        })
+        .to_string();
+
+        daemon
+            .dispatch(&caller, Request::SetLayout { json: layout_json })
+            .unwrap();
+        let Response::Layout(Some(loaded)) =
+            daemon.dispatch(&caller, Request::GetLayout).unwrap()
+        else {
+            panic!("expected Response::Layout(Some(_))");
+        };
+        let parsed: Layout = serde_json::from_str(&loaded).unwrap();
+        assert_eq!(parsed.windows.len(), 1);
+        let tab = &parsed.windows[0].tabs[0];
+        assert!(matches!(
+            &tab.root,
+            thurm_proto::LayoutNode::PluginBlock { id, plugin, kind, .. }
+                if id == "blk-1" && plugin == "plugin:demo" && kind == "board"
+        ));
+        assert_eq!(tab.focused_plugin_block.as_deref(), Some("blk-1"));
+        assert_eq!(tab.zoomed_plugin_block.as_deref(), Some("blk-1"));
+        assert_eq!(tab.floating_plugin_blocks.len(), 1);
+        assert_eq!(tab.floating_plugin_blocks[0].id, "blk-float");
 
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);

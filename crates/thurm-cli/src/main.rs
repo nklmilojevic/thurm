@@ -3626,6 +3626,9 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         };
         let layout = thurm_proto::Layout {
             windows: vec![thurm_proto::WindowLayout {

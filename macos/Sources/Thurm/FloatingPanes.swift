@@ -102,6 +102,16 @@ struct FloatingCard: Equatable, Sendable {
                   chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
     }
 
+    init(_ saved: FloatingPluginBlock) {
+        let f = saved.frame.count == 4 ? saved.frame.map { CGFloat($0) } : {
+            let d = FloatingGeometry.defaultFraction(index: 0)
+            return [d.minX, d.minY, d.width, d.height]
+        }()
+        self.init(pluginBlock: saved.spec, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), zoomed: saved.zoomed,
+                  minimized: saved.minimized,
+                  chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
+    }
+
     var saved: FloatingPane? { savedPane }
 
     var savedPane: FloatingPane? {
@@ -117,6 +127,23 @@ struct FloatingCard: Equatable, Sendable {
             id: spec.id,
             url: spec.url,
             title: spec.title,
+            host: spec.host,
+            pane: spec.pane,
+            frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+            zoomed: zoomed,
+            minimized: minimized,
+            chip: chip.map { [Double($0.x), Double($0.y)] }
+        )
+    }
+
+    var savedPluginBlock: FloatingPluginBlock? {
+        guard case .pluginBlock(let spec) = target else { return nil }
+        return FloatingPluginBlock(
+            id: spec.id,
+            plugin: spec.plugin,
+            kind: spec.kind,
+            title: spec.title,
+            icon: spec.icon,
             host: spec.host,
             pane: spec.pane,
             frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),

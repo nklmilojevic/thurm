@@ -1959,6 +1959,9 @@ mod tests {
                             floating_browsers: Vec::new(),
                             focused_browser: None,
                             zoomed_browser: None,
+                            floating_plugin_blocks: Vec::new(),
+                            focused_plugin_block: None,
+                            zoomed_plugin_block: None,
                         }],
                         workspace: 1,
                         ..Default::default()
@@ -1987,6 +1990,9 @@ mod tests {
                                 floating_browsers: Vec::new(),
                                 focused_browser: None,
                                 zoomed_browser: None,
+                                floating_plugin_blocks: Vec::new(),
+                                focused_plugin_block: None,
+                                zoomed_plugin_block: None,
                             }],
                             ..Default::default()
                         },

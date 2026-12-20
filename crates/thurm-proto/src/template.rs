@@ -99,13 +99,17 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
         depth: usize,
         ids: &mut Vec<crate::PaneId>,
         browser_ids: &mut Vec<&'a str>,
+        block_ids: &mut Vec<&'a str>,
     ) -> Result<(), String> {
         if depth > 16 {
             return Err("layout exceeds 16 split levels".into());
         }
         match node {
             crate::LayoutNode::Pane { id, host } => {
-                if host.is_some() || ids.contains(id) || ids.len() + browser_ids.len() >= 64 {
+                if host.is_some()
+                    || ids.contains(id)
+                    || ids.len() + browser_ids.len() + block_ids.len() >= 64
+                {
                     return Err("layout must contain up to 64 unique surfaces".into());
                 }
                 ids.push(*id);
@@ -113,10 +117,36 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
             crate::LayoutNode::Browser { id, url, .. } => {
                 crate::validate_browser_id(id)?;
                 crate::validate_browser_url(url)?;
-                if browser_ids.contains(&id.as_str()) || ids.len() + browser_ids.len() >= 64 {
+                if browser_ids.contains(&id.as_str())
+                    || ids.len() + browser_ids.len() + block_ids.len() >= 64
+                {
                     return Err("layout must contain up to 64 unique surfaces".into());
                 }
                 browser_ids.push(id.as_str());
+            }
+            crate::LayoutNode::PluginBlock {
+                id,
+                plugin,
+                kind,
+                title,
+                icon,
+                host,
+                ..
+            } => {
+                crate::layout::validate_plugin_block_fields(
+                    id,
+                    plugin,
+                    kind,
+                    title,
+                    icon.as_deref(),
+                    host.as_deref(),
+                )?;
+                if block_ids.contains(&id.as_str())
+                    || ids.len() + browser_ids.len() + block_ids.len() >= 64
+                {
+                    return Err("layout must contain up to 64 unique surfaces".into());
+                }
+                block_ids.push(id.as_str());
             }
             crate::LayoutNode::Split {
                 ratio,
@@ -127,19 +157,24 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
                 if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
                     return Err("split ratio must be between 0.05 and 0.95".into());
                 }
-                walk(first, depth + 1, ids, browser_ids)?;
-                walk(second, depth + 1, ids, browser_ids)?;
+                walk(first, depth + 1, ids, browser_ids, block_ids)?;
+                walk(second, depth + 1, ids, browser_ids, block_ids)?;
             }
         }
         Ok(())
     }
     let mut ids = Vec::new();
     let mut browser_ids: Vec<&str> = Vec::new();
-    walk(&tab.root, 0, &mut ids, &mut browser_ids)?;
+    let mut block_ids: Vec<&str> = Vec::new();
+    walk(&tab.root, 0, &mut ids, &mut browser_ids, &mut block_ids)?;
     let tiled = ids.len();
     let tiled_browsers = browser_ids.len();
+    let tiled_blocks = block_ids.len();
     for f in &tab.floating {
-        if f.host.is_some() || ids.contains(&f.id) || ids.len() + browser_ids.len() >= 64 {
+        if f.host.is_some()
+            || ids.contains(&f.id)
+            || ids.len() + browser_ids.len() + block_ids.len() >= 64
+        {
             return Err("layout must contain up to 64 unique surfaces".into());
         }
         let [_, _, w, h] = f.frame;
@@ -151,7 +186,9 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
     for b in &tab.floating_browsers {
         crate::validate_browser_id(&b.id)?;
         crate::validate_browser_url(&b.url)?;
-        if browser_ids.contains(&b.id.as_str()) || ids.len() + browser_ids.len() >= 64 {
+        if browser_ids.contains(&b.id.as_str())
+            || ids.len() + browser_ids.len() + block_ids.len() >= 64
+        {
             return Err("layout must contain up to 64 unique surfaces".into());
         }
         let [_, _, w, h] = b.frame;
@@ -164,15 +201,46 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
         }
         browser_ids.push(b.id.as_str());
     }
-    if let Some(bid) = tab.focused_browser.as_deref() {
+    for b in &tab.floating_plugin_blocks {
+        crate::layout::validate_plugin_block_fields(
+            &b.id,
+            &b.plugin,
+            &b.kind,
+            &b.title,
+            b.icon.as_deref(),
+            b.host.as_deref(),
+        )?;
+        if block_ids.contains(&b.id.as_str())
+            || ids.len() + browser_ids.len() + block_ids.len() >= 64
+        {
+            return Err("layout must contain up to 64 unique surfaces".into());
+        }
+        let [_, _, w, h] = b.frame;
+        if !b.frame.iter().all(|v| v.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+            || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+        {
+            return Err("floating plugin blocks need a finite, non-empty frame".into());
+        }
+        block_ids.push(b.id.as_str());
+    }
+    if let Some(pid) = tab.focused_plugin_block.as_deref() {
+        if !block_ids.contains(&pid) {
+            return Err("focused plugin block must belong to the layout".into());
+        }
+    } else if let Some(bid) = tab.focused_browser.as_deref() {
         if !browser_ids.contains(&bid) {
             return Err("focused browser must belong to the layout".into());
         }
     } else if !ids.contains(&tab.focused) {
         return Err("focused and zoomed panes must belong to the layout".into());
     }
-    if tab.zoomed.is_some() && tab.zoomed_browser.is_some() {
-        return Err("cannot zoom both a pane and a browser surface".into());
+    let zoom_count = usize::from(tab.zoomed.is_some())
+        + usize::from(tab.zoomed_browser.is_some())
+        + usize::from(tab.zoomed_plugin_block.is_some());
+    if zoom_count > 1 {
+        return Err("cannot zoom more than one surface".into());
     }
     if tab.zoomed.is_some_and(|id| !ids[..tiled].contains(&id)) {
         return Err("focused and zoomed panes must belong to the layout".into());
@@ -183,6 +251,13 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
         .is_some_and(|id| !browser_ids[..tiled_browsers].contains(&id))
     {
         return Err("zoomed browser must belong to the tiled layout".into());
+    }
+    if tab
+        .zoomed_plugin_block
+        .as_deref()
+        .is_some_and(|id| !block_ids[..tiled_blocks].contains(&id))
+    {
+        return Err("zoomed plugin block must belong to the tiled layout".into());
     }
     Ok(ids)
 }
@@ -235,6 +310,9 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
         tab.focused = 8;
@@ -275,6 +353,9 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7, 8]);
         // Only a pane of the splits can be zoomed.
@@ -330,6 +411,9 @@ mod tests {
             }],
             focused_browser: Some("fb1".into()),
             zoomed_browser: Some("b1".into()),
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
 

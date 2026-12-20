@@ -938,7 +938,7 @@ private struct WidgetLeafNodeView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(capped) { entry in
                         let item = entry.element
-                        HStack(alignment: .center, spacing: 7) {
+                        let rowContent = HStack(alignment: .center, spacing: 7) {
                             if let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(item.icon) {
                                 Image(systemName: symbol)
                                     .font(.system(size: 11, weight: .medium))
@@ -974,6 +974,17 @@ private struct WidgetLeafNodeView: View {
                                             .strokeBorder(Color(nsColor: item.tone.pillStrokeNSColor(in: chrome)), lineWidth: 0.5)
                                     }
                             }
+                        }
+                        if let itemId = item.id, !itemId.isEmpty {
+                            Button {
+                                interaction.onListSelect(itemId)
+                            } label: {
+                                rowContent
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            rowContent
                         }
                     }
                 }
@@ -1349,16 +1360,38 @@ private struct PluginTableWidgetView: View {
         }
     }
 
+    private func columnWeight(_ col: PluginTableColumn) -> Double {
+        if let w = col.widthWeight, w.isFinite, w > 0 {
+            return w
+        }
+        return 1.0
+    }
+
+    private func weightedColumnWidth(col: PluginTableColumn, totalWidth: CGFloat, spacing: CGFloat, count: Int) -> CGFloat {
+        let visible = columns.prefix(PluginWidgetBounds.maxTableColumns)
+        let totalWeight = visible.reduce(0.0) { $0 + columnWeight($1) }
+        let usable = max(0, totalWidth - spacing * CGFloat(max(0, count - 1)))
+        guard totalWeight > 0 else { return usable / CGFloat(max(1, count)) }
+        return usable * CGFloat(columnWeight(col) / totalWeight)
+    }
+
+    @State private var measuredWidth: CGFloat = 0
+
     var body: some View {
+        let visibleCols = Array(columns.prefix(PluginWidgetBounds.maxTableColumns))
         VStack(alignment: .leading, spacing: 0) {
-            if !columns.isEmpty {
+            if !visibleCols.isEmpty {
                 HStack(spacing: 8) {
-                    ForEach(Array(columns.prefix(PluginWidgetBounds.maxTableColumns).enumerated()), id: \.offset) { _, col in
+                    ForEach(Array(visibleCols.enumerated()), id: \.offset) { _, col in
+                        let w = measuredWidth > 0
+                            ? weightedColumnWidth(col: col, totalWidth: max(0, measuredWidth - 20), spacing: 8, count: visibleCols.count)
+                            : nil
                         Text(PluginWidgetSanitizer.sanitizeText(col.label, maxBytes: PluginWidgetBounds.maxTitleBytes))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                             .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: alignment(for: col.align))
+                            .frame(width: w, alignment: alignment(for: col.align))
+                            .frame(maxWidth: w == nil ? .infinity : nil, alignment: alignment(for: col.align))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -1376,13 +1409,17 @@ private struct PluginTableWidgetView: View {
                 ForEach(Array(rows.prefix(PluginWidgetBounds.maxTableRows).enumerated()), id: \.offset) { idx, row in
                     let isSelected = row.id != nil && row.id == selectedRow
                     HStack(spacing: 8) {
-                        ForEach(Array(columns.prefix(PluginWidgetBounds.maxTableColumns).enumerated()), id: \.offset) { cIdx, col in
+                        ForEach(Array(visibleCols.enumerated()), id: \.offset) { cIdx, col in
                             let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
+                            let w = measuredWidth > 0
+                                ? weightedColumnWidth(col: col, totalWidth: max(0, measuredWidth - 20), spacing: 8, count: visibleCols.count)
+                                : nil
                             Text(PluginWidgetSanitizer.sanitizeText(cellText, maxBytes: PluginWidgetBounds.maxShortTextBytes))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(row.tone.textColor(in: chrome, defaultPrimary: true))
                                 .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: alignment(for: col.align))
+                                .frame(width: w, alignment: alignment(for: col.align))
+                                .frame(maxWidth: w == nil ? .infinity : nil, alignment: alignment(for: col.align))
                         }
                     }
                     .padding(.horizontal, 10)
@@ -1397,6 +1434,13 @@ private struct PluginTableWidgetView: View {
                 }
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { measuredWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, newWidth in measuredWidth = newWidth }
+            }
+        )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1622,6 +1666,7 @@ private struct PluginStatsWidgetView: View {
 @MainActor
 private struct PluginInputWidgetView: View {
     let controlId: String
+    let initialValue: String
     let placeholder: String?
     let submitLabel: String?
     let chrome: ChromePalette
@@ -1638,6 +1683,7 @@ private struct PluginInputWidgetView: View {
         onSubmit: @escaping (String, String) -> Void
     ) {
         self.controlId = controlId
+        self.initialValue = initialValue
         self.placeholder = placeholder
         self.submitLabel = submitLabel
         self.chrome = chrome
@@ -1660,6 +1706,9 @@ private struct PluginInputWidgetView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.75)
+            }
+            .onChange(of: initialValue) { _, newValue in
+                draft = newValue
             }
             .onSubmit {
                 let clean = PluginWidgetSanitizer.sanitizeText(draft, maxBytes: PluginWidgetBounds.maxInputBytes)

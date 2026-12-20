@@ -2,29 +2,35 @@
 //! and reload/restart restoration.
 //!
 //! Locking discipline:
+//! - Lock order when persisting: `Ext::blocks_save_lock` -> `Ext::blocks`.
 //! - Never perform disk I/O while holding `Ext::blocks`.
 //! - Never acquire `Daemon::clients` or `Daemon::panes` while holding `Ext::blocks`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thurm_proto::PaneId;
 use thurm_proto::ext::{
-    BLOCK_MAX_OPEN_PER_PLUGIN, BLOCK_MAX_OPEN_TOTAL, BLOCK_MAX_SAVED_STATE_BYTES,
-    BLOCK_MAX_TYPES_PER_PLUGIN, BlockClosedNotice, BlockEventParams, BlockInfo, BlockInvokeClose,
-    BlockInvokeEvent, BlockInvokeInit, BlockInvokeKey, BlockKeyParams, BlockOpenParams,
-    BlockRenderParams, BlockStateSaveParams, BlockTypeDef, BlockTypeInfo, BlockTypesChangedNotice,
-    validate_block_event_params, validate_block_key_params, validate_block_open_params,
-    validate_block_render_params, validate_block_state_save_params, validate_block_type_def,
-    validate_widget_id,
+    BLOCK_MAX_ARGS_BYTES, BLOCK_MAX_OPEN_PER_PLUGIN, BLOCK_MAX_OPEN_TOTAL,
+    BLOCK_MAX_SAVED_STATE_BYTES, BLOCK_MAX_TYPES_PER_PLUGIN, BlockClosedNotice, BlockEventParams,
+    BlockInfo, BlockInvokeClose, BlockInvokeEvent, BlockInvokeInit, BlockInvokeKey, BlockKeyParams,
+    BlockOpenParams, BlockRenderParams, BlockStateSaveParams, BlockTypeDef, BlockTypeInfo,
+    BlockTypesChangedNotice, WIDGET_MAX_TITLE_BYTES, validate_block_event_params,
+    validate_block_key_params, validate_block_open_params, validate_block_render_params,
+    validate_block_state_save_params, validate_block_type_def, validate_widget_icon,
+    validate_widget_id, validate_widget_text,
 };
+
+use super::widgets::{TokenBucket, json_exceeds_bytes};
 
 const BLOCKS_FILE: &str = "blocks.json";
 const MAX_BLOCKS_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -69,6 +75,10 @@ pub(super) struct OpenedBlock {
     pub(super) info: BlockInfo,
     pub(super) owner_client_id: u64,
     pub(super) init: BlockInvokeInit,
+    /// `false` when `blocks.open` matched an already-live block (must not re-send `init`).
+    pub(super) newly_opened: bool,
+    pub(super) split: Option<String>,
+    pub(super) background: bool,
 }
 
 pub(super) struct ClosedBlock {
@@ -90,49 +100,52 @@ pub(super) struct DispatchedBlockKey {
 pub(super) struct ClientGoneBlocks {
     pub(super) types_changed: Option<BlockTypesChangedNotice>,
     pub(super) closed: Vec<BlockClosedNotice>,
-    pub(super) persist_snapshot: Option<Vec<u8>>,
+    pub(super) persist_needed: bool,
 }
 
 #[derive(Default)]
 pub(super) struct BlockRegistry {
     types: HashMap<(u64, String), BlockTypeRecord>,
     blocks: BTreeMap<String, BlockRecord>,
-    persisted: BTreeMap<String, PersistedBlock>,
+    /// Keyed by `(plugin, id)` so one plugin can never overwrite another plugin's persisted state.
+    persisted: BTreeMap<(String, String), PersistedBlock>,
+    rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
 }
 
 impl BlockRegistry {
     pub(super) fn load_from_dir(state_dir: &Path) -> Self {
-        let path = state_dir.join(BLOCKS_FILE);
         let mut reg = Self::default();
-        if let Some(raw) = read_regular_nofollow(&path, MAX_BLOCKS_FILE_BYTES) {
+        if let Some(raw) = read_blocks_file_safe(state_dir, MAX_BLOCKS_FILE_BYTES) {
             match serde_json::from_slice::<PersistedBlocksFile>(&raw) {
                 Ok(file) => {
                     for entry in file.blocks {
                         if reg.persisted.len() >= BLOCK_MAX_OPEN_TOTAL {
                             break;
                         }
-                        if validate_widget_id(&entry.id).is_err()
-                            || validate_widget_id(&entry.kind).is_err()
-                            || entry.plugin.is_empty()
-                        {
+                        if !valid_persisted_entry(&entry) {
                             continue;
                         }
-                        if super::widgets::json_exceeds_bytes(
-                            &entry.saved,
-                            BLOCK_MAX_SAVED_STATE_BYTES,
-                        ) {
-                            continue;
-                        }
-                        reg.persisted.insert(entry.id.clone(), entry);
+                        reg.persisted
+                            .insert((entry.plugin.clone(), entry.id.clone()), entry);
                     }
                 }
                 Err(e) => {
-                    log::warn!("ignoring unreadable {}: {e}", path.display());
+                    log::warn!("ignoring unreadable {}/{BLOCKS_FILE}: {e}", state_dir.display());
                 }
             }
         }
         reg
+    }
+
+    fn take_rate_token(&mut self, client_id: u64, now: Instant) -> Result<(), String> {
+        let bucket = self
+            .rate_limits
+            .entry(client_id)
+            .or_insert_with(|| TokenBucket::new(now));
+        bucket
+            .take(now)
+            .map_err(|_| "block update rate limit exceeded".into())
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -140,34 +153,34 @@ impl BlockRegistry {
         self.seq
     }
 
-    fn encode_persisted(&self) -> Result<Vec<u8>, String> {
-        let mut entries: Vec<PersistedBlock> = self.persisted.values().cloned().collect();
+    pub(super) fn encode_persisted(&self) -> Result<Vec<u8>, String> {
+        let mut map: BTreeMap<(String, String), PersistedBlock> = self.persisted.clone();
         for rec in self.blocks.values() {
-            if entries.len() >= BLOCK_MAX_OPEN_TOTAL
-                && !self.persisted.contains_key(&rec.info.id)
-            {
-                break;
-            }
-            if let Some(existing) = entries.iter_mut().find(|e| e.id == rec.info.id) {
+            let key = (rec.info.plugin.clone(), rec.info.id.clone());
+            if let Some(existing) = map.get_mut(&key) {
                 existing.title = rec.info.title.clone();
                 existing.icon = rec.info.icon.clone();
                 existing.pane = rec.info.pane;
                 existing.args = rec.args.clone();
                 existing.saved = rec.saved.clone();
-            } else {
-                entries.push(PersistedBlock {
-                    id: rec.info.id.clone(),
-                    plugin: rec.info.plugin.clone(),
-                    kind: rec.info.kind.clone(),
-                    title: rec.info.title.clone(),
-                    icon: rec.info.icon.clone(),
-                    pane: rec.info.pane,
-                    args: rec.args.clone(),
-                    saved: rec.saved.clone(),
-                });
+            } else if map.len() < BLOCK_MAX_OPEN_TOTAL {
+                map.insert(
+                    key,
+                    PersistedBlock {
+                        id: rec.info.id.clone(),
+                        plugin: rec.info.plugin.clone(),
+                        kind: rec.info.kind.clone(),
+                        title: rec.info.title.clone(),
+                        icon: rec.info.icon.clone(),
+                        pane: rec.info.pane,
+                        args: rec.args.clone(),
+                        saved: rec.saved.clone(),
+                    },
+                );
             }
         }
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut entries: Vec<PersistedBlock> = map.into_values().collect();
+        entries.sort_by(|a, b| a.plugin.cmp(&b.plugin).then_with(|| a.id.cmp(&b.id)));
         entries.truncate(BLOCK_MAX_OPEN_TOTAL);
         serde_json::to_vec(&PersistedBlocksFile { blocks: entries }).map_err(|e| e.to_string())
     }
@@ -177,8 +190,10 @@ impl BlockRegistry {
         client_id: u64,
         plugin: String,
         def: BlockTypeDef,
+        now: Instant,
     ) -> Result<(BlockTypesChangedNotice, Vec<OpenedBlock>), String> {
         validate_block_type_def(&def)?;
+        self.take_rate_token(client_id, now)?;
         let key = (client_id, def.id.clone());
         if !self.types.contains_key(&key) {
             let count = self.types.keys().filter(|(cid, _)| *cid == client_id).count();
@@ -261,6 +276,9 @@ impl BlockRegistry {
                 info: binfo,
                 owner_client_id: client_id,
                 init,
+                newly_opened: true,
+                split: None,
+                background: false,
             });
         }
 
@@ -272,8 +290,10 @@ impl BlockRegistry {
         client_id: u64,
         plugin: String,
         id: &str,
-    ) -> Result<Option<(BlockTypesChangedNotice, Vec<BlockClosedNotice>)>, String> {
+        now: Instant,
+    ) -> Result<Option<(BlockTypesChangedNotice, Vec<ClosedBlock>)>, String> {
         validate_widget_id(id)?;
+        self.take_rate_token(client_id, now)?;
         if self.types.remove(&(client_id, id.to_owned())).is_none() {
             return Ok(None);
         }
@@ -287,11 +307,18 @@ impl BlockRegistry {
         for bid in to_close {
             if let Some(rec) = self.blocks.remove(&bid) {
                 let seq = self.next_seq();
-                closed.push(BlockClosedNotice {
-                    id: rec.info.id,
-                    plugin: rec.info.plugin,
-                    kind: rec.info.kind,
-                    seq,
+                closed.push(ClosedBlock {
+                    owner_client_id: rec.owner_client_id,
+                    notice: BlockClosedNotice {
+                        id: rec.info.id.clone(),
+                        plugin: rec.info.plugin,
+                        kind: rec.info.kind.clone(),
+                        seq,
+                    },
+                    invoke: BlockInvokeClose {
+                        id: rec.info.id,
+                        kind: rec.info.kind,
+                    },
                 });
             }
         }
@@ -317,20 +344,41 @@ impl BlockRegistry {
 
     pub(super) fn open_block(
         &mut self,
+        caller_client_id: u64,
         params: BlockOpenParams,
+        now: Instant,
     ) -> Result<OpenedBlock, String> {
         validate_block_open_params(&params)?;
-        let type_rec = self
+        self.take_rate_token(caller_client_id, now)?;
+
+        let mut matches: Vec<&BlockTypeRecord> = self
             .types
             .values()
-            .find(|r| {
+            .filter(|r| {
                 r.info.id == params.kind
                     && match params.plugin.as_deref() {
                         Some(p) => r.info.plugin == p,
                         None => true,
                     }
             })
-            .ok_or_else(|| format!("unknown block type {:?}", params.kind))?;
+            .collect();
+        matches.sort_by(|a, b| {
+            a.info
+                .plugin
+                .cmp(&b.info.plugin)
+                .then_with(|| a.info.id.cmp(&b.info.id))
+        });
+        let type_rec = match matches.as_slice() {
+            [] => return Err(format!("unknown block type {:?}", params.kind)),
+            [only] => *only,
+            _ => {
+                return Err(format!(
+                    "ambiguous block type {:?}; specify plugin explicitly",
+                    params.kind
+                ));
+            }
+        };
+
         let owner_client_id = type_rec.owner_client_id;
         let plugin = type_rec.info.plugin.clone();
         let default_title = type_rec.info.title.clone();
@@ -340,7 +388,8 @@ impl BlockRegistry {
             Some(explicit) => explicit,
             None => loop {
                 let candidate = format!("blk-{}", NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed));
-                if !self.blocks.contains_key(&candidate) && !self.persisted.contains_key(&candidate)
+                if !self.blocks.contains_key(&candidate)
+                    && !self.persisted.keys().any(|(_, pid)| pid == &candidate)
                 {
                     break candidate;
                 }
@@ -362,7 +411,22 @@ impl BlockRegistry {
                     args: existing.args.clone(),
                     saved: existing.saved.clone(),
                 },
+                newly_opened: false,
+                split: params.split,
+                background: params.background,
             });
+        }
+
+        // Reject explicit ID collision with another plugin/kind's persisted entry.
+        if let Some((_, existing_p)) = self
+            .persisted
+            .iter()
+            .find(|((_, pid), p)| pid == &id && (p.plugin != plugin || p.kind != params.kind))
+        {
+            return Err(format!(
+                "block id {id:?} is reserved by persisted block {}/{}",
+                existing_p.plugin, existing_p.kind
+            ));
         }
 
         if self.blocks.len() >= BLOCK_MAX_OPEN_TOTAL {
@@ -383,8 +447,8 @@ impl BlockRegistry {
 
         let saved = self
             .persisted
-            .get(&id)
-            .filter(|p| p.plugin == plugin && p.kind == params.kind)
+            .get(&(plugin.clone(), id.clone()))
+            .filter(|p| p.kind == params.kind)
             .map(|p| p.saved.clone())
             .unwrap_or(Value::Null);
         let args = params.args.unwrap_or(Value::Null);
@@ -422,19 +486,59 @@ impl BlockRegistry {
             info,
             owner_client_id,
             init,
+            newly_opened: true,
+            split: params.split,
+            background: params.background,
         })
     }
 
+    /// Closes a live block and removes its persisted state.
+    ///
+    /// When `caller_plugin` is `Some((client_id, plugin_id))`, only blocks owned by that
+    /// plugin/client may be closed. UI/CLI callers pass `None` and may close any block.
     pub(super) fn close_block(
         &mut self,
+        caller_client_id: u64,
+        caller_plugin: Option<&str>,
         id: &str,
-    ) -> Result<(Option<ClosedBlock>, Option<Vec<u8>>), String> {
+        now: Instant,
+    ) -> Result<(Option<ClosedBlock>, bool), String> {
         validate_widget_id(id)?;
-        let had_persisted = self.persisted.remove(id).is_some();
+        self.take_rate_token(caller_client_id, now)?;
+
+        if let Some(plugin_id) = caller_plugin {
+            if let Some(rec) = self.blocks.get(id)
+                && rec.owner_client_id != caller_client_id
+            {
+                return Err("only the owning plugin may close this block".into());
+            }
+            if !self.blocks.contains_key(id)
+                && self
+                    .persisted
+                    .keys()
+                    .any(|(p, pid)| pid == id && p != plugin_id)
+            {
+                return Err("only the owning plugin may close this block".into());
+            }
+        }
+
         let Some(rec) = self.blocks.remove(id) else {
-            let persist = had_persisted.then(|| self.encode_persisted()).transpose()?;
-            return Ok((None, persist));
+            let removed_persisted = if let Some(plugin_id) = caller_plugin {
+                self.persisted
+                    .remove(&(plugin_id.to_owned(), id.to_owned()))
+                    .is_some()
+            } else {
+                let before = self.persisted.len();
+                self.persisted.retain(|(_, pid), _| pid != id);
+                self.persisted.len() != before
+            };
+            return Ok((None, removed_persisted));
         };
+
+        let had_persisted = self
+            .persisted
+            .remove(&(rec.info.plugin.clone(), rec.info.id.clone()))
+            .is_some();
         let seq = self.next_seq();
         let closed = ClosedBlock {
             owner_client_id: rec.owner_client_id,
@@ -449,16 +553,17 @@ impl BlockRegistry {
                 kind: rec.info.kind,
             },
         };
-        let persist = had_persisted.then(|| self.encode_persisted()).transpose()?;
-        Ok((Some(closed), persist))
+        Ok((Some(closed), had_persisted))
     }
 
     pub(super) fn render_block(
         &mut self,
         client_id: u64,
         params: BlockRenderParams,
+        now: Instant,
     ) -> Result<BlockInfo, String> {
         validate_block_render_params(&params)?;
+        self.take_rate_token(client_id, now)?;
         let seq = self.next_seq();
         let rec = self
             .blocks
@@ -483,32 +588,32 @@ impl BlockRegistry {
         &mut self,
         client_id: u64,
         params: BlockStateSaveParams,
-    ) -> Result<Vec<u8>, String> {
+        now: Instant,
+    ) -> Result<(), String> {
         validate_block_state_save_params(&params)?;
-        {
-            let rec = self
-                .blocks
-                .get_mut(&params.id)
-                .ok_or_else(|| format!("unknown block {:?}", params.id))?;
-            if rec.owner_client_id != client_id {
-                return Err("only the owning plugin may save state for this block".into());
-            }
-            rec.saved = params.state.clone();
-            self.persisted.insert(
-                rec.info.id.clone(),
-                PersistedBlock {
-                    id: rec.info.id.clone(),
-                    plugin: rec.info.plugin.clone(),
-                    kind: rec.info.kind.clone(),
-                    title: rec.info.title.clone(),
-                    icon: rec.info.icon.clone(),
-                    pane: rec.info.pane,
-                    args: rec.args.clone(),
-                    saved: rec.saved.clone(),
-                },
-            );
+        self.take_rate_token(client_id, now)?;
+        let rec = self
+            .blocks
+            .get_mut(&params.id)
+            .ok_or_else(|| format!("unknown block {:?}", params.id))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may save state for this block".into());
         }
-        self.encode_persisted()
+        rec.saved = params.state.clone();
+        self.persisted.insert(
+            (rec.info.plugin.clone(), rec.info.id.clone()),
+            PersistedBlock {
+                id: rec.info.id.clone(),
+                plugin: rec.info.plugin.clone(),
+                kind: rec.info.kind.clone(),
+                title: rec.info.title.clone(),
+                icon: rec.info.icon.clone(),
+                pane: rec.info.pane,
+                args: rec.args.clone(),
+                saved: rec.saved.clone(),
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn dispatch_event(
@@ -555,6 +660,7 @@ impl BlockRegistry {
     }
 
     pub(super) fn client_gone(&mut self, client_id: u64) -> ClientGoneBlocks {
+        self.rate_limits.remove(&client_id);
         let mut removed_plugin: Option<String> = None;
         let before_types = self.types.len();
         self.types.retain(|(cid, _), rec| {
@@ -583,12 +689,13 @@ impl BlockRegistry {
             .map(|(bid, _)| bid.clone())
             .collect();
         let mut closed = Vec::new();
-        let mut persisted_dirty = false;
+        let mut persist_needed = false;
         for bid in to_remove {
             if let Some(rec) = self.blocks.remove(&bid) {
-                if !rec.saved.is_null() || self.persisted.contains_key(&bid) {
+                let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
+                if !rec.saved.is_null() || self.persisted.contains_key(&pkey) {
                     self.persisted.insert(
-                        rec.info.id.clone(),
+                        pkey,
                         PersistedBlock {
                             id: rec.info.id.clone(),
                             plugin: rec.info.plugin.clone(),
@@ -600,7 +707,7 @@ impl BlockRegistry {
                             saved: rec.saved.clone(),
                         },
                     );
-                    persisted_dirty = true;
+                    persist_needed = true;
                 }
                 closed.push(BlockClosedNotice {
                     id: rec.info.id,
@@ -610,28 +717,108 @@ impl BlockRegistry {
                 });
             }
         }
-        let persist_snapshot = persisted_dirty
-            .then(|| self.encode_persisted().ok())
-            .flatten();
 
         ClientGoneBlocks {
             types_changed,
             closed,
-            persist_snapshot,
+            persist_needed,
         }
     }
 }
 
-fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
+fn valid_persisted_entry(entry: &PersistedBlock) -> bool {
+    if validate_widget_id(&entry.id).is_err() || validate_widget_id(&entry.kind).is_err() {
+        return false;
+    }
+    if entry.plugin.is_empty()
+        || validate_widget_text(&entry.plugin, 128, false, "block.plugin").is_err()
+    {
+        return false;
+    }
+    if !entry.title.is_empty()
+        && validate_widget_text(&entry.title, WIDGET_MAX_TITLE_BYTES, false, "block.title").is_err()
+    {
+        return false;
+    }
+    if let Some(ref icon) = entry.icon
+        && validate_widget_icon(icon).is_err()
+    {
+        return false;
+    }
+    if json_exceeds_bytes(&entry.args, BLOCK_MAX_ARGS_BYTES) {
+        return false;
+    }
+    if json_exceeds_bytes(&entry.saved, BLOCK_MAX_SAVED_STATE_BYTES) {
+        return false;
+    }
+    true
+}
+
+fn cstr_from_os(s: &std::ffi::OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })
+}
+
+fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
+    let c_dir = cstr_from_os(dir.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state_dir is not a directory",
+        ));
+    }
+    if st.st_uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "state_dir has untrusted owner",
+        ));
+    }
+    Ok(owned)
+}
+
+fn read_blocks_file_safe(state_dir: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let dir_fd = open_dir_nofollow(state_dir).ok()?;
+    let c_name = CString::new(BLOCKS_FILE).expect("static file name");
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return None;
     }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    if (st.st_size.max(0) as u64) > max_bytes {
+        return None;
+    }
+    let mut file = File::from(owned);
     let mut buf = Vec::new();
     Read::by_ref(&mut file)
         .take(max_bytes.saturating_add(1))
@@ -643,63 +830,107 @@ fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Atomically writes `bytes` to `<state_dir>/blocks.json` using exclusive `0o600` temp file,
-/// `O_NOFOLLOW`, `fsync`, and `rename`.
-pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(state_dir)?;
-    let target = state_dir.join(BLOCKS_FILE);
+fn ensure_private_state_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-directory state_dir",
+        ));
+    }
+    if meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `<state_dir>/blocks.json` using `openat` (`O_CREAT | O_EXCL |
+/// O_NOFOLLOW | O_CLOEXEC`, mode `0o600`), `fsync`, `renameat`, `unlinkat` on error, and
+/// `fsync(dir_fd)`.
+pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    ensure_private_state_dir(state_dir)?;
+    let dir_fd = open_dir_nofollow(state_dir)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".{BLOCKS_FILE}.tmp.{}.{}.{}", std::process::id(), ts, seq);
-    let tmp_path = state_dir.join(&tmp_name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)?;
+    let c_tmp = CString::new(tmp_name.as_str()).expect("valid tmp name");
+    let c_target = CString::new(BLOCKS_FILE).expect("static file name");
+
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, &target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    sync_dir_best_effort(state_dir);
-    Ok(())
-}
-
-fn sync_dir_best_effort(dir: &Path) {
-    if let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
-        if fd >= 0 {
-            let _ = unsafe { libc::fsync(fd) };
-            let _ = unsafe { libc::close(fd) };
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
+        return Err(e);
     }
+    if unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    unsafe {
+        libc::fsync(dir_fd.as_raw_fd());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use thurm_proto::ext::{BadgeTone, BlockEventKind, WidgetNode};
+    use thurm_proto::ext::{BadgeTone, BlockEventKind, WIDGET_RATE_BURST, WidgetNode};
 
     use super::*;
 
-    #[test]
-    fn block_lifecycle_save_reload_restore_and_close() {
+    fn fresh_tmp(prefix: &str) -> std::path::PathBuf {
         let tmp = std::env::temp_dir().join(format!(
-            "thurm-blocks-test-{}-{}",
+            "thurm-blocks-{prefix}-{}-{}",
             std::process::id(),
             NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn block_lifecycle_save_reload_restore_and_close() {
+        let tmp = fresh_tmp("lifecycle");
+        let now = Instant::now();
 
         let mut reg = BlockRegistry::default();
         let (tc, restored) = reg
@@ -712,23 +943,43 @@ mod tests {
                     icon: Some("chart.bar".into()),
                     description: Some("Kanban board".into()),
                 },
+                now,
             )
             .unwrap();
         assert_eq!(tc.plugin.as_deref(), Some("plugin:demo"));
         assert!(restored.is_empty());
 
         let opened = reg
-            .open_block(BlockOpenParams {
-                kind: "board".into(),
-                id: Some("b-1".into()),
-                args: Some(serde_json::json!({"project": "thurm"})),
-                ..Default::default()
-            })
+            .open_block(
+                10,
+                BlockOpenParams {
+                    kind: "board".into(),
+                    id: Some("b-1".into()),
+                    args: Some(serde_json::json!({"project": "thurm"})),
+                    ..Default::default()
+                },
+                now,
+            )
             .unwrap();
         assert_eq!(opened.info.id, "b-1");
         assert_eq!(opened.owner_client_id, 10);
+        assert!(opened.newly_opened);
 
-        // Wrong owner cannot render or save state.
+        // Re-opening an already-live matching block must NOT re-trigger init.
+        let reopened = reg
+            .open_block(
+                10,
+                BlockOpenParams {
+                    kind: "board".into(),
+                    id: Some("b-1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(!reopened.newly_opened);
+
+        // Wrong owner cannot render, save state, or close.
         assert!(
             reg.render_block(
                 99,
@@ -737,6 +988,7 @@ mod tests {
                     nodes: vec![],
                     ..Default::default()
                 },
+                now,
             )
             .is_err()
         );
@@ -747,8 +999,13 @@ mod tests {
                     id: "b-1".into(),
                     state: serde_json::json!({"x": 1}),
                 },
+                now,
             )
             .is_err()
+        );
+        assert!(
+            reg.close_block(99, Some("plugin:other"), "b-1", now)
+                .is_err()
         );
 
         let rendered = reg
@@ -765,6 +1022,7 @@ mod tests {
                     dock: vec![],
                     icon: None,
                 },
+                now,
             )
             .unwrap();
         assert_eq!(rendered.title, "Board: Thurm");
@@ -797,15 +1055,16 @@ mod tests {
             .unwrap();
         assert_eq!(key.owner_client_id, 10);
 
-        let bytes = reg
-            .save_state(
-                10,
-                BlockStateSaveParams {
-                    id: "b-1".into(),
-                    state: serde_json::json!({"active_tab": "list"}),
-                },
-            )
-            .unwrap();
+        reg.save_state(
+            10,
+            BlockStateSaveParams {
+                id: "b-1".into(),
+                state: serde_json::json!({"active_tab": "list"}),
+            },
+            now,
+        )
+        .unwrap();
+        let bytes = reg.encode_persisted().unwrap();
         write_blocks_file(&tmp, &bytes).unwrap();
         let mode = std::fs::metadata(tmp.join(BLOCKS_FILE))
             .unwrap()
@@ -818,6 +1077,7 @@ mod tests {
         let gone = reg.client_gone(10);
         assert!(gone.types_changed.is_some());
         assert_eq!(gone.closed.len(), 1);
+        assert!(gone.persist_needed);
         assert!(reg.list_types().is_empty());
         assert!(reg.list_blocks().is_empty());
 
@@ -833,18 +1093,26 @@ mod tests {
                     title: "Board".into(),
                     ..Default::default()
                 },
+                now,
             )
             .unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].info.id, "b-1");
-        assert_eq!(restored[0].init.saved, serde_json::json!({"active_tab": "list"}));
-        assert_eq!(restored[0].init.args, serde_json::json!({"project": "thurm"}));
+        assert_eq!(
+            restored[0].init.saved,
+            serde_json::json!({"active_tab": "list"})
+        );
+        assert_eq!(
+            restored[0].init.args,
+            serde_json::json!({"project": "thurm"})
+        );
         assert_eq!(restored[0].owner_client_id, 20);
 
-        // Explicit close removes both live and persisted entry.
-        let (closed, persist) = reloaded.close_block("b-1").unwrap();
+        // UI/CLI caller (caller_plugin = None) may close any block.
+        let (closed, persist) = reloaded.close_block(50, None, "b-1", now).unwrap();
         assert!(closed.is_some());
-        let bytes = persist.unwrap();
+        assert!(persist);
+        let bytes = reloaded.encode_persisted().unwrap();
         write_blocks_file(&tmp, &bytes).unwrap();
         let mut after_close = BlockRegistry::load_from_dir(&tmp);
         let (_, restored2) = after_close
@@ -856,6 +1124,7 @@ mod tests {
                     title: "Board".into(),
                     ..Default::default()
                 },
+                now,
             )
             .unwrap();
         assert!(restored2.is_empty());
@@ -864,14 +1133,133 @@ mod tests {
     }
 
     #[test]
-    fn symlink_blocks_file_is_ignored() {
-        let tmp = std::env::temp_dir().join(format!(
-            "thurm-blocks-symlink-{}-{}",
-            std::process::id(),
-            NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+    fn cross_plugin_isolation_persisted_collision_and_ambiguous_kind() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:alpha".into(),
+            BlockTypeDef {
+                id: "panel".into(),
+                title: "Alpha".into(),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.define_type(
+            2,
+            "plugin:beta".into(),
+            BlockTypeDef {
+                id: "panel".into(),
+                title: "Beta".into(),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+
+        // Ambiguous kind without explicit plugin is deterministically rejected.
+        assert!(
+            reg.open_block(
+                3,
+                BlockOpenParams {
+                    kind: "panel".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err()
+        );
+
+        // Alpha opens and persists "shared-id".
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                plugin: Some("plugin:alpha".into()),
+                kind: "panel".into(),
+                id: Some("shared-id".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "shared-id".into(),
+                state: serde_json::json!({"owner": "alpha"}),
+            },
+            now,
+        )
+        .unwrap();
+        reg.client_gone(1);
+
+        // Beta cannot close Alpha's persisted entry or collide with its explicit ID.
+        assert!(
+            reg.close_block(2, Some("plugin:beta"), "shared-id", now)
+                .is_err()
+        );
+        assert!(
+            reg.open_block(
+                2,
+                BlockOpenParams {
+                    plugin: Some("plugin:beta".into()),
+                    kind: "panel".into(),
+                    id: Some("shared-id".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reg.persisted
+                .get(&("plugin:alpha".into(), "shared-id".into()))
+                .unwrap()
+                .saved,
+            serde_json::json!({"owner": "alpha"})
+        );
+    }
+
+    #[test]
+    fn undefine_returns_close_invoke_for_live_blocks() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "board".into(),
+                title: "Board".into(),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "board".into(),
+                id: Some("blk-u".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let (_, closed) = reg
+            .undefine_type(1, "plugin:demo".into(), "board", now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].owner_client_id, 1);
+        assert_eq!(closed[0].invoke.id, "blk-u");
+        assert_eq!(closed[0].invoke.kind, "board");
+    }
+
+    #[test]
+    fn symlink_blocks_file_symlink_dir_and_fifo_are_rejected() {
+        let tmp = fresh_tmp("safety");
         let real = tmp.join("real.json");
         std::fs::write(
             &real,
@@ -879,9 +1267,69 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&real, tmp.join(BLOCKS_FILE)).unwrap();
+        assert!(BlockRegistry::load_from_dir(&tmp).persisted.is_empty());
 
-        let reg = BlockRegistry::load_from_dir(&tmp);
-        assert!(reg.persisted.is_empty());
+        // Symlinked state_dir rejected for both load and write.
+        let link_dir = fresh_tmp("link-parent").join("linked");
+        std::os::unix::fs::symlink(&tmp, &link_dir).unwrap();
+        assert!(BlockRegistry::load_from_dir(&link_dir).persisted.is_empty());
+        assert!(write_blocks_file(&link_dir, b"{}").is_err());
+
+        // FIFO blocks.json rejected without blocking.
+        let fifo_dir = fresh_tmp("fifo");
+        let fifo_path = fifo_dir.join(BLOCKS_FILE);
+        let c_fifo = cstr_from_os(fifo_path.as_os_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(BlockRegistry::load_from_dir(&fifo_dir).persisted.is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(link_dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&fifo_dir);
+    }
+
+    #[test]
+    fn load_from_dir_validates_title_icon_and_args_size() {
+        let tmp = fresh_tmp("validate");
+        let oversized_args = "x".repeat(BLOCK_MAX_ARGS_BYTES + 64);
+        let raw = serde_json::json!({
+            "blocks": [
+                {"id": "bad-title", "plugin": "plugin:x", "kind": "k", "title": "hi\nbye"},
+                {"id": "bad-icon", "plugin": "plugin:x", "kind": "k", "title": "ok", "icon": "bad icon!"},
+                {"id": "bad-args", "plugin": "plugin:x", "kind": "k", "title": "ok", "args": {"s": oversized_args}},
+                {"id": "good", "plugin": "plugin:x", "kind": "k", "title": "Good", "icon": "chart.bar"}
+            ]
+        });
+        write_blocks_file(&tmp, serde_json::to_vec(&raw).unwrap().as_slice()).unwrap();
+        let reg = BlockRegistry::load_from_dir(&tmp);
+        assert_eq!(reg.persisted.len(), 1);
+        assert!(
+            reg.persisted
+                .contains_key(&("plugin:x".into(), "good".into()))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn block_mutations_are_rate_limited() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        let mut hit_limit = false;
+        for i in 0..(WIDGET_RATE_BURST + 5) {
+            let res = reg.define_type(
+                42,
+                "plugin:noisy".into(),
+                BlockTypeDef {
+                    id: format!("k-{}", i % 2),
+                    title: "T".into(),
+                    ..Default::default()
+                },
+                now,
+            );
+            if res.is_err() {
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(hit_limit, "expected per-client block mutation rate limit");
     }
 }

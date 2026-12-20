@@ -1434,42 +1434,68 @@ local block_instances = {}
 thurm.block = {}
 
 local function render_block_instance(inst)
-  local def = inst.def
-  local out = def.view(inst.state, inst.cx)
-  if type(out) ~= "table" then
+  if inst.closed or inst.rendering then
     return
   end
-  local nodes = out.nodes
-  local dock = out.dock
-  local title = out.title
-  local icon = out.icon
-  if nodes == nil and out[1] ~= nil then
-    nodes = out
-    dock = nil
-    title = nil
-    icon = nil
+  inst.rendering = true
+  local ok, err = pcall(function()
+    local def = inst.def
+    local out = def.view(inst.state, inst.cx)
+    if inst.closed or type(out) ~= "table" then
+      return
+    end
+    local nodes = out.nodes
+    local dock = out.dock
+    local title = out.title
+    local icon = out.icon
+    if nodes == nil and out[1] ~= nil then
+      nodes = out
+      dock = nil
+      title = nil
+      icon = nil
+    end
+    local wire_nodes = walk_widget_nodes(nodes or {}, {}, {}, "usage: block view must return nodes array")
+    local wire_dock = dock and walk_widget_nodes(dock, {}, {}, "usage: block dock must return nodes array") or P.array({})
+    if inst.closed then
+      return
+    end
+    call("blocks.render", {
+      id = inst.id,
+      title = title,
+      icon = icon,
+      nodes = wire_nodes,
+      dock = wire_dock,
+    })
+  end)
+  inst.rendering = false
+  if not ok then
+    error(err, 0)
   end
-  local wire_nodes = walk_widget_nodes(nodes or {}, {}, {}, "usage: block view must return nodes array")
-  local wire_dock = dock and walk_widget_nodes(dock, {}, {}, "usage: block dock must return nodes array") or P.array({})
-  call("blocks.render", {
-    id = inst.id,
-    title = title,
-    icon = icon,
-    nodes = wire_nodes,
-    dock = wire_dock,
-  })
 end
 
 local function save_block_instance(inst)
+  if inst.closed or inst.saving then
+    return
+  end
   local def = inst.def
   if type(def.save) ~= "function" then
     return
   end
-  local saved = def.save(inst.state)
-  call("blocks.state_save", {
-    id = inst.id,
-    state = saved == nil and thurm.json.null or saved,
-  })
+  inst.saving = true
+  local ok, err = pcall(function()
+    local saved = def.save(inst.state)
+    if inst.closed then
+      return
+    end
+    call("blocks.state_save", {
+      id = inst.id,
+      state = saved == nil and thurm.json.null or saved,
+    })
+  end)
+  inst.saving = false
+  if not ok then
+    error(err, 0)
+  end
 end
 
 function thurm.block.define(id, def)
@@ -1483,19 +1509,26 @@ function thurm.block.define(id, def)
   check(def.key == nil or type(def.key) == "function", usage)
   check(def.save == nil or type(def.save) == "function", usage)
   check(def.unmount == nil or type(def.unmount) == "function", usage)
+  local prev = block_defs[id]
   block_defs[id] = def
-  return call("blocks.define", {
+  local ok, res = pcall(call, "blocks.define", {
     id = id,
     title = def.title,
     icon = def.icon,
     description = def.description,
   })
+  if not ok then
+    block_defs[id] = prev
+    error(res, 2)
+  end
+  return res
 end
 
 function thurm.block.undefine(id)
   check(type(id) == "string" and id ~= "", "usage: thurm.block.undefine(id)")
+  local res = call("blocks.undefine", { id = id })
   block_defs[id] = nil
-  return call("blocks.undefine", { id = id })
+  return res
 end
 
 function thurm.block.types()
@@ -1537,7 +1570,15 @@ P.set_block_hook(function(notice_name, payload)
     if not def then
       return
     end
-    local inst = { id = id, kind = payload.kind, def = def, state = {} }
+    local inst = {
+      id = id,
+      kind = payload.kind,
+      def = def,
+      state = {},
+      closed = false,
+      rendering = false,
+      saving = false,
+    }
     inst.cx = {
       id = id,
       kind = payload.kind,
@@ -1545,27 +1586,40 @@ P.set_block_hook(function(notice_name, payload)
       render = function() render_block_instance(inst) end,
       save = function() save_block_instance(inst) end,
     }
+    -- Register before calling def.init so a close arriving while init yields marks inst.closed.
+    block_instances[id] = inst
     if type(def.init) == "function" then
       local ok, st = pcall(def.init, inst.cx, payload.args, payload.saved)
       if not ok then
+        if block_instances[id] == inst then
+          block_instances[id] = nil
+        end
         P.log("error", "block init " .. id .. ": " .. tostring(st))
+        return
+      end
+      if inst.closed then
         return
       end
       if st ~= nil then inst.state = st end
     end
-    block_instances[id] = inst
+    if inst.closed then
+      return
+    end
     local ok, err = pcall(render_block_instance, inst)
     if not ok then
       P.log("error", "block render " .. id .. ": " .. tostring(err))
     end
   elseif notice_name == "block_invoke_event" then
     local inst = block_instances[id]
-    if not inst or type(inst.def.event) ~= "function" then
+    if not inst or inst.closed or type(inst.def.event) ~= "function" then
       return
     end
     local ok, err = pcall(inst.def.event, inst.state, payload.event, inst.cx)
     if not ok then
       P.log("error", "block event " .. id .. ": " .. tostring(err))
+      return
+    end
+    if inst.closed then
       return
     end
     local rok, rerr = pcall(render_block_instance, inst)
@@ -1574,12 +1628,15 @@ P.set_block_hook(function(notice_name, payload)
     end
   elseif notice_name == "block_invoke_key" then
     local inst = block_instances[id]
-    if not inst or type(inst.def.key) ~= "function" then
+    if not inst or inst.closed or type(inst.def.key) ~= "function" then
       return
     end
     local ok, err = pcall(inst.def.key, inst.state, payload.key, inst.cx, payload.modifiers)
     if not ok then
       P.log("error", "block key " .. id .. ": " .. tostring(err))
+      return
+    end
+    if inst.closed then
       return
     end
     local rok, rerr = pcall(render_block_instance, inst)
@@ -1589,10 +1646,13 @@ P.set_block_hook(function(notice_name, payload)
   elseif notice_name == "block_invoke_close" then
     local inst = block_instances[id]
     block_instances[id] = nil
-    if inst and type(inst.def.unmount) == "function" then
-      local ok, err = pcall(inst.def.unmount, inst.state, inst.cx)
-      if not ok then
-        P.log("error", "block unmount " .. id .. ": " .. tostring(err))
+    if inst then
+      inst.closed = true
+      if type(inst.def.unmount) == "function" then
+        local ok, err = pcall(inst.def.unmount, inst.state, inst.cx)
+        if not ok then
+          P.log("error", "block unmount " .. id .. ": " .. tostring(err))
+        end
       end
     end
   end

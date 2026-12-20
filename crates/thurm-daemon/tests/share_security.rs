@@ -262,6 +262,9 @@ fn make_tab(pane: PaneId) -> TabLayout {
         floating_browsers: Vec::new(),
         focused_browser: None,
         zoomed_browser: None,
+        floating_plugin_blocks: Vec::new(),
+        focused_plugin_block: None,
+        zoomed_plugin_block: None,
     }
 }
 
@@ -938,6 +941,9 @@ fn workspace_scope_filtering_and_dynamic_layout_drift() {
         floating_browsers: vec![],
         focused_browser: None,
         zoomed_browser: None,
+        floating_plugin_blocks: Vec::new(),
+        focused_plugin_block: None,
+        zoomed_plugin_block: None,
     };
 
     let layout = Layout {

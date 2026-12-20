@@ -1962,6 +1962,48 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
+    func userClosePluginBlock(id: String, host: HostId) {
+        Extensions.shared.closeBlock(host: host, id: id)
+        removePluginBlockFromUI(id: id, host: host)
+    }
+
+    func removePluginBlockFromUI(id: String, host: HostId) {
+        let matchingTabs = liveTabs.filter { $0.content.containsPluginBlock(id, host: host) }
+        for t in matchingTabs {
+            guard let c = t.windowController else { continue }
+            let empty = t.content.removeSurface(.pluginBlock(id), teardownBrowser: false)
+            if empty {
+                if c.usesSingleWindowTabs && c.tabs.count > 1 {
+                    _ = c.removeTab(t, detach: true)
+                } else {
+                    guard !showNextWorkspace(closing: c) else { continue }
+                    c.closingWithoutConfirmation = true
+                    c.window?.close()
+                }
+            } else if t.isSelected {
+                c.updateTitle()
+            } else {
+                refreshSidebars()
+            }
+        }
+        var hiddenChanged = false
+        for ws in workspaces where !isShown(ws) {
+            let next = retainTabs(ws.hiddenTabs, retainingPluginBlocks: { !($0.id == id && $0.effectiveHost == host) }) { _ in true }
+            if next != ws.hiddenTabs {
+                ws.hiddenTabs = next
+                hiddenChanged = true
+            }
+        }
+        if hiddenChanged {
+            workspaces.removeAll { !isShown($0) && $0.hiddenTabs.isEmpty }
+            refreshSidebars()
+        }
+        if !matchingTabs.isEmpty || hiddenChanged {
+            focusChanged()
+            scheduleLayoutSave()
+        }
+    }
+
     func pruneClosedBrowsers(_ candidates: [String]) {
         guard !candidates.isEmpty else { return }
         let live = Set(liveTabs.flatMap(\.content.browserIds))

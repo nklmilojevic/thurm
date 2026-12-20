@@ -1097,18 +1097,22 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         }
     }
 
-    /// Drops panes (or browsers) for which the predicate is false, collapsing splits. Nil when nothing is left.
-    func retaining(retainingBrowsers keepBrowser: (String) -> Bool = { _ in true }, _ keep: (PaneKey) -> Bool) -> LayoutNode? {
+    /// Drops panes, browsers, or plugin blocks for which the predicate is false, collapsing splits. Nil when nothing is left.
+    func retaining(
+        retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+        retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+        _ keep: (PaneKey) -> Bool
+    ) -> LayoutNode? {
         switch self {
         case .pane(let key):
             return keep(key) ? self : nil
         case .browser(let spec):
             return keepBrowser(spec.id) ? self : nil
-        case .pluginBlock:
-            return self
+        case .pluginBlock(let spec):
+            return keepPluginBlock(spec) ? self : nil
         case .split(let dir, let ratio, let first, let second):
-            let a = first.retaining(retainingBrowsers: keepBrowser, keep)
-            let b = second.retaining(retainingBrowsers: keepBrowser, keep)
+            let a = first.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
+            let b = second.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
             if let a = a, let b = b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
             return a ?? b
         }
@@ -1206,6 +1210,88 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
     var effectiveHost: HostId { host ?? localHost }
 }
 
+/// `thurm_proto::FloatingPluginBlock`: a full-pane plugin block surface floating above `root`.
+struct FloatingPluginBlock: Codable, Equatable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String? = nil
+    var host: HostId? = nil
+    var pane: UInt64? = nil
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    var frame: [Double]
+    var zoomed = false
+    var minimized = false
+    var chip: [Double]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, plugin, kind, title, icon, host, pane, frame, zoomed, minimized, chip
+    }
+
+    init(
+        id: String,
+        plugin: String,
+        kind: String,
+        title: String,
+        icon: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        frame: [Double],
+        zoomed: Bool = false,
+        minimized: Bool = false,
+        chip: [Double]? = nil
+    ) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+        self.frame = frame
+        self.zoomed = zoomed
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        plugin = try c.decode(String.self, forKey: .plugin)
+        kind = try c.decode(String.self, forKey: .kind)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        frame = try c.decode([Double].self, forKey: .frame)
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        chip = try c.decodeIfPresent([Double].self, forKey: .chip).flatMap { $0.count == 2 ? $0 : nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(plugin, forKey: .plugin)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(icon, forKey: .icon)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(pane, forKey: .pane)
+        try c.encode(frame, forKey: .frame)
+        if zoomed { try c.encode(true, forKey: .zoomed) }
+        if minimized { try c.encode(true, forKey: .minimized) }
+        if let chip { try c.encode(chip, forKey: .chip) }
+    }
+
+    var spec: PluginBlockSpec {
+        PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+}
+
 struct TabLayout: Codable, Equatable, Sendable {
     var title: String?
     var root: LayoutNode
@@ -1222,12 +1308,18 @@ struct TabLayout: Codable, Equatable, Sendable {
     var floating: [FloatingPane]? = nil
     /// Browser surfaces floating above `root`, back to front.
     var floatingBrowsers: [FloatingBrowser]? = nil
+    /// Plugin block surfaces floating above `root`, back to front.
+    var floatingPluginBlocks: [FloatingPluginBlock]? = nil
     /// The floating panes are hidden (their programs keep running); nil when shown.
     var floatingHidden: Bool? = nil
     /// When set, names the focused browser surface in this tab (takes precedence over `focused`).
     var focusedBrowser: String? = nil
     /// Browser surface of `root` shown zoomed within the tab.
     var zoomedBrowser: String? = nil
+    /// When set, names the focused plugin block surface in this tab.
+    var focusedPluginBlock: String? = nil
+    /// Plugin block surface of `root` shown zoomed within the tab.
+    var zoomedPluginBlock: String? = nil
     var pinned: Bool? = nil
     var muted: Bool? = nil
     var unread: Bool? = nil
@@ -1235,9 +1327,12 @@ struct TabLayout: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case title, root, focused, zoomed, handoff, wall, floating, pinned, muted, unread
         case floatingBrowsers = "floating_browsers"
+        case floatingPluginBlocks = "floating_plugin_blocks"
         case floatingHidden = "floating_hidden"
         case focusedBrowser = "focused_browser"
         case zoomedBrowser = "zoomed_browser"
+        case focusedPluginBlock = "focused_plugin_block"
+        case zoomedPluginBlock = "zoomed_plugin_block"
     }
 
     /// The tab's panes: those of `root`, then the floating ones.
@@ -1255,9 +1350,22 @@ struct TabLayout: Codable, Equatable, Sendable {
         allBrowsers.map(\.id)
     }
 
-    /// All surfaces in this tab (tiled + floating panes + floating browsers).
+    /// All plugin block surfaces in this tab (`root`, then `floatingPluginBlocks`).
+    var allPluginBlocks: [PluginBlockSpec] {
+        root.pluginBlocks + (floatingPluginBlocks ?? []).map(\.spec)
+    }
+
+    /// All plugin block surface IDs in this tab.
+    var pluginBlockIDs: [String] {
+        allPluginBlocks.map(\.id)
+    }
+
+    /// All surfaces in this tab (tiled + floating panes + floating browsers + floating plugin blocks).
     var surfaces: [SurfaceKey] {
-        root.surfaces + (floating ?? []).map { .pane($0.pane) } + (floatingBrowsers ?? []).map { .browser($0.id) }
+        root.surfaces
+            + (floating ?? []).map { .pane($0.pane) }
+            + (floatingBrowsers ?? []).map { .browser($0.id) }
+            + (floatingPluginBlocks ?? []).map { .pluginBlock($0.id) }
     }
 
     /// The panes that `focused` and `zoomed` name.
@@ -1271,6 +1379,9 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var focusedSurface: SurfaceKey {
+        if let fpb = focusedPluginBlock, pluginBlockIDs.contains(fpb) {
+            return .pluginBlock(fpb)
+        }
         if let fb = focusedBrowser, browserIDs.contains(fb) {
             return .browser(fb)
         }
@@ -1278,6 +1389,9 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var zoomedSurface: SurfaceKey? {
+        if let zpb = zoomedPluginBlock, root.pluginBlockIDs.contains(zpb) {
+            return .pluginBlock(zpb)
+        }
         if let zb = zoomedBrowser, root.browserIDs.contains(zb) {
             return .browser(zb)
         }
@@ -1298,10 +1412,17 @@ struct TabLayout: Codable, Equatable, Sendable {
             copy.url = normalized
             return copy
         }
+        var validFloatingBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).filter { fp in
+            !fp.id.isEmpty && !fp.plugin.isEmpty && !fp.kind.isEmpty
+                && fp.frame.count == 4
+                && fp.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) })
+                && fp.frame[2] > 0 && fp.frame[3] > 0
+        }
         var floatingPanes = tab.floating ?? []
         let sanitizedRoot = tab.root.sanitizingBrowsers()
             ?? floatingPanes.popLast().map { .pane($0.pane) }
             ?? validFloatingBrowsers.popLast().map { .browser($0.spec) }
+            ?? validFloatingBlocks.popLast().map { .pluginBlock($0.spec) }
         guard let root = sanitizedRoot else { return nil }
 
         let tiledPanes = root.panes.map(\.id)
@@ -1314,10 +1435,17 @@ struct TabLayout: Codable, Equatable, Sendable {
         if let fb = tab.focusedBrowser, !allBIDs.contains(fb) { tab.focusedBrowser = nil }
         if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
 
+        let allPBIDs = Set(root.pluginBlockIDs + validFloatingBlocks.map(\.id))
+        if let fpb = tab.focusedPluginBlock, !allPBIDs.contains(fpb) { tab.focusedPluginBlock = nil }
+        if let zpb = tab.zoomedPluginBlock, !root.pluginBlockIDs.contains(zpb) { tab.zoomedPluginBlock = nil }
+
         tab.root = root
         tab.floating = floatingPanes.isEmpty ? nil : floatingPanes
         tab.floatingBrowsers = validFloatingBrowsers.isEmpty ? nil : validFloatingBrowsers
-        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty { tab.floatingHidden = nil }
+        tab.floatingPluginBlocks = validFloatingBlocks.isEmpty ? nil : validFloatingBlocks
+        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty && validFloatingBlocks.isEmpty {
+            tab.floatingHidden = nil
+        }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
                 o.tab.sanitizingBrowsers().map { WallOrigin(index: o.index, after: o.after, tab: $0) }
@@ -1526,16 +1654,22 @@ struct WorkspaceLayout: Codable, Equatable, Sendable {
 }
 
 /// Same semantics as `retain_tabs` on the Rust side.
-func retainTabs(_ tabs: [TabLayout], retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
-                _ keep: (PaneKey) -> Bool) -> [TabLayout] {
+func retainTabs(
+    _ tabs: [TabLayout],
+    retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+    retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+    _ keep: (PaneKey) -> Bool
+) -> [TabLayout] {
     tabs.compactMap { tab in
         var tab = tab
         var floating = (tab.floating ?? []).filter { keep($0.pane) }
         var floatingBrowsers = (tab.floatingBrowsers ?? []).filter { keepBrowser($0.id) }
-        // The splits gone, the frontmost floating pane (or floating browser) takes their place.
-        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, keep)
+        var floatingPluginBlocks = (tab.floatingPluginBlocks ?? []).filter { keepPluginBlock($0.spec) }
+        // The splits gone, the frontmost floating pane (or floating browser / plugin block) takes their place.
+        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
             ?? floating.popLast().map({ .pane($0.pane) })
             ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
         else { return nil }
         let ids = root.panes.map(\.id)
         if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }) {
@@ -1545,13 +1679,17 @@ func retainTabs(_ tabs: [TabLayout], retainingBrowsers keepBrowser: (String) -> 
         let browserIDs = Set(root.browserIDs + floatingBrowsers.map(\.id))
         if let fb = tab.focusedBrowser, !browserIDs.contains(fb) { tab.focusedBrowser = nil }
         if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
+        let blockIDs = Set(root.pluginBlockIDs + floatingPluginBlocks.map(\.id))
+        if let fpb = tab.focusedPluginBlock, !blockIDs.contains(fpb) { tab.focusedPluginBlock = nil }
+        if let zpb = tab.zoomedPluginBlock, !root.pluginBlockIDs.contains(zpb) { tab.zoomedPluginBlock = nil }
         tab.root = root
         tab.floating = floating.isEmpty ? nil : floating
         tab.floatingBrowsers = floatingBrowsers.isEmpty ? nil : floatingBrowsers
-        if floating.isEmpty && floatingBrowsers.isEmpty { tab.floatingHidden = nil }
+        tab.floatingPluginBlocks = floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks
+        if floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty { tab.floatingHidden = nil }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
-                retainTabs([o.tab], retainingBrowsers: keepBrowser, keep).first.map {
+                retainTabs([o.tab], retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep).first.map {
                     WallOrigin(index: o.index, after: o.after, tab: $0)
                 }
             }

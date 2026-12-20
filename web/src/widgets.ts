@@ -574,7 +574,7 @@ function decodeWidgetNode(
       if (Array.isArray(raw.items)) {
         for (const item of raw.items) {
           if (items.length >= WIDGET_MAX_LIST_ITEMS) break;
-          if (state.count >= WIDGET_MAX_NODES_PER_PANEL) break;
+          if (state.count >= maxNodes) break;
           const decoded = decodeListItem(item);
           if (decoded) {
             state.count += 1;
@@ -706,13 +706,15 @@ function decodeWidgetNode(
         typeof raw.start_line === "number" && Number.isFinite(raw.start_line) && raw.start_line >= 0
           ? Math.trunc(raw.start_line)
           : null;
+      const rawLang =
+        typeof raw.lang === "string"
+          ? sanitizeWidgetText(raw.lang, false, WIDGET_MAX_LANG_BYTES)
+          : null;
+      const lang = rawLang && SAFE_CODE_LANG_RE.test(rawLang) ? rawLang : null;
       return {
         kind: "code",
         text: sanitizeWidgetText(raw.text, true, WIDGET_MAX_CODE_BYTES),
-        lang:
-          typeof raw.lang === "string"
-            ? sanitizeWidgetText(raw.lang, false, WIDGET_MAX_LANG_BYTES)
-            : null,
+        lang,
         start_line: startLine,
       };
     }
@@ -1300,6 +1302,8 @@ export type RenderPanelOptions = {
   errorMessage?: string | null;
 };
 
+const SAFE_CODE_LANG_RE = /^[a-zA-Z0-9._+-]+$/;
+
 export function renderWidgetNode(
   node: WidgetNode,
   panel: PanelInfo,
@@ -1468,7 +1472,7 @@ export function renderWidgetNode(
       const ul = document.createElement("ul");
       ul.className = "widget-list-items";
       for (const item of node.items.slice(0, WIDGET_MAX_LIST_ITEMS)) {
-        if (state.count >= WIDGET_MAX_NODES_PER_PANEL) break;
+        if (state.count >= maxNodes) break;
         state.count += 1;
         const li = document.createElement("li");
         li.className = "widget-list-item";
@@ -1640,16 +1644,36 @@ export function renderWidgetNode(
     case "code": {
       const box = document.createElement("div");
       box.className = "widget-code";
-      if (node.lang) {
+      const safeLang = node.lang && SAFE_CODE_LANG_RE.test(node.lang) ? node.lang : null;
+      if (safeLang) {
         const hdr = document.createElement("div");
         hdr.className = "widget-code-lang";
-        hdr.textContent = node.lang;
+        hdr.textContent = safeLang;
         box.append(hdr);
       }
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      if (node.lang) code.className = `lang-${node.lang}`;
-      code.textContent = node.text;
+      if (safeLang) code.className = `lang-${safeLang}`;
+      if (node.start_line !== null && Number.isFinite(node.start_line) && node.start_line >= 0) {
+        const lines = node.text.split("\n");
+        const base = Math.trunc(node.start_line);
+        for (let i = 0; i < lines.length; i += 1) {
+          const row = document.createElement("span");
+          row.className = "widget-code-line";
+          const ln = document.createElement("span");
+          ln.className = "widget-code-lineno";
+          ln.setAttribute("aria-hidden", "true");
+          ln.textContent = String(base + i);
+          const content = document.createElement("span");
+          content.className = "widget-code-text";
+          content.textContent = lines[i];
+          row.append(ln, content);
+          code.append(row);
+          if (i + 1 < lines.length) code.append(document.createTextNode("\n"));
+        }
+      } else {
+        code.textContent = node.text;
+      }
       pre.append(code);
       box.append(pre);
       return box;
@@ -1766,11 +1790,21 @@ export function renderPluginBlock(
     nodes: block.nodes,
     updated_seq: block.updated_seq,
   };
+  const blockOpts: RenderPanelOptions = {
+    ...opts,
+    onAction: (req, node) => {
+      if (opts.onBlockEvent) {
+        opts.onBlockEvent({ id: block.id, kind: "button", control_id: req.button_id });
+      } else {
+        opts.onAction(req, node);
+      }
+    },
+  };
   const body = document.createElement("div");
   body.className = "widget-block-body";
   const bodyState = { count: 0, maxNodes: BLOCK_MAX_NODES };
   for (const node of block.nodes) {
-    const el = renderWidgetNode(node, pseudoPanel, opts, 1, bodyState);
+    const el = renderWidgetNode(node, pseudoPanel, blockOpts, 1, bodyState);
     if (el) body.append(el);
   }
   const parts: HTMLElement[] = [body];
@@ -1779,7 +1813,7 @@ export function renderPluginBlock(
     dock.className = "widget-block-dock";
     const dockState = { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES };
     for (const node of block.dock) {
-      const el = renderWidgetNode(node, pseudoPanel, opts, 1, dockState);
+      const el = renderWidgetNode(node, pseudoPanel, blockOpts, 1, dockState);
       if (el) dock.append(el);
     }
     parts.push(dock);

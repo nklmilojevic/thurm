@@ -8,7 +8,8 @@ use thurm_proto::ext::{
     validate_block_type_def, validate_panel_action_invoke, validate_panel_spec, BadgeSpec,
     BadgeTarget, BadgeTone, BlockEventKind, BlockEventParams, BlockInfo, BlockKeyParams,
     BlockOpenParams, BlockRenderParams, BlockStateSaveParams, BlockTypeDef, ButtonStyle,
-    PanelActionInvoke, PanelActionNotice, PanelSpec, ProgressStyle, TableAlign, TextStyle,
+    PanelActionInvoke, PanelActionNotice, PanelSpec, ProgressStyle, StatItem, TabItem,
+    TableAlign, TableColumn, TableRow, TextStyle,
     WidgetNode, WidgetsChangedKind, WidgetsChangedNotice, WidgetsSnapshot, BLOCK_MAX_ARGS_BYTES,
     BLOCK_MAX_DOCK_NODES, BLOCK_MAX_NODES, BLOCK_MAX_OPEN_PER_PLUGIN, BLOCK_MAX_OPEN_TOTAL,
     BLOCK_MAX_RENDER_JSON_BYTES, BLOCK_MAX_SAVED_STATE_BYTES, BLOCK_MAX_TYPES_PER_PLUGIN,
@@ -420,4 +421,229 @@ fn extended_nodes_and_blocks_match_contract() {
         state: serde_json::json!({"tab": "diff"}),
     })
     .unwrap();
+}
+
+#[test]
+fn extended_nodes_and_block_validation_rejects_invalid_cases() {
+    // 1. Table: empty columns, duplicate row id, cell overflow, bad width_weight.
+    let bad_table_empty_cols = PanelSpec {
+        id: "t1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            columns: vec![],
+            rows: vec![],
+            empty_text: None,
+            selectable: false,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_table_empty_cols).is_err());
+
+    let bad_table_dup_row = PanelSpec {
+        id: "t2".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: Some(1.0),
+            }],
+            rows: vec![
+                TableRow { id: Some("r1".into()), cells: vec!["a".into()], tone: BadgeTone::Neutral },
+                TableRow { id: Some("r1".into()), cells: vec!["b".into()], tone: BadgeTone::Neutral },
+            ],
+            empty_text: None,
+            selectable: true,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_table_dup_row).is_err());
+
+    let bad_table_weight = PanelSpec {
+        id: "t3".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: Some(0.0),
+            }],
+            rows: vec![],
+            empty_text: None,
+            selectable: false,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_table_weight).is_err());
+
+    // 2. Tabs: empty items and duplicate tab id.
+    let bad_tabs_empty = PanelSpec {
+        id: "tabs1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Tabs { id: "tb".into(), tabs: vec![], active: None }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_tabs_empty).is_err());
+
+    let bad_tabs_dup = PanelSpec {
+        id: "tabs2".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Tabs {
+            id: "tb".into(),
+            tabs: vec![
+                TabItem { id: "a".into(), label: "A".into(), icon: None, badge: None },
+                TabItem { id: "a".into(), label: "A2".into(), icon: None, badge: None },
+            ],
+            active: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_tabs_dup).is_err());
+
+    // 3. Code: invalid lang (spaces / injection) and oversized text.
+    let bad_code_lang = PanelSpec {
+        id: "c1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Code {
+            text: "x".into(),
+            lang: Some("rust evil".into()),
+            start_line: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_code_lang).is_err());
+
+    let bad_code_size = PanelSpec {
+        id: "c2".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Code {
+            text: "x".repeat(WIDGET_MAX_CODE_BYTES + 1),
+            lang: None,
+            start_line: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_code_size).is_err());
+
+    // 4. Diff: oversized text.
+    let bad_diff_size = PanelSpec {
+        id: "d1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Diff {
+            text: "x".repeat(WIDGET_MAX_DIFF_BYTES + 1),
+            path: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_diff_size).is_err());
+
+    // 5. Stats: exceeds max count.
+    let bad_stats = PanelSpec {
+        id: "s1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Stats {
+            items: (0..=WIDGET_MAX_STATS)
+                .map(|i| StatItem {
+                    label: format!("L{i}"),
+                    value: "1".into(),
+                    delta: None,
+                    tone: BadgeTone::Neutral,
+                    icon: None,
+                })
+                .collect(),
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_stats).is_err());
+
+    // 6. Badge: invalid icon.
+    let bad_badge = PanelSpec {
+        id: "b1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Badge {
+            text: "ok".into(),
+            tone: BadgeTone::Success,
+            icon: Some("bad icon!".into()),
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_badge).is_err());
+
+    // 7. Input: oversized value.
+    let bad_input = PanelSpec {
+        id: "i1".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Input {
+            id: "inp".into(),
+            value: "x".repeat(WIDGET_MAX_INPUT_BYTES + 1),
+            placeholder: None,
+            submit_label: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_input).is_err());
+
+    // 8. Duplicate control IDs across nodes + dock must be rejected.
+    let dup_btn = BlockRenderParams {
+        id: "blk-1".into(),
+        nodes: vec![WidgetNode::Button {
+            id: "shared".into(),
+            label: "Body".into(),
+            icon: None,
+            style: ButtonStyle::Secondary,
+            disabled: false,
+            action: None,
+            args: None,
+        }],
+        dock: vec![WidgetNode::Button {
+            id: "shared".into(),
+            label: "Dock".into(),
+            icon: None,
+            style: ButtonStyle::Primary,
+            disabled: false,
+            action: None,
+            args: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_block_render_params(&dup_btn).is_err());
+
+    let dup_input = BlockRenderParams {
+        id: "blk-1".into(),
+        nodes: vec![WidgetNode::Input {
+            id: "q".into(),
+            value: "".into(),
+            placeholder: None,
+            submit_label: None,
+        }],
+        dock: vec![WidgetNode::Input {
+            id: "q".into(),
+            value: "".into(),
+            placeholder: None,
+            submit_label: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_block_render_params(&dup_input).is_err());
+
+    let dup_tabs = BlockRenderParams {
+        id: "blk-1".into(),
+        nodes: vec![WidgetNode::Tabs {
+            id: "t".into(),
+            tabs: vec![TabItem { id: "a".into(), label: "A".into(), icon: None, badge: None }],
+            active: None,
+        }],
+        dock: vec![WidgetNode::Tabs {
+            id: "t".into(),
+            tabs: vec![TabItem { id: "b".into(), label: "B".into(), icon: None, badge: None }],
+            active: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_block_render_params(&dup_tabs).is_err());
 }

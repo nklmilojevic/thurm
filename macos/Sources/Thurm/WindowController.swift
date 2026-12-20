@@ -166,20 +166,27 @@ final class TabItem {
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?,
                      floating: [FloatingPane] = [], floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
                      floatingHidden: Bool = false, focusedBrowser: String? = nil,
-                     zoomedBrowser: String? = nil, title: String? = nil) {
+                     zoomedBrowser: String? = nil, focusedPluginBlock: String? = nil,
+                     zoomedPluginBlock: String? = nil, title: String? = nil) {
         let view = TabContentView(root: root, focused: focused, zoomed: zoomed,
                                   floating: floating, floatingBrowsers: floatingBrowsers,
+                                  floatingPluginBlocks: floatingPluginBlocks,
                                   floatingHidden: floatingHidden, focusedBrowser: focusedBrowser,
-                                  zoomedBrowser: zoomedBrowser)
+                                  zoomedBrowser: zoomedBrowser,
+                                  focusedPluginBlock: focusedPluginBlock,
+                                  zoomedPluginBlock: zoomedPluginBlock)
         self.init(content: view, title: title)
     }
 
     convenience init(layout tab: TabLayout) {
         self.init(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                   floating: tab.floating ?? [], floatingBrowsers: tab.floatingBrowsers ?? [],
+                  floatingPluginBlocks: tab.floatingPluginBlocks ?? [],
                   floatingHidden: tab.floatingHidden ?? false, focusedBrowser: tab.focusedBrowser,
-                  zoomedBrowser: tab.zoomedBrowser, title: tab.title)
+                  zoomedBrowser: tab.zoomedBrowser, focusedPluginBlock: tab.focusedPluginBlock,
+                  zoomedPluginBlock: tab.zoomedPluginBlock, title: tab.title)
         adopt(tab)
     }
 
@@ -1594,9 +1601,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         case .browser(let id):
             SessionManager.shared.userCloseBrowser(id)
         case .pluginBlock(let id):
-            let host = Extensions.shared.pluginBlockHost(id: id) ?? localHost
-            content.removeSurface(.pluginBlock(id), teardownBrowser: false)
-            Extensions.shared.closeBlock(host: host, id: id)
+            let host = content.blockControllers[id]?.spec.effectiveHost
+                ?? Extensions.shared.pluginBlockHost(id: id)
+                ?? localHost
+            SessionManager.shared.userClosePluginBlock(id: id, host: host)
         }
     }
 

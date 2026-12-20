@@ -23,20 +23,20 @@ struct WidgetKey {
     pane: Option<PaneId>,
 }
 
-struct TokenBucket {
+pub(super) struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
 }
 
 impl TokenBucket {
-    fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant) -> Self {
         Self {
             tokens: WIDGET_RATE_BURST as f64,
             last_refill: now,
         }
     }
 
-    fn take(&mut self, now: Instant) -> Result<(), String> {
+    pub(super) fn take(&mut self, now: Instant) -> Result<(), String> {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * (WIDGET_RATE_PER_SEC as f64))

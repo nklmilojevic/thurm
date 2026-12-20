@@ -121,6 +121,11 @@ final class PluginBlockPaneController: NSViewController {
         spec.title = block.title
         spec.icon = block.icon
         model.block = block
+        model.isDisconnected = false
+    }
+
+    func setDisconnected(_ disconnected: Bool) {
+        model.isDisconnected = disconnected
     }
 
     func applyTheme() {
@@ -133,6 +138,7 @@ final class PluginBlockPaneController: NSViewController {
 final class PluginBlockViewModel {
     var block: PluginBlockInfo
     var chrome: ChromePalette
+    var isDisconnected = false
 
     init(block: PluginBlockInfo, chrome: ChromePalette) {
         self.block = block
@@ -192,6 +198,14 @@ private struct PluginBlockSwiftUIView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                     .lineLimit(1)
+                if model.isDisconnected {
+                    Text("Disconnected")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(nsColor: chrome.warning.withAlphaComponent(chrome.isDark ? 0.16 : 0.12))))
+                }
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark")

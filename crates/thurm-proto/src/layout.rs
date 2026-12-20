@@ -99,6 +99,39 @@ pub struct TabLayout {
     /// Browser surface of `root` shown zoomed within the tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoomed_browser: Option<String>,
+    /// Plugin block surfaces floating above `root`, back to front.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_plugin_blocks: Vec<FloatingPluginBlock>,
+    /// When set, names the focused plugin block surface in this tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_plugin_block: Option<String>,
+    /// Plugin block surface of `root` shown zoomed within the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_plugin_block: Option<String>,
+}
+
+/// A full-pane plugin block surface lifted out of a tab's splits, shown as a card above them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FloatingPluginBlock {
+    pub id: String,
+    pub plugin: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneId>,
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    pub frame: [f64; 4],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zoomed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<[f64; 2]>,
 }
 
 /// A browser preview surface lifted out of a tab's splits, shown as a card above them.
@@ -168,6 +201,14 @@ impl TabLayout {
         out.extend(self.floating_browsers.iter().map(|b| b.id.as_str()));
         out
     }
+
+    /// All plugin block surface IDs in this tab (tiled then floating).
+    pub fn plugin_block_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.root.plugin_blocks(&mut out);
+        out.extend(self.floating_plugin_blocks.iter().map(|b| b.id.as_str()));
+        out
+    }
 }
 
 /// A tab the agent wall took agents from: its place among the window's tabs and how it looked.
@@ -202,6 +243,22 @@ pub enum LayoutNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane: Option<PaneId>,
     },
+    #[serde(rename = "plugin_block")]
+    PluginBlock {
+        id: String,
+        plugin: String,
+        kind: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        /// Logical `[[remote]]` host whose daemon owns the plugin block (`None` = local).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Associated terminal/agent pane id, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<PaneId>,
+    },
     Split {
         dir: SplitDir,
         /// Fraction of the space given to `first` (0..1).
@@ -231,7 +288,7 @@ impl LayoutNode {
     pub fn panes(&self, out: &mut Vec<PaneId>) {
         match self {
             LayoutNode::Pane { id, host: None } => out.push(*id),
-            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => {}
             LayoutNode::Split { first, second, .. } => {
                 first.panes(out);
                 second.panes(out);
@@ -243,7 +300,7 @@ impl LayoutNode {
     pub fn leaves<'a>(&'a self, out: &mut Vec<(Option<&'a str>, PaneId)>) {
         match self {
             LayoutNode::Pane { id, host } => out.push((host.as_deref(), *id)),
-            LayoutNode::Browser { .. } => {}
+            LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => {}
             LayoutNode::Split { first, second, .. } => {
                 first.leaves(out);
                 second.leaves(out);
@@ -255,7 +312,7 @@ impl LayoutNode {
     pub fn browsers<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             LayoutNode::Browser { id, .. } => out.push(id.as_str()),
-            LayoutNode::Pane { .. } => {}
+            LayoutNode::Pane { .. } | LayoutNode::PluginBlock { .. } => {}
             LayoutNode::Split { first, second, .. } => {
                 first.browsers(out);
                 second.browsers(out);
@@ -267,20 +324,44 @@ impl LayoutNode {
     pub fn contains_browser(&self, target: &str) -> bool {
         match self {
             LayoutNode::Browser { id, .. } => id == target,
-            LayoutNode::Pane { .. } => false,
+            LayoutNode::Pane { .. } | LayoutNode::PluginBlock { .. } => false,
             LayoutNode::Split { first, second, .. } => {
                 first.contains_browser(target) || second.contains_browser(target)
             }
         }
     }
 
+    /// Every plugin block surface ID in this subtree.
+    pub fn plugin_blocks<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            LayoutNode::PluginBlock { id, .. } => out.push(id.as_str()),
+            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Split { first, second, .. } => {
+                first.plugin_blocks(out);
+                second.plugin_blocks(out);
+            }
+        }
+    }
+
+    /// Whether `id` appears as a tiled plugin block surface in this subtree.
+    pub fn contains_plugin_block(&self, target: &str) -> bool {
+        match self {
+            LayoutNode::PluginBlock { id, .. } => id == target,
+            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => false,
+            LayoutNode::Split { first, second, .. } => {
+                first.contains_plugin_block(target) || second.contains_plugin_block(target)
+            }
+        }
+    }
+
     /// Replace this daemon's pane ids according to `map`, dropping panes that map to `None`;
-    /// remote leaves and browser surfaces stay. Returns `None` if the whole subtree disappears.
+    /// remote leaves, browser surfaces, and plugin blocks stay. Returns `None` if the whole subtree disappears.
     pub fn remap(self, map: &dyn Fn(PaneId) -> Option<PaneId>) -> Option<LayoutNode> {
         match self {
             LayoutNode::Pane { id, host: None } => map(id).map(LayoutNode::local),
             remote @ LayoutNode::Pane { .. } => Some(remote),
             browser @ LayoutNode::Browser { .. } => Some(browser),
+            block @ LayoutNode::PluginBlock { .. } => Some(block),
             LayoutNode::Split {
                 dir,
                 ratio,
@@ -316,6 +397,34 @@ impl LayoutNode {
                     id,
                     url: normalized_url,
                     title,
+                    host,
+                    pane,
+                })
+            }
+            LayoutNode::PluginBlock {
+                id,
+                plugin,
+                kind,
+                title,
+                icon,
+                host,
+                pane,
+            } => {
+                validate_plugin_block_fields(
+                    &id,
+                    &plugin,
+                    &kind,
+                    &title,
+                    icon.as_deref(),
+                    host.as_deref(),
+                )
+                .ok()?;
+                Some(LayoutNode::PluginBlock {
+                    id,
+                    plugin,
+                    kind,
+                    title,
+                    icon,
                     host,
                     pane,
                 })
@@ -391,8 +500,8 @@ impl Layout {
         self.quick = retain_tabs(self.quick.take().into_iter().collect(), keep).pop();
     }
 
-    /// Validates every browser surface in the layout (rejecting invalid IDs, frames, or
-    /// non-`http`/`https` URLs).
+    /// Validates every browser and plugin block surface in the layout (rejecting invalid IDs,
+    /// frames, non-`http`/`https` URLs, or malformed plugin block metadata).
     pub fn validate_browsers(&self) -> Result<(), String> {
         fn check_node(node: &LayoutNode) -> Result<(), String> {
             match node {
@@ -402,6 +511,22 @@ impl Layout {
                     crate::validate_browser_url(url)?;
                     Ok(())
                 }
+                LayoutNode::PluginBlock {
+                    id,
+                    plugin,
+                    kind,
+                    title,
+                    icon,
+                    host,
+                    ..
+                } => validate_plugin_block_fields(
+                    id,
+                    plugin,
+                    kind,
+                    title,
+                    icon.as_deref(),
+                    host.as_deref(),
+                ),
                 LayoutNode::Split { first, second, .. } => {
                     check_node(first)?;
                     check_node(second)
@@ -420,6 +545,24 @@ impl Layout {
                     || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
                 {
                     return Err("floating browsers need a finite, non-empty frame".into());
+                }
+            }
+            for b in &tab.floating_plugin_blocks {
+                validate_plugin_block_fields(
+                    &b.id,
+                    &b.plugin,
+                    &b.kind,
+                    &b.title,
+                    b.icon.as_deref(),
+                    b.host.as_deref(),
+                )?;
+                let [_, _, w, h] = b.frame;
+                if !b.frame.iter().all(|v| v.is_finite())
+                    || w <= 0.0
+                    || h <= 0.0
+                    || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+                {
+                    return Err("floating plugin blocks need a finite, non-empty frame".into());
                 }
             }
             if let Some(origins) = &tab.wall {
@@ -468,6 +611,60 @@ impl Layout {
     }
 }
 
+pub(crate) fn validate_plugin_block_fields(
+    id: &str,
+    plugin: &str,
+    kind: &str,
+    title: &str,
+    icon: Option<&str>,
+    host: Option<&str>,
+) -> Result<(), String> {
+    crate::ext::validate_widget_id(id)?;
+    crate::ext::validate_widget_text(plugin, 128, false, "layout.plugin_block.plugin")?;
+    if plugin.is_empty() {
+        return Err("layout.plugin_block.plugin must not be empty".into());
+    }
+    crate::ext::validate_widget_id(kind)?;
+    if !title.is_empty() {
+        crate::ext::validate_widget_text(
+            title,
+            crate::ext::WIDGET_MAX_TITLE_BYTES,
+            false,
+            "layout.plugin_block.title",
+        )?;
+    }
+    if let Some(icon) = icon {
+        crate::ext::validate_widget_icon(icon)?;
+    }
+    if let Some(host) = host {
+        if host.is_empty() {
+            return Err("layout.plugin_block.host must not be empty".into());
+        }
+        crate::ext::validate_widget_text(host, 253, false, "layout.plugin_block.host")?;
+    }
+    Ok(())
+}
+
+fn valid_floating_plugin_block(b: &FloatingPluginBlock) -> bool {
+    if validate_plugin_block_fields(
+        &b.id,
+        &b.plugin,
+        &b.kind,
+        &b.title,
+        b.icon.as_deref(),
+        b.host.as_deref(),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let [_, _, w, h] = b.frame;
+    b.frame.iter().all(|v| v.is_finite())
+        && w > 0.0
+        && h > 0.0
+        && b.chip.is_none_or(|c| c.iter().all(|v| v.is_finite()))
+}
+
 fn valid_floating_browser(b: &mut FloatingBrowser) -> bool {
     if crate::validate_browser_id(&b.id).is_err() {
         return false;
@@ -487,6 +684,7 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
     tabs.into_iter()
         .filter_map(|mut t| {
             t.floating_browsers.retain_mut(valid_floating_browser);
+            t.floating_plugin_blocks.retain(valid_floating_plugin_block);
             let root = match t.root.retain_valid_browsers() {
                 Some(root) => root,
                 None => {
@@ -495,14 +693,24 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
                             id: f.id,
                             host: f.host,
                         }
-                    } else {
-                        let b = t.floating_browsers.pop()?;
+                    } else if let Some(b) = t.floating_browsers.pop() {
                         LayoutNode::Browser {
                             id: b.id,
                             url: b.url,
                             title: b.title,
                             host: b.host,
                             pane: b.pane,
+                        }
+                    } else {
+                        let pb = t.floating_plugin_blocks.pop()?;
+                        LayoutNode::PluginBlock {
+                            id: pb.id,
+                            plugin: pb.plugin,
+                            kind: pb.kind,
+                            title: pb.title,
+                            icon: pb.icon,
+                            host: pb.host,
+                            pane: pb.pane,
                         }
                     }
                 }
@@ -529,8 +737,23 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
             {
                 t.zoomed_browser = None;
             }
+            let mut tiled_blocks = Vec::new();
+            root.plugin_blocks(&mut tiled_blocks);
+            if let Some(fpb) = t.focused_plugin_block.as_deref()
+                && !tiled_blocks.contains(&fpb)
+                && !t.floating_plugin_blocks.iter().any(|b| b.id == fpb)
+            {
+                t.focused_plugin_block = None;
+            }
+            if let Some(zpb) = t.zoomed_plugin_block.as_deref()
+                && !tiled_blocks.contains(&zpb)
+            {
+                t.zoomed_plugin_block = None;
+            }
             t.root = root;
-            t.floating_hidden &= !(t.floating.is_empty() && t.floating_browsers.is_empty());
+            t.floating_hidden &= !(t.floating.is_empty()
+                && t.floating_browsers.is_empty()
+                && t.floating_plugin_blocks.is_empty());
             t.wall = t.wall.take().map(|origins| {
                 origins
                     .into_iter()
@@ -551,22 +774,32 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
             t.floating.retain(|f| f.host.is_some() || keep(f.id));
             let root = match t.root.remap(&|id| keep(id).then_some(id)) {
                 Some(root) => root,
-                // The splits are gone: the frontmost floating pane (or floating browser) takes
-                // their place.
+                // The splits are gone: the frontmost floating pane (or floating browser / plugin
+                // block) takes their place.
                 None => {
                     if let Some(f) = t.floating.pop() {
                         LayoutNode::Pane {
                             id: f.id,
                             host: f.host,
                         }
-                    } else {
-                        let b = t.floating_browsers.pop()?;
+                    } else if let Some(b) = t.floating_browsers.pop() {
                         LayoutNode::Browser {
                             id: b.id,
                             url: b.url,
                             title: b.title,
                             host: b.host,
                             pane: b.pane,
+                        }
+                    } else {
+                        let pb = t.floating_plugin_blocks.pop()?;
+                        LayoutNode::PluginBlock {
+                            id: pb.id,
+                            plugin: pb.plugin,
+                            kind: pb.kind,
+                            title: pb.title,
+                            icon: pb.icon,
+                            host: pb.host,
+                            pane: pb.pane,
                         }
                     }
                 }
@@ -593,8 +826,23 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
             {
                 t.zoomed_browser = None;
             }
+            let mut tiled_blocks = Vec::new();
+            root.plugin_blocks(&mut tiled_blocks);
+            if let Some(fpb) = t.focused_plugin_block.as_deref()
+                && !tiled_blocks.contains(&fpb)
+                && !t.floating_plugin_blocks.iter().any(|b| b.id == fpb)
+            {
+                t.focused_plugin_block = None;
+            }
+            if let Some(zpb) = t.zoomed_plugin_block.as_deref()
+                && !tiled_blocks.contains(&zpb)
+            {
+                t.zoomed_plugin_block = None;
+            }
             t.root = root;
-            t.floating_hidden &= !(t.floating.is_empty() && t.floating_browsers.is_empty());
+            t.floating_hidden &= !(t.floating.is_empty()
+                && t.floating_browsers.is_empty()
+                && t.floating_plugin_blocks.is_empty());
             t.wall = t.wall.take().map(|origins| {
                 origins
                     .into_iter()
@@ -638,6 +886,9 @@ mod tests {
                         floating_browsers: Vec::new(),
                         focused_browser: None,
                         zoomed_browser: None,
+                        floating_plugin_blocks: Vec::new(),
+                        focused_plugin_block: None,
+                        zoomed_plugin_block: None,
                     },
                     TabLayout {
                         title: Some("logs".into()),
@@ -654,6 +905,9 @@ mod tests {
                         floating_browsers: Vec::new(),
                         focused_browser: None,
                         zoomed_browser: None,
+                        floating_plugin_blocks: Vec::new(),
+                        focused_plugin_block: None,
+                        zoomed_plugin_block: None,
                     },
                 ],
                 selected_tab: 1,
@@ -685,6 +939,9 @@ mod tests {
                         floating_browsers: Vec::new(),
                         focused_browser: None,
                         zoomed_browser: None,
+                        floating_plugin_blocks: Vec::new(),
+                        focused_plugin_block: None,
+                        zoomed_plugin_block: None,
                     }],
                     selected_tab: 0,
                     host: None,
@@ -705,6 +962,9 @@ mod tests {
                 floating_browsers: Vec::new(),
                 focused_browser: None,
                 zoomed_browser: None,
+                floating_plugin_blocks: Vec::new(),
+                focused_plugin_block: None,
+                zoomed_plugin_block: None,
             }),
         }
     }
@@ -785,6 +1045,9 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         });
         l.workspaces[0].host = Some("devbox".into());
         let json = serde_json::to_string(&l).unwrap();
@@ -824,6 +1087,9 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         };
         let split = |a, b| LayoutNode::Split {
             dir: SplitDir::Down,
@@ -1087,6 +1353,9 @@ mod tests {
             }],
             focused_browser: Some("b-1".into()),
             zoomed_browser: Some("b-1".into()),
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
         });
 
         let json = serde_json::to_string(&l).unwrap();
@@ -1144,6 +1413,9 @@ mod tests {
                     }],
                     focused_browser: Some("fb-keep".into()),
                     zoomed_browser: None,
+                    floating_plugin_blocks: Vec::new(),
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
                 }],
                 ..Default::default()
             }],
@@ -1180,5 +1452,119 @@ mod tests {
             &l.windows[0].tabs[0].root,
             LayoutNode::Browser { url, .. } if url == "https://EXAMPLE.COM/path"
         ));
+    }
+
+    #[test]
+    fn plugin_block_surfaces_roundtrip_promote_and_sanitize() {
+        let mut l = Layout {
+            windows: vec![WindowLayout {
+                tabs: vec![TabLayout {
+                    title: Some("Board".into()),
+                    root: LayoutNode::Split {
+                        dir: SplitDir::Right,
+                        ratio: 0.5,
+                        first: Box::new(LayoutNode::local(9)),
+                        second: Box::new(LayoutNode::PluginBlock {
+                            id: "blk-1".into(),
+                            plugin: "plugin:demo".into(),
+                            kind: "board".into(),
+                            title: "Kanban".into(),
+                            icon: Some("rectangle.split.3x1".into()),
+                            host: Some("devbox".into()),
+                            pane: Some(9),
+                        }),
+                    },
+                    focused: 9,
+                    zoomed: None,
+                    handoff: None,
+                    wall: None,
+                    floating: Vec::new(),
+                    floating_hidden: true,
+                    pinned: false,
+                    muted: false,
+                    unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
+                    floating_plugin_blocks: vec![FloatingPluginBlock {
+                        id: "blk-float".into(),
+                        plugin: "plugin:demo".into(),
+                        kind: "notes".into(),
+                        title: "Notes".into(),
+                        icon: None,
+                        host: None,
+                        pane: None,
+                        frame: [0.1, 0.1, 0.5, 0.5],
+                        zoomed: false,
+                        minimized: false,
+                        chip: None,
+                    }],
+                    focused_plugin_block: Some("blk-1".into()),
+                    zoomed_plugin_block: Some("blk-1".into()),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(json.contains(r#""type":"plugin_block""#));
+        assert!(json.contains(r#""floating_plugin_blocks""#));
+        assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
+        assert!(l.validate_browsers().is_ok());
+
+        // Legacy JSON without plugin block fields decodes cleanly.
+        let legacy: TabLayout =
+            serde_json::from_str(r#"{"root":{"type":"pane","id":1},"focused":1}"#).unwrap();
+        assert!(legacy.floating_plugin_blocks.is_empty());
+        assert_eq!(legacy.focused_plugin_block, None);
+        assert_eq!(legacy.zoomed_plugin_block, None);
+
+        // Pruning pane 9 keeps plugin block tab intact.
+        l.retain_panes(&|id| id != 9);
+        let tab = &l.windows[0].tabs[0];
+        assert_eq!(tab.plugin_block_ids(), vec!["blk-1", "blk-float"]);
+        assert_eq!(tab.focused_plugin_block.as_deref(), Some("blk-1"));
+        assert_eq!(tab.zoomed_plugin_block.as_deref(), Some("blk-1"));
+        assert!(tab.floating_hidden);
+
+        // Bad plugin block metadata is rejected by validate_browsers and stripped by sanitize_browsers.
+        l.windows[0].tabs[0]
+            .floating_plugin_blocks
+            .push(FloatingPluginBlock {
+                id: "bad id with spaces".into(),
+                plugin: "plugin:demo".into(),
+                kind: "notes".into(),
+                title: "Bad".into(),
+                icon: None,
+                host: None,
+                pane: None,
+                frame: [0.1, 0.1, 0.5, 0.5],
+                zoomed: false,
+                minimized: false,
+                chip: None,
+            });
+        assert!(l.validate_browsers().is_err());
+        l.sanitize_browsers();
+        assert!(l.validate_browsers().is_ok());
+        assert_eq!(l.windows[0].tabs[0].floating_plugin_blocks.len(), 1);
+
+        // Promoting a floating plugin block when tiled root becomes invalid keeps the tab alive.
+        l.windows[0].tabs[0].root = LayoutNode::PluginBlock {
+            id: "blk-1".into(),
+            plugin: "".into(),
+            kind: "board".into(),
+            title: "".into(),
+            icon: None,
+            host: None,
+            pane: None,
+        };
+        l.sanitize_browsers();
+        assert_eq!(l.windows[0].tabs.len(), 1);
+        assert!(matches!(
+            &l.windows[0].tabs[0].root,
+            LayoutNode::PluginBlock { id, .. } if id == "blk-float"
+        ));
+        assert!(l.windows[0].tabs[0].floating_plugin_blocks.is_empty());
+        assert!(!l.windows[0].tabs[0].floating_hidden);
     }
 }

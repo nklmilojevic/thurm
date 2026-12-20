@@ -885,6 +885,68 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
       expect(events).toEqual([
         { id: "blk-ext", kind: "tab", control_id: "view-tabs", tab_id: "diff" },
       ]);
+
+      // Dock button routes consistently via onBlockEvent.
+      const dockBtns = collectNodesByTag(root, "button").filter((b) => b.dataset.buttonId === "ok");
+      expect(dockBtns).toHaveLength(1);
+      dockBtns[0].onclick?.();
+      expect(events).toContainEqual({ id: "blk-ext", kind: "button", control_id: "ok" });
+    });
+  });
+
+  test("rejects code.lang class injection, renders start_line, and honors block maxNodes > 128", () => {
+    const decoded = decodeBlockInfo({
+      id: "blk-sec",
+      plugin: "plugin:sec",
+      kind: "viewer",
+      title: "Viewer",
+      nodes: [
+        { kind: "code", text: "line1\nline2", lang: "rust evil-class", start_line: 10 },
+        { kind: "code", text: "ok1\nok2", lang: "rust", start_line: 42 },
+        {
+          kind: "list",
+          title: "L1",
+          items: Array.from({ length: 60 }, (_, i) => ({ title: `a-${i}` })),
+        },
+        {
+          kind: "list",
+          title: "L2",
+          items: Array.from({ length: 60 }, (_, i) => ({ title: `b-${i}` })),
+        },
+        {
+          kind: "list",
+          title: "L3",
+          items: Array.from({ length: 40 }, (_, i) => ({ title: `c-${i}` })),
+        },
+      ],
+      dock: [],
+    });
+    expect(decoded).not.toBeNull();
+    expect(decoded!.nodes[0].kind).toBe("code");
+    if (decoded!.nodes[0].kind === "code") {
+      expect(decoded!.nodes[0].lang).toBeNull();
+    }
+    expect(decoded!.nodes[1].kind).toBe("code");
+    if (decoded!.nodes[1].kind === "code") {
+      expect(decoded!.nodes[1].lang).toBe("rust");
+    }
+
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, decoded!, {
+        onAction: () => {},
+        onBlockEvent: () => {},
+      });
+      const codeEls = collectNodesByTag(root, "code");
+      expect(codeEls).toHaveLength(2);
+      expect(codeEls[0].className).toBe("");
+      expect(codeEls[1].className).toBe("lang-rust");
+      const text = collectText(root);
+      expect(text).toContain("42");
+      expect(text).toContain("43");
+      // Total list items = 160 (> 128 panel limit), must all render under BLOCK_MAX_NODES=512.
+      const listItems = collectNodesByTag(root, "li");
+      expect(listItems).toHaveLength(160);
     });
   });
 });

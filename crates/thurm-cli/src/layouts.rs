@@ -97,6 +97,9 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     floating_browsers: Vec::new(),
                     focused_browser: None,
                     zoomed_browser: None,
+                    floating_plugin_blocks: Vec::new(),
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
                 };
                 // Once sent, only a confirmed pre-commit failure permits cleanup.
                 rollback = false;
@@ -153,6 +156,9 @@ fn export_node(
         }
         LayoutNode::Browser { .. } => {
             return Err("layout export does not support browser surfaces".into());
+        }
+        LayoutNode::PluginBlock { .. } => {
+            return Err("layout export does not support plugin block surfaces".into());
         }
         LayoutNode::Split {
             dir,

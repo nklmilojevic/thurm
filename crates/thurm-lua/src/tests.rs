@@ -3879,3 +3879,124 @@ fn plugin_block_lifecycle_define_init_event_key_save_unmount() {
     let toast = next_for(&rx, "ui.toast");
     assert_eq!(toast["text"], "unmounted:13");
 }
+
+#[test]
+fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
+    struct GuardHost {
+        events: Sender<(String, Value)>,
+        fail_define: std::sync::atomic::AtomicBool,
+    }
+    impl Host for GuardHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params));
+            if method == "blocks.define" && self.fail_define.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("define rejected".into());
+            }
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+    let (tx, rx) = unbounded();
+    let host = Arc::new(GuardHost {
+        events: tx,
+        fail_define: std::sync::atomic::AtomicBool::new(false),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("reent", {
+            title = "Reentrant",
+            init = function(cx, args, saved)
+                if args and args.slow then
+                    thurm.sleep(0.08)
+                end
+                return { n = 1, cx = cx }
+            end,
+            view = function(state, cx)
+                -- Re-entrant render and save must be ignored without stack overflow.
+                cx:render()
+                cx:save()
+                return {
+                    nodes = { { kind = "text", text = "n=" .. tostring(state.n) } },
+                }
+            end,
+            save = function(state)
+                -- Re-entrant save must be ignored without stack overflow.
+                if state.cx then state.cx:save() end
+                return { n = state.n }
+            end,
+            unmount = function(state, cx)
+                thurm.call("ui.toast", { text = "closed-during-init" })
+            end,
+        })
+    "#;
+    let done = rt.load(spec(92, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    // Normal init triggers exactly one render and one save (no infinite recursion).
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-r", "plugin": "plugin:test", "kind": "reent", "args": {} }),
+    );
+    let mut renders = 0;
+    let mut saves = 0;
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(50)) {
+            assert_ne!(m, "report", "unexpected lua error: {p}");
+            if m == "blocks.render" && p["id"] == "blk-r" {
+                renders += 1;
+            } else if m == "blocks.state_save" && p["id"] == "blk-r" {
+                saves += 1;
+            }
+        }
+    }
+    assert_eq!(renders, 1, "re-entrant cx:render inside view must be guarded");
+    assert_eq!(saves, 1, "re-entrant cx:save must run at most once without recursing");
+
+    // Async init + close arriving before init resumes must run unmount and skip rendering.
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-slow", "plugin": "plugin:test", "kind": "reent", "args": { "slow": true } }),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_CLOSE,
+        json!({ "id": "blk-slow", "kind": "reent" }),
+    );
+    let mut slow_unmounted = false;
+    let mut slow_rendered = false;
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(50)) {
+            assert_ne!(m, "report", "unexpected lua error: {p}");
+            if m == "ui.toast" && p["text"] == "closed-during-init" {
+                slow_unmounted = true;
+            }
+            if m == "blocks.render" && p["id"] == "blk-slow" {
+                slow_rendered = true;
+            }
+        }
+    }
+    assert!(slow_unmounted, "close during yielding init must invoke unmount");
+    assert!(!slow_rendered, "closed block must not render after init resumes");
+
+    // Rejected blocks.define must not clobber block_defs.
+    host.fail_define.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fail_src = r#"
+        local ok = pcall(function()
+            thurm.block.define("reent", {
+                title = "Broken",
+                view = function() return { nodes = {} } end,
+            })
+        end)
+        assert(not ok, "define should have failed")
+    "#;
+    let done2 = rt.load(spec(93, fail_src, false));
+    assert!(done2.recv().unwrap().is_ok());
+}
