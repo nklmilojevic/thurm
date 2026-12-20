@@ -86,6 +86,10 @@ impl Config {
         .map_err(|e| crate::edit::format_toml_error(text, e.message(), e.span()))?;
         cfg.notifications
             .apply_replaced_keys(&notification_keys(text));
+        cfg.agents.bring_to_middle_pause_ms = cfg.agents.bring_to_middle_pause_ms.clamp(
+            crate::schema::MIN_BRING_TO_MIDDLE_PAUSE_MS,
+            crate::schema::MAX_BRING_TO_MIDDLE_PAUSE_MS,
+        );
         cfg.validate()?;
         cfg.terminal.trusted_url_schemes =
             normalize_trusted_url_schemes(&cfg.terminal.trusted_url_schemes)?;

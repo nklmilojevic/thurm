@@ -205,6 +205,9 @@ enum AgentStatus: String, Sendable {
 
 struct AgentState: Equatable, Sendable {
     var updatedAtMs: UInt64? = nil
+    /// When the current status run began (Unix ms), from `PaneStatus` (`CAP_AGENT_STATUS_SINCE`).
+    /// Nil on older daemons.
+    var statusSinceMs: UInt64? = nil
     var name: String
     var kind: String
     var status: AgentStatus
@@ -229,6 +232,7 @@ extension AgentState {
               let statusName = jsonString(a["status"]),
               let status = AgentStatus(rawValue: statusName) else { return nil }
         self.init(updatedAtMs: Self.activityTimestamp(payload["updated_at_ms"]),
+                  statusSinceMs: Self.activityTimestamp(payload["status_since_ms"]),
                   name: jsonString(a["name"]) ?? "Agent",
                   kind: jsonString(a["kind"]) ?? "",
                   status: status,
@@ -558,8 +562,8 @@ struct PaneInfo: Sendable {
     var git: GitInfo?
     var programs: [ProgramRecord] = []
 
-    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity"]
-    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity"]
+    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity", "PaneStatus"]
+    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity", "PanesWithStatus"]
 
     init?(json: Any?, host: HostId = localHost) {
         guard let payload = json as? [String: Any] else { return nil }

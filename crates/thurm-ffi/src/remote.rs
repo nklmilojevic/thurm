@@ -3113,6 +3113,9 @@ pub unsafe extern "C" fn thurm_direct_connect_host_with_flags(
             if flags & crate::THURM_CONNECT_FLAG_PANE_UID != 0 {
                 capabilities.push(thurm_proto::CAP_PANE_UID);
             }
+            if flags & crate::THURM_CONNECT_FLAG_AGENT_STATUS_SINCE != 0 {
+                capabilities.push(thurm_proto::CAP_AGENT_STATUS_SINCE);
+            }
             let client = ::thurm_client::Client::from_stream_timeout(
                 stream,
                 &client_name,

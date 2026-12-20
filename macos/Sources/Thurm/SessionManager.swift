@@ -759,6 +759,14 @@ final class SessionManager: NSObject, CoreDelegate {
         ensureLiveTabIndex()[pane]
     }
 
+    func refreshParkedChips(for panes: Set<PaneKey>) {
+        var seenTabs = Set<ObjectIdentifier>()
+        for pane in panes {
+            guard let t = tab(for: pane), seenTabs.insert(ObjectIdentifier(t)).inserted else { continue }
+            t.content.refreshHeaders()
+        }
+    }
+
     func tab(forBrowser id: String) -> TabItem? {
         _ = ensureLiveTabIndex()
         return liveTabByBrowser[id]
@@ -1802,6 +1810,7 @@ final class SessionManager: NSObject, CoreDelegate {
         }()
         Extensions.shared.setActiveHost(activeHost)
         HandoffCoordinator.shared.refreshFromSession()
+        BringToMiddleCoordinator.shared.handleFocusChanged()
     }
 
     // MARK: - Browser Surface Integration
