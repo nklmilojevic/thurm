@@ -364,7 +364,7 @@ impl<R: Read + AsRawFd> NonBlockingLineReader<R> {
         let mut overflowed = false;
         let mut total = 0usize;
         loop {
-            if closing.load(Ordering::Acquire) {
+            if closing.load(Ordering::Acquire) || io_failed.load(Ordering::Acquire) {
                 return Ok(PollLine::Cancelled);
             }
             if self.pos == self.filled {
@@ -1296,7 +1296,7 @@ fn finish_reader(queue: &IncomingQueue, shared: &Shared) {
 fn reader_loop(stdout: impl Read + AsRawFd, queue: Arc<IncomingQueue>, shared: Arc<Shared>) {
     let mut reader = NonBlockingLineReader::new(stdout);
     loop {
-        if shared.closing.load(Ordering::Acquire) {
+        if shared.closing.load(Ordering::Acquire) || shared.io_failed.load(Ordering::Acquire) {
             break;
         }
         match reader.read_line(
@@ -1728,6 +1728,49 @@ mod tests {
                 "expected Incoming::Closed after stdin broke"
             );
             let _ = conn.notify("ping", serde_json::json!({}));
+        };
+        match closed {
+            Incoming::Closed { stderr, .. } => {
+                assert!(
+                    stderr.iter().any(|l| l.contains("stdin write failed")),
+                    "expected stdin write diagnostic, got {stderr:?}"
+                );
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        let _ = conn.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn broken_stdin_stops_reader_even_with_busy_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        // Close stdin immediately, then flood stdout continuously with JSON lines so
+        // nonblocking read() never observes WouldBlock.
+        cmd.args([
+            "-c",
+            "exec 0<&-; while printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionUpdate\":\"heartbeat\"}}'; do :; done",
+        ]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let q = conn.incoming().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = conn.notify("ping", serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut last_ping = Instant::now();
+        let closed = loop {
+            assert!(
+                Instant::now() < deadline,
+                "expected Incoming::Closed promptly even while stdout is busy"
+            );
+            if last_ping.elapsed() >= Duration::from_millis(50) {
+                let _ = conn.notify("ping", serde_json::json!({}));
+                last_ping = Instant::now();
+            }
+            if let Some(ev) = q.recv_timeout(Duration::from_millis(5)) {
+                if matches!(ev, Incoming::Closed { .. }) {
+                    break ev;
+                }
+                continue;
+            }
         };
         match closed {
             Incoming::Closed { stderr, .. } => {

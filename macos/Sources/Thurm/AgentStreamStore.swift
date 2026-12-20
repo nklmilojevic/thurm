@@ -1575,11 +1575,66 @@ final class AgentStreamStore: ObservableObject {
         if state.closed {
             acpStates.removeValue(forKey: key)
             paneStates[key]?.setAcpState(nil)
+            pendingRewinds.removeValue(forKey: key)
         } else {
             acpStates[key] = state
             paneStates[key]?.setAcpState(state)
         }
         SessionManager.shared.acpStateDidChange(for: key)
+    }
+
+    struct PendingRewindIdentity: Equatable {
+        let agentKind: String
+        let previousSessionId: String?
+        var branchSessionId: String?
+        var tentativelyPreservedSessionId: String? = nil
+    }
+
+    private var pendingRewinds: [PaneKey: PendingRewindIdentity] = [:]
+
+    func beginPendingRewind(for pane: PaneKey) {
+        let entry = terminalDrafts[pane]
+        let acp = acpStates[pane]
+        let knownAgent = lastKnownPaneInfo[pane]?.agent
+        guard let kind = entry?.agentKind ?? acp?.agent ?? knownAgent?.kind else { return }
+        let prevSession = entry?.sessionId
+            ?? Self.normalizedSessionId(acp?.sessionId)
+            ?? Self.normalizedSessionId(knownAgent?.sessionId)
+        pendingRewinds[pane] = PendingRewindIdentity(
+            agentKind: kind,
+            previousSessionId: prevSession,
+            branchSessionId: nil
+        )
+    }
+
+    func finishPendingRewind(for pane: PaneKey, branchSessionId: String?, succeeded: Bool) {
+        guard let pending = pendingRewinds[pane] else { return }
+        let branch = Self.normalizedSessionId(branchSessionId)
+        if !succeeded {
+            pendingRewinds.removeValue(forKey: pane)
+            if pending.tentativelyPreservedSessionId != nil,
+               terminalDrafts[pane]?.sessionId != pending.previousSessionId
+            {
+                terminalDrafts[pane]?.draft.clear()
+            }
+            return
+        }
+        guard let branch else {
+            pendingRewinds.removeValue(forKey: pane)
+            return
+        }
+        if let preserved = pending.tentativelyPreservedSessionId {
+            pendingRewinds.removeValue(forKey: pane)
+            if preserved != branch {
+                terminalDrafts[pane]?.draft.clear()
+            }
+        } else if terminalDrafts[pane]?.sessionId == branch {
+            pendingRewinds.removeValue(forKey: pane)
+        } else {
+            var updated = pending
+            updated.branchSessionId = branch
+            pendingRewinds[pane] = updated
+        }
     }
 
     static let acpSessionMutationTimeout: TimeInterval = 30
@@ -1605,22 +1660,38 @@ final class AgentStreamStore: ObservableObject {
         timeout: TimeInterval = Core.mainThreadTimeout,
         completion: (@MainActor @Sendable (String?) -> Void)?
     ) {
+        sendAcpExtResult(pane: pane, method: method, params: params, timeout: timeout) { _, err in
+            completion?(err)
+        }
+    }
+
+    private func sendAcpExtResult(
+        pane: PaneKey,
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval = Core.mainThreadTimeout,
+        completion: (@MainActor @Sendable ([String: Any]?, String?) -> Void)?
+    ) {
         guard let data = try? JSONSerialization.data(withJSONObject: params),
               let paramsText = String(data: data, encoding: .utf8)
         else {
-            completion?("failed to encode ACP request")
+            completion?(nil, "failed to encode ACP request")
             return
         }
         requestAsync(["Ext": ["method": method, "params": paramsText]], pane.host, timeout) { resp in
             if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
-                completion?(err)
+                completion?(nil, err)
                 return
             }
-            guard resp != nil else {
-                completion?("\(pane.host) is not connected")
+            guard let d = resp as? [String: Any] else {
+                completion?(nil, "\(pane.host) is not connected")
                 return
             }
-            completion?(nil)
+            let payload: [String: Any]? = jsonString(d["Text"]).flatMap { text in
+                guard let textData = text.data(using: .utf8) else { return nil }
+                return (try? JSONSerialization.jsonObject(with: textData)) as? [String: Any]
+            }
+            completion?(payload, nil)
         }
     }
 
@@ -1730,13 +1801,21 @@ final class AgentStreamStore: ObservableObject {
         if let fingerprint, !fingerprint.isEmpty {
             params["fingerprint"] = fingerprint
         }
-        sendAcpExt(
+        beginPendingRewind(for: pane)
+        sendAcpExtResult(
             pane: pane,
             method: "acp.rewind",
             params: params,
-            timeout: Self.acpSessionMutationTimeout,
-            completion: completion
-        )
+            timeout: Self.acpSessionMutationTimeout
+        ) { [weak self] payload, err in
+            let branchSessionId = payload.flatMap { AcpSessionState(json: $0)?.sessionId }
+            self?.finishPendingRewind(
+                for: pane,
+                branchSessionId: branchSessionId,
+                succeeded: err == nil
+            )
+            completion?(err)
+        }
     }
 
     func forkAcpSession(
@@ -2915,8 +2994,28 @@ final class AgentStreamStore: ObservableObject {
             return prev != next
         }()
 
-        if agentDisappeared || kindChanged || sessionChanged {
+        if agentDisappeared || kindChanged {
+            pendingRewinds.removeValue(forKey: pane)
             entry.draft.clear()
+        } else if sessionChanged {
+            if var pending = pendingRewinds[pane], pending.agentKind == nextKind {
+                if let branch = pending.branchSessionId, branch == nextSession {
+                    // Confirmed rewind branch identity update: keep draft & rewind recovery intact.
+                    pendingRewinds.removeValue(forKey: pane)
+                } else if pending.branchSessionId == nil,
+                          pending.previousSessionId == entry.sessionId
+                {
+                    // Rewind RPC is still in flight on this live ACP session: tentatively preserve.
+                    pending.tentativelyPreservedSessionId = nextSession
+                    pendingRewinds[pane] = pending
+                } else {
+                    pendingRewinds.removeValue(forKey: pane)
+                    entry.draft.clear()
+                }
+            } else {
+                pendingRewinds.removeValue(forKey: pane)
+                entry.draft.clear()
+            }
         }
 
         if agent == nil || kindChanged {
@@ -2949,6 +3048,7 @@ final class AgentStreamStore: ObservableObject {
         mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         acpStates.removeValue(forKey: pane)
+        pendingRewinds.removeValue(forKey: pane)
         promptQueues.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         activeSendTokens.removeValue(forKey: pane)
@@ -3071,6 +3171,7 @@ final class AgentStreamStore: ObservableObject {
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
             acpStates.removeValue(forKey: key)
+            pendingRewinds.removeValue(forKey: key)
             if var remainingQueue = promptQueues[key],
                !remainingQueue.isEmpty || remainingQueue.unconfirmedDeliveryMessage != nil {
                 if !remainingQueue.isEmpty {

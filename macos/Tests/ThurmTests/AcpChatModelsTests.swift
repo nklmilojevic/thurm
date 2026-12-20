@@ -526,4 +526,84 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertTrue(manager.canOpenChat(for: customPane))
         XCTAssertTrue(manager.supportsAgentChat(for: customPane))
     }
+
+    @MainActor
+    func testRewindRecoverySurvivesBranchIdentityUpdateAndClearsOnReplacement() {
+        let store = AgentStreamStore.shared
+        let host = "acp-rewind-identity-\(UUID().uuidString)"
+        let pane = PaneKey(host, 201)
+        defer { store.clearPane(pane) }
+
+        func makeInfo(kind: String, sessionId: String) -> PaneInfo {
+            PaneInfo(
+                json: [
+                    "id": 201,
+                    "title": "Claude",
+                    "alive": true,
+                    "agent": [
+                        "name": "Claude",
+                        "kind": kind,
+                        "status": "Idle",
+                        "session_id": sessionId,
+                    ],
+                ],
+                host: host
+            )!
+        }
+
+        // Seed initial ACP session and draft.
+        store.recordAcpState(host: host, payload: [
+            "pane": 201,
+            "agent": "claude",
+            "session_id": "s-1",
+            "supports_fork": true,
+            "supports_message_cut": true,
+        ])
+        let draft = store.terminalComposerDraft(for: pane)
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1"))
+        draft.draftText = "edited draft"
+
+        // Case 1: Rewind RPC finishes before the forked branch PaneInfo arrives.
+        store.beginPendingRewind(for: pane)
+        store.finishPendingRewind(for: pane, branchSessionId: "s-1-forked", succeeded: true)
+        draft.appendUnconfirmedPromptRecovery(
+            prompt: "previous prompt",
+            reason: "Rewound session while your draft changed.",
+            allowLoadIntoDraft: true
+        )
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1-forked"))
+        XCTAssertEqual(draft.draftText, "edited draft")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries[0].prompt, "previous prompt")
+
+        // Case 2: Forked branch PaneInfo arrives while rewind RPC is still in flight.
+        store.beginPendingRewind(for: pane)
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1-forked-2"))
+        store.finishPendingRewind(for: pane, branchSessionId: "s-1-forked-2", succeeded: true)
+        XCTAssertEqual(draft.draftText, "edited draft")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
+
+        // Case 3: A genuinely different replacement session clears both draft and recovery.
+        store.recordAcpState(host: host, payload: [
+            "pane": 201,
+            "agent": "claude",
+            "closed": true,
+        ])
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-2-replacement"))
+        XCTAssertEqual(draft.draftText, "")
+        XCTAssertTrue(draft.unconfirmedPromptRecoveries.isEmpty)
+
+        // Case 4: Failed rewind after a tentative session change clears draft and recovery.
+        draft.draftText = "stale draft"
+        draft.appendUnconfirmedPromptRecovery(
+            prompt: "stale recovery",
+            reason: "test",
+            allowLoadIntoDraft: true
+        )
+        store.beginPendingRewind(for: pane)
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-unexpected"))
+        store.finishPendingRewind(for: pane, branchSessionId: nil, succeeded: false)
+        XCTAssertEqual(draft.draftText, "")
+        XCTAssertTrue(draft.unconfirmedPromptRecoveries.isEmpty)
+    }
 }
