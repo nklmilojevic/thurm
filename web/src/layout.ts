@@ -130,6 +130,8 @@ export type PanePlacement =
       siblingBlockHost?: string;
       /** All plugin block leaves in the sibling subtree so undo wraps the whole subtree. */
       siblingBlocks?: BlockRef[];
+      /** Structural fingerprint of the entire sibling subtree (including browsers/remote panes). */
+      siblingSubtree?: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
@@ -176,17 +178,17 @@ export function tabsOf(layout: any): Tab[] {
   return out.filter((t) => leaves(t.root).length > 0 || pluginBlockRefs(t.root).length > 0);
 }
 
-function normBlockHost(host?: string | null): string | undefined {
-  return host ? host : undefined;
+export function canonicalBlockHost(host?: string | null): string | undefined {
+  return !host || host === "local" ? undefined : host;
 }
 
 function blockRefKey(ref: BlockRef): string {
-  return `${normBlockHost(ref.host) ?? ""}\0${ref.id}`;
+  return `${canonicalBlockHost(ref.host) ?? ""}\0${ref.id}`;
 }
 
 export function pluginBlockRefs(n: LayoutNode): BlockRef[] {
   if (n.type === "plugin_block") {
-    const host = normBlockHost(n.host);
+    const host = canonicalBlockHost(n.host);
     return host ? [{ id: n.id, host }] : [{ id: n.id }];
   }
   if (n.type === "pane" || n.type === "browser") return [];
@@ -207,15 +209,15 @@ export function containsLocalPane(n: LayoutNode, paneId: number): boolean {
 }
 
 export function containsPluginBlock(n: LayoutNode, blockId: string, host?: string | null): boolean {
-  const wantHost = normBlockHost(host);
-  if (n.type === "plugin_block") return n.id === blockId && normBlockHost(n.host) === wantHost;
+  const wantHost = canonicalBlockHost(host);
+  if (n.type === "plugin_block") return n.id === blockId && canonicalBlockHost(n.host) === wantHost;
   if (n.type === "pane" || n.type === "browser") return false;
   return containsPluginBlock(n.first, blockId, wantHost) || containsPluginBlock(n.second, blockId, wantHost);
 }
 
 function firstPluginBlock(n: LayoutNode): BlockRef | undefined {
   if (n.type === "plugin_block") {
-    const host = normBlockHost(n.host);
+    const host = canonicalBlockHost(n.host);
     return host ? { id: n.id, host } : { id: n.id };
   }
   if (n.type === "pane" || n.type === "browser") return undefined;
@@ -655,10 +657,34 @@ type SplitSiblingMatch =
       siblingBlockId: string;
       siblingBlockHost?: string;
       siblingBlocks: BlockRef[];
+      siblingSubtree: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
     };
+
+type SubtreeIdentityNode =
+  | ["p", string, number]
+  | ["r", string]
+  | ["b", string, string]
+  | ["s", SplitDir, SubtreeIdentityNode, SubtreeIdentityNode];
+
+function subtreeIdentityValue(node: LayoutNode): SubtreeIdentityNode {
+  switch (node.type) {
+    case "pane":
+      return ["p", node.host ?? "", node.id];
+    case "browser":
+      return ["r", node.id];
+    case "plugin_block":
+      return ["b", canonicalBlockHost(node.host) ?? "", node.id];
+    case "split":
+      return ["s", node.dir, subtreeIdentityValue(node.first), subtreeIdentityValue(node.second)];
+  }
+}
+
+function subtreeIdentity(node: LayoutNode): string {
+  return JSON.stringify(subtreeIdentityValue(node));
+}
 
 function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMatch | null {
   if (node.type !== "split") return null;
@@ -675,6 +701,7 @@ function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMat
         siblingBlockId: blockSib.id,
         ...(blockSib.host ? { siblingBlockHost: blockSib.host } : {}),
         siblingBlocks,
+        siblingSubtree: subtreeIdentity(other),
         dir: node.dir,
         ratio: clampRatio(node.ratio),
         wasFirst,
@@ -723,7 +750,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
 
 type SiblingTarget =
   | { kind: "pane"; id: number }
-  | { kind: "block"; id: string; host?: string; blockKeys?: string[] };
+  | { kind: "block"; id: string; host?: string; blockKeys?: string[]; subtree?: string };
 
 function subtreeMatchesBlockSet(node: LayoutNode, expectedKeys: string[]): boolean {
   if (expectedKeys.length === 0) return false;
@@ -735,6 +762,35 @@ function subtreeMatchesBlockSet(node: LayoutNode, expectedKeys: string[]): boole
   return actualSorted.every((k, i) => k === expectedSorted[i]);
 }
 
+function splitSubtreeExact(
+  node: LayoutNode,
+  expectedSubtree: string,
+  restoredId: number,
+  dir: SplitDir,
+  ratio: number,
+  restoredFirst: boolean,
+): { node: LayoutNode; changed: boolean } {
+  if (subtreeIdentity(node) === expectedSubtree) {
+    const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+    return {
+      node: {
+        type: "split",
+        dir,
+        ratio: clampRatio(ratio),
+        first: restoredFirst ? restoredLeaf : node,
+        second: restoredFirst ? node : restoredLeaf,
+      },
+      changed: true,
+    };
+  }
+  if (node.type !== "split") return { node, changed: false };
+  const left = splitSubtreeExact(node.first, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (left.changed) return { node: { ...node, first: left.node }, changed: true };
+  const right = splitSubtreeExact(node.second, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (right.changed) return { node: { ...node, second: right.node }, changed: true };
+  return { node, changed: false };
+}
+
 function splitPaneWithOrder(
   node: LayoutNode,
   sibling: SiblingTarget,
@@ -743,7 +799,10 @@ function splitPaneWithOrder(
   ratio: number,
   restoredFirst: boolean,
 ): { node: LayoutNode; changed: boolean } {
-  if (sibling.kind === "block" && sibling.blockKeys && sibling.blockKeys.length > 1) {
+  if (sibling.kind === "block" && sibling.subtree) {
+    const exact = splitSubtreeExact(node, sibling.subtree, restoredId, dir, ratio, restoredFirst);
+    if (exact.changed) return exact;
+  } else if (sibling.kind === "block" && sibling.blockKeys && sibling.blockKeys.length > 1) {
     if (subtreeMatchesBlockSet(node, sibling.blockKeys)) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {
@@ -778,7 +837,7 @@ function splitPaneWithOrder(
     if (
       sibling.kind === "block" &&
       node.id === sibling.id &&
-      normBlockHost(node.host) === normBlockHost(sibling.host)
+      canonicalBlockHost(node.host) === canonicalBlockHost(sibling.host)
     ) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {
@@ -815,6 +874,7 @@ export function reinsertPane(layout: RawLayout, paneId: number, placement: PaneP
             ...(placement.siblingBlocks && placement.siblingBlocks.length > 0
               ? { blockKeys: placement.siblingBlocks.map(blockRefKey) }
               : {}),
+            ...(placement.siblingSubtree ? { subtree: placement.siblingSubtree } : {}),
           };
     const next = mapTabs(layout, (tab) => {
       if (inserted) return tab;

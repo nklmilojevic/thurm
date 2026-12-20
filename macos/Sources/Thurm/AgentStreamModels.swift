@@ -22,6 +22,34 @@ func jsonOptionalClampedUInt32(_ v: Any?) -> UInt32? {
     return nil
 }
 
+/// Decodes a JSON numeric value into `UInt64`, rejecting booleans and non-finite values,
+/// and clamping negative or overflowing numbers rather than trapping.
+func jsonOptionalClampedUInt64(_ v: Any?) -> UInt64? {
+    if let n = v as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+        let objCType = String(cString: n.objCType)
+        switch objCType {
+        case "Q", "L":
+            return n.uint64Value
+        case "q", "i", "l", "s", "c":
+            let s = n.int64Value
+            return s <= 0 ? 0 : UInt64(s)
+        case "B":
+            return nil
+        default:
+            let d = n.doubleValue
+            guard d.isFinite else { return nil }
+            if d <= 0 { return 0 }
+            if d >= Double(UInt64.max) { return UInt64.max }
+            return UInt64(d.rounded(.towardZero))
+        }
+    }
+    if let i = v as? Int { return UInt64(clamping: i) }
+    if let i = v as? Int64 { return UInt64(clamping: i) }
+    if let u = v as? UInt64 { return u }
+    return nil
+}
+
 /// Thread-safe FIFO-bounded value cache keyed by any `Hashable & Sendable` key.
 ///
 /// Replaces bare dictionaries on streaming render paths (`SyntaxHighlightCache`,
@@ -900,6 +928,20 @@ struct AgentToolRun: Identifiable, Equatable, Sendable {
     var completed: Bool
     var timestampMs: UInt64?
 
+    mutating func mergeToolCall(
+        name: String,
+        summary: String,
+        detail: String?,
+        isDiff: Bool,
+        timestampMs: UInt64?
+    ) {
+        if !name.isEmpty { self.name = name }
+        if !summary.isEmpty { self.summary = summary }
+        if let detail { self.detail = detail }
+        if isDiff { self.isDiff = true }
+        if self.timestampMs == nil { self.timestampMs = timestampMs }
+    }
+
     var id: String { callId.isEmpty ? "tool-\(seq)" : "tool-\(seq)-\(callId)" }
 
     init(
@@ -984,6 +1026,18 @@ enum AgentTimelineEntry: Identifiable, Equatable, Sendable {
             case .thinking(let text):
                 entries.append(.thinking(seq: item.seq, text: text))
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
+                if !callId.isEmpty, let idx = toolIndexByCallId[callId],
+                   case .tool(var existing) = entries[idx] {
+                    existing.mergeToolCall(
+                        name: name,
+                        summary: summary,
+                        detail: detail,
+                        isDiff: isDiff,
+                        timestampMs: item.timestampMs
+                    )
+                    entries[idx] = .tool(existing)
+                    continue
+                }
                 let run = AgentToolRun(
                     seq: item.seq,
                     callId: callId,
@@ -2588,6 +2642,22 @@ final class PaneAgentStream: ObservableObject {
                 entries.append(.thinking(seq: item.seq, text: text))
                 _ = appendActivityStep(.thinking(seq: item.seq, text: text), toolTimestampMs: nil)
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
+                if !callId.isEmpty, let loc = toolLocByCallId[callId],
+                   loc.timelineIdx < entries.count,
+                   case .tool(var existing) = entries[loc.timelineIdx] {
+                    let oldTs = existing.timestampMs
+                    existing.mergeToolCall(
+                        name: name,
+                        summary: summary,
+                        detail: detail,
+                        isDiff: isDiff,
+                        timestampMs: item.timestampMs
+                    )
+                    let addedTs = oldTs == nil ? existing.timestampMs : nil
+                    entries[loc.timelineIdx] = .tool(existing)
+                    updateToolInDisplay(at: loc, run: existing, addedTimestampMs: addedTs)
+                    continue
+                }
                 let run = AgentToolRun(
                     seq: item.seq,
                     callId: callId,
@@ -2947,5 +3017,235 @@ final class PaneAgentStream: ObservableObject {
         lastSnapshotMaxSeq = 0
         setSupportState(.unsupported)
         if error != message { error = message }
+    }
+}
+
+// MARK: - ACP (Agent Client Protocol) Models (Shared macOS + iOS)
+
+/// Selectable option advertised by an ACP `session/request_permission` prompt.
+struct AcpPermissionOption: Equatable, Hashable, Sendable, Identifiable {
+    enum Kind: Equatable, Hashable, Sendable {
+        case allowOnce
+        case allowAlways
+        case rejectOnce
+        case rejectAlways
+        case other(String)
+
+        init(raw: String) {
+            switch raw {
+            case "allow_once": self = .allowOnce
+            case "allow_always": self = .allowAlways
+            case "reject_once": self = .rejectOnce
+            case "reject_always": self = .rejectAlways
+            default: self = .other(raw)
+            }
+        }
+
+        var isAllow: Bool {
+            switch self {
+            case .allowOnce, .allowAlways: true
+            case .rejectOnce, .rejectAlways, .other: false
+            }
+        }
+
+        var isReject: Bool {
+            switch self {
+            case .rejectOnce, .rejectAlways: true
+            case .allowOnce, .allowAlways, .other: false
+            }
+        }
+    }
+
+    let optionId: String
+    let name: String
+    let kind: Kind
+
+    var id: String { optionId }
+
+    init(optionId: String, name: String, kind: Kind) {
+        self.optionId = optionId
+        self.name = name
+        self.kind = kind
+    }
+
+    init?(json: [String: Any]) {
+        guard let optionId = json["option_id"] as? String, !optionId.isEmpty else { return nil }
+        let name = (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? optionId
+        let rawKind = json["kind"] as? String ?? ""
+        self.init(optionId: optionId, name: name, kind: Kind(raw: rawKind))
+    }
+}
+
+/// Delivery preference when submitting a prompt to an ACP session.
+enum AcpPromptDelivery: String, Equatable, Hashable, Sendable {
+    case interrupt
+    case followUp = "follow_up"
+}
+
+/// Resolved delivery lane matching `thurm_acp::ext::Lane`.
+enum AcpPromptLane: Equatable, Sendable {
+    case steer
+    case interrupt
+    case queue
+    case prompt
+}
+
+/// Pure state machine matching `thurm_acp::ext::PromptGate`.
+struct AcpPromptGate: Equatable, Sendable {
+    let session: Bool
+    let turn: Bool
+    let stopping: Bool
+    let steering: Bool
+    let steers: Bool
+
+    func lane(delivery: AcpPromptDelivery) -> AcpPromptLane {
+        guard session, !steering else { return .queue }
+        guard turn else { return .prompt }
+        if stopping || delivery == .followUp {
+            return .queue
+        }
+        return steers ? .steer : .interrupt
+    }
+
+    var drains: Bool {
+        session && !turn && !steering
+    }
+}
+
+/// Live subagent entry reported by an ACP session.
+struct AcpSubagentInfo: Equatable, Hashable, Sendable, Identifiable {
+    let id: String
+    let name: String
+    let task: String
+    let state: String
+
+    init(id: String, name: String, task: String, state: String) {
+        self.id = id
+        self.name = name
+        self.task = task
+        self.state = state
+    }
+
+    init?(json: [String: Any]) {
+        guard let id = json["id"] as? String, !id.isEmpty else { return nil }
+        self.id = id
+        self.name = json["name"] as? String ?? ""
+        self.task = json["task"] as? String ?? ""
+        self.state = json["state"] as? String ?? "running"
+    }
+}
+
+/// Live ACP session metadata pushed via `Event::Ext` `"acp.state_changed"`.
+struct AcpSessionState: Equatable, Sendable {
+    let pane: UInt64
+    let agent: String
+    let sessionId: String?
+    let supportsSteering: Bool
+    let supportsFork: Bool
+    let supportsMessageCut: Bool
+    let turnActive: Bool
+    let stopping: Bool
+    let closed: Bool
+    let queueCount: Int
+    let pendingPermissionId: UInt64?
+    let pendingPermissionTitle: String?
+    let pendingPermissionRequest: String?
+    let permissionOptions: [AcpPermissionOption]
+    let subagents: [AcpSubagentInfo]
+    let rewindableMessageIds: [String]
+    let rewindMessageIdsBySeq: [UInt64: String]
+
+    init(
+        pane: UInt64,
+        agent: String,
+        sessionId: String? = nil,
+        supportsSteering: Bool = false,
+        supportsFork: Bool = false,
+        supportsMessageCut: Bool = false,
+        turnActive: Bool = false,
+        stopping: Bool = false,
+        closed: Bool = false,
+        queueCount: Int = 0,
+        pendingPermissionId: UInt64? = nil,
+        pendingPermissionTitle: String? = nil,
+        pendingPermissionRequest: String? = nil,
+        permissionOptions: [AcpPermissionOption] = [],
+        subagents: [AcpSubagentInfo] = [],
+        rewindableMessageIds: [String] = [],
+        rewindMessageIdsBySeq: [UInt64: String] = [:]
+    ) {
+        self.pane = pane
+        self.agent = agent
+        self.sessionId = sessionId
+        self.supportsSteering = supportsSteering
+        self.supportsFork = supportsFork
+        self.supportsMessageCut = supportsMessageCut
+        self.turnActive = turnActive
+        self.stopping = stopping
+        self.closed = closed
+        self.queueCount = queueCount
+        self.pendingPermissionId = pendingPermissionId
+        self.pendingPermissionTitle = pendingPermissionTitle
+        self.pendingPermissionRequest = pendingPermissionRequest
+        self.permissionOptions = permissionOptions
+        self.subagents = subagents
+        self.rewindableMessageIds = rewindableMessageIds
+        self.rewindMessageIdsBySeq = rewindMessageIdsBySeq
+    }
+
+    init?(json: [String: Any]) {
+        guard let paneVal = jsonOptionalClampedUInt64(json["pane"]),
+              let agent = json["agent"] as? String, !agent.isEmpty
+        else { return nil }
+        self.pane = paneVal
+        self.agent = agent
+        self.sessionId = (json["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.supportsSteering = json["supports_steering"] as? Bool ?? false
+        self.supportsFork = json["supports_fork"] as? Bool ?? false
+        self.supportsMessageCut = json["supports_message_cut"] as? Bool ?? false
+        self.turnActive = json["turn_active"] as? Bool ?? false
+        self.stopping = json["stopping"] as? Bool ?? false
+        self.closed = json["closed"] as? Bool ?? false
+        self.queueCount = Int(jsonClampedUInt32(json["queue_count"]))
+        self.pendingPermissionId = jsonOptionalClampedUInt64(json["pending_permission_id"])
+        self.pendingPermissionTitle = (json["pending_permission_title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.pendingPermissionRequest = (json["pending_permission_request"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.permissionOptions = (json["permission_options"] as? [[String: Any]] ?? [])
+            .compactMap(AcpPermissionOption.init(json:))
+        self.subagents = (json["subagents"] as? [[String: Any]] ?? [])
+            .compactMap(AcpSubagentInfo.init(json:))
+        self.rewindableMessageIds = json["rewindable_message_ids"] as? [String] ?? []
+        var bySeq: [UInt64: String] = [:]
+        for entry in (json["rewind_targets"] as? [[String: Any]] ?? []) {
+            if let seq = jsonOptionalClampedUInt64(entry["seq"]),
+               let msgId = entry["message_id"] as? String,
+               !msgId.isEmpty
+            {
+                bySeq[seq] = msgId
+            }
+        }
+        self.rewindMessageIdsBySeq = bySeq
+    }
+
+    var canRewind: Bool {
+        supportsFork && supportsMessageCut && (!rewindableMessageIds.isEmpty || !rewindMessageIdsBySeq.isEmpty)
+    }
+
+    var promptGate: AcpPromptGate {
+        AcpPromptGate(
+            session: sessionId != nil,
+            turn: turnActive,
+            stopping: stopping,
+            steering: false,
+            steers: supportsSteering
+        )
+    }
+
+    func rewindMessageId(forUserSeq seq: UInt64) -> String? {
+        rewindMessageIdsBySeq[seq]
+    }
+
+    func latestRewindableMessageId() -> String? {
+        rewindableMessageIds.last
     }
 }

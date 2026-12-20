@@ -68,6 +68,8 @@ final class TabContentView: NSView {
     var floatingHidden = false
     /// The cards on screen: none while hidden, and never the minimized ones.
     var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
+    /// Tracks stable wait-start timestamps for this tab's urgency-sorted minimized floating pane chips.
+    private(set) var parkedWaitTracker = ParkedPaneWaitTracker()
     let minimizedBar = MinimizedCardsBar()
     /// The chips of minimized cards dragged out of the row, by surface.
     var placedSurfaceChips: [SurfaceKey: MinimizedCardChip] = [:]
@@ -293,7 +295,7 @@ final class TabContentView: NSView {
                 let target = PluginBlockKey(host: host, id: id)
                 return specs.first(where: { $0.key == target })?.key
             }
-            return specs.first(where: { $0.id == id && $0.host == nil })?.key
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })?.key
                 ?? specs.first(where: { $0.id == id })?.key
         }
         let initialFocus: SurfaceKey
@@ -470,11 +472,16 @@ final class TabContentView: NSView {
         for id in Array(chatControllers.keys) where !ids.contains(id) {
             teardownChat(for: id, clearExplicit: true)
         }
+        var addedPanes: [PaneKey] = []
         for id in paneIds where views[id] == nil {
             let view = TerminalView(pane: id)
             view.onSurfaceDrawn = { [weak self] in self?.updateBackdrop() }
             views[id] = view
             addSubview(view, positioned: .below, relativeTo: chrome)
+            addedPanes.append(id)
+        }
+        for id in addedPanes {
+            syncAgentChatMode(for: id, info: SessionManager.shared.panes[id])
         }
 
         let allBrowserSpecs = root.browsers + floating.compactMap(\.browserSpec)
@@ -524,7 +531,7 @@ final class TabContentView: NSView {
                 SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
             }
             ctrl.onDismissUnavailable = { blockId in
-                SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
+                SessionManager.shared.dismissUnavailablePluginBlock(id: blockId, host: spec.effectiveHost)
             }
             blockControllers[spec.key] = ctrl
             if ctrl.view.superview !== self {
@@ -615,6 +622,9 @@ final class TabContentView: NSView {
             set(overlay, 49_000)
         }
         set(dockIndicator, 50_000)
+        if let waitingOverlay = controller?.waitingAgentOverlayIfLoaded, waitingOverlay.superview === self {
+            set(waitingOverlay, 55_000)
+        }
         withUnsafeMutablePointer(to: &rank) { ranks in
             sortSubviews({ a, b, context in
                 let ranks = context!.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
@@ -731,6 +741,12 @@ final class TabContentView: NSView {
             guard let view = pinnedOutputViews[card.id], !view.isHidden else { return false }
             return view.frame.contains(local)
         }) {
+            return super.hitTest(point)
+        }
+        if let overlay = controller?.waitingAgentOverlayIfLoaded,
+           overlay.superview === self,
+           !overlay.isHidden,
+           overlay.frame.contains(local) {
             return super.hitTest(point)
         }
         if cardEdges(at: local) != nil || dividerAt(local) != nil {
@@ -935,6 +951,37 @@ final class TabContentView: NSView {
         updateBackdrop()
         if controller?.selectedTab.content === self {
             controller?.layoutCursorOverlay()
+            controller?.layoutWaitingAgentOverlay()
+            let visiblePaneSet = Set(visiblePaneIds)
+            if layoutClock == nil {
+                if let prev = lastVisiblePaneIds, prev != visiblePaneSet {
+                    lastVisiblePaneIds = visiblePaneSet
+                    scheduleVisibilityRefresh()
+                } else if lastVisiblePaneIds == nil {
+                    lastVisiblePaneIds = visiblePaneSet
+                }
+            }
+        }
+    }
+
+    private var lastVisiblePaneIds: Set<PaneKey>?
+    private var visibilityRefreshScheduled = false
+    /// Test hook overriding the coalesced visibility-change coordinator refresh.
+    var onVisiblePaneSetChangedForTesting: (() -> Void)?
+
+    private func scheduleVisibilityRefresh() {
+        guard !visibilityRefreshScheduled else { return }
+        visibilityRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.visibilityRefreshScheduled = false
+                if let hook = self.onVisiblePaneSetChangedForTesting {
+                    hook()
+                } else {
+                    BringToMiddleCoordinator.shared.refresh()
+                }
+            }
         }
     }
 
@@ -942,7 +989,20 @@ final class TabContentView: NSView {
         var bottom = full.maxY - 10
         layoutPlacedChips(in: full)
         // Chips show while the cards are hidden too: they take no room, and are the way back.
-        let chips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let unsortedChips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let prompts = PendingPermissionStore.shared.prompts
+        let waitStarts = parkedWaitTracker.resolve(
+            for: unsortedChips,
+            panes: SessionManager.shared.panes,
+            prompts: prompts
+        )
+        let chips = ParkedPaneSorter.sort(
+            unsortedChips,
+            enabled: SessionManager.shared.config.parkedUrgencySort,
+            panes: SessionManager.shared.panes,
+            prompts: prompts,
+            waitStarts: waitStarts
+        )
         minimizedBar.surfaces = chips
         minimizedBar.isHidden = chips.isEmpty
         if !chips.isEmpty {
@@ -1934,9 +1994,21 @@ final class TabContentView: NSView {
         setChatActive(target, for: pane, userInitiated: true)
     }
 
+    static func shouldAutoActivateChat(
+        hasAcpSession: Bool,
+        defaultView: AgentDefaultView,
+        supportsChat: Bool,
+        explicitTerminal: Bool,
+        alreadyChat: Bool
+    ) -> Bool {
+        guard supportsChat, !explicitTerminal, !alreadyChat else { return false }
+        return hasAcpSession || defaultView == .chat
+    }
+
     func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?, allowAutoActivate: Bool = true) {
         guard views[pane] != nil else { return }
-        if info?.agent == nil {
+        let hasAcp = SessionManager.shared.agentStreamStore.acpState(for: pane) != nil
+        if info?.agent == nil && !hasAcp {
             explicitTerminalPanes.remove(pane)
             if chatPanes.contains(pane), !explicitChatPanes.contains(pane) {
                 setChatActive(false, for: pane, userInitiated: false)
@@ -1947,10 +2019,13 @@ final class TabContentView: NSView {
         }
         explicitChatPanes.remove(pane)
         if allowAutoActivate,
-           SessionManager.shared.config.agentDefaultView == .chat,
-           SessionManager.shared.supportsAgentChat(for: pane),
-           !explicitTerminalPanes.contains(pane),
-           !chatPanes.contains(pane) {
+           Self.shouldAutoActivateChat(
+               hasAcpSession: hasAcp,
+               defaultView: SessionManager.shared.config.agentDefaultView,
+               supportsChat: SessionManager.shared.supportsAgentChat(for: pane),
+               explicitTerminal: explicitTerminalPanes.contains(pane),
+               alreadyChat: chatPanes.contains(pane)
+           ) {
             setChatActive(true, for: pane, userInitiated: false)
         } else {
             refreshHeaders()

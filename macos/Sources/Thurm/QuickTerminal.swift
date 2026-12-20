@@ -30,9 +30,13 @@ final class QuickTerminalWindow: NSPanel {
             makeKeyAndOrderFront(nil)
             return
         }
-        if event.type == .keyDown,
-           (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
-            return
+        if event.type == .keyDown {
+            if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
+                return
+            }
+            if BringToMiddleCoordinator.shared.shouldRecordTyping(for: event, in: self) {
+                BringToMiddleCoordinator.shared.recordUserTyping()
+            }
         }
         super.sendEvent(event)
     }

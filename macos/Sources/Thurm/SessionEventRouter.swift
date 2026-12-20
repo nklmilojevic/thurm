@@ -8,12 +8,13 @@ extension SessionManager {
         let dict = payload as? [String: Any]
         let key = jsonUInt64(dict?["pane"]).map { PaneKey(host, $0) }
         switch name {
-        case "PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity":
+        case "PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity", "PaneStatus":
             if let info = PaneInfo(json: payload, host: host) { paneInfoUpdated(info) }
         case "PaneExited":
             if let id = key {
                 Notifications.shared.withdraw(pane: id)
                 PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 panes[id]?.alive = false
                 notePaneExited(id, code: jsonInt(dict?["code"]))
                 updateDockBadge()
@@ -22,6 +23,7 @@ extension SessionManager {
         case "PaneClosed":
             if let id = key {
                 PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 PostRebootResumeBannerStore.shared.clearPane(id)
                 Extensions.shared.clearLenses(for: id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
@@ -193,6 +195,9 @@ extension SessionManager {
         PendingPermissionStore.shared.syncPaneInfo(info)
         AgentPromptQueue.shared.handlePaneInfoUpdated(info)
         AgentStreamStore.shared.notePaneInfoUpdated(info)
+        if BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: old, new: info) {
+            BringToMiddleCoordinator.shared.refresh()
+        }
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {
             if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }

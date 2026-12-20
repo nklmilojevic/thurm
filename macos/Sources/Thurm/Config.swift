@@ -339,7 +339,13 @@ final class AppConfig {
     var aiExplain = false
 
     // [agents]
+    static let defaultBringToMiddlePauseMs: UInt64 = 800
+    static let minBringToMiddlePauseMs: UInt64 = 200
+    static let maxBringToMiddlePauseMs: UInt64 = 5000
     var agentDefaultView: AgentDefaultView = .terminal
+    var bringToMiddle = true
+    var bringToMiddlePauseMs: UInt64 = AppConfig.defaultBringToMiddlePauseMs
+    var parkedUrgencySort = true
 
     // [programs]
     var nvimSplitDelegation = true
@@ -624,6 +630,14 @@ final class AppConfig {
             if let view = jsonString(agents["default_view"]).flatMap(AgentDefaultView.init(rawValue:)) {
                 agentDefaultView = view
             }
+            bringToMiddle = jsonBool(agents["bring_to_middle"]) ?? bringToMiddle
+            if let pause = jsonUInt64(agents["bring_to_middle_pause_ms"]) {
+                bringToMiddlePauseMs = min(
+                    max(pause, Self.minBringToMiddlePauseMs),
+                    Self.maxBringToMiddlePauseMs
+                )
+            }
+            parkedUrgencySort = jsonBool(agents["parked_urgency_sort"]) ?? parkedUrgencySort
         }
         if let programs = c["programs"] as? [String: Any] {
             nvimSplitDelegation = jsonBool(programs["nvim_split_delegation"]) ?? nvimSplitDelegation

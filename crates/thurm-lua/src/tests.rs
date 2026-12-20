@@ -4447,6 +4447,290 @@ fn plugin_block_preserves_nulls_queues_interactions_coalesces_and_validates() {
 }
 
 #[test]
+fn plugin_block_failed_init_reports_blocks_init_failed_and_yield_queue_stays_fifo() {
+    struct GateHost {
+        tx: std::sync::mpsc::Sender<(String, Value)>,
+        entered_a: (std::sync::Mutex<bool>, std::sync::Condvar),
+        release_a: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+    impl Host for GateHost {
+        fn call(&self, _plugin: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.tx.send((method.to_owned(), params.clone()));
+            if method == "ui.toast" && params["text"] == "enter-a" {
+                *self.entered_a.0.lock().unwrap() = true;
+                self.entered_a.1.notify_all();
+                let mut g = self.release_a.0.lock().unwrap();
+                while !*g {
+                    let (ng, res) = self
+                        .release_a
+                        .1
+                        .wait_timeout(g, Duration::from_secs(2))
+                        .unwrap();
+                    assert!(!res.timed_out(), "timed out waiting for release_a");
+                    g = ng;
+                }
+            }
+            if method == "blocks.define" {
+                return Ok(json!({ "ok": true }));
+            }
+            if method == "blocks.render" {
+                return Ok(json!({ "seq": 1 }));
+            }
+            if method == "blocks.ready" {
+                return Ok(json!({ "ok": true, "seq": 2 }));
+            }
+            if method == "blocks.init_failed" {
+                return Ok(json!({ "ok": true, "seq": 3 }));
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.tx.send(("report".to_owned(), json!(error)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = Arc::new(GateHost {
+        tx,
+        entered_a: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        release_a: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("bad", {
+            title = "Bad",
+            init = function() error("kaboom") end,
+            view = function() return { nodes = {} } end,
+        })
+        thurm.block.define("fifo", {
+            title = "FIFO",
+            init = function() return { seq = "" } end,
+            key = function(state, key, cx)
+                if key == "A" then
+                    thurm.call("ui.toast", { text = "enter-a" })
+                end
+                state.seq = state.seq .. key
+            end,
+            view = function(state)
+                return { nodes = { { kind = "text", text = state.seq } } }
+            end,
+        })
+    "#;
+    rt.load(spec(95, src, false)).recv().unwrap().unwrap();
+
+    // 1) Throwing init notifies blocks.init_failed before discarding the instance.
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-bad", "plugin": "plugin:test", "kind": "bad", "args": {} }),
+    );
+    let mut saw_failed = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_failed {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("init_failed");
+        if m == "blocks.init_failed" && p["id"] == "blk-bad" {
+            assert!(p["error"].as_str().unwrap_or_default().contains("kaboom"));
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed, "expected blocks.init_failed notice");
+
+    // 2) Yielding first handler keeps B and new key C strictly behind A -> "ABC".
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-fifo", "plugin": "plugin:test", "kind": "fifo", "args": {} }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("fifo ready");
+        if m == "blocks.ready" && p["id"] == "blk-fifo" {
+            break;
+        }
+    }
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "A", "source": "test" }),
+    );
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "B", "source": "test" }),
+    );
+    {
+        let mut g = host.entered_a.0.lock().unwrap();
+        while !*g {
+            let (ng, res) = host
+                .entered_a
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for handler A");
+            g = ng;
+        }
+    }
+    // Send C while A is suspended.
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "C", "source": "test" }),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        *host.release_a.0.lock().unwrap() = true;
+        host.release_a.1.notify_all();
+    }
+    let mut saw_abc = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_abc {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("fifo render");
+        if m == "blocks.render" && p["id"] == "blk-fifo" {
+            let text = p["nodes"][0]["text"].as_str().unwrap_or_default();
+            assert!(
+                text.is_empty() || text == "A" || text == "AB" || text == "ABC",
+                "out-of-order key replay observed: {text:?}"
+            );
+            if text == "ABC" {
+                saw_abc = true;
+            }
+        }
+    }
+    assert!(saw_abc, "expected final state ABC");
+}
+
+#[test]
+fn closed_block_late_init_failure_does_not_poison_replacement() {
+    struct InitGateHost {
+        tx: std::sync::mpsc::Sender<(String, serde_json::Value)>,
+        entered_first: (std::sync::Mutex<u32>, std::sync::Condvar),
+        release_first: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl Host for InitGateHost {
+        fn call(&self, _instance: u64, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+            let _ = self.tx.send((method.to_owned(), params));
+            if method == "ui.confirm" {
+                let mut count = self.entered_first.0.lock().unwrap();
+                *count += 1;
+                let this_call = *count;
+                self.entered_first.1.notify_all();
+                drop(count);
+                if this_call == 1 {
+                    let mut rel = self.release_first.0.lock().unwrap();
+                    while !*rel {
+                        let (ng, res) = self
+                            .release_first
+                            .1
+                            .wait_timeout(rel, Duration::from_secs(2))
+                            .unwrap();
+                        assert!(!res.timed_out(), "timed out waiting for release_first");
+                        rel = ng;
+                    }
+                    return Err("late first init boom".into());
+                }
+            }
+            if method == "blocks.render" {
+                return Ok(json!({ "seq": 1 }));
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.tx.send(("report".to_owned(), json!(error)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = Arc::new(InitGateHost {
+        tx,
+        entered_first: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        release_first: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("racy", {
+            title = "Racy",
+            init = function()
+                local _, err = thurm.call("ui.confirm", { title = "wait" })
+                if err then error(err) end
+                return { ok = true }
+            end,
+            view = function(state)
+                return { nodes = { { kind = "text", text = state.ok and "ready" or "pending" } } }
+            end,
+        })
+    "#;
+    rt.load(spec(96, src, false)).recv().unwrap().unwrap();
+
+    // Start first opening (generation 1) and wait until its init suspends.
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 1 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 1 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for first init");
+            g = ng;
+        }
+    }
+
+    // Close and reopen the same explicit ID with generation 2.
+    rt.notice(96, notice::BLOCK_INVOKE_CLOSE, json!({ "id": "blk-race" }));
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 2 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 2 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for replacement init");
+            g = ng;
+        }
+    }
+
+    // Release first init so it throws; it must NOT send blocks.init_failed.
+    {
+        *host.release_first.0.lock().unwrap() = true;
+        host.release_first.1.notify_all();
+    }
+
+    let mut saw_ready_gen2 = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((m, p)) => {
+                assert_ne!(
+                    m, "blocks.init_failed",
+                    "stale closed init must not report blocks.init_failed: {p}"
+                );
+                if m == "blocks.ready" && p["id"] == "blk-race" && p["generation"] == 2 {
+                    saw_ready_gen2 = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if saw_ready_gen2 => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_ready_gen2, "expected replacement blocks.ready with generation 2");
+}
+
+
+#[test]
 fn lens_define_parse_render_and_undefine() {
     struct LensHost {
         events: Sender<(String, Value)>,

@@ -321,6 +321,7 @@ impl Daemon {
         let unwatch_token = pane.watch_lifecycle.retire();
         st.pty.hangup();
         drop(st);
+        self.acp.close_pane_and_notify(self, id);
         self.transcript_watcher.unwatch(id, &unwatch_token);
         self.remove_sealed_file(stale_seal);
         self.remove_persistent_sealed_file(stale_persist);
@@ -367,6 +368,7 @@ impl Daemon {
             st.pty.hangup();
             (stale, stale_persist, token)
         };
+        self.acp.close_pane_and_notify(self, id);
         self.transcript_watcher.unwatch(id, &unwatch_token);
         self.remove_sealed_file(stale_seal);
         self.remove_persistent_sealed_file(stale_persist);
@@ -796,5 +798,107 @@ mod tests {
             vec![56]
         );
         assert!(q.pop_latest_for_scope_at(&scope, base).0.is_none());
+    }
+
+    #[test]
+    fn quarantine_expiry_and_shutdown_close_acp_sessions() {
+        use std::sync::atomic::AtomicBool;
+        use thurm_config::Config;
+        use thurm_proto::ext::AcpStartRequest;
+        use thurm_proto::{CreatePane, Principal, PrincipalKind};
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "thurm-undo-acp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base_dir.join("daemon.sock"),
+            base_dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, _rx) = daemon.add_client();
+        *client.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+
+        let start_mock_acp = || {
+            let pane_id = daemon
+                .create_pane(
+                    CreatePane {
+                        cwd: Some(base_dir.to_string_lossy().into_owned()),
+                        command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                        ..CreatePane::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args([
+                "--exact",
+                "acp::tests::daemon_acp_manager_round_trip_permissions_fork_queue_cap_and_eof_cleanup",
+                "--nocapture",
+            ]);
+            cmd.env(crate::acp::tests::DAEMON_MOCK_ENV, "1");
+            let agent = thurm_acp::AgentInfo {
+                id: "mock".into(),
+                name: "Mock ACP".into(),
+                cli: None,
+                cli_path: None,
+                launch: thurm_acp::Launch::Command {
+                    program: "/bin/true".into(),
+                    args: vec![],
+                    env: vec![],
+                },
+                source: thurm_acp::Source::Custom,
+                available: true,
+                supports_message_cut: false,
+            };
+            let req = AcpStartRequest {
+                agent: "mock".into(),
+                cwd: Some(base_dir.to_string_lossy().into_owned()),
+                pane: Some(pane_id),
+                ..Default::default()
+            };
+            daemon
+                .acp
+                .start_with_command(&daemon, req, agent, base_dir.clone(), cmd)
+                .unwrap();
+            pane_id
+        };
+
+        let now = Instant::now();
+        let p_exp = start_mock_acp();
+        let p_drain = start_mock_acp();
+        let p_live = start_mock_acp();
+
+        // Quarantined ACP session remains alive until TTL expires.
+        daemon
+            .quarantine_panes_at(&client, vec![p_exp], 30, now)
+            .unwrap();
+        daemon.sweep_expired_undo_quarantine_at(now + Duration::from_secs(29));
+        assert!(daemon.acp.notice_for_pane(p_exp).is_some());
+
+        // TTL expiry finalizes the quarantined pane and closes its ACP session.
+        daemon.sweep_expired_undo_quarantine_at(now + Duration::from_secs(30));
+        assert!(daemon.acp.notice_for_pane(p_exp).is_none());
+
+        // Shutdown drains quarantined panes and closes remaining live ACP sessions.
+        daemon
+            .quarantine_panes_at(&client, vec![p_drain], 30, now)
+            .unwrap();
+        assert!(daemon.acp.notice_for_pane(p_drain).is_some());
+        assert!(daemon.acp.notice_for_pane(p_live).is_some());
+
+        daemon.notify_shutdown();
+        assert!(daemon.acp.notice_for_pane(p_drain).is_none());
+        assert!(daemon.acp.notice_for_pane(p_live).is_none());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

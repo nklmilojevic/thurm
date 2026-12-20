@@ -68,6 +68,20 @@ struct PersistedBlocksFile {
 /// Maximum interactions buffered while a `defer_input` block finishes startup `init`.
 pub(super) const BLOCK_MAX_PENDING_INPUTS: usize = 64;
 
+/// Maximum forwarded interactions awaiting consumption acknowledgment from a `defer_input` owner.
+/// Matches `BLOCK_MAX_PENDING_INTERACTIONS` in `prelude.lua`.
+pub(super) const BLOCK_MAX_IN_FLIGHT_INPUTS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteFinish {
+    /// Snapshot renamed and directory `fsync` succeeded.
+    Synced,
+    /// Snapshot renamed (live on disk) but directory `fsync` failed; retry durability later.
+    RenamedNeedsSync,
+    /// Failed before rename; previous `blocks.json` remains intact.
+    FailedBeforeRename,
+}
+
 #[derive(Debug)]
 pub(super) enum WriteBlocksError {
     /// Failed before `renameat`; the previous `blocks.json` remains intact on disk.
@@ -109,8 +123,11 @@ struct BlockTypeRecord {
 
 struct BlockRecord {
     owner_client_id: u64,
+    generation: u64,
     persistable: bool,
     ready: bool,
+    track_in_flight: bool,
+    in_flight_inputs: usize,
     pending_inputs: VecDeque<PendingBlockInput>,
     info: BlockInfo,
     args: Value,
@@ -167,12 +184,18 @@ pub(super) struct BlockRegistry {
     /// Keys included in an in-flight snapshot captured under `blocks_save_lock` whose disk write
     /// has not finished yet. Closing any key here still requests a rewrite after the write ends.
     pending_on_disk: Option<BTreeSet<(String, String)>>,
+    /// Set when `renameat` succeeded (new snapshot is live on disk) but the subsequent directory
+    /// `fsync` failed. Stays true until a later snapshot write completes its directory sync, so
+    /// retrying a close can still re-attempt durability even after the block is gone from memory
+    /// and `on_disk`.
+    dir_sync_dirty: bool,
     /// Rate limit budget for lifecycle mutations (`define`, `undefine`, `open`, `close`, `render`,
     /// `save_state`). Kept separate from interaction traffic so key repeat cannot block closing.
     rate_limits: HashMap<u64, TokenBucket>,
     /// Separate per-client rate limit budget for `dispatch_key` and `dispatch_event`.
     interaction_rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
+    generation_seq: u64,
 }
 
 impl BlockRegistry {
@@ -224,6 +247,11 @@ impl BlockRegistry {
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation_seq = self.generation_seq.saturating_add(1);
+        self.generation_seq
     }
 
     pub(super) fn snapshot_persisted(&self) -> Result<(Vec<u8>, BTreeSet<PersistedBlockKey>), String> {
@@ -283,18 +311,32 @@ impl BlockRegistry {
     pub(super) fn finish_persisted_write(
         &mut self,
         keys: BTreeSet<(String, String)>,
-        committed: bool,
+        outcome: WriteFinish,
     ) {
         self.pending_on_disk = None;
-        if committed {
-            self.on_disk = keys;
+        match outcome {
+            WriteFinish::Synced => {
+                self.on_disk = keys;
+                self.dir_sync_dirty = false;
+            }
+            WriteFinish::RenamedNeedsSync => {
+                self.on_disk = keys;
+                self.dir_sync_dirty = true;
+            }
+            WriteFinish::FailedBeforeRename => {}
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dir_sync_dirty(&self) -> bool {
+        self.dir_sync_dirty
     }
 
     #[cfg(test)]
     pub(super) fn mark_persisted_on_disk(&mut self, keys: BTreeSet<(String, String)>) {
         self.pending_on_disk = None;
         self.on_disk = keys;
+        self.dir_sync_dirty = false;
     }
 
     fn key_on_or_pending_disk(&self, key: &PersistedBlockKey) -> bool {
@@ -387,6 +429,7 @@ impl BlockRegistry {
                 break;
             }
             let seq = self.next_seq();
+            let generation = self.next_generation();
             let binfo = BlockInfo {
                 id: p.id.clone(),
                 plugin: p.plugin.clone(),
@@ -398,6 +441,8 @@ impl BlockRegistry {
                 dock: Vec::new(),
                 has_rendered: false,
                 initializing: defer_input,
+                init_failed: false,
+                init_error: None,
                 updated_seq: seq,
             };
             let init = BlockInvokeInit {
@@ -407,13 +452,17 @@ impl BlockRegistry {
                 pane: p.pane,
                 args: p.args.clone(),
                 saved: p.saved.clone(),
+                generation,
             };
             self.blocks.insert(
                 p.id.clone(),
                 BlockRecord {
                     owner_client_id: client_id,
+                    generation,
                     persistable: true,
                     ready: !defer_input,
+                    track_in_flight: defer_input,
+                    in_flight_inputs: 0,
                     pending_inputs: VecDeque::new(),
                     info: binfo.clone(),
                     args: p.args,
@@ -550,18 +599,84 @@ impl BlockRegistry {
             if existing.info.plugin != plugin || existing.info.kind != params.kind {
                 return Err(format!("block id {id:?} is already in use"));
             }
-            return Ok(OpenedBlock {
-                info: existing.info.clone(),
-                owner_client_id: existing.owner_client_id,
-                init: BlockInvokeInit {
-                    id: existing.info.id.clone(),
-                    plugin: existing.info.plugin.clone(),
-                    kind: existing.info.kind.clone(),
-                    pane: existing.info.pane,
-                    args: existing.args.clone(),
-                    saved: existing.saved.clone(),
+            if !existing.info.init_failed {
+                return Ok(OpenedBlock {
+                    info: existing.info.clone(),
+                    owner_client_id: existing.owner_client_id,
+                    init: BlockInvokeInit {
+                        id: existing.info.id.clone(),
+                        plugin: existing.info.plugin.clone(),
+                        kind: existing.info.kind.clone(),
+                        pane: existing.info.pane,
+                        args: existing.args.clone(),
+                        saved: existing.saved.clone(),
+                        generation: existing.generation,
+                    },
+                    newly_opened: false,
+                    split: params.split,
+                    background: params.background,
+                });
+            }
+            // Previous startup init failed terminally: preserve saved state and retry init.
+            let prev = self.blocks.remove(&id).expect("checked present above");
+            let saved = if persistable {
+                self.persisted
+                    .get(&(plugin.clone(), id.clone()))
+                    .filter(|p| p.kind == params.kind)
+                    .map(|p| p.saved.clone())
+                    .unwrap_or(prev.saved)
+            } else {
+                prev.saved
+            };
+            let args = params.args.unwrap_or(prev.args);
+            let title = params.title.unwrap_or(default_title);
+            let pane = params.pane.or(prev.info.pane);
+            let seq = self.next_seq();
+            let generation = self.next_generation();
+            let info = BlockInfo {
+                id: id.clone(),
+                plugin: plugin.clone(),
+                kind: params.kind.clone(),
+                title,
+                icon: default_icon,
+                pane,
+                nodes: Vec::new(),
+                dock: Vec::new(),
+                has_rendered: false,
+                initializing: defer_input,
+                init_failed: false,
+                init_error: None,
+                updated_seq: seq,
+            };
+            let init = BlockInvokeInit {
+                id: id.clone(),
+                plugin,
+                kind: params.kind,
+                pane,
+                args: args.clone(),
+                saved: saved.clone(),
+                generation,
+            };
+            self.blocks.insert(
+                id,
+                BlockRecord {
+                    owner_client_id,
+                    generation,
+                    persistable,
+                    ready: !defer_input,
+                    track_in_flight: defer_input,
+                    in_flight_inputs: 0,
+                    pending_inputs: VecDeque::new(),
+                    info: info.clone(),
+                    args,
+                    saved,
                 },
-                newly_opened: false,
+            );
+            return Ok(OpenedBlock {
+                info,
+                owner_client_id,
+                init,
+                newly_opened: true,
                 split: params.split,
                 background: params.background,
             });
@@ -607,6 +722,7 @@ impl BlockRegistry {
         let args = params.args.unwrap_or(Value::Null);
         let title = params.title.unwrap_or(default_title);
         let seq = self.next_seq();
+        let generation = self.next_generation();
         let info = BlockInfo {
             id: id.clone(),
             plugin: plugin.clone(),
@@ -618,6 +734,8 @@ impl BlockRegistry {
             dock: Vec::new(),
             has_rendered: false,
             initializing: defer_input,
+            init_failed: false,
+            init_error: None,
             updated_seq: seq,
         };
         let init = BlockInvokeInit {
@@ -627,13 +745,17 @@ impl BlockRegistry {
             pane: params.pane,
             args: args.clone(),
             saved: saved.clone(),
+            generation,
         };
         self.blocks.insert(
             id,
             BlockRecord {
                 owner_client_id,
+                generation,
                 persistable,
                 ready: !defer_input,
+                track_in_flight: defer_input,
+                in_flight_inputs: 0,
                 pending_inputs: VecDeque::new(),
                 info: info.clone(),
                 args,
@@ -685,19 +807,20 @@ impl BlockRegistry {
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
                 let removed = self.persisted.remove(&key).is_some();
-                removed || self.key_on_or_pending_disk(&key)
+                removed || self.key_on_or_pending_disk(&key) || self.dir_sync_dirty
             } else {
                 let before = self.persisted.len();
                 self.persisted.retain(|(_, pid), _| pid != id);
                 let removed = self.persisted.len() != before;
-                removed || self.id_on_or_pending_disk(id)
+                removed || self.id_on_or_pending_disk(id) || self.dir_sync_dirty
             };
             return Ok((None, persist_needed));
         };
 
         let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
         let removed_persisted = self.persisted.remove(&pkey).is_some();
-        let persist_needed = removed_persisted || self.key_on_or_pending_disk(&pkey);
+        let persist_needed =
+            removed_persisted || self.key_on_or_pending_disk(&pkey) || self.dir_sync_dirty;
         let seq = self.next_seq();
         let closed = ClosedBlock {
             owner_client_id: rec.owner_client_id,
@@ -748,6 +871,7 @@ impl BlockRegistry {
         &mut self,
         client_id: u64,
         id: &str,
+        generation: Option<u64>,
     ) -> Result<(BlockInfo, u64, Vec<PendingBlockDispatch>), String> {
         validate_widget_id(id)?;
         let seq = self.next_seq();
@@ -758,10 +882,18 @@ impl BlockRegistry {
         if rec.owner_client_id != client_id {
             return Err("only the owning plugin may mark this block ready".into());
         }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
+        if rec.info.init_failed {
+            return Err("block failed to initialize".into());
+        }
         rec.ready = true;
         rec.info.initializing = false;
         rec.info.updated_seq = seq;
-        let drained = rec
+        let drained: Vec<PendingBlockDispatch> = rec
             .pending_inputs
             .drain(..)
             .map(|item| match item {
@@ -769,7 +901,83 @@ impl BlockRegistry {
                 PendingBlockInput::Key(k) => PendingBlockDispatch::Key(k),
             })
             .collect();
+        if rec.track_in_flight {
+            rec.in_flight_inputs = rec.in_flight_inputs.saturating_add(drained.len());
+        }
         Ok((rec.info.clone(), rec.owner_client_id, drained))
+    }
+
+    /// Releases `count` in-flight interaction slots after the owning plugin consumes them.
+    pub(super) fn ack_inputs(
+        &mut self,
+        client_id: u64,
+        id: &str,
+        generation: Option<u64>,
+        count: usize,
+    ) -> Result<(), String> {
+        validate_widget_id(id)?;
+        let rec = self
+            .blocks
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown block {id:?}"))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may acknowledge block input".into());
+        }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
+        rec.in_flight_inputs = rec.in_flight_inputs.saturating_sub(count);
+        Ok(())
+    }
+
+    /// Marks a block's startup `init` as terminally failed: drops queued interactions, refuses
+    /// further input, keeps any persisted state intact for retry, and emits an updated snapshot.
+    pub(super) fn mark_init_failed(
+        &mut self,
+        client_id: u64,
+        id: &str,
+        generation: Option<u64>,
+        error: Option<String>,
+    ) -> Result<BlockInfo, String> {
+        validate_widget_id(id)?;
+        let sanitized_error = error
+            .map(|s| {
+                let mut truncated = String::new();
+                for ch in s.chars() {
+                    if ch.is_control() && ch != ' ' && ch != '\t' {
+                        truncated.push(' ');
+                    } else if truncated.len() + ch.len_utf8() <= 512 {
+                        truncated.push(ch);
+                    } else {
+                        break;
+                    }
+                }
+                truncated
+            })
+            .filter(|s| !s.is_empty());
+        let seq = self.next_seq();
+        let rec = self
+            .blocks
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown block {id:?}"))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may report initialization failure".into());
+        }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
+        rec.ready = false;
+        rec.in_flight_inputs = 0;
+        rec.pending_inputs.clear();
+        rec.info.initializing = false;
+        rec.info.init_failed = true;
+        rec.info.init_error = sanitized_error;
+        rec.info.updated_seq = seq;
+        Ok(rec.info.clone())
     }
 
     /// Saves `params.state` for a live block. Returns `true` when the block is persistable and
@@ -846,7 +1054,11 @@ impl BlockRegistry {
             kind: rec.info.kind.clone(),
             event: params,
             source,
+            generation: rec.generation,
         };
+        if rec.info.init_failed {
+            return Err("block failed to initialize; retry opening it".into());
+        }
         if !rec.ready {
             if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
                 return Err("block is busy initializing; try again shortly".into());
@@ -854,6 +1066,12 @@ impl BlockRegistry {
             rec.pending_inputs
                 .push_back(PendingBlockInput::Event(invoke));
             return Ok(DispatchOutcome::Queued);
+        }
+        if rec.track_in_flight {
+            if rec.in_flight_inputs >= BLOCK_MAX_IN_FLIGHT_INPUTS {
+                return Err("block is busy processing input; try again shortly".into());
+            }
+            rec.in_flight_inputs += 1;
         }
         Ok(DispatchOutcome::SendNow(DispatchedBlockEvent {
             owner_client_id: rec.owner_client_id,
@@ -880,7 +1098,11 @@ impl BlockRegistry {
             key: params.key,
             modifiers: params.modifiers,
             source,
+            generation: rec.generation,
         };
+        if rec.info.init_failed {
+            return Err("block failed to initialize; retry opening it".into());
+        }
         if !rec.ready {
             if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
                 return Err("block is busy initializing; try again shortly".into());
@@ -888,6 +1110,12 @@ impl BlockRegistry {
             rec.pending_inputs
                 .push_back(PendingBlockInput::Key(invoke));
             return Ok(DispatchOutcome::Queued);
+        }
+        if rec.track_in_flight {
+            if rec.in_flight_inputs >= BLOCK_MAX_IN_FLIGHT_INPUTS {
+                return Err("block is busy processing input; try again shortly".into());
+            }
+            rec.in_flight_inputs += 1;
         }
         Ok(DispatchOutcome::SendNow(DispatchedBlockKey {
             owner_client_id: rec.owner_client_id,
@@ -2043,14 +2271,14 @@ mod tests {
         assert!(persist_needed);
 
         // Simulate post-rename sync failure: captured snapshot is live on disk.
-        reg.finish_persisted_write(keys, true);
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
         assert!(reg.on_disk.contains(&("plugin:demo".into(), "n-1".into())));
 
         // Write the first snapshot, then rewrite after close, and verify n-1 is absent on reload.
         write_blocks_file(&tmp, &bytes).unwrap();
         let (rewrite_bytes, rewrite_keys) = reg.snapshot_persisted_for_write().unwrap();
         write_blocks_file(&tmp, &rewrite_bytes).unwrap();
-        reg.finish_persisted_write(rewrite_keys, true);
+        reg.finish_persisted_write(rewrite_keys, WriteFinish::Synced);
         let reloaded = BlockRegistry::load_from_dir(&tmp);
         assert!(!reloaded.persisted.contains_key(&("plugin:demo".into(), "n-1".into())));
     }
@@ -2210,7 +2438,7 @@ mod tests {
         assert!(rendered.has_rendered);
 
         // Marking ready clears initializing and drains queued inputs in FIFO order.
-        let (ready_info, owner, drained) = reg.mark_ready(1, "s-1").unwrap();
+        let (ready_info, owner, drained) = reg.mark_ready(1, "s-1", None).unwrap();
         assert!(!ready_info.initializing);
         assert_eq!(owner, 1);
         assert_eq!(drained.len(), BLOCK_MAX_PENDING_INPUTS);
@@ -2218,6 +2446,307 @@ mod tests {
         assert!(matches!(
             &drained[BLOCK_MAX_PENDING_INPUTS - 1],
             PendingBlockDispatch::Key(k) if k.key == format!("k{}", BLOCK_MAX_PENDING_INPUTS - 1)
+        ));
+    }
+
+    #[test]
+    fn dir_sync_debt_forces_retry_on_subsequent_absent_close() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "notes".into(),
+                title: "Notes".into(),
+                icon: None,
+                description: None,
+                defer_input: false,
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "notes".into(),
+                id: Some("n-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "n-1".into(),
+                state: serde_json::json!({"ok": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let (_, keys) = reg.snapshot_persisted_for_write().unwrap();
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+
+        // First close removes the block and needs persistence.
+        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+
+        // Simulate post-rename dir fsync failure: renamed snapshot no longer contains n-1,
+        // but dir_sync_dirty must stay true so retrying close asks to sync again.
+        let (_, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert!(empty_keys.is_empty());
+        reg.finish_persisted_write(empty_keys.clone(), WriteFinish::RenamedNeedsSync);
+        assert!(reg.dir_sync_dirty());
+
+        let (closed_retry, persist_retry) =
+            reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(closed_retry.is_none());
+        assert!(persist_retry);
+
+        // Successful sync clears the debt.
+        reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+        let (_, persist_clean) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(!persist_clean);
+    }
+
+    #[test]
+    fn failed_init_transitions_to_terminal_state_and_allows_retry_with_saved_state() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "flaky".into(),
+                title: "Flaky".into(),
+                icon: None,
+                description: None,
+                defer_input: true,
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "flaky".into(),
+                id: Some("f-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "f-1".into(),
+                state: serde_json::json!({"draft": "keep-me"}),
+            },
+            now,
+        )
+        .unwrap();
+
+        let queued = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "f-1".into(),
+                    key: "a".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                now,
+            )
+            .unwrap();
+        assert!(matches!(queued, DispatchOutcome::Queued));
+
+        // Non-owner cannot mark init failed.
+        assert!(
+            reg.mark_init_failed(2, "f-1", None, Some("spoof".into()))
+                .is_err()
+        );
+
+        // Owner marks init failed: clears queue, rejects input, preserves saved state.
+        let failed = reg
+            .mark_init_failed(1, "f-1", None, Some("boom".into()))
+            .unwrap();
+        assert!(failed.init_failed);
+        assert!(!failed.initializing);
+        assert_eq!(failed.init_error.as_deref(), Some("boom"));
+        assert!(reg.mark_ready(1, "f-1", None).is_err());
+        assert!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "f-1".into(),
+                    key: "b".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                now + std::time::Duration::from_millis(120),
+            )
+            .is_err()
+        );
+
+        // Retrying open_block re-runs init with preserved saved state.
+        let retried = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "flaky".into(),
+                    id: Some("f-1".into()),
+                    ..Default::default()
+                },
+                now + std::time::Duration::from_millis(240),
+            )
+            .unwrap();
+        assert!(retried.newly_opened);
+        assert!(retried.info.initializing);
+        assert!(!retried.info.init_failed);
+        assert_eq!(retried.init.saved, serde_json::json!({"draft": "keep-me"}));
+    }
+
+    #[test]
+    fn stale_generation_init_failed_and_in_flight_queue_bound() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "bounded".into(),
+                title: "Bounded".into(),
+                defer_input: true,
+                ..Default::default()
+            },
+            false,
+            now,
+        )
+        .unwrap();
+
+        let first = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "bounded".into(),
+                    id: Some("b-1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let gen1 = first.init.generation;
+        reg.close_block(1, Some("plugin:demo"), "b-1", now).unwrap();
+
+        let second = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "bounded".into(),
+                    id: Some("b-1".into()),
+                    ..Default::default()
+                },
+                now + std::time::Duration::from_millis(100),
+            )
+            .unwrap();
+        let gen2 = second.init.generation;
+        assert_ne!(gen1, gen2);
+
+        // Stale generation from first opening cannot poison or mark ready the replacement.
+        assert!(
+            reg.mark_init_failed(1, "b-1", Some(gen1), Some("old boom".into()))
+                .is_err()
+        );
+        assert!(reg.mark_ready(1, "b-1", Some(gen1)).is_err());
+
+        // Replacement marks ready and accepts up to BLOCK_MAX_IN_FLIGHT_INPUTS, then rejects.
+        reg.mark_ready(1, "b-1", Some(gen2)).unwrap();
+        for i in 0..BLOCK_MAX_IN_FLIGHT_INPUTS {
+            let t = now + std::time::Duration::from_secs(2) + std::time::Duration::from_millis(i as u64 * 120);
+            let out = reg
+                .dispatch_key(
+                    2,
+                    BlockKeyParams {
+                        id: "b-1".into(),
+                        key: format!("k{i}"),
+                        modifiers: Vec::new(),
+                    },
+                    "app".into(),
+                    t,
+                )
+                .unwrap();
+            assert!(matches!(out, DispatchOutcome::SendNow(_)));
+        }
+        let full_t = now + std::time::Duration::from_secs(30);
+        let err = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "overflow".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t,
+            )
+            .err()
+            .expect("full in-flight queue must reject before acknowledging");
+        assert!(err.contains("busy"), "unexpected error: {err}");
+
+        // Repeating mark_ready for the current generation must preserve outstanding input credits.
+        reg.mark_ready(1, "b-1", Some(gen2)).unwrap();
+        let err = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "after-repeat-ready".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(120),
+            )
+            .err()
+            .expect("repeat mark_ready must not reset in-flight input count");
+        assert!(err.contains("busy"), "unexpected error: {err}");
+
+        // Stale generation ack is rejected and does not free capacity.
+        assert!(reg.ack_inputs(1, "b-1", Some(gen1), 1).is_err());
+        assert!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "still-full".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(240),
+            )
+            .is_err()
+        );
+
+        // Current generation ack frees one slot.
+        reg.ack_inputs(1, "b-1", Some(gen2), 1).unwrap();
+        assert!(matches!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "fits".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(360),
+            )
+            .unwrap(),
+            DispatchOutcome::SendNow(_)
         ));
     }
 }

@@ -1469,6 +1469,7 @@ impl Daemon {
             return;
         }
         log::info!("pane {} exited ({code:?})", pane.id);
+        self.acp.close_pane_and_notify(self, pane.id);
         self.emit(
             HookEvent::PaneExited.name(),
             Some(&info),

@@ -1187,7 +1187,13 @@ pub(crate) fn ignore_sigpipe() {
 /// [`thurm_proto::CAP_PANE_UID`] so pane snapshots and undo replies carry non-reused pane UIDs.
 pub const THURM_CONNECT_FLAG_PANE_UID: u64 = 1 << 0;
 
-pub(crate) const KNOWN_CONNECT_FLAGS: u64 = THURM_CONNECT_FLAG_PANE_UID;
+/// Opt-in flag for `thurm_connect_with_flags`, `thurm_connect_socket_with_flags`, and
+/// `thurm_direct_connect_host_with_flags`: advertises [`thurm_proto::CAP_AGENT_STATUS_SINCE`] so
+/// pane snapshots carry `status_since_ms`.
+pub const THURM_CONNECT_FLAG_AGENT_STATUS_SINCE: u64 = 1 << 1;
+
+pub(crate) const KNOWN_CONNECT_FLAGS: u64 =
+    THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE;
 
 fn validate_connect_flags(flags: u64, err: *mut *mut c_char) -> bool {
     if flags & !KNOWN_CONNECT_FLAGS != 0 {
@@ -1371,6 +1377,9 @@ unsafe fn connect_to(
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
     if flags & THURM_CONNECT_FLAG_PANE_UID != 0 {
         capabilities.push(thurm_proto::CAP_PANE_UID);
+    }
+    if flags & THURM_CONNECT_FLAG_AGENT_STATUS_SINCE != 0 {
+        capabilities.push(thurm_proto::CAP_AGENT_STATUS_SINCE);
     }
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
@@ -16698,9 +16707,10 @@ command_glob = "sudo *"
         let c_sock = CString::new(sock_path.to_str().unwrap()).unwrap();
         let c_name = CString::new("ffi-flag-test").unwrap();
         let c_cap = CString::new(thurm_proto::CAP_PANE_UID).unwrap();
+        let c_status_cap = CString::new(thurm_proto::CAP_AGENT_STATUS_SINCE).unwrap();
 
         unsafe {
-            // 1. Legacy zero-flags wrapper must NOT advertise CAP_PANE_UID.
+            // 1. Legacy zero-flags wrapper must NOT advertise CAP_PANE_UID or CAP_AGENT_STATUS_SINCE.
             let mut err: *mut c_char = std::ptr::null_mut();
             let legacy = thurm_connect_socket(
                 c_sock.as_ptr(),
@@ -16718,15 +16728,23 @@ command_glob = "sudo *"
                 !legacy_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
                 "thurm_connect_socket must not advertise CAP_PANE_UID: {legacy_caps:?}"
             );
+            assert!(
+                !legacy_caps
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE),
+                "thurm_connect_socket must not advertise CAP_AGENT_STATUS_SINCE: {legacy_caps:?}"
+            );
             assert!(!thurm_has_capability(legacy, c_cap.as_ptr()));
+            assert!(!thurm_has_capability(legacy, c_status_cap.as_ptr()));
             thurm_disconnect(legacy);
 
-            // 2. Flag-aware connector with THURM_CONNECT_FLAG_PANE_UID MUST advertise CAP_PANE_UID.
+            // 2. Flag-aware connector with THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE
+            //    MUST advertise both capabilities.
             let opted = thurm_connect_socket_with_flags(
                 c_sock.as_ptr(),
                 std::ptr::null(),
                 c_name.as_ptr(),
-                THURM_CONNECT_FLAG_PANE_UID,
+                THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE,
                 None,
                 None,
                 std::ptr::null_mut(),
@@ -16738,6 +16756,12 @@ command_glob = "sudo *"
             assert!(
                 opted_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
                 "thurm_connect_socket_with_flags(THURM_CONNECT_FLAG_PANE_UID) must advertise CAP_PANE_UID: {opted_caps:?}"
+            );
+            assert!(
+                opted_caps
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE),
+                "thurm_connect_socket_with_flags(THURM_CONNECT_FLAG_AGENT_STATUS_SINCE) must advertise CAP_AGENT_STATUS_SINCE: {opted_caps:?}"
             );
             assert!(thurm_has_capability(opted, c_cap.as_ptr()));
             thurm_disconnect(opted);

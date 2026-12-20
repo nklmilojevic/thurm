@@ -16,6 +16,7 @@ thurm-lens.workspace = true
 thurm-client.workspace = true
 thurm-config.workspace = true
 thurm-term.workspace = true
+thurm-acp = { path = "../thurm-acp" }
 thurm-lua = { path = "../thurm-lua" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

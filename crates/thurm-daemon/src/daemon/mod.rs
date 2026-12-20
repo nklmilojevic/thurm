@@ -131,6 +131,9 @@ use crate::upgrade;
 use crate::user_exec;
 use crate::worker_pool::{PoolPermit, WorkerPool};
 
+#[cfg(test)]
+pub(crate) use agents::sweep_expired_agent_stream;
+#[cfg(not(test))]
 use agents::sweep_expired_agent_stream;
 #[allow(unused_imports)]
 pub(crate) use panes::interactive_qos;
@@ -1259,6 +1262,9 @@ pub struct Client {
     /// Accepts `PaneIdentity` snapshots with non-reused per-pane `uid` alongside `updated_at_ms`
     /// and `shell_title` ([`thurm_proto::CAP_PANE_UID`]).
     pub pane_uid: AtomicBool,
+    /// Accepts `PaneStatus` snapshots with `status_since_ms` alongside `updated_at_ms`,
+    /// `shell_title`, and optional per-pane `uid` ([`thurm_proto::CAP_AGENT_STATUS_SINCE`]).
+    pub pane_status_since: AtomicBool,
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
@@ -1352,8 +1358,11 @@ pub struct Client {
     /// plugin even after the `Instance` record is removed.
     pub is_script: AtomicBool,
     /// Client advertised [`thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT`] and understands `plugin_block`
-    /// layout nodes, floating plugin blocks, and opaque future nodes.
+    /// layout nodes and floating plugin blocks.
     pub plugin_block_layout: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_OPAQUE_LAYOUT_NODES`] and preserves unrecognized
+    /// future layout nodes and `floating_order` references losslessly.
+    pub opaque_layout_nodes: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
@@ -1431,6 +1440,7 @@ impl Client {
             agent_activity: AtomicBool::new(false),
             pane_titles: AtomicBool::new(false),
             pane_uid: AtomicBool::new(false),
+            pane_status_since: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
             agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
@@ -1471,6 +1481,7 @@ impl Client {
             plugin: Mutex::new(None),
             is_script: AtomicBool::new(false),
             plugin_block_layout: AtomicBool::new(false),
+            opaque_layout_nodes: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),
@@ -2443,7 +2454,8 @@ pub(crate) fn deflate_mode_from(
     }
 }
 
-fn is_droppable_event(msg: &ServerMessage) -> bool {
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn is_droppable_event(msg: &ServerMessage) -> bool {
     match msg {
         ServerMessage::Response { .. } => false,
         ServerMessage::Event(ev) => match ev {
@@ -2451,6 +2463,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::PaneActivity(_)
             | Event::PaneTitles(_)
             | Event::PaneIdentity(_)
+            | Event::PaneStatus(_)
             | Event::PaneExited { .. }
             | Event::Bell { .. }
             | Event::Notify { .. }
@@ -2515,7 +2528,8 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
             Event::PaneInfo(info)
             | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
             | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
-            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }),
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. })
+            | Event::PaneStatus(thurm_proto::PaneStatus { info, .. }),
         ) => Some(info.id),
         _ => None,
     }
@@ -2556,6 +2570,7 @@ fn classify_outbound(
                         | Response::PanesWithActivity(_)
                         | Response::PanesWithTitles(_)
                         | Response::PanesWithIdentity(_)
+                        | Response::PanesWithStatus(_)
                         | Response::UndoRestored { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
@@ -2628,7 +2643,8 @@ fn classify_outbound(
             Event::PaneInfo(info)
             | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
             | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
-            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }) => {
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. })
+            | Event::PaneStatus(thurm_proto::PaneStatus { info, .. }) => {
                 let (active, empty) = client.active_flags(info.id);
                 if active || empty {
                     Lane::Normal
@@ -2673,6 +2689,13 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(16)
                     .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(pi.uid.len()),
+            ),
+            Event::PaneStatus(ps) => (
+                false,
+                pane_info_weight(&ps.info)
+                    .saturating_add(32)
+                    .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
             ),
             Event::Ext { name, payload } => {
                 (false, name.len().saturating_add(payload.len()).max(256))
@@ -2842,6 +2865,20 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(16)
                     .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(pi.uid.len()),
+                Response::PanesWithStatus(list) => list
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(32)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                            .saturating_add(p.uid.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::PaneStatus(ps) => pane_info_weight(&ps.info)
+                    .saturating_add(32)
+                    .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -3107,6 +3144,7 @@ fn event_pane_id(event: &Event) -> Option<PaneId> {
         Event::PaneActivity(pa) => Some(pa.info.id),
         Event::PaneTitles(pt) => Some(pt.info.id),
         Event::PaneIdentity(pi) => Some(pi.info.id),
+        Event::PaneStatus(ps) => Some(ps.info.id),
         Event::AgentStream(d) => Some(d.pane),
         Event::AgentStreamV2(d) => Some(d.pane),
         Event::ClipboardStore { .. }
@@ -3323,6 +3361,12 @@ pub(super) const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) struct CachedAgentStream {
     pub(super) stream: crate::agent_stream::AgentStream,
     pub(super) last_used: Instant,
+    /// True while a live ACP session owns this pane's stream (prevents TTL eviction).
+    pub(super) acp_live: bool,
+    /// True when this cached stream contains (or contained) ACP transcript items (excluded from Share).
+    pub(super) acp_history: bool,
+    /// Generation of the owning ACP session (prevents late updates/teardown from reopening/closing a newer stream).
+    pub(super) acp_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4322,6 +4366,8 @@ pub struct Daemon {
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
     pub(super) agent_stream_pool: WorkerPool,
+    /// Live ACP (Agent Client Protocol) sessions keyed by pane id.
+    pub(crate) acp: Arc<crate::acp::AcpManager>,
     /// OS-native filesystem watcher (`kqueue` / `inotify`) for active subscribed transcripts.
     pub(super) transcript_watcher: Arc<crate::transcript_watch::TranscriptWatcher>,
     /// Single lazily-spawned trailing timer for suppressed 40 ms PTY-output wakes.
@@ -4850,6 +4896,7 @@ impl Daemon {
             ),
             hook_pool: WorkerPool::new("hook", 16, 48),
             agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
+            acp: Arc::new(crate::acp::AcpManager::new()),
             transcript_watcher,
             pty_wake_scheduler,
             started_at: Instant::now(),
@@ -4965,6 +5012,7 @@ impl Daemon {
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
+        self.acp.shutdown();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
             self.remove_sealed_file(stale);
@@ -5324,7 +5372,22 @@ impl Daemon {
                     && c.share_permits_pane_cached(pane)
                 {
                     if pane_titles_only {
-                        if c.pane_uid.load(Ordering::Relaxed)
+                        if c.pane_status_since.load(Ordering::Relaxed)
+                            && let Event::PaneTitles(ref pt) = event
+                        {
+                            let uid = c
+                                .pane_uid
+                                .load(Ordering::Relaxed)
+                                .then(|| pane_uid.clone())
+                                .flatten();
+                            c.send(ServerMessage::Event(Event::PaneStatus(
+                                thurm_proto::PaneStatus::from_info(
+                                    pt.info.clone(),
+                                    pt.shell_title.clone(),
+                                    uid,
+                                ),
+                            )));
+                        } else if c.pane_uid.load(Ordering::Relaxed)
                             && let Some(ref uid) = pane_uid
                             && let Event::PaneTitles(ref pt) = event
                         {
@@ -5337,6 +5400,21 @@ impl Daemon {
                             )));
                         } else if c.pane_titles.load(Ordering::Relaxed) {
                             c.send(ServerMessage::Event(event.clone()));
+                        }
+                    } else if pane_info && c.pane_status_since.load(Ordering::Relaxed) {
+                        if let Event::PaneInfo(ref info) = event {
+                            let uid = c
+                                .pane_uid
+                                .load(Ordering::Relaxed)
+                                .then(|| pane_uid.clone())
+                                .flatten();
+                            c.send(ServerMessage::Event(Event::PaneStatus(
+                                thurm_proto::PaneStatus::from_info(
+                                    info.clone(),
+                                    shell_title.clone(),
+                                    uid,
+                                ),
+                            )));
                         }
                     } else if pane_info
                         && c.pane_uid.load(Ordering::Relaxed)
@@ -5398,7 +5476,22 @@ impl Daemon {
             };
             if pane_titles_only {
                 if !ui_only || app || c.state_events.load(Ordering::Relaxed) {
-                    if c.pane_uid.load(Ordering::Relaxed)
+                    if c.pane_status_since.load(Ordering::Relaxed)
+                        && let Event::PaneTitles(ref pt) = event
+                    {
+                        let uid = c
+                            .pane_uid
+                            .load(Ordering::Relaxed)
+                            .then(|| pane_uid.clone())
+                            .flatten();
+                        c.send(ServerMessage::Event(Event::PaneStatus(
+                            thurm_proto::PaneStatus::from_info(
+                                pt.info.clone(),
+                                pt.shell_title.clone(),
+                                uid,
+                            ),
+                        )));
+                    } else if c.pane_uid.load(Ordering::Relaxed)
                         && let Some(ref uid) = pane_uid
                         && let Event::PaneTitles(ref pt) = event
                     {
@@ -5414,7 +5507,22 @@ impl Daemon {
                     }
                 }
             } else if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
-                if pane_info
+                if pane_info && c.pane_status_since.load(Ordering::Relaxed) {
+                    if let Event::PaneInfo(ref info) = event {
+                        let uid = c
+                            .pane_uid
+                            .load(Ordering::Relaxed)
+                            .then(|| pane_uid.clone())
+                            .flatten();
+                        c.send(ServerMessage::Event(Event::PaneStatus(
+                            thurm_proto::PaneStatus::from_info(
+                                info.clone(),
+                                shell_title.clone(),
+                                uid,
+                            ),
+                        )));
+                    }
+                } else if pane_info
                     && c.pane_uid.load(Ordering::Relaxed)
                     && let Some(ref uid) = pane_uid
                 {

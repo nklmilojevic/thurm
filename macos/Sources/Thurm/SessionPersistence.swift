@@ -478,6 +478,7 @@ extension SessionManager {
             refreshSidebars()
             reconcileCompareGroups()
             for c in liveControllers { c.updateTitle() }
+            BringToMiddleCoordinator.shared.refresh()
         }
         lastLayoutJSON = buildLayout().jsonString()
     }
@@ -830,6 +831,7 @@ extension SessionManager {
         }
         SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
         ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        BringToMiddleCoordinator.shared.refreshTheme()
     }
 
     /// View > Theme > Browse Themes…: every theme in a filterable list. Moving through it shows
@@ -980,6 +982,7 @@ extension SessionManager {
         updateDockBadge()
         updateSecureInput()
         MenuBarController.shared.applyConfig(config)
+        BringToMiddleCoordinator.shared.applyConfig()
         SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
         ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
         SettingsWindow.shared.reload()

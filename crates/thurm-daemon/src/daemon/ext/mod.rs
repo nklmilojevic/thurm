@@ -169,9 +169,14 @@ fn over_tailnet(client: &Client, method: &str) -> bool {
         | method::PLUGINS_LIST
         | method::UI_WIDGETS_LIST
         | method::BLOCKS_TYPES
-        | method::BLOCKS_LIST => true,
+        | method::BLOCKS_LIST
+        | method::ACP_AGENTS => true,
         method::LENSES_LIST | method::LENSES_GET => !client.is_share_or_pending(),
-        method::ACTIONS_RUN | method::UI_REPLY => {
+        method::ACTIONS_RUN
+        | method::UI_REPLY
+        | method::ACP_STEER
+        | method::ACP_PERMISSION
+        | method::ACP_CANCEL => {
             client.remote_ext_ui.load(Ordering::Relaxed)
                 || client.mobile_ext_ui.load(Ordering::Relaxed)
         }
@@ -215,6 +220,28 @@ fn is_isolated_web_or_mobile(c: &Client) -> bool {
         && (c.mobile_ext_ui.load(Ordering::Relaxed)
             || c.mobile.load(Ordering::Relaxed)
             || c.widget_actions.load(Ordering::Relaxed))
+}
+
+fn client_can_manage_acp(client: &Client) -> bool {
+    client.is_verified_local_peer()
+        && !client.mobile.load(Ordering::Relaxed)
+        && !client.mobile_ext_ui.load(Ordering::Relaxed)
+        && !client.remote_ext_ui.load(Ordering::Relaxed)
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !client.widget_actions.load(Ordering::Relaxed)
+}
+
+fn client_can_control_acp(client: &Client) -> bool {
+    if client.is_share_or_pending() {
+        return false;
+    }
+    if client_is_remote(client) {
+        return client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed);
+    }
+    client.is_verified_local_peer()
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !is_non_promptable_web_or_mobile(client)
 }
 
 fn is_non_promptable_web_or_mobile(c: &Client) -> bool {
@@ -1278,13 +1305,14 @@ impl Daemon {
             }
             method::BLOCKS_READY => {
                 let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let (info, owner_client_id, drained) = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
                         return Err("this client was disconnected".into());
                     }
-                    blocks.mark_ready(client.id, id)?
+                    blocks.mark_ready(client.id, id, generation)?
                 };
                 self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
                 if let Some(owner) = self.live_client(owner_client_id) {
@@ -1301,6 +1329,38 @@ impl Daemon {
                 }
                 Ok(json!({ "ok": true, "seq": info.updated_seq }))
             }
+            method::BLOCKS_INIT_FAILED => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let error = p.get("error").and_then(Value::as_str).map(str::to_owned);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let info = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.mark_init_failed(client.id, id, generation, error)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                Ok(json!({ "ok": true, "seq": info.updated_seq }))
+            }
+            method::BLOCKS_INPUT_ACK => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let count = p
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .unwrap_or(1)
+                    .min(blocks::BLOCK_MAX_IN_FLIGHT_INPUTS);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let mut blocks = self.ext.blocks.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("this client was disconnected".into());
+                }
+                blocks.ack_inputs(client.id, id, generation, count)?;
+                Ok(json!({ "ok": true }))
+            }
             method::BLOCKS_LIST => {
                 let list = self.ext.blocks.lock().list_blocks();
                 serde_json::to_value(list).map_err(|e| e.to_string())
@@ -1313,6 +1373,7 @@ impl Daemon {
                     ));
                 }
                 let render: ext::BlockRenderParams = params(p)?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let info = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -1480,6 +1541,67 @@ impl Daemon {
                 };
                 self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(view));
                 Ok(json!(view))
+            }
+            method::ACP_AGENTS => {
+                let config = self.config.read().clone();
+                let agents = self.acp.list_agents(&config);
+                serde_json::to_value(agents).map_err(|e| e.to_string())
+            }
+            method::ACP_START => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.start is local-only".into());
+                }
+                let req: ext::AcpStartRequest = params(p)?;
+                let resp = self.acp.start(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_STEER => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.steer is not permitted for this client".into());
+                }
+                let req: ext::AcpSteerRequest = params(p)?;
+                let resp = self.acp.steer(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_PERMISSION => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.permission is not permitted for this client".into());
+                }
+                let req: ext::AcpPermissionRequest = params(p)?;
+                self.acp.answer_permission(self, req)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_REWIND => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.rewind is local-only".into());
+                }
+                let req: ext::AcpRewindRequest = params(p)?;
+                let notice = self.acp.rewind(self, req)?;
+                serde_json::to_value(notice).map_err(|e| e.to_string())
+            }
+            method::ACP_FORK => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.fork is local-only".into());
+                }
+                let req: ext::AcpForkRequest = params(p)?;
+                let resp = self.acp.fork(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_CANCEL => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.cancel is not permitted for this client".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                self.acp.cancel(self, pane)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_CLOSE => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.close is local-only".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                self.acp.close_pane_and_notify(self, pane);
+                Ok(json!({ "ok": true }))
             }
             other => self.plugin_method(client, other, p),
         }
@@ -2299,18 +2421,28 @@ impl Daemon {
             .map_err(|e| format!("failed to encode plugin blocks: {e}"))?;
         match blocks::write_blocks_file(&self.state_dir, &bytes) {
             Ok(()) => {
-                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::Synced);
                 Ok(())
             }
             Err(blocks::WriteBlocksError::PostRenameSync(e)) => {
-                // Rename succeeded, so the new snapshot IS live on disk.
-                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                // Rename succeeded, so the new snapshot IS live on disk, but keep dir-sync debt
+                // dirty so a retried close attempts durability again.
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::RenamedNeedsSync);
                 Err(format!(
                     "failed to sync plugin blocks directory after rename: {e}"
                 ))
             }
             Err(blocks::WriteBlocksError::PreRename(e)) => {
-                self.ext.blocks.lock().finish_persisted_write(keys, false);
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::FailedBeforeRename);
                 Err(format!("failed to persist plugin blocks: {e}"))
             }
         }
@@ -3753,6 +3885,208 @@ mod tests {
         assert_eq!(
             normalize_open_target_with(&file_url, None, Some("zed")).unwrap(),
             percent_encode_file_path(&canon_projects.join("README"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn over_tailnet_enforces_acp_authorization_boundary() {
+        let plain = Client::new_with_queue(1, crate::daemon::ClientSendQueue::new());
+        plain.remote_ext_ui.store(false, Ordering::Relaxed);
+        plain.mobile_ext_ui.store(false, Ordering::Relaxed);
+        assert!(over_tailnet(&plain, method::ACP_AGENTS));
+        for m in [
+            method::ACP_START,
+            method::ACP_STEER,
+            method::ACP_PERMISSION,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CANCEL,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&plain, m), "plain remote client must not call {m}");
+        }
+
+        let authorized = Client::new_with_queue(2, crate::daemon::ClientSendQueue::new());
+        authorized.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(over_tailnet(&authorized, method::ACP_AGENTS));
+        assert!(over_tailnet(&authorized, method::ACP_STEER));
+        assert!(over_tailnet(&authorized, method::ACP_PERMISSION));
+        assert!(over_tailnet(&authorized, method::ACP_CANCEL));
+        for m in [
+            method::ACP_START,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&authorized, m), "local-only {m} must never be allowed over tailnet");
+        }
+    }
+
+    #[test]
+    fn ext_call_fails_closed_for_acp_auth_and_broadcast_excludes_share() {
+        let base = std::env::temp_dir().join(format!("thurm-acp-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("daemon.sock");
+        let daemon = crate::daemon::Daemon::new(
+            thurm_config::Config::default(),
+            sock,
+            base.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let uid = unsafe { libc::getuid() };
+
+        let make_local = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(id, crate::daemon::ClientSendQueue::new()));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                uid: Some(uid),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        // None principal fails closed for ALL mutating ACP methods with authorization errors
+        // (payloads are valid so a bypassed auth check cannot pass by failing deserialization).
+        let acp_cases = [
+            (
+                method::ACP_START,
+                json!({ "agent": "claude", "pane": 1 }),
+                "acp.start is local-only",
+            ),
+            (
+                method::ACP_STEER,
+                json!({ "pane": 1, "text": "hello" }),
+                "acp.steer is not permitted for this client",
+            ),
+            (
+                method::ACP_PERMISSION,
+                json!({ "pane": 1, "prompt_id": 1, "cancelled": true }),
+                "acp.permission is not permitted for this client",
+            ),
+            (
+                method::ACP_REWIND,
+                json!({ "pane": 1, "message_id": "m1" }),
+                "acp.rewind is local-only",
+            ),
+            (
+                method::ACP_FORK,
+                json!({ "pane": 1 }),
+                "acp.fork is local-only",
+            ),
+            (
+                method::ACP_CANCEL,
+                json!({ "pane": 1 }),
+                "acp.cancel is not permitted for this client",
+            ),
+            (
+                method::ACP_CLOSE,
+                json!({ "pane": 1 }),
+                "acp.close is local-only",
+            ),
+        ];
+        let none_principal =
+            Arc::new(Client::new_with_queue(10, crate::daemon::ClientSendQueue::new()));
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&none_principal, m, payload.clone())
+                .expect_err(&format!("None principal must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for None principal");
+        }
+
+        // Share client fails closed on all mutating ACP methods even with local principal.
+        let share = make_local(11);
+        share.share_authenticated.store(true, Ordering::Release);
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&share, m, payload.clone())
+                .expect_err(&format!("Share client must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for Share client");
+        }
+
+        // passive_ui fails closed on both manage and control methods.
+        let passive = make_local(12);
+        passive.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&passive));
+        assert!(!client_can_control_acp(&passive));
+
+        // mobile_ext_ui and remote_ext_ui cannot manage, only control when remote.
+        let local_mobile_ext = make_local(13);
+        local_mobile_ext.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_mobile_ext));
+
+        let local_remote_ext = make_local(14);
+        local_remote_ext.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_remote_ext));
+
+        let remote_ui = Arc::new(Client::new_with_queue(15, crate::daemon::ClientSendQueue::new()));
+        *remote_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_ui.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_ui));
+        assert!(client_can_control_acp(&remote_ui));
+
+        let remote_mobile_ui =
+            Arc::new(Client::new_with_queue(16, crate::daemon::ClientSendQueue::new()));
+        *remote_mobile_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_mobile_ui.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_mobile_ui));
+        assert!(client_can_control_acp(&remote_mobile_ui));
+
+        // Verified plain local peer can manage and control.
+        let local_ok = make_local(17);
+        assert!(client_can_manage_acp(&local_ok));
+        assert!(client_can_control_acp(&local_ok));
+
+        // broadcast_acp_notice delivers to eligible UI/ext clients and excludes Share guests
+        // and unverified remote ext clients without trusted UI capability.
+        let ui_client = make_local(20);
+        ui_client.ext_ui.store(true, Ordering::Relaxed);
+        let unverified_remote =
+            Arc::new(Client::new_with_queue(23, crate::daemon::ClientSendQueue::new()));
+        unverified_remote.ext_ui.store(true, Ordering::Relaxed);
+        let share_client =
+            Arc::new(Client::new_with_queue(21, crate::daemon::ClientSendQueue::new()));
+        share_client.ext_ui.store(true, Ordering::Relaxed);
+        share_client.share_authenticated.store(true, Ordering::Release);
+        let plain_client =
+            Arc::new(Client::new_with_queue(22, crate::daemon::ClientSendQueue::new()));
+        {
+            let mut clients = daemon.clients.lock();
+            clients.insert(ui_client.id, Arc::clone(&ui_client));
+            clients.insert(unverified_remote.id, Arc::clone(&unverified_remote));
+            clients.insert(share_client.id, Arc::clone(&share_client));
+            clients.insert(plain_client.id, Arc::clone(&plain_client));
+        }
+        daemon.broadcast_acp_notice(&ext::AcpStateNotice {
+            pane: 9,
+            agent: "claude".into(),
+            ..Default::default()
+        });
+        let ui_msgs = ui_client.queue.close();
+        assert!(ui_msgs.iter().any(|m| matches!(
+            m.msg,
+            crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
+                if name == notice::ACP_STATE_CHANGED
+        )));
+        assert!(
+            unverified_remote.queue.close().is_empty(),
+            "Unverified remote client without remote_ext_ui/mobile_ext_ui must not receive acp.state_changed"
+        );
+        assert!(
+            share_client.queue.close().is_empty(),
+            "Share guest must never receive acp.state_changed"
+        );
+        assert!(
+            plain_client.queue.close().is_empty(),
+            "Plain non-ext client must not receive acp.state_changed"
         );
 
         let _ = std::fs::remove_dir_all(&base);
