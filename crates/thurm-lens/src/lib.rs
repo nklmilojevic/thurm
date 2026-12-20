@@ -1161,7 +1161,7 @@ mod tests {
         );
 
         let rg_single_dir_trailing_slash = apply_builtin_lens(
-            "rg --heading -n -B 1 needle 2026-src/",
+            "rg --heading -H -n -B 1 needle 2026-src/",
             b"2026-src/lib.rs\n9-context line\n10:needle\n",
             Some(0),
             &[],
@@ -1176,6 +1176,52 @@ mod tests {
             (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
             ("2026-src/lib.rs", "10")
         );
+
+        // Paths supplied via `--in` / `--in0` make filename emission ambiguous unless `-H` is explicit.
+        for cmd in [
+            "rg --heading -n --in paths.txt needle",
+            "rg --heading -n --in=paths.txt needle",
+            "rg --heading -n --in0 paths.txt needle",
+            "rg --heading -n --in0=paths.txt needle",
+        ] {
+            let res = apply_builtin_lens(cmd, b"9-before\n10:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+        let rg_in_with_h = apply_builtin_lens(
+            "rg --heading -H -n --in paths.txt needle",
+            b"2026-notes.txt\n9-before\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_in_with_h.nodes[1] else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
+            ("2026-notes.txt", "10")
+        );
+
+        // Single-file input with leading context must not accept a digit-dash path prefix as a heading.
+        for cmd in [
+            "rg --heading -n -B 1 needle 9-notes.txt",
+            "rg --heading -nB1 needle 9-notes.txt",
+            "rg --heading -nC2 needle 9-notes.txt",
+            "rg --heading -n --before-context=1 needle 9-notes.txt",
+            "rg --heading -n --context=2 needle 9-notes.txt",
+            "rg --heading -n --passthru needle 9-notes.txt",
+        ] {
+            let res = apply_builtin_lens(
+                cmd,
+                b"9-notes.txt/example\n10:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
 
         // Unqualified digit-dash context under a single digit-dash input path is still rejected.
         let rg_single_digit_file = apply_builtin_lens(

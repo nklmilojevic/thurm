@@ -77,11 +77,27 @@ enum HeadingMode<'a> {
     /// unknown flag ambiguity).
     Always,
     /// A single explicit input path was given without `-H`; ripgrep emits headings only when that
-    /// path is a directory, in which case heading lines are rooted under `<dir>/`.
-    SinglePath(&'a str),
-    /// `--heading` was explicit without `-H`, and an unrecognized flag made the positional count
-    /// ambiguous. Do not force digit-dash lines as headings.
+    /// path is a directory, in which case heading lines are rooted under `<dir>/`. When leading
+    /// context is possible, a path-prefixed line like `9-notes.txt/example` cannot be told apart
+    /// from context line 9 solely by its prefix.
+    SinglePath {
+        path: &'a str,
+        has_leading_context: bool,
+    },
+    /// `--heading` was explicit without `-H`, and an unrecognized flag or input-list flag made the
+    /// path count ambiguous. Do not force digit-dash lines as headings.
     Ambiguous,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingValue {
+    None,
+    Other,
+    ContextCount,
+}
+
+fn is_nonzero_or_unparsed_context_count(value: &str) -> bool {
+    !matches!(value.parse::<usize>(), Ok(0))
 }
 
 fn is_under_single_path(candidate: &str, single_path: &str) -> bool {
@@ -225,16 +241,25 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
     let mut heading = false;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
+    let mut has_leading_context = false;
     let mut ambiguous_args = false;
     let mut positionals = 0usize;
     let mut first_pos: Option<&str> = None;
     let mut second_pos: Option<&str> = None;
-    let mut skip_value = false;
+    let mut pending_value = PendingValue::None;
     let mut after_dashdash = false;
     for arg in &cmd.args {
-        if skip_value {
-            skip_value = false;
-            continue;
+        match pending_value {
+            PendingValue::ContextCount => {
+                has_leading_context |= is_nonzero_or_unparsed_context_count(arg);
+                pending_value = PendingValue::None;
+                continue;
+            }
+            PendingValue::Other => {
+                pending_value = PendingValue::None;
+                continue;
+            }
+            PendingValue::None => {}
         }
         if after_dashdash {
             match positionals {
@@ -254,23 +279,40 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             "--no-heading" => heading = false,
             "-H" | "--with-filename" => with_filename = Some(true),
             "-I" | "--no-filename" => with_filename = Some(false),
+            "--passthru" | "--passthrough" => has_leading_context = true,
+            "-B" | "-C" | "--before-context" | "--context" => {
+                pending_value = PendingValue::ContextCount;
+            }
+            s if s.starts_with("--before-context=") => {
+                has_leading_context |=
+                    is_nonzero_or_unparsed_context_count(&s["--before-context=".len()..]);
+            }
+            s if s.starts_with("--context=") => {
+                has_leading_context |= is_nonzero_or_unparsed_context_count(&s["--context=".len()..]);
+            }
+            "--in" | "--in0" => {
+                ambiguous_args = true;
+                pending_value = PendingValue::Other;
+            }
+            s if s.starts_with("--in=") || s.starts_with("--in0=") => {
+                ambiguous_args = true;
+            }
             "-e" | "-f" | "--regexp" | "--file" => {
                 has_explicit_pattern = true;
-                skip_value = true;
+                pending_value = PendingValue::Other;
             }
             s if s.starts_with("--regexp=") || s.starts_with("--file=") => {
                 has_explicit_pattern = true;
             }
-            "-g" | "-G" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
-            | "-d" | "-E" | "--glob" | "--glob-not" | "--iglob" | "--ignore-file" | "--type"
-            | "--type-not" | "--type-add" | "--type-clear" | "--max-count" | "--max-bytes"
-            | "--after-context" | "--before-context" | "--context" | "--max-columns"
-            | "--threads" | "--replace" | "--color" | "--colors" | "--encoding"
-            | "--max-depth" | "--maxdepth" | "--max-filesize" | "--sort" | "--sortr"
-            | "--context-separator" | "--field-context-separator"
+            "-g" | "-G" | "-t" | "-T" | "-m" | "-A" | "-M" | "-j" | "-r" | "-d" | "-E"
+            | "--glob" | "--glob-not" | "--iglob" | "--ignore-file" | "--type" | "--type-not"
+            | "--type-add" | "--type-clear" | "--max-count" | "--max-bytes" | "--after-context"
+            | "--max-columns" | "--threads" | "--replace" | "--color" | "--colors"
+            | "--encoding" | "--max-depth" | "--maxdepth" | "--max-filesize" | "--sort"
+            | "--sortr" | "--context-separator" | "--field-context-separator"
             | "--field-match-separator" | "--path-separator" | "--pre" | "--pre-glob"
             | "--engine" | "--dfa-size-limit" | "--regex-size-limit" | "--hostname-bin"
-            | "--hyperlink-format" | "--generate" | "--in" | "--in0" => skip_value = true,
+            | "--hyperlink-format" | "--generate" => pending_value = PendingValue::Other,
             s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                 // Grouped short flags (e.g. `-nI`, `-nH`, `-nB1`, `-nB 1`, `-efoo`).
                 // Flags taking a value consume the rest of this arg, or the next arg if empty.
@@ -283,14 +325,22 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
                         'e' | 'f' => {
                             has_explicit_pattern = true;
                             if !has_inline_rest {
-                                skip_value = true;
+                                pending_value = PendingValue::Other;
                             }
                             break;
                         }
-                        'g' | 'G' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r'
-                        | 'd' | 'E' => {
+                        'B' | 'C' => {
+                            if has_inline_rest {
+                                let rest = &tail[idx + ch.len_utf8()..];
+                                has_leading_context |= is_nonzero_or_unparsed_context_count(rest);
+                            } else {
+                                pending_value = PendingValue::ContextCount;
+                            }
+                            break;
+                        }
+                        'g' | 'G' | 't' | 'T' | 'm' | 'A' | 'M' | 'j' | 'r' | 'd' | 'E' => {
                             if !has_inline_rest {
-                                skip_value = true;
+                                pending_value = PendingValue::Other;
                             }
                             break;
                         }
@@ -337,7 +387,10 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             };
             if path_count == 1 {
                 match single_path {
-                    Some(path) => HeadingMode::SinglePath(path),
+                    Some(path) => HeadingMode::SinglePath {
+                        path,
+                        has_leading_context,
+                    },
                     None => HeadingMode::Ambiguous,
                 }
             } else {
@@ -374,8 +427,12 @@ pub fn parse(
         }
         let heading_allowed = match heading_mode {
             HeadingMode::Always => true,
-            HeadingMode::SinglePath(single) => {
-                !is_heading_context_line(t) || is_under_single_path(t, single)
+            HeadingMode::SinglePath {
+                path,
+                has_leading_context,
+            } => {
+                !is_heading_context_line(t)
+                    || (!has_leading_context && is_under_single_path(t, path))
             }
             HeadingMode::Disabled | HeadingMode::Ambiguous => !is_heading_context_line(t),
         };
