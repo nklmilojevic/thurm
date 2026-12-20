@@ -831,7 +831,7 @@ mod tests {
 
         // #32: search.rg path with spaces
         let rg_sp = apply_builtin_lens(
-            "rg --no-heading -n foo",
+            "rg --no-heading -H -n foo",
             b"a.txt:1:foo\nmy notes.txt:2:foo bar\n",
             Some(0),
             &[],
@@ -1317,7 +1317,8 @@ mod tests {
             assert!(res.is_none(), "expected None for `{cmd}`");
         }
 
-        // Effective `-I` / `--no-filename`, or `--no-heading` when filenames are not guaranteed,
+        // Effective `-I` / `--no-filename`, or `--no-heading` when filenames are not guaranteed
+        // (single file, implicit stdin with 0 paths, explicit `-` stdin, or ambiguous flags),
         // must not run the filename-prefixed flat parser on filename-free output.
         for cmd in [
             "rg --no-heading -I -n -B 1 needle notes.txt",
@@ -1326,10 +1327,50 @@ mod tests {
             "rg -I -n -B 1 needle notes.txt",
             "rg --heading -I -n -B 1 needle notes.txt",
             "rg --no-heading -n -B 1 needle notes.txt",
+            "rg --no-heading -n needle",
+            "rg --no-heading -n needle -",
+            "rg --no-heading -n needle -- -",
             "rg --no-heading -n -B 1 --unknown-flag val needle",
         ] {
             let res = apply_builtin_lens(cmd, b"1-before\n2:123:needle\n", Some(0), &[]).unwrap();
             assert!(res.is_none(), "expected None for `{cmd}`");
         }
+
+        // Flat search of a single directory keeps the Native view when every match row is rooted
+        // under that directory (including when `-` is the pattern rather than stdin).
+        for (cmd, output, expected_text) in [
+            ("rg --no-heading -n needle src/", b"src/lib.rs:10:needle\n".as_slice(), "needle"),
+            ("rg --no-heading -n needle src", b"src/lib.rs:10:needle\n".as_slice(), "needle"),
+            ("rg --no-heading -n - src/", b"src/lib.rs:10:-\n".as_slice(), "-"),
+        ] {
+            let res = apply_builtin_lens(cmd, output, Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert_eq!(rows.len(), 1, "expected 1 row for `{cmd}`");
+            assert_eq!(
+                (
+                    rows[0].cells[0].as_str(),
+                    rows[0].cells[1].as_str(),
+                    rows[0].cells[2].as_str(),
+                ),
+                ("src/lib.rs", "10", expected_text),
+                "unexpected row for `{cmd}`"
+            );
+        }
+
+        // Mixed output under FlatSinglePath where any row escapes the directory falls back to raw.
+        assert!(
+            apply_builtin_lens(
+                "rg --no-heading -n needle src/",
+                b"src/lib.rs:10:needle\n2:123:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

@@ -74,8 +74,13 @@ enum HeadingMode<'a> {
     /// Output format is incompatible with the `(File, Line, Match)` lens (`--vimgrep`, `--column`,
     /// effective `-I` / `--no-filename`, or `--no-heading` when filenames are not guaranteed).
     Unsupported,
-    /// Explicit `--no-heading` with filenames guaranteed (skip heading probe entirely).
+    /// Explicit `--no-heading` with filenames guaranteed (explicit `-H`, or 2+ explicit paths
+    /// with no unknown flag or stdin ambiguity; skip heading probe entirely).
     Flat,
+    /// Explicit `--no-heading` with a single explicit path and no `-H`. Skip the heading probe,
+    /// and accept flat output only when every parsed match row's file path is rooted under this
+    /// path (so directory searches keep the Native view while single-file output stays Raw).
+    FlatSinglePath(&'a str),
     /// Headings with filenames are NOT known to be emitted (no `--heading`).
     Disabled,
     /// Filenames are guaranteed to be emitted (explicit `-H`, or 0 / 2+ explicit paths with no
@@ -249,6 +254,7 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
     let mut has_leading_context = false;
+    let mut has_stdin_path = false;
     let mut ambiguous_args = false;
     let mut positionals = 0usize;
     let mut first_pos: Option<&str> = None;
@@ -269,6 +275,9 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             PendingValue::None => {}
         }
         if after_dashdash {
+            if (has_explicit_pattern || positionals > 0) && arg == "-" {
+                has_stdin_path = true;
+            }
             match positionals {
                 0 => first_pos = Some(arg.as_str()),
                 1 => second_pos = Some(arg.as_str()),
@@ -370,6 +379,9 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
                 }
             }
             _ => {
+                if (has_explicit_pattern || positionals > 0) && arg == "-" {
+                    has_stdin_path = true;
+                }
                 match positionals {
                     0 => first_pos = Some(arg.as_str()),
                     1 => second_pos = Some(arg.as_str()),
@@ -387,11 +399,22 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
     } else {
         positionals.saturating_sub(1)
     };
+    let single_path = if has_explicit_pattern {
+        (positionals == 1).then_some(first_pos).flatten()
+    } else {
+        (path_count == 1).then_some(second_pos).flatten()
+    };
     if heading == Some(false) {
-        return if with_filename == Some(true) || (!ambiguous_args && path_count != 1) {
-            HeadingMode::Flat
-        } else {
-            HeadingMode::Unsupported
+        return match with_filename {
+            Some(true) => HeadingMode::Flat,
+            Some(false) => HeadingMode::Unsupported,
+            None if ambiguous_args || has_stdin_path => HeadingMode::Unsupported,
+            None if path_count >= 2 => HeadingMode::Flat,
+            None if path_count == 1 => match single_path {
+                Some(path) if path != "-" => HeadingMode::FlatSinglePath(path),
+                _ => HeadingMode::Unsupported,
+            },
+            None => HeadingMode::Unsupported,
         };
     }
     if heading != Some(true) {
@@ -404,11 +427,6 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             if ambiguous_args {
                 return HeadingMode::Ambiguous;
             }
-            let single_path = if has_explicit_pattern {
-                (positionals == 1).then_some(first_pos).flatten()
-            } else {
-                (path_count == 1).then_some(second_pos).flatten()
-            };
             if path_count == 1 {
                 match single_path {
                     Some(path) => HeadingMode::SinglePath {
@@ -437,7 +455,10 @@ pub fn parse(
     if matches!(heading_mode, HeadingMode::Unsupported) {
         return None;
     }
-    let is_flat = matches!(heading_mode, HeadingMode::Flat);
+    let is_flat = matches!(
+        heading_mode,
+        HeadingMode::Flat | HeadingMode::FlatSinglePath(_)
+    );
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
@@ -462,6 +483,7 @@ pub fn parse(
             } => !has_leading_context && is_under_single_path(t, path),
             HeadingMode::Unsupported
             | HeadingMode::Flat
+            | HeadingMode::FlatSinglePath(_)
             | HeadingMode::Disabled
             | HeadingMode::Ambiguous => false,
         };
@@ -490,6 +512,11 @@ pub fn parse(
             continue;
         }
         if let Some(m) = parse_match_line(t) {
+            if let HeadingMode::FlatSinglePath(path) = heading_mode
+                && !is_under_single_path(&m.file, path)
+            {
+                return None;
+            }
             files.insert(m.file.clone());
             matches.push(m);
             expect_heading = false;
