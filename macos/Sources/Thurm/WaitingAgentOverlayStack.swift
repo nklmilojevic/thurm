@@ -715,7 +715,7 @@ struct BringToMiddleState: Equatable, Sendable {
         let comparisonPrompt = FallbackPromptText(
             detail: rawDetail,
             agentMessage: agent.message,
-            oscTitle: info.leadProgram?.title,
+            oscTitle: (info.leadProgram?.id.isEmpty == false) ? info.leadProgram?.title : nil,
             oscMessage: info.leadProgram?.message
         )
         let safeTitle = TerminalURLPolicy.sanitizedDisplayString(

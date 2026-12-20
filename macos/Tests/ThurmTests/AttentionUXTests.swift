@@ -2403,6 +2403,101 @@ final class AttentionUXTests: XCTestCase {
         XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.oscTitle, "Delete files")
     }
 
+    func testDeferredRootOSCRecordSurvivesTitleChangeLiveAndAfterReconnect() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(943)),
+            focused: PaneKey.local(943),
+            zoomed: nil,
+            title: "Root OSC Topic Change",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-root-osc-topic"
+        let rootPane = PaneKey(remoteHost, 24)
+        let t0 = Date(timeIntervalSince1970: 39_500)
+        var connected = Set<HostId>([remoteHost])
+        let rootFirst = try makePaneInfo(
+            host: remoteHost, id: 24, status: "NeedsInput", permission: nil,
+            message: "Approve command?", topic: "Old topic", blockedKind: "permission",
+            programId: "", programTitle: "Old topic", programMessage: "Approve command?",
+            updatedAtMs: 39_501_000, statusSinceMs: 39_501_000
+        )
+        let rootRenamedLive = try makePaneInfo(
+            host: remoteHost, id: 24, status: "NeedsInput", permission: nil,
+            message: "Approve command?", topic: "Renamed live topic", blockedKind: "permission",
+            programId: "", programTitle: "Renamed live topic", programMessage: "Approve command?",
+            updatedAtMs: 39_501_000, statusSinceMs: 39_501_000
+        )
+        let rootRenamedOffline = try makePaneInfo(
+            host: remoteHost, id: 24, status: "NeedsInput", permission: nil,
+            message: "Approve command?", topic: "Renamed offline topic", blockedKind: "permission",
+            programId: "", programTitle: "Renamed offline topic", programMessage: "Approve command?",
+            updatedAtMs: 39_501_000, statusSinceMs: 39_501_000
+        )
+        var activeInfos: [PaneInfo] = [rootFirst]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        coord.refresh(now: t0)
+        let firstCard = try XCTUnwrap(coord.state.frontCard)
+        XCTAssertNil(firstCard.comparisonPrompt.oscTitle)
+        XCTAssertEqual(firstCard.comparisonPrompt.oscMessage, "Approve command?")
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Root OSC record topic rename while connected must keep the deferral intact.
+        activeInfos = [rootRenamedLive]
+        coord.refresh(now: t0.addingTimeInterval(2))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Root OSC record topic rename while disconnected must still restore the deferral.
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        let fallbackKey = BringToMiddleState.FallbackKey(pane: rootPane, kind: .oscPermission)
+        XCTAssertNil(coord.state.suspendedFallbackDeferrals[fallbackKey]?.comparisonPrompt.oscTitle)
+
+        activeInfos = [rootRenamedOffline]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(10))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
+
+        // A named OSC record (non-empty id) changing title must still surface live.
+        let namedFirst = try makePaneInfo(
+            host: remoteHost, id: 25, status: "NeedsInput", permission: nil,
+            message: "Approve command?", blockedKind: "permission",
+            programId: "hook-named", programTitle: "Run build", programMessage: "step 1",
+            updatedAtMs: 39_502_000, statusSinceMs: 39_502_000
+        )
+        let namedRenamed = try makePaneInfo(
+            host: remoteHost, id: 25, status: "NeedsInput", permission: nil,
+            message: "Approve command?", blockedKind: "permission",
+            programId: "hook-named", programTitle: "Delete files", programMessage: "step 1",
+            updatedAtMs: 39_502_000, statusSinceMs: 39_502_000
+        )
+        activeInfos = [rootRenamedOffline, namedFirst]
+        coord.refresh(now: t0.addingTimeInterval(12))
+        XCTAssertEqual(coord.state.frontCard?.pane, PaneKey(remoteHost, 25))
+        XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.oscTitle, "Run build")
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        activeInfos = [rootRenamedOffline, namedRenamed]
+        coord.refresh(now: t0.addingTimeInterval(14))
+        XCTAssertEqual(coord.state.stack.count, 1)
+        XCTAssertEqual(coord.state.frontCard?.pane, PaneKey(remoteHost, 25))
+        XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.oscTitle, "Delete files")
+    }
+
     func testLegacyDaemonUpdatedAtMarkerPreservesUnchangedAndReopensChanged() throws {
         let winCtrl = TerminalWindowController(
             root: .leaf(PaneKey.local(940)),
