@@ -622,6 +622,18 @@ final class AgentChatPaneViewModel: ObservableObject {
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
         composerDraft.composerBannerError = nil
+        if let acp = store.acpState(for: pane) {
+            let delivery: AcpPromptDelivery = acp.turnActive ? .interrupt : .followUp
+            let draftState = composerDraft
+            draftState.clearDraft()
+            onScrollToBottom()
+            store.steerAcpPrompt(pane: pane, text: text, delivery: delivery) { err in
+                if let err {
+                    draftState.composerBannerError = err
+                }
+            }
+            return true
+        }
         if paneState.isWorking {
             let queued = store.queuePrompt(pane: pane, text: text, attachments: attachments)
             if !queued {
@@ -1228,6 +1240,20 @@ struct AgentChatPaneView: View {
                         viewModel.beginEditAndResend(text: text)
                     },
                     onForkSession: forkAgentSession,
+                    onRewindAndEdit: store.acpState(for: pane).flatMap { acp -> ((String) -> Void)? in
+                        guard acp.canRewind, let msgId = acp.latestRewindableMessageId() else {
+                            return nil
+                        }
+                        return { text in
+                            store.rewindAcpSession(pane: pane, messageId: msgId) { err in
+                                if let err {
+                                    viewModel.composerDraft.composerBannerError = err
+                                } else {
+                                    viewModel.beginEditAndResend(text: text)
+                                }
+                            }
+                        }
+                    },
                     onOpenLightbox: { items, index in
                         viewModel.lightboxGallery = AgentLightboxGallery(items: items, index: index)
                     },
@@ -1400,6 +1426,7 @@ private struct AgentChatTimelineView: View {
     let scrollToItemRequest: (id: String, token: Int)?
     let onResend: (String) -> Void
     let onForkSession: () -> Void
+    var onRewindAndEdit: ((String) -> Void)? = nil
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
     let onQuickLookPath: (String) -> Void
@@ -1531,6 +1558,7 @@ private struct AgentChatTimelineView: View {
                                     expandedTools: $expandedTools,
                                     onResend: onResend,
                                     onForkSession: onForkSession,
+                                    onRewindAndEdit: onRewindAndEdit,
                                     onOpenLightbox: onOpenLightbox,
                                     onQuickLookMedia: onQuickLookMedia,
                                     onQuickLookPath: onQuickLookPath,
@@ -1745,6 +1773,7 @@ private struct AgentMacTimelineRowView: View {
     @Binding var expandedTools: Set<String>
     let onResend: (String) -> Void
     let onForkSession: () -> Void
+    var onRewindAndEdit: ((String) -> Void)? = nil
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
     let onQuickLookPath: (String) -> Void
@@ -1765,6 +1794,7 @@ private struct AgentMacTimelineRowView: View {
                     isSearchMatch: isSearchActiveMatch,
                     onResend: onResend,
                     onForkSession: onForkSession,
+                    onRewindAndEdit: onRewindAndEdit,
                     onOpenLightbox: onOpenLightbox,
                     onQuickLookMedia: onQuickLookMedia
                 )
@@ -1909,33 +1939,52 @@ private struct AgentChatBottomStackView: View {
 
         VStack(spacing: 8) {
             if let prompt = permissionState.prompt {
-                InlinePermissionDock(
-                    prompt: prompt,
-                    agentName: paneState.agentName,
-                    agentStatus: paneState.agentStatus,
-                    supportsPermissionActions: permissionState.supportsPermissionActions,
-                    supportsInterrupt: permissionState.supportsInterrupt,
-                    showWorkingInterruptPill: false,
-                    isSubmitting: permissionState.isSubmitting,
-                    isInterrupting: permissionState.isInterrupting,
-                    errorMessage: permissionState.errorMessage,
-                    chrome: chatChromeColors,
-                    dockState: $permissionDockState,
-                    onAction: { action in
-                        permissionState.answerPermission(promptId: prompt.id, action: action)
-                    },
-                    onInterrupt: {
-                        permissionState.interruptAgent()
-                    },
-                    onDismissError: {
-                        permissionState.clearError()
-                    },
-                    onFocusRequested: { wantsFocus in
-                        if !wantsFocus {
-                            onRequestComposerFocus()
+                if let acp = store.acpState(for: pane),
+                   acp.pendingPermissionId == prompt.id,
+                   !acp.permissionOptions.isEmpty
+                {
+                    AgentMacAcpPermissionDock(
+                        title: prompt.title,
+                        request: prompt.verbatimRequest,
+                        options: acp.permissionOptions,
+                        chrome: currentChrome,
+                        typography: currentTypography,
+                        onSelect: { optionId in
+                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: optionId)
+                        },
+                        onCancel: {
+                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: nil, cancelled: true)
                         }
-                    }
-                )
+                    )
+                } else {
+                    InlinePermissionDock(
+                        prompt: prompt,
+                        agentName: paneState.agentName,
+                        agentStatus: paneState.agentStatus,
+                        supportsPermissionActions: permissionState.supportsPermissionActions,
+                        supportsInterrupt: permissionState.supportsInterrupt,
+                        showWorkingInterruptPill: false,
+                        isSubmitting: permissionState.isSubmitting,
+                        isInterrupting: permissionState.isInterrupting,
+                        errorMessage: permissionState.errorMessage,
+                        chrome: chatChromeColors,
+                        dockState: $permissionDockState,
+                        onAction: { action in
+                            permissionState.answerPermission(promptId: prompt.id, action: action)
+                        },
+                        onInterrupt: {
+                            permissionState.interruptAgent()
+                        },
+                        onDismissError: {
+                            permissionState.clearError()
+                        },
+                        onFocusRequested: { wantsFocus in
+                            if !wantsFocus {
+                                onRequestComposerFocus()
+                            }
+                        }
+                    )
+                }
             } else if paneState.isNeedsUnstructuredInput {
                 AgentMacNeedsInputCard(
                     pane: pane,
@@ -1957,6 +2006,36 @@ private struct AgentChatBottomStackView: View {
                 chrome: currentChrome,
                 typography: currentTypography
             )
+
+            if let acp = store.acpState(for: pane), acp.turnActive {
+                HStack(spacing: 8) {
+                    Text(acp.supportsSteering ? "Turn running — send steers mid-turn" : "Turn running")
+                        .font(.system(size: typography.caption))
+                        .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
+                    Spacer()
+                    if !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Queue Follow-Up") {
+                            let text = draftState.draftText
+                            draftState.clearDraft()
+                            store.steerAcpPrompt(pane: pane, text: text, delivery: .followUp) { err in
+                                if let err {
+                                    draftState.composerBannerError = err
+                                }
+                            }
+                        }
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color(nsColor: currentChrome.accent))
+                    }
+                    Button("Stop") {
+                        store.cancelAcpTurn(pane: pane)
+                    }
+                    .font(.system(size: typography.caption, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
+                }
+                .padding(.horizontal, 10)
+            }
 
             VStack(spacing: 0) {
                 let _ = paneState.paneInfoRevision
@@ -2379,6 +2458,7 @@ private struct AgentMacUserTurnView: View {
     let isSearchMatch: Bool
     let onResend: (String) -> Void
     let onForkSession: () -> Void
+    var onRewindAndEdit: ((String) -> Void)? = nil
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
 
@@ -2481,6 +2561,11 @@ private struct AgentMacUserTurnView: View {
                     hoverActionButton(symbol: "arrow.uturn.up", help: "Edit & Resend") {
                         onResend(text)
                     }
+                    if let onRewindAndEdit {
+                        hoverActionButton(symbol: "clock.arrow.circlepath", help: "Rewind & Edit") {
+                            onRewindAndEdit(text)
+                        }
+                    }
                     hoverActionButton(symbol: "arrow.triangle.branch", help: "Fork Session From Here", action: onForkSession)
                 }
                 .padding(.horizontal, 4)
@@ -2509,6 +2594,11 @@ private struct AgentMacUserTurnView: View {
             }
             Button("Edit & Resend") {
                 onResend(text)
+            }
+            if let onRewindAndEdit {
+                Button("Rewind & Edit") {
+                    onRewindAndEdit(text)
+                }
             }
             Button("Fork Session From Here", action: onForkSession)
         }
@@ -6073,5 +6163,90 @@ private struct AgentMacFindBar: View {
         .shadow(color: Color.black.opacity(chrome.isDark ? 0.25 : 0.1), radius: 6, y: 2)
         .onAppear { isFocused = true }
         .onChange(of: focusToken) { _, _ in isFocused = true }
+    }
+}
+
+private struct AgentMacAcpPermissionDock: View {
+    let title: String
+    let request: String?
+    let options: [AcpPermissionOption]
+    let chrome: ChromePalette
+    let typography: AgentChatTypography
+    let onSelect: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                Text(title)
+                    .font(.system(size: typography.caption, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(2)
+            }
+            if let request, !request.isEmpty {
+                Text(request)
+                    .font(.system(size: typography.caption, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .lineLimit(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: chrome.surface))
+                    )
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(options) { opt in
+                        Button(opt.name) {
+                            onSelect(opt.optionId)
+                        }
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(buttonFill(for: opt.kind))
+                        )
+                        .foregroundStyle(buttonForeground(for: opt.kind))
+                        .buttonStyle(.plain)
+                    }
+                    Button("Cancel", action: onCancel)
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: chrome.surfaceRaised))
+                        )
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeRadius.control, style: .continuous)
+                .fill(Color(nsColor: chrome.surfaceRaised))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: ChromeRadius.control, style: .continuous)
+                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
+        }
+    }
+
+    private func buttonFill(for kind: AcpPermissionOption.Kind) -> Color {
+        if kind.isAllow { return Color(nsColor: chrome.accent) }
+        if kind.isReject { return Color(nsColor: chrome.warning).opacity(0.18) }
+        return Color(nsColor: chrome.surface)
+    }
+
+    private func buttonForeground(for kind: AcpPermissionOption.Kind) -> Color {
+        if kind.isAllow { return .white }
+        if kind.isReject { return Color(nsColor: chrome.warning) }
+        return Color(nsColor: chrome.contentPrimary)
     }
 }
