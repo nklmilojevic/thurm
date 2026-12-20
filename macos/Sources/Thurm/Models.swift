@@ -1054,7 +1054,9 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encode(spec.kind, forKey: .kind)
             try c.encode(spec.title, forKey: .title)
             try c.encodeIfPresent(spec.icon, forKey: .icon)
-            try c.encodeIfPresent(spec.host, forKey: .host)
+            if let host = spec.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
             try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
@@ -1484,7 +1486,7 @@ struct TabLayout: Codable, Equatable, Sendable {
                 let target = PluginBlockKey(host: host, id: fpb)
                 match = allPluginBlocks.first(where: { $0.key == target })
             } else {
-                match = allPluginBlocks.first(where: { $0.id == fpb && $0.host == nil })
+                match = allPluginBlocks.first(where: { $0.id == fpb && $0.effectiveHost == localHost })
                     ?? allPluginBlocks.first(where: { $0.id == fpb })
             }
             if let spec = match {
@@ -1504,7 +1506,7 @@ struct TabLayout: Codable, Equatable, Sendable {
                 let target = PluginBlockKey(host: host, id: zpb)
                 match = root.pluginBlocks.first(where: { $0.key == target })
             } else {
-                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.host == nil })
+                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.effectiveHost == localHost })
                     ?? root.pluginBlocks.first(where: { $0.id == zpb })
             }
             if let spec = match {

@@ -910,7 +910,10 @@ pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError
             client_name: "thurm-cli",
             ..Default::default()
         },
-        &[thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT],
+        &[
+            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+            thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
+        ],
         |_| {},
         || {},
     )

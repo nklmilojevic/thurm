@@ -20030,6 +20030,87 @@ mod ai_and_replay_tests {
         assert!(full_loaded.contains("future_surface"));
         assert!(full_loaded.contains("future_card"));
 
+        // Opaque-only client strips plugin blocks while keeping opaque nodes and floating refs.
+        let (opaque_only, _orx) = make_desktop_app_client(&daemon);
+        opaque_only.opaque_layout_nodes.store(true, Ordering::Relaxed);
+        let Response::LayoutVersioned {
+            json: Some(opaque_proj),
+            rev: opaque_rev,
+        } = daemon
+            .dispatch(&opaque_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned for opaque-only client");
+        };
+        assert!(!opaque_proj.contains("plugin_block"));
+        assert!(opaque_proj.contains("future_surface"));
+        assert!(opaque_proj.contains("future_card"));
+        // Still cannot overwrite while stored layout contains plugin blocks.
+        assert!(
+            daemon
+                .dispatch(
+                    &opaque_only,
+                    Request::SetLayoutIfMatch {
+                        json: opaque_proj,
+                        expected_rev: opaque_rev,
+                    }
+                )
+                .is_err()
+        );
+
+        // When stored layout has opaque nodes and no plugin blocks, opaque-only round-trips safely.
+        let opaque_only_layout = serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "title": "Future",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": 1 },
+                        "second": { "type": "future_surface", "id": "fut-2", "meta": 99 }
+                    },
+                    "focused": 1,
+                    "floating_order": [{ "type": "future_card", "id": "fc-2" }]
+                }]
+            }]
+        })
+        .to_string();
+        daemon
+            .dispatch(
+                &full,
+                Request::SetLayout {
+                    json: opaque_only_layout,
+                },
+            )
+            .unwrap();
+        let Response::LayoutVersioned {
+            json: Some(seen),
+            rev: seen_rev,
+        } = daemon
+            .dispatch(&opaque_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        let edited = seen.replace("\"Future\"", "\"Future Renamed\"");
+        daemon
+            .dispatch(
+                &opaque_only,
+                Request::SetLayoutIfMatch {
+                    json: edited,
+                    expected_rev: seen_rev,
+                },
+            )
+            .unwrap();
+        let Response::Layout(Some(after)) = daemon.dispatch(&full, Request::GetLayout).unwrap()
+        else {
+            panic!("expected full layout after opaque-only edit");
+        };
+        assert!(after.contains("Future Renamed"));
+        assert!(after.contains("future_surface"));
+        assert!(after.contains("future_card"));
+
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }

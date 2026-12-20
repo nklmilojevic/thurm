@@ -74,6 +74,7 @@ import {
   type SplitDir,
   type Tab,
   addTab,
+  canonicalBlockHost,
   describePanePlacement,
   dividerRatioFromPointer,
   dividersOf,
@@ -3334,7 +3335,8 @@ function showTab() {
   }
   const nextBlockSlotKeys = new Set<string>();
   for (const pb of pluginBlocks) {
-    const slotKey = `${pb.node.host ?? ""}\0${pb.node.id}`;
+    const blockHost = canonicalBlockHost(pb.node.host);
+    const slotKey = `${blockHost ?? ""}\0${pb.node.id}`;
     nextBlockSlotKeys.add(slotKey);
     let slot = pluginBlockSlots.get(slotKey);
     if (!slot) {
@@ -3353,11 +3355,11 @@ function showTab() {
       height: `${pb.rect.h}px`,
     });
     const title = pb.node.title || "Plugin block";
-    const live = pb.node.host ? undefined : pluginBlocksById.get(pb.node.id);
+    const live = blockHost ? undefined : pluginBlocksById.get(pb.node.id);
     // Tailscale web sessions are currently rejected by the daemon for blocks.event; fail closed.
     const canInteract = false;
-    const renderedKey = pb.node.host
-      ? `remote:${pb.node.host}:${title}`
+    const renderedKey = blockHost
+      ? `remote:${blockHost}:${title}`
       : live
         ? `live:${live.updated_seq}:${canInteract ? "rw" : "ro"}:${live.init_failed ? "err" : "ok"}`
         : pluginBlockClosedSeq.has(pb.node.id)
@@ -3379,10 +3381,10 @@ function showTab() {
           focusSelector = `[data-button-id="${CSS.escape(active.dataset.buttonId)}"]`;
         }
       }
-      if (pb.node.host) {
+      if (blockHost) {
         el.classList.add("remote");
         el.classList.remove("plugin-block-live");
-        el.textContent = `${title} (${pb.node.host})`;
+        el.textContent = `${title} (${blockHost})`;
       } else if (live) {
         el.classList.remove("remote");
         el.classList.add("plugin-block-live");

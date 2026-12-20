@@ -4598,3 +4598,133 @@ fn plugin_block_failed_init_reports_blocks_init_failed_and_yield_queue_stays_fif
     }
     assert!(saw_abc, "expected final state ABC");
 }
+
+#[test]
+fn closed_block_late_init_failure_does_not_poison_replacement() {
+    struct InitGateHost {
+        tx: std::sync::mpsc::Sender<(String, serde_json::Value)>,
+        entered_first: (std::sync::Mutex<u32>, std::sync::Condvar),
+        release_first: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl Host for InitGateHost {
+        fn call(&self, _instance: u64, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+            let _ = self.tx.send((method.to_owned(), params));
+            if method == "ui.confirm" {
+                let mut count = self.entered_first.0.lock().unwrap();
+                *count += 1;
+                let this_call = *count;
+                self.entered_first.1.notify_all();
+                drop(count);
+                if this_call == 1 {
+                    let mut rel = self.release_first.0.lock().unwrap();
+                    while !*rel {
+                        let (ng, res) = self
+                            .release_first
+                            .1
+                            .wait_timeout(rel, Duration::from_secs(2))
+                            .unwrap();
+                        assert!(!res.timed_out(), "timed out waiting for release_first");
+                        rel = ng;
+                    }
+                    return Err("late first init boom".into());
+                }
+            }
+            if method == "blocks.render" {
+                return Ok(json!({ "seq": 1 }));
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.tx.send(("report".to_owned(), json!(error)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = Arc::new(InitGateHost {
+        tx,
+        entered_first: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        release_first: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("racy", {
+            title = "Racy",
+            init = function()
+                local _, err = thurm.call("ui.confirm", { title = "wait" })
+                if err then error(err) end
+                return { ok = true }
+            end,
+            view = function(state)
+                return { nodes = { { kind = "text", text = state.ok and "ready" or "pending" } } }
+            end,
+        })
+    "#;
+    rt.load(spec(96, src, false)).recv().unwrap().unwrap();
+
+    // Start first opening (generation 1) and wait until its init suspends.
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 1 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 1 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for first init");
+            g = ng;
+        }
+    }
+
+    // Close and reopen the same explicit ID with generation 2.
+    rt.notice(96, notice::BLOCK_INVOKE_CLOSE, json!({ "id": "blk-race" }));
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 2 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 2 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for replacement init");
+            g = ng;
+        }
+    }
+
+    // Release first init so it throws; it must NOT send blocks.init_failed.
+    {
+        *host.release_first.0.lock().unwrap() = true;
+        host.release_first.1.notify_all();
+    }
+
+    let mut saw_ready_gen2 = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((m, p)) => {
+                assert_ne!(
+                    m, "blocks.init_failed",
+                    "stale closed init must not report blocks.init_failed: {p}"
+                );
+                if m == "blocks.ready" && p["id"] == "blk-race" && p["generation"] == 2 {
+                    saw_ready_gen2 = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if saw_ready_gen2 => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_ready_gen2, "expected replacement blocks.ready with generation 2");
+}

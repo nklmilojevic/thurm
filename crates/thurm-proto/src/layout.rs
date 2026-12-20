@@ -813,6 +813,12 @@ impl Layout {
         self.project_filtered(true, true)
     }
 
+    /// Returns a projection omitting recognized plugin blocks while keeping opaque unknown
+    /// future nodes and unknown `floating_order` references intact.
+    pub fn project_without_plugin_blocks(&self) -> Layout {
+        self.project_filtered(true, false)
+    }
+
     /// Returns a projection omitting only opaque unknown future nodes and unknown
     /// `floating_order` references while keeping recognized plugin blocks intact.
     pub fn project_without_unknown_nodes(&self) -> Layout {
@@ -1182,23 +1188,25 @@ fn floating_ref_matches_block(r: &FloatingSurfaceRef, id: &str, host: Option<&st
 type PromotedBlock = (String, Option<String>);
 
 fn promote_frontmost_floating(t: &mut TabLayout) -> Option<(LayoutNode, Option<PromotedBlock>)> {
-    // Walk explicit cross-type stack order back-to-front (i.e. from the end) first.
-    while let Some(front) = t.floating_order.pop() {
-        match front {
+    // Walk explicit cross-type stack order back-to-front without consuming opaque unknown entries.
+    for idx in (0..t.floating_order.len()).rev() {
+        let promoted = match &t.floating_order[idx] {
             FloatingSurfaceRef::Pane { id, host } => {
                 if let Some(pos) = t
                     .floating
                     .iter()
-                    .rposition(|f| f.id == id && f.host == host)
+                    .rposition(|f| f.id == *id && f.host == *host)
                 {
                     let f = t.floating.remove(pos);
-                    return Some((LayoutNode::Pane { id: f.id, host: f.host }, None));
+                    Some((LayoutNode::Pane { id: f.id, host: f.host }, None))
+                } else {
+                    None
                 }
             }
             FloatingSurfaceRef::Browser { id } => {
-                if let Some(pos) = t.floating_browsers.iter().rposition(|b| b.id == id) {
+                if let Some(pos) = t.floating_browsers.iter().rposition(|b| b.id == *id) {
                     let b = t.floating_browsers.remove(pos);
-                    return Some((
+                    Some((
                         LayoutNode::Browser {
                             id: b.id,
                             url: b.url,
@@ -1207,18 +1215,20 @@ fn promote_frontmost_floating(t: &mut TabLayout) -> Option<(LayoutNode, Option<P
                             pane: b.pane,
                         },
                         None,
-                    ));
+                    ))
+                } else {
+                    None
                 }
             }
             FloatingSurfaceRef::PluginBlock { id, host } => {
                 if let Some(pos) = t
                     .floating_plugin_blocks
                     .iter()
-                    .rposition(|pb| pb.id == id && pb.host == host)
+                    .rposition(|pb| pb.id == *id && pb.host == *host)
                 {
                     let pb = t.floating_plugin_blocks.remove(pos);
                     let promoted = Some((pb.id.clone(), pb.host.clone()));
-                    return Some((
+                    Some((
                         LayoutNode::PluginBlock {
                             id: pb.id,
                             plugin: pb.plugin,
@@ -1229,10 +1239,16 @@ fn promote_frontmost_floating(t: &mut TabLayout) -> Option<(LayoutNode, Option<P
                             pane: pb.pane,
                         },
                         promoted,
-                    ));
+                    ))
+                } else {
+                    None
                 }
             }
-            FloatingSurfaceRef::Unknown(_) => {}
+            FloatingSurfaceRef::Unknown(_) => None,
+        };
+        if let Some(result) = promoted {
+            t.floating_order.remove(idx);
+            return Some(result);
         }
     }
     // Fallback for legacy layouts without `floating_order`.
@@ -2620,5 +2636,40 @@ mod tests {
         assert_eq!(block_only.workspaces[0].tabs.len(), 2);
         assert_eq!(block_only.workspaces[0].tabs[0].title.as_deref(), Some("blk-2"));
         assert_eq!(block_only.workspaces[0].tabs[1].title.as_deref(), Some("ws-shell"));
+    }
+
+    #[test]
+    fn retain_panes_preserves_opaque_floating_order_above_promoted_card() {
+        let mut layout: Layout = serde_json::from_value(serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "root": { "type": "pane", "id": 1 },
+                    "focused": 1,
+                    "floating": [
+                        { "id": 2, "frame": [0.1, 0.1, 0.4, 0.4] }
+                    ],
+                    "floating_order": [
+                        { "type": "pane", "id": 2 },
+                        { "type": "future_card", "id": "fc-top", "meta": "keep" }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+
+        layout.retain_panes(&|id| id != 1);
+
+        let tab = &layout.windows[0].tabs[0];
+        assert_eq!(tab.root, LayoutNode::Pane { id: 2, host: None });
+        assert!(tab.floating.is_empty());
+        assert_eq!(tab.floating_order.len(), 1);
+        match &tab.floating_order[0] {
+            FloatingSurfaceRef::Unknown(v) => {
+                assert_eq!(v["type"], "future_card");
+                assert_eq!(v["id"], "fc-top");
+                assert_eq!(v["meta"], "keep");
+            }
+            other => panic!("expected Unknown floating ref to survive, got {other:?}"),
+        }
     }
 }

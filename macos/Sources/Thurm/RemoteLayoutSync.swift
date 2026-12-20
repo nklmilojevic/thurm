@@ -108,21 +108,19 @@ enum RemoteLayoutTransform {
         let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
         let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
         let rewrittenBlockHost: HostId? = targetHost == localHost ? nil : targetHost
-        let resolvedFocusedBlock: PluginBlockSpec? = tab.focusedPluginBlock.flatMap { fpb in
-            if let host = tab.focusedPluginBlockHost {
-                let target = PluginBlockKey(host: host, id: fpb)
-                return tab.allPluginBlocks.first(where: { $0.key == target })
+        let resolveBlock: (String, HostId?, [PluginBlockSpec]) -> PluginBlockSpec? = { id, host, specs in
+            if let host {
+                let target = PluginBlockKey(host: host, id: id)
+                return specs.first(where: { $0.key == target })
             }
-            return tab.allPluginBlocks.first(where: { $0.id == fpb && $0.host == nil })
-                ?? tab.allPluginBlocks.first(where: { $0.id == fpb })
+            // Nil host denotes a local block; never export it to a same-ID remote block.
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })
+        }
+        let resolvedFocusedBlock: PluginBlockSpec? = tab.focusedPluginBlock.flatMap { fpb in
+            resolveBlock(fpb, tab.focusedPluginBlockHost, tab.allPluginBlocks)
         }
         let resolvedZoomedBlock: PluginBlockSpec? = tab.zoomedPluginBlock.flatMap { zpb in
-            if let host = tab.zoomedPluginBlockHost {
-                let target = PluginBlockKey(host: host, id: zpb)
-                return tab.root.pluginBlocks.first(where: { $0.key == target })
-            }
-            return tab.root.pluginBlocks.first(where: { $0.id == zpb && $0.host == nil })
-                ?? tab.root.pluginBlocks.first(where: { $0.id == zpb })
+            resolveBlock(zpb, tab.zoomedPluginBlockHost, tab.root.pluginBlocks)
         }
         let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
         let allBlockKeys = tiledBlockKeys.union(floatingPluginBlocks.map(\.key))

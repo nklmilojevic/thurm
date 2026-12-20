@@ -6,6 +6,7 @@ import {
   type Rect,
   type SplitDir,
   addTab,
+  canonicalBlockHost,
   containsLocalPane,
   containsPluginBlock,
   describePanePlacement,
@@ -226,7 +227,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
-    siblingSubtree: 'b:["","blk-1"]',
+    siblingSubtree: '["b","","blk-1"]',
     dir: "right",
     ratio: 0.5,
     wasFirst: true,
@@ -260,7 +261,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
-    siblingSubtree: 'b:["","blk-1"]',
+    siblingSubtree: '["b","","blk-1"]',
     dir: "down",
     ratio: 0.3,
     wasFirst: false,
@@ -598,4 +599,35 @@ test("reinsertPane matches exact sibling subtree instead of enclosing split with
   expect(removed.windows[0].tabs[0].root).toEqual(split("right", 0.3, browser, twoBlocks));
   const restored = reinsertPane(removed, 20, placement);
   expect(restored.windows[0].tabs[0].root).toEqual(outer);
+});
+
+test("deeply nested block sibling fingerprint encodes once and round-trips undo", () => {
+  expect(canonicalBlockHost(undefined)).toBeUndefined();
+  expect(canonicalBlockHost("")).toBeUndefined();
+  expect(canonicalBlockHost("local")).toBeUndefined();
+  expect(canonicalBlockHost("box")).toBe("box");
+
+  let deep: LayoutNode = pluginBlock("blk-leaf", "plugin:demo", "notes", "Leaf");
+  for (let i = 0; i < 60; i++) {
+    deep = split("right", 0.5, deep, pluginBlock(`blk-${i}`, "plugin:demo", "notes", `N${i}`));
+  }
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [{ root: split("down", 0.25, pane(7), deep), focused: 7 }],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const placement = describePanePlacement(layout, 7);
+  expect(placement?.kind).toBe("split_block");
+  if (placement?.kind === "split_block") {
+    expect((placement.siblingSubtree?.length ?? 0) < 10_000).toBe(true);
+  }
+  const afterClose = removePane(layout, 7);
+  const restored = reinsertPane(afterClose, 7, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual(split("down", 0.25, pane(7), deep));
 });

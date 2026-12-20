@@ -663,7 +663,7 @@ final class Extensions {
         }
     }
 
-    private func mountPluginBlock(
+    func mountPluginBlock(
         _ info: PluginBlockInfo,
         host: HostId,
         split: SplitDirName?,
@@ -786,11 +786,19 @@ final class Extensions {
         if let value { params["value"] = value }
         if let rowId { params["row_id"] = rowId }
         if let tabId { params["tab_id"] = tabId }
-        call("blocks.event", params, host: host) { _, _ in }
+        call("blocks.event", params, host: host) { [weak self] _, error in
+            if let error {
+                self?.reportBlockError("Could not send block event: \(error)")
+            }
+        }
     }
 
     func sendBlockKey(host: HostId = localHost, id: String, key: String, modifiers: [String] = []) {
-        call("blocks.key", ["id": id, "key": key, "modifiers": modifiers], host: host) { _, _ in }
+        call("blocks.key", ["id": id, "key": key, "modifiers": modifiers], host: host) { [weak self] _, error in
+            if let error {
+                self?.reportBlockError("Could not send block key: \(error)")
+            }
+        }
     }
 
     private func notifyBlockUpdated(_ info: PluginBlockInfo, host: HostId) {

@@ -11,16 +11,26 @@ pub(super) fn project_layout_json_for_client(
         return Some(raw.to_owned());
     }
     let layout: Layout = serde_json::from_str(raw).ok()?;
-    if !plugin_blocks {
-        if !layout.has_non_legacy_surfaces() {
-            return Some(raw.to_owned());
+    match (plugin_blocks, opaque_nodes) {
+        (true, true) => Some(raw.to_owned()),
+        (false, false) => {
+            if !layout.has_non_legacy_surfaces() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_legacy_plugin_blocks()).ok()
         }
-        serde_json::to_string(&layout.project_legacy_plugin_blocks()).ok()
-    } else {
-        if !layout.has_unknown_nodes() {
-            return Some(raw.to_owned());
+        (false, true) => {
+            if !layout.has_plugin_blocks() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_plugin_blocks()).ok()
         }
-        serde_json::to_string(&layout.project_without_unknown_nodes()).ok()
+        (true, false) => {
+            if !layout.has_unknown_nodes() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_unknown_nodes()).ok()
+        }
     }
 }
 

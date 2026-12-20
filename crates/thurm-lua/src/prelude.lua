@@ -1665,6 +1665,13 @@ local function drain_block_interactions(inst)
       inst.pending_head = head
     end
     dispatch_block_interaction(inst, item.notice_name, item.payload)
+    if not inst.closed and block_instances[inst.id] == inst then
+      pcall(call, "blocks.input_ack", {
+        id = inst.id,
+        generation = inst.generation,
+        count = 1,
+      })
+    end
   end
   inst.dispatching = false
   if inst.closed or block_instances[inst.id] ~= inst then
@@ -1684,12 +1691,14 @@ P.set_block_hook(function(notice_name, payload)
     if not def then
       pcall(call, "blocks.init_failed", {
         id = id,
+        generation = payload.generation,
         error = "unknown block type " .. tostring(payload.kind),
       })
       return
     end
     local inst = {
       id = id,
+      generation = payload.generation,
       kind = payload.kind,
       def = def,
       state = {},
@@ -1724,9 +1733,15 @@ P.set_block_hook(function(notice_name, payload)
         inst.pending_interactions = nil
         inst.pending_head = 1
         inst.pending_tail = 0
-        pcall(call, "blocks.init_failed", { id = id, error = tostring(st) })
-        if block_instances[id] == inst then
-          block_instances[id] = nil
+        if not inst.closed and block_instances[id] == inst then
+          pcall(call, "blocks.init_failed", {
+            id = id,
+            generation = inst.generation,
+            error = tostring(st),
+          })
+          if block_instances[id] == inst then
+            block_instances[id] = nil
+          end
         end
         P.log("error", "block init " .. id .. ": " .. tostring(st))
         return
@@ -1756,7 +1771,7 @@ P.set_block_hook(function(notice_name, payload)
     -- Signal ready while inst.initializing is still true so any daemon-buffered startup items
     -- drained during/right after blocks.ready append to the same FIFO before replay begins.
     if not inst.closed and block_instances[id] == inst then
-      pcall(call, "blocks.ready", { id = id })
+      pcall(call, "blocks.ready", { id = id, generation = inst.generation })
     end
     inst.initializing = false
     if not inst.closed and block_instances[id] == inst then
@@ -1769,6 +1784,9 @@ P.set_block_hook(function(notice_name, payload)
   elseif notice_name == "block_invoke_event" or notice_name == "block_invoke_key" then
     local inst = block_instances[id]
     if not inst or inst.closed then
+      return
+    end
+    if payload.generation ~= nil and inst.generation ~= nil and payload.generation ~= inst.generation then
       return
     end
     local q = inst.pending_interactions

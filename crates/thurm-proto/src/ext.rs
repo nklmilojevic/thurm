@@ -177,8 +177,10 @@ pub mod method {
     pub const BLOCKS_STATE_SAVE: &str = "blocks.state_save";
     /// `{id}`: mark a block instance ready to receive queued and live user interactions.
     pub const BLOCKS_READY: &str = "blocks.ready";
-    /// `{id, error?}`: notify the daemon that a block instance's `init` failed terminally.
+    /// `{id, generation?, error?}`: notify the daemon that a block instance's `init` failed terminally.
     pub const BLOCKS_INIT_FAILED: &str = "blocks.init_failed";
+    /// `{id, generation?, count?}`: acknowledge consumed block interaction(s) to free queue capacity.
+    pub const BLOCKS_INPUT_ACK: &str = "blocks.input_ack";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -1634,6 +1636,8 @@ pub struct BlockInvokeInit {
     pub args: Value,
     #[serde(default)]
     pub saved: Value,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Payload of [`notice::BLOCK_INVOKE_EVENT`].
@@ -1644,6 +1648,8 @@ pub struct BlockInvokeEvent {
     pub kind: String,
     pub event: BlockEventParams,
     pub source: String,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Payload of [`notice::BLOCK_INVOKE_KEY`].
@@ -1656,6 +1662,8 @@ pub struct BlockInvokeKey {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<String>,
     pub source: String,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Payload of [`notice::BLOCK_INVOKE_CLOSE`].

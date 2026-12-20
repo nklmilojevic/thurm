@@ -293,7 +293,7 @@ final class TabContentView: NSView {
                 let target = PluginBlockKey(host: host, id: id)
                 return specs.first(where: { $0.key == target })?.key
             }
-            return specs.first(where: { $0.id == id && $0.host == nil })?.key
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })?.key
                 ?? specs.first(where: { $0.id == id })?.key
         }
         let initialFocus: SurfaceKey

@@ -1267,13 +1267,14 @@ impl Daemon {
             }
             method::BLOCKS_READY => {
                 let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let (info, owner_client_id, drained) = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
                         return Err("this client was disconnected".into());
                     }
-                    blocks.mark_ready(client.id, id)?
+                    blocks.mark_ready(client.id, id, generation)?
                 };
                 self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
                 if let Some(owner) = self.live_client(owner_client_id) {
@@ -1292,6 +1293,7 @@ impl Daemon {
             }
             method::BLOCKS_INIT_FAILED => {
                 let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
                 let error = p.get("error").and_then(Value::as_str).map(str::to_owned);
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let info = {
@@ -1299,10 +1301,27 @@ impl Daemon {
                     if client.gone.load(Ordering::SeqCst) {
                         return Err("this client was disconnected".into());
                     }
-                    blocks.mark_init_failed(client.id, id, error)?
+                    blocks.mark_init_failed(client.id, id, generation, error)?
                 };
                 self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
                 Ok(json!({ "ok": true, "seq": info.updated_seq }))
+            }
+            method::BLOCKS_INPUT_ACK => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let count = p
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .unwrap_or(1)
+                    .min(blocks::BLOCK_MAX_IN_FLIGHT_INPUTS);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let mut blocks = self.ext.blocks.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("this client was disconnected".into());
+                }
+                blocks.ack_inputs(client.id, id, generation, count)?;
+                Ok(json!({ "ok": true }))
             }
             method::BLOCKS_LIST => {
                 let list = self.ext.blocks.lock().list_blocks();

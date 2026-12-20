@@ -1693,6 +1693,15 @@ export function renderPluginBlock(
     },
   };
   const body = mk("div", "widget-block-body");
+  if (block.init_failed) {
+    const err = mk(
+      "div",
+      "widget-block-error",
+      block.init_error?.trim() || "Block failed to initialize.",
+    );
+    err.setAttribute("role", "alert");
+    body.append(err);
+  }
   const bodyState = { count: 0, maxNodes: BLOCK_MAX_NODES };
   for (const node of block.nodes) {
     const el = renderWidgetNode(node, pseudoPanel, blockOpts, 1, bodyState);

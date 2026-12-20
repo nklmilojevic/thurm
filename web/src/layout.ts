@@ -182,6 +182,10 @@ function normBlockHost(host?: string | null): string | undefined {
   return host ? host : undefined;
 }
 
+export function canonicalBlockHost(host?: string | null): string | undefined {
+  return !host || host === "local" ? undefined : host;
+}
+
 function blockRefKey(ref: BlockRef): string {
   return `${normBlockHost(ref.host) ?? ""}\0${ref.id}`;
 }
@@ -663,17 +667,27 @@ type SplitSiblingMatch =
       wasFirst: boolean;
     };
 
-function subtreeIdentity(node: LayoutNode): string {
+type SubtreeIdentityNode =
+  | ["p", string, number]
+  | ["r", string]
+  | ["b", string, string]
+  | ["s", SplitDir, SubtreeIdentityNode, SubtreeIdentityNode];
+
+function subtreeIdentityValue(node: LayoutNode): SubtreeIdentityNode {
   switch (node.type) {
     case "pane":
-      return `p:${JSON.stringify([node.host ?? "", node.id])}`;
+      return ["p", node.host ?? "", node.id];
     case "browser":
-      return `r:${JSON.stringify(node.id)}`;
+      return ["r", node.id];
     case "plugin_block":
-      return `b:${JSON.stringify([normBlockHost(node.host) ?? "", node.id])}`;
+      return ["b", normBlockHost(node.host) ?? "", node.id];
     case "split":
-      return `s:${JSON.stringify([node.dir, subtreeIdentity(node.first), subtreeIdentity(node.second)])}`;
+      return ["s", node.dir, subtreeIdentityValue(node.first), subtreeIdentityValue(node.second)];
   }
+}
+
+function subtreeIdentity(node: LayoutNode): string {
+  return JSON.stringify(subtreeIdentityValue(node));
 }
 
 function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMatch | null {

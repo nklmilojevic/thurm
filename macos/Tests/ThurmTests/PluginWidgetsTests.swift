@@ -943,9 +943,11 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertFalse(tree.containsPluginBlock("blk-1", host: "other-host"))
         let encoded = try JSONEncoder().encode(tree.layoutNode)
         let decoded = try JSONDecoder().decode(LayoutNode.self, from: encoded)
-        XCTAssertEqual(decoded.pluginBlocks, [spec])
+        var canonicalSpec = spec
+        canonicalSpec.host = nil
+        XCTAssertEqual(decoded.pluginBlocks, [canonicalSpec])
         let restored = SplitNode(layout: decoded)
-        XCTAssertEqual(restored.pluginBlocks, [spec])
+        XCTAssertEqual(restored.pluginBlocks, [canonicalSpec])
         XCTAssertTrue(restored.containsPluginBlock(key))
         let removed = restored.removingSurface(.pluginBlock(key))
         XCTAssertEqual(removed?.panes, [.local(1)])
@@ -1119,5 +1121,64 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertNil(rewritten?.focusedPluginBlockHost)
         XCTAssertNil(rewritten?.zoomedPluginBlock)
         XCTAssertNil(rewritten?.zoomedPluginBlockHost)
+    }
+
+    func testTiledPluginBlockOmitsLocalHostAndResolvesExplicitLocalBeforeRemote() throws {
+        let explicitLocal = PluginBlockSpec(
+            id: "blk-dup",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Local",
+            host: localHost
+        )
+        let remote = PluginBlockSpec(
+            id: "blk-dup",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Remote",
+            host: "box"
+        )
+        let encoded = try JSONEncoder().encode(LayoutNode.pluginBlock(explicitLocal))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(object["host"])
+
+        // Remote appears first in the tree; nil-host focus/zoom must still pick explicit local.
+        let tab = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(remote), second: .pluginBlock(explicitLocal)),
+            focused: 0,
+            focusedPluginBlock: "blk-dup",
+            focusedPluginBlockHost: nil,
+            zoomedPluginBlock: "blk-dup",
+            zoomedPluginBlockHost: nil
+        )
+        XCTAssertEqual(tab.focusedSurface, .pluginBlock(PluginBlockKey(host: nil, id: "blk-dup")))
+        XCTAssertEqual(tab.zoomedSurface, .pluginBlock(PluginBlockKey(host: nil, id: "blk-dup")))
+
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertNil(rewritten?.focusedPluginBlock)
+        XCTAssertNil(rewritten?.zoomedPluginBlock)
+
+        // Even when only a remote block with the same ID exists, a nil-host selector stays local.
+        let remoteOnly = TabLayout(
+            root: .pluginBlock(remote),
+            focused: 0,
+            focusedPluginBlock: "blk-dup",
+            focusedPluginBlockHost: nil,
+            zoomedPluginBlock: "blk-dup",
+            zoomedPluginBlockHost: nil
+        )
+        let rewrittenRemoteOnly = RemoteLayoutTransform.rewriteTab(
+            remoteOnly,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertNil(rewrittenRemoteOnly?.focusedPluginBlock)
+        XCTAssertNil(rewrittenRemoteOnly?.zoomedPluginBlock)
     }
 }

@@ -1431,10 +1431,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 if !addedPanes.isEmpty {
                     let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
                     guard confirmed else { return }
-                    let shouldCloseWindow = self.completeTabClose(
+                    let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
                         target,
                         handoffRemove: handoffRemove,
-                        arenaRemoveGroup: arenaRemoveGroup
+                        arenaRemoveGroup: arenaRemoveGroup,
+                        closeWindowIfNeeded: sheetWindow ?? self.window
                     )
                     if shouldCloseWindow, let win = sheetWindow ?? self.window {
                         self.closingWithoutConfirmation = true
@@ -1443,7 +1444,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                     Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
                     return
                 }
-                let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: nil,
+                    arenaRemoveGroup: nil,
+                    closeWindowIfNeeded: sheetWindow ?? self.window
+                )
                 if shouldCloseWindow, let win = sheetWindow ?? self.window {
                     self.closingWithoutConfirmation = true
                     win.close()
@@ -1541,6 +1547,39 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
+    /// Awaits daemon close acknowledgments for any last-placement plugin blocks in `target`
+    /// before completing the tab or window close, keeping placements reachable on failure.
+    private func closeTabAwaitingBlocksIfNeeded(
+        _ target: TabItem,
+        handoffRemove: String?,
+        arenaRemoveGroup: String?,
+        closeWindowIfNeeded: NSWindow?
+    ) -> Bool {
+        let manager = SessionManager.shared
+        let lastBlocks = manager.lastPlacementPluginBlocks(in: target)
+        guard !lastBlocks.isEmpty else {
+            return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+        }
+        let expectedWorkspace = self.workspaceID
+        manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target, weak closeWindowIfNeeded] ok in
+            guard let self, let target, ok, !self.isClosed, !target.isClosed,
+                  self.workspaceID == expectedWorkspace,
+                  target.windowController === self,
+                  self.tabs.contains(where: { $0 === target }) else { return }
+            let shouldCloseWindow = self.completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: true
+            )
+            if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                self.closingWithoutConfirmation = true
+                win.close()
+            }
+        }
+        return false
+    }
+
     // MARK: NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1550,23 +1589,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let target = selectedTab
         let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
         guard confirmed else { return false }
-        if usesSingleWindowTabs && tabs.count > 1 {
-            let lastBlocks = manager.lastPlacementPluginBlocks(in: target)
-            if !lastBlocks.isEmpty {
-                let expectedWorkspace = self.workspaceID
-                manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target] ok in
-                    guard let self, let target, ok, !self.isClosed, !target.isClosed,
-                          self.workspaceID == expectedWorkspace,
-                          target.windowController === self,
-                          self.tabs.contains(where: { $0 === target }) else { return }
-                    _ = self.completeTabClose(target, handoffRemove: handoffRemove,
-                                              arenaRemoveGroup: arenaRemoveGroup,
-                                              blocksAlreadyClosed: true)
-                }
-                return false
-            }
-        }
-        return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+        return closeTabAwaitingBlocksIfNeeded(
+            target,
+            handoffRemove: handoffRemove,
+            arenaRemoveGroup: arenaRemoveGroup,
+            closeWindowIfNeeded: sender
+        )
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {

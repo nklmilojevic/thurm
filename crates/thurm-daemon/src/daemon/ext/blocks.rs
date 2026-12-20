@@ -68,6 +68,10 @@ struct PersistedBlocksFile {
 /// Maximum interactions buffered while a `defer_input` block finishes startup `init`.
 pub(super) const BLOCK_MAX_PENDING_INPUTS: usize = 64;
 
+/// Maximum forwarded interactions awaiting consumption acknowledgment from a `defer_input` owner.
+/// Matches `BLOCK_MAX_PENDING_INTERACTIONS` in `prelude.lua`.
+pub(super) const BLOCK_MAX_IN_FLIGHT_INPUTS: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteFinish {
     /// Snapshot renamed and directory `fsync` succeeded.
@@ -119,8 +123,11 @@ struct BlockTypeRecord {
 
 struct BlockRecord {
     owner_client_id: u64,
+    generation: u64,
     persistable: bool,
     ready: bool,
+    track_in_flight: bool,
+    in_flight_inputs: usize,
     pending_inputs: VecDeque<PendingBlockInput>,
     info: BlockInfo,
     args: Value,
@@ -188,6 +195,7 @@ pub(super) struct BlockRegistry {
     /// Separate per-client rate limit budget for `dispatch_key` and `dispatch_event`.
     interaction_rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
+    generation_seq: u64,
 }
 
 impl BlockRegistry {
@@ -239,6 +247,11 @@ impl BlockRegistry {
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation_seq = self.generation_seq.saturating_add(1);
+        self.generation_seq
     }
 
     pub(super) fn snapshot_persisted(&self) -> Result<(Vec<u8>, BTreeSet<PersistedBlockKey>), String> {
@@ -416,6 +429,7 @@ impl BlockRegistry {
                 break;
             }
             let seq = self.next_seq();
+            let generation = self.next_generation();
             let binfo = BlockInfo {
                 id: p.id.clone(),
                 plugin: p.plugin.clone(),
@@ -438,13 +452,17 @@ impl BlockRegistry {
                 pane: p.pane,
                 args: p.args.clone(),
                 saved: p.saved.clone(),
+                generation,
             };
             self.blocks.insert(
                 p.id.clone(),
                 BlockRecord {
                     owner_client_id: client_id,
+                    generation,
                     persistable: true,
                     ready: !defer_input,
+                    track_in_flight: defer_input,
+                    in_flight_inputs: 0,
                     pending_inputs: VecDeque::new(),
                     info: binfo.clone(),
                     args: p.args,
@@ -592,6 +610,7 @@ impl BlockRegistry {
                         pane: existing.info.pane,
                         args: existing.args.clone(),
                         saved: existing.saved.clone(),
+                        generation: existing.generation,
                     },
                     newly_opened: false,
                     split: params.split,
@@ -613,6 +632,7 @@ impl BlockRegistry {
             let title = params.title.unwrap_or(default_title);
             let pane = params.pane.or(prev.info.pane);
             let seq = self.next_seq();
+            let generation = self.next_generation();
             let info = BlockInfo {
                 id: id.clone(),
                 plugin: plugin.clone(),
@@ -635,13 +655,17 @@ impl BlockRegistry {
                 pane,
                 args: args.clone(),
                 saved: saved.clone(),
+                generation,
             };
             self.blocks.insert(
                 id,
                 BlockRecord {
                     owner_client_id,
+                    generation,
                     persistable,
                     ready: !defer_input,
+                    track_in_flight: defer_input,
+                    in_flight_inputs: 0,
                     pending_inputs: VecDeque::new(),
                     info: info.clone(),
                     args,
@@ -698,6 +722,7 @@ impl BlockRegistry {
         let args = params.args.unwrap_or(Value::Null);
         let title = params.title.unwrap_or(default_title);
         let seq = self.next_seq();
+        let generation = self.next_generation();
         let info = BlockInfo {
             id: id.clone(),
             plugin: plugin.clone(),
@@ -720,13 +745,17 @@ impl BlockRegistry {
             pane: params.pane,
             args: args.clone(),
             saved: saved.clone(),
+            generation,
         };
         self.blocks.insert(
             id,
             BlockRecord {
                 owner_client_id,
+                generation,
                 persistable,
                 ready: !defer_input,
+                track_in_flight: defer_input,
+                in_flight_inputs: 0,
                 pending_inputs: VecDeque::new(),
                 info: info.clone(),
                 args,
@@ -842,6 +871,7 @@ impl BlockRegistry {
         &mut self,
         client_id: u64,
         id: &str,
+        generation: Option<u64>,
     ) -> Result<(BlockInfo, u64, Vec<PendingBlockDispatch>), String> {
         validate_widget_id(id)?;
         let seq = self.next_seq();
@@ -852,13 +882,18 @@ impl BlockRegistry {
         if rec.owner_client_id != client_id {
             return Err("only the owning plugin may mark this block ready".into());
         }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
         if rec.info.init_failed {
             return Err("block failed to initialize".into());
         }
         rec.ready = true;
         rec.info.initializing = false;
         rec.info.updated_seq = seq;
-        let drained = rec
+        let drained: Vec<PendingBlockDispatch> = rec
             .pending_inputs
             .drain(..)
             .map(|item| match item {
@@ -866,7 +901,35 @@ impl BlockRegistry {
                 PendingBlockInput::Key(k) => PendingBlockDispatch::Key(k),
             })
             .collect();
+        if rec.track_in_flight {
+            rec.in_flight_inputs = drained.len();
+        }
         Ok((rec.info.clone(), rec.owner_client_id, drained))
+    }
+
+    /// Releases `count` in-flight interaction slots after the owning plugin consumes them.
+    pub(super) fn ack_inputs(
+        &mut self,
+        client_id: u64,
+        id: &str,
+        generation: Option<u64>,
+        count: usize,
+    ) -> Result<(), String> {
+        validate_widget_id(id)?;
+        let rec = self
+            .blocks
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown block {id:?}"))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may acknowledge block input".into());
+        }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
+        rec.in_flight_inputs = rec.in_flight_inputs.saturating_sub(count);
+        Ok(())
     }
 
     /// Marks a block's startup `init` as terminally failed: drops queued interactions, refuses
@@ -875,6 +938,7 @@ impl BlockRegistry {
         &mut self,
         client_id: u64,
         id: &str,
+        generation: Option<u64>,
         error: Option<String>,
     ) -> Result<BlockInfo, String> {
         validate_widget_id(id)?;
@@ -901,7 +965,13 @@ impl BlockRegistry {
         if rec.owner_client_id != client_id {
             return Err("only the owning plugin may report initialization failure".into());
         }
+        if let Some(expected) = generation
+            && rec.generation != expected
+        {
+            return Err("stale block initialization generation".into());
+        }
         rec.ready = false;
+        rec.in_flight_inputs = 0;
         rec.pending_inputs.clear();
         rec.info.initializing = false;
         rec.info.init_failed = true;
@@ -984,6 +1054,7 @@ impl BlockRegistry {
             kind: rec.info.kind.clone(),
             event: params,
             source,
+            generation: rec.generation,
         };
         if rec.info.init_failed {
             return Err("block failed to initialize; retry opening it".into());
@@ -995,6 +1066,12 @@ impl BlockRegistry {
             rec.pending_inputs
                 .push_back(PendingBlockInput::Event(invoke));
             return Ok(DispatchOutcome::Queued);
+        }
+        if rec.track_in_flight {
+            if rec.in_flight_inputs >= BLOCK_MAX_IN_FLIGHT_INPUTS {
+                return Err("block is busy processing input; try again shortly".into());
+            }
+            rec.in_flight_inputs += 1;
         }
         Ok(DispatchOutcome::SendNow(DispatchedBlockEvent {
             owner_client_id: rec.owner_client_id,
@@ -1021,6 +1098,7 @@ impl BlockRegistry {
             key: params.key,
             modifiers: params.modifiers,
             source,
+            generation: rec.generation,
         };
         if rec.info.init_failed {
             return Err("block failed to initialize; retry opening it".into());
@@ -1032,6 +1110,12 @@ impl BlockRegistry {
             rec.pending_inputs
                 .push_back(PendingBlockInput::Key(invoke));
             return Ok(DispatchOutcome::Queued);
+        }
+        if rec.track_in_flight {
+            if rec.in_flight_inputs >= BLOCK_MAX_IN_FLIGHT_INPUTS {
+                return Err("block is busy processing input; try again shortly".into());
+            }
+            rec.in_flight_inputs += 1;
         }
         Ok(DispatchOutcome::SendNow(DispatchedBlockKey {
             owner_client_id: rec.owner_client_id,
@@ -2354,7 +2438,7 @@ mod tests {
         assert!(rendered.has_rendered);
 
         // Marking ready clears initializing and drains queued inputs in FIFO order.
-        let (ready_info, owner, drained) = reg.mark_ready(1, "s-1").unwrap();
+        let (ready_info, owner, drained) = reg.mark_ready(1, "s-1", None).unwrap();
         assert!(!ready_info.initializing);
         assert_eq!(owner, 1);
         assert_eq!(drained.len(), BLOCK_MAX_PENDING_INPUTS);
@@ -2483,14 +2567,19 @@ mod tests {
         assert!(matches!(queued, DispatchOutcome::Queued));
 
         // Non-owner cannot mark init failed.
-        assert!(reg.mark_init_failed(2, "f-1", Some("spoof".into())).is_err());
+        assert!(
+            reg.mark_init_failed(2, "f-1", None, Some("spoof".into()))
+                .is_err()
+        );
 
         // Owner marks init failed: clears queue, rejects input, preserves saved state.
-        let failed = reg.mark_init_failed(1, "f-1", Some("boom".into())).unwrap();
+        let failed = reg
+            .mark_init_failed(1, "f-1", None, Some("boom".into()))
+            .unwrap();
         assert!(failed.init_failed);
         assert!(!failed.initializing);
         assert_eq!(failed.init_error.as_deref(), Some("boom"));
-        assert!(reg.mark_ready(1, "f-1").is_err());
+        assert!(reg.mark_ready(1, "f-1", None).is_err());
         assert!(
             reg.dispatch_key(
                 2,
@@ -2521,5 +2610,126 @@ mod tests {
         assert!(retried.info.initializing);
         assert!(!retried.info.init_failed);
         assert_eq!(retried.init.saved, serde_json::json!({"draft": "keep-me"}));
+    }
+
+    #[test]
+    fn stale_generation_init_failed_and_in_flight_queue_bound() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "bounded".into(),
+                title: "Bounded".into(),
+                defer_input: true,
+                ..Default::default()
+            },
+            false,
+            now,
+        )
+        .unwrap();
+
+        let first = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "bounded".into(),
+                    id: Some("b-1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let gen1 = first.init.generation;
+        reg.close_block(1, Some("plugin:demo"), "b-1", now).unwrap();
+
+        let second = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "bounded".into(),
+                    id: Some("b-1".into()),
+                    ..Default::default()
+                },
+                now + std::time::Duration::from_millis(100),
+            )
+            .unwrap();
+        let gen2 = second.init.generation;
+        assert_ne!(gen1, gen2);
+
+        // Stale generation from first opening cannot poison or mark ready the replacement.
+        assert!(
+            reg.mark_init_failed(1, "b-1", Some(gen1), Some("old boom".into()))
+                .is_err()
+        );
+        assert!(reg.mark_ready(1, "b-1", Some(gen1)).is_err());
+
+        // Replacement marks ready and accepts up to BLOCK_MAX_IN_FLIGHT_INPUTS, then rejects.
+        reg.mark_ready(1, "b-1", Some(gen2)).unwrap();
+        for i in 0..BLOCK_MAX_IN_FLIGHT_INPUTS {
+            let t = now + std::time::Duration::from_secs(2) + std::time::Duration::from_millis(i as u64 * 120);
+            let out = reg
+                .dispatch_key(
+                    2,
+                    BlockKeyParams {
+                        id: "b-1".into(),
+                        key: format!("k{i}"),
+                        modifiers: Vec::new(),
+                    },
+                    "app".into(),
+                    t,
+                )
+                .unwrap();
+            assert!(matches!(out, DispatchOutcome::SendNow(_)));
+        }
+        let full_t = now + std::time::Duration::from_secs(30);
+        let err = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "overflow".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t,
+            )
+            .err()
+            .expect("full in-flight queue must reject before acknowledging");
+        assert!(err.contains("busy"), "unexpected error: {err}");
+
+        // Stale generation ack is rejected and does not free capacity.
+        assert!(reg.ack_inputs(1, "b-1", Some(gen1), 1).is_err());
+        assert!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "still-full".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(120),
+            )
+            .is_err()
+        );
+
+        // Current generation ack frees one slot.
+        reg.ack_inputs(1, "b-1", Some(gen2), 1).unwrap();
+        assert!(matches!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "fits".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(240),
+            )
+            .unwrap(),
+            DispatchOutcome::SendNow(_)
+        ));
     }
 }

@@ -2102,9 +2102,17 @@ final class SessionManager: NSObject, CoreDelegate {
         let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
         let kept = live.union(cached).union(hidden)
         for key in Set(candidates) where !kept.contains(key) {
-            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { error in
-                guard error != nil else { return }
-                // Re-surface the block if closing failed so it isn't silently orphaned.
+            let fallbackInfo = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id]
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { [weak self] error in
+                guard error != nil, let self, !self.isTerminating else { return }
+                let stillLive = Set(self.liveTabs.flatMap(\.content.pluginBlockKeys))
+                let stillCached = Set(self.workspaces.compactMap(\.cachedTabs).joined().flatMap(\.content.pluginBlockKeys))
+                let stillHidden = Set(self.workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
+                guard !stillLive.union(stillCached).union(stillHidden).contains(key) else { return }
+                // Keep the last placement reachable if daemon close failed after window/tab teardown.
+                if let info = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id] ?? fallbackInfo {
+                    Extensions.shared.mountPluginBlock(info, host: key.effectiveHost, split: nil, background: true)
+                }
                 tlog("plugin block close failed during tab cleanup: \(key.effectiveHost)/\(key.id): \(error ?? "")")
             }
         }
