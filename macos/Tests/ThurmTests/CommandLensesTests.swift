@@ -235,4 +235,43 @@ final class CommandLensesTests: XCTestCase {
         XCTAssertTrue(view.title.contains("Git"))
         XCTAssertTrue(view.title.contains("Status"))
     }
+
+    func testOverlappingFetchLensesSerializesAndPreventsOlderEmptyOverwrite() throws {
+        let host: HostId = "lens-overlap-host"
+        let pane = PaneKey(host, 55)
+        let ext = Extensions()
+        var completions: [(Any?, String?) -> Void] = []
+        ext.performExtCall = { method, _, _, _, completion in
+            XCTAssertEqual(method, "lenses.get")
+            if let completion {
+                completions.append(completion)
+            }
+        }
+
+        var firstDone = false
+        var secondDone = false
+        ext.fetchLenses(for: pane) { _ in firstDone = true }
+        ext.fetchLenses(for: pane) { _ in secondDone = true }
+        // Only one RPC should be in flight at a time.
+        XCTAssertEqual(completions.count, 1)
+
+        // First (older) snapshot returns empty; queued refresh fires next.
+        completions.removeFirst()([], nil)
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertFalse(firstDone)
+        XCTAssertFalse(secondDone)
+
+        // Second (newer) snapshot returns populated lens and wins.
+        completions.removeFirst()([[
+            "pane": 55,
+            "block_id": 7,
+            "lens_id": "git.status",
+            "title": "Git Status",
+            "updated_seq": 3,
+            "nodes": [],
+        ]], nil)
+        XCTAssertTrue(firstDone)
+        XCTAssertTrue(secondDone)
+        XCTAssertEqual(ext.lensView(for: pane, blockId: 7)?.title, "Git Status")
+    }
 }

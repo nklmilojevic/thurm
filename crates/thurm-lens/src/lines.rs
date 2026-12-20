@@ -436,6 +436,16 @@ pub fn normalize_lines_with_cols(
     raw: &[u8],
     _wrap_cols: Option<usize>,
 ) -> Result<Vec<LensLine>, CaptureAbort> {
+    let mut concealed = false;
+    let mut active_link_url: Option<String> = None;
+    normalize_lines_with_state(raw, &mut concealed, &mut active_link_url)
+}
+
+fn normalize_lines_with_state(
+    raw: &[u8],
+    concealed: &mut bool,
+    active_link_url: &mut Option<String>,
+) -> Result<Vec<LensLine>, CaptureAbort> {
     if raw.len() > LENS_MAX_CAPTURE_BYTES {
         return Err(CaptureAbort::Oversized { bytes: raw.len() });
     }
@@ -443,9 +453,7 @@ pub fn normalize_lines_with_cols(
     let mut i = 0usize;
     let mut lines: Vec<LensLine> = Vec::new();
     let mut pending_blanks = 0usize;
-    let mut active_link_url: Option<String> = None;
-    let mut current = LineBuilder::new(None);
-    let mut concealed = false;
+    let mut current = LineBuilder::new(active_link_url.as_deref());
 
     while i < len {
         let (ch, next_i, is_raw_c1) = next_scalar(raw, i);
@@ -463,13 +471,13 @@ pub fn normalize_lines_with_cols(
                             return Err(abort);
                         }
                         if final_byte == b'm' {
-                            update_sgr_concealed(&params, &mut concealed);
+                            update_sgr_concealed(&params, concealed);
                         }
                         i = after;
                     }
                     b']' => {
                         let (end, after) = scan_control_string(raw, i + 2, true);
-                        handle_osc(&raw[i + 2..end], &mut active_link_url, &mut current);
+                        handle_osc(&raw[i + 2..end], active_link_url, &mut current);
                         i = after;
                     }
                     b'P' | b'X' | b'^' | b'_' => {
@@ -495,7 +503,7 @@ pub fn normalize_lines_with_cols(
                     return Err(abort);
                 }
                 if final_byte == b'm' {
-                    update_sgr_concealed(&params, &mut concealed);
+                    update_sgr_concealed(&params, concealed);
                 }
                 i = after;
             }
@@ -503,7 +511,7 @@ pub fn normalize_lines_with_cols(
                 let is_osc = ch == '\u{009d}';
                 let (end, after) = scan_control_string(raw, next_i, is_osc);
                 if is_osc {
-                    handle_osc(&raw[next_i..end], &mut active_link_url, &mut current);
+                    handle_osc(&raw[next_i..end], active_link_url, &mut current);
                 }
                 i = after;
             }
@@ -523,7 +531,7 @@ pub fn normalize_lines_with_cols(
                 i = next_i;
             }
             '\t' => {
-                current.push_tab(concealed);
+                current.push_tab(*concealed);
                 i = next_i;
             }
             _ if is_raw_c1 => {
@@ -533,7 +541,7 @@ pub fn normalize_lines_with_cols(
                 i = next_i;
             }
             c => {
-                current.push_char(c, concealed);
+                current.push_char(c, *concealed);
                 i = next_i;
             }
         }
@@ -554,12 +562,15 @@ pub fn normalize_grid_rows(rows: &[(impl AsRef<[u8]>, bool)]) -> Result<Vec<Lens
     let mut out: Vec<LensLine> = Vec::new();
     let mut current = LensLine::default();
     let mut has_current = false;
+    let mut concealed = false;
+    let mut active_link_url: Option<String> = None;
     let total_bytes: usize = rows.iter().map(|(b, _)| b.as_ref().len()).sum();
     if total_bytes > LENS_MAX_CAPTURE_BYTES {
         return Err(CaptureAbort::Oversized { bytes: total_bytes });
     }
     for (bytes, wrapped) in rows {
-        let mut parsed = normalize_lines(bytes.as_ref())?;
+        let mut parsed =
+            normalize_lines_with_state(bytes.as_ref(), &mut concealed, &mut active_link_url)?;
         let text = if parsed.is_empty() {
             LensLine::default()
         } else if parsed.len() == 1 {

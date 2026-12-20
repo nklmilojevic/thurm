@@ -19,12 +19,30 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((parse_count(old_s)?, parse_count(new_s)?))
 }
 
+fn has_custom_output_indicator(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--output-indicator-new" | "--output-indicator-old" | "--output-indicator-context"
+        ) || arg.starts_with("--output-indicator-new=")
+            || arg.starts_with("--output-indicator-old=")
+            || arg.starts_with("--output-indicator-context=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse(
-    _cmd: &NormalizedCommand,
+    cmd: &NormalizedCommand,
     lines: &[LensLine],
     _exit_code: Option<i32>,
 ) -> Option<Vec<WidgetNode>> {
-    if lines.is_empty() {
+    if lines.is_empty() || has_custom_output_indicator(&cmd.args) {
         return None;
     }
 

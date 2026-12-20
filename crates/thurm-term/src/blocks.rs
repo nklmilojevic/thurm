@@ -28,6 +28,8 @@ pub struct CommandBlock {
     pub daemon_id: Option<u64>,
     pub phase: BlockPhase,
     pub command_line: Option<String>,
+    /// Sanitized command line preserving trailing spaces for lens matching (e.g. `rg foo\ `).
+    pub(crate) lens_command_line: Option<String>,
     pub exit_code: Option<i32>,
     pub started_at: Option<web_time::Instant>,
     pub finished_at: Option<web_time::Instant>,
@@ -52,6 +54,8 @@ pub struct CommandBlock {
     pub(crate) command_end_anchor: Option<vt::Tracked>,
     pub(crate) output_anchor: Option<vt::Tracked>,
     pub(crate) end_anchor: Option<vt::Tracked>,
+    /// Unoverwritten horizontal tab column spans `(start_col, end_col)` per tracked row.
+    pub(crate) tab_rows: Vec<(vt::Tracked, Vec<(usize, usize)>)>,
 }
 
 /// Resolved snapshot-relative / history-relative coordinates emitted for FFI/UI.
@@ -87,6 +91,8 @@ pub struct BlockLensLink {
 pub struct BlockLensLine {
     pub text: String,
     pub links: Vec<BlockLensLink>,
+    /// Non-empty when unoverwritten tab boundaries were recorded on this logical line.
+    pub tab_fields: Vec<String>,
 }
 
 /// Concealed-blanked snapshot captured at the exact `CommandFinished` boundary for one block.
@@ -479,10 +485,42 @@ pub(crate) fn sanitize_command_line(s: &str) -> String {
     truncate_utf8(trimmed, MAX_COMMAND_LINE_BYTES).to_owned()
 }
 
+pub(crate) fn sanitize_command_line_preserve_trailing(s: &str) -> String {
+    let cleaned = sanitize_text(s, false);
+    truncate_utf8(&cleaned, MAX_COMMAND_LINE_BYTES).to_owned()
+}
+
 pub(crate) fn sanitize_single_line(s: &str) -> String {
     sanitize_text(s, false).trim().to_owned()
 }
 
 pub(crate) fn sanitize_failure_text(s: &str) -> String {
     sanitize_text(s, true)
+}
+
+/// Splits a logical lens line into fields at verified unoverwritten tab spans `(start_char, end_char)`.
+pub(crate) fn split_tab_fields(text: &str, tabs: &[(usize, usize)]) -> Vec<String> {
+    if tabs.is_empty() {
+        return Vec::new();
+    }
+    let char_bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_bytes.len();
+    let byte_at = |col: usize| -> usize {
+        if col >= total_chars {
+            text.len()
+        } else {
+            char_bytes[col]
+        }
+    };
+    let mut fields = Vec::with_capacity(tabs.len() + 1);
+    let mut pos = 0usize;
+    for &(s, e) in tabs {
+        if s < pos || e <= s || e > total_chars {
+            continue;
+        }
+        fields.push(text[byte_at(pos)..byte_at(s)].to_owned());
+        pos = e;
+    }
+    fields.push(text[byte_at(pos)..].to_owned());
+    fields
 }

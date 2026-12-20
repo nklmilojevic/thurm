@@ -293,13 +293,15 @@ fn parse_pr_view(lines: &[LensLine]) -> Option<Vec<WidgetNode>> {
                 break;
             }
             if let Some((key, val)) = t.split_once(':') {
-                let k = key.trim();
+                let k = key.trim().to_ascii_lowercase();
                 let v = val.trim();
-                if matches!(k, "labels" | "assignees" | "reviewers" | "milestone" | "projects" | "author")
-                    && !v.is_empty()
+                if matches!(
+                    k.as_str(),
+                    "labels" | "assignees" | "reviewers" | "milestone" | "projects" | "author"
+                ) && !v.is_empty()
                 {
                     nodes.push(WidgetNode::KeyValue {
-                        key: clean_title(k),
+                        key: clean_title(&k),
                         value: clean_short(v),
                         tone: BadgeTone::Neutral,
                         monospace: false,

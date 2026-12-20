@@ -110,6 +110,11 @@ impl Ext {
             ..Self::default()
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn lock_lenses_notice_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.lenses_notice_lock.lock()
+    }
 }
 
 /// A remote host's panes' lists: by host and pane, the ports and whether they are complete.
@@ -1451,7 +1456,7 @@ impl Daemon {
                     return Err(format!("pane {} is not active", render.pane));
                 };
                 let _notice_guard = self.ext.lenses_notice_lock.lock();
-                if pane.watch_lifecycle.is_retired() {
+                if !pane.lens_active() {
                     return Err(format!("pane {} is not active", render.pane));
                 }
                 let (global_enabled, disabled) = {
@@ -1469,7 +1474,7 @@ impl Daemon {
                     lenses.render_from_plugin(
                         client.id,
                         render,
-                        !pane.watch_lifecycle.is_retired(),
+                        pane.lens_active(),
                         std::time::Instant::now(),
                     )?
                 };
@@ -2403,34 +2408,32 @@ impl Daemon {
                 })
                 .collect();
             if let Some(owner) = self.live_client(matched.owner_client_id) {
-                let recorded = {
-                    let _notice_guard = self.ext.lenses_notice_lock.lock();
-                    if pane.watch_lifecycle.is_retired()
-                        || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
-                    {
+                let _notice_guard = self.ext.lenses_notice_lock.lock();
+                let recorded = if !pane.lens_active()
+                    || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
+                {
+                    false
+                } else {
+                    let (cur_enabled, cur_disabled) = {
+                        let cfg = self.config.read();
+                        (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                    };
+                    if !cur_enabled || cur_disabled.iter().any(|d| d == &matched.lens_id) {
                         false
                     } else {
-                        let (cur_enabled, cur_disabled) = {
-                            let cfg = self.config.read();
-                            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
-                        };
-                        if !cur_enabled || cur_disabled.iter().any(|d| d == &matched.lens_id) {
+                        let mut lenses = self.ext.lenses.lock();
+                        if owner.gone.load(Ordering::SeqCst) {
                             false
                         } else {
-                            let mut lenses = self.ext.lenses.lock();
-                            if owner.gone.load(Ordering::SeqCst) {
-                                false
-                            } else {
-                                lenses.record_pending(
-                                    pane.id,
-                                    snap.block_id,
-                                    matched.owner_client_id,
-                                    matched.lens_id.clone(),
-                                    snap.exit_code,
-                                    std::time::Instant::now(),
-                                );
-                                true
-                            }
+                            lenses.record_pending(
+                                pane.id,
+                                snap.block_id,
+                                matched.owner_client_id,
+                                matched.lens_id.clone(),
+                                snap.exit_code,
+                                std::time::Instant::now(),
+                            );
+                            true
                         }
                     }
                 };
@@ -2469,7 +2472,7 @@ impl Daemon {
                         })
                     })
                     .collect(),
-                tab_fields: Vec::new(),
+                tab_fields: l.tab_fields,
             })
             .collect();
         let Some(nodes) = thurm_lens::run_builtin(builtin, &cmd, &lens_lines, snap.exit_code) else {
@@ -2485,9 +2488,7 @@ impl Daemon {
             updated_seq: 0,
         };
         let _notice_guard = self.ext.lenses_notice_lock.lock();
-        if pane.watch_lifecycle.is_retired()
-            || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
-        {
+        if !pane.lens_active() || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch {
             return;
         }
         let (cur_enabled, cur_disabled) = {
@@ -2550,19 +2551,23 @@ impl Daemon {
 
     /// The config's `[[commands]]` as actions; called whenever the config is applied.
     pub(super) fn ext_config_applied(&self) {
-        let (commands, lenses_enabled, disabled_lenses) = {
-            let cfg = self.config.read();
-            (
-                cfg.commands.clone(),
-                cfg.terminal.command_lenses,
-                cfg.terminal.disabled_lenses.clone(),
-            )
-        };
+        let commands = { self.config.read().commands.clone() };
         self.ext.registry.lock().set_config(&commands);
-        self.ext
-            .lenses
-            .lock()
-            .prune_disabled_pending(lenses_enabled, &disabled_lenses);
+        // Serialize pending-job pruning with in-flight lens dispatches and LENSES_RENDER checks.
+        {
+            let _notice_guard = self.ext.lenses_notice_lock.lock();
+            let (lenses_enabled, disabled_lenses) = {
+                let cfg = self.config.read();
+                (
+                    cfg.terminal.command_lenses,
+                    cfg.terminal.disabled_lenses.clone(),
+                )
+            };
+            self.ext
+                .lenses
+                .lock()
+                .prune_disabled_pending(lenses_enabled, &disabled_lenses);
+        }
         self.actions_changed();
     }
 

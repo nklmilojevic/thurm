@@ -855,4 +855,123 @@ mod tests {
         assert_eq!(rows[0].cells[0], "src/main.rs");
         assert_eq!(rows[1].cells[0], "Makefile");
     }
+
+    #[test]
+    fn kritika_round2_lens_regressions() {
+        // cargo.test: literal `failures:` inside captured stdout stays in Code, not Failed Tests.
+        let ct = apply_builtin_lens(
+            "cargo test",
+            concat!(
+                "test real::failing ... FAILED\n\n",
+                "failures:\n\n",
+                "---- real::failing stdout ----\n",
+                "failures:\n",
+                "    diagnostic words from test output\n\n",
+                "failures:\n",
+                "    real::failing\n\n",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            )
+            .as_bytes(),
+            Some(101),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::List { items, .. } = ct
+            .nodes
+            .iter()
+            .find(|n| matches!(n, WidgetNode::List { .. }))
+            .expect("failed tests list")
+        else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "real::failing");
+        let code = ct
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                WidgetNode::Code { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("failure output code");
+        assert!(code.contains("diagnostic words from test output"), "{code:?}");
+
+        // gh.pr view: capitalized TTY metadata labels rendered, body lines after blank ignored.
+        let pr = apply_builtin_lens(
+            "gh pr view 42",
+            concat!(
+                "Add command lenses\n",
+                "Open • alice wants to merge 1 commit into main\n",
+                "Reviewers: bob\n",
+                "Labels: enhancement, ui\n",
+                "\n",
+                "Milestone: should-not-parse\n",
+            )
+            .as_bytes(),
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let kvs: Vec<(&str, &str)> = pr
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                WidgetNode::KeyValue { key, value, .. } => Some((key.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert!(kvs.iter().any(|(k, v)| *k == "reviewers" && *v == "bob"), "{kvs:?}");
+        assert!(kvs.iter().any(|(k, v)| *k == "labels" && *v == "enhancement, ui"), "{kvs:?}");
+        assert!(!kvs.iter().any(|(k, _)| *k == "milestone"), "{kvs:?}");
+
+        // git.diff: custom output indicator returns None instead of partial counts.
+        assert_eq!(
+            apply_builtin_lens(
+                "git diff --output-indicator-context=.",
+                b"diff --git a/a.rs b/a.rs\n@@ -1,3 +1,3 @@\n.ctx\n-old\n+new\n",
+                Some(0),
+                &[],
+            )
+            .unwrap(),
+            None
+        );
+
+        // search.rg: heading group followed by leading context lines associates matches properly.
+        let rg_ctx = apply_builtin_lens(
+            "rg --heading -n -B 1 needle",
+            b"src/a.rs\n9-before\n10:needle here\n\nsrc/b.rs\n1:needle too\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items: stats } = &rg_ctx.nodes[0] else { panic!() };
+        assert_eq!(stats[0].value, "2");
+        assert_eq!(stats[1].value, "2");
+        let WidgetNode::Table { rows, .. } = &rg_ctx.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("src/a.rs", "10"));
+        assert_eq!((rows[1].cells[0].as_str(), rows[1].cells[1].as_str()), ("src/b.rs", "1"));
+
+        // sudo edit mode rejected inside grouped short options, while -u value is not misread.
+        assert!(normalize_command("sudo -ne /etc/hosts").is_none());
+        assert!(normalize_command("sudo -ke /etc/hosts").is_none());
+        assert!(normalize_command("sudo -u root -ne /etc/hosts").is_none());
+        assert_eq!(normalize_command("sudo -u edit ls").unwrap().line, "ls");
+        assert_eq!(normalize_command("sudo -uefoo ls").unwrap().line, "ls");
+
+        // normalize_grid_rows carries SGR 8 concealment across physical wrapped rows.
+        let wrapped_hidden = normalize_grid_rows(&[
+            (b"pub \x1b[8mSECRET_".as_slice(), true),
+            (b"CONTINUED\x1b[28m end".as_slice(), false),
+        ])
+        .unwrap();
+        assert_eq!(wrapped_hidden.len(), 1);
+        assert!(!wrapped_hidden[0].text.contains("SECRET_"));
+        assert!(!wrapped_hidden[0].text.contains("CONTINUED"));
+        assert!(wrapped_hidden[0].text.contains("pub "));
+        assert!(wrapped_hidden[0].text.contains(" end"));
+    }
 }

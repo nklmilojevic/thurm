@@ -6015,6 +6015,8 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             last_agent_stream_wake_ms: AtomicU64::new(0),
             watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
             lens_epoch: AtomicU64::new(0),
+            lens_closed: AtomicBool::new(false),
+            lens_quarantined: AtomicBool::new(false),
             pty_writer,
             pty_nonblocking,
             pty_outbox: Arc::new(PtyOutbox::default()),
@@ -6520,6 +6522,8 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         last_agent_stream_wake_ms: AtomicU64::new(0),
         watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
         lens_epoch: AtomicU64::new(0),
+        lens_closed: AtomicBool::new(false),
+        lens_quarantined: AtomicBool::new(false),
         pty_writer,
         pty_nonblocking: false,
         pty_outbox: Arc::new(PtyOutbox::default()),
@@ -19992,6 +19996,7 @@ mod ai_and_replay_tests {
                             end_col: lnk.end_col,
                         })
                         .collect(),
+                    tab_fields: l.tab_fields,
                 })
                 .collect();
             let epoch = pane.lens_epoch.load(Ordering::Acquire);
@@ -20195,6 +20200,7 @@ mod ai_and_replay_tests {
                             end_col: lnk.end_col,
                         })
                         .collect(),
+                    tab_fields: l.tab_fields,
                 })
                 .collect();
             let epoch = p.lens_epoch.load(Ordering::Acquire);
@@ -20462,6 +20468,7 @@ mod ai_and_replay_tests {
                 lines: vec![thurm_term::BlockLensLine {
                     text: "M  stale.rs".into(),
                     links: Vec::new(),
+                    tab_fields: Vec::new(),
                 }],
             },
         );
@@ -20491,6 +20498,7 @@ mod ai_and_replay_tests {
                 lines: vec![thurm_term::BlockLensLine {
                     text: "M  closed.rs".into(),
                     links: Vec::new(),
+                    tab_fields: Vec::new(),
                 }],
             },
         );
@@ -20606,5 +20614,362 @@ mod ai_and_replay_tests {
         let client_last = client_blocks.last().unwrap();
         assert_eq!(client_last.id, daemon_last);
         assert_eq!(client_last.daemon_id, Some(daemon_last));
+    }
+
+    #[test]
+    fn kritika_round2_daemon_and_term_regressions() {
+        use thurm_proto::ext::{method, notice};
+
+        // 1. X10 mouse (?9h/?9l) and DEC keypad (?66h/?66l) suppress lens snapshots.
+        let mut t = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 24, ..Default::default() },
+            EngineConfig::default(),
+        );
+        t.set_lens_capture_enabled(true);
+        for seq in [
+            b"\x1b[?9h\x1b[?9l".as_slice(),
+            b"\x1b[?66h\x1b[?66l".as_slice(),
+        ] {
+            t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\n");
+            t.advance(seq);
+            t.advance(b"out\x1b]133;D;0\x07");
+            assert!(
+                !t.drain_events()
+                    .iter()
+                    .any(|e| matches!(e, thurm_term::TermEvent::CommandLensReady(_))),
+                "interactive mode sequence {seq:?} must suppress lens snapshot"
+            );
+        }
+
+        // 2. Escaped trailing space in OSC 633;E survives into lens snapshot command_line.
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;rg pattern\\ \x07\x1b]133;C\x07\r\na.rs:1:pattern \r\n\x1b]133;D;0\x07");
+        let snap = t
+            .drain_events()
+            .into_iter()
+            .find_map(|e| match e {
+                thurm_term::TermEvent::CommandLensReady(s) => Some(*s),
+                _ => None,
+            })
+            .expect("escaped space lens snapshot");
+        let norm = thurm_lens::normalize_command(snap.command_line.as_deref().unwrap()).unwrap();
+        assert_eq!(norm.args, vec!["pattern "]);
+
+        // 3. Reset boundary: whole vs split at RIS yields identical block IDs and drops pre-reset snapshots.
+        let stream = concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\npre\r\n\x1b]133;D;0\x07",
+            "\x1bc",
+            "\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git diff\x07\x1b]133;C\x07\r\npost\r\n",
+        );
+        let run_stream = |splits: &[usize]| {
+            let mut term = thurm_term::Terminal::new(
+                PaneSize { cols: 80, rows: 24, ..Default::default() },
+                EngineConfig::default(),
+            );
+            term.set_lens_capture_enabled(true);
+            let mut start = 0usize;
+            for &end in splits {
+                term.advance(&stream.as_bytes()[start..end]);
+                start = end;
+            }
+            term.advance(&stream.as_bytes()[start..]);
+            let ids: Vec<u64> = term.command_blocks().into_iter().map(|b| b.id).collect();
+            let lens_cmds: Vec<Option<String>> = term
+                .drain_events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    thurm_term::TermEvent::CommandLensReady(s) => Some(s.command_line),
+                    _ => None,
+                })
+                .collect();
+            (ids, lens_cmds)
+        };
+        let ris_pos = stream.find("\x1bc").unwrap();
+        let whole = run_stream(&[]);
+        let split = run_stream(&[ris_pos, ris_pos + 2]);
+        assert_eq!(whole, split);
+        assert!(whole.1.is_empty(), "pre-reset CommandLensReady must be dropped");
+
+        // 4. Attach after running command scrolls prompt off screen preserves Running block ID.
+        let mut d_term = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 6, ..Default::default() },
+            EngineConfig { scrollback: 100, ..Default::default() },
+        );
+        d_term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;long\x07\x1b]133;C\x07\r\n");
+        for i in 0..10 {
+            d_term.advance(format!("line {i}\r\n").as_bytes());
+        }
+        let running_id = d_term.command_blocks().last().unwrap().id;
+        let attach_bytes = d_term.capture_attach_snapshot().serialize();
+        let mut c_term = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 6, ..Default::default() },
+            EngineConfig { scrollback: 100, ..Default::default() },
+        );
+        c_term.replay(&attach_bytes);
+        d_term.advance(b"\x1b]133;D;0\x07");
+        c_term.advance(b"\x1b]133;D;0\x07");
+        let c_last = c_term.command_blocks().last().unwrap().clone();
+        assert_eq!(c_last.id, running_id);
+        assert_eq!(c_last.daemon_id, Some(running_id));
+        assert_eq!(c_last.phase, thurm_term::BlockPhase::Finished);
+
+        // 5. Attach with client retaining zero scrollback rebases anchors and drops discarded blocks.
+        let mut hist_d = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 5, ..Default::default() },
+            EngineConfig { scrollback: 100, ..Default::default() },
+        );
+        hist_d.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;C\x07old_out\r\n\x1b]133;D;0\x07");
+        for i in 0..12 {
+            hist_d.advance(format!("filler {i}\r\n").as_bytes());
+        }
+        hist_d.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07new\r\n\x1b]133;C\x07new_out\r\n\x1b]133;D;0\x07");
+        let d_new_id = hist_d.command_blocks().last().unwrap().id;
+        let sb_bytes = hist_d.capture_attach_snapshot().serialize();
+        let mut zero_c = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 5, ..Default::default() },
+            EngineConfig { scrollback: 0, ..Default::default() },
+        );
+        zero_c.replay(&sb_bytes);
+        let c_blocks = zero_c.command_blocks();
+        assert_eq!(c_blocks.len(), 1, "scrolled-off block must be dropped, not clamped");
+        assert_eq!(c_blocks[0].id, d_new_id);
+        assert_eq!(zero_c.block_output_text(c_blocks[0].id, 0).as_deref(), Some("new_out"));
+
+        // 6. Inline output start column preserved across attach round-trip.
+        let mut inl_d = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 6, ..Default::default() },
+            EngineConfig { scrollback: 50, ..Default::default() },
+        );
+        inl_d.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd \x1b]133;C\x07INLINE\x1b]133;D;0\x07");
+        let inl_id = inl_d.command_blocks().last().unwrap().id;
+        let before_txt = inl_d.block_output_text(inl_id, 0);
+        let inl_bytes = inl_d.capture_attach_snapshot().serialize();
+        let mut inl_c = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 6, ..Default::default() },
+            EngineConfig { scrollback: 50, ..Default::default() },
+        );
+        inl_c.replay(&inl_bytes);
+        assert_eq!(inl_c.block_output_text(inl_id, 0), before_txt);
+        assert_eq!(before_txt.as_deref(), Some("INLINE"));
+
+        // 7. Hyperlink metadata byte/span budget bounds allocation while keeping plain text.
+        let mut link_t = thurm_term::Terminal::new(
+            PaneSize { cols: 80, rows: 40, ..Default::default() },
+            EngineConfig { scrollback: 500, ..Default::default() },
+        );
+        link_t.set_lens_capture_enabled(true);
+        let long_url = format!("https://example.com/{}", "a".repeat(1500));
+        link_t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;echo links\x07\x1b]133;C\x07\r\n");
+        for i in 0..200 {
+            link_t.advance(
+                format!("\x1b]8;;{long_url}?i={i}\x07L{i}\x1b]8;;\x07\r\n").as_bytes(),
+            );
+        }
+        link_t.advance(b"\x1b]133;D;0\x07");
+        let link_snap = link_t
+            .drain_events()
+            .into_iter()
+            .find_map(|e| match e {
+                thurm_term::TermEvent::CommandLensReady(s) => Some(*s),
+                _ => None,
+            })
+            .expect("hyperlink budget snapshot");
+        let total_link_bytes: usize = link_snap
+            .lines
+            .iter()
+            .flat_map(|l| &l.links)
+            .map(|lnk| lnk.url.len())
+            .sum();
+        assert!(total_link_bytes <= 128 * 1024, "link bytes {total_link_bytes} exceeded cap");
+        assert!(link_snap.lines.iter().any(|l| l.text == "L199"));
+
+        // 8. Daemon PTY capture: 1-column tab boundaries preserved for gh.pr built-in lens.
+        use serde_json::json;
+        let dir = test_dir("kritika-r2-lenses");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (viewer, viewer_rx) = daemon.add_client();
+        viewer.ext.store(true, Ordering::Relaxed);
+        viewer.ext_ui.store(true, Ordering::Relaxed);
+        let make_pane = || {
+            let id = daemon
+                .create_pane(
+                    CreatePane {
+                        command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            daemon.pane(id).unwrap()
+        };
+        let p1 = make_pane();
+        daemon.parse_output(
+            &p1,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\x1b]133;C\x07\r\n#424567\tOne two\tabcde\tCLOSED\r\n\x1b]133;D;0\x07",
+            None,
+        );
+        let pr_views = daemon
+            .ext_call(&viewer, method::LENSES_GET, json!({ "pane": p1.id }))
+            .unwrap();
+        let arr = pr_views.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let nodes = arr[0]["nodes"].as_array().unwrap();
+        let cells = nodes[0]["rows"][0]["cells"].as_array().unwrap();
+        assert_eq!(cells[0].as_str(), Some("#424567"));
+        assert_eq!(cells[1].as_str(), Some("One two"));
+        assert_eq!(cells[2].as_str(), Some("abcde"));
+        assert_eq!(cells[3].as_str(), Some("CLOSED"));
+
+        // 9. Same-slice finish + RIS reset drops deleted block from lenses.get and sends no update.
+        while viewer_rx.try_recv().is_ok() {}
+        let p2 = make_pane();
+        daemon.parse_output(
+            &p2,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\nM  a.rs\r\n\x1b]133;D;0\x07\x1bc",
+            None,
+        );
+        let p2_views = daemon
+            .ext_call(&viewer, method::LENSES_GET, json!({ "pane": p2.id }))
+            .unwrap();
+        assert!(p2_views.as_array().unwrap().is_empty());
+        while let Ok(msg) = viewer_rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, payload }) = msg {
+                assert!(
+                    !(name == notice::LENS_UPDATED
+                        && payload.contains(&format!("\"pane\":{}", p2.id))),
+                    "reset-in-same-slice must not emit LENS_UPDATED: {payload}"
+                );
+            }
+        }
+
+        // 10. Held pane accepts authorized pending LENSES_RENDER after process exit.
+        let (plugin, _plugin_rx) = daemon.add_client();
+        plugin.ext.store(true, Ordering::Relaxed);
+        daemon
+            .ext_call(
+                &plugin,
+                method::LENSES_DEFINE,
+                json!({
+                    "id": "custom.held",
+                    "title": "Held",
+                    "patterns": ["heldcmd"],
+                }),
+            )
+            .unwrap();
+        let p3 = make_pane();
+        p3.state.lock().hold = true;
+        daemon.parse_output(
+            &p3,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;heldcmd\x07\x1b]133;C\x07\r\nhello\r\n\x1b]133;D;0\x07",
+            None,
+        );
+        let held_block_id = p3.state.lock().term.command_blocks().last().unwrap().id;
+        p3.watch_lifecycle.retire();
+        assert!(p3.lens_active(), "held pane remains lens_active after watch retirement");
+        let rendered = daemon.ext_call(
+            &plugin,
+            method::LENSES_RENDER,
+            json!({
+                "pane": p3.id,
+                "block_id": held_block_id,
+                "lens_id": "custom.held",
+                "title": "Held",
+                "nodes": [{ "kind": "text", "text": "ok" }],
+            }),
+        );
+        assert!(rendered.is_ok(), "held pane should accept pending render: {rendered:?}");
+
+        // 11. Config disable via ext_config_applied rejects pending render.
+        let p4 = make_pane();
+        daemon.parse_output(
+            &p4,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;heldcmd\x07\x1b]133;C\x07\r\nhello\r\n\x1b]133;D;0\x07",
+            None,
+        );
+        let p4_block_id = p4.state.lock().term.command_blocks().last().unwrap().id;
+        daemon.config.write().terminal.disabled_lenses = vec!["custom.held".into()];
+        daemon.ext_config_applied();
+        let rejected = daemon.ext_call(
+            &plugin,
+            method::LENSES_RENDER,
+            json!({
+                "pane": p4.id,
+                "block_id": p4_block_id,
+                "lens_id": "custom.held",
+                "title": "Held",
+                "nodes": [{ "kind": "text", "text": "nope" }],
+            }),
+        );
+        assert!(rejected.is_err(), "disabled lens must reject pending render");
+
+        // Verify ext_config_applied serializes with lenses_notice_lock so an in-flight render or
+        // dispatch cannot publish LENS_UPDATED after disable completes.
+        {
+            let guard = daemon.ext.lock_lenses_notice_for_test();
+            let d_clone = Arc::clone(&daemon);
+            let handle = std::thread::spawn(move || {
+                d_clone.config.write().terminal.disabled_lenses = vec!["custom.held".into()];
+                d_clone.ext_config_applied();
+            });
+            let start = Instant::now();
+            while !daemon
+                .config
+                .read()
+                .terminal
+                .disabled_lenses
+                .iter()
+                .any(|d| d == "custom.held")
+            {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            assert!(!handle.is_finished(), "ext_config_applied must hold lenses_notice_lock");
+            drop(guard);
+            handle.join().unwrap();
+        }
+        daemon.config.write().terminal.disabled_lenses.clear();
+        daemon.ext_config_applied();
+
+        // 12. Undoable close quarantines pane and bumps lens_epoch so stale commits fail after undo.
+        let p5 = make_pane();
+        p5.state.lock().hold = true;
+        let stale_undo_epoch = p5.lens_epoch.load(Ordering::Acquire);
+        let (undo_client, _undo_rx) = daemon.add_client();
+        daemon
+            .quarantine_panes_at(&undo_client, vec![p5.id], 30, Instant::now())
+            .unwrap();
+        assert!(!p5.lens_active());
+        daemon
+            .undo_close_at(&undo_client, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert!(p5.lens_active());
+        daemon.evaluate_command_lens(
+            &p5,
+            stale_undo_epoch,
+            thurm_term::CommandLensSnapshot {
+                block_id: 901,
+                command_line: Some("git status --short".into()),
+                exit_code: Some(0),
+                lines: vec![thurm_term::BlockLensLine {
+                    text: "M  stale_undo.rs".into(),
+                    links: Vec::new(),
+                    tab_fields: Vec::new(),
+                }],
+            },
+        );
+        let p5_views = daemon
+            .ext_call(&viewer, method::LENSES_GET, json!({ "pane": p5.id }))
+            .unwrap();
+        assert!(p5_views.as_array().unwrap().is_empty());
+
+        for id in [p1.id, p2.id, p3.id, p4.id, p5.id] {
+            daemon.close_pane(id);
+        }
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

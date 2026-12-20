@@ -106,9 +106,12 @@ pub enum Chunk<'a> {
     /// (including `ESC ]`, `7577;`, body, and BEL/ST). Daemon-only: never forwarded or sent to VT.
     ProgramResume { body: Vec<u8>, total_len: usize },
     /// An alternate-screen or interactive mode sequence completed at this point in the stream
-    /// (`?47h`, `?1047h`, `?1049h`, `?1000h`, `?1002h`, `?1003h`, `?1005h`, `?1006h`, `?1015h`,
-    /// `?1016h`, or `ESC =` DECKPAM). Emitted in-order relative to OSC marks.
+    /// (`?9h`, `?47h`, `?66h`, `?1047h`, `?1049h`, `?1000h`, `?1002h`, `?1003h`, `?1005h`,
+    /// `?1006h`, `?1015h`, `?1016h`, or `ESC =` DECKPAM). Emitted in-order relative to OSC marks.
     ModeEnter,
+    /// Full terminal reset (`ESC c`, RIS) occurred at this point in the stream (after the reset
+    /// bytes have already been emitted in a preceding `Pass` chunk).
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +221,7 @@ impl ModeParams {
         }
         if matches!(
             self.num,
-            47 | 1047 | 1049 | 1000 | 1002 | 1003 | 1005 | 1006 | 1015 | 1016
+            9 | 47 | 66 | 1047 | 1049 | 1000 | 1002 | 1003 | 1005 | 1006 | 1015 | 1016
         ) {
             self.interactive = true;
         }
@@ -453,13 +456,17 @@ impl StreamFilter {
                                     self.csi_private = None;
                                 }
                                 b'c' => {
-                                    // RIS resets everything.
+                                    // RIS resets everything. Emit Reset after passing ESC c so
+                                    // callers clear blocks/events at the exact reset boundary.
                                     self.scroll_region = Some(None);
                                     self.mouse_format = Some(FormatChange::To(MouseFormat::X10));
                                     self.media_more = false;
                                     self.scrollback_cleared = true;
                                     self.ris_seen = true;
                                     self.broke_scroll_boundary = true;
+                                    flush_pass!(i + 1);
+                                    out.push(Chunk::Reset);
+                                    pass_start = i + 1;
                                 }
                                 b'=' => {
                                     // DECKPAM (application keypad mode) indicates an interactive TUI.
@@ -1268,7 +1275,7 @@ mod tests {
                         Chunk::ProgramResume { body, total_len } => {
                             seqs.push(Chunk::ProgramResume { body, total_len })
                         }
-                        Chunk::ModeEnter => {}
+                        Chunk::ModeEnter | Chunk::Reset => {}
                     }
                 }
             }

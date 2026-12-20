@@ -389,6 +389,8 @@ impl Daemon {
             last_agent_stream_wake_ms: AtomicU64::new(0),
             watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
             lens_epoch: AtomicU64::new(0),
+            lens_closed: AtomicBool::new(false),
+            lens_quarantined: AtomicBool::new(false),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -802,7 +804,6 @@ impl Daemon {
                 stale_seal,
                 stale_persist,
                 wake_kitty_after,
-                cleared_surviving_blocks,
                 snap_lens_epoch,
             ) = {
                 let mut st = pane.state.lock();
@@ -818,10 +819,14 @@ impl Daemon {
                 let (stale_seal, stale_persist, cleared_surviving_blocks) =
                     if st.term.take_scrollback_cleared() {
                         pane.lens_epoch.fetch_add(1, Ordering::Release);
+                        let surviving = st.term.command_block_ids();
+                        // Serialize invalidation and clear notice ordering under pane.state
+                        // (`pane.state -> lenses_notice_lock -> lenses`); file removal stays outside.
+                        self.retain_pane_lenses(pane.id, &surviving);
                         (
                             st.take_suspended_file(),
                             st.take_persisted_scrollback(),
-                            Some(st.term.command_block_ids()),
+                            Some(surviving),
                         )
                     } else {
                         (None, None, None)
@@ -843,21 +848,24 @@ impl Daemon {
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
                 let snap_lens_epoch = pane.lens_epoch.load(Ordering::Acquire);
+                let mut events = st.term.drain_events();
+                if let Some(ref surviving) = cleared_surviving_blocks {
+                    events.retain(|ev| match ev {
+                        TermEvent::CommandLensReady(snap) => surviving.contains(&snap.block_id),
+                        _ => true,
+                    });
+                }
                 (
-                    st.term.drain_events(),
+                    events,
                     pending_attach,
                     quiet,
                     has_agent_subs,
                     stale_seal,
                     stale_persist,
                     wake_kitty_after,
-                    cleared_surviving_blocks,
                     snap_lens_epoch,
                 )
             };
-            if let Some(surviving) = cleared_surviving_blocks {
-                self.retain_pane_lenses(pane.id, &surviving);
-            }
             if stale_seal.is_some() {
                 self.remove_sealed_file(stale_seal);
             }
@@ -1492,6 +1500,9 @@ impl Daemon {
                 self.remove_sealed_file(stale_seal);
                 self.remove_persistent_sealed_file(stale_persist);
             }
+            pane.lens_closed.store(true, Ordering::Release);
+            pane.lens_quarantined.store(false, Ordering::Release);
+            pane.lens_epoch.fetch_add(1, Ordering::Release);
             self.panes.lock().remove(&pane.id);
             self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();

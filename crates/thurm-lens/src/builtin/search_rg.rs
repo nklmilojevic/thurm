@@ -46,6 +46,30 @@ fn parse_heading_match_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn is_heading_context_line(line: &str) -> bool {
+    let Some((num, _rest)) = line.split_once('-') else {
+        return false;
+    };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
+    for line in &lines[start_idx..] {
+        let t = line.text.trim_end();
+        if t.is_empty() || t == "--" {
+            return false;
+        }
+        if parse_heading_match_line(t).is_some() {
+            return true;
+        }
+        if is_heading_context_line(t) {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 pub fn parse(
     _cmd: &NormalizedCommand,
     lines: &[LensLine],
@@ -73,9 +97,8 @@ pub fn parse(
         if expect_heading
             && parse_match_line(t).is_none()
             && parse_heading_match_line(t).is_none()
-            && lines
-                .get(idx + 1)
-                .is_some_and(|next| parse_heading_match_line(next.text.trim_end()).is_some())
+            && !is_heading_context_line(t)
+            && heading_group_has_match(lines, idx + 1)
         {
             current_file = Some(t.to_owned());
             expect_heading = false;

@@ -314,6 +314,9 @@ impl Daemon {
         st.restoring = false;
         st.nvim_owner = None;
         st.agent_subscribers.clear();
+        pane.lens_closed.store(true, Ordering::Release);
+        pane.lens_quarantined.store(false, Ordering::Release);
+        pane.lens_epoch.fetch_add(1, Ordering::Release);
         self.pty_wake_scheduler.cancel(id);
         let unwatch_token = pane.watch_lifecycle.retire();
         st.pty.hangup();
@@ -356,6 +359,9 @@ impl Daemon {
             st.restoring = false;
             st.nvim_owner = None;
             st.agent_subscribers.clear();
+            pane.lens_closed.store(true, Ordering::Release);
+            pane.lens_quarantined.store(false, Ordering::Release);
+            pane.lens_epoch.fetch_add(1, Ordering::Release);
             self.pty_wake_scheduler.cancel(id);
             let token = pane.watch_lifecycle.retire();
             st.pty.hangup();
@@ -416,6 +422,8 @@ impl Daemon {
                     st.quarantined = true;
                     st.restoring = false;
                     st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
+                    pane.lens_quarantined.store(true, Ordering::Release);
+                    pane.lens_epoch.fetch_add(1, Ordering::Release);
                     st.note_activity();
                     st.cancel_suspending();
                     st.last_broadcast_shell_title = None;
@@ -591,6 +599,7 @@ impl Daemon {
                     continue;
                 }
                 st.restoring = false;
+                pane.lens_quarantined.store(false, Ordering::Release);
                 st.info.idle_ms = st
                     .term
                     .last_output
@@ -656,6 +665,9 @@ impl Daemon {
                 st.quarantined = false;
                 st.restoring = false;
                 st.nvim_owner = None;
+                pane.lens_closed.store(true, Ordering::Release);
+                pane.lens_quarantined.store(false, Ordering::Release);
+                pane.lens_epoch.fetch_add(1, Ordering::Release);
                 if let Some(seal) = st.take_suspended_file() {
                     stale_seals.push(seal);
                 }

@@ -307,8 +307,19 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
                 | "-K" | "--remove-timestamp" | "-e" | "--edit" => return None,
                 "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from" | "-D" | "--chdir"
                 | "-p" | "--prompt" | "-r" | "--role" | "-t" | "--type" | "-U"
-                | "--other-user" => {
+                | "--other-user" | "-R" | "--chroot" | "-T" | "--command-timeout" => {
                     idx += 2;
+                }
+                s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+                    for ch in s[1..].chars() {
+                        match ch {
+                            'e' | 'l' | 'v' | 'V' | 'K' | 'h' => return None,
+                            // Options taking an argument consume the rest of the group.
+                            'u' | 'g' | 'C' | 'D' | 'p' | 'r' | 't' | 'U' | 'R' | 'T' => break,
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
                 }
                 _ => idx += 1,
             },

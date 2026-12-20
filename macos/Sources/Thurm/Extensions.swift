@@ -71,6 +71,9 @@ final class Extensions {
         var lensesClearWatermarkByBlock: [UInt64: [UInt64: UInt64]] = [:]
         var lensesRevisionByPane: [UInt64: UInt64] = [:]
         var lensesBlockRevisionByPane: [UInt64: [UInt64: UInt64]] = [:]
+        var lensesFetchInFlightPanes: Set<UInt64> = []
+        var lensesFetchPendingRefreshPanes: Set<UInt64> = []
+        var lensesFetchWaitersByPane: [UInt64: [([CommandLensView]) -> Void]] = [:]
     }
 
     private var hosts: [HostId: HostState] = [:]
@@ -223,12 +226,20 @@ final class Extensions {
     }
 
     func clearLenses(for host: HostId) {
+        var waitersToDrain: [([CommandLensView]) -> Void] = []
         if var state = hosts[host] {
             state.lensesClearWatermarkByPane = [:]
             state.lensesClearWatermarkByBlock = [:]
             state.lensesRevisionByPane = [:]
             state.lensesBlockRevisionByPane = [:]
+            state.lensesFetchInFlightPanes = []
+            state.lensesFetchPendingRefreshPanes = []
+            waitersToDrain = state.lensesFetchWaitersByPane.values.flatMap { $0 }
+            state.lensesFetchWaitersByPane = [:]
             hosts[host] = state
+        }
+        for waiter in waitersToDrain {
+            waiter([])
         }
         guard lensesByHost.removeValue(forKey: host) != nil else { return }
         NotificationCenter.default.post(
@@ -240,6 +251,22 @@ final class Extensions {
 
     func fetchLenses(for pane: PaneKey, completion: (([CommandLensView]) -> Void)? = nil) {
         let conn = hostConnection(pane.host)
+        if var state = hosts[pane.host], state.lensesFetchInFlightPanes.contains(pane.id) {
+            state.lensesFetchPendingRefreshPanes.insert(pane.id)
+            if let completion {
+                state.lensesFetchWaitersByPane[pane.id, default: []].append(completion)
+            }
+            hosts[pane.host] = state
+            return
+        }
+        if var state = hosts[pane.host] {
+            state.lensesFetchInFlightPanes.insert(pane.id)
+            hosts[pane.host] = state
+        } else {
+            var state = HostState()
+            state.lensesFetchInFlightPanes.insert(pane.id)
+            hosts[pane.host] = state
+        }
         let startRevision = hosts[pane.host]?.lensesRevisionByPane[pane.id] ?? 0
         let params: [String: Any] = ["pane": pane.number]
         call("lenses.get", params, host: pane.host, timeout: 10) { [weak self] result, _ in
@@ -251,10 +278,26 @@ final class Extensions {
                 completion?([])
                 return
             }
+            var needsRefresh = false
+            var queuedWaiters: [([CommandLensView]) -> Void] = []
+            if var state = self.hosts[pane.host] {
+                state.lensesFetchInFlightPanes.remove(pane.id)
+                needsRefresh = state.lensesFetchPendingRefreshPanes.remove(pane.id) != nil
+                queuedWaiters = state.lensesFetchWaitersByPane.removeValue(forKey: pane.id) ?? []
+                self.hosts[pane.host] = state
+            }
             guard let raw = result,
                   let data = try? JSONSerialization.data(withJSONObject: raw),
                   let views = try? JSONDecoder().decode([CommandLensView].self, from: data) else {
+                if needsRefresh {
+                    self.fetchLenses(for: pane) { latest in
+                        completion?(latest)
+                        for w in queuedWaiters { w(latest) }
+                    }
+                    return
+                }
                 completion?([])
+                for w in queuedWaiters { w([]) }
                 return
             }
             let blockRevs = self.hosts[pane.host]?.lensesBlockRevisionByPane[pane.id] ?? [:]
@@ -302,7 +345,15 @@ final class Extensions {
                     userInfo: ["host": pane.host, "pane": pane.id]
                 )
             }
+            if needsRefresh {
+                self.fetchLenses(for: pane) { latest in
+                    completion?(latest)
+                    for w in queuedWaiters { w(latest) }
+                }
+                return
+            }
             completion?(views)
+            for w in queuedWaiters { w(views) }
         }
     }
 

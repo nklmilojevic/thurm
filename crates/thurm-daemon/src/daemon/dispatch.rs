@@ -1873,42 +1873,42 @@ impl Daemon {
                 }))
             }
             Request::ClearScrollback { pane } => {
-                let (stale_seal, stale_persist, surviving_blocks) =
-                    self.with_pane(pane, |p, st| {
-                        let stale = st.take_suspended_file();
-                        let stale_persist = st.take_persisted_scrollback();
-                        st.note_activity();
-                        st.term.clear_scrollback();
-                        st.invalidate_ring();
-                        p.lens_epoch.fetch_add(1, Ordering::Release);
-                        (stale, stale_persist, st.term.command_block_ids())
-                    })?;
+                let (stale_seal, stale_persist) = self.with_pane(pane, |p, st| {
+                    let stale = st.take_suspended_file();
+                    let stale_persist = st.take_persisted_scrollback();
+                    st.note_activity();
+                    st.term.clear_scrollback();
+                    st.invalidate_ring();
+                    p.lens_epoch.fetch_add(1, Ordering::Release);
+                    let surviving = st.term.command_block_ids();
+                    self.retain_pane_lenses(pane, &surviving);
+                    (stale, stale_persist)
+                })?;
                 self.remove_sealed_file(stale_seal);
                 if stale_persist.is_some() {
                     self.remove_persistent_sealed_file(stale_persist);
                     self.session_dirty.store(true, Ordering::Relaxed);
                 }
-                self.retain_pane_lenses(pane, &surviving_blocks);
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
             Request::ClearScreen { pane } => {
-                let (stale_seal, stale_persist, surviving_blocks) =
-                    self.with_pane(pane, |p, st| {
-                        let stale = st.take_suspended_file();
-                        let stale_persist = st.take_persisted_scrollback();
-                        st.note_activity();
-                        st.term.clear_screen();
-                        st.invalidate_ring();
-                        p.lens_epoch.fetch_add(1, Ordering::Release);
-                        (stale, stale_persist, st.term.command_block_ids())
-                    })?;
+                let (stale_seal, stale_persist) = self.with_pane(pane, |p, st| {
+                    let stale = st.take_suspended_file();
+                    let stale_persist = st.take_persisted_scrollback();
+                    st.note_activity();
+                    st.term.clear_screen();
+                    st.invalidate_ring();
+                    p.lens_epoch.fetch_add(1, Ordering::Release);
+                    let surviving = st.term.command_block_ids();
+                    self.retain_pane_lenses(pane, &surviving);
+                    (stale, stale_persist)
+                })?;
                 self.remove_sealed_file(stale_seal);
                 if stale_persist.is_some() {
                     self.remove_persistent_sealed_file(stale_persist);
                     self.session_dirty.store(true, Ordering::Relaxed);
                 }
-                self.retain_pane_lenses(pane, &surviving_blocks);
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
@@ -1921,6 +1921,7 @@ impl Daemon {
                     st.invalidate_ring();
                     st.replay.reset_filter();
                     p.lens_epoch.fetch_add(1, Ordering::Release);
+                    self.clear_pane_lenses(pane);
                     (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
@@ -1928,7 +1929,6 @@ impl Daemon {
                     self.remove_persistent_sealed_file(stale_persist);
                     self.session_dirty.store(true, Ordering::Relaxed);
                 }
-                self.clear_pane_lenses(pane);
                 self.reattach(pane);
                 Ok(Response::Ok)
             }

@@ -113,7 +113,28 @@ pub fn parse(
     let mut failure_output = String::new();
     let mut failure_output_truncated = false;
 
-    for line in lines {
+    // Identify the real libtest failed-names `failures:` header(s) structurally from each
+    // `test result:` summary line, so a literal `failures:` inside captured stdout stays in
+    // `failure_output` instead of switching prematurely to `Names`.
+    let mut name_header_indices: HashSet<usize> = HashSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.text.trim().starts_with("test result:") {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && lines[j - 1].text.trim().is_empty() {
+            j -= 1;
+        }
+        let names_end = j;
+        while j > 0 && lines[j - 1].text.starts_with("    ") && !lines[j - 1].text.trim().is_empty() {
+            j -= 1;
+        }
+        if j < names_end && j > 0 && lines[j - 1].text.trim() == "failures:" {
+            name_header_indices.insert(j - 1);
+        }
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
         let t = line.text.trim();
         // Standard `cargo test` summary:
         // `test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out`
@@ -177,12 +198,14 @@ pub fn parse(
             continue;
         }
         if t == "failures:" {
-            section = match section {
-                LibtestSection::None => LibtestSection::Output,
-                LibtestSection::Output => LibtestSection::Names,
-                LibtestSection::Names => LibtestSection::Names,
-            };
-            continue;
+            if name_header_indices.contains(&idx) {
+                section = LibtestSection::Names;
+                continue;
+            }
+            if section == LibtestSection::None {
+                section = LibtestSection::Output;
+                continue;
+            }
         }
         match section {
             LibtestSection::Names => {

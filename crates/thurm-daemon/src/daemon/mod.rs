@@ -3425,6 +3425,11 @@ pub struct Pane {
     /// Monotonic epoch bumped whenever command blocks on this pane are cleared/reset so in-flight
     /// off-lock command lens parses cannot resurrect deleted blocks.
     pub(super) lens_epoch: AtomicU64,
+    /// True once the pane is permanently closed/finalized (distinct from `watch_lifecycle`
+    /// retirement, which happens on process exit even for held panes).
+    pub(super) lens_closed: AtomicBool,
+    /// True while the pane is quarantined for an undoable close (rejects lens commits/renders).
+    pub(super) lens_quarantined: AtomicBool,
     pub(super) pty_writer: File,
     pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,
@@ -3447,6 +3452,12 @@ impl Drop for Pane {
 }
 
 impl Pane {
+    /// True while command lenses may record pending parses or commit/render views for this pane.
+    /// Held panes remain lens-active after their process exits; closed or quarantined panes do not.
+    pub(super) fn lens_active(&self) -> bool {
+        !self.lens_closed.load(Ordering::Acquire) && !self.lens_quarantined.load(Ordering::Acquire)
+    }
+
     pub fn write(&self, data: Vec<u8>) {
         let _ = self.try_write(data);
     }

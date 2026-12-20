@@ -1510,7 +1510,9 @@ extension TerminalView {
     }
 
     @objc private func showCommandBlockLens(_ sender: Any?) {
-        guard let block = blockForMenuSender(sender),
+        guard let item = sender as? NSMenuItem,
+              let id = item.representedObject as? UInt64,
+              let block = commandBlocks.first(where: { $0.id == id && $0.phase == .finished }),
               let daemonId = block.daemonId,
               let lens = Extensions.shared.lensView(for: pane, blockId: daemonId) else { return }
         let chrome = SessionManager.shared.config.chrome
