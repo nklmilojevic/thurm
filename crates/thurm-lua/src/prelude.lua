@@ -1268,6 +1268,43 @@ local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
         check(type(node.on_click) == "function", "usage: button.on_click must be a function")
         callbacks[node.id] = node.on_click
       end
+    elseif node.kind == "table" then
+      local cols = {}
+      if node.columns ~= nil then
+        check(type(node.columns) == "table", "usage: table.columns must be an array")
+        for j = 1, #node.columns do cols[j] = node.columns[j] end
+      end
+      local rows = {}
+      if node.rows ~= nil then
+        check(type(node.rows) == "table", "usage: table.rows must be an array")
+        for j = 1, #node.rows do
+          local r = node.rows[j]
+          local rc = {}
+          for k, v in pairs(r) do rc[k] = v end
+          if type(r.cells) == "table" then
+            local cells = {}
+            for ci = 1, #r.cells do cells[ci] = r.cells[ci] end
+            rc.cells = P.array(cells)
+          end
+          rows[j] = rc
+        end
+      end
+      copy.columns = P.array(cols)
+      copy.rows = P.array(rows)
+    elseif node.kind == "tabs" then
+      local tabs = {}
+      if node.tabs ~= nil then
+        check(type(node.tabs) == "table", "usage: tabs.tabs must be an array")
+        for j = 1, #node.tabs do tabs[j] = node.tabs[j] end
+      end
+      copy.tabs = P.array(tabs)
+    elseif node.kind == "stats" then
+      local items = {}
+      if node.items ~= nil then
+        check(type(node.items) == "table", "usage: stats.items must be an array")
+        for j = 1, #node.items do items[j] = node.items[j] end
+      end
+      copy.items = P.array(items)
     end
     out[i] = copy
   end
@@ -1388,6 +1425,178 @@ function thurm.ui.widgets(pane)
   check(pane == nil or is_nonneg_int(pane), usage)
   return call("ui.widgets.list", { pane = pane })
 end
+
+-- Full-Pane Plugin Blocks ---------------------------------------------------------------------
+
+local block_defs = {}
+local block_instances = {}
+
+thurm.block = {}
+
+local function render_block_instance(inst)
+  local def = inst.def
+  local out = def.view(inst.state, inst.cx)
+  if type(out) ~= "table" then
+    return
+  end
+  local nodes = out.nodes
+  local dock = out.dock
+  local title = out.title
+  local icon = out.icon
+  if nodes == nil and out[1] ~= nil then
+    nodes = out
+    dock = nil
+    title = nil
+    icon = nil
+  end
+  local wire_nodes = walk_widget_nodes(nodes or {}, {}, {}, "usage: block view must return nodes array")
+  local wire_dock = dock and walk_widget_nodes(dock, {}, {}, "usage: block dock must return nodes array") or P.array({})
+  call("blocks.render", {
+    id = inst.id,
+    title = title,
+    icon = icon,
+    nodes = wire_nodes,
+    dock = wire_dock,
+  })
+end
+
+local function save_block_instance(inst)
+  local def = inst.def
+  if type(def.save) ~= "function" then
+    return
+  end
+  local saved = def.save(inst.state)
+  call("blocks.state_save", {
+    id = inst.id,
+    state = saved == nil and thurm.json.null or saved,
+  })
+end
+
+function thurm.block.define(id, def)
+  local usage = "usage: thurm.block.define(id, { title, icon?, description?, init?, view, event?, key?, save?, unmount? })"
+  check(type(id) == "string" and id ~= "" and type(def) == "table", usage)
+  check(type(def.title) == "string" and type(def.view) == "function", usage)
+  check(def.icon == nil or (type(def.icon) == "string" and def.icon ~= ""), usage)
+  check(def.description == nil or type(def.description) == "string", usage)
+  check(def.init == nil or type(def.init) == "function", usage)
+  check(def.event == nil or type(def.event) == "function", usage)
+  check(def.key == nil or type(def.key) == "function", usage)
+  check(def.save == nil or type(def.save) == "function", usage)
+  check(def.unmount == nil or type(def.unmount) == "function", usage)
+  block_defs[id] = def
+  return call("blocks.define", {
+    id = id,
+    title = def.title,
+    icon = def.icon,
+    description = def.description,
+  })
+end
+
+function thurm.block.undefine(id)
+  check(type(id) == "string" and id ~= "", "usage: thurm.block.undefine(id)")
+  block_defs[id] = nil
+  return call("blocks.undefine", { id = id })
+end
+
+function thurm.block.types()
+  return call("blocks.types", {})
+end
+
+function thurm.block.open(kind, opts)
+  check(type(kind) == "string" and kind ~= "", "usage: thurm.block.open(kind, opts?)")
+  opts = opts or {}
+  check(type(opts) == "table", "usage: thurm.block.open(kind, opts?)")
+  return call("blocks.open", {
+    plugin = opts.plugin,
+    kind = kind,
+    id = opts.id,
+    title = opts.title,
+    pane = opts.pane,
+    args = opts.args,
+    split = opts.split,
+    background = opts.background == true,
+  })
+end
+
+function thurm.block.close(id)
+  check(type(id) == "string" and id ~= "", "usage: thurm.block.close(id)")
+  return call("blocks.close", { id = id })
+end
+
+function thurm.block.list()
+  return call("blocks.list", {})
+end
+
+P.set_block_hook(function(notice_name, payload)
+  if type(payload) ~= "table" or type(payload.id) ~= "string" then
+    return
+  end
+  local id = payload.id
+  if notice_name == "block_invoke_init" then
+    local def = block_defs[payload.kind]
+    if not def then
+      return
+    end
+    local inst = { id = id, kind = payload.kind, def = def, state = {} }
+    inst.cx = {
+      id = id,
+      kind = payload.kind,
+      pane = payload.pane,
+      render = function() render_block_instance(inst) end,
+      save = function() save_block_instance(inst) end,
+    }
+    if type(def.init) == "function" then
+      local ok, st = pcall(def.init, inst.cx, payload.args, payload.saved)
+      if not ok then
+        P.log("error", "block init " .. id .. ": " .. tostring(st))
+        return
+      end
+      if st ~= nil then inst.state = st end
+    end
+    block_instances[id] = inst
+    local ok, err = pcall(render_block_instance, inst)
+    if not ok then
+      P.log("error", "block render " .. id .. ": " .. tostring(err))
+    end
+  elseif notice_name == "block_invoke_event" then
+    local inst = block_instances[id]
+    if not inst or type(inst.def.event) ~= "function" then
+      return
+    end
+    local ok, err = pcall(inst.def.event, inst.state, payload.event, inst.cx)
+    if not ok then
+      P.log("error", "block event " .. id .. ": " .. tostring(err))
+      return
+    end
+    local rok, rerr = pcall(render_block_instance, inst)
+    if not rok then
+      P.log("error", "block render " .. id .. ": " .. tostring(rerr))
+    end
+  elseif notice_name == "block_invoke_key" then
+    local inst = block_instances[id]
+    if not inst or type(inst.def.key) ~= "function" then
+      return
+    end
+    local ok, err = pcall(inst.def.key, inst.state, payload.key, inst.cx, payload.modifiers)
+    if not ok then
+      P.log("error", "block key " .. id .. ": " .. tostring(err))
+      return
+    end
+    local rok, rerr = pcall(render_block_instance, inst)
+    if not rok then
+      P.log("error", "block render " .. id .. ": " .. tostring(rerr))
+    end
+  elseif notice_name == "block_invoke_close" then
+    local inst = block_instances[id]
+    block_instances[id] = nil
+    if inst and type(inst.def.unmount) == "function" then
+      local ok, err = pcall(inst.def.unmount, inst.state, inst.cx)
+      if not ok then
+        P.log("error", "block unmount " .. id .. ": " .. tostring(err))
+      end
+    end
+  end
+end)
 
 -- Browser -------------------------------------------------------------------------------------
 

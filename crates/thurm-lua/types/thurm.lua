@@ -828,6 +828,48 @@ function thurm.ui.panel.clear_all() end
 ---@return thurm.WidgetsSnapshot
 function thurm.ui.widgets(pane) end
 
+--- Full-pane declarative plugin blocks.
+thurm.block = {}
+
+---@class thurm.BlockContext
+---@field id string
+---@field kind string
+---@field pane? integer
+---@field render fun(self: thurm.BlockContext)
+---@field save fun(self: thurm.BlockContext)
+
+---@class thurm.BlockDef
+---@field title string
+---@field icon? string
+---@field description? string
+---@field init? fun(cx: thurm.BlockContext, args: any, saved: any): any
+---@field view fun(state: any, cx: thurm.BlockContext): table
+---@field event? fun(state: any, ev: table, cx: thurm.BlockContext)
+---@field key? fun(state: any, key: string, cx: thurm.BlockContext, modifiers?: string[])
+---@field save? fun(state: any): any
+---@field unmount? fun(state: any, cx: thurm.BlockContext)
+
+---@param id string
+---@param def thurm.BlockDef
+function thurm.block.define(id, def) end
+
+---@param id string
+function thurm.block.undefine(id) end
+
+---@return table[]
+function thurm.block.types() end
+
+---@param kind string
+---@param opts? table
+---@return table
+function thurm.block.open(kind, opts) end
+
+---@param id string
+function thurm.block.close(id) end
+
+---@return table[]
+function thurm.block.list() end
+
 thurm.browser = {}
 
 --- Opens or focuses a native WKWebView browser preview surface (`http`/`https` only).

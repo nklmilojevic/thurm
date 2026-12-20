@@ -4887,7 +4887,7 @@ impl Daemon {
             stopped_at: std::sync::OnceLock::new(),
             last_activity: Mutex::new(Instant::now()),
             focus: Mutex::new(focus::FocusLog::default()),
-            ext: ext::Ext::default(),
+            ext: ext::Ext::new(&state_dir),
             plugins: plugins::Plugins::default(),
             save_queued: AtomicBool::new(false),
             state_notify: StateNotify::default(),

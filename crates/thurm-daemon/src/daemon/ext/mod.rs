@@ -2,6 +2,7 @@
 //! plugins use (panes, the UI, running programs). Every caller is a [`Client`]: an app or the
 //! CLI on the socket, or a plugin the daemon runs, through a client of its own.
 
+pub mod blocks;
 pub mod registry;
 pub mod widgets;
 
@@ -68,6 +69,8 @@ fn pick_forwarding_app(forwards: &HashMap<u64, ForwardHolder>) -> Option<u64> {
 pub struct Ext {
     registry: Mutex<Registry>,
     widgets: Mutex<widgets::WidgetRegistry>,
+    blocks: Mutex<blocks::BlockRegistry>,
+    blocks_save_lock: Mutex<()>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
     pending: Mutex<HashMap<u64, Pending>>,
@@ -90,6 +93,15 @@ pub struct Ext {
     /// whether that look left it out (it had unsubscribed meanwhile): back by the time the
     /// look is done, it is queued again.
     ports_joining: Mutex<HashMap<u64, bool>>,
+}
+
+impl Ext {
+    pub(super) fn new(state_dir: &Path) -> Self {
+        Self {
+            blocks: Mutex::new(blocks::BlockRegistry::load_from_dir(state_dir)),
+            ..Self::default()
+        }
+    }
 }
 
 /// A remote host's panes' lists: by host and pane, the ports and whether they are complete.
@@ -140,7 +152,11 @@ pub use thurm_proto::ext::method_blocks as blocks;
 /// clients and its plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
-        method::ACTIONS_LIST | method::PLUGINS_LIST | method::UI_WIDGETS_LIST => true,
+        method::ACTIONS_LIST
+        | method::PLUGINS_LIST
+        | method::UI_WIDGETS_LIST
+        | method::BLOCKS_TYPES
+        | method::BLOCKS_LIST => true,
         method::ACTIONS_RUN | method::UI_REPLY => {
             client.remote_ext_ui.load(Ordering::Relaxed)
                 || client.mobile_ext_ui.load(Ordering::Relaxed)
@@ -1111,6 +1127,140 @@ impl Daemon {
                     Ok(json!({ "ok": true, "dispatched": "notice" }))
                 }
             }
+            method::BLOCKS_DEFINE => {
+                let def: ext::BlockTypeDef = params(p)?;
+                let plugin = self.widget_plugin_id(client);
+                let (types_notice, restored) = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.define_type(client.id, plugin, def)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(types_notice));
+                for opened in restored {
+                    if let Some(owner) = self.live_client(opened.owner_client_id) {
+                        send_ext(&owner, notice::BLOCK_INVOKE_INIT, &json!(opened.init));
+                    }
+                    self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(opened.info));
+                }
+                Ok(json!({ "seq": types_notice.seq }))
+            }
+            method::BLOCKS_UNDEFINE => {
+                let id = str_param(&p, "id")?;
+                let plugin = self.widget_plugin_id(client);
+                let removed = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.undefine_type(client.id, plugin, id)?
+                };
+                if let Some((types_notice, closed)) = removed {
+                    for c in closed {
+                        self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c));
+                    }
+                    self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(types_notice));
+                    Ok(json!({ "removed": true }))
+                } else {
+                    Ok(json!({ "removed": false }))
+                }
+            }
+            method::BLOCKS_TYPES => {
+                let types = self.ext.blocks.lock().list_types();
+                serde_json::to_value(types).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_OPEN => {
+                let open: ext::BlockOpenParams = params(p)?;
+                let opened = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.open_block(open)?
+                };
+                if let Some(owner) = self.live_client(opened.owner_client_id) {
+                    send_ext(&owner, notice::BLOCK_INVOKE_INIT, &json!(opened.init));
+                }
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(opened.info));
+                serde_json::to_value(opened.info).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_CLOSE => {
+                let close: ext::BlockCloseParams = params(p)?;
+                let (closed, persist) = self.ext.blocks.lock().close_block(&close.id)?;
+                if let Some(bytes) = persist {
+                    self.save_blocks_snapshot(bytes);
+                }
+                if let Some(closed) = closed {
+                    if let Some(owner) = self.live_client(closed.owner_client_id) {
+                        send_ext(&owner, notice::BLOCK_INVOKE_CLOSE, &json!(closed.invoke));
+                    }
+                    self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(closed.notice));
+                    Ok(json!({ "closed": true }))
+                } else {
+                    Ok(json!({ "closed": false }))
+                }
+            }
+            method::BLOCKS_LIST => {
+                let list = self.ext.blocks.lock().list_blocks();
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_RENDER => {
+                if widgets::json_exceeds_bytes(&p, ext::BLOCK_MAX_RENDER_JSON_BYTES) {
+                    return Err(format!(
+                        "block render payload exceeds maximum of {} bytes",
+                        ext::BLOCK_MAX_RENDER_JSON_BYTES
+                    ));
+                }
+                let render: ext::BlockRenderParams = params(p)?;
+                let info = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.render_block(client.id, render)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                Ok(json!({ "seq": info.updated_seq }))
+            }
+            method::BLOCKS_EVENT => {
+                let ev: ext::BlockEventParams = params(p)?;
+                let source = self.ext_source(client);
+                let dispatched = self.ext.blocks.lock().dispatch_event(ev, source)?;
+                let owner = self
+                    .live_client(dispatched.owner_client_id)
+                    .ok_or("block owner disconnected")?;
+                send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(dispatched.invoke));
+                Ok(json!({ "ok": true }))
+            }
+            method::BLOCKS_KEY => {
+                let key: ext::BlockKeyParams = params(p)?;
+                let source = self.ext_source(client);
+                let dispatched = self.ext.blocks.lock().dispatch_key(key, source)?;
+                let owner = self
+                    .live_client(dispatched.owner_client_id)
+                    .ok_or("block owner disconnected")?;
+                send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(dispatched.invoke));
+                Ok(json!({ "ok": true }))
+            }
+            method::BLOCKS_STATE_SAVE => {
+                if widgets::json_exceeds_bytes(&p, ext::BLOCK_MAX_SAVED_STATE_BYTES + 256) {
+                    return Err(format!(
+                        "block state payload exceeds maximum of {} bytes",
+                        ext::BLOCK_MAX_SAVED_STATE_BYTES
+                    ));
+                }
+                let save: ext::BlockStateSaveParams = params(p)?;
+                let bytes = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.save_state(client.id, save)?
+                };
+                self.save_blocks_snapshot(bytes);
+                Ok(json!({ "ok": true }))
+            }
             other => self.plugin_method(client, other, p),
         }
     }
@@ -1881,6 +2031,53 @@ impl Daemon {
         let removed_widgets = self.ext.widgets.lock().client_gone(client);
         if let Some(notice) = removed_widgets {
             self.broadcast_widgets_changed(&notice);
+        }
+        let gone_blocks = self.ext.blocks.lock().client_gone(client);
+        if let Some(bytes) = gone_blocks.persist_snapshot {
+            self.save_blocks_snapshot(bytes);
+        }
+        for c in gone_blocks.closed {
+            self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c));
+        }
+        if let Some(tc) = gone_blocks.types_changed {
+            self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(tc));
+        }
+    }
+
+    fn live_client(&self, id: u64) -> Option<Arc<Client>> {
+        self.clients
+            .lock()
+            .get(&id)
+            .cloned()
+            .filter(|c| !c.gone.load(Ordering::Relaxed))
+    }
+
+    fn save_blocks_snapshot(&self, bytes: Vec<u8>) {
+        // Disk I/O strictly outside Ext::blocks; serialized by blocks_save_lock.
+        let _guard = self.ext.blocks_save_lock.lock();
+        if let Err(e) = blocks::write_blocks_file(&self.state_dir, &bytes) {
+            log::warn!("failed to persist plugin blocks: {e}");
+        }
+    }
+
+    fn broadcast_blocks_notice(&self, name: &str, payload: &Value) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| {
+                    !c.gone.load(Ordering::Relaxed)
+                        && (c.ext.load(Ordering::Relaxed)
+                            || c.ext_ui.load(Ordering::Relaxed)
+                            || c.remote_ext_ui.load(Ordering::Relaxed)
+                            || c.mobile_ext_ui.load(Ordering::Relaxed)
+                            || c.widget_actions.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            send_ext(&c, name, payload);
         }
     }
 

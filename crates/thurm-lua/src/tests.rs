@@ -3741,3 +3741,141 @@ fn workspace_pulse_example_plugin_exercises_widgets_todos_agent_git_and_undo() {
         && p["request"] == json!({ "ClosePaneUndoable": { "pane": 44, "undoable_for_secs": 15 } })));
     assert!(calls.iter().any(|(m, p)| m == "request" && p["request"] == json!("UndoClose")));
 }
+
+#[test]
+fn plugin_block_lifecycle_define_init_event_key_save_unmount() {
+    struct BlockHost {
+        events: Sender<(String, Value)>,
+    }
+    impl Host for BlockHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params));
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+    let (tx, rx) = unbounded();
+    let host = Arc::new(BlockHost { events: tx });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let next_for = |rx: &Receiver<(String, Value)>, want: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (m, p) = rx.recv_timeout(left).unwrap_or_else(|e| panic!("waiting for {want}: {e}"));
+            if m == want {
+                return p;
+            }
+            assert_ne!(m, "report", "unexpected lua error: {p}");
+        }
+    };
+    let src = r#"
+        local unmounted = false
+        thurm.block.define("board", {
+            title = "Board",
+            icon = "chart.bar",
+            init = function(cx, args, saved)
+                return {
+                    count = (saved and saved.count) or 0,
+                    tab = "overview",
+                    project = args and args.project or "none",
+                }
+            end,
+            view = function(state, cx)
+                return {
+                    title = "Board: " .. state.project,
+                    nodes = {
+                        { kind = "badge", text = "count=" .. tostring(state.count), tone = "success" },
+                        { kind = "tabs", id = "t", active = state.tab, tabs = { { id = "overview", label = "Overview" } } },
+                    },
+                    dock = {
+                        { kind = "button", id = "inc", label = "+1", style = "primary" },
+                    },
+                }
+            end,
+            event = function(state, ev, cx)
+                if ev.kind == "button" and ev.control_id == "inc" then
+                    state.count = state.count + 1
+                    cx:save()
+                elseif ev.kind == "tab" and ev.tab_id then
+                    state.tab = ev.tab_id
+                end
+            end,
+            key = function(state, key, cx, mods)
+                if key == "Enter" then
+                    state.count = state.count + 10
+                    cx:save()
+                end
+            end,
+            save = function(state)
+                return { count = state.count }
+            end,
+            unmount = function(state, cx)
+                unmounted = true
+                thurm.call("ui.toast", { text = "unmounted:" .. tostring(state.count) })
+            end,
+        })
+    "#;
+    let done = rt.load(spec(91, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    let def = next_for(&rx, "blocks.define");
+    assert_eq!(def["id"], "board");
+    assert_eq!(def["title"], "Board");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_INIT,
+        json!({
+            "id": "blk-1",
+            "plugin": "plugin:test",
+            "kind": "board",
+            "args": { "project": "thurm" },
+            "saved": { "count": 2 },
+        }),
+    );
+    let r1 = next_for(&rx, "blocks.render");
+    assert_eq!(r1["title"], "Board: thurm");
+    assert_eq!(r1["nodes"][0]["text"], "count=2");
+    assert_eq!(r1["dock"].as_array().unwrap().len(), 1);
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-1",
+            "kind": "board",
+            "event": { "id": "blk-1", "kind": "button", "control_id": "inc" },
+            "source": "Thurm.app",
+        }),
+    );
+    let saved1 = next_for(&rx, "blocks.state_save");
+    assert_eq!(saved1["state"]["count"], 3);
+    let r2 = next_for(&rx, "blocks.render");
+    assert_eq!(r2["nodes"][0]["text"], "count=3");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_KEY,
+        json!({
+            "id": "blk-1",
+            "kind": "board",
+            "key": "Enter",
+            "modifiers": ["shift"],
+            "source": "Thurm.app",
+        }),
+    );
+    let saved2 = next_for(&rx, "blocks.state_save");
+    assert_eq!(saved2["state"]["count"], 13);
+    let r3 = next_for(&rx, "blocks.render");
+    assert_eq!(r3["nodes"][0]["text"], "count=13");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_CLOSE,
+        json!({ "id": "blk-1", "kind": "board" }),
+    );
+    let toast = next_for(&rx, "ui.toast");
+    assert_eq!(toast["text"], "unmounted:13");
+}

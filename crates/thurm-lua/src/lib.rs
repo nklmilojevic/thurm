@@ -218,6 +218,7 @@ struct Shared {
     actions: HashMap<String, Function>,
     handlers: HashMap<String, Vec<Function>>,
     panel_action_hook: Option<Function>,
+    block_hook: Option<Function>,
     /// Coroutines the runtime runs: only these may wait.
     managed: HashSet<usize>,
     /// The action depth of each running action coroutine, and the invocation it carries out.
@@ -547,6 +548,15 @@ impl Engine {
             "set_panel_action_hook",
             lua.create_function(move |_, f: Function| {
                 sh.borrow_mut().panel_action_hook = Some(f);
+                Ok(())
+            })?,
+        )?;
+
+        let sh = shared.clone();
+        p.set(
+            "set_block_hook",
+            lua.create_function(move |_, f: Function| {
+                sh.borrow_mut().block_hook = Some(f);
                 Ok(())
             })?,
         )?;
@@ -917,6 +927,29 @@ impl Engine {
                         TaskKind::Handler,
                         None,
                     ),
+                    Err(e) => self.host.report(instance, &describe(&e)),
+                }
+            }
+            notice::BLOCK_INVOKE_INIT
+            | notice::BLOCK_INVOKE_EVENT
+            | notice::BLOCK_INVOKE_KEY
+            | notice::BLOCK_INVOKE_CLOSE => {
+                let hook = plugin.shared.borrow().block_hook.clone();
+                let Some(f) = hook else {
+                    return;
+                };
+                let args = plugin
+                    .lua
+                    .create_string(name)
+                    .and_then(|kind_str| {
+                        let ev = to_lua(&plugin.lua, &payload)?;
+                        Ok(MultiValue::from_vec(vec![
+                            mlua::Value::String(kind_str),
+                            ev,
+                        ]))
+                    });
+                match args {
+                    Ok(args) => self.start(instance, f, args, TaskKind::Handler, None),
                     Err(e) => self.host.report(instance, &describe(&e)),
                 }
             }
