@@ -78,13 +78,14 @@ impl Env {
 
     fn connect_local(&self, ui: bool) -> (Arc<Client>, Receiver<Event>) {
         let (tx, rx) = unbounded();
-        let c = Client::connect(
+        let c = Client::connect_with(
             ConnectOptions {
                 socket: self.socket.clone(),
                 spawn_daemon: None,
                 client_name: "share-e2e-local",
                 ui,
             },
+            &[thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT],
             move |ev| {
                 let _ = tx.send(ev);
             },
@@ -267,6 +268,9 @@ fn make_tab(pane: PaneId) -> TabLayout {
         floating_plugin_blocks: Vec::new(),
         focused_plugin_block: None,
         zoomed_plugin_block: None,
+        floating_order: Vec::new(),
+        focused_plugin_block_host: None,
+        zoomed_plugin_block_host: None,
     }
 }
 
@@ -971,6 +975,9 @@ fn workspace_scope_filtering_and_dynamic_layout_drift() {
         }],
         focused_plugin_block: Some("blk-secret".into()),
         zoomed_plugin_block: Some("blk-tiled".into()),
+        floating_order: Vec::new(),
+        focused_plugin_block_host: None,
+        zoomed_plugin_block_host: None,
     };
 
     let layout = Layout {

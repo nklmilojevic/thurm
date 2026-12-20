@@ -1490,10 +1490,14 @@ local function render_block_instance(inst)
       })
     end)
     if not ok then
-      inst.rendering = false
-      inst.render_co = nil
-      inst.render_pending = false
-      error(err, 0)
+      if not inst.closed and inst.render_pending then
+        P.log("error", "block render " .. inst.id .. ": " .. tostring(err))
+      else
+        inst.rendering = false
+        inst.render_co = nil
+        inst.render_pending = false
+        error(err, 0)
+      end
     end
   until inst.closed or not inst.render_pending
   inst.rendering = false
@@ -1529,10 +1533,14 @@ local function save_block_instance(inst)
       })
     end)
     if not ok then
-      inst.saving = false
-      inst.save_co = nil
-      inst.save_pending = false
-      error(err, 0)
+      if not inst.closed and inst.save_pending then
+        P.log("error", "block save " .. inst.id .. ": " .. tostring(err))
+      else
+        inst.saving = false
+        inst.save_co = nil
+        inst.save_pending = false
+        error(err, 0)
+      end
     end
   until inst.closed or not inst.save_pending
   inst.saving = false
@@ -1557,6 +1565,7 @@ function thurm.block.define(id, def)
     title = def.title,
     icon = def.icon,
     description = def.description,
+    defer_input = true,
   })
   if not ok then
     block_defs[id] = prev
@@ -1653,6 +1662,8 @@ P.set_block_hook(function(notice_name, payload)
       closed = false,
       initializing = true,
       pending_interactions = {},
+      pending_head = 1,
+      pending_tail = 0,
       rendering = false,
       render_co = nil,
       render_pending = false,
@@ -1675,6 +1686,8 @@ P.set_block_hook(function(notice_name, payload)
       if not ok then
         inst.initializing = false
         inst.pending_interactions = nil
+        inst.pending_head = 1
+        inst.pending_tail = 0
         if block_instances[id] == inst then
           block_instances[id] = nil
         end
@@ -1684,6 +1697,8 @@ P.set_block_hook(function(notice_name, payload)
       if inst.closed then
         inst.initializing = false
         inst.pending_interactions = nil
+        inst.pending_head = 1
+        inst.pending_tail = 0
         return
       end
       if st ~= nil then inst.state = st end
@@ -1691,23 +1706,37 @@ P.set_block_hook(function(notice_name, payload)
     if inst.closed then
       inst.initializing = false
       inst.pending_interactions = nil
+      inst.pending_head = 1
+      inst.pending_tail = 0
       return
     end
     local ok, err = pcall(render_block_instance, inst)
     if not ok then
       P.log("error", "block render " .. id .. ": " .. tostring(err))
     end
-    local pending = inst.pending_interactions
+    while not inst.closed and block_instances[id] == inst do
+      local q = inst.pending_interactions
+      if not q or inst.pending_head > inst.pending_tail then
+        break
+      end
+      local head = inst.pending_head
+      local item = q[head]
+      q[head] = nil
+      head = head + 1
+      if head > inst.pending_tail then
+        inst.pending_head = 1
+        inst.pending_tail = 0
+      else
+        inst.pending_head = head
+      end
+      dispatch_block_interaction(inst, item.notice_name, item.payload)
+    end
     inst.initializing = false
     inst.pending_interactions = nil
-    if not inst.closed and block_instances[id] == inst and pending then
-      for i = 1, #pending do
-        if inst.closed or block_instances[id] ~= inst then
-          break
-        end
-        local item = pending[i]
-        dispatch_block_interaction(inst, item.notice_name, item.payload)
-      end
+    inst.pending_head = 1
+    inst.pending_tail = 0
+    if not inst.closed and block_instances[id] == inst then
+      pcall(call, "blocks.ready", { id = id })
     end
   elseif notice_name == "block_invoke_event" or notice_name == "block_invoke_key" then
     local inst = block_instances[id]
@@ -1715,8 +1744,12 @@ P.set_block_hook(function(notice_name, payload)
       return
     end
     if inst.initializing then
-      if inst.pending_interactions and #inst.pending_interactions < BLOCK_MAX_PENDING_INTERACTIONS then
-        inst.pending_interactions[#inst.pending_interactions + 1] = {
+      local q = inst.pending_interactions
+      local count = inst.pending_tail - inst.pending_head + 1
+      if q and count < BLOCK_MAX_PENDING_INTERACTIONS then
+        local tail = inst.pending_tail + 1
+        inst.pending_tail = tail
+        q[tail] = {
           notice_name = notice_name,
           payload = payload,
         }
@@ -1731,6 +1764,8 @@ P.set_block_hook(function(notice_name, payload)
       inst.closed = true
       inst.initializing = false
       inst.pending_interactions = nil
+      inst.pending_head = 1
+      inst.pending_tail = 0
       if type(inst.def.unmount) == "function" then
         local ok, err = pcall(inst.def.unmount, inst.state, inst.cx)
         if not ok then

@@ -143,12 +143,16 @@ import {
 } from "./todos";
 import {
   WidgetClientStore,
+  buildBlockEventRequest,
   buildPanelActionRequest,
+  decodeBlockInfo,
   decodeWidgetsSnapshot,
   panelSelectionKey,
   reconcilePluginInspectorTabs,
   renderBadgePill,
+  renderPluginBlock,
   renderPluginPanel,
+  type BlockInfo,
   type PanelActionInvoke,
   type PanelInfo,
 } from "./widgets";
@@ -406,6 +410,8 @@ let todoFilter = "";
 const todoStore = new TodoClientStore();
 const widgetStore = new WidgetClientStore();
 let widgetFetchGen = 0;
+let pluginBlocksFetchGen = 0;
+const pluginBlocksById = new Map<string, BlockInfo>();
 let widgetRefreshInFlight = false;
 let widgetRefreshPending = false;
 const widgetBusyButtons = new Set<string>();
@@ -1033,6 +1039,7 @@ async function hello(h: Hello) {
   }
   if (!shareState.is_share && caps.includes("ext")) {
     void loadWidgets();
+    void loadPluginBlocks();
   } else {
     widgetStore.clear();
     syncWidgetUI();
@@ -1056,6 +1063,34 @@ async function hello(h: Hello) {
     } else if (inspectorTab === "plugin") {
       renderPluginInspectorPanel();
     }
+  }
+}
+
+async function loadPluginBlocks() {
+  if (!compatible || !conn.open) return;
+  const epoch = connEpoch;
+  const gen = ++pluginBlocksFetchGen;
+  try {
+    const res = (await conn.request({ Ext: { method: "blocks.list", params: "{}" } })) as {
+      Text?: string;
+    };
+    if (connEpoch !== epoch || gen !== pluginBlocksFetchGen) return;
+    const rawText = res?.Text;
+    if (typeof rawText === "string") {
+      const parsed = JSON.parse(rawText);
+      if (Array.isArray(parsed)) {
+        pluginBlocksById.clear();
+        for (const item of parsed) {
+          const decoded = decodeBlockInfo(item);
+          if (decoded && decoded.id) {
+            pluginBlocksById.set(decoded.id, decoded);
+          }
+        }
+        showTab();
+      }
+    }
+  } catch {
+    // Host may not support plugin blocks or disconnected.
   }
 }
 
@@ -3286,7 +3321,33 @@ function showTab() {
     el.dataset.blockId = pb.node.id;
     Object.assign(el.style, { left: `${pb.rect.x}px`, top: `${pb.rect.y}px`, width: `${pb.rect.w}px`, height: `${pb.rect.h}px` });
     const title = pb.node.title || "Plugin block";
-    el.textContent = pb.node.host ? `${title} (${pb.node.host})` : title;
+    if (pb.node.host) {
+      el.textContent = `${title} (${pb.node.host})`;
+    } else {
+      const live = pluginBlocksById.get(pb.node.id);
+      if (live) {
+        el.classList.remove("remote");
+        el.classList.add("plugin-block-live");
+        const canInteract = !shareState.is_share;
+        renderPluginBlock(el, live, {
+          onAction: (req) => {
+            if (!canInteract) return;
+            void conn.request(
+              buildBlockEventRequest({ id: live.id, kind: "button", control_id: req.button_id }),
+            ).catch(() => {});
+          },
+          ...(canInteract
+            ? {
+                onBlockEvent: (invoke) => {
+                  void conn.request(buildBlockEventRequest(invoke)).catch(() => {});
+                },
+              }
+            : {}),
+        });
+      } else {
+        el.textContent = title;
+      }
+    }
     panesEl.append(el);
   }
   if (tab && zoomed === null && !shareState.is_share && shareState.can_edit_layout && compatible) {
@@ -4006,6 +4067,34 @@ function event(ev: Record<string, any> | string) {
   } else if (ev.Ext && typeof ev.Ext === "object") {
     if (ev.Ext.name === "ui.widgets_changed") {
       void loadWidgets();
+    } else if (ev.Ext.name === "block_updated") {
+      try {
+        const raw = typeof ev.Ext.payload === "string" ? JSON.parse(ev.Ext.payload) : ev.Ext.payload;
+        const decoded = decodeBlockInfo(raw);
+        if (decoded && decoded.id) {
+          const prev = pluginBlocksById.get(decoded.id);
+          if (!prev || decoded.updated_seq >= prev.updated_seq) {
+            pluginBlocksById.set(decoded.id, decoded);
+            showTab();
+          }
+        }
+      } catch {
+        // Ignore malformed notice payloads.
+      }
+    } else if (ev.Ext.name === "block_closed") {
+      try {
+        const raw = typeof ev.Ext.payload === "string" ? JSON.parse(ev.Ext.payload) : ev.Ext.payload;
+        if (raw && typeof raw.id === "string" && raw.reloading !== true) {
+          const prev = pluginBlocksById.get(raw.id);
+          const closeSeq = typeof raw.seq === "number" ? raw.seq : undefined;
+          if (!prev || closeSeq === undefined || closeSeq >= prev.updated_seq) {
+            pluginBlocksById.delete(raw.id);
+            showTab();
+          }
+        }
+      } catch {
+        // Ignore malformed notice payloads.
+      }
     }
   }
 }
@@ -4463,6 +4552,8 @@ async function main() {
       todoStore.clear();
       widgetStore.clear();
       widgetFetchGen++;
+      pluginBlocksFetchGen++;
+      pluginBlocksById.clear();
       widgetRefreshInFlight = false;
       widgetRefreshPending = false;
       activePluginPanelKey = null;

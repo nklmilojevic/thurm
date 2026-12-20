@@ -796,17 +796,22 @@ final class SessionManager: NSObject, CoreDelegate {
                         frame: NSRect?, quick: Bool = false, floating: [FloatingPane]? = nil,
                         floatingBrowsers: [FloatingBrowser]? = nil,
                         floatingPluginBlocks: [FloatingPluginBlock]? = nil,
+                        floatingOrder: [FloatingSurfaceRef]? = nil,
                         floatingHidden: Bool? = nil,
                         focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
-                        focusedPluginBlock: String? = nil, zoomedPluginBlock: String? = nil) -> TerminalWindowController {
+                        focusedPluginBlock: String? = nil, focusedPluginBlockHost: String? = nil,
+                        zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil) -> TerminalWindowController {
         let c = TerminalWindowController(root: root, focused: focused, zoomed: zoomed, floating: floating ?? [],
                                          floatingBrowsers: floatingBrowsers ?? [],
                                          floatingPluginBlocks: floatingPluginBlocks ?? [],
+                                         floatingOrder: floatingOrder,
                                          floatingHidden: floatingHidden ?? false,
                                          focusedBrowser: focusedBrowser,
                                          zoomedBrowser: zoomedBrowser,
                                          focusedPluginBlock: focusedPluginBlock,
+                                         focusedPluginBlockHost: focusedPluginBlockHost,
                                          zoomedPluginBlock: zoomedPluginBlock,
+                                         zoomedPluginBlockHost: zoomedPluginBlockHost,
                                          title: title, contentSize: defaultContentSize(), quick: quick)
         if let frame = frame {
             c.window?.setFrame(frame, display: false)
@@ -1083,11 +1088,14 @@ final class SessionManager: NSObject, CoreDelegate {
                                                    zoomed: tab.zoomedKey, title: tab.title, frame: nil,
                                                    floating: tab.floating, floatingBrowsers: tab.floatingBrowsers,
                                                    floatingPluginBlocks: tab.floatingPluginBlocks,
+                                                   floatingOrder: tab.floatingOrder,
                                                    floatingHidden: tab.floatingHidden,
                                                    focusedBrowser: tab.focusedBrowser,
                                                    zoomedBrowser: tab.zoomedBrowser,
                                                    focusedPluginBlock: tab.focusedPluginBlock,
-                                                   zoomedPluginBlock: tab.zoomedPluginBlock)
+                                                   focusedPluginBlockHost: tab.focusedPluginBlockHost,
+                                                   zoomedPluginBlock: tab.zoomedPluginBlock,
+                                                   zoomedPluginBlockHost: tab.zoomedPluginBlockHost)
                             t.adopt(tab)
                             attachAsTab(t, to: previous)
                             previous = t
@@ -1512,18 +1520,29 @@ final class SessionManager: NSObject, CoreDelegate {
             }
             let (confirmed, handoffRemove, arenaRemoveGroup) = c.confirmClose(tab: tab)
             guard confirmed else { return }
-            if let arenaRemoveGroup {
-                for id in tab.content.paneIds { sendClosePane(id) }
-                Task { @MainActor in
-                    await self.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+            let lastBlocks = lastPlacementPluginBlocks(in: tab)
+            let finishClose: () -> Void = { [weak self, weak c, weak tab] in
+                guard let self, let c, let tab, !c.isClosed, !tab.isClosed else { return }
+                if let arenaRemoveGroup {
+                    for id in tab.content.paneIds { self.sendClosePane(id) }
+                    Task { @MainActor in
+                        await self.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+                    }
+                } else {
+                    self.closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
+                    if let handoffRemove {
+                        DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
+                    }
                 }
-            } else {
-                closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
-                if let handoffRemove {
-                    DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
-                }
+                _ = c.removeTab(tab, detach: true, pruneBlocks: false)
             }
-            _ = c.removeTab(tab, detach: true)
+            if !lastBlocks.isEmpty {
+                closePluginBlocksForTabClose(lastBlocks) { ok in
+                    if ok { finishClose() }
+                }
+                return
+            }
+            finishClose()
             return
         }
         c.window?.performClose(nil)
@@ -2030,6 +2049,36 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
+    func lastPlacementPluginBlocks(in tab: TabItem) -> [PluginBlockKey] {
+        let candidates = Set(tab.content.pluginBlockKeys)
+        guard !candidates.isEmpty else { return [] }
+        let live = Set(liveTabs.filter { $0 !== tab }.flatMap(\.content.pluginBlockKeys))
+        let cached = Set(workspaces.compactMap(\.cachedTabs).joined().filter { $0 !== tab }.flatMap(\.content.pluginBlockKeys))
+        let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
+        let kept = live.union(cached).union(hidden)
+        return candidates.filter { !kept.contains($0) }
+    }
+
+    func closePluginBlocksForTabClose(_ keys: [PluginBlockKey], completion: @escaping (Bool) -> Void) {
+        guard !keys.isEmpty else {
+            completion(true)
+            return
+        }
+        var remaining = keys.count
+        var allSucceeded = true
+        for key in keys {
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { error in
+                if error != nil {
+                    allSucceeded = false
+                }
+                remaining -= 1
+                if remaining == 0 {
+                    completion(allSucceeded)
+                }
+            }
+        }
+    }
+
     func pruneClosedPluginBlocks(_ candidates: [PluginBlockKey]) {
         guard !candidates.isEmpty else { return }
         let live = Set(liveTabs.flatMap(\.content.pluginBlockKeys))
@@ -2037,7 +2086,11 @@ final class SessionManager: NSObject, CoreDelegate {
         let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
         let kept = live.union(cached).union(hidden)
         for key in Set(candidates) where !kept.contains(key) {
-            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id)
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { error in
+                guard error != nil else { return }
+                // Re-surface the block if closing failed so it isn't silently orphaned.
+                tlog("plugin block close failed during tab cleanup: \(key.effectiveHost)/\(key.id): \(error ?? "")")
+            }
         }
     }
 

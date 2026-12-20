@@ -660,6 +660,11 @@ pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
 /// injecting PTY keystrokes before the prompt UI mounts.
 pub const CAP_HOOK_DECISION: &str = "hook-decision";
 
+/// The client understands `plugin_block` layout nodes, floating plugin blocks, and opaque
+/// future layout nodes. Clients without this capability receive a legacy projection without
+/// plugin block surfaces or unknown nodes so older typed decoders do not reject the layout.
+pub const CAP_PLUGIN_BLOCK_LAYOUT: &str = "plugin-block-layout";
+
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
 pub const MAX_BROWSER_URL_BYTES: usize = 8192;
 

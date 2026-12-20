@@ -160,7 +160,7 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
                 walk(first, depth + 1, ids, browser_ids, block_ids)?;
                 walk(second, depth + 1, ids, browser_ids, block_ids)?;
             }
-            crate::LayoutNode::Unknown => {
+            crate::LayoutNode::Unknown(_) => {
                 return Err("unknown layout node type".into());
             }
         }
@@ -193,8 +193,8 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
         {
             return Err("layout must contain up to 64 unique surfaces".into());
         }
-        if !crate::layout::valid_floating_frame(b.frame, b.chip) {
-            return Err("floating browsers need frame fractions in 0..=1".into());
+        if !crate::layout::valid_browser_frame(b.frame, b.chip) {
+            return Err("floating browsers need positive finite frame sizes and finite chip coordinates".into());
         }
         browser_ids.push(b.id.as_str());
     }
@@ -305,6 +305,9 @@ mod tests {
             floating_plugin_blocks: Vec::new(),
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
         tab.focused = 8;
@@ -348,6 +351,9 @@ mod tests {
             floating_plugin_blocks: Vec::new(),
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7, 8]);
         // Only a pane of the splits can be zoomed.
@@ -406,6 +412,9 @@ mod tests {
             floating_plugin_blocks: Vec::new(),
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
 
@@ -485,6 +494,9 @@ mod tests {
             }],
             focused_plugin_block: Some("fpb1".into()),
             zoomed_plugin_block: Some("pb1".into()),
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
 
@@ -529,7 +541,7 @@ mod tests {
         tab.floating_plugin_blocks[0].plugin = "plugin:demo".into();
 
         // Unknown layout node rejected on apply-layout.
-        tab.root = crate::LayoutNode::Unknown;
+        tab.root = crate::LayoutNode::Unknown(serde_json::json!({ "type": "future" }));
         tab.zoomed_plugin_block = None;
         assert!(validate_tab(&tab).is_err());
     }

@@ -466,6 +466,9 @@ mod tests {
                     floating_plugin_blocks: Vec::new(),
                     focused_plugin_block: None,
                     zoomed_plugin_block: None,
+                    floating_order: Vec::new(),
+                    focused_plugin_block_host: None,
+                    zoomed_plugin_block_host: None,
                 }],
                 workspace: 1,
                 ..Default::default()
@@ -497,6 +500,9 @@ mod tests {
                         floating_plugin_blocks: Vec::new(),
                         focused_plugin_block: None,
                         zoomed_plugin_block: None,
+                        floating_order: Vec::new(),
+                        focused_plugin_block_host: None,
+                        zoomed_plugin_block_host: None,
                     }],
                     ..Default::default()
                 },

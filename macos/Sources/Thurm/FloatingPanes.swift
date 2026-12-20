@@ -45,6 +45,13 @@ struct FloatingCard: Equatable, Sendable {
     var chip: CGPoint?
 
     var surfaceKey: SurfaceKey { target.surfaceKey }
+    var floatingSurfaceRef: FloatingSurfaceRef {
+        switch target {
+        case .pane(let pk): return .pane(pk)
+        case .browser(let spec): return .browser(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
+        }
+    }
     var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
     var pluginBlockSpec: PluginBlockSpec? { target.pluginBlockSpec }
 
@@ -727,32 +734,32 @@ final class MinimizedCardChip: NSView {
             if let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost) {
                 return block.title
             }
-            if let savedTitle = savedPluginBlockTitle(for: key) {
-                return savedTitle
+            if let spec = savedPluginBlockSpec(for: key), !spec.title.isEmpty {
+                return spec.title
             }
             return "Plugin Block"
         }
     }
 
-    private static func savedPluginBlockTitle(for key: PluginBlockKey) -> String? {
+    private static func savedPluginBlockSpec(for key: PluginBlockKey) -> PluginBlockSpec? {
         for tab in SessionManager.shared.liveTabs {
             if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
-                .first(where: { $0.key == key }), !spec.title.isEmpty {
-                return spec.title
+                .first(where: { $0.key == key }) {
+                return spec
             }
         }
         for ws in SessionManager.shared.workspaces {
             if let cached = ws.cachedTabs {
                 for tab in cached {
                     if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
-                        .first(where: { $0.key == key }), !spec.title.isEmpty {
-                        return spec.title
+                        .first(where: { $0.key == key }) {
+                        return spec
                     }
                 }
             }
             for tab in ws.hiddenTabs {
-                if let spec = tab.allPluginBlocks.first(where: { $0.key == key }), !spec.title.isEmpty {
-                    return spec.title
+                if let spec = tab.allPluginBlocks.first(where: { $0.key == key }) {
+                    return spec
                 }
             }
         }
@@ -787,10 +794,15 @@ final class MinimizedCardChip: NSView {
             }
             status = nil
             dot.isHidden = true
-        case .pluginBlock:
+        case .pluginBlock(let key):
             iconKind = nil
-            if icon.image == nil {
-                icon.image = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: "Plugin Block")
+            let rawIcon = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost)?.icon
+                ?? Self.savedPluginBlockSpec(for: key)?.icon
+            let symbol = PluginWidgetIcons.resolveSFSymbol(rawIcon, defaultFallback: PluginWidgetIcons.fallbackSymbol)
+            if icon.image == nil || icon.identifier?.rawValue != symbol {
+                let img = PluginWidgetIcons.nsImage(for: rawIcon, pointSize: 13)
+                icon.image = img
+                icon.identifier = NSUserInterfaceItemIdentifier(symbol)
             }
             status = nil
             dot.isHidden = true

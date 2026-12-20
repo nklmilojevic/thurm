@@ -1347,6 +1347,13 @@ pub struct Client {
     pub share_allowed_panes: Mutex<HashSet<PaneId>>,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
+    /// Immutable marker set at creation for one-shot script clients (`run_script`).
+    /// Never cleared during teardown, so in-flight host calls cannot be reclassified as a named
+    /// plugin even after the `Instance` record is removed.
+    pub is_script: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT`] and understands `plugin_block`
+    /// layout nodes, floating plugin blocks, and opaque future nodes.
+    pub plugin_block_layout: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
@@ -1462,6 +1469,8 @@ impl Client {
             share_expires_at_ms: Mutex::new(None),
             share_allowed_panes: Mutex::new(HashSet::new()),
             plugin: Mutex::new(None),
+            is_script: AtomicBool::new(false),
+            plugin_block_layout: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),
