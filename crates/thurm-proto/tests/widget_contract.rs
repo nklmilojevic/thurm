@@ -3,14 +3,22 @@
 
 use serde_json::Value;
 use thurm_proto::ext::{
-    validate_badge_spec, validate_panel_action_invoke, validate_panel_spec, BadgeSpec, BadgeTarget,
-    BadgeTone, ButtonStyle, PanelActionInvoke, PanelActionNotice, PanelSpec, ProgressStyle,
-    TextStyle, WidgetNode, WidgetsChangedKind, WidgetsChangedNotice, WidgetsSnapshot,
+    validate_badge_spec, validate_block_event_params, validate_block_key_params,
+    validate_block_open_params, validate_block_render_params, validate_block_state_save_params,
+    validate_block_type_def, validate_panel_action_invoke, validate_panel_spec, BadgeSpec,
+    BadgeTarget, BadgeTone, BlockEventKind, BlockEventParams, BlockInfo, BlockKeyParams,
+    BlockOpenParams, BlockRenderParams, BlockStateSaveParams, BlockTypeDef, ButtonStyle,
+    PanelActionInvoke, PanelActionNotice, PanelSpec, ProgressStyle, TableAlign, TextStyle,
+    WidgetNode, WidgetsChangedKind, WidgetsChangedNotice, WidgetsSnapshot, BLOCK_MAX_ARGS_BYTES,
+    BLOCK_MAX_DOCK_NODES, BLOCK_MAX_NODES, BLOCK_MAX_OPEN_PER_PLUGIN, BLOCK_MAX_OPEN_TOTAL,
+    BLOCK_MAX_RENDER_JSON_BYTES, BLOCK_MAX_SAVED_STATE_BYTES, BLOCK_MAX_TYPES_PER_PLUGIN,
     WIDGET_MAX_ACTION_ARGS_BYTES, WIDGET_MAX_BADGES_PER_PANE, WIDGET_MAX_BADGES_PER_PLUGIN,
-    WIDGET_MAX_BADGES_TOTAL, WIDGET_MAX_DEPTH, WIDGET_MAX_GLOBAL_BADGES, WIDGET_MAX_GLOBAL_PANELS,
-    WIDGET_MAX_ICON_BYTES, WIDGET_MAX_ID_BYTES, WIDGET_MAX_LIST_ITEMS, WIDGET_MAX_MARKDOWN_BYTES,
+    WIDGET_MAX_BADGES_TOTAL, WIDGET_MAX_CODE_BYTES, WIDGET_MAX_DEPTH, WIDGET_MAX_DIFF_BYTES,
+    WIDGET_MAX_GLOBAL_BADGES, WIDGET_MAX_GLOBAL_PANELS, WIDGET_MAX_ICON_BYTES, WIDGET_MAX_ID_BYTES,
+    WIDGET_MAX_INPUT_BYTES, WIDGET_MAX_LANG_BYTES, WIDGET_MAX_LIST_ITEMS, WIDGET_MAX_MARKDOWN_BYTES,
     WIDGET_MAX_NODES_PER_PANEL, WIDGET_MAX_PANELS_PER_PANE, WIDGET_MAX_PANELS_PER_PLUGIN,
     WIDGET_MAX_PANELS_TOTAL, WIDGET_MAX_PANEL_JSON_BYTES, WIDGET_MAX_SHORT_TEXT_BYTES,
+    WIDGET_MAX_STATS, WIDGET_MAX_TABLE_COLUMNS, WIDGET_MAX_TABLE_ROWS, WIDGET_MAX_TABS,
     WIDGET_MAX_TITLE_BYTES, WIDGET_RATE_BURST, WIDGET_RATE_PER_SEC,
 };
 
@@ -311,4 +319,105 @@ fn bounds_and_invalid_specs_match_rust_constants_and_validators() {
             "invalid_panels case {case} should fail validation"
         );
     }
+}
+
+#[test]
+fn extended_nodes_and_blocks_match_contract() {
+    let fixture = contract();
+    let eb = &fixture["extended_bounds"];
+    assert_eq!(eb["max_table_columns"].as_u64(), Some(WIDGET_MAX_TABLE_COLUMNS as u64));
+    assert_eq!(eb["max_table_rows"].as_u64(), Some(WIDGET_MAX_TABLE_ROWS as u64));
+    assert_eq!(eb["max_code_bytes"].as_u64(), Some(WIDGET_MAX_CODE_BYTES as u64));
+    assert_eq!(eb["max_diff_bytes"].as_u64(), Some(WIDGET_MAX_DIFF_BYTES as u64));
+    assert_eq!(eb["max_tabs"].as_u64(), Some(WIDGET_MAX_TABS as u64));
+    assert_eq!(eb["max_stats"].as_u64(), Some(WIDGET_MAX_STATS as u64));
+    assert_eq!(eb["max_input_bytes"].as_u64(), Some(WIDGET_MAX_INPUT_BYTES as u64));
+    assert_eq!(eb["max_lang_bytes"].as_u64(), Some(WIDGET_MAX_LANG_BYTES as u64));
+    assert_eq!(
+        eb["block_max_types_per_plugin"].as_u64(),
+        Some(BLOCK_MAX_TYPES_PER_PLUGIN as u64)
+    );
+    assert_eq!(
+        eb["block_max_open_per_plugin"].as_u64(),
+        Some(BLOCK_MAX_OPEN_PER_PLUGIN as u64)
+    );
+    assert_eq!(
+        eb["block_max_open_total"].as_u64(),
+        Some(BLOCK_MAX_OPEN_TOTAL as u64)
+    );
+    assert_eq!(
+        eb["block_max_render_json_bytes"].as_u64(),
+        Some(BLOCK_MAX_RENDER_JSON_BYTES as u64)
+    );
+    assert_eq!(
+        eb["block_max_saved_state_bytes"].as_u64(),
+        Some(BLOCK_MAX_SAVED_STATE_BYTES as u64)
+    );
+    assert_eq!(
+        eb["block_max_args_bytes"].as_u64(),
+        Some(BLOCK_MAX_ARGS_BYTES as u64)
+    );
+    assert_eq!(eb["block_max_nodes"].as_u64(), Some(BLOCK_MAX_NODES as u64));
+    assert_eq!(
+        eb["block_max_dock_nodes"].as_u64(),
+        Some(BLOCK_MAX_DOCK_NODES as u64)
+    );
+
+    let nodes: Vec<WidgetNode> =
+        serde_json::from_value(fixture["extended_nodes"].clone()).unwrap();
+    assert_eq!(nodes.len(), 7);
+    assert!(matches!(&nodes[4], WidgetNode::Table { columns, .. } if columns[2].align == TableAlign::Right));
+    let spec = PanelSpec {
+        id: "ext".into(),
+        title: "Extended".into(),
+        nodes: nodes.clone(),
+        ..Default::default()
+    };
+    validate_panel_spec(&spec).unwrap();
+
+    let block: BlockInfo = serde_json::from_value(fixture["block_sample"].clone()).unwrap();
+    assert_eq!(block.id, "blk-1");
+    assert_eq!(block.plugin, "plugin:dashboard");
+    assert_eq!(block.dock.len(), 1);
+    validate_block_render_params(&BlockRenderParams {
+        id: block.id.clone(),
+        title: Some(block.title.clone()),
+        icon: block.icon.clone(),
+        nodes: block.nodes.clone(),
+        dock: block.dock.clone(),
+    })
+    .unwrap();
+
+    validate_block_type_def(&BlockTypeDef {
+        id: "overview".into(),
+        title: "Overview".into(),
+        icon: Some("chart.bar".into()),
+        description: Some("Dashboard block".into()),
+    })
+    .unwrap();
+    validate_block_open_params(&BlockOpenParams {
+        kind: "overview".into(),
+        split: Some("right".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    validate_block_event_params(&BlockEventParams {
+        id: "blk-1".into(),
+        kind: BlockEventKind::Tab,
+        control_id: Some("view-tabs".into()),
+        tab_id: Some("diff".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    validate_block_key_params(&BlockKeyParams {
+        id: "blk-1".into(),
+        key: "Enter".into(),
+        modifiers: vec!["shift".into()],
+    })
+    .unwrap();
+    validate_block_state_save_params(&BlockStateSaveParams {
+        id: "blk-1".into(),
+        state: serde_json::json!({"tab": "diff"}),
+    })
+    .unwrap();
 }

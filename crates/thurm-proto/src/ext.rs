@@ -155,6 +155,26 @@ pub mod method {
     pub const UI_WIDGETS_LIST: &str = "ui.widgets.list";
     /// [`super::PanelActionInvoke`]: invoke a button inside a registered plugin inspector panel.
     pub const UI_PANEL_ACTION: &str = "ui.panel.action";
+    /// [`super::BlockTypeDef`]: register or update a full-pane plugin block type owned by the caller.
+    pub const BLOCKS_DEFINE: &str = "blocks.define";
+    /// `{id}`: unregister a plugin block type owned by the caller.
+    pub const BLOCKS_UNDEFINE: &str = "blocks.undefine";
+    /// List registered plugin block types: `[BlockTypeInfo]`.
+    pub const BLOCKS_TYPES: &str = "blocks.types";
+    /// [`super::BlockOpenParams`]: open a live full-pane plugin block instance.
+    pub const BLOCKS_OPEN: &str = "blocks.open";
+    /// [`super::BlockCloseParams`]: close a live full-pane plugin block instance.
+    pub const BLOCKS_CLOSE: &str = "blocks.close";
+    /// List live full-pane plugin block instances: `[BlockInfo]`.
+    pub const BLOCKS_LIST: &str = "blocks.list";
+    /// [`super::BlockRenderParams`]: replace a block's rendered AST nodes, dock, title, or icon.
+    pub const BLOCKS_RENDER: &str = "blocks.render";
+    /// [`super::BlockEventParams`]: dispatch an interactive UI event to a live plugin block.
+    pub const BLOCKS_EVENT: &str = "blocks.event";
+    /// [`super::BlockKeyParams`]: dispatch a keyboard event to a live plugin block.
+    pub const BLOCKS_KEY: &str = "blocks.key";
+    /// [`super::BlockStateSaveParams`]: persist bounded JSON state for a live plugin block.
+    pub const BLOCKS_STATE_SAVE: &str = "blocks.state_save";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -181,6 +201,20 @@ pub mod notice {
     pub const UI_WIDGETS_CHANGED: &str = "ui.widgets_changed";
     /// [`super::PanelActionNotice`]: an inspector panel button without a named action was clicked.
     pub const UI_PANEL_ACTION: &str = "ui.panel.action";
+    /// [`super::BlockInfo`]: a live plugin block was opened or re-rendered.
+    pub const BLOCK_UPDATED: &str = "block_updated";
+    /// `{id, plugin, kind, seq}`: a live plugin block was closed.
+    pub const BLOCK_CLOSED: &str = "block_closed";
+    /// `{seq, plugin?}`: registered plugin block types changed.
+    pub const BLOCK_TYPES_CHANGED: &str = "block_types_changed";
+    /// [`super::BlockInvokeInit`]: initialize or restore a block instance in its owning plugin.
+    pub const BLOCK_INVOKE_INIT: &str = "block_invoke_init";
+    /// [`super::BlockInvokeEvent`]: deliver an interactive event to a block's owning plugin.
+    pub const BLOCK_INVOKE_EVENT: &str = "block_invoke_event";
+    /// [`super::BlockInvokeKey`]: deliver a key event to a block's owning plugin.
+    pub const BLOCK_INVOKE_KEY: &str = "block_invoke_key";
+    /// [`super::BlockInvokeClose`]: notify a block's owning plugin that an instance closed.
+    pub const BLOCK_INVOKE_CLOSE: &str = "block_invoke_close";
 }
 
 /// Events of the daemon's own that [`method::EVENTS_SUBSCRIBE`] takes. Each payload has
@@ -975,10 +1009,49 @@ pub const WIDGET_MAX_NODES_PER_PANEL: usize = 128;
 pub const WIDGET_MAX_DEPTH: usize = 6;
 /// Maximum items in a `WidgetNode::List`.
 pub const WIDGET_MAX_LIST_ITEMS: usize = 64;
+/// Maximum columns in a `WidgetNode::Table`.
+pub const WIDGET_MAX_TABLE_COLUMNS: usize = 16;
+/// Maximum rows in a `WidgetNode::Table`.
+pub const WIDGET_MAX_TABLE_ROWS: usize = 128;
+/// Maximum byte length of `WidgetNode::Code.text`.
+pub const WIDGET_MAX_CODE_BYTES: usize = 16_384;
+/// Maximum byte length of `WidgetNode::Diff.text`.
+pub const WIDGET_MAX_DIFF_BYTES: usize = 32_768;
+/// Maximum items in a `WidgetNode::Tabs`.
+pub const WIDGET_MAX_TABS: usize = 16;
+/// Maximum items in a `WidgetNode::Stats`.
+pub const WIDGET_MAX_STATS: usize = 16;
+/// Maximum byte length of `WidgetNode::Input.value`.
+pub const WIDGET_MAX_INPUT_BYTES: usize = 1024;
+/// Maximum byte length of a code language identifier.
+pub const WIDGET_MAX_LANG_BYTES: usize = 32;
 /// Per-plugin widget mutation token-bucket burst capacity.
 pub const WIDGET_RATE_BURST: u32 = 32;
 /// Per-plugin sustained widget mutations per second.
 pub const WIDGET_RATE_PER_SEC: u32 = 10;
+
+/// Maximum block type definitions registered by a single plugin.
+pub const BLOCK_MAX_TYPES_PER_PLUGIN: usize = 16;
+/// Maximum open plugin blocks owned by a single plugin.
+pub const BLOCK_MAX_OPEN_PER_PLUGIN: usize = 32;
+/// Maximum open plugin blocks across the entire daemon.
+pub const BLOCK_MAX_OPEN_TOTAL: usize = 64;
+/// Maximum raw UTF-8 JSON bytes accepted for `blocks.render`.
+pub const BLOCK_MAX_RENDER_JSON_BYTES: usize = 131_072;
+/// Maximum serialized JSON bytes persisted per block via `blocks.state_save`.
+pub const BLOCK_MAX_SAVED_STATE_BYTES: usize = 262_144;
+/// Maximum serialized JSON bytes for `blocks.open` `args` or event `args`.
+pub const BLOCK_MAX_ARGS_BYTES: usize = 16_384;
+/// Maximum recursive AST nodes in a block's main body.
+pub const BLOCK_MAX_NODES: usize = 512;
+/// Maximum recursive AST nodes in a block's dock bar.
+pub const BLOCK_MAX_DOCK_NODES: usize = 64;
+/// Maximum byte length of a block type description.
+pub const BLOCK_MAX_DESCRIPTION_BYTES: usize = 256;
+/// Maximum byte length of a block key name.
+pub const BLOCK_MAX_KEY_BYTES: usize = 32;
+/// Maximum modifiers attached to a block key event.
+pub const BLOCK_MAX_KEY_MODIFIERS: usize = 8;
 
 /// Semantic tone for declarative plugin badges and widget elements.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1073,11 +1146,71 @@ pub struct ListItem {
     pub tone: BadgeTone,
 }
 
+/// Horizontal text alignment for a [`WidgetNode::Table`] column.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Column definition inside [`WidgetNode::Table`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct TableColumn {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub align: TableAlign,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_weight: Option<f64>,
+}
+
+/// One row inside [`WidgetNode::Table`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct TableRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub cells: Vec<String>,
+    #[serde(default)]
+    pub tone: BadgeTone,
+}
+
+/// One tab option inside [`WidgetNode::Tabs`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct TabItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+}
+
+/// One metric card inside [`WidgetNode::Stats`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct StatItem {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    #[serde(default)]
+    pub tone: BadgeTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
 fn default_progress_max() -> f64 {
     1.0
 }
 
-/// Declarative AST node inside a plugin inspector panel.
+/// Declarative AST node inside a plugin inspector panel or full-pane plugin block.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WidgetNode {
@@ -1145,6 +1278,57 @@ pub enum WidgetNode {
         action: Option<String>,
         #[serde(default)]
         args: Option<Value>,
+    },
+    Table {
+        #[serde(default)]
+        columns: Vec<TableColumn>,
+        #[serde(default)]
+        rows: Vec<TableRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        empty_text: Option<String>,
+        #[serde(default)]
+        selectable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_row: Option<String>,
+    },
+    Tabs {
+        id: String,
+        #[serde(default)]
+        tabs: Vec<TabItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+    },
+    Code {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_line: Option<u32>,
+    },
+    Diff {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Stats {
+        #[serde(default)]
+        items: Vec<StatItem>,
+    },
+    Badge {
+        text: String,
+        #[serde(default)]
+        tone: BadgeTone,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
+    Input {
+        id: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_label: Option<String>,
     },
     /// Forward-compatibility fallback when decoding unrecognized node kinds from newer daemons.
     #[serde(other)]
@@ -1250,6 +1434,209 @@ pub struct PanelActionNotice {
     pub source: String,
 }
 
+// MARK: - Full-Pane Plugin Blocks
+
+/// Definition of a full-pane plugin block type sent via [`method::BLOCKS_DEFINE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockTypeDef {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Registered full-pane plugin block type returned by [`method::BLOCKS_TYPES`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockTypeInfo {
+    pub plugin: String,
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Parameters of [`method::BLOCKS_OPEN`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockOpenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+    #[serde(default)]
+    pub background: bool,
+}
+
+/// Parameters of [`method::BLOCKS_CLOSE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockCloseParams {
+    pub id: String,
+}
+
+/// Parameters of [`method::BLOCKS_RENDER`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockRenderParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<WidgetNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dock: Vec<WidgetNode>,
+}
+
+/// Parameters of [`method::BLOCKS_STATE_SAVE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockStateSaveParams {
+    pub id: String,
+    pub state: Value,
+}
+
+/// Interactive event type dispatched via [`method::BLOCKS_EVENT`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockEventKind {
+    #[default]
+    Button,
+    Input,
+    Tab,
+    TableSelect,
+    ListSelect,
+    Custom,
+}
+
+/// Parameters of [`method::BLOCKS_EVENT`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockEventParams {
+    pub id: String,
+    #[serde(default)]
+    pub kind: BlockEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+/// Parameters of [`method::BLOCKS_KEY`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockKeyParams {
+    pub id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+}
+
+/// Live full-pane plugin block instance returned by [`method::BLOCKS_LIST`] and [`notice::BLOCK_UPDATED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockInfo {
+    pub id: String,
+    pub plugin: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(default)]
+    pub nodes: Vec<WidgetNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dock: Vec<WidgetNode>,
+    pub updated_seq: u64,
+}
+
+/// Payload of [`notice::BLOCK_CLOSED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockClosedNotice {
+    pub id: String,
+    pub plugin: String,
+    pub kind: String,
+    pub seq: u64,
+}
+
+/// Payload of [`notice::BLOCK_TYPES_CHANGED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockTypesChangedNotice {
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+}
+
+/// Payload of [`notice::BLOCK_INVOKE_INIT`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockInvokeInit {
+    pub id: String,
+    pub plugin: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub saved: Value,
+}
+
+/// Payload of [`notice::BLOCK_INVOKE_EVENT`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BlockInvokeEvent {
+    pub id: String,
+    pub kind: String,
+    pub event: BlockEventParams,
+    pub source: String,
+}
+
+/// Payload of [`notice::BLOCK_INVOKE_KEY`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockInvokeKey {
+    pub id: String,
+    pub kind: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+    pub source: String,
+}
+
+/// Payload of [`notice::BLOCK_INVOKE_CLOSE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BlockInvokeClose {
+    pub id: String,
+    pub kind: String,
+}
+
 /// Whether `c` is a forbidden control, line-separator, or bidi scalar in widget text.
 ///
 /// Multiline text (`allow_multiline == true`) permits `\n` and `\t` while rejecting all other
@@ -1344,21 +1731,30 @@ pub fn validate_badge_spec(spec: &BadgeSpec) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct WidgetValidationState<'a> {
+    node_count: usize,
+    max_nodes: usize,
+    button_ids: std::collections::HashSet<&'a str>,
+    tabs_ids: std::collections::HashSet<&'a str>,
+    input_ids: std::collections::HashSet<&'a str>,
+}
+
 fn validate_widget_node<'a>(
     node: &'a WidgetNode,
     depth: usize,
-    node_count: &mut usize,
-    button_ids: &mut std::collections::HashSet<&'a str>,
+    state: &mut WidgetValidationState<'a>,
 ) -> Result<(), String> {
     if depth > WIDGET_MAX_DEPTH {
         return Err(format!(
             "widget tree exceeds maximum nesting depth of {WIDGET_MAX_DEPTH}"
         ));
     }
-    *node_count += 1;
-    if *node_count > WIDGET_MAX_NODES_PER_PANEL {
+    state.node_count += 1;
+    if state.node_count > state.max_nodes {
         return Err(format!(
-            "panel exceeds maximum of {WIDGET_MAX_NODES_PER_PANEL} nodes"
+            "widget tree exceeds maximum of {} nodes",
+            state.max_nodes
         ));
     }
     match node {
@@ -1367,12 +1763,12 @@ fn validate_widget_node<'a>(
                 validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "section.title")?;
             }
             for child in children {
-                validate_widget_node(child, depth + 1, node_count, button_ids)?;
+                validate_widget_node(child, depth + 1, state)?;
             }
         }
         WidgetNode::Row { children } => {
             for child in children {
-                validate_widget_node(child, depth + 1, node_count, button_ids)?;
+                validate_widget_node(child, depth + 1, state)?;
             }
         }
         WidgetNode::Text {
@@ -1448,10 +1844,11 @@ fn validate_widget_node<'a>(
                 ));
             }
             for item in items {
-                *node_count += 1;
-                if *node_count > WIDGET_MAX_NODES_PER_PANEL {
+                state.node_count += 1;
+                if state.node_count > state.max_nodes {
                     return Err(format!(
-                        "panel exceeds maximum of {WIDGET_MAX_NODES_PER_PANEL} nodes"
+                        "widget tree exceeds maximum of {} nodes",
+                        state.max_nodes
                     ));
                 }
                 if let Some(ref id) = item.id {
@@ -1494,8 +1891,8 @@ fn validate_widget_node<'a>(
             args,
         } => {
             validate_widget_id(id)?;
-            if !button_ids.insert(id.as_str()) {
-                return Err(format!("duplicate button id {id:?} in panel"));
+            if !state.button_ids.insert(id.as_str()) {
+                return Err(format!("duplicate button id {id:?}"));
             }
             validate_widget_text(label, WIDGET_MAX_TITLE_BYTES, false, "button.label")?;
             if let Some(icon) = icon {
@@ -1517,6 +1914,189 @@ fn validate_widget_node<'a>(
                 }
             }
         }
+        WidgetNode::Table {
+            columns,
+            rows,
+            empty_text,
+            selectable: _,
+            selected_row,
+        } => {
+            if columns.is_empty() || columns.len() > WIDGET_MAX_TABLE_COLUMNS {
+                return Err(format!(
+                    "table.columns must have 1..={WIDGET_MAX_TABLE_COLUMNS} items"
+                ));
+            }
+            if rows.len() > WIDGET_MAX_TABLE_ROWS {
+                return Err(format!(
+                    "table.rows exceeds maximum of {WIDGET_MAX_TABLE_ROWS} rows"
+                ));
+            }
+            let mut col_ids = std::collections::HashSet::with_capacity(columns.len());
+            for col in columns {
+                validate_widget_id(&col.id)?;
+                if !col_ids.insert(col.id.as_str()) {
+                    return Err(format!("duplicate table column id {:?}", col.id));
+                }
+                validate_widget_text(&col.label, WIDGET_MAX_TITLE_BYTES, false, "table.column.label")?;
+                if let Some(w) = col.width_weight
+                    && (!w.is_finite() || w <= 0.0)
+                {
+                    return Err("table.column.width_weight must be finite and greater than 0".into());
+                }
+            }
+            if let Some(empty_text) = empty_text {
+                validate_widget_text(
+                    empty_text,
+                    WIDGET_MAX_SHORT_TEXT_BYTES,
+                    false,
+                    "table.empty_text",
+                )?;
+            }
+            if let Some(selected_row) = selected_row {
+                validate_widget_id(selected_row)?;
+            }
+            for row in rows {
+                state.node_count += 1;
+                if state.node_count > state.max_nodes {
+                    return Err(format!(
+                        "widget tree exceeds maximum of {} nodes",
+                        state.max_nodes
+                    ));
+                }
+                if let Some(ref id) = row.id {
+                    validate_widget_id(id)?;
+                }
+                if row.cells.len() > columns.len() {
+                    return Err("table.row.cells exceeds table.columns length".into());
+                }
+                for cell in &row.cells {
+                    validate_widget_text(
+                        cell,
+                        WIDGET_MAX_SHORT_TEXT_BYTES,
+                        false,
+                        "table.row.cell",
+                    )?;
+                }
+            }
+        }
+        WidgetNode::Tabs { id, tabs, active } => {
+            validate_widget_id(id)?;
+            if !state.tabs_ids.insert(id.as_str()) {
+                return Err(format!("duplicate tabs id {id:?}"));
+            }
+            if tabs.is_empty() || tabs.len() > WIDGET_MAX_TABS {
+                return Err(format!("tabs must have 1..={WIDGET_MAX_TABS} items"));
+            }
+            let mut tab_ids = std::collections::HashSet::with_capacity(tabs.len());
+            for tab in tabs {
+                state.node_count += 1;
+                if state.node_count > state.max_nodes {
+                    return Err(format!(
+                        "widget tree exceeds maximum of {} nodes",
+                        state.max_nodes
+                    ));
+                }
+                validate_widget_id(&tab.id)?;
+                if !tab_ids.insert(tab.id.as_str()) {
+                    return Err(format!("duplicate tab id {:?}", tab.id));
+                }
+                validate_widget_text(&tab.label, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.label")?;
+                if let Some(ref icon) = tab.icon {
+                    validate_widget_icon(icon)?;
+                }
+                if let Some(ref badge) = tab.badge {
+                    validate_widget_text(badge, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.badge")?;
+                }
+            }
+            if let Some(active) = active {
+                validate_widget_id(active)?;
+            }
+        }
+        WidgetNode::Code {
+            text,
+            lang,
+            start_line: _,
+        } => {
+            validate_widget_text(text, WIDGET_MAX_CODE_BYTES, true, "code.text")?;
+            if let Some(lang) = lang
+                && (lang.is_empty()
+                    || lang.len() > WIDGET_MAX_LANG_BYTES
+                    || !lang
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')))
+            {
+                return Err(format!(
+                    "code.lang must be 1..={WIDGET_MAX_LANG_BYTES} ASCII [a-zA-Z0-9._-+]"
+                ));
+            }
+        }
+        WidgetNode::Diff { text, path } => {
+            validate_widget_text(text, WIDGET_MAX_DIFF_BYTES, true, "diff.text")?;
+            if let Some(path) = path {
+                validate_widget_text(path, WIDGET_MAX_SHORT_TEXT_BYTES, false, "diff.path")?;
+            }
+        }
+        WidgetNode::Stats { items } => {
+            if items.len() > WIDGET_MAX_STATS {
+                return Err(format!("stats exceeds maximum of {WIDGET_MAX_STATS} items"));
+            }
+            for item in items {
+                state.node_count += 1;
+                if state.node_count > state.max_nodes {
+                    return Err(format!(
+                        "widget tree exceeds maximum of {} nodes",
+                        state.max_nodes
+                    ));
+                }
+                validate_widget_text(&item.label, WIDGET_MAX_TITLE_BYTES, false, "stats.item.label")?;
+                validate_widget_text(&item.value, WIDGET_MAX_TITLE_BYTES, false, "stats.item.value")?;
+                if let Some(ref delta) = item.delta {
+                    validate_widget_text(
+                        delta,
+                        WIDGET_MAX_TITLE_BYTES,
+                        false,
+                        "stats.item.delta",
+                    )?;
+                }
+                if let Some(ref icon) = item.icon {
+                    validate_widget_icon(icon)?;
+                }
+            }
+        }
+        WidgetNode::Badge { text, tone: _, icon } => {
+            validate_widget_text(text, WIDGET_MAX_TITLE_BYTES, false, "badge.text")?;
+            if let Some(icon) = icon {
+                validate_widget_icon(icon)?;
+            }
+        }
+        WidgetNode::Input {
+            id,
+            value,
+            placeholder,
+            submit_label,
+        } => {
+            validate_widget_id(id)?;
+            if !state.input_ids.insert(id.as_str()) {
+                return Err(format!("duplicate input id {id:?}"));
+            }
+            validate_widget_text(value, WIDGET_MAX_INPUT_BYTES, false, "input.value")?;
+            if let Some(placeholder) = placeholder {
+                validate_widget_text(
+                    placeholder,
+                    WIDGET_MAX_SHORT_TEXT_BYTES,
+                    false,
+                    "input.placeholder",
+                )?;
+            }
+            if let Some(submit_label) = submit_label {
+                validate_widget_text(
+                    submit_label,
+                    WIDGET_MAX_TITLE_BYTES,
+                    false,
+                    "input.submit_label",
+                )?;
+            }
+        }
         WidgetNode::Unknown => {
             return Err("unknown widget node kind".into());
         }
@@ -1524,7 +2104,7 @@ fn validate_widget_node<'a>(
     Ok(())
 }
 
-/// Validates a [`PanelSpec`] for bounds, nesting depth, node count, unique button IDs,
+/// Validates a [`PanelSpec`] for bounds, nesting depth, node count, unique control IDs,
 /// ID/icon/action grammar, finite progress values, and scalar sanitization.
 pub fn validate_panel_spec(spec: &PanelSpec) -> Result<(), String> {
     validate_widget_id(&spec.id)?;
@@ -1532,10 +2112,146 @@ pub fn validate_panel_spec(spec: &PanelSpec) -> Result<(), String> {
     if let Some(ref icon) = spec.icon {
         validate_widget_icon(icon)?;
     }
-    let mut node_count = 0usize;
-    let mut button_ids = std::collections::HashSet::new();
+    let mut state = WidgetValidationState {
+        max_nodes: WIDGET_MAX_NODES_PER_PANEL,
+        ..Default::default()
+    };
     for node in &spec.nodes {
-        validate_widget_node(node, 1, &mut node_count, &mut button_ids)?;
+        validate_widget_node(node, 1, &mut state)?;
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockTypeDef`] sent via [`method::BLOCKS_DEFINE`].
+pub fn validate_block_type_def(def: &BlockTypeDef) -> Result<(), String> {
+    validate_widget_id(&def.id)?;
+    validate_widget_text(&def.title, WIDGET_MAX_TITLE_BYTES, false, "block.title")?;
+    if let Some(ref icon) = def.icon {
+        validate_widget_icon(icon)?;
+    }
+    if let Some(ref description) = def.description {
+        validate_widget_text(
+            description,
+            BLOCK_MAX_DESCRIPTION_BYTES,
+            false,
+            "block.description",
+        )?;
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockOpenParams`] payload.
+pub fn validate_block_open_params(params: &BlockOpenParams) -> Result<(), String> {
+    if let Some(ref plugin) = params.plugin {
+        validate_widget_text(plugin, 128, false, "block.plugin")?;
+    }
+    validate_widget_id(&params.kind)?;
+    if let Some(ref id) = params.id {
+        validate_widget_id(id)?;
+    }
+    if let Some(ref title) = params.title {
+        validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "block.title")?;
+    }
+    if let Some(ref split) = params.split
+        && !matches!(split.as_str(), "right" | "down" | "left" | "up")
+    {
+        return Err(format!("split {split:?}: use right, down, left or up"));
+    }
+    if let Some(ref args) = params.args {
+        let len = serde_json::to_vec(args)
+            .map_err(|e| format!("invalid block.args: {e}"))?
+            .len();
+        if len > BLOCK_MAX_ARGS_BYTES {
+            return Err(format!(
+                "block.args exceeds maximum of {BLOCK_MAX_ARGS_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockRenderParams`] payload.
+pub fn validate_block_render_params(params: &BlockRenderParams) -> Result<(), String> {
+    validate_widget_id(&params.id)?;
+    if let Some(ref title) = params.title {
+        validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "block.title")?;
+    }
+    if let Some(ref icon) = params.icon {
+        validate_widget_icon(icon)?;
+    }
+    let mut state = WidgetValidationState {
+        max_nodes: BLOCK_MAX_NODES,
+        ..Default::default()
+    };
+    for node in &params.nodes {
+        validate_widget_node(node, 1, &mut state)?;
+    }
+    let mut dock_state = WidgetValidationState {
+        max_nodes: BLOCK_MAX_DOCK_NODES,
+        ..Default::default()
+    };
+    for node in &params.dock {
+        validate_widget_node(node, 1, &mut dock_state)?;
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockEventParams`] payload.
+pub fn validate_block_event_params(params: &BlockEventParams) -> Result<(), String> {
+    validate_widget_id(&params.id)?;
+    if let Some(ref control_id) = params.control_id {
+        validate_widget_id(control_id)?;
+    }
+    if let Some(ref value) = params.value {
+        validate_widget_text(value, WIDGET_MAX_INPUT_BYTES, false, "block.event.value")?;
+    }
+    if let Some(ref row_id) = params.row_id {
+        validate_widget_id(row_id)?;
+    }
+    if let Some(ref tab_id) = params.tab_id {
+        validate_widget_id(tab_id)?;
+    }
+    if let Some(ref args) = params.args {
+        let len = serde_json::to_vec(args)
+            .map_err(|e| format!("invalid block.event.args: {e}"))?
+            .len();
+        if len > BLOCK_MAX_ARGS_BYTES {
+            return Err(format!(
+                "block.event.args exceeds maximum of {BLOCK_MAX_ARGS_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockKeyParams`] payload.
+pub fn validate_block_key_params(params: &BlockKeyParams) -> Result<(), String> {
+    validate_widget_id(&params.id)?;
+    if params.key.is_empty() {
+        return Err("block key must not be empty".into());
+    }
+    validate_widget_text(&params.key, BLOCK_MAX_KEY_BYTES, false, "block.key")?;
+    if params.modifiers.len() > BLOCK_MAX_KEY_MODIFIERS {
+        return Err(format!(
+            "block.modifiers exceeds maximum of {BLOCK_MAX_KEY_MODIFIERS}"
+        ));
+    }
+    for m in &params.modifiers {
+        validate_widget_text(m, BLOCK_MAX_KEY_BYTES, false, "block.modifier")?;
+    }
+    Ok(())
+}
+
+/// Validates a [`BlockStateSaveParams`] payload.
+pub fn validate_block_state_save_params(params: &BlockStateSaveParams) -> Result<(), String> {
+    validate_widget_id(&params.id)?;
+    let len = serde_json::to_vec(&params.state)
+        .map_err(|e| format!("invalid block state JSON: {e}"))?
+        .len();
+    if len > BLOCK_MAX_SAVED_STATE_BYTES {
+        return Err(format!(
+            "block state exceeds maximum of {BLOCK_MAX_SAVED_STATE_BYTES} bytes"
+        ));
     }
     Ok(())
 }
