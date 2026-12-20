@@ -20,7 +20,7 @@ struct SearchMatch {
 fn parse_match_line(line: &str) -> Option<SearchMatch> {
     let mut parts = line.splitn(3, ':');
     let file = parts.next()?.trim();
-    if file.is_empty() || file.contains(' ') {
+    if file.is_empty() {
         return None;
     }
     let second = parts.next()?;
@@ -37,6 +37,15 @@ fn parse_match_line(line: &str) -> Option<SearchMatch> {
     None
 }
 
+fn parse_heading_match_line(line: &str) -> Option<(&str, &str)> {
+    let (num, rest) = line.split_once(':')?;
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        Some((num, rest.trim()))
+    } else {
+        None
+    }
+}
+
 pub fn parse(
     _cmd: &NormalizedCommand,
     lines: &[LensLine],
@@ -49,33 +58,45 @@ pub fn parse(
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
+    let mut expect_heading = true;
 
-    for line in lines {
+    for (idx, line) in lines.iter().enumerate() {
         let t = line.text.trim_end();
-        if t.is_empty() || t == "--" {
+        if t.is_empty() {
+            current_file = None;
+            expect_heading = true;
             continue;
         }
-        if let Some(m) = parse_match_line(t) {
-            files.insert(m.file.clone());
-            matches.push(m);
+        if t == "--" {
             continue;
         }
-        // Ripgrep heading format: file header line followed by `<line>:<content>`.
-        if let Some((num, rest)) = t.split_once(':')
-            && !num.is_empty()
-            && num.bytes().all(|b| b.is_ascii_digit())
-            && let Some(ref f) = current_file
+        if expect_heading
+            && parse_match_line(t).is_none()
+            && parse_heading_match_line(t).is_none()
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| parse_heading_match_line(next.text.trim_end()).is_some())
+        {
+            current_file = Some(t.to_owned());
+            expect_heading = false;
+            continue;
+        }
+        if let Some(ref f) = current_file
+            && let Some((num, text)) = parse_heading_match_line(t)
         {
             files.insert(f.clone());
             matches.push(SearchMatch {
                 file: f.clone(),
                 line_no: num.to_owned(),
-                text: rest.trim().to_owned(),
+                text: text.to_owned(),
             });
             continue;
         }
-        if !t.contains(' ') && (t.contains('/') || t.contains('.')) {
-            current_file = Some(t.to_owned());
+        if let Some(m) = parse_match_line(t) {
+            files.insert(m.file.clone());
+            matches.push(m);
+            expect_heading = false;
+            continue;
         }
     }
 

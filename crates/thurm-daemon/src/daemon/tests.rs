@@ -6014,6 +6014,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             agent_stream_deferred: AtomicBool::new(false),
             last_agent_stream_wake_ms: AtomicU64::new(0),
             watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
+            lens_epoch: AtomicU64::new(0),
             pty_writer,
             pty_nonblocking,
             pty_outbox: Arc::new(PtyOutbox::default()),
@@ -6518,6 +6519,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         agent_stream_deferred: AtomicBool::new(false),
         last_agent_stream_wake_ms: AtomicU64::new(0),
         watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
+        lens_epoch: AtomicU64::new(0),
         pty_writer,
         pty_nonblocking: false,
         pty_outbox: Arc::new(PtyOutbox::default()),
@@ -19931,24 +19933,71 @@ mod ai_and_replay_tests {
         let arr = catalog.as_array().unwrap();
         assert_eq!(arr.len(), 10);
 
+        let make_pane = || {
+            let id = daemon
+                .create_pane(
+                    CreatePane {
+                        command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("create_pane");
+            daemon.pane(id).unwrap()
+        };
+        let eval_raw = |pane: &Arc<Pane>, block_id: u64, cmd: &str, exit: Option<i32>, raw: &str| {
+            let lines = thurm_lens::normalize_lines(raw.as_bytes())
+                .unwrap()
+                .into_iter()
+                .map(|l| thurm_term::BlockLensLine {
+                    text: l.text,
+                    links: l
+                        .links
+                        .into_iter()
+                        .map(|lnk| thurm_term::BlockLensLink {
+                            url: lnk.url,
+                            start_col: lnk.start_col,
+                            end_col: lnk.end_col,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let epoch = pane.lens_epoch.load(Ordering::Acquire);
+            daemon.evaluate_command_lens(
+                pane,
+                epoch,
+                thurm_term::CommandLensSnapshot {
+                    block_id,
+                    command_line: Some(cmd.to_owned()),
+                    exit_code: exit,
+                    lines,
+                },
+            );
+        };
+
+        let p1 = make_pane();
+        let p2 = make_pane();
+
         // Built-in evaluation stores view, broadcasts LENS_UPDATED to local, NOT share clients,
-        // and blanks SGR 8 concealed text.
-        daemon.evaluate_command_lens(
-            1,
+        // and blanks SGR 8 concealed text inside a recognized porcelain path (#63).
+        eval_raw(
+            &p1,
             10,
             "git status --short",
             Some(0),
-            "M  src/a.rs\n\x1b[8mTOP_SECRET_TOKEN\x1b[28m\n",
+            "M  src/\x1b[8mTOP_SECRET_TOKEN\x1b[28m_end.rs\n",
         );
         let views = daemon
             .ext_call(
                 &local,
                 thurm_proto::ext::method::LENSES_GET,
-                json!({ "pane": 1, "block_id": 10 }),
+                json!({ "pane": p1.id, "block_id": 10 }),
             )
             .unwrap();
         let encoded = serde_json::to_string(&views).unwrap();
         assert!(encoded.contains("git.status"));
+        assert!(encoded.contains("src/"));
+        assert!(encoded.contains("_end.rs"));
         assert!(!encoded.contains("TOP_SECRET_TOKEN"));
 
         // Local received LENS_UPDATED; share client did NOT.
@@ -19975,7 +20024,9 @@ mod ai_and_replay_tests {
             thurm_proto::ext::method::LENSES_RENDER,
         ] {
             assert!(
-                daemon.ext_call(&share_client, m, json!({ "pane": 1 })).is_err(),
+                daemon
+                    .ext_call(&share_client, m, json!({ "pane": p1.id }))
+                    .is_err(),
                 "share client must be refused for {m}"
             );
         }
@@ -19991,7 +20042,7 @@ mod ai_and_replay_tests {
                 .ext_call(
                     &remote,
                     thurm_proto::ext::method::LENSES_GET,
-                    json!({ "pane": 1 }),
+                    json!({ "pane": p1.id }),
                 )
                 .is_ok()
         );
@@ -20018,20 +20069,20 @@ mod ai_and_replay_tests {
                 .ext_call(
                     &remote,
                     thurm_proto::ext::method::LENSES_RENDER,
-                    json!({ "pane": 1, "block_id": 10, "lens_id": "x", "nodes": [] }),
+                    json!({ "pane": p1.id, "block_id": 10, "lens_id": "x", "nodes": [] }),
                 )
                 .is_err()
         );
 
         // LRU cap at 64 blocks per pane evicts oldest entries.
         for bid in 1..=70u64 {
-            daemon.evaluate_command_lens(2, bid, "git status --short", Some(0), "M  a.rs\n");
+            eval_raw(&p2, bid, "git status --short", Some(0), "M  a.rs\n");
         }
         let capped = daemon
             .ext_call(
                 &local,
                 thurm_proto::ext::method::LENSES_GET,
-                json!({ "pane": 2 }),
+                json!({ "pane": p2.id }),
             )
             .unwrap();
         let capped_arr = capped.as_array().unwrap();
@@ -20039,17 +20090,32 @@ mod ai_and_replay_tests {
         assert_eq!(capped_arr[0]["block_id"], 7);
         assert_eq!(capped_arr.last().unwrap()["block_id"], 70);
 
-        // clear_pane_lenses clears cache and broadcasts LENS_CLEARED.
-        daemon.clear_pane_lenses(2);
+        // Drain earlier notices, then clear_pane_lenses clears cache and broadcasts LENS_CLEARED (#64).
+        while local_rx.try_recv().is_ok() {}
+        daemon.clear_pane_lenses(p2.id);
         let after_clear = daemon
             .ext_call(
                 &local,
                 thurm_proto::ext::method::LENSES_GET,
-                json!({ "pane": 2 }),
+                json!({ "pane": p2.id }),
             )
             .unwrap();
         assert!(after_clear.as_array().unwrap().is_empty());
+        let mut saw_cleared = false;
+        while let Ok(msg) = local_rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, payload }) = msg
+                && name == thurm_proto::ext::notice::LENS_CLEARED
+            {
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                if v["pane"] == p2.id && v["block_id"].is_null() {
+                    saw_cleared = true;
+                }
+            }
+        }
+        assert!(saw_cleared, "local client must receive LENS_CLEARED for cleared pane");
 
+        daemon.close_pane(p1.id);
+        daemon.close_pane(p2.id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20080,6 +20146,37 @@ mod ai_and_replay_tests {
                 None,
             )
             .expect("create_pane");
+        let pane_arc = daemon.pane(pane).unwrap();
+
+        let eval_raw = |p: &Arc<Pane>, block_id: u64, cmd: &str, exit: Option<i32>, raw: &str| {
+            let lines = thurm_lens::normalize_lines(raw.as_bytes())
+                .unwrap()
+                .into_iter()
+                .map(|l| thurm_term::BlockLensLine {
+                    text: l.text,
+                    links: l
+                        .links
+                        .into_iter()
+                        .map(|lnk| thurm_term::BlockLensLink {
+                            url: lnk.url,
+                            start_col: lnk.start_col,
+                            end_col: lnk.end_col,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let epoch = p.lens_epoch.load(Ordering::Acquire);
+            daemon.evaluate_command_lens(
+                p,
+                epoch,
+                thurm_term::CommandLensSnapshot {
+                    block_id,
+                    command_line: Some(cmd.to_owned()),
+                    exit_code: exit,
+                    lines,
+                },
+            );
+        };
 
         // Define plugin lens and a decoy lens on `other`.
         daemon
@@ -20123,12 +20220,12 @@ mod ai_and_replay_tests {
                 .is_err()
         );
 
-        // Drain earlier notices, then evaluate command matching plugin lens.
+        // Drain earlier notices, then evaluate command matching plugin lens with secret arg (#4).
         while plugin_rx.try_recv().is_ok() {}
         while viewer_rx.try_recv().is_ok() {}
-        daemon.evaluate_command_lens(pane, 77, "demo status", Some(42), "row1\nrow2\n");
+        eval_raw(&pane_arc, 77, "demo status --token=SUPER_SECRET_ARG", Some(42), "row1\nrow2\n");
 
-        // Owning plugin receives LENS_INVOKE_PARSE with exit_code=42.
+        // Owning plugin receives LENS_INVOKE_PARSE with exit_code=42 and executable basename only (#4).
         let mut saw_invoke = false;
         while let Ok(msg) = plugin_rx.try_recv() {
             if let ServerMessage::Event(Event::Ext { name, payload }) = msg
@@ -20139,6 +20236,8 @@ mod ai_and_replay_tests {
                 assert_eq!(params["block_id"], 77);
                 assert_eq!(params["lens_id"], "demo.custom");
                 assert_eq!(params["exit_code"], 42);
+                assert_eq!(params["command"], "demo");
+                assert!(!payload.contains("SUPER_SECRET_ARG"));
                 saw_invoke = true;
             }
         }
@@ -20205,8 +20304,57 @@ mod ai_and_replay_tests {
                 .is_err()
         );
 
+        // Disabling a lens invalidates pending jobs and rejects render (#2), and define reports enabled=false (#61).
+        eval_raw(&pane_arc, 78, "demo run", Some(0), "line\n");
+        {
+            let mut cfg = daemon.config.write();
+            cfg.terminal.disabled_lenses = vec!["demo.custom".into()];
+        }
+        daemon.ext_config_applied();
+        assert!(
+            daemon
+                .ext_call(
+                    &plugin,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({
+                        "pane": pane,
+                        "block_id": 78,
+                        "lens_id": "demo.custom",
+                        "nodes": []
+                    }),
+                )
+                .is_err()
+        );
+        let redefined = daemon
+            .ext_call(
+                &plugin,
+                thurm_proto::ext::method::LENSES_DEFINE,
+                json!({
+                    "id": "demo.custom",
+                    "title": "Custom Lens",
+                    "patterns": ["demo *"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(redefined["enabled"], false);
+        let listed = daemon
+            .ext_call(&viewer, thurm_proto::ext::method::LENSES_LIST, json!({}))
+            .unwrap();
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "demo.custom")
+            .unwrap();
+        assert_eq!(entry["enabled"], false);
+        {
+            let mut cfg = daemon.config.write();
+            cfg.terminal.disabled_lenses.clear();
+        }
+        daemon.ext_config_applied();
+
         // Undefine clears pending dispatches for that lens.
-        daemon.evaluate_command_lens(pane, 78, "demo run", Some(0), "line\n");
+        eval_raw(&pane_arc, 78, "demo run", Some(0), "line\n");
         let undef = daemon
             .ext_call(
                 &plugin,
@@ -20242,7 +20390,7 @@ mod ai_and_replay_tests {
                 }),
             )
             .unwrap();
-        daemon.evaluate_command_lens(pane, 79, "temp go", Some(1), "hi\n");
+        eval_raw(&pane_arc, 79, "temp go", Some(1), "hi\n");
         plugin.gone.store(true, Ordering::SeqCst);
         daemon.ext_client_gone(plugin.id);
         let list = daemon
@@ -20267,28 +20415,65 @@ mod ai_and_replay_tests {
                 .is_err()
         );
 
-        // End-to-end pane cap: 260 distinct panes leaves only 256 cached.
-        for pid in 1000..1260u64 {
-            daemon.evaluate_command_lens(pid, 1, "git status --short", Some(0), "M  a.rs\n");
-        }
-        let evicted = daemon
-            .ext_call(
-                &viewer,
-                thurm_proto::ext::method::LENSES_GET,
-                json!({ "pane": 1000 }),
-            )
-            .unwrap();
-        assert!(evicted.as_array().unwrap().is_empty());
-        let kept = daemon
-            .ext_call(
-                &viewer,
-                thurm_proto::ext::method::LENSES_GET,
-                json!({ "pane": 1259 }),
-            )
-            .unwrap();
-        assert_eq!(kept.as_array().unwrap().len(), 1);
+        // Stale epoch after Reset / pane close cannot repopulate cache (#1, #6).
+        let stale_epoch = pane_arc.lens_epoch.load(Ordering::Acquire);
+        daemon.dispatch(&viewer, Request::Reset { pane }).unwrap();
+        eval_raw(&pane_arc, 80, "git status --short", Some(0), "M  a.rs\n");
+        // Manually test stale epoch rejection:
+        daemon.evaluate_command_lens(
+            &pane_arc,
+            stale_epoch,
+            thurm_term::CommandLensSnapshot {
+                block_id: 81,
+                command_line: Some("git status --short".into()),
+                exit_code: Some(0),
+                lines: vec![thurm_term::BlockLensLine {
+                    text: "M  stale.rs".into(),
+                    links: Vec::new(),
+                }],
+            },
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &viewer,
+                    thurm_proto::ext::method::LENSES_GET,
+                    json!({ "pane": pane, "block_id": 81 }),
+                )
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
+        // End-to-end pane close prevents subsequent commit and clears cache (#6).
+        let closed_epoch = pane_arc.lens_epoch.load(Ordering::Acquire);
         daemon.close_pane(pane);
+        daemon.evaluate_command_lens(
+            &pane_arc,
+            closed_epoch,
+            thurm_term::CommandLensSnapshot {
+                block_id: 82,
+                command_line: Some("git status --short".into()),
+                exit_code: Some(0),
+                lines: vec![thurm_term::BlockLensLine {
+                    text: "M  closed.rs".into(),
+                    links: Vec::new(),
+                }],
+            },
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &viewer,
+                    thurm_proto::ext::method::LENSES_GET,
+                    json!({ "pane": pane }),
+                )
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20302,28 +20487,92 @@ mod ai_and_replay_tests {
             },
             EngineConfig::default(),
         );
-        // Normal finished block with SGR 8 concealed secret.
+        term.set_lens_capture_enabled(true);
+
+        // Normal finished block with SGR 8 concealed secret and visible/concealed OSC 8 links (#3, #52).
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status --short\x07\x1b]133;C\x07\r\n");
-        term.advance(b"M  src/a.rs\r\nsecret=\x1b[8mTOP_SECRET_123\x1b[28m end\r\n\x1b]133;D;0\x07");
-        let (id, cmd, code, out) = term
-            .last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
+        term.advance(
+            b"M  src/a.rs\r\n\x1b]8;;https://example.com/ok\x07LINK\x1b]8;;\x07 secret=\x1b[8m\x1b]8;;https://example.com/secret\x07TOP_SECRET_123\x1b]8;;\x07\x1b[28m end\r\n\x1b]133;D;0\x07",
+        );
+        let events = term.drain_events();
+        let snap = events
+            .into_iter()
+            .find_map(|e| match e {
+                thurm_term::TermEvent::CommandLensReady(s) => Some(*s),
+                _ => None,
+            })
             .expect("normal finished block snapshot");
-        assert!(id > 0);
-        assert_eq!(cmd.as_deref(), Some("git status --short"));
-        assert_eq!(code, Some(0));
-        assert!(out.contains("M  src/a.rs"));
+        assert!(snap.block_id > 0);
+        assert_eq!(snap.command_line.as_deref(), Some("git status --short"));
+        assert_eq!(snap.exit_code, Some(0));
+        let joined: String = snap.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("M  src/a.rs"));
+        assert!(!joined.contains("TOP_SECRET_123"), "SGR 8 text must be blanked: {joined:?}");
+        assert_eq!(snap.lines[1].links.len(), 1);
+        assert_eq!(snap.lines[1].links[0].url, "https://example.com/ok");
+        assert_eq!((snap.lines[1].links[0].start_col, snap.lines[1].links[0].end_col), (0, 4));
+
+        // #50: Split alt-screen entry across PTY reads followed by exit in the second read.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git log\x07\x1b]133;C\x07\r\n\x1b[?1049");
+        term.advance(b"hALT PAGE\x1b[?1049l\x1b]133;D;0\x07");
         assert!(
-            !out.contains("TOP_SECRET_123"),
-            "SGR 8 text must be blanked in last_finished_block_snapshot: {out:?}"
+            !term.drain_events().iter().any(|e| matches!(e, thurm_term::TermEvent::CommandLensReady(_))),
+            "split alt-screen enter must suppress lens snapshot"
         );
 
-        // Block that entered and exited alt-screen while running (e.g., `git log` via `less`).
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git log\x07\x1b]133;C\x07\r\n");
-        term.advance(b"\x1b[?1049hALT PAGE\x1b[?1049l\x1b]133;D;0\x07");
+        // #7 & #48: Primary-screen mouse reporting toggled on and off suppresses lens snapshot.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\n");
+        term.advance(b"\x1b[?1000h\x1b[?1000loutput\x1b]133;D;0\x07");
         assert!(
-            term.last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
-                .is_none(),
-            "block that activated alt-screen must return None from last_finished_block_snapshot"
+            !term.drain_events().iter().any(|e| matches!(e, thurm_term::TermEvent::CommandLensReady(_))),
+            "primary-screen mouse reporting must suppress lens snapshot"
         );
+
+        // #53: UTF-8 `Û?1049h` is printable text, NOT C1 CSI.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\n");
+        term.advance("\u{00db}?1049h\r\n\x1b]133;D;0\x07".as_bytes());
+        assert!(
+            term.drain_events().iter().any(|e| matches!(e, thurm_term::TermEvent::CommandLensReady(_))),
+            "UTF-8 continuation byte 0x9b must not suppress lens snapshot"
+        );
+
+        // #8 & #51: Two complete commands in ONE PTY advance produce two distinct snapshots.
+        term.advance(concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status\x07\x1b]133;C\x07\r\nfirst\r\n\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git diff\x07\x1b]133;C\x07\r\nsecond\r\n\x1b]133;D;2\x07",
+        ).as_bytes());
+        let snaps: Vec<_> = term
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                thurm_term::TermEvent::CommandLensReady(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].command_line.as_deref(), Some("git status"));
+        assert_eq!(snaps[0].exit_code, Some(0));
+        assert_eq!(snaps[1].command_line.as_deref(), Some("git diff"));
+        assert_eq!(snaps[1].exit_code, Some(2));
+        assert_ne!(snaps[0].block_id, snaps[1].block_id);
+
+        // #5 & #58: AttachSnapshot synchronizes daemon-authored block IDs onto a fresh client.
+        let snap_bytes = term.capture_attach_snapshot().serialize();
+        let mut client = thurm_term::Terminal::new(
+            PaneSize {
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            },
+            EngineConfig::default(),
+        );
+        client.replay(&snap_bytes);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git log\x07\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07");
+        client.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git log\x07\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07");
+        let daemon_last = term.command_blocks().last().unwrap().id;
+        let client_blocks = client.command_blocks();
+        let client_last = client_blocks.last().unwrap();
+        assert_eq!(client_last.id, daemon_last);
+        assert_eq!(client_last.daemon_id, Some(daemon_last));
     }
 }

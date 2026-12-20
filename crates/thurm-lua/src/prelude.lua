@@ -1674,13 +1674,16 @@ P.set_lens_hook(function(payload)
     return
   end
   local title = def.title or payload.lens_id
-  local rok, rerr = pcall(call, "lenses.render", {
-    pane = payload.pane,
-    block_id = payload.block_id,
-    lens_id = payload.lens_id,
-    title = title,
-    nodes = nodes,
-  })
+  local rok, rerr = pcall(function()
+    local wire_nodes = walk_widget_nodes(nodes, {}, nil, "usage: lens parse must return nodes array")
+    call("lenses.render", {
+      pane = payload.pane,
+      block_id = payload.block_id,
+      lens_id = payload.lens_id,
+      title = title,
+      nodes = wire_nodes,
+    })
+  end)
   if not rok then
     P.log("error", "lens render " .. payload.lens_id .. ": " .. tostring(rerr))
   end

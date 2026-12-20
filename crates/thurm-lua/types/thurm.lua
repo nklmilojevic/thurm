@@ -914,14 +914,31 @@ function thurm.block.close(id) end
 function thurm.block.list() end
 
 --- Declarative command lenses over OSC 133 command blocks.
+--- Lens views are read-only: interactive button nodes are rendered disabled.
 thurm.lens = {}
+
+---@class thurm.LensLink
+---@field url string
+---@field start_col integer
+---@field end_col integer
+
+---@class thurm.LensLine
+---@field text string
+---@field links? thurm.LensLink[]
+
+---@class thurm.LensRun
+---@field pane integer
+---@field block_id integer
+---@field lens_id string
+---@field command string Executable basename only (arguments are never exposed to plugins).
+---@field exit_code? integer
 
 ---@class thurm.LensDef
 ---@field match string[]
 ---@field title? string
 ---@field icon? string
 ---@field priority? integer
----@field parse fun(run: table, lines: table[]): table[]|nil
+---@field parse fun(run: thurm.LensRun, lines: thurm.LensLine[]): thurm.WidgetNode[]|nil
 
 ---@param id string
 ---@param def thurm.LensDef

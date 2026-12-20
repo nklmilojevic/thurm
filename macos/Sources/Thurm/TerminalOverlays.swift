@@ -693,7 +693,7 @@ extension TerminalView {
             stickyCommandHeader = v
             return v
         }()
-        let activeLens = Extensions.shared.lensView(for: self.pane, blockId: stickyBlock.id)
+        let activeLens = stickyBlock.daemonId.flatMap { Extensions.shared.lensView(for: self.pane, blockId: $0) }
         header.update(
             block: stickyBlock,
             chrome: SessionManager.shared.config.chrome,

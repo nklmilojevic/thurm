@@ -388,6 +388,7 @@ impl Daemon {
             agent_stream_deferred: AtomicBool::new(false),
             last_agent_stream_wake_ms: AtomicU64::new(0),
             watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
+            lens_epoch: AtomicU64::new(0),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -801,6 +802,8 @@ impl Daemon {
                 stale_seal,
                 stale_persist,
                 wake_kitty_after,
+                cleared_surviving_blocks,
+                snap_lens_epoch,
             ) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
@@ -808,13 +811,21 @@ impl Daemon {
                 }
                 st.output_pgrp = group;
                 let quiet = st.is_hidden();
+                let lens_enabled = !quiet && self.config.read().terminal.command_lenses;
+                st.term.set_lens_capture_enabled(lens_enabled);
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
-                let (stale_seal, stale_persist) = if st.term.take_scrollback_cleared() {
-                    (st.take_suspended_file(), st.take_persisted_scrollback())
-                } else {
-                    (None, None)
-                };
+                let (stale_seal, stale_persist, cleared_surviving_blocks) =
+                    if st.term.take_scrollback_cleared() {
+                        pane.lens_epoch.fetch_add(1, Ordering::Release);
+                        (
+                            st.take_suspended_file(),
+                            st.take_persisted_scrollback(),
+                            Some(st.term.command_block_ids()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
                 let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
                     && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
@@ -831,6 +842,7 @@ impl Daemon {
                 let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
+                let snap_lens_epoch = pane.lens_epoch.load(Ordering::Acquire);
                 (
                     st.term.drain_events(),
                     pending_attach,
@@ -839,8 +851,13 @@ impl Daemon {
                     stale_seal,
                     stale_persist,
                     wake_kitty_after,
+                    cleared_surviving_blocks,
+                    snap_lens_epoch,
                 )
             };
+            if let Some(surviving) = cleared_surviving_blocks {
+                self.retain_pane_lenses(pane.id, &surviving);
+            }
             if stale_seal.is_some() {
                 self.remove_sealed_file(stale_seal);
             }
@@ -861,7 +878,7 @@ impl Daemon {
             if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
-            self.handle_term_events(pane, events);
+            self.handle_term_events(pane, events, snap_lens_epoch);
         }
     }
 
@@ -1018,7 +1035,12 @@ impl Daemon {
         }
     }
 
-    pub(super) fn handle_term_events(&self, pane: &Arc<Pane>, events: Vec<TermEvent>) {
+    pub(super) fn handle_term_events(
+        &self,
+        pane: &Arc<Pane>,
+        events: Vec<TermEvent>,
+        snap_lens_epoch: u64,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -1195,11 +1217,6 @@ impl Daemon {
                         st.info.last_exit_status = code;
                         info_changed = true;
                         let started = st.command_started.take();
-                        let saved_cmd_for_lens = if !quiet {
-                            st.command_line.clone()
-                        } else {
-                            None
-                        };
                         if !quiet {
                             if let Some(start) = started {
                                 let secs = cfg.command_finished_secs;
@@ -1242,26 +1259,18 @@ impl Daemon {
                             );
                         }
                         st.command_line = None;
-                        let lens_snapshot = if !quiet {
-                            st.term
-                                .last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
-                                .filter(|(block_id, _, _, _)| {
-                                    st.last_lens_block_id != Some(*block_id)
-                                })
-                                .and_then(|(block_id, block_cmd, block_exit, output)| {
-                                    st.last_lens_block_id = Some(block_id);
-                                    let cmd = block_cmd
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or(saved_cmd_for_lens);
-                                    cmd.map(|c| (block_id, c, block_exit.or(code), output))
-                                })
-                        } else {
-                            None
-                        };
-                        drop(guard.take());
-                        if let Some((block_id, cmd, exit_code, output)) = lens_snapshot {
-                            self.evaluate_command_lens(pane.id, block_id, &cmd, exit_code, &output);
+                    }
+                    TermEvent::CommandLensReady(snap) => {
+                        if quiet || !self.config.read().terminal.command_lenses {
+                            continue;
                         }
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if st.last_lens_block_id == Some(snap.block_id) {
+                            continue;
+                        }
+                        st.last_lens_block_id = Some(snap.block_id);
+                        drop(guard.take());
+                        self.evaluate_command_lens(pane, snap_lens_epoch, *snap);
                     }
                     TermEvent::Progress(p) => {
                         let st = guard.get_or_insert_with(|| pane.state.lock());

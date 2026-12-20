@@ -6,6 +6,19 @@ use crate::bounds::{clean_short, clean_text};
 use crate::command::NormalizedCommand;
 use crate::lines::LensLine;
 
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (range, _after) = rest.split_once(" @@")?;
+    let (old_s, new_s) = range.split_once(" +")?;
+    let parse_count = |s: &str| -> Option<usize> {
+        match s.split_once(',') {
+            Some((_start, count)) => count.parse::<usize>().ok(),
+            None => Some(1),
+        }
+    };
+    Some((parse_count(old_s)?, parse_count(new_s)?))
+}
+
 pub fn parse(
     _cmd: &NormalizedCommand,
     lines: &[LensLine],
@@ -20,25 +33,69 @@ pub fn parse(
     let mut deletions = 0usize;
     let mut first_path: Option<String> = None;
     let mut saw_diff_marker = false;
+    let mut in_hunk = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     let mut raw_diff = String::new();
     let mut truncated = false;
 
     for line in lines {
         let t = line.text.as_str();
-        if let Some(rest) = t.strip_prefix("diff --git ") {
+        if !in_hunk {
+            if let Some(rest) = t.strip_prefix("diff --git ") {
+                saw_diff_marker = true;
+                files += 1;
+                if first_path.is_none()
+                    && let Some((_, b)) = rest.split_once(" b/")
+                {
+                    first_path = Some(clean_short(b));
+                }
+            } else if let Some((o, n)) = parse_hunk_header(t) {
+                saw_diff_marker = true;
+                old_rem = o;
+                new_rem = n;
+                in_hunk = o > 0 || n > 0;
+            }
+        } else if t.starts_with('+') {
+            additions += 1;
+            new_rem = new_rem.saturating_sub(1);
+            if old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+        } else if t.starts_with('-') {
+            deletions += 1;
+            old_rem = old_rem.saturating_sub(1);
+            if old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+        } else if t.starts_with(' ') || t.is_empty() {
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
+            if old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+        } else if t.starts_with('\\') {
+            // `\ No newline at end of file` keeps hunk state.
+        } else if let Some((o, n)) = parse_hunk_header(t) {
+            saw_diff_marker = true;
+            old_rem = o;
+            new_rem = n;
+            in_hunk = o > 0 || n > 0;
+        } else if let Some(rest) = t.strip_prefix("diff --git ") {
             saw_diff_marker = true;
             files += 1;
+            in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
             if first_path.is_none()
                 && let Some((_, b)) = rest.split_once(" b/")
             {
                 first_path = Some(clean_short(b));
             }
-        } else if t.starts_with("@@ ") {
-            saw_diff_marker = true;
-        } else if t.starts_with('+') && !t.starts_with("+++ ") {
-            additions += 1;
-        } else if t.starts_with('-') && !t.starts_with("--- ") {
-            deletions += 1;
+        } else {
+            in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
         }
 
         if !truncated {

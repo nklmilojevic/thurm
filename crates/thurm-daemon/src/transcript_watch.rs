@@ -63,6 +63,11 @@ impl WatchLifecycle {
         }
     }
 
+    /// Returns `true` if `retire()` has permanently closed this pane's lifecycle.
+    pub fn is_retired(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::RETIRED
+    }
+
     /// Snapshot a token at the current lifecycle state without advancing it.
     pub fn token(self: &Arc<Self>) -> WatchToken {
         WatchToken {

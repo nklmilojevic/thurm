@@ -15,7 +15,7 @@ struct CommitRow {
 }
 
 fn is_hex_hash(token: &str) -> bool {
-    (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
+    (7..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn parse(

@@ -6,13 +6,16 @@ use thurm_proto::ext::{
 };
 
 use crate::bounds::{clean_short, clean_title};
-use crate::builtin::{col_id_from_label, slice_wide_row, split_wide_columns};
+use crate::builtin::{col_id_from_label, slice_wide_row_bounded, split_wide_columns};
 use crate::command::NormalizedCommand;
 use crate::lines::LensLine;
 
 fn status_tone(status: &str) -> BadgeTone {
     let lower = status.to_ascii_lowercase();
-    if lower.starts_with("up ") {
+    if lower.contains("(paused)") || lower.starts_with("paused") || lower.starts_with("restarting")
+    {
+        BadgeTone::Warning
+    } else if lower.starts_with("up ") {
         if lower.contains("unhealthy") {
             BadgeTone::Danger
         } else {
@@ -22,8 +25,6 @@ fn status_tone(status: &str) -> BadgeTone {
         BadgeTone::Neutral
     } else if lower.starts_with("exited") || lower.starts_with("dead") {
         BadgeTone::Danger
-    } else if lower.starts_with("restarting") || lower.starts_with("paused") {
-        BadgeTone::Warning
     } else {
         BadgeTone::Neutral
     }
@@ -49,6 +50,7 @@ pub fn parse(
         return None;
     }
 
+    let end_limit = parsed_cols.get(WIDGET_MAX_TABLE_COLUMNS).map(|(_, s)| *s);
     let kept_cols: Vec<(String, usize)> = parsed_cols
         .into_iter()
         .take(WIDGET_MAX_TABLE_COLUMNS)
@@ -89,7 +91,7 @@ pub fn parse(
         .take(WIDGET_MAX_TABLE_ROWS)
         .enumerate()
         .map(|(i, line)| {
-            let cells: Vec<String> = slice_wide_row(line, &starts)
+            let cells: Vec<String> = slice_wide_row_bounded(line, &starts, end_limit)
                 .into_iter()
                 .map(|c| clean_short(&c))
                 .collect();

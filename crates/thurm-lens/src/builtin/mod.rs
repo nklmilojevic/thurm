@@ -161,20 +161,26 @@ pub(crate) fn split_wide_columns(header: &str) -> Vec<(String, usize)> {
     cols
 }
 
-/// Slices a line using column start indices produced by [`split_wide_columns`].
-pub(crate) fn slice_wide_row(line: &str, col_starts: &[usize]) -> Vec<String> {
+/// Slices a line using column start indices produced by [`split_wide_columns`], optionally
+/// bounding the final visible cell to `end_limit` (the start of the first omitted column).
+pub(crate) fn slice_wide_row_bounded(
+    line: &str,
+    col_starts: &[usize],
+    end_limit: Option<usize>,
+) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
+    let max_end = end_limit.unwrap_or(chars.len()).min(chars.len());
     let mut out = Vec::with_capacity(col_starts.len());
     for (idx, &start) in col_starts.iter().enumerate() {
-        if start >= chars.len() {
+        if start >= max_end {
             out.push(String::new());
             continue;
         }
         let end = col_starts
             .get(idx + 1)
             .copied()
-            .unwrap_or(chars.len())
-            .min(chars.len());
+            .unwrap_or(max_end)
+            .min(max_end);
         let cell: String = chars[start..end].iter().collect();
         out.push(cell.trim().to_owned());
     }

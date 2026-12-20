@@ -1,18 +1,95 @@
 //! Built-in lens: `cargo.test` (handles `cargo test` and `cargo nextest`).
 
+use std::collections::HashSet;
+
 use thurm_proto::ext::{
     BadgeTone, ListItem, StatItem, TextStyle, WIDGET_MAX_CODE_BYTES, WIDGET_MAX_LIST_ITEMS,
     WidgetNode,
 };
 
-use crate::bounds::{clean_short, clean_text};
+use crate::bounds::{clean_short, clean_text, truncate_utf8};
 use crate::command::NormalizedCommand;
 use crate::lines::LensLine;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibtestSection {
+    None,
+    Output,
+    Names,
+}
 
 fn parse_count_before(line: &str, keyword: &str) -> Option<usize> {
     let idx = line.find(keyword)?;
     let prefix = line[..idx].trim_end();
-    prefix.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    prefix
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Removes top-level parenthetical breakdowns from nextest summary stats, e.g.
+/// `2 failed (1 leaky), 1 exec failed, 1 timed out` -> `2 failed , 1 exec failed, 1 timed out`.
+fn strip_parens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses a single nextest summary field like `"2 passed"`, `"1 exec failed"`, `"1 timed out"`,
+/// `"0 skipped"`. Returns `(count, label)`.
+fn parse_nextest_field(field: &str) -> Option<(usize, &str)> {
+    let trimmed = field.trim();
+    let num_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if num_len == 0 {
+        return None;
+    }
+    let count = trimmed[..num_len].parse::<usize>().ok()?;
+    let label = trimmed[num_len..].trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some((count, label))
+}
+
+/// Strips an optional nextest `--show-progress=counter` prefix `(  9/100) ` right after `]`.
+fn strip_nextest_counter(raw: &str) -> &str {
+    let s = raw.trim_start();
+    let Some(rest) = s.strip_prefix('(') else {
+        return s.trim();
+    };
+    let Some((inside, after)) = rest.split_once(')') else {
+        return s.trim();
+    };
+    let Some((cur, total)) = inside.split_once('/') else {
+        return s.trim();
+    };
+    let is_num = |p: &str| {
+        let t = p.trim();
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+    };
+    if is_num(cur) && is_num(total) {
+        after.trim()
+    } else {
+        s.trim()
+    }
+}
+
+fn push_unique(name: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    if name.is_empty() {
+        return;
+    }
+    if seen.insert(name.to_owned()) {
+        out.push(name.to_owned());
+    }
 }
 
 pub fn parse(
@@ -27,32 +104,57 @@ pub fn parse(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
-    let mut saw_summary = false;
+    let mut skipped = 0usize;
+    let mut saw_libtest_summary = false;
+    let mut saw_nextest_summary = false;
     let mut failures: Vec<String> = Vec::new();
-    let mut in_failures_list = false;
+    let mut seen_failures: HashSet<String> = HashSet::new();
+    let mut section = LibtestSection::None;
     let mut failure_output = String::new();
-    let mut in_failure_output = false;
+    let mut failure_output_truncated = false;
 
     for line in lines {
         let t = line.text.trim();
         // Standard `cargo test` summary:
         // `test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out`
         if let Some(rest) = t.strip_prefix("test result:") {
-            saw_summary = true;
-            in_failures_list = false;
-            in_failure_output = false;
-            passed += parse_count_before(rest, " passed").unwrap_or(0);
-            failed += parse_count_before(rest, " failed").unwrap_or(0);
-            ignored += parse_count_before(rest, " ignored").unwrap_or(0);
+            saw_libtest_summary = true;
+            section = LibtestSection::None;
+            if let Some(n) = parse_count_before(rest, " passed") {
+                passed = passed.checked_add(n)?;
+            }
+            if let Some(n) = parse_count_before(rest, " failed") {
+                failed = failed.checked_add(n)?;
+            }
+            if let Some(n) = parse_count_before(rest, " ignored") {
+                ignored = ignored.checked_add(n)?;
+            }
             continue;
         }
         // `cargo nextest` summary:
         // `Summary [   0.42s] 15 tests run: 14 passed, 1 failed, 2 skipped`
-        if t.starts_with("Summary [") && t.contains("tests run:") {
-            saw_summary = true;
-            passed += parse_count_before(t, " passed").unwrap_or(0);
-            failed += parse_count_before(t, " failed").unwrap_or(0);
-            ignored += parse_count_before(t, " skipped").unwrap_or(0);
+        // `Summary [   0.10s] 1 test run: 1 passed, 0 skipped`
+        if t.starts_with("Summary [")
+            && let Some(stats_raw) = t
+                .split_once("tests run:")
+                .or_else(|| t.split_once("test run:"))
+                .map(|(_, after)| after)
+        {
+            saw_nextest_summary = true;
+            let cleaned = strip_parens(stats_raw);
+            for field in cleaned.split(',') {
+                let Some((n, label)) = parse_nextest_field(field) else {
+                    continue;
+                };
+                match label {
+                    "passed" => passed = passed.checked_add(n)?,
+                    "failed" | "exec failed" | "timed out" => {
+                        failed = failed.checked_add(n)?;
+                    }
+                    "skipped" => skipped = skipped.checked_add(n)?,
+                    _ => {}
+                }
+            }
             continue;
         }
         // Individual `cargo test` failure line: `test foo::bar ... FAILED`
@@ -62,95 +164,121 @@ pub fn parse(
                 .and_then(|s| s.strip_suffix("... FAILED"))
                 .map(str::trim)
                 .unwrap_or("");
-            if !name.is_empty() && !failures.iter().any(|f| f == name) {
-                failures.push(name.to_owned());
-            }
+            push_unique(name, &mut seen_failures, &mut failures);
             continue;
         }
-        // Individual `cargo nextest` failure line: `FAIL [ 0.01s] pkg::bin test_name`
+        // Individual `cargo nextest` failure line:
+        // `FAIL [ 0.01s] pkg::bin test_name` or `FAIL [ 0.01s] (  9/100) pkg::bin test_name`
         if t.starts_with("FAIL [") {
             if let Some((_, rest)) = t.split_once(']') {
-                let name = rest.trim();
-                if !name.is_empty() && !failures.iter().any(|f| f == name) {
-                    failures.push(name.to_owned());
-                }
+                let name = strip_nextest_counter(rest);
+                push_unique(name, &mut seen_failures, &mut failures);
             }
             continue;
         }
         if t == "failures:" {
-            if !in_failure_output {
-                in_failure_output = true;
-                in_failures_list = false;
-            }
+            section = match section {
+                LibtestSection::None => LibtestSection::Output,
+                LibtestSection::Output => LibtestSection::Names,
+                LibtestSection::Names => LibtestSection::Names,
+            };
             continue;
         }
-        if in_failure_output && line.text.starts_with("    ") && !t.is_empty() && !t.contains(' ') {
-            in_failures_list = true;
-            if !failures.iter().any(|f| f == t) {
-                failures.push(t.to_owned());
-            }
-            continue;
-        }
-        if in_failure_output && !in_failures_list && !t.is_empty() {
-            let needed = line.text.len() + usize::from(!failure_output.is_empty());
-            if failure_output.len() + needed <= WIDGET_MAX_CODE_BYTES {
-                if !failure_output.is_empty() {
-                    failure_output.push('\n');
+        match section {
+            LibtestSection::Names => {
+                if line.text.starts_with("    ") && !t.is_empty() {
+                    push_unique(t, &mut seen_failures, &mut failures);
                 }
-                failure_output.push_str(&line.text);
             }
+            LibtestSection::Output => {
+                if !t.is_empty() && !failure_output_truncated {
+                    let sep = usize::from(!failure_output.is_empty());
+                    let remaining = WIDGET_MAX_CODE_BYTES.saturating_sub(failure_output.len() + sep);
+                    if line.text.len() <= remaining {
+                        if sep == 1 {
+                            failure_output.push('\n');
+                        }
+                        failure_output.push_str(&line.text);
+                    } else {
+                        if remaining > 0 && failure_output.len() + sep < WIDGET_MAX_CODE_BYTES {
+                            let prefix = truncate_utf8(&line.text, remaining);
+                            if !prefix.is_empty() {
+                                if sep == 1 {
+                                    failure_output.push('\n');
+                                }
+                                failure_output.push_str(prefix);
+                            }
+                        }
+                        failure_output_truncated = true;
+                    }
+                }
+            }
+            LibtestSection::None => {}
         }
     }
 
-    if !saw_summary && failures.is_empty() {
+    if !saw_libtest_summary && !saw_nextest_summary && failures.is_empty() {
         return None;
     }
 
     let ok = failed == 0 && failures.is_empty() && exit_code.unwrap_or(0) == 0;
-    let mut nodes = vec![WidgetNode::Stats {
-        items: vec![
-            StatItem {
-                label: "Status".into(),
-                value: if ok { "PASS" } else { "FAIL" }.into(),
-                tone: if ok {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Danger
-                },
-                ..Default::default()
+    let mut stat_items = vec![
+        StatItem {
+            label: "Status".into(),
+            value: if ok { "PASS" } else { "FAIL" }.into(),
+            tone: if ok {
+                BadgeTone::Success
+            } else {
+                BadgeTone::Danger
             },
-            StatItem {
-                label: "Passed".into(),
-                value: passed.to_string(),
-                tone: if passed > 0 {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Neutral
-                },
-                ..Default::default()
+            ..Default::default()
+        },
+        StatItem {
+            label: "Passed".into(),
+            value: passed.to_string(),
+            tone: if passed > 0 {
+                BadgeTone::Success
+            } else {
+                BadgeTone::Neutral
             },
-            StatItem {
-                label: "Failed".into(),
-                value: failed.max(failures.len()).to_string(),
-                tone: if failed > 0 || !failures.is_empty() {
-                    BadgeTone::Danger
-                } else {
-                    BadgeTone::Neutral
-                },
-                ..Default::default()
+            ..Default::default()
+        },
+        StatItem {
+            label: "Failed".into(),
+            value: failed.max(failures.len()).to_string(),
+            tone: if failed > 0 || !failures.is_empty() {
+                BadgeTone::Danger
+            } else {
+                BadgeTone::Neutral
             },
-            StatItem {
-                label: "Ignored".into(),
-                value: ignored.to_string(),
-                tone: if ignored > 0 {
-                    BadgeTone::Warning
-                } else {
-                    BadgeTone::Neutral
-                },
-                ..Default::default()
+            ..Default::default()
+        },
+    ];
+    if saw_libtest_summary || ignored > 0 || !saw_nextest_summary {
+        stat_items.push(StatItem {
+            label: "Ignored".into(),
+            value: ignored.to_string(),
+            tone: if ignored > 0 {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
             },
-        ],
-    }];
+            ..Default::default()
+        });
+    }
+    if saw_nextest_summary || skipped > 0 {
+        stat_items.push(StatItem {
+            label: "Skipped".into(),
+            value: skipped.to_string(),
+            tone: if skipped > 0 {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
+            },
+            ..Default::default()
+        });
+    }
+    let mut nodes = vec![WidgetNode::Stats { items: stat_items }];
 
     if !failures.is_empty() {
         let total = failures.len();
@@ -190,6 +318,14 @@ pub fn parse(
             lang: Some("text".into()),
             start_line: None,
         });
+        if failure_output_truncated {
+            nodes.push(WidgetNode::Text {
+                text: "Failure output truncated to fit display limit".into(),
+                tone: BadgeTone::Neutral,
+                style: TextStyle::Caption,
+                multiline: false,
+            });
+        }
     }
 
     Some(nodes)

@@ -72,6 +72,9 @@ pub struct Ext {
     widgets: Mutex<widgets::WidgetRegistry>,
     blocks: Mutex<blocks::BlockRegistry>,
     lenses: Mutex<lenses::LensRegistry>,
+    /// Serializes lens cache mutations with `LENS_UPDATED` / `LENS_CLEARED` broadcasts so a
+    /// stale update can never follow a pane close or clear. Acquired BEFORE `lenses`.
+    lenses_notice_lock: Mutex<()>,
     blocks_save_lock: Mutex<()>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
@@ -1341,12 +1344,23 @@ impl Daemon {
                 }
                 let def: ext::LensDef = params(p)?;
                 let source = self.ext_source(client);
+                let (global_enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
                 let info = {
                     let mut lenses = self.ext.lenses.lock();
                     if client.gone.load(Ordering::SeqCst) {
                         return Err("this client was disconnected".into());
                     }
-                    lenses.define(client.id, source, def, std::time::Instant::now())?
+                    lenses.define(
+                        client.id,
+                        source,
+                        def,
+                        global_enabled,
+                        &disabled,
+                        std::time::Instant::now(),
+                    )?
                 };
                 Ok(json!(info))
             }
@@ -1374,6 +1388,9 @@ impl Daemon {
                     return Err("not allowed for share clients".into());
                 }
                 let req: ext::LensGetParams = params(p)?;
+                if self.pane(req.pane).is_none() {
+                    return Ok(json!([]));
+                }
                 let views = self.ext.lenses.lock().get(req.pane, req.block_id);
                 Ok(json!(views))
             }
@@ -1388,7 +1405,20 @@ impl Daemon {
                     ));
                 }
                 let render: ext::LensRenderParams = params(p)?;
-                let pane_alive = self.pane(render.pane).is_some();
+                let Some(pane) = self.pane(render.pane) else {
+                    return Err(format!("pane {} is not active", render.pane));
+                };
+                let _notice_guard = self.ext.lenses_notice_lock.lock();
+                if pane.watch_lifecycle.is_retired() {
+                    return Err(format!("pane {} is not active", render.pane));
+                }
+                let (global_enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
+                if !global_enabled || disabled.iter().any(|d| d == &render.lens_id) {
+                    return Err(format!("lens {:?} is disabled", render.lens_id));
+                }
                 let view = {
                     let mut lenses = self.ext.lenses.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -1397,7 +1427,7 @@ impl Daemon {
                     lenses.render_from_plugin(
                         client.id,
                         render,
-                        pane_alive,
+                        !pane.watch_lifecycle.is_retired(),
                         std::time::Instant::now(),
                     )?
                 };
@@ -2259,20 +2289,21 @@ impl Daemon {
     }
 
     /// Evaluates matching plugin or built-in command lens on already-extracted,
-    /// concealed-blanked command block output.
+    /// concealed-blanked command block output captured at the exact `CommandFinished` boundary.
     ///
     /// MUST be called with `pane.state` unlocked so parsing and dispatch never block hot locks.
     pub(super) fn evaluate_command_lens(
         &self,
-        pane: PaneId,
-        block_id: u64,
-        command: &str,
-        exit_code: Option<i32>,
-        concealed_blanked_output: &str,
+        pane: &super::Pane,
+        snap_epoch: u64,
+        snap: thurm_term::CommandLensSnapshot,
     ) {
-        if block_id == 0 {
+        if snap.block_id == 0 {
             return;
         }
+        let Some(command) = snap.command_line.as_deref() else {
+            return;
+        };
         let (enabled, disabled) = {
             let cfg = self.config.read();
             (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
@@ -2285,10 +2316,8 @@ impl Daemon {
         };
         let plugin_match = self.ext.lenses.lock().match_plugin(&cmd.line, &disabled);
         if let Some(matched) = plugin_match {
-            let Ok(lines) = thurm_lens::normalize_plain_lines(concealed_blanked_output) else {
-                return;
-            };
-            let invoke_lines: Vec<ext::LensInvokeLine> = lines
+            let invoke_lines: Vec<ext::LensInvokeLine> = snap
+                .lines
                 .into_iter()
                 .take(ext::LENS_MAX_INVOKE_LINES)
                 .map(|l| ext::LensInvokeLine {
@@ -2296,38 +2325,57 @@ impl Daemon {
                     links: l
                         .links
                         .into_iter()
-                        .map(|lnk| ext::LensInvokeLink {
-                            url: lnk.url,
-                            start_col: lnk.start_col,
-                            end_col: lnk.end_col,
+                        .filter_map(|lnk| {
+                            let url = thurm_lens::validate_osc8_url(&lnk.url)?;
+                            Some(ext::LensInvokeLink {
+                                url,
+                                start_col: lnk.start_col,
+                                end_col: lnk.end_col,
+                            })
                         })
                         .collect(),
                 })
                 .collect();
             if let Some(owner) = self.live_client(matched.owner_client_id) {
                 let recorded = {
-                    let mut lenses = self.ext.lenses.lock();
-                    if owner.gone.load(Ordering::SeqCst) {
+                    let _notice_guard = self.ext.lenses_notice_lock.lock();
+                    if pane.watch_lifecycle.is_retired()
+                        || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
+                    {
                         false
                     } else {
-                        lenses.record_pending(
-                            pane,
-                            block_id,
-                            matched.owner_client_id,
-                            matched.lens_id.clone(),
-                            exit_code,
-                            std::time::Instant::now(),
-                        );
-                        true
+                        let (cur_enabled, cur_disabled) = {
+                            let cfg = self.config.read();
+                            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                        };
+                        if !cur_enabled || cur_disabled.iter().any(|d| d == &matched.lens_id) {
+                            false
+                        } else {
+                            let mut lenses = self.ext.lenses.lock();
+                            if owner.gone.load(Ordering::SeqCst) {
+                                false
+                            } else {
+                                lenses.record_pending(
+                                    pane.id,
+                                    snap.block_id,
+                                    matched.owner_client_id,
+                                    matched.lens_id.clone(),
+                                    snap.exit_code,
+                                    std::time::Instant::now(),
+                                );
+                                true
+                            }
+                        }
                     }
                 };
                 if recorded {
+                    // Never expose command arguments to extensions: they may hold secrets.
                     let payload = ext::LensInvokeParse {
-                        pane,
-                        block_id,
+                        pane: pane.id,
+                        block_id: snap.block_id,
                         lens_id: matched.lens_id,
-                        command: cmd.line,
-                        exit_code,
+                        command: cmd.program,
+                        exit_code: snap.exit_code,
                         lines: invoke_lines,
                     };
                     send_ext(&owner, notice::LENS_INVOKE_PARSE, &json!(payload));
@@ -2338,21 +2386,51 @@ impl Daemon {
         let Some(builtin) = thurm_lens::match_builtin(&cmd, &disabled) else {
             return;
         };
-        let Ok(lines) = thurm_lens::normalize_plain_lines(concealed_blanked_output) else {
-            return;
-        };
-        let Some(nodes) = thurm_lens::run_builtin(builtin, &cmd, &lines, exit_code) else {
+        let lens_lines: Vec<thurm_lens::LensLine> = snap
+            .lines
+            .into_iter()
+            .map(|l| thurm_lens::LensLine {
+                text: l.text,
+                links: l
+                    .links
+                    .into_iter()
+                    .filter_map(|lnk| {
+                        let url = thurm_lens::validate_osc8_url(&lnk.url)?;
+                        Some(thurm_lens::LensLink {
+                            url,
+                            start_col: lnk.start_col,
+                            end_col: lnk.end_col,
+                        })
+                    })
+                    .collect(),
+                tab_fields: Vec::new(),
+            })
+            .collect();
+        let Some(nodes) = thurm_lens::run_builtin(builtin, &cmd, &lens_lines, snap.exit_code) else {
             return;
         };
         let view = ext::LensView {
-            pane,
-            block_id,
+            pane: pane.id,
+            block_id: snap.block_id,
             lens_id: builtin.id.to_owned(),
             title: builtin.title.to_owned(),
-            exit_code,
+            exit_code: snap.exit_code,
             nodes,
             updated_seq: 0,
         };
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        if pane.watch_lifecycle.is_retired()
+            || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
+        {
+            return;
+        }
+        let (cur_enabled, cur_disabled) = {
+            let cfg = self.config.read();
+            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+        };
+        if !cur_enabled || cur_disabled.iter().any(|d| d == builtin.id) {
+            return;
+        }
         let stored = match self.ext.lenses.lock().store_builtin(view) {
             Ok(v) => v,
             Err(e) => {
@@ -2364,8 +2442,18 @@ impl Daemon {
     }
 
     pub(super) fn clear_pane_lenses(&self, pane: PaneId) {
-        if let Some(cleared) = self.ext.lenses.lock().clear_pane(pane) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        let cleared = self.ext.lenses.lock().clear_pane(pane);
+        if let Some(cleared) = cleared {
             self.broadcast_lenses_notice(notice::LENS_CLEARED, &json!(cleared));
+        }
+    }
+
+    pub(super) fn retain_pane_lenses(&self, pane: PaneId, surviving_ids: &[u64]) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        let notices = self.ext.lenses.lock().retain_pane(pane, surviving_ids);
+        for notice in notices {
+            self.broadcast_lenses_notice(notice::LENS_CLEARED, &json!(notice));
         }
     }
 
@@ -2396,8 +2484,19 @@ impl Daemon {
 
     /// The config's `[[commands]]` as actions; called whenever the config is applied.
     pub(super) fn ext_config_applied(&self) {
-        let commands = self.config.read().commands.clone();
+        let (commands, lenses_enabled, disabled_lenses) = {
+            let cfg = self.config.read();
+            (
+                cfg.commands.clone(),
+                cfg.terminal.command_lenses,
+                cfg.terminal.disabled_lenses.clone(),
+            )
+        };
         self.ext.registry.lock().set_config(&commands);
+        self.ext
+            .lenses
+            .lock()
+            .prune_disabled_pending(lenses_enabled, &disabled_lenses);
         self.actions_changed();
     }
 

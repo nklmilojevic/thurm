@@ -323,10 +323,10 @@ impl Daemon {
         self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
+        self.clear_pane_lenses(id);
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
-            self.clear_pane_lenses(id);
         }
         self.state_notify.notify();
         // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save

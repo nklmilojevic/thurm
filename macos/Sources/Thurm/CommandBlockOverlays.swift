@@ -418,6 +418,7 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
         lensToggleButton.font = .systemFont(ofSize: 10, weight: .semibold)
         lensToggleButton.toolTip = "Toggle Native Lens / Raw Output"
         lensToggleButton.setAccessibilityLabel("Toggle Native Lens or Raw Output")
+        lensToggleButton.setAccessibilityIdentifier("command-lens-toggle")
         lensToggleButton.target = self
         lensToggleButton.action = #selector(lensToggleClicked)
         lensToggleButton.isHidden = true

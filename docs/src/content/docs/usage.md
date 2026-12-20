@@ -303,6 +303,11 @@ prompts and commands start and end, as command blocks:
   pin output into a floating card (**Cmd+Option+Y**).
 - **Send Failure to Agent…** (**Cmd+Shift+E**) sends a failed command's context
   and output to a coding agent.
+- Finished commands that match a command lens offer a **Native** / **Raw** toggle
+  in the sticky command header and a **Show Native View** action in the block's
+  context menu. To turn lenses off globally, set `terminal.command_lenses = false`;
+  to turn off specific lenses, list their IDs in `terminal.disabled_lenses`
+  (for example `["files.ls", "search.rg"]`).
 
 Press **Cmd+Shift+C** (**Edit > Enter Copy Mode**) to move through scrollback and
 copy text with the keyboard:

@@ -14,21 +14,39 @@ struct StatusEntry {
     code: String,
     path: String,
     tone: BadgeTone,
+    staged: bool,
+    unstaged: bool,
+    untracked: bool,
+    conflict: bool,
 }
 
-fn parse_porcelain_code(code: &str) -> (&'static str, BadgeTone) {
-    match code {
-        "??" => ("untracked", BadgeTone::Warning),
-        "!!" => ("ignored", BadgeTone::Neutral),
-        c if c.contains('U') || c == "AA" || c == "DD" => ("conflict", BadgeTone::Danger),
-        c if c.starts_with('A') => ("staged", BadgeTone::Success),
-        c if c.starts_with('D') => ("deleted", BadgeTone::Danger),
-        c if c.starts_with('R') || c.starts_with('C') => ("renamed", BadgeTone::Accent),
-        c if c.starts_with('M') && c.ends_with(' ') => ("staged", BadgeTone::Success),
-        c if c.starts_with('M') => ("staged+mod", BadgeTone::Accent),
-        c if c.ends_with('D') => ("deleted", BadgeTone::Danger),
-        _ => ("modified", BadgeTone::Accent),
+fn parse_porcelain_code(code: &str) -> (&'static str, BadgeTone, bool, bool, bool, bool) {
+    let bytes = code.as_bytes();
+    let (x, y) = (bytes[0], bytes[1]);
+    if code == "??" {
+        return ("untracked", BadgeTone::Warning, false, false, true, false);
     }
+    if code == "!!" {
+        return ("ignored", BadgeTone::Neutral, false, false, false, false);
+    }
+    if x == b'U' || y == b'U' || code == "AA" || code == "DD" {
+        return ("conflict", BadgeTone::Danger, false, false, false, true);
+    }
+    let staged = x != b' ';
+    let unstaged = y != b' ';
+    let (state, tone) = match (x, y) {
+        (b'A', b' ') => ("staged", BadgeTone::Success),
+        (b'A', _) => ("staged+mod", BadgeTone::Accent),
+        (b'D', b' ') => ("staged", BadgeTone::Danger),
+        (b'D', _) => ("staged+mod", BadgeTone::Danger),
+        (b'R' | b'C', b' ') => ("renamed", BadgeTone::Accent),
+        (b'R' | b'C', _) => ("staged+mod", BadgeTone::Accent),
+        (b'M' | b'T', b' ') => ("staged", BadgeTone::Success),
+        (b'M' | b'T', _) => ("staged+mod", BadgeTone::Accent),
+        (b' ', b'D') => ("deleted", BadgeTone::Danger),
+        _ => ("modified", BadgeTone::Accent),
+    };
+    (state, tone, staged, unstaged, false, false)
 }
 
 pub fn parse(
@@ -48,6 +66,7 @@ pub fn parse(
     }
 
     let mut branch: Option<String> = None;
+    let mut short_branch = false;
     let mut entries: Vec<StatusEntry> = Vec::new();
     let mut section_state: Option<(&'static str, BadgeTone)> = None;
     let mut clean = false;
@@ -58,19 +77,20 @@ pub fn parse(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("## ") {
+        if let Some(rest) = t.strip_prefix("## ") {
+            branch = Some(clean_title(rest));
+            short_branch = true;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("On branch ") {
             branch = Some(clean_title(rest));
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("On branch ") {
-            branch = Some(clean_title(rest));
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("HEAD detached at ") {
+        if let Some(rest) = t.strip_prefix("HEAD detached at ") {
             branch = Some(clean_title(&format!("detached@{rest}")));
             continue;
         }
-        if trimmed.contains("nothing to commit, working tree clean") {
+        if t == "nothing to commit, working tree clean" {
             clean = true;
             continue;
         }
@@ -102,12 +122,17 @@ pub fn parse(
             if valid_xy(b0) && valid_xy(b1) && (b0 != b' ' || b1 != b' ') {
                 let code = &t[..2];
                 let path = t[3..].trim();
-                let (state, tone) = parse_porcelain_code(code);
+                let (state, tone, staged, unstaged, untracked, conflict) =
+                    parse_porcelain_code(code);
                 entries.push(StatusEntry {
                     state,
                     code: code.trim().to_owned(),
                     path: clean_short(path),
                     tone,
+                    staged,
+                    unstaged,
+                    untracked,
+                    conflict,
                 });
                 continue;
             }
@@ -117,6 +142,13 @@ pub fn parse(
         if let Some((default_state, default_tone)) = section_state
             && (t.starts_with('\t') || t.starts_with("  "))
         {
+            let (staged, unstaged, untracked, conflict) = match default_state {
+                "staged" => (true, false, false, false),
+                "unstaged" => (false, true, false, false),
+                "untracked" => (false, false, true, false),
+                "conflict" => (false, false, false, true),
+                _ => (false, false, false, false),
+            };
             if let Some((kind, path)) = trimmed.split_once(':') {
                 let kind_trim = kind.trim();
                 let path_trim = path.trim();
@@ -131,6 +163,10 @@ pub fn parse(
                     code: clean_title(kind_trim),
                     path: clean_short(path_trim),
                     tone,
+                    staged,
+                    unstaged,
+                    untracked,
+                    conflict,
                 });
             } else {
                 entries.push(StatusEntry {
@@ -138,12 +174,16 @@ pub fn parse(
                     code: "?".into(),
                     path: clean_short(trimmed),
                     tone: default_tone,
+                    staged,
+                    unstaged,
+                    untracked,
+                    conflict,
                 });
             }
         }
     }
 
-    if entries.is_empty() && !clean && branch.is_none() {
+    if entries.is_empty() && !clean && !short_branch {
         return None;
     }
 
@@ -152,16 +192,17 @@ pub fn parse(
     let mut untracked = 0usize;
     let mut conflicts = 0usize;
     for e in &entries {
-        match e.state {
-            "staged" | "renamed" => staged += 1,
-            "staged+mod" => {
-                staged += 1;
-                unstaged += 1;
-            }
-            "untracked" => untracked += 1,
-            "conflict" => conflicts += 1,
-            "ignored" => {}
-            _ => unstaged += 1,
+        if e.staged {
+            staged += 1;
+        }
+        if e.unstaged {
+            unstaged += 1;
+        }
+        if e.untracked {
+            untracked += 1;
+        }
+        if e.conflict {
+            conflicts += 1;
         }
     }
 

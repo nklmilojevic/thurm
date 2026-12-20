@@ -85,13 +85,15 @@ pub fn finalize_nodes(
     let mut used = 0usize;
     let mut dropped = 0usize;
 
-    for node in nodes {
+    let mut iter = nodes.into_iter();
+    while let Some(node) = iter.next() {
         let cost = count_node(&node);
         if used + cost <= budget {
             used += cost;
             kept.push(node);
         } else {
-            dropped += 1;
+            dropped = 1 + iter.count();
+            break;
         }
     }
 

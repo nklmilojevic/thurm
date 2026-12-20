@@ -6,22 +6,24 @@ use thurm_proto::ext::{
 };
 
 use crate::bounds::{clean_short, clean_title};
-use crate::builtin::{col_id_from_label, slice_wide_row, split_wide_columns};
+use crate::builtin::{col_id_from_label, slice_wide_row_bounded, split_wide_columns};
 use crate::command::NormalizedCommand;
 use crate::lines::LensLine;
 
 fn k8s_status_tone(status: &str, ready: Option<&str>) -> BadgeTone {
     let lower = status.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "running" | "succeeded" | "completed" | "active" | "bound" | "available"
-    ) {
+    if lower == "running" {
         if let Some(r) = ready
             && let Some((have, want)) = r.split_once('/')
             && have != want
         {
             return BadgeTone::Warning;
         }
+        BadgeTone::Success
+    } else if matches!(
+        lower.as_str(),
+        "succeeded" | "completed" | "active" | "bound" | "available"
+    ) {
         BadgeTone::Success
     } else if lower.contains("pending")
         || lower.contains("creating")
@@ -41,25 +43,15 @@ fn k8s_status_tone(status: &str, ready: Option<&str>) -> BadgeTone {
     }
 }
 
-pub fn parse(
-    _cmd: &NormalizedCommand,
-    lines: &[LensLine],
-    _exit_code: Option<i32>,
-) -> Option<Vec<WidgetNode>> {
-    let non_empty: Vec<&str> = lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    if non_empty.len() < 2 {
+fn parse_table_group(group: &[&str], group_idx: usize) -> Option<(WidgetNode, Option<WidgetNode>)> {
+    if group.len() < 2 {
         return None;
     }
-
-    let parsed_cols = split_wide_columns(non_empty[0]);
+    let parsed_cols = split_wide_columns(group[0]);
     if parsed_cols.len() < 2 {
         return None;
     }
-
+    let end_limit = parsed_cols.get(WIDGET_MAX_TABLE_COLUMNS).map(|(_, s)| *s);
     let kept_cols: Vec<(String, usize)> = parsed_cols
         .into_iter()
         .take(WIDGET_MAX_TABLE_COLUMNS)
@@ -97,13 +89,13 @@ pub fn parse(
         })
         .collect();
 
-    let total = non_empty.len() - 1;
-    let rows: Vec<TableRow> = non_empty[1..]
+    let total = group.len() - 1;
+    let rows: Vec<TableRow> = group[1..]
         .iter()
         .take(WIDGET_MAX_TABLE_ROWS)
         .enumerate()
         .map(|(i, line)| {
-            let cells: Vec<String> = slice_wide_row(line, &starts)
+            let cells: Vec<String> = slice_wide_row_bounded(line, &starts, end_limit)
                 .into_iter()
                 .map(|c| clean_short(&c))
                 .collect();
@@ -114,32 +106,71 @@ pub fn parse(
                 None => BadgeTone::Neutral,
             };
             TableRow {
-                id: Some(format!("k{i}")),
+                id: Some(format!("k{group_idx}_{i}")),
                 cells,
                 tone,
             }
         })
         .collect();
 
-    let mut nodes = vec![WidgetNode::Table {
+    let table = WidgetNode::Table {
         id: None,
         columns,
         rows,
         empty_text: Some("No resources".into()),
         selectable: false,
         selected_row: None,
-    }];
+    };
+    let overflow = (total > WIDGET_MAX_TABLE_ROWS).then(|| WidgetNode::Text {
+        text: clean_short(&format!(
+            "Showing {WIDGET_MAX_TABLE_ROWS} of {total} resources"
+        )),
+        tone: BadgeTone::Neutral,
+        style: TextStyle::Caption,
+        multiline: false,
+    });
+    Some((table, overflow))
+}
 
-    if total > WIDGET_MAX_TABLE_ROWS {
-        nodes.push(WidgetNode::Text {
-            text: clean_short(&format!(
-                "Showing {WIDGET_MAX_TABLE_ROWS} of {total} resources"
-            )),
-            tone: BadgeTone::Neutral,
-            style: TextStyle::Caption,
-            multiline: false,
-        });
+pub fn parse(
+    _cmd: &NormalizedCommand,
+    lines: &[LensLine],
+    _exit_code: Option<i32>,
+) -> Option<Vec<WidgetNode>> {
+    // Split on blank-line resource-group separators (e.g. `kubectl get pods,services`).
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.text.trim().is_empty() {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.text.as_str());
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    if groups.is_empty() {
+        return None;
     }
 
-    Some(nodes)
+    let mut nodes = Vec::new();
+    for (idx, group) in groups.iter().enumerate() {
+        let Some((table, overflow)) = parse_table_group(group, idx) else {
+            // Unrecognized group (mixed output with non-table sections) stays raw.
+            return None;
+        };
+        nodes.push(table);
+        if let Some(note) = overflow {
+            nodes.push(note);
+        }
+    }
+
+    if nodes.is_empty() {
+        None
+    } else {
+        Some(nodes)
+    }
 }

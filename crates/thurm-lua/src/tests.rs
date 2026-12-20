@@ -4445,11 +4445,27 @@ fn lens_define_parse_render_and_undefine() {
             priority = 10,
             parse = function(run, lines)
                 if #lines == 0 then return nil end
+                if lines[1].text == "empty_table" then
+                    return {
+                        {
+                            kind = "table",
+                            columns = { { id = "c", label = "Col" } },
+                            rows = {},
+                            empty_text = "No rows",
+                        }
+                    }
+                end
                 return {
                     { kind = "badge", text = lines[1].text, tone = "accent" }
                 }
             end,
         })
+        thurm.on("test_undefine", function()
+            thurm.lens.undefine("demo.echo")
+        end)
+        thurm.on("test_marker", function()
+            thurm.log("marker_done")
+        end)
     "#;
     let done = rt.load(spec(94, src, false));
     assert!(done.recv().unwrap().is_ok());
@@ -4467,7 +4483,7 @@ fn lens_define_parse_render_and_undefine() {
             "pane": 7,
             "block_id": 42,
             "lens_id": "demo.echo",
-            "command": "echo hello",
+            "command": "echo",
             "exit_code": 0,
             "lines": [{ "text": "hello", "links": [] }],
         }),
@@ -4478,6 +4494,51 @@ fn lens_define_parse_render_and_undefine() {
     assert_eq!(rendered["lens_id"], "demo.echo");
     assert_eq!(rendered["nodes"][0]["kind"], "badge");
     assert_eq!(rendered["nodes"][0]["text"], "hello");
+
+    // #49: Empty rows table serializes as JSON array `[]`, not object `{}`.
+    rt.notice(
+        94,
+        notice::LENS_INVOKE_PARSE,
+        json!({
+            "pane": 7,
+            "block_id": 43,
+            "lens_id": "demo.echo",
+            "command": "echo",
+            "exit_code": 0,
+            "lines": [{ "text": "empty_table", "links": [] }],
+        }),
+    );
+    let rendered_empty = next_for(&rx, "lenses.render");
+    assert_eq!(rendered_empty["nodes"][0]["rows"], json!([]));
+
+    // #67: Exercise undefine before unloading and confirm subsequent parse sends no render.
+    rt.notice(94, notice::EVENT, json!({ "event": "test_undefine" }));
+    let undef = next_for(&rx, "lenses.undefine");
+    assert_eq!(undef["id"], "demo.echo");
+
+    rt.notice(
+        94,
+        notice::LENS_INVOKE_PARSE,
+        json!({
+            "pane": 7,
+            "block_id": 44,
+            "lens_id": "demo.echo",
+            "command": "echo",
+            "exit_code": 0,
+            "lines": [{ "text": "after_undefine", "links": [] }],
+        }),
+    );
+    rt.notice(94, notice::EVENT, json!({ "event": "test_marker" }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let (method, params) = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("expected marker log");
+        assert_ne!(method, "lenses.render", "undefined lens must not render");
+        if method == "log" && params.to_string().contains("marker_done") {
+            break;
+        }
+    }
 
     rt.unload(94);
 }

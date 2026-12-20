@@ -160,6 +160,8 @@ impl LensRegistry {
         client_id: u64,
         source: String,
         def: LensDef,
+        global_enabled: bool,
+        disabled: &[String],
         now: Instant,
     ) -> Result<LensInfo, String> {
         self.take_rate_token(client_id, now)?;
@@ -177,6 +179,7 @@ impl LensRegistry {
                 ));
             }
         }
+        let enabled = global_enabled && !disabled.iter().any(|d| d == &def.id);
         let info = LensInfo {
             id: def.id.clone(),
             source: source.clone(),
@@ -184,7 +187,7 @@ impl LensRegistry {
             icon: def.icon.clone(),
             patterns: def.patterns.clone(),
             builtin: false,
-            enabled: true,
+            enabled,
         };
         self.defs.insert(
             key,
@@ -350,16 +353,80 @@ impl LensRegistry {
         }
     }
 
+    pub(super) fn prune_disabled_pending(&mut self, global_enabled: bool, disabled: &[String]) {
+        if !global_enabled {
+            self.pending.clear();
+            self.pending_lru.clear();
+            return;
+        }
+        self.pending
+            .retain(|_, p| !disabled.iter().any(|d| d == &p.lens_id));
+        self.pending_lru.retain(|k| self.pending.contains_key(k));
+    }
+
     pub(super) fn clear_pane(&mut self, pane: PaneId) -> Option<LensClearedNotice> {
+        let had_pending = self.pending.iter().any(|(&(p, _), _)| p == pane);
         self.pending.retain(|&(p, _), _| p != pane);
         self.pending_lru.retain(|&(p, _)| p != pane);
         self.pane_lru.retain(|&p| p != pane);
-        self.panes.remove(&pane)?;
+        let had_views = self.panes.remove(&pane).is_some();
+        if !had_views && !had_pending {
+            return None;
+        }
         Some(LensClearedNotice {
             pane,
             block_id: None,
             seq: self.next_seq(),
         })
+    }
+
+    /// Removes cached views and pending dispatches for blocks not in `surviving_ids`, returning
+    /// `LENS_CLEARED` notices for each removed view (or a pane-wide clear if none survive).
+    pub(super) fn retain_pane(
+        &mut self,
+        pane: PaneId,
+        surviving_ids: &[u64],
+    ) -> Vec<LensClearedNotice> {
+        if surviving_ids.is_empty() {
+            return self.clear_pane(pane).into_iter().collect();
+        }
+        let keep: std::collections::HashSet<u64> = surviving_ids.iter().copied().collect();
+        self.pending
+            .retain(|&(p, bid), _| p != pane || keep.contains(&bid));
+        self.pending_lru.retain(|k| self.pending.contains_key(k));
+        let Some(cache) = self.panes.get_mut(&pane) else {
+            return Vec::new();
+        };
+        let removed: Vec<u64> = cache
+            .views
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        for id in &removed {
+            cache.remove_block(*id);
+        }
+        let emptied = cache.views.is_empty();
+        if emptied {
+            self.panes.remove(&pane);
+            self.pane_lru.retain(|&p| p != pane);
+            return vec![LensClearedNotice {
+                pane,
+                block_id: None,
+                seq: self.next_seq(),
+            }];
+        }
+        removed
+            .into_iter()
+            .map(|id| LensClearedNotice {
+                pane,
+                block_id: Some(id),
+                seq: self.next_seq(),
+            })
+            .collect()
     }
 
     #[allow(dead_code)]

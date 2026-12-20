@@ -15,6 +15,42 @@ struct Diagnostic {
     location: Option<String>,
 }
 
+fn is_generated_warning_footer(trimmed: &str) -> bool {
+    // Matches Cargo's aggregate footer:
+    //   `foo` (lib) generated 2 warnings
+    //   `foo` (lib test) generated 1 warning (run `cargo fix ...` to apply 1 suggestion)
+    let Some(rest) = trimmed.strip_prefix('`') else {
+        return false;
+    };
+    let Some((_, after_crate)) = rest.split_once('`') else {
+        return false;
+    };
+    let after_target = after_crate.trim_start();
+    let after_paren = if let Some(p) = after_target.strip_prefix('(') {
+        let Some((_, tail)) = p.split_once(')') else {
+            return false;
+        };
+        tail.trim_start()
+    } else {
+        after_target
+    };
+    let Some(after_gen) = after_paren.strip_prefix("generated ") else {
+        return false;
+    };
+    let mut parts = after_gen.split_whitespace();
+    let Some(count) = parts.next() else {
+        return false;
+    };
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(parts.next(), Some("warning" | "warnings"))
+        && match parts.next() {
+            None => true,
+            Some(next) => next.starts_with('('),
+        }
+}
+
 pub fn parse(
     _cmd: &NormalizedCommand,
     lines: &[LensLine],
@@ -67,9 +103,7 @@ pub fn parse(
         }
         if let Some(msg) = t.strip_prefix("warning:") {
             let trimmed = msg.trim();
-            if trimmed.contains("generated ") && trimmed.ends_with("warning")
-                || trimmed.ends_with("warnings") && trimmed.contains("generated ")
-            {
+            if is_generated_warning_footer(trimmed) {
                 saw_cargo = true;
                 continue;
             }

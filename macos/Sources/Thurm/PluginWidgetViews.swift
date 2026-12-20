@@ -542,7 +542,7 @@ struct CommandLensPopoverView: View {
                             node: entry.element,
                             depth: 1,
                             chrome: chrome,
-                            interaction: PluginWidgetInteraction(onOpenURL: onOpenURL)
+                            interaction: PluginWidgetInteraction(readOnly: true, onOpenURL: onOpenURL)
                         )
                     }
                 }
@@ -584,6 +584,7 @@ enum CommandLensPresentation {
 
 /// Interactive callbacks for extended widget nodes (used by full-pane plugin blocks).
 struct PluginWidgetInteraction {
+    var readOnly: Bool = false
     var onButton: (String) -> Void = { _ in }
     var onInputSubmit: ((_ controlId: String, _ value: String) -> Void)? = nil
     var onTabSelect: ((_ controlId: String, _ tabId: String) -> Void)? = nil
@@ -1114,7 +1115,9 @@ private struct WidgetLeafNodeView: View {
             }
         }()
 
+        let isDisabled = disabled || interaction.readOnly
         Button {
+            guard !isDisabled else { return }
             interaction.onButton(id)
         } label: {
             HStack(spacing: 5) {
@@ -1137,10 +1140,10 @@ private struct WidgetLeafNodeView: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(border, lineWidth: 0.75)
             }
-            .opacity(disabled ? 0.45 : 1.0)
+            .opacity(isDisabled ? 0.45 : 1.0)
         }
         .buttonStyle(.plain)
-        .disabled(disabled || id.isEmpty)
+        .disabled(isDisabled || id.isEmpty)
     }
 }
 

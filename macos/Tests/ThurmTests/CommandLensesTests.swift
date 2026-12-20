@@ -26,6 +26,7 @@ final class CommandLensesTests: XCTestCase {
         XCTAssertEqual(view.exitCode, 0)
         XCTAssertEqual(view.updatedSeq, 9)
         XCTAssertEqual(view.nodes.count, 2)
+        XCTAssertEqual(view.nodes[0], .badge(text: "clean", tone: .success, icon: nil))
         XCTAssertEqual(view.nodes[1], .unknown)
     }
 
@@ -74,7 +75,7 @@ final class CommandLensesTests: XCTestCase {
         XCTAssertTrue(ext.lensViews(for: PaneKey(host, 9)).isEmpty)
     }
 
-    func testStickyCommandHeaderShowsNativeRawToggleWhenLensAvailable() {
+    func testStickyCommandHeaderShowsNativeRawToggleWhenLensAvailable() throws {
         let header = StickyCommandHeaderView(frame: NSRect(x: 0, y: 0, width: 600, height: StickyCommandHeaderView.height))
         let block = CommandBlockInfo(
             id: 12,
@@ -105,20 +106,114 @@ final class CommandLensesTests: XCTestCase {
         )
         let chrome = ChromePalette(theme: theme)
 
+        let findToggleButton: (NSView) -> NSButton? = { root in
+            var stack = [root]
+            while let v = stack.popLast() {
+                if let btn = v as? NSButton, btn.accessibilityIdentifier() == "command-lens-toggle" {
+                    return btn
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return nil
+        }
+        let toggle = try XCTUnwrap(findToggleButton(header))
+
         header.update(block: block, chrome: chrome, lens: nil, showingLens: false)
         XCTAssertNil(header.currentLens)
         XCTAssertFalse(header.showingLens)
+        XCTAssertTrue(toggle.isHidden)
 
         header.update(block: block, chrome: chrome, lens: lens, showingLens: false)
         XCTAssertEqual(header.currentLens?.lensId, "git.status")
         XCTAssertFalse(header.showingLens)
+        XCTAssertFalse(toggle.isHidden)
+        XCTAssertEqual(toggle.title, "Native")
 
         header.update(block: block, chrome: chrome, lens: lens, showingLens: true)
         XCTAssertTrue(header.showingLens)
+        XCTAssertFalse(toggle.isHidden)
+        XCTAssertEqual(toggle.title, "Raw")
 
         header.update(block: block, chrome: chrome, lens: nil, showingLens: false)
         XCTAssertNil(header.currentLens)
         XCTAssertFalse(header.showingLens)
+        XCTAssertTrue(toggle.isHidden)
+    }
+
+    func testFetchLensesIgnoresDisconnectedReplyReconcilesRemovalsAndRespectsClearWatermark() {
+        let ext = Extensions()
+        let host: HostId = "remote-a"
+        let pane = PaneKey(host, 7)
+
+        // Seed existing view.
+        ext.storeLensView(
+            CommandLensView(pane: pane.id, blockId: 10, lensId: "git.status", title: "Old", updatedSeq: 5),
+            host: host
+        )
+        XCTAssertNotNil(ext.lensView(for: pane, blockId: 10))
+
+        // #55: Empty successful fetch reconciles/removes stale cached entry.
+        var heldCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            XCTAssertEqual(method, "lenses.get")
+            heldCompletion = completion
+        }
+        ext.fetchLenses(for: pane)
+        heldCompletion?([], nil)
+        XCTAssertNil(ext.lensView(for: pane, blockId: 10))
+
+        // #54: Held RPC completion across disconnected(host:) must be ignored.
+        ext.fetchLenses(for: pane)
+        let staleConnCompletion = heldCompletion
+        ext.disconnected(host: host)
+        staleConnCompletion?([[
+            "pane": 7,
+            "block_id": 11,
+            "lens_id": "git.status",
+            "title": "Stale",
+            "updated_seq": 99,
+            "nodes": [],
+        ]], nil)
+        XCTAssertNil(ext.lensView(for: pane, blockId: 11))
+
+        // #56: lens_cleared watermark rejects older delayed fetch snapshot even when cache was empty.
+        ext.fetchLenses(for: pane)
+        let delayedBeforeClear = heldCompletion
+        ext.clearLenses(for: pane, blockId: nil, seq: 20)
+        delayedBeforeClear?([[
+            "pane": 7,
+            "block_id": 12,
+            "lens_id": "git.status",
+            "title": "Pre-clear",
+            "updated_seq": 15,
+            "nodes": [],
+        ]], nil)
+        XCTAssertNil(ext.lensView(for: pane, blockId: 12))
+    }
+
+    func testShortBlockExposesNativeViewContextMenuAction() throws {
+        let pane = PaneKey("local", 42)
+        let view = TerminalView(pane: pane)
+        let shortBlock = CommandBlockInfo(
+            id: 1,
+            daemonId: 99,
+            phase: .finished,
+            command: "git status",
+            exitCode: 0,
+            totalOutputLines: 1,
+            promptAbsRow: 0,
+            commandAbsRow: 0,
+            outputAbsRow: 1,
+            endAbsRow: 1,
+            viewportPromptRow: 0,
+            viewportEndRow: 1
+        )
+        let lens = CommandLensView(pane: pane.id, blockId: 99, lensId: "git.status", title: "Git Status", updatedSeq: 1)
+        Extensions.shared.storeLensView(lens, host: pane.host)
+        defer { Extensions.shared.clearLenses(for: pane) }
+
+        let menu = view.commandBlockActionMenu(for: shortBlock)
+        XCTAssertTrue(menu.items.contains { $0.title == "Show Native View" })
     }
 
     func testLensViewDecodeSanitizesTitleAndLensId() throws {

@@ -3413,6 +3413,9 @@ pub struct Pane {
     pub(super) last_agent_stream_wake_ms: AtomicU64,
     /// Shared per-pane coordinator for OS transcript watch revisions and permanent retirement.
     pub(super) watch_lifecycle: Arc<crate::transcript_watch::WatchLifecycle>,
+    /// Monotonic epoch bumped whenever command blocks on this pane are cleared/reset so in-flight
+    /// off-lock command lens parses cannot resurrect deleted blocks.
+    pub(super) lens_epoch: AtomicU64,
     pub(super) pty_writer: File,
     pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,

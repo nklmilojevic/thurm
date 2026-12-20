@@ -13,7 +13,7 @@ fn is_mode_string(tok: &str) -> bool {
         return false;
     }
     let bytes = tok.as_bytes();
-    matches!(bytes[0], b'-' | b'd' | b'l' | b'c' | b'b' | b'p' | b's')
+    matches!(bytes[0], b'-' | b'.' | b'd' | b'l' | b'c' | b'b' | b'p' | b's')
         && bytes[1..10]
             .iter()
             .all(|b| matches!(b, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
@@ -28,54 +28,81 @@ fn entry_tone(mode: &str) -> BadgeTone {
     }
 }
 
+fn split_token_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut in_tok = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if in_tok {
+                spans.push((start, idx));
+                in_tok = false;
+            }
+        } else if !in_tok {
+            start = idx;
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        spans.push((start, s.len()));
+    }
+    spans
+}
+
 pub fn parse(
-    _cmd: &NormalizedCommand,
+    cmd: &NormalizedCommand,
     lines: &[LensLine],
     _exit_code: Option<i32>,
 ) -> Option<Vec<WidgetNode>> {
+    let is_eza = cmd.program == "eza";
     let mut entries = Vec::new();
     for line in lines {
         let t = line.text.trim();
         if t.is_empty() || t.starts_with("total ") {
             continue;
         }
-        let tokens: Vec<&str> = t.split_whitespace().collect();
-        // Standard `ls -l`: mode links owner group size month day time/year name...
-        if tokens.len() >= 9 && is_mode_string(tokens[0]) {
-            let mode = tokens[0];
-            let owner = tokens[2];
-            let size = tokens[4];
-            let modified = format!("{} {} {}", tokens[5], tokens[6], tokens[7]);
-            let name = tokens[8..].join(" ");
-            entries.push((
-                clean_title(mode),
-                clean_title(owner),
-                clean_title(size),
-                clean_short(&modified),
-                clean_short(&name),
-                entry_tone(mode),
-            ));
+        let spans = split_token_spans(t);
+        if spans.is_empty() {
             continue;
         }
-        // `eza -l`: mode size owner day month time name... (7+ columns)
-        if tokens.len() >= 6 && is_mode_string(tokens[0]) {
-            let mode = tokens[0];
-            let size = tokens[1];
-            let owner = tokens[2];
-            let modified = format!("{} {} {}", tokens[3], tokens[4], tokens[5]);
-            let name = if tokens.len() > 6 {
-                tokens[6..].join(" ")
-            } else {
-                continue;
-            };
-            entries.push((
-                clean_title(mode),
-                clean_title(owner),
-                clean_title(size),
-                clean_short(&modified),
-                clean_short(&name),
-                entry_tone(mode),
-            ));
+        let tok = |idx: usize| -> &str {
+            let (s, e) = spans[idx];
+            &t[s..e]
+        };
+        if is_eza {
+            // `eza -l`: mode size owner day month time name... (7+ columns)
+            if spans.len() >= 7 && is_mode_string(tok(0)) {
+                let mode = tok(0);
+                let size = tok(1);
+                let owner = tok(2);
+                let modified = format!("{} {} {}", tok(3), tok(4), tok(5));
+                let name = &t[spans[6].0..];
+                entries.push((
+                    clean_title(mode),
+                    clean_title(owner),
+                    clean_title(size),
+                    clean_short(&modified),
+                    clean_short(name),
+                    entry_tone(mode),
+                ));
+            }
+        } else {
+            // Standard `ls -l`: mode links owner group size month day time/year name...
+            if spans.len() >= 9 && is_mode_string(tok(0)) {
+                let mode = tok(0);
+                let owner = tok(2);
+                let size = tok(4);
+                let modified = format!("{} {} {}", tok(5), tok(6), tok(7));
+                let name = &t[spans[8].0..];
+                entries.push((
+                    clean_title(mode),
+                    clean_title(owner),
+                    clean_title(size),
+                    clean_short(&modified),
+                    clean_short(name),
+                    entry_tone(mode),
+                ));
+            }
         }
     }
 

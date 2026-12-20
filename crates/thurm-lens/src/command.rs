@@ -211,8 +211,22 @@ fn parse_word(chars: &[char], mut i: usize) -> Option<(String, usize)> {
                     if i + 1 >= len {
                         return None;
                     }
-                    word.push(chars[i + 1]);
-                    i += 2;
+                    let next = chars[i + 1];
+                    match next {
+                        '\n' => {
+                            // POSIX line continuation inside double quotes.
+                            i += 2;
+                        }
+                        '$' | '`' | '"' | '\\' => {
+                            word.push(next);
+                            i += 2;
+                        }
+                        _ => {
+                            word.push('\\');
+                            word.push(next);
+                            i += 2;
+                        }
+                    }
                 }
                 '`' => return None,
                 '$' if i + 1 < len && chars[i + 1] == '(' => return None,
@@ -290,7 +304,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
         match wrapper {
             "sudo" => match w {
                 "-h" | "--help" | "-V" | "--version" | "-l" | "--list" | "-v" | "--validate"
-                | "-k" | "-K" => return None,
+                | "-K" | "--remove-timestamp" | "-e" | "--edit" => return None,
                 "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from" | "-D" | "--chdir"
                 | "-p" | "--prompt" | "-r" | "--role" | "-t" | "--type" | "-U"
                 | "--other-user" => {
@@ -304,7 +318,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
             },
             "env" => match w {
                 "-u" | "--unset" | "-C" | "--chdir" => idx += 2,
-                "-S" | "--split-string" | "-v" | "--version" | "--help" => return None,
+                "-S" | "--split-string" | "--version" | "--help" => return None,
                 s if s.starts_with("-S") || s.starts_with("--split-string=") => return None,
                 _ => idx += 1,
             },
@@ -344,11 +358,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
 /// Returns `None` for empty lines, non-simple commands (pipelines, lists, stdout redirects,
 /// subshells, heredocs, command substitutions), or wrapper invocations with no target command.
 pub fn normalize_command(raw: &str) -> Option<NormalizedCommand> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let words = split_simple_command(trimmed)?;
+    let words = split_simple_command(raw)?;
     let mut idx = 0usize;
 
     // Repeatedly strip leading env assignments and known wrappers.
@@ -405,7 +415,7 @@ pub fn match_glob(pattern: &str, text: &str) -> bool {
     let mut match_idx = 0usize;
 
     while t < txt.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+        if p < pat.len() && (pat[p] == '?' || (pat[p] != '*' && pat[p] == txt[t])) {
             p += 1;
             t += 1;
         } else if p < pat.len() && pat[p] == '*' {

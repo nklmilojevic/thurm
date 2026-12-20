@@ -24,6 +24,8 @@ pub enum BlockPhase {
 
 pub struct CommandBlock {
     pub id: u64,
+    /// Authoritative daemon-assigned block ID when synchronized via attach replay.
+    pub daemon_id: Option<u64>,
     pub phase: BlockPhase,
     pub command_line: Option<String>,
     pub exit_code: Option<i32>,
@@ -32,7 +34,8 @@ pub struct CommandBlock {
     pub duration_ms: Option<u64>,
     pub folded: bool,
     pub has_output: bool,
-    /// True if alternate screen mode activated while this block was running (suppresses lens extraction).
+    /// True if alternate screen or interactive mode activated while this block was running
+    /// (suppresses lens extraction).
     pub(crate) used_alt_screen: bool,
     pub(crate) output_below_prompt: bool,
     pub(crate) inline_output_col: Option<usize>,
@@ -55,6 +58,7 @@ pub struct CommandBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandBlockView {
     pub id: u64,
+    pub daemon_id: Option<u64>,
     pub phase: BlockPhase,
     pub command: String,
     pub exit_code: Option<i32>,
@@ -68,6 +72,30 @@ pub struct CommandBlockView {
     pub end_abs_row: usize,
     pub viewport_prompt_row: Option<i32>,
     pub viewport_end_row: Option<i32>,
+}
+
+/// A visible OSC 8 hyperlink span extracted from a command block line (excluding concealed cells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockLensLink {
+    pub url: String,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// One logical line of command block output extracted for command lens parsing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockLensLine {
+    pub text: String,
+    pub links: Vec<BlockLensLink>,
+}
+
+/// Concealed-blanked snapshot captured at the exact `CommandFinished` boundary for one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandLensSnapshot {
+    pub block_id: u64,
+    pub command_line: Option<String>,
+    pub exit_code: Option<i32>,
+    pub lines: Vec<BlockLensLine>,
 }
 
 /// Bounded, sanitized failure context extracted from a command block.

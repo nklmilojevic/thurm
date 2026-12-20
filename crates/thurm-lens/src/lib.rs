@@ -14,8 +14,9 @@ pub use bounds::{clean_short, clean_text, clean_title, count_nodes, finalize_nod
 pub use builtin::{BUILTIN_LENSES, BuiltinLens, match_builtin, run_builtin};
 pub use command::{NormalizedCommand, match_glob, normalize_command, split_simple_command};
 pub use lines::{
-    CaptureAbort, LENS_MAX_CAPTURE_BYTES, LensLine, LensLink, normalize_lines,
-    normalize_lines_with_cols, normalize_plain_lines, validate_osc8_url,
+    CaptureAbort, LENS_MAX_CAPTURE_BYTES, LENS_MAX_NORMALIZED_LINES, LensLine, LensLink,
+    normalize_grid_rows, normalize_lines, normalize_lines_with_cols, normalize_plain_lines,
+    validate_osc8_url,
 };
 
 use thurm_proto::ext::WidgetNode;
@@ -241,11 +242,116 @@ mod tests {
     }
 
     #[test]
-    fn line_normalizer_joins_soft_wraps_when_cols_given() {
+    fn line_normalizer_preserves_explicit_newline_at_margin_and_joins_explicit_wrap() {
         let raw = b"12345678901234567890\ncontinuation\n";
         let lines = normalize_lines_with_cols(raw, Some(20)).unwrap();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "12345678901234567890continuation");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "12345678901234567890");
+        assert_eq!(lines[1].text, "continuation");
+
+        let wrapped = normalize_grid_rows(&[
+            (b"12345678901234567890".as_slice(), true),
+            (b"continuation".as_slice(), false),
+        ])
+        .unwrap();
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].text, "12345678901234567890continuation");
+    }
+
+    #[test]
+    fn batch1_bounds_command_and_lines_regressions() {
+        // #65: contiguous leading prefix in finalize_nodes
+        let small = |t: &str| WidgetNode::Text {
+            text: t.into(),
+            tone: BadgeTone::Neutral,
+            style: TextStyle::Caption,
+            multiline: false,
+        };
+        let big = WidgetNode::Row {
+            children: (0..4).map(|i| small(&format!("c{i}"))).collect(),
+        };
+        let out = finalize_nodes(vec![small("lead"), big, small("tail")], 4, None);
+        assert_eq!(out.len(), 2); // "lead" + truncation note; "tail" must not survive
+        assert!(matches!(&out[0], WidgetNode::Text { text, .. } if text == "lead"));
+        assert!(matches!(&out[1], WidgetNode::Text { text, .. } if text.contains("truncated")));
+
+        // #34: double-quoted backslash preservation & line continuation
+        assert_eq!(
+            normalize_command(r#"rg "\d+""#).unwrap().args,
+            vec![r"\d+"]
+        );
+        assert_eq!(
+            normalize_command("rg \"foo\\\nbar\"").unwrap().args,
+            vec!["foobar"]
+        );
+        // #35: sudo -k standalone vs sudo -k <cmd>
+        assert_eq!(normalize_command("sudo -k"), None);
+        assert_eq!(normalize_command("sudo -k git status").unwrap().line, "git status");
+        assert_eq!(normalize_command("sudo -K git status"), None);
+        // #36: sudo -e / --edit rejected
+        assert_eq!(normalize_command("sudo -e git status"), None);
+        assert_eq!(normalize_command("sudo --edit git status"), None);
+        // #37: env -v <cmd> allowed
+        assert_eq!(normalize_command("env -v git status").unwrap().line, "git status");
+        // #38: escaped trailing space preserved
+        assert_eq!(normalize_command(r"rg pattern\ ").unwrap().args, vec!["pattern "]);
+        // #39: glob star wildcard when text has star
+        assert!(match_glob("rg *?", "rg *ab"));
+
+        // #40: CR overwrite removes/clips OSC 8 links
+        let overwritten = normalize_lines(
+            b"\x1b]8;;https://example.com\x07hello world\x1b]8;;\x07\rHELLO",
+        )
+        .unwrap();
+        assert_eq!(overwritten[0].text, "HELLO world");
+        assert_eq!(overwritten[0].links.len(), 1);
+        assert_eq!(overwritten[0].links[0].start_col, 5);
+        assert_eq!(overwritten[0].links[0].end_col, 11);
+
+        let full_overwrite = normalize_lines(
+            b"\x1b]8;;https://example.com\x07hi\x1b]8;;\x07\rNO",
+        )
+        .unwrap();
+        assert!(full_overwrite[0].links.is_empty());
+
+        // #41: zero-padded SGR codes (08, 00, 028)
+        let padded = normalize_lines(b"a\x1b[08mSECRET\x1b[028mb\x1b[08mHIDE\x1b[00mc").unwrap();
+        assert!(!padded[0].text.contains("SECRET"));
+        assert!(!padded[0].text.contains("HIDE"));
+        assert!(padded[0].text.contains('a') && padded[0].text.contains('b') && padded[0].text.contains('c'));
+
+        // #42: raw C1 bytes vs UTF-8 continuation bytes
+        assert_eq!(normalize_lines(b"\x9b?1049h"), Err(CaptureAbort::AltScreen));
+        assert_eq!(normalize_lines(b"\xc2\x9b?1049h"), Err(CaptureAbort::AltScreen));
+        let utf8_u = normalize_lines("Û?1049h".as_bytes()).unwrap();
+        assert_eq!(utf8_u[0].text, "Û?1049h");
+        let c1_osc = normalize_lines(b"\x9d8;;https://example.com\x9clink\x9d8;;\x9c").unwrap();
+        assert_eq!(c1_osc[0].text, "link");
+        assert_eq!(c1_osc[0].links[0].url, "https://example.com");
+
+        // #43: BEL must NOT terminate DCS/APC/PM/SOS
+        let dcs = normalize_lines(b"pre\x1bPignored\x07still-ignored\x1b\\post").unwrap();
+        assert_eq!(dcs[0].text, "prepost");
+        let apc_c1 = normalize_lines(b"a\x9fhidden\x07more-hidden\x9cb").unwrap();
+        assert_eq!(apc_c1[0].text, "ab");
+
+        // #44: multiline OSC 8 carries across LF and CRLF
+        let multi = normalize_lines(b"\x1b]8;;https://example.com\x07one\ntwo\r\nthree\x1b]8;;\x07").unwrap();
+        assert_eq!(multi.len(), 3);
+        assert_eq!((multi[0].links[0].start_col, multi[0].links[0].end_col), (0, 3));
+        assert_eq!((multi[1].links[0].start_col, multi[1].links[0].end_col), (0, 3));
+        assert_eq!((multi[2].links[0].start_col, multi[2].links[0].end_col), (0, 5));
+
+        // #45: dense newlines don't allocate/fail and interior blank lines are preserved
+        let newlines = vec![b'\n'; 200_000];
+        assert!(normalize_lines(&newlines).unwrap().is_empty());
+        let with_blank = normalize_lines(b"a\n\nb\n\n").unwrap();
+        assert_eq!(with_blank.len(), 3);
+        assert_eq!(with_blank[1].text, "");
+
+        // #46: raw tab boundaries preserved when tab expands to one space
+        let tabbed = normalize_lines(b"#42\tOne two\tabcde\tCLOSED").unwrap();
+        assert_eq!(tabbed[0].tab_fields, vec!["#42", "One two", "abcde", "CLOSED"]);
     }
 
     #[test]
@@ -433,5 +539,320 @@ mod tests {
         };
         assert_eq!(items[0].value, "FAIL");
         assert_eq!(items[0].tone, BadgeTone::Danger);
+    }
+
+    #[test]
+    fn batch2_builtin_lens_regressions() {
+        // #9: cargo.check build-script warning vs generated footer
+        let cc = apply_builtin_lens(
+            "cargo check",
+            b"warning: foo@0.1.0: codegen generated 2 warnings\nwarning: `foo` (lib) generated 1 warning\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &cc.nodes[0] else { panic!() };
+        assert_eq!(items[2].value, "1");
+
+        // #10: cargo.test overflow rejected
+        let overflow = format!(
+            "test result: ok. {} passed; 0 failed; 0 ignored\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            usize::MAX
+        );
+        assert_eq!(
+            apply_builtin_lens("cargo test", overflow.as_bytes(), Some(0), &[]).unwrap(),
+            None
+        );
+
+        // #11: nextest singular `1 test run:`
+        let nx1 = apply_builtin_lens(
+            "cargo nextest run",
+            b"Summary [   0.10s] 1 test run: 1 passed, 0 skipped\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &nx1.nodes[0] else { panic!() };
+        assert_eq!(items[0].value, "PASS");
+        assert_eq!(items[1].value, "1");
+
+        // #12 & #17: nextest mixed failure categories and Skipped label
+        let nx_mix = apply_builtin_lens(
+            "cargo nextest run",
+            b"Summary [   1.20s] 10 tests run: 3 passed, 2 failed (1 leaky), 1 exec failed, 1 timed out, 3 skipped\n",
+            Some(100),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &nx_mix.nodes[0] else { panic!() };
+        assert_eq!(items[2].value, "4");
+        assert!(items.iter().any(|s| s.label == "Skipped" && s.value == "3"));
+        assert!(!items.iter().any(|s| s.label == "Ignored"));
+
+        // #14: nextest progress counter stripped before dedup
+        let nx_dup = apply_builtin_lens(
+            "cargo nextest run",
+            b"FAIL [ 0.01s] (  9/100) pkg::bin test_one\nFAIL [ 0.02s] ( 28/100) pkg::bin test_one\n",
+            Some(100),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &nx_dup.nodes[0] else { panic!() };
+        assert_eq!(items[2].value, "1");
+        let WidgetNode::List { items: list, .. } = &nx_dup.nodes[1] else { panic!() };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "pkg::bin test_one");
+
+        // #15: libtest indented stdout word before second `failures:` is NOT a failed test
+        let lt_stdout = concat!(
+            "test real_fail ... FAILED\n",
+            "\nfailures:\n",
+            "\n---- real_fail stdout ----\n",
+            "    indentedword\n",
+            "\nfailures:\n",
+            "    real_fail\n",
+            "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+        );
+        let lt = apply_builtin_lens("cargo test", lt_stdout.as_bytes(), Some(101), &[])
+            .unwrap()
+            .unwrap();
+        let WidgetNode::List { items: list, .. } = &lt.nodes[1] else { panic!() };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "real_fail");
+        let WidgetNode::Code { text, .. } = &lt.nodes[2] else { panic!() };
+        assert!(text.contains("indentedword"));
+
+        // #16: cargo.test failure output truncation does not splice a later short line
+        let big_line = "X".repeat(thurm_proto::ext::WIDGET_MAX_CODE_BYTES + 100);
+        let trunc_out = format!("failures:\n    {big_line}\n    SHORT_TAIL_SENTINEL\nfailures:\n    t\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n");
+        let lt_trunc = apply_builtin_lens("cargo test", trunc_out.as_bytes(), Some(101), &[])
+            .unwrap()
+            .unwrap();
+        let WidgetNode::Code { text, .. } = &lt_trunc.nodes[2] else { panic!() };
+        assert!(!text.contains("SHORT_TAIL_SENTINEL"));
+        assert!(matches!(lt_trunc.nodes.last(), Some(WidgetNode::Text { text, .. }) if text.contains("truncated")));
+
+        // #18: docker ps paused container is Warning, not Success
+        let dps = apply_builtin_lens(
+            "docker ps",
+            b"CONTAINER ID   IMAGE   STATUS\nabc123456789   nginx   Up 5 minutes (Paused)\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &dps.nodes[0] else { panic!() };
+        assert_eq!(rows[0].tone, BadgeTone::Warning);
+
+        // #19 & #20: eza -l with 3-word name & repeated spaces preserved
+        let eza = apply_builtin_lens(
+            "eza -l",
+            b".rw-r--r-- 1.2k alice 1 Jan 12:00 my  spaced name.txt\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &eza.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells[0], "my  spaced name.txt");
+        assert_eq!(rows[0].cells[1], "1.2k");
+        assert_eq!(rows[0].cells[2], "1 Jan 12:00");
+
+        let ls_sp = apply_builtin_lens(
+            "ls -l",
+            b"-rw-r--r-- 1 alice staff 10 Jan 1 12:00 a b.txt\n-rw-r--r-- 1 alice staff 10 Jan 1 12:00 a  b.txt\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &ls_sp.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells[0], "a b.txt");
+        assert_eq!(rows[1].cells[0], "a  b.txt");
+
+        // #21: gh pr list TTY omits state -> UNKNOWN / Neutral
+        let gh_tty = apply_builtin_lens(
+            "gh pr list --state merged",
+            b"ID  TITLE          BRANCH      CREATED AT\n#7  Fix bug        fix/bug     about 2 hours ago\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &gh_tty.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells[3], "UNKNOWN");
+        assert_eq!(rows[0].tone, BadgeTone::Neutral);
+
+        // #22: gh pr view body `state:` cannot override header or create lens
+        let gh_body = apply_builtin_lens(
+            "gh pr view",
+            b"title:\tMy PR\nstate:\tMERGED\n--\nstate:\tCLOSED\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&gh_body.nodes[0], WidgetNode::Badge { text, .. } if text == "MERGED"));
+        assert_eq!(
+            apply_builtin_lens("gh pr view", b"just prose\n\nstate: CLOSED\n", Some(0), &[]).unwrap(),
+            None
+        );
+
+        // #23: gh pr status bracketed branch + explicit state
+        let gh_st = apply_builtin_lens(
+            "gh pr status",
+            b"#42 Subject [feat/x] - Merged\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &gh_st.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells, vec!["#42", "Subject", "feat/x", "Merged"]);
+        assert_eq!(rows[0].tone, BadgeTone::Accent);
+
+        // #46: gh pr list raw tabs expanding to 1 space
+        let gh_tab = apply_builtin_lens(
+            "gh pr list",
+            b"#42\tOne two\tabcde\tCLOSED\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &gh_tab.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells, vec!["#42", "One two", "abcde", "CLOSED"]);
+
+        // #24: git diff counts +++ / --- inside hunk and ignores +subject outside hunk
+        let gd = apply_builtin_lens(
+            "git show",
+            b"+subject line\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n--- old\n+++ new\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &gd.nodes[0] else { panic!() };
+        assert_eq!(items[1].value, "+1");
+        assert_eq!(items[2].value, "-1");
+
+        // #25: git log SHA-256 64-hex commit hash
+        let sha256 = "a".repeat(64);
+        let gl = apply_builtin_lens(
+            "git log",
+            format!("commit {sha256}\nAuthor: Alice <a@b>\n\n    sha256 commit\n").as_bytes(),
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &gl.nodes[0] else { panic!() };
+        assert_eq!(rows[0].cells[0], "aaaaaaaaaa");
+        assert_eq!(rows[0].cells[2], "sha256 commit");
+
+        // #26: git status XY counts staged deletion & AM
+        let gs_xy = apply_builtin_lens(
+            "git status --short",
+            b"D  old.txt\nAM new.txt\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items } = &gs_xy.nodes[0] else { panic!() };
+        assert_eq!(items[0].value, "2"); // Staged: D and A
+        assert_eq!(items[1].value, "1"); // Modified/unstaged: M
+
+        // #27: git status filename containing clean message
+        let gs_name = apply_builtin_lens(
+            "git status --short",
+            b" M nothing to commit, working tree clean.txt\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&gs_name.nodes[1], WidgetNode::Table { rows, .. } if rows.len() == 1));
+
+        // #28: git status long-format branch header with pending merge is NOT clean
+        assert_eq!(
+            apply_builtin_lens(
+                "git status",
+                b"On branch main\nAll conflicts fixed but you are still merging.\n",
+                Some(0),
+                &[],
+            )
+            .unwrap(),
+            None
+        );
+
+        // #29: k8s 0/1 Completed is Success, 0/1 Running is Warning
+        let k8 = apply_builtin_lens(
+            "kubectl get pods",
+            b"NAME   READY   STATUS\njob1   0/1     Completed\nweb1   0/1     Running\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &k8.nodes[0] else { panic!() };
+        assert_eq!(rows[0].tone, BadgeTone::Success);
+        assert_eq!(rows[1].tone, BadgeTone::Warning);
+
+        // #30: k8s mixed resource groups keep separate tables
+        let k8_mix = apply_builtin_lens(
+            "kubectl get pods,services",
+            b"NAME   READY   STATUS\np1     1/1     Running\n\nNAME   TYPE        CLUSTER-IP\ns1     ClusterIP   10.0.0.1\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(k8_mix.nodes.len(), 2);
+
+        // #31: k8s >16 columns keeps col 17 out of col 16
+        let header: String = (1..=17).map(|i| format!("C{i:<4}")).collect::<Vec<_>>().join("  ");
+        let row: String = (1..=17).map(|i| format!("V{i:<4}")).collect::<Vec<_>>().join("  ");
+        let k8_wide = apply_builtin_lens(
+            "kubectl get pods -o custom-columns=...",
+            format!("{header}\n{row}\n").as_bytes(),
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { columns, rows, .. } = &k8_wide.nodes[0] else { panic!() };
+        assert_eq!(columns.len(), 16);
+        assert_eq!(rows[0].cells[15], "V16");
+
+        // #32: search.rg path with spaces
+        let rg_sp = apply_builtin_lens(
+            "rg --no-heading -n foo",
+            b"a.txt:1:foo\nmy notes.txt:2:foo bar\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_sp.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].cells[0], "my notes.txt");
+
+        // #33: search.rg heading group switches to `Makefile` (no slash or dot)
+        let rg_hdr = apply_builtin_lens(
+            "rg foo",
+            b"src/main.rs\n10:foo()\n\nMakefile\n3:all: foo\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_hdr.nodes[1] else { panic!() };
+        assert_eq!(rows[0].cells[0], "src/main.rs");
+        assert_eq!(rows[1].cells[0], "Makefile");
     }
 }

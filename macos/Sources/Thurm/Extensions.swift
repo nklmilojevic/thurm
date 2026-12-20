@@ -66,6 +66,10 @@ final class Extensions {
         var blocksEventSeq: [String: UInt64] = [:]
         var blocksUpdatedDuringFetch: Set<String> = []
         var blocksClosedDuringFetch: Set<String> = []
+        var lensesClearWatermarkByPane: [UInt64: UInt64] = [:]
+        var lensesClearWatermarkByBlock: [UInt64: [UInt64: UInt64]] = [:]
+        var lensesRevisionByPane: [UInt64: UInt64] = [:]
+        var lensesBlockRevisionByPane: [UInt64: [UInt64: UInt64]] = [:]
     }
 
     private var hosts: [HostId: HostState] = [:]
@@ -146,8 +150,34 @@ final class Extensions {
         lensesByHost[pane.host]?[pane.id] ?? [:]
     }
 
+    private func bumpLensRevision(host: HostId, pane: UInt64, blockId: UInt64?) -> UInt64 {
+        var state = hosts[host] ?? HostState()
+        let next = (state.lensesRevisionByPane[pane] ?? 0) &+ 1
+        state.lensesRevisionByPane[pane] = next
+        if let blockId {
+            var blockRevs = state.lensesBlockRevisionByPane[pane] ?? [:]
+            blockRevs[blockId] = next
+            state.lensesBlockRevisionByPane[pane] = blockRevs
+        }
+        hosts[host] = state
+        return next
+    }
+
+    private func isLensSupersededByWatermark(host: HostId, pane: UInt64, blockId: UInt64, seq: UInt64) -> Bool {
+        if let paneWm = hosts[host]?.lensesClearWatermarkByPane[pane], seq <= paneWm {
+            return true
+        }
+        if let blockWm = hosts[host]?.lensesClearWatermarkByBlock[pane]?[blockId], seq <= blockWm {
+            return true
+        }
+        return false
+    }
+
     func storeLensView(_ view: CommandLensView, host: HostId) {
         guard view.blockId > 0, !view.lensId.isEmpty else { return }
+        if isLensSupersededByWatermark(host: host, pane: view.pane, blockId: view.blockId, seq: view.updatedSeq) {
+            return
+        }
         var paneMap = lensesByHost[host]?[view.pane] ?? [:]
         if let existing = paneMap[view.blockId], existing.updatedSeq > view.updatedSeq {
             return
@@ -158,6 +188,7 @@ final class Extensions {
         }
         paneMap[view.blockId] = view
         lensesByHost[host, default: [:]][view.pane] = paneMap
+        _ = bumpLensRevision(host: host, pane: view.pane, blockId: view.blockId)
         NotificationCenter.default.post(
             name: Self.lensesChangedNotification,
             object: self,
@@ -165,7 +196,19 @@ final class Extensions {
         )
     }
 
-    func clearLenses(for pane: PaneKey, blockId: UInt64? = nil) {
+    func clearLenses(for pane: PaneKey, blockId: UInt64? = nil, seq: UInt64? = nil) {
+        if let seq {
+            var state = hosts[pane.host] ?? HostState()
+            if let blockId {
+                var blockWms = state.lensesClearWatermarkByBlock[pane.id] ?? [:]
+                blockWms[blockId] = max(blockWms[blockId] ?? 0, seq)
+                state.lensesClearWatermarkByBlock[pane.id] = blockWms
+            } else {
+                state.lensesClearWatermarkByPane[pane.id] = max(state.lensesClearWatermarkByPane[pane.id] ?? 0, seq)
+            }
+            hosts[pane.host] = state
+        }
+        _ = bumpLensRevision(host: pane.host, pane: pane.id, blockId: blockId)
         if let blockId {
             guard lensesByHost[pane.host]?[pane.id]?.removeValue(forKey: blockId) != nil else { return }
         } else {
@@ -179,6 +222,13 @@ final class Extensions {
     }
 
     func clearLenses(for host: HostId) {
+        if var state = hosts[host] {
+            state.lensesClearWatermarkByPane = [:]
+            state.lensesClearWatermarkByBlock = [:]
+            state.lensesRevisionByPane = [:]
+            state.lensesBlockRevisionByPane = [:]
+            hosts[host] = state
+        }
         guard lensesByHost.removeValue(forKey: host) != nil else { return }
         NotificationCenter.default.post(
             name: Self.lensesChangedNotification,
@@ -188,9 +238,15 @@ final class Extensions {
     }
 
     func fetchLenses(for pane: PaneKey, completion: (([CommandLensView]) -> Void)? = nil) {
+        let conn = hostConnection(pane.host)
+        let startRevision = hosts[pane.host]?.lensesRevisionByPane[pane.id] ?? 0
         let params: [String: Any] = ["pane": pane.number]
         call("lenses.get", params, host: pane.host, timeout: 10) { [weak self] result, _ in
             guard let self else {
+                completion?([])
+                return
+            }
+            guard self.hostConnection(pane.host) == conn else {
                 completion?([])
                 return
             }
@@ -200,8 +256,50 @@ final class Extensions {
                 completion?([])
                 return
             }
+            let blockRevs = self.hosts[pane.host]?.lensesBlockRevisionByPane[pane.id] ?? [:]
+            let paneWm = self.hosts[pane.host]?.lensesClearWatermarkByPane[pane.id] ?? 0
+            let fetchedIds = Set(views.map(\.blockId))
+            var paneMap = self.lensesByHost[pane.host]?[pane.id] ?? [:]
+            var changed = false
+
+            // Reconcile removals absent from the snapshot unless updated after the fetch started.
+            for existingId in Array(paneMap.keys) where !fetchedIds.contains(existingId) {
+                if (blockRevs[existingId] ?? 0) <= startRevision {
+                    paneMap.removeValue(forKey: existingId)
+                    changed = true
+                }
+            }
+            // Merge snapshot entries, respecting clear watermarks and newer in-flight updates.
             for v in views {
-                self.storeLensView(v, host: pane.host)
+                guard v.blockId > 0, !v.lensId.isEmpty else { continue }
+                if v.updatedSeq <= paneWm
+                    || self.isLensSupersededByWatermark(host: pane.host, pane: pane.id, blockId: v.blockId, seq: v.updatedSeq) {
+                    continue
+                }
+                if let existing = paneMap[v.blockId], existing.updatedSeq > v.updatedSeq {
+                    continue
+                }
+                if (blockRevs[v.blockId] ?? 0) > startRevision {
+                    continue
+                }
+                if paneMap[v.blockId] == nil && paneMap.count >= CommandLensView.maxCachedPerPane,
+                   let oldest = paneMap.min(by: { $0.value.updatedSeq < $1.value.updatedSeq })?.key {
+                    paneMap.removeValue(forKey: oldest)
+                }
+                paneMap[v.blockId] = v
+                changed = true
+            }
+            if paneMap.isEmpty {
+                self.lensesByHost[pane.host]?.removeValue(forKey: pane.id)
+            } else {
+                self.lensesByHost[pane.host, default: [:]][pane.id] = paneMap
+            }
+            if changed {
+                NotificationCenter.default.post(
+                    name: Self.lensesChangedNotification,
+                    object: self,
+                    userInfo: ["host": pane.host, "pane": pane.id]
+                )
             }
             completion?(views)
         }
@@ -1210,7 +1308,8 @@ final class Extensions {
         case "lens_cleared":
             guard let paneNum = jsonUInt64(payload["pane"]) else { break }
             let blockId = jsonUInt64(payload["block_id"])
-            clearLenses(for: PaneKey(host, paneNum), blockId: blockId)
+            let seq = jsonUInt64(payload["seq"])
+            clearLenses(for: PaneKey(host, paneNum), blockId: blockId, seq: seq)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))
