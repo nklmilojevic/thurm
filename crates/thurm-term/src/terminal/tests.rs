@@ -6372,6 +6372,198 @@ fn flow_cards_ordered_clear_alt_ed3_scroll_isolation_reflow_attach_and_parking()
     let ids: Vec<Option<&str>> = parked_cards.iter().map(|c| c.id.as_deref()).collect();
     assert!(ids.contains(&Some("parked")), "missing parked card in {ids:?}");
     assert!(ids.contains(&Some("live")), "missing while-parked card in {ids:?}");
+
+    // 7. Alt-screen ED 3 preserves flow cards AND does not set scrollback_cleared (protecting
+    // parked primary scrollback/cards in the daemon).
+    let mut alt_clear = make_term(60, 8, 100);
+    alt_clear.advance(&card_frame("keep-park", "primary"));
+    let _ = alt_clear.take_scrollback_cleared();
+    alt_clear.advance(b"\x1b[?1049h\x1b[3J");
+    assert!(!alt_clear.take_scrollback_cleared());
+    alt_clear.advance(b"\x1b[?1049l");
+    assert_eq!(alt_clear.flow_cards().len(), 1);
+    assert_eq!(alt_clear.flow_cards()[0].id.as_deref(), Some("keep-park"));
+
+    // 8. AttachSnapshot::serialize_with_max_bytes drops whole excess cards while keeping text
+    // snapshot intact, and fits at the exact boundary (preferring newest cards).
+    let mut budget_t = make_term(60, 8, 100);
+    budget_t.advance(b"hello\r\n");
+    budget_t.advance(&card_frame("old", "first"));
+    budget_t.advance(b"\r\n");
+    budget_t.advance(&card_frame("new", "second"));
+    let base_len = budget_t.capture_attach_snapshot().serialize_with_max_bytes(0).len();
+    let one_card_len = {
+        let mut s = make_term(60, 8, 100);
+        s.advance(b"hello\r\n");
+        s.advance(&card_frame("new", "second"));
+        s.capture_attach_snapshot().serialize().len()
+    };
+    let tight = budget_t
+        .capture_attach_snapshot()
+        .serialize_with_max_bytes(base_len);
+    assert_eq!(tight.len(), base_len);
+    let mut tight_dst = make_term(60, 8, 100);
+    tight_dst.replay(&tight);
+    assert!(tight_dst.screen_text().contains("hello"));
+    assert!(tight_dst.flow_cards().is_empty());
+
+    let fits_one = budget_t
+        .capture_attach_snapshot()
+        .serialize_with_max_bytes(one_card_len + 64);
+    assert!(fits_one.len() <= one_card_len + 64);
+    let mut one_dst = make_term(60, 8, 100);
+    one_dst.replay(&fits_one);
+    assert_eq!(one_dst.flow_cards().len(), 1);
+    assert_eq!(one_dst.flow_cards()[0].id.as_deref(), Some("new"));
+
+    // 9. Wide-character wrap boundary round-trip keeps exact anchor rows across AttachSnapshot
+    // and ScrollbackSnapshot.
+    let mut wide = make_term(3, 6, 100);
+    wide.advance(b"ab");
+    wide.advance(&card_frame("w0", "row0"));
+    wide.advance("界".as_bytes());
+    wide.advance(&card_frame("w1", "row1"));
+    wide.advance("界".as_bytes());
+    wide.advance(&card_frame("w2", "row2"));
+    let wide_expected: Vec<(Option<String>, usize)> = wide
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(wide_expected.len(), 3);
+    let wide_snap = wide.capture_attach_snapshot().serialize();
+    let mut wide_dst = make_term(3, 6, 100);
+    wide_dst.replay(&wide_snap);
+    let wide_actual: Vec<(Option<String>, usize)> = wide_dst
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(wide_actual, wide_expected);
+
+    // Push into scrollback and verify ScrollbackSnapshot wide wrap round-trip too.
+    for i in 0..8 {
+        wide.advance(format!("\r\n{i}").as_bytes());
+    }
+    let wide_sb = wide
+        .capture_scrollback_snapshot(1)
+        .expect("should capture wide scrollback")
+        .serialize();
+    wide.discard_scrollback();
+    wide.restore_scrollback(&wide_sb).unwrap();
+    let restored_ids: Vec<(Option<String>, usize)> = wide
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(restored_ids, wide_expected);
+
+    // 10. Reverse-row emission order is preserved across AttachSnapshot and cap eviction.
+    let mut rev = make_term(60, 8, 100);
+    rev.advance(b"\x1b[5;1H");
+    rev.advance(&card_frame("first-emitted", "older"));
+    rev.advance(b"\x1b[2;1H");
+    rev.advance(&card_frame("second-emitted", "newer"));
+    let rev_snap = rev.capture_attach_snapshot().serialize();
+    let mut rev_dst = make_term(60, 8, 100);
+    rev_dst.replay(&rev_snap);
+    let rev_cards = rev_dst.flow_cards();
+    assert_eq!(rev_cards.len(), 2);
+    assert_eq!(rev_cards[0].id.as_deref(), Some("first-emitted"));
+    assert_eq!(rev_cards[0].abs_row, 4);
+    assert_eq!(rev_cards[1].id.as_deref(), Some("second-emitted"));
+    assert_eq!(rev_cards[1].abs_row, 1);
+    assert!(rev_cards[0].seq < rev_cards[1].seq);
+
+    // 11. Zero-net-history page prune invalidates surviving history card positions and bumps
+    // flow_generation.
+    let make_prune_flow_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 200,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let walk_to_page1 = |term: &mut Terminal| -> usize {
+        let page0_node = term.vt.screen_ref(0, 0).expect("page 0 ref").node;
+        for i in 0..500 {
+            let cur_y = term.vt.history() + term.vt.cursor().1 as usize;
+            if term
+                .vt
+                .screen_ref(0, cur_y as u32)
+                .is_some_and(|r| r.node != page0_node)
+            {
+                return cur_y;
+            }
+            term.advance(format!("warm-{i}\r\n").as_bytes());
+        }
+        panic!("expected output to spill onto a second Ghostty page");
+    };
+    let mut probe = make_prune_flow_term();
+    let page0_rows = walk_to_page1(&mut probe);
+    probe.advance(&card_frame("keep", "survivor"));
+    let mut steps_before_prune = None;
+    for i in 0..1_200 {
+        let prev_hist = probe.vt.history();
+        probe.advance(format!("tick-{i}\r\n").as_bytes());
+        if probe.vt.history() <= prev_hist {
+            steps_before_prune = Some(i);
+            break;
+        }
+    }
+    let steps_before_prune = steps_before_prune.expect("expected page 0 prune");
+    let mut pt = make_prune_flow_term();
+    assert_eq!(walk_to_page1(&mut pt), page0_rows);
+    pt.advance(&card_frame("keep", "survivor"));
+    for i in 0..steps_before_prune {
+        pt.advance(format!("tick-{i}\r\n").as_bytes());
+    }
+    let prev_hist = pt.vt.history();
+    let prev_fg = pt.flow_generation();
+    let prev_row = pt.flow_cards()[0].abs_row;
+    let mut batch = String::new();
+    for i in 0..page0_rows {
+        batch.push_str(&format!("batch-{i}\r\n"));
+    }
+    pt.advance(batch.as_bytes());
+    assert_eq!(pt.vt.history(), prev_hist);
+    let now_cards = pt.flow_cards();
+    assert_eq!(now_cards.len(), 1);
+    assert_eq!(now_cards[0].id.as_deref(), Some("keep"));
+    assert!(now_cards[0].abs_row < prev_row, "surviving card must shift up on page prune");
+    assert_ne!(pt.flow_generation(), prev_fg, "flow_generation must bump on page prune");
+
+    // 12. Persistent scrollback keeps a card-only pane and a card on a blank row below text.
+    let mut card_only = make_term(60, 6, 100);
+    card_only.advance(&card_frame("only", "card-only"));
+    let only_sb = card_only
+        .capture_persistent_scrollback_snapshot()
+        .expect("card-only pane must persist")
+        .serialize();
+    let mut only_dst = make_term(60, 6, 100);
+    only_dst.restore_scrollback(&only_sb).unwrap();
+    assert_eq!(only_dst.flow_cards().len(), 1);
+    assert_eq!(only_dst.flow_cards()[0].id.as_deref(), Some("only"));
+
+    let mut blank_row_card = make_term(60, 6, 100);
+    blank_row_card.advance(b"top\r\n\r\n\r\n");
+    blank_row_card.advance(&card_frame("below", "blank-row"));
+    let blank_sb = blank_row_card
+        .capture_persistent_scrollback_snapshot()
+        .expect("blank-row card must persist")
+        .serialize();
+    let mut blank_dst = make_term(60, 6, 100);
+    blank_dst.restore_scrollback(&blank_sb).unwrap();
+    assert_eq!(blank_dst.flow_cards().len(), 1);
+    assert_eq!(blank_dst.flow_cards()[0].id.as_deref(), Some("below"));
+    assert_eq!(blank_dst.flow_cards()[0].abs_row, 3);
 }
 
 #[cfg(not(feature = "flow-cards"))]

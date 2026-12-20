@@ -2452,7 +2452,7 @@ fn validate_markdown_segment_urls(seg: &str) -> Result<(), String> {
                 let url_start = close_bracket + 2;
                 let close_paren = url_start + rel_close_paren;
                 if !label.is_empty() {
-                    let href = &seg[url_start..close_paren];
+                    let href = seg[url_start..close_paren].trim_matches([' ', '\t']);
                     validate_widget_url(href)?;
                 }
                 i = close_paren + 1;
@@ -2488,11 +2488,12 @@ fn validate_markdown_segment_urls(seg: &str) -> Result<(), String> {
 /// Validates inline Markdown links and angle-bracket autolinks `<scheme:...>` inside a flow card
 /// node tree, rejecting any non-`http`/`https` URL or unsafe authority form.
 ///
-/// Scans both raw lines AND consecutive paragraph-joined lines (matching Swift's
-/// `PluginWidgetMarkdown`), skipping confirmed inline code spans while keeping fenced lines and
-/// unclosed backticks validated.
+/// Joins consecutive paragraph lines before scanning (matching Swift's `PluginWidgetMarkdown`)
+/// so multi-line inline code spans are recognized while unclosed backticks and fenced code block
+/// lines remain validated.
 fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
     let mut paragraph: Vec<&str> = Vec::new();
+    let mut in_fence = false;
     let flush_paragraph = |buf: &mut Vec<&str>| -> Result<(), String> {
         if !buf.is_empty() {
             let joined = buf.join(" ");
@@ -2503,8 +2504,16 @@ fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
     };
 
     for raw_line in text.split('\n') {
-        validate_markdown_segment_urls(raw_line)?;
         let trimmed = raw_line.trim_matches(|c| c == ' ' || c == '\t');
+        if trimmed.starts_with("```") {
+            flush_paragraph(&mut paragraph)?;
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            validate_markdown_segment_urls(raw_line)?;
+            continue;
+        }
         if trimmed.is_empty() {
             flush_paragraph(&mut paragraph)?;
         } else if let Some(rest) = trimmed
@@ -3492,9 +3501,10 @@ mod tests {
         assert!(validate_flow_card_spec(&btn_ctrl).is_err());
 
         // Markdown URL bypass forms rejected (unclosed backtick, fenced code block, cross-line
-        // link, nested brackets).
+        // link, nested brackets, whitespace inside URL).
         for bypass_md in [
             "`[click](javascript:alert(1))",
+            "`open line\n[click](javascript:alert(1))",
             "```\n[click](javascript:alert(1))\n```",
             "[click\n](javascript:alert(1))",
             "[click](javascript:\nalert(1))",
@@ -3502,6 +3512,7 @@ mod tests {
             "[[ok](javascript:alert(1))](https://example.com)",
             "[click](https://example.com)[x](data:text/html,hi)",
             "`items[i](value)` and [evil](javascript:alert(1))",
+            "[bad](https://exa mple.com)",
             "```\n<javascript:alert(1)>\n```",
             "`<data:text/plain,evil>",
         ] {
@@ -3523,6 +3534,8 @@ mod tests {
             "See [the\n  docs](https://example.com/guide) and <https://example.org>",
             "Use `items[i](value)` and [docs](https://example.com)",
             "Example `[safe](javascript:alert(1))` in code",
+            "Multi-line `foo\n[safe](javascript:alert(1)) bar` code span",
+            "Padded [docs]( https://example.com/a ) and [tab](\thttps://example.com/b\t)",
         ] {
             let ok_md = FlowCardSpec {
                 v: FLOW_APC_VERSION,

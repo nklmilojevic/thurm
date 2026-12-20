@@ -319,8 +319,52 @@ struct FlowCardOverlayView: View {
 
 // MARK: - TerminalView Integration
 
+private final class FlippedFlowCardStackView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 extension TerminalView {
     private static let maxMountedFlowCardOverlays = 8
+    private static let flowCardGap: CGFloat = 4
+    private static let flowCardTopMargin: CGFloat = 4
+    private static let flowCardBottomMargin: CGFloat = 4
+
+    /// Shared collision-free vertical stack placement used by both full layout and fractional
+    /// smooth-scroll repositioning so packed cards never overlap near the viewport edge.
+    static func placeFlowCardStack(
+        anchors: [CGFloat],
+        heights: [CGFloat],
+        boundsHeight: CGFloat,
+        topMargin: CGFloat = flowCardTopMargin,
+        bottomMargin: CGFloat = flowCardBottomMargin,
+        cardGap: CGFloat = flowCardGap
+    ) -> [CGFloat] {
+        guard !anchors.isEmpty, anchors.count == heights.count else { return [] }
+        // Pass 1: place each card at or below its anchor without overlapping the previous card.
+        var ys = Array(repeating: topMargin, count: anchors.count)
+        for i in anchors.indices {
+            let minY = i == 0 ? topMargin : (ys[i - 1] + heights[i - 1] + cardGap)
+            ys[i] = max(anchors[i], minY)
+        }
+        // Pass 2: shift cards upward if the bottom card spills past the bottom margin.
+        var maxBottom = boundsHeight - bottomMargin
+        for i in anchors.indices.reversed() {
+            let maxY = maxBottom - heights[i]
+            if ys[i] > maxY {
+                ys[i] = maxY
+            }
+            maxBottom = ys[i] - cardGap
+        }
+        // Pass 3: clamp forward from top margin so no header escapes above the viewport or overlaps.
+        var cursorY = topMargin
+        for i in anchors.indices {
+            if ys[i] < cursorY {
+                ys[i] = cursorY
+            }
+            cursorY = ys[i] + heights[i] + cardGap
+        }
+        return ys
+    }
 
     /// Lowest security/chrome overlay currently mounted directly on `self`, so untrusted PTY
     /// flow cards are always placed strictly beneath security prompts and chrome.
@@ -353,6 +397,10 @@ extension TerminalView {
         }
         flowCardHostViews.removeAll()
         flowCardBaseYPositions.removeAll()
+        flowCardCachedLayout.removeAll()
+        flowCardStackScrollView?.removeFromSuperview()
+        flowCardStackScrollView = nil
+        flowCardUsingScrollStack = false
         lastFlowCardsAnchorOffset = nil
     }
 
@@ -365,17 +413,28 @@ extension TerminalView {
     }
 
     func repositionFlowCardOverlays() {
-        guard !flowCardHostViews.isEmpty else { return }
+        guard !flowCardCachedLayout.isEmpty else { return }
         let anchorOffsetPoints = currentFlowCardAnchorOffsetPoints()
         if lastFlowCardsAnchorOffset == anchorOffsetPoints {
             return
         }
         lastFlowCardsAnchorOffset = anchorOffsetPoints
-        for (seq, host) in flowCardHostViews {
-            guard let baseY = flowCardBaseYPositions[seq] else { continue }
+        if flowCardUsingScrollStack {
+            // Overflowing short-pane stacks stay bounded to the viewport so every header remains
+            // reachable by scrolling inside the stack container.
+            return
+        }
+        let anchors = flowCardCachedLayout.map { ($0.baseAnchorY + anchorOffsetPoints).rounded() }
+        let heights = flowCardCachedLayout.map(\.height)
+        let ys = Self.placeFlowCardStack(
+            anchors: anchors,
+            heights: heights,
+            boundsHeight: bounds.height
+        )
+        for (idx, item) in flowCardCachedLayout.enumerated() {
+            guard let host = flowCardHostViews[item.seq] else { continue }
             var frame = host.frame
-            let targetY = (baseY + anchorOffsetPoints).rounded()
-            frame.origin.y = min(max(4, targetY), max(4, bounds.height - frame.height - 4))
+            frame.origin.y = ys[idx].rounded()
             host.frame = frame
         }
     }
@@ -450,6 +509,10 @@ extension TerminalView {
             flowCardBaseYPositions.removeValue(forKey: seq)
         }
         guard !visible.isEmpty else {
+            flowCardCachedLayout.removeAll()
+            flowCardStackScrollView?.removeFromSuperview()
+            flowCardStackScrollView = nil
+            flowCardUsingScrollStack = false
             lastFlowCardsAnchorOffset = nil
             return
         }
@@ -463,17 +526,19 @@ extension TerminalView {
         let anchorOffsetPoints = currentFlowCardAnchorOffsetPoints()
         let chrome = SessionManager.shared.config.chrome
         let chromeAnchor = lowestChromeOverlaySubview
-        let cardGap: CGFloat = 4
-        let topMargin: CGFloat = 4
-        let bottomMargin: CGFloat = 4
+        let cardGap = Self.flowCardGap
+        let topMargin = Self.flowCardTopMargin
+        let bottomMargin = Self.flowCardBottomMargin
         let usableViewportHeight = max(FlowCardOverlayView.estimatedHeaderHeight, bounds.height - topMargin - bottomMargin)
 
         struct MeasuredCard {
             let card: FlowCardInfo
             let collapsed: Bool
             let host: FlowCardHostingView
+            let baseAnchorY: CGFloat
             let anchorY: CGFloat
             let unscrolledHeight: CGFloat
+            let cappedHeight: CGFloat
             var height: CGFloat
             let toggleCollapse: () -> Void
             let dismissCard: () -> Void
@@ -516,34 +581,25 @@ extension TerminalView {
             if let existing = flowCardHostViews[seq] {
                 existing.rootView = unscrollableView
                 host = existing
-                if let chromeAnchor,
-                   let hostIdx = subviews.firstIndex(of: host),
-                   let anchorIdx = subviews.firstIndex(of: chromeAnchor),
-                   hostIdx > anchorIdx
-                {
-                    addSubview(host, positioned: .below, relativeTo: chromeAnchor)
-                }
             } else {
                 let created = FlowCardHostingView(rootView: unscrollableView)
                 created.translatesAutoresizingMaskIntoConstraints = true
-                if let chromeAnchor {
-                    addSubview(created, positioned: .below, relativeTo: chromeAnchor)
-                } else {
-                    addSubview(created)
-                }
                 flowCardHostViews[seq] = created
                 host = created
             }
 
-            let anchorY = (topPad + CGFloat(row) * cellHeight + anchorOffsetPoints).rounded()
+            let baseAnchorY = topPad + CGFloat(row) * cellHeight
+            let anchorY = (baseAnchorY + anchorOffsetPoints).rounded()
             let unscrolledHeight = max(FlowCardOverlayView.estimatedHeaderHeight, host.fittingSize.height)
             let height = min(unscrolledHeight, maxCardHeight)
             measured.append(MeasuredCard(
                 card: card,
                 collapsed: collapsed,
                 host: host,
+                baseAnchorY: baseAnchorY,
                 anchorY: anchorY,
                 unscrolledHeight: unscrolledHeight,
+                cappedHeight: height,
                 height: height,
                 toggleCollapse: toggleCollapse,
                 dismissCard: dismissCard
@@ -570,36 +626,119 @@ extension TerminalView {
             totalHeight = measured.reduce(0) { $0 + $1.height } + totalGap
         }
 
-        // Pass 1: place each card at or below its anchor without overlapping the previous card.
-        var ys = Array(repeating: topMargin, count: measured.count)
-        for i in measured.indices {
-            let minY = i == 0 ? topMargin : (ys[i - 1] + measured[i - 1].height + cardGap)
-            ys[i] = max(measured[i].anchorY, minY)
-        }
-
-        // Pass 2: if the bottom card spills past the bottom edge, shift cards upward (preserving
-        // full body height for bottom-anchored cards instead of crushing them to header height).
-        var maxBottom = bounds.height - bottomMargin
-        for i in measured.indices.reversed() {
-            let maxY = maxBottom - measured[i].height
-            if ys[i] > maxY {
-                ys[i] = maxY
-            }
-            maxBottom = ys[i] - cardGap
-        }
-
-        // Pass 3: clamp top edge forward so no header escapes above `topMargin` or overlaps.
-        var cursorY = topMargin
-        for i in measured.indices {
-            if ys[i] < cursorY {
-                ys[i] = cursorY
-            }
-            cursorY = ys[i] + measured[i].height + cardGap
-        }
-
+        let needsScrollStack = measured.count > 1 && totalHeight > usableViewportHeight + 0.5
+        flowCardUsingScrollStack = needsScrollStack
         lastFlowCardsAnchorOffset = anchorOffsetPoints
+
+        if needsScrollStack {
+            // Pane is too short to display all card headers without clipping or overlap: place
+            // them inside a single bounded scrollable stack so every header and control stays
+            // individually reachable.
+            let scrollView: NSScrollView
+            if let existing = flowCardStackScrollView {
+                scrollView = existing
+            } else {
+                let created = NSScrollView(frame: .zero)
+                created.translatesAutoresizingMaskIntoConstraints = true
+                created.drawsBackground = false
+                created.hasVerticalScroller = true
+                created.hasHorizontalScroller = false
+                created.autohidesScrollers = true
+                created.borderType = .noBorder
+                created.documentView = FlippedFlowCardStackView(frame: .zero)
+                flowCardStackScrollView = created
+                scrollView = created
+            }
+            scrollView.frame = NSRect(x: sidePad, y: topMargin, width: cardWidth, height: usableViewportHeight)
+            if scrollView.superview !== self {
+                if let chromeAnchor {
+                    addSubview(scrollView, positioned: .below, relativeTo: chromeAnchor)
+                } else {
+                    addSubview(scrollView)
+                }
+            } else if let chromeAnchor,
+                      let scrollIdx = subviews.firstIndex(of: scrollView),
+                      let anchorIdx = subviews.firstIndex(of: chromeAnchor),
+                      scrollIdx > anchorIdx
+            {
+                addSubview(scrollView, positioned: .below, relativeTo: chromeAnchor)
+            }
+
+            let docView = (scrollView.documentView as? FlippedFlowCardStackView) ?? {
+                let created = FlippedFlowCardStackView(frame: .zero)
+                scrollView.documentView = created
+                return created
+            }()
+
+            var y: CGFloat = 0
+            var cached: [(seq: UInt64, baseAnchorY: CGFloat, height: CGFloat)] = []
+            cached.reserveCapacity(measured.count)
+            for item in measured {
+                let cardHeight = max(FlowCardOverlayView.estimatedHeaderHeight, item.cappedHeight)
+                let needsInnerScroll = !item.collapsed
+                    && !item.card.nodes.isEmpty
+                    && item.unscrolledHeight > cardHeight + 0.5
+                if needsInnerScroll {
+                    let bodyCap = max(24, cardHeight - FlowCardOverlayView.estimatedHeaderHeight)
+                    item.host.rootView = FlowCardOverlayView(
+                        card: item.card,
+                        collapsed: item.collapsed,
+                        chrome: chrome,
+                        cardWidth: cardWidth,
+                        useScrollView: true,
+                        bodyMaxHeight: bodyCap,
+                        onToggleCollapse: item.toggleCollapse,
+                        onDismiss: item.dismissCard
+                    )
+                    item.host.canScrollVertically = true
+                } else {
+                    item.host.canScrollVertically = false
+                }
+                if item.host.superview !== docView {
+                    item.host.removeFromSuperview()
+                    docView.addSubview(item.host)
+                }
+                item.host.frame = NSRect(x: 0, y: y.rounded(), width: cardWidth, height: cardHeight)
+                flowCardBaseYPositions[item.card.seq] = y.rounded()
+                cached.append((seq: item.card.seq, baseAnchorY: item.baseAnchorY, height: cardHeight))
+                y += cardHeight + cardGap
+            }
+            let docHeight = max(usableViewportHeight, y - cardGap)
+            docView.frame = NSRect(x: 0, y: 0, width: cardWidth, height: docHeight)
+            flowCardCachedLayout = cached
+            return
+        }
+
+        // Normal mode: unmount any overflow scroll stack and float cards directly over `self`.
+        flowCardStackScrollView?.removeFromSuperview()
+        flowCardStackScrollView = nil
+
+        let ys = Self.placeFlowCardStack(
+            anchors: measured.map(\.anchorY),
+            heights: measured.map(\.height),
+            boundsHeight: bounds.height,
+            topMargin: topMargin,
+            bottomMargin: bottomMargin,
+            cardGap: cardGap
+        )
+        var cached: [(seq: UInt64, baseAnchorY: CGFloat, height: CGFloat)] = []
+        cached.reserveCapacity(measured.count)
         for i in measured.indices {
             let item = measured[i]
+            if item.host.superview !== self {
+                item.host.removeFromSuperview()
+                if let chromeAnchor {
+                    addSubview(item.host, positioned: .below, relativeTo: chromeAnchor)
+                } else {
+                    addSubview(item.host)
+                }
+            } else if let chromeAnchor,
+                      let hostIdx = subviews.firstIndex(of: item.host),
+                      let anchorIdx = subviews.firstIndex(of: chromeAnchor),
+                      hostIdx > anchorIdx
+            {
+                addSubview(item.host, positioned: .below, relativeTo: chromeAnchor)
+            }
             let needsScroll = !item.collapsed
                 && !item.card.nodes.isEmpty
                 && item.unscrolledHeight > item.height + 0.5
@@ -622,6 +761,8 @@ extension TerminalView {
             let clampedY = ys[i].rounded()
             item.host.frame = NSRect(x: sidePad, y: clampedY, width: cardWidth, height: item.height)
             flowCardBaseYPositions[item.card.seq] = clampedY - anchorOffsetPoints
+            cached.append((seq: item.card.seq, baseAnchorY: item.baseAnchorY, height: item.height))
         }
+        flowCardCachedLayout = cached
     }
 }

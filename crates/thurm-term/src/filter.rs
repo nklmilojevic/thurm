@@ -1078,7 +1078,7 @@ impl StreamFilter {
         match fin {
             b'r' => self.scroll_region = Some(parse_decstbm(params)),
             b'J' => {
-                if csi_has_param(params, 3) {
+                if csi_single_param(params) == Some(3) {
                     self.scrollback_cleared = true;
                     self.pending_clear = Some(false);
                     self.broke_scroll_boundary = true;
@@ -1145,6 +1145,13 @@ fn find_esc(bytes: &[u8]) -> Option<usize> {
         return Some(off);
     }
     memchr::memchr(0x1b, &bytes[head..]).map(|off| off + head)
+}
+
+fn csi_single_param(params: &[u8]) -> Option<u32> {
+    if params.is_empty() || params.contains(&b';') || params.contains(&b':') {
+        return None;
+    }
+    std::str::from_utf8(params).ok()?.parse::<u32>().ok()
 }
 
 fn csi_has_param(params: &[u8], target: u32) -> bool {
@@ -2151,5 +2158,41 @@ mod tests {
             tail(b"ok\x1b_thurm;flow;{\"v\":1\x1b"),
             b"\x1b_thurm;flow;{\"v\":1\x1b"
         );
+    }
+
+    #[test]
+    fn ed3_clear_marker_requires_single_parameter() {
+        for rejected in [&b"\x1b[3;0J"[..], &b"\x1b[0;3J"[..], &b"\x1b[3;3J"[..], &b"\x1b[3:0J"[..]] {
+            // Whole CSI in one feed.
+            let mut f = StreamFilter::new();
+            let mut out = Vec::new();
+            f.feed(rejected, &mut out);
+            assert!(
+                !out.iter().any(|c| matches!(c, Chunk::ClearScrollback { .. })),
+                "multi-param ED {rejected:?} must not emit ClearScrollback"
+            );
+            assert!(!f.take_scrollback_cleared(), "must not set scrollback_cleared for {rejected:?}");
+
+            // Split byte-by-byte across feeds.
+            let mut f_split = StreamFilter::new();
+            let mut out_split = Vec::new();
+            for byte in rejected {
+                f_split.feed(std::slice::from_ref(byte), &mut out_split);
+            }
+            assert!(
+                !out_split.iter().any(|c| matches!(c, Chunk::ClearScrollback { .. })),
+                "split multi-param ED {rejected:?} must not emit ClearScrollback"
+            );
+            assert!(!f_split.take_scrollback_cleared());
+        }
+
+        // Valid single-parameter ED 3 (including leading zeros) still emits ClearScrollback.
+        for accepted in [&b"\x1b[3J"[..], &b"\x1b[03J"[..]] {
+            let mut f = StreamFilter::new();
+            let mut out = Vec::new();
+            f.feed(accepted, &mut out);
+            assert!(out.contains(&Chunk::ClearScrollback { full_reset: false }));
+            assert!(f.take_scrollback_cleared());
+        }
     }
 }

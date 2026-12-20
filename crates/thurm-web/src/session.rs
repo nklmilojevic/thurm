@@ -469,8 +469,8 @@ impl Session {
         let mut term = Terminal::new(size, self.engine.clone());
         // A browser reads no files; the daemon has replaced the pane's own media.
         term.set_reads_media(false);
-        term.replay(state);
         term.set_flow_plain_fallback(Some(format_flow_card_plain));
+        term.replay(state);
         let _ = term.drain_events();
         self.panes.insert(
             pane,
@@ -1076,8 +1076,37 @@ impl Session {
         if let Some(snap) = p.term.snapshot(pane, &mut p.view) {
             p.grid.apply(snap.frame);
         }
-        let draw = p.grid.take_draw();
+        let mut draw = p.grid.take_draw();
+        draw.meta.flow_generation = p.term.flow_generation();
         (!draw.dirty.is_empty() || draw.meta.cols > 0).then_some(draw)
+    }
+
+    /// Plain-text fallback flow cards for `pane` (empty when none or on the alternate screen).
+    pub fn flow_cards(&self, pane: PaneId) -> Vec<thurm_term::PlainFlowCardView> {
+        self.panes
+            .get(&pane)
+            .map(|p| p.term.plain_flow_cards())
+            .unwrap_or_default()
+    }
+
+    /// JSON array of plain-text fallback flow cards for `pane`, or `None` when empty.
+    pub fn flow_cards_json(&self, pane: PaneId) -> Option<String> {
+        let cards = self.flow_cards(pane);
+        if cards.is_empty() {
+            return None;
+        }
+        let arr: Vec<serde_json::Value> = cards
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "seq": c.seq,
+                    "abs_row": c.abs_row,
+                    "viewport_row": c.viewport_row,
+                    "text": c.text,
+                })
+            })
+            .collect();
+        Some(serde_json::Value::Array(arr).to_string())
     }
 
     /// Repaint everything on the next draw (a new canvas or font).
@@ -1163,15 +1192,29 @@ fn format_flow_node_plain(
     let Some(kind) = node.get("kind").and_then(serde_json::Value::as_str) else {
         return;
     };
-    let line = |out: &mut String, s: &str| {
-        push_safe_flow_text(out, s, 4096);
-        out.push_str("\r\n");
+    let line = |out: &mut String, s: &str, max_bytes: usize| {
+        push_safe_flow_text(out, s, max_bytes);
+        out.push('\n');
     };
     match kind {
-        "text" | "markdown" | "code" | "diff" => {
+        "text" | "markdown" => {
             if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
                 for l in t.split('\n') {
-                    line(out, l.trim_end_matches('\r'));
+                    line(out, l.trim_end_matches('\r'), 4096);
+                }
+            }
+        }
+        "code" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'), thurm_proto::ext::WIDGET_MAX_CODE_BYTES);
+                }
+            }
+        }
+        "diff" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'), thurm_proto::ext::WIDGET_MAX_DIFF_BYTES);
                 }
             }
         }
@@ -1181,35 +1224,48 @@ fn format_flow_node_plain(
             push_safe_flow_text(out, k, 256);
             out.push_str(": ");
             push_safe_flow_text(out, v, 1024);
-            out.push_str("\r\n");
+            out.push('\n');
         }
         "badge" => {
             if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
                 out.push('[');
                 push_safe_flow_text(out, t, 256);
-                out.push_str("]\r\n");
+                out.push_str("]\n");
             }
         }
         "button" => {
             if let Some(t) = node.get("label").and_then(serde_json::Value::as_str) {
                 out.push('[');
                 push_safe_flow_text(out, t, 256);
-                out.push_str("]\r\n");
+                out.push_str("]\n");
             }
         }
         "progress" => {
             let label = node.get("label").and_then(serde_json::Value::as_str).unwrap_or("Progress");
-            let val = node.get("value").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-            let max = node.get("max").and_then(serde_json::Value::as_f64).unwrap_or(1.0).max(1e-9);
+            let raw_val = node.get("value").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let val = if raw_val.is_finite() { raw_val } else { 0.0 };
+            let max = node
+                .get("max")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or(1.0);
             let pct = ((val / max).clamp(0.0, 1.0) * 100.0).round() as u32;
             push_safe_flow_text(out, label, 256);
-            out.push_str(&format!(": {pct}%\r\n"));
+            out.push_str(&format!(": {pct}%\n"));
         }
         "list" => {
             if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
-                line(out, t);
+                line(out, t, 256);
             }
-            if let Some(items) = node.get("items").and_then(serde_json::Value::as_array) {
+            let items = node.get("items").and_then(serde_json::Value::as_array);
+            let has_items = items.is_some_and(|a| !a.is_empty());
+            if !has_items {
+                if let Some(empty) = node.get("empty_text").and_then(serde_json::Value::as_str)
+                    && !empty.is_empty()
+                {
+                    line(out, empty, 256);
+                }
+            } else if let Some(items) = items {
                 for item in items.iter().take(64) {
                     if *budget == 0 {
                         break;
@@ -1217,7 +1273,7 @@ fn format_flow_node_plain(
                     *budget -= 1;
                     let t = item.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
                     out.push_str("- ");
-                    line(out, t);
+                    line(out, t, 256);
                 }
             }
         }
@@ -1233,7 +1289,7 @@ fn format_flow_node_plain(
                         128,
                     );
                 }
-                out.push_str("\r\n");
+                out.push('\n');
             }
             if let Some(rows) = node.get("rows").and_then(serde_json::Value::as_array) {
                 for r in rows.iter().take(128) {
@@ -1244,7 +1300,7 @@ fn format_flow_node_plain(
                             }
                             push_safe_flow_text(out, c.as_str().unwrap_or(""), 256);
                         }
-                        out.push_str("\r\n");
+                        out.push('\n');
                     }
                 }
             }
@@ -1257,13 +1313,13 @@ fn format_flow_node_plain(
                     push_safe_flow_text(out, l, 128);
                     out.push_str(": ");
                     push_safe_flow_text(out, v, 128);
-                    out.push_str("\r\n");
+                    out.push('\n');
                 }
             }
         }
         "section" | "row" => {
             if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
-                line(out, t);
+                line(out, t, 256);
             }
             if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
                 for child in children {
@@ -1293,7 +1349,7 @@ fn format_flow_card_plain(payload: &[u8]) -> Option<Vec<u8>> {
     let mut out = String::new();
     if let Some(title) = val.get("title").and_then(serde_json::Value::as_str) {
         push_safe_flow_text(&mut out, title, thurm_proto::ext::WIDGET_MAX_TITLE_BYTES);
-        out.push_str("\r\n");
+        out.push('\n');
     }
     let mut budget = thurm_proto::ext::FLOW_MAX_NODES;
     for node in nodes {
@@ -3120,8 +3176,8 @@ mod tests {
         attach(&mut s, 1, b"");
         s.take_events();
 
-        // Direct formatter check verifies bidi/control stripping and readable output regardless
-        // of workspace feature unification.
+        // Direct formatter check verifies bidi/control stripping, long code/diff lines,
+        // small positive progress max, and empty_text list rendering.
         let bidi_payload = br#"{"v":1,"title":"Build\u202E","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
         let plain = String::from_utf8(format_flow_card_plain(bidi_payload).unwrap()).unwrap();
         assert!(plain.contains("Build"), "expected title in {plain:?}");
@@ -3129,24 +3185,94 @@ mod tests {
         assert!(plain.contains("status: ok"), "expected key-value in {plain:?}");
         assert!(plain.contains("all green"), "expected body text in {plain:?}");
 
+        let long_code = "x".repeat(5000);
+        let code_payload = format!(
+            r#"{{"v":1,"nodes":[{{"kind":"code","text":"{long_code}"}}]}}"#
+        );
+        let code_plain =
+            String::from_utf8(format_flow_card_plain(code_payload.as_bytes()).unwrap()).unwrap();
+        assert!(
+            code_plain.contains(&long_code),
+            "code line >4096 bytes must not be truncated"
+        );
+
+        let tiny_progress =
+            br#"{"v":1,"nodes":[{"kind":"progress","label":"Tiny","value":1e-12,"max":1e-12}]}"#;
+        let prog_plain = String::from_utf8(format_flow_card_plain(tiny_progress).unwrap()).unwrap();
+        assert!(prog_plain.contains("Tiny: 100%"), "got {prog_plain:?}");
+
+        let empty_list =
+            br#"{"v":1,"nodes":[{"kind":"list","items":[],"empty_text":"No failed checks"}]}"#;
+        let list_plain = String::from_utf8(format_flow_card_plain(empty_list).unwrap()).unwrap();
+        assert!(
+            list_plain.contains("No failed checks"),
+            "empty list must render empty_text, got {list_plain:?}"
+        );
+
         let valid_payload = br#"{"v":1,"title":"Build","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
         let mut frame = b"\x1b_thurm;flow;".to_vec();
         frame.extend_from_slice(valid_payload);
         frame.extend_from_slice(b"\x1b\\");
+
+        // Compare live stream with an APC against a baseline stream without the APC:
+        // VT grid text and cursor coordinates must remain identical.
+        let mut with_card = b"AB".to_vec();
+        with_card.extend_from_slice(&frame);
+        with_card.extend_from_slice(b"CD");
         s.receive(&server(&ServerMessage::Event(Event::Output {
             pane: 1,
-            data: frame,
+            data: with_card,
         })))
         .unwrap();
+
+        let mut base = Session::new(true);
+        hello_ok(&mut base);
+        attach(&mut base, 1, b"");
+        base.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"ABCD".to_vec(),
+        })))
+        .unwrap();
+
+        assert_eq!(
+            s.panes.get(&1).unwrap().term.screen_text(),
+            base.panes.get(&1).unwrap().term.screen_text(),
+            "live browser fallback must not mutate the VT grid or cursor"
+        );
+        let d_with = s.draw(1).unwrap();
+        let d_base = base.draw(1).unwrap();
+        assert_eq!(d_with.meta.cursor, d_base.meta.cursor);
 
         let term = &s.panes.get(&1).unwrap().term;
         let text = term.screen_text();
         assert!(!text.contains("thurm;flow"), "raw APC must not leak");
         if term.flow_cards().is_empty() {
-            // Standalone browser build (`flow-cards` disabled): fallback text appears on screen.
-            assert!(text.contains("Build"), "expected title in {text:?}");
-            assert!(text.contains("status: ok"), "expected key-value in {text:?}");
-            assert!(text.contains("all green"), "expected body text in {text:?}");
+            // Standalone browser build (`flow-cards` disabled): fallback card is exposed outside
+            // the VT grid.
+            let cards = s.flow_cards(1);
+            assert_eq!(cards.len(), 1);
+            assert!(cards[0].text.contains("Build"));
+            assert!(cards[0].text.contains("status: ok"));
+            assert!(cards[0].text.contains("all green"));
+            assert!(d_with.meta.flow_generation > 0);
+        }
+
+        // Full browser attach snapshot with ordinary text + retained card preserves both without
+        // mutating the restored VT grid.
+        let mut snap_stream = b"hello".to_vec();
+        snap_stream.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap_stream.extend_from_slice(&frame);
+        snap_stream.extend_from_slice(b"world");
+        let mut reattached = Session::new(true);
+        hello_ok(&mut reattached);
+        attach(&mut reattached, 2, &snap_stream);
+        let re_term = &reattached.panes.get(&2).unwrap().term;
+        assert!(re_term.screen_text().contains("helloworld"));
+        if re_term.flow_cards().is_empty() {
+            let cards = reattached.flow_cards(2);
+            assert_eq!(cards.len(), 1);
+            assert!(cards[0].text.contains("Build"));
+            assert_eq!(cards[0].abs_row, 0);
         }
     }
 }

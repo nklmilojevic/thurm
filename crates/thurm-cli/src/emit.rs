@@ -98,6 +98,17 @@ pub enum TableFormat {
     Json,
 }
 
+fn has_auto_apc_marker(
+    pane_id: Option<&std::ffi::OsStr>,
+    tmux: Option<&std::ffi::OsStr>,
+    sty: Option<&std::ffi::OsStr>,
+) -> bool {
+    let has_pane = pane_id.is_some_and(|v| !v.is_empty());
+    let in_multiplexer =
+        tmux.is_some_and(|v| !v.is_empty()) || sty.is_some_and(|v| !v.is_empty());
+    has_pane && !in_multiplexer
+}
+
 fn should_emit_plain(
     plain_flag: bool,
     apc_flag: bool,
@@ -113,7 +124,11 @@ fn should_emit_plain(
 pub fn run(args: EmitArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let spec = build_spec(&args, &mut io::stdin().lock())?;
     let is_tty = io::stdout().is_terminal();
-    let has_thurm_marker = std::env::var_os(thurm_proto::ENV_PANE_ID).is_some_and(|v| !v.is_empty());
+    let has_thurm_marker = has_auto_apc_marker(
+        std::env::var_os(thurm_proto::ENV_PANE_ID).as_deref(),
+        std::env::var_os("TMUX").as_deref(),
+        std::env::var_os("STY").as_deref(),
+    );
     let plain_env = std::env::var("THURM_PLAIN").ok();
     let use_plain = should_emit_plain(
         args.plain,
@@ -612,9 +627,9 @@ fn emit_spec(spec: &FlowCardSpec, plain: bool, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
-fn char_display_width(c: char) -> usize {
+fn is_zero_width_scalar(c: char) -> bool {
     let cp = c as u32;
-    if c.is_control()
+    c.is_control()
         || matches!(
             cp,
             0x0300..=0x036F
@@ -637,13 +652,18 @@ fn char_display_width(c: char) -> usize {
                 | 0x20D0..=0x20FF
                 | 0xFE00..=0xFE0F
                 | 0xFE20..=0xFE2F
+                | 0x1F3FB..=0x1F3FF
                 | 0xE0100..=0xE01EF
         )
-    {
-        return 0;
-    }
-    // East Asian Wide / Fullwidth and common emoji blocks.
-    if matches!(
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+fn is_wide_scalar(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
         cp,
         0x1100..=0x115F
             | 0x2329..=0x232A
@@ -661,15 +681,67 @@ fn char_display_width(c: char) -> usize {
             | 0x1FA00..=0x1FAFF
             | 0x20000..=0x2FFFD
             | 0x30000..=0x3FFFD
-    ) {
-        2
-    } else {
-        1
-    }
+    )
 }
 
 fn display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
+    let mut width = 0usize;
+    let mut last_char_width = 0usize;
+    let mut in_zwj = false;
+    let mut pending_ri = false;
+
+    for c in s.chars() {
+        if c == '\u{200D}' {
+            // Join the following scalar into the current emoji cluster.
+            in_zwj = true;
+            continue;
+        }
+        if c == '\u{FE0F}' {
+            // Emoji presentation selector widens a narrow base glyph to 2 cells.
+            if !in_zwj && last_char_width == 1 {
+                width += 1;
+                last_char_width = 2;
+            }
+            continue;
+        }
+        if c == '\u{FE0E}' {
+            // Text presentation selector narrows a base glyph if still tracked as 2.
+            continue;
+        }
+        if is_zero_width_scalar(c) {
+            continue;
+        }
+        if is_regional_indicator(c) {
+            if in_zwj {
+                in_zwj = false;
+                continue;
+            }
+            if pending_ri {
+                // Pair of regional indicators forms a single 2-cell flag glyph.
+                pending_ri = false;
+                last_char_width = 2;
+            } else {
+                width += 2;
+                last_char_width = 2;
+                pending_ri = true;
+            }
+            continue;
+        }
+        pending_ri = false;
+        if in_zwj {
+            in_zwj = false;
+            // Widening a narrow ZWJ sequence base (e.g. heart/woman) stays within 2 cells.
+            if last_char_width == 1 {
+                width += 1;
+                last_char_width = 2;
+            }
+            continue;
+        }
+        let w = if is_wide_scalar(c) { 2 } else { 1 };
+        width += w;
+        last_char_width = w;
+    }
+    width
 }
 
 fn push_padded_cell(out: &mut String, text: &str, col_width: usize) {
@@ -1223,6 +1295,33 @@ mod tests {
         };
         assert_eq!(col2_pos(lines[0], "Val"), col2_pos(lines[1], "1"));
         assert_eq!(col2_pos(lines[0], "Val"), col2_pos(lines[2], "2"));
+
+        // String-level display width accounts for combining marks, VS16, ZWJ, skin-tone modifiers,
+        // and regional indicator flag pairs.
+        assert_eq!(display_width("e\u{0301}"), 1);
+        assert_eq!(display_width("⚠\u{FE0F}"), 2);
+        assert_eq!(display_width("👍🏽"), 2);
+        assert_eq!(display_width("🇺🇸"), 2);
+        assert_eq!(display_width("👩\u{200D}💻"), 2);
+
+        // Inherited THURM_PANE_ID inside tmux or screen falls back to plain unless --apc is passed.
+        assert!(has_auto_apc_marker(Some("42".as_ref()), None, None));
+        assert!(has_auto_apc_marker(
+            Some("42".as_ref()),
+            Some("".as_ref()),
+            Some("".as_ref())
+        ));
+        assert!(!has_auto_apc_marker(
+            Some("42".as_ref()),
+            Some("/tmp/tmux-1000/default,1,0".as_ref()),
+            None
+        ));
+        assert!(!has_auto_apc_marker(
+            Some("42".as_ref()),
+            None,
+            Some("1234.pts-0.host".as_ref())
+        ));
+        assert!(!has_auto_apc_marker(None, None, None));
 
         // THURM_PLAIN=1 forces plain output even when --apc, TTY, and marker are set.
         assert!(should_emit_plain(false, true, true, true, Some("1")));

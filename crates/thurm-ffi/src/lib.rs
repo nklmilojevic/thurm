@@ -833,6 +833,7 @@ struct PublishedBlocksState {
 
 #[derive(Clone, Debug)]
 struct PublishedFlowState {
+    token: u64,
     local_id: u64,
     term_flow_gen: u64,
     display_offset: usize,
@@ -845,6 +846,7 @@ struct Shared {
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
     published_blocks: Mutex<HashMap<PaneId, PublishedBlocksState>>,
     published_flow: Mutex<HashMap<PaneId, PublishedFlowState>>,
+    next_flow_token: AtomicU64,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
@@ -872,6 +874,7 @@ impl Default for Shared {
             grids: Default::default(),
             published_blocks: Default::default(),
             published_flow: Default::default(),
+            next_flow_token: AtomicU64::new(1),
             locked: Default::default(),
             images: Default::default(),
             locked_images: Default::default(),
@@ -5281,7 +5284,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -5294,7 +5304,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else {
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -5972,25 +5989,38 @@ unsafe fn grid_lock_inner(
                     drop(published);
 
                     let mut published_flow = c.shared.published_flow.lock();
-                    let flow_json = match serialized_flow {
-                        Some(fresh) => {
+                    let next_token = || {
+                        let t = c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed);
+                        if t == 0 {
+                            c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            t
+                        }
+                    };
+                    let prev_matching_flow = published_flow.get(&pane).filter(|prev| {
+                        prev.local_id == local_id
+                            && prev.term_flow_gen == term_flow_gen
+                            && prev.display_offset == display_offset
+                            && prev.alt_screen == alt_screen
+                    });
+                    let (token, flow_json) = match (serialized_flow, prev_matching_flow) {
+                        (Some(fresh), Some(prev)) => {
                             guard.last_captured_flow_key =
                                 Some((local_id, term_flow_gen, display_offset, alt_screen));
-                            fresh
+                            (prev.token, fresh)
                         }
-                        None => published_flow
-                            .get(&pane)
-                            .filter(|prev| {
-                                prev.local_id == local_id
-                                    && prev.term_flow_gen == term_flow_gen
-                                    && prev.display_offset == display_offset
-                                    && prev.alt_screen == alt_screen
-                            })
-                            .and_then(|prev| prev.json.clone()),
+                        (Some(fresh), None) => {
+                            guard.last_captured_flow_key =
+                                Some((local_id, term_flow_gen, display_offset, alt_screen));
+                            (next_token(), fresh)
+                        }
+                        (None, Some(prev)) => (prev.token, prev.json.clone()),
+                        (None, None) => (next_token(), None),
                     };
                     published_flow.insert(
                         pane,
                         PublishedFlowState {
+                            token,
                             local_id,
                             term_flow_gen,
                             display_offset,
@@ -6843,7 +6873,7 @@ pub unsafe extern "C" fn thurm_pane_flow_generation(
     if state.local_id != local.id || state.alt_screen {
         return 0;
     }
-    state.term_flow_gen
+    state.token
 }
 
 #[unsafe(no_mangle)]
@@ -14760,6 +14790,61 @@ command_glob = "sudo *"
         );
         let restored = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
         assert_eq!(restored.as_array().unwrap().len(), 3);
+
+        // Replacing the local terminal instance with one that has the exact same terminal-local
+        // flow_generation() but different card JSON must still allocate a fresh publication token.
+        let gen_before_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        let (target_local_gen, target_cards_json) = {
+            let local = c.shared.local_entry(1).unwrap();
+            let guard = local.pane.lock();
+            let term = &guard.as_ref().unwrap().term;
+            (term.flow_generation(), term.flow_cards().len())
+        };
+        assert_eq!(target_cards_json, 2);
+        {
+            let mut replacement_term = thurm_term::Terminal::new(
+                PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                thurm_term::EngineConfig::default(),
+            );
+            let mut step = 0usize;
+            while replacement_term.flow_generation() < target_local_gen {
+                replacement_term.advance(&thurm_term::encode_flow_apc_frame(
+                    format!(r#"{{"v":1,"id":"rep{step}","nodes":[{{"kind":"text","text":"new"}}]}} "#)
+                        .trim()
+                        .as_bytes(),
+                ));
+                step += 1;
+            }
+            assert_eq!(replacement_term.flow_generation(), target_local_gen);
+            let new_entry = LocalEntry::new(LocalPane {
+                term: replacement_term,
+                view: ClientView::new(),
+                seq: None,
+            });
+            c.shared.locals.lock().insert(1, new_entry);
+        }
+        publish_frame();
+        let gen_after_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        assert_ne!(gen_after_replace, 0);
+        assert_ne!(
+            gen_after_replace, gen_before_replace,
+            "full terminal replacement must invalidate the flow publication token"
+        );
+        let replaced_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(replaced_json[0]["id"], "rep0");
+
+        // Immediate unsubscribe at default warm limit (0) frees published_flow without a follow-up
+        // grid lock.
+        unsafe { thurm_unsubscribe(client, 1) };
+        assert!(
+            !c.shared.published_flow.lock().contains_key(&1),
+            "published_flow must be cleared immediately on unsubscribe at warm_limit == 0"
+        );
 
         // Every fire_frame call observed `entry.pane` unlocked.
         let frames = unsafe { &*probe_ptr }.frames.lock().clone();

@@ -46,6 +46,7 @@ export type DrawMeta = {
   modes: number;
   colors: Colors;
   title: string;
+  flow_generation?: number;
   shift?: number;
   dirty: number[];
   clusters: [number, number, string][];

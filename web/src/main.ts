@@ -335,10 +335,114 @@ let metrics: Metrics;
 let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
+type WebFlowCard = {
+  seq: number;
+  abs_row: number;
+  viewport_row: number | null;
+  text: string;
+};
+
 const views = new Map<
   number,
-  { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean; lastBg?: number }
+  {
+    view: PaneView;
+    el: HTMLElement;
+    cols: number;
+    rows: number;
+    hidden: boolean;
+    lastBg?: number;
+    lastFlowGen?: number;
+    flowOverlay?: HTMLElement;
+    dismissedFlowSeqs?: Set<number>;
+  }
 >();
+
+function syncWebFlowOverlay(
+  v: {
+    el: HTMLElement;
+    flowOverlay?: HTMLElement;
+    dismissedFlowSeqs?: Set<number>;
+  },
+  rows: number,
+  cards: WebFlowCard[],
+) {
+  const dismissed = v.dismissedFlowSeqs ?? (v.dismissedFlowSeqs = new Set());
+  const liveSeqs = new Set(cards.map((c) => c.seq));
+  for (const s of dismissed) if (!liveSeqs.has(s)) dismissed.delete(s);
+  const visible = cards.filter(
+    (c) =>
+      !dismissed.has(c.seq) &&
+      c.viewport_row !== null &&
+      c.viewport_row >= 0 &&
+      c.viewport_row < rows,
+  );
+  if (!visible.length) {
+    v.flowOverlay?.remove();
+    v.flowOverlay = undefined;
+    return;
+  }
+  let container = v.flowOverlay;
+  if (!container) {
+    container = document.createElement("div");
+    container.className = "flow-card-strip";
+    Object.assign(container.style, {
+      position: "absolute",
+      left: "8px",
+      right: "8px",
+      bottom: "8px",
+      maxHeight: "45%",
+      overflowY: "auto",
+      display: "flex",
+      flexDirection: "column",
+      gap: "4px",
+      zIndex: "1",
+      pointerEvents: "auto",
+    });
+    v.el.append(container);
+    v.flowOverlay = container;
+  }
+  container.replaceChildren();
+  for (const card of visible.slice(-8)) {
+    const el = document.createElement("div");
+    Object.assign(el.style, {
+      display: "flex",
+      alignItems: "flex-start",
+      gap: "8px",
+      padding: "6px 8px",
+      borderRadius: "6px",
+      border: "1px solid var(--border, rgba(128,128,128,0.35))",
+      background: "var(--surface, var(--bg, #18181b))",
+      color: "var(--fg, inherit)",
+      font: `${Math.max(11, metrics.size - 1)}px ${metrics.family}`,
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-word",
+    });
+    const pre = document.createElement("div");
+    pre.style.flex = "1";
+    pre.textContent = card.text;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "×";
+    btn.title = "Dismiss card";
+    Object.assign(btn.style, {
+      border: "none",
+      background: "transparent",
+      color: "inherit",
+      opacity: "0.7",
+      cursor: "pointer",
+      fontSize: "14px",
+      lineHeight: "1",
+      padding: "0 2px",
+    });
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      dismissed.add(card.seq);
+      syncWebFlowOverlay(v, rows, cards);
+    });
+    el.append(pre, btn);
+    container.append(el);
+  }
+}
 const chatPanes = new Set<number>();
 const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
 const mediaBlobCache = new MediaBlobCache();
@@ -3820,6 +3924,13 @@ function queueFrame() {
       if (v.lastBg !== meta.colors.background) {
         v.lastBg = meta.colors.background;
         v.el.style.backgroundColor = cssColor(meta.colors.background);
+      }
+      const flowGen = meta.flow_generation ?? 0;
+      if (v.lastFlowGen !== flowGen) {
+        v.lastFlowGen = flowGen;
+        const rawCards = flowGen > 0 ? conn.client?.flow_cards(pane) : undefined;
+        const parsed = rawCards ? (JSON.parse(rawCards) as WebFlowCard[]) : [];
+        syncWebFlowOverlay(v, meta.rows, parsed);
       }
       if (copyStates.has(pane)) {
         const raw = conn.client?.copy_mode_state(pane);

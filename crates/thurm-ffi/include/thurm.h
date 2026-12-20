@@ -808,9 +808,10 @@ char *thurm_pane_block_output_text(thurm_client *client, thurm_pane_id pane, uin
 char *thurm_pane_block_failure_context_json(thurm_client *client, thurm_pane_id pane,
                                             uint64_t block_id);
 
-/* Current flow-card change token for the pane's local terminal instance, paired with the
- * latest published grid snapshot; compare for equality. It can reset when the local terminal
- * is replaced. Returns 0 if `client` is NULL, `pane` has no published local terminal snapshot,
+/* Per-client publication change token for flow cards on `pane`, paired with the latest
+ * published grid snapshot; compare for equality. A fresh nonzero token is allocated whenever
+ * the published flow state changes (including when a full attach replaces the local terminal
+ * instance). Returns 0 if `client` is NULL, `pane` has no published local terminal snapshot,
  * or the published snapshot is on the alternate screen. */
 uint64_t thurm_pane_flow_generation(thurm_client *client, thurm_pane_id pane);
 

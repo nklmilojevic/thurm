@@ -288,5 +288,51 @@ final class FlowCardTests: XCTestCase {
         )
         let btnHost = NSHostingView(rootView: overlay)
         XCTAssertGreaterThan(btnHost.fittingSize.height, FlowCardOverlayView.estimatedHeaderHeight)
+
+        // Smooth-scrolling bottom-packed cards by more than the 4pt gap must keep them disjoint
+        // without triggering a refetch.
+        let p1 = FlowCardInfo(seq: 20, title: "Pack1", nodes: [.text(text: "one", tone: .neutral, style: .body, multiline: false)], absRow: 22, viewportRow: 22)
+        let p2 = FlowCardInfo(seq: 21, title: "Pack2", nodes: [.text(text: "two", tone: .neutral, style: .body, multiline: false)], absRow: 23, viewportRow: 23)
+        let beforePackFetches = fetchCount
+        view.flowGenerationFetcherForTesting = { _ in 3 }
+        view.flowCardsFetcherForTesting = { _ in
+            fetchCount += 1
+            return [p1, p2]
+        }
+        view.flowCardAnchorOffsetOverrideForTesting = 0
+        view.refreshFlowCards()
+        XCTAssertEqual(fetchCount, beforePackFetches + 1)
+        view.flowCardAnchorOffsetOverrideForTesting = 18
+        view.refreshFlowCards()
+        XCTAssertEqual(fetchCount, beforePackFetches + 1, "reposition must not refetch packed cards")
+        guard let hp1 = view.flowCardHostViews[20],
+              let hp2 = view.flowCardHostViews[21]
+        else { return XCTFail("expected packed cards mounted") }
+        XCTAssertLessThanOrEqual(hp1.frame.maxY, hp2.frame.minY, "bottom-packed cards must stay disjoint on smooth scroll")
+
+        // Short pane with multiple same-row cards mounts a bounded scrollable stack so every
+        // header stays individually reachable without overlapping or clipping.
+        view.frame = NSRect(x: 0, y: 0, width: 640, height: 80)
+        view.bounds = NSRect(x: 0, y: 0, width: 640, height: 80)
+        let s1 = FlowCardInfo(seq: 30, title: "Short1", nodes: [], absRow: 0, viewportRow: 0)
+        let s2 = FlowCardInfo(seq: 31, title: "Short2", nodes: [], absRow: 0, viewportRow: 0)
+        let s3 = FlowCardInfo(seq: 32, title: "Short3", nodes: [], absRow: 1, viewportRow: 1)
+        view.flowGenerationFetcherForTesting = { _ in 4 }
+        view.flowCardsFetcherForTesting = { _ in [s1, s2, s3] }
+        view.flowCardAnchorOffsetOverrideForTesting = 0
+        view.refreshFlowCards()
+        XCTAssertTrue(view.flowCardUsingScrollStack, "short pane with 3 headers must use scroll stack")
+        guard let stackScroll = view.flowCardStackScrollView,
+              let docView = stackScroll.documentView,
+              let hs1 = view.flowCardHostViews[30],
+              let hs2 = view.flowCardHostViews[31],
+              let hs3 = view.flowCardHostViews[32]
+        else { return XCTFail("expected scroll stack and all 3 short-pane cards") }
+        XCTAssertTrue(hs1.superview === docView)
+        XCTAssertTrue(hs2.superview === docView)
+        XCTAssertTrue(hs3.superview === docView)
+        XCTAssertLessThanOrEqual(hs1.frame.maxY, hs2.frame.minY)
+        XCTAssertLessThanOrEqual(hs2.frame.maxY, hs3.frame.minY)
+        XCTAssertLessThanOrEqual(hs3.frame.maxY, docView.bounds.height)
     }
 }

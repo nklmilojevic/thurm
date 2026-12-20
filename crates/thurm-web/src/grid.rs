@@ -23,6 +23,10 @@ pub struct Grid {
     meta: Meta,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Everything but the cells, for the page (JSON).
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct Meta {
@@ -34,6 +38,8 @@ pub struct Meta {
     pub modes: u32,
     pub colors: FrameColors,
     pub title: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub flow_generation: u64,
 }
 
 /// What changed since the last [`Grid::take_draw`].
@@ -173,6 +179,7 @@ impl Grid {
             modes: f.modes,
             colors: f.colors,
             title: f.title,
+            flow_generation: m.flow_generation,
         };
     }
 

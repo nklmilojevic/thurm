@@ -323,6 +323,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var lastFlowCardsThemeKey: FlowCardThemeKey?
     var lastFlowCardsAnchorOffset: CGFloat?
     var flowCardBaseYPositions: [UInt64: CGFloat] = [:]
+    var flowCardCachedLayout: [(seq: UInt64, baseAnchorY: CGFloat, height: CGFloat)] = []
+    var flowCardStackScrollView: NSScrollView?
+    var flowCardUsingScrollStack: Bool = false
     var flowCardOverlayState = FlowCardOverlayState()
     var flowCardHostViews: [UInt64: FlowCardHostingView] = [:]
     var flowGenerationFetcherForTesting: ((PaneKey) -> UInt64)?

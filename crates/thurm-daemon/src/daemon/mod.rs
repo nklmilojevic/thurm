@@ -593,7 +593,9 @@ impl PendingAttach {
     pub(super) fn commit(self) {
         let mut current = self;
         for attempt in 0..4usize {
-            let mut state = current.snap.serialize();
+            let max_snap_bytes =
+                thurm_proto::codec::MAX_ATTACH_BYTES.saturating_sub(current.carry.len());
+            let mut state = current.snap.serialize_with_max_bytes(max_snap_bytes);
             state.extend_from_slice(&current.carry);
             let mut st = current.pane.state.lock();
             if st.is_hidden() {
