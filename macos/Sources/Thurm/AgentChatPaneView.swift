@@ -2031,6 +2031,10 @@ private struct AgentChatBottomStackView: View {
                     Spacer()
                     if !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button("Queue Follow-Up") {
+                            if !draftState.attachments.isEmpty {
+                                draftState.composerBannerError = "Attachments are not supported in ACP steering mode yet."
+                                return
+                            }
                             let text = draftState.draftText
                             draftState.clearDraft()
                             store.steerAcpPrompt(pane: pane, text: text, delivery: .followUp) { err in

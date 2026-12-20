@@ -4944,6 +4944,7 @@ impl Daemon {
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
+        self.acp.close_all();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
             self.remove_sealed_file(stale);

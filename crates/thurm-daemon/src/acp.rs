@@ -134,7 +134,7 @@ impl AcpManager {
         self.start_with_command(daemon, req, agent, cwd, cmd)
     }
 
-    fn start_with_command(
+    pub(crate) fn start_with_command(
         &self,
         daemon: &Arc<Daemon>,
         req: AcpStartRequest,
@@ -501,15 +501,17 @@ impl AcpManager {
                 .ok_or_else(|| "ACP session is not initialized yet".to_owned())?
         };
         let (tx, rx) = crossbeam_channel::bounded::<Result<String, String>>(1);
-        let req_id = session
-            .client
-            .session_fork(
-                &sid,
-                &session.cwd,
-                Some((&req.message_id, req.fingerprint.as_deref(), req.occurrence)),
-            )
-            .map_err(|e| format!("ACP rewind failed: {e}"))?;
+        let req_id = session.client.reserve_request_id();
         session.state.lock().pending_forks.insert(req_id, tx);
+        if let Err(e) = session.client.session_fork_with_id(
+            req_id,
+            &sid,
+            &session.cwd,
+            Some((&req.message_id, req.fingerprint.as_deref(), req.occurrence)),
+        ) {
+            session.state.lock().pending_forks.remove(&req_id);
+            return Err(format!("ACP rewind failed: {e}"));
+        }
 
         match rx.recv_timeout(INIT_TIMEOUT) {
             Ok(Ok(new_sid)) => {
@@ -567,11 +569,15 @@ impl AcpManager {
             .as_deref()
             .map(|id| (id, req.fingerprint.as_deref(), req.occurrence));
         let (tx, rx) = crossbeam_channel::bounded::<Result<String, String>>(1);
-        let req_id = session
-            .client
-            .session_fork(&sid, &session.cwd, cut)
-            .map_err(|e| format!("ACP fork failed: {e}"))?;
+        let req_id = session.client.reserve_request_id();
         session.state.lock().pending_forks.insert(req_id, tx);
+        if let Err(e) = session
+            .client
+            .session_fork_with_id(req_id, &sid, &session.cwd, cut)
+        {
+            session.state.lock().pending_forks.remove(&req_id);
+            return Err(format!("ACP fork failed: {e}"));
+        }
 
         let forked_sid = match rx.recv_timeout(INIT_TIMEOUT) {
             Ok(Ok(new_sid)) => new_sid,
@@ -669,6 +675,11 @@ fn validate_start_request(req: &AcpStartRequest) -> Result<(), String> {
     }
     if !req.add_dirs.is_empty() {
         return Err("add_dirs is not supported for ACP start yet".into());
+    }
+    if req.prompt.as_deref().is_some_and(|p| p.len() > MAX_PROMPT_BYTES) {
+        return Err(format!(
+            "prompt text exceeds maximum size ({MAX_PROMPT_BYTES} bytes)"
+        ));
     }
     Ok(())
 }
@@ -1643,7 +1654,7 @@ fn broadcast_acp_notice(daemon: &Arc<Daemon>, state: &AcpStateNotice) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -1758,7 +1769,7 @@ mod tests {
         );
     }
 
-    const DAEMON_MOCK_ENV: &str = "THURM_DAEMON_ACP_MOCK_SERVER";
+    pub(crate) const DAEMON_MOCK_ENV: &str = "THURM_DAEMON_ACP_MOCK_SERVER";
 
     fn run_daemon_mock_server() {
         use std::io::{BufRead, BufReader, Write};
@@ -1918,6 +1929,16 @@ mod tests {
             ..req.clone()
         };
         assert!(validate_start_request(&bad).is_err());
+        let oversized_prompt = AcpStartRequest {
+            prompt: Some("x".repeat(MAX_PROMPT_BYTES + 1)),
+            ..req.clone()
+        };
+        assert!(validate_start_request(&oversized_prompt).is_err());
+        let exact_max_prompt = AcpStartRequest {
+            prompt: Some("x".repeat(MAX_PROMPT_BYTES)),
+            ..req.clone()
+        };
+        assert!(validate_start_request(&exact_max_prompt).is_ok());
 
         let resp = daemon
             .acp

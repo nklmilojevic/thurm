@@ -927,6 +927,8 @@ pub fn method_blocks(method: &str) -> bool {
             | method::BROWSER_WAIT
             | method::UI_PANEL_ACTION
             | method::ACP_START
+            | method::ACP_REWIND
+            | method::ACP_FORK
             | method::ACP_CLOSE
             | method::ACP_AGENTS
     )
@@ -1986,6 +1988,8 @@ mod tests {
         assert!(!method_blocks(method::UI_WIDGETS_LIST));
         assert!(method_blocks(method::UI_PANEL_ACTION));
         assert!(method_blocks(method::ACP_START));
+        assert!(method_blocks(method::ACP_REWIND));
+        assert!(method_blocks(method::ACP_FORK));
         assert!(method_blocks(method::ACP_CLOSE));
         assert!(method_blocks(method::ACP_AGENTS));
 

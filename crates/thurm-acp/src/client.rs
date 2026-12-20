@@ -317,6 +317,12 @@ impl AcpClient {
         self.send_request(RequestKind::SessionResume, "session/resume", params)
     }
 
+    /// Reserve an outbound JSON-RPC request id before sending so callers can register
+    /// response correlation state without racing fast replies.
+    pub fn reserve_request_id(&self) -> u64 {
+        self.conn.next_request_id()
+    }
+
     /// Send `session/fork`, optionally carrying `_meta.jetbrains.air.fork` message-cut info.
     pub fn session_fork(
         &self,
@@ -324,6 +330,19 @@ impl AcpClient {
         cwd: &Path,
         message_cut: Option<(&str, Option<&str>, Option<u32>)>,
     ) -> Result<u64, RpcTransportError> {
+        let id = self.reserve_request_id();
+        self.session_fork_with_id(id, session_id, cwd, message_cut)?;
+        Ok(id)
+    }
+
+    /// Send `session/fork` using a pre-allocated request id from [`Self::reserve_request_id`].
+    pub fn session_fork_with_id(
+        &self,
+        id: u64,
+        session_id: &str,
+        cwd: &Path,
+        message_cut: Option<(&str, Option<&str>, Option<u32>)>,
+    ) -> Result<(), RpcTransportError> {
         let mut params = Map::new();
         params.insert("sessionId".into(), json!(session_id));
         params.insert("cwd".into(), json!(cwd.to_string_lossy()));
@@ -332,7 +351,8 @@ impl AcpClient {
             let meta = ext::fork_meta(msg_id, fp, occ);
             params.insert("_meta".into(), Value::Object(meta));
         }
-        self.send_request(
+        self.send_request_with_id(
+            id,
             RequestKind::SessionFork,
             "session/fork",
             Value::Object(params),
@@ -409,13 +429,24 @@ impl AcpClient {
         method: &str,
         params: Value,
     ) -> Result<u64, RpcTransportError> {
-        let id = self.conn.next_request_id();
+        let id = self.reserve_request_id();
+        self.send_request_with_id(id, kind, method, params)?;
+        Ok(id)
+    }
+
+    fn send_request_with_id(
+        &self,
+        id: u64,
+        kind: RequestKind,
+        method: &str,
+        params: Value,
+    ) -> Result<(), RpcTransportError> {
         self.pending.lock().insert(id, kind);
         if let Err(err) = self.conn.request_with_id(id, method, params) {
             self.pending.lock().remove(&id);
             return Err(err);
         }
-        Ok(id)
+        Ok(())
     }
 
     fn decode_incoming(&self, incoming: Incoming) -> Option<AcpEvent> {
