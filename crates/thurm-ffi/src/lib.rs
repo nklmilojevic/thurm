@@ -165,6 +165,7 @@ struct Grid {
     /// Last `(local_entry_id, term_blocks_generation, display_offset, alt_screen)` whose
     /// paired command-block JSON was captured alongside a published grid snapshot.
     last_captured_blocks_key: Option<(u64, u64, usize, bool)>,
+    last_captured_flow_key: Option<(u64, u64, usize, bool)>,
 }
 
 /// Moves the rows of a `cols`×`rows` grid down by `shift` (up when negative), in place.
@@ -691,6 +692,7 @@ impl Subscriptions {
                 let mut locals = shared.locals.lock();
                 let removed = locals.remove(&old);
                 shared.published_blocks.lock().remove(&old);
+                shared.published_flow.lock().remove(&old);
                 removed
             };
             if let Some(old_entry) = old_entry {
@@ -829,10 +831,22 @@ struct PublishedBlocksState {
     payload: Option<PublishedBlocksPayload>,
 }
 
+#[derive(Clone, Debug)]
+struct PublishedFlowState {
+    token: u64,
+    local_id: u64,
+    term_flow_gen: u64,
+    display_offset: usize,
+    alt_screen: bool,
+    json: Option<Arc<str>>,
+}
+
 struct Shared {
     pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
     published_blocks: Mutex<HashMap<PaneId, PublishedBlocksState>>,
+    published_flow: Mutex<HashMap<PaneId, PublishedFlowState>>,
+    next_flow_token: AtomicU64,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
@@ -859,6 +873,8 @@ impl Default for Shared {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             grids: Default::default(),
             published_blocks: Default::default(),
+            published_flow: Default::default(),
+            next_flow_token: AtomicU64::new(1),
             locked: Default::default(),
             images: Default::default(),
             locked_images: Default::default(),
@@ -924,6 +940,7 @@ impl Shared {
             let mut locals = self.locals.lock();
             let drained = locals.drain().collect();
             self.published_blocks.lock().clear();
+            self.published_flow.lock().clear();
             drained
         };
         entries.extend(self.retained_pending.lock().drain());
@@ -2739,6 +2756,7 @@ fn evict_warm_overflow(shared: &Arc<Shared>, pane: PaneId, entry: &Arc<LocalEntr
         if locals.get(&pane).is_some_and(|cur| Arc::ptr_eq(cur, entry)) {
             let old = locals.remove(&pane);
             shared.published_blocks.lock().remove(&pane);
+            shared.published_flow.lock().remove(&pane);
             old
         } else {
             None
@@ -4342,6 +4360,7 @@ fn evict_local_pane_cache(shared: &Shared, pane: PaneId) {
         let mut locals = shared.locals.lock();
         let removed = locals.remove(&pane);
         shared.published_blocks.lock().remove(&pane);
+        shared.published_flow.lock().remove(&pane);
         removed
     };
     if let Some(old) = old {
@@ -5274,7 +5293,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -5287,7 +5313,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else {
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -5320,6 +5353,7 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
         let mut locals = c.shared.locals.lock();
         let removed = locals.remove(&pane);
         c.shared.published_blocks.lock().remove(&pane);
+        c.shared.published_flow.lock().remove(&pane);
         removed
     };
     if let Some(old) = old {
@@ -5782,9 +5816,11 @@ unsafe fn grid_lock_inner(
         Live {
             local_id: u64,
             term_blocks_gen: u64,
+            term_flow_gen: u64,
             display_offset: usize,
             alt_screen: bool,
             captured_blocks: Option<Option<Vec<thurm_term::CommandBlockView>>>,
+            captured_flow: Option<Option<Vec<thurm_term::FlowCardView>>>,
         },
         Held,
         Missing,
@@ -5796,6 +5832,13 @@ unsafe fn grid_lock_inner(
         .lock()
         .contains_key(&pane)
         .then_some(guard.last_captured_blocks_key)
+        .flatten();
+    let prev_flow_key = c
+        .shared
+        .published_flow
+        .lock()
+        .contains_key(&pane)
+        .then_some(guard.last_captured_flow_key)
         .flatten();
     let grid_had_frame = guard.has_frame;
 
@@ -5810,6 +5853,7 @@ unsafe fn grid_lock_inner(
                         BlocksSourceState::Held
                     } else {
                         let term_blocks_gen = l.term.blocks_generation();
+                        let term_flow_gen = l.term.flow_generation();
                         let display_offset = l.term.display_offset();
                         let alt_screen = l.term.is_alt_screen();
                         let key = (local_id, term_blocks_gen, display_offset, alt_screen);
@@ -5824,12 +5868,26 @@ unsafe fn grid_lock_inner(
                         } else {
                             None
                         };
+                        let flow_key = (local_id, term_flow_gen, display_offset, alt_screen);
+                        let captured_flow = if (snap.is_some() || grid_had_frame)
+                            && prev_flow_key != Some(flow_key)
+                        {
+                            Some(if alt_screen {
+                                None
+                            } else {
+                                Some(l.term.flow_cards())
+                            })
+                        } else {
+                            None
+                        };
                         BlocksSourceState::Live {
                             local_id,
                             term_blocks_gen,
+                            term_flow_gen,
                             display_offset,
                             alt_screen,
                             captured_blocks,
+                            captured_flow,
                         }
                     };
                     (snap, blocks_source)
@@ -5865,9 +5923,11 @@ unsafe fn grid_lock_inner(
         BlocksSourceState::Live {
             local_id,
             term_blocks_gen,
+            term_flow_gen,
             display_offset,
             alt_screen,
             captured_blocks,
+            captured_flow,
         } => {
             let source = (local_id, term_blocks_gen);
             let blocks_changed = match guard.last_blocks_source {
@@ -5894,6 +5954,13 @@ unsafe fn grid_lock_inner(
             if guard.has_frame {
                 let serialized = captured_blocks
                     .map(|opt| opt.map(|blocks| PublishedBlocksPayload::from_blocks(&blocks)));
+                let serialized_flow: Option<Option<Arc<str>>> = captured_flow.map(|opt| {
+                    opt.map(|cards| {
+                        let arr: Vec<serde_json::Value> =
+                            cards.iter().map(flow_card_view_json).collect();
+                        Arc::from(serde_json::Value::Array(arr).to_string())
+                    })
+                });
                 // Coordinate with `locals` so a concurrent eviction (`evict_warm_overflow`,
                 // `evict_excess`, `stash_retained`, `thurm_evict_pane`) cannot be overwritten by
                 // an in-flight grid lock for the evicted `LocalEntry`.
@@ -5928,14 +5995,59 @@ unsafe fn grid_lock_inner(
                             payload,
                         },
                     );
+                    drop(published);
+
+                    let mut published_flow = c.shared.published_flow.lock();
+                    let next_token = || {
+                        let t = c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed);
+                        if t == 0 {
+                            c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            t
+                        }
+                    };
+                    let prev_matching_flow = published_flow.get(&pane).filter(|prev| {
+                        prev.local_id == local_id
+                            && prev.term_flow_gen == term_flow_gen
+                            && prev.display_offset == display_offset
+                            && prev.alt_screen == alt_screen
+                    });
+                    let (token, flow_json) = match (serialized_flow, prev_matching_flow) {
+                        (Some(fresh), Some(prev)) => {
+                            guard.last_captured_flow_key =
+                                Some((local_id, term_flow_gen, display_offset, alt_screen));
+                            (prev.token, fresh)
+                        }
+                        (Some(fresh), None) => {
+                            guard.last_captured_flow_key =
+                                Some((local_id, term_flow_gen, display_offset, alt_screen));
+                            (next_token(), fresh)
+                        }
+                        (None, Some(prev)) => (prev.token, prev.json.clone()),
+                        (None, None) => (next_token(), None),
+                    };
+                    published_flow.insert(
+                        pane,
+                        PublishedFlowState {
+                            token,
+                            local_id,
+                            term_flow_gen,
+                            display_offset,
+                            alt_screen,
+                            json: flow_json,
+                        },
+                    );
                 } else {
                     guard.last_captured_blocks_key = None;
+                    guard.last_captured_flow_key = None;
                 }
             }
         }
         BlocksSourceState::Missing => {
             guard.last_captured_blocks_key = None;
+            guard.last_captured_flow_key = None;
             c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
             if guard.last_blocks_source.take().is_some() {
                 guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
                 if !had_snap && guard.has_frame {
@@ -6733,6 +6845,72 @@ pub unsafe extern "C" fn thurm_pane_block_failure_context_json(
         Some(ctx) => into_c(block_failure_context_json(&ctx).to_string()),
         None => std::ptr::null_mut(),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-Band Rich Flow Output Cards
+// ---------------------------------------------------------------------------------------------
+
+fn flow_card_view_json(card: &thurm_term::FlowCardView) -> serde_json::Value {
+    let nodes: serde_json::Value =
+        serde_json::from_str(&card.nodes_json).unwrap_or_else(|_| serde_json::json!([]));
+    serde_json::json!({
+        "id": card.id,
+        "seq": card.seq,
+        "title": card.title,
+        "icon": card.icon,
+        "nodes": nodes,
+        "abs_row": card.abs_row,
+        "viewport_row": card.viewport_row,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_generation(
+    client: *mut thurm_client,
+    pane: u64,
+) -> u64 {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return 0;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return 0;
+    };
+    let published = c.shared.published_flow.lock();
+    let Some(state) = published.get(&pane) else {
+        return 0;
+    };
+    if state.local_id != local.id || state.alt_screen {
+        return 0;
+    }
+    state.token
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_cards_json(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let json = {
+        let published = c.shared.published_flow.lock();
+        let Some(state) = published.get(&pane) else {
+            return std::ptr::null_mut();
+        };
+        if state.local_id != local.id || state.alt_screen {
+            return std::ptr::null_mut();
+        }
+        state.json.clone()
+    };
+    let Some(json) = json else {
+        return std::ptr::null_mut();
+    };
+    into_c(json.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -14323,6 +14501,8 @@ command_glob = "sudo *"
             assert!(!thurm_pane_block_set_folded(std::ptr::null_mut(), 1, 1, true));
             assert!(thurm_pane_block_output_text(std::ptr::null_mut(), 1, 1, 0).is_null());
             assert!(thurm_pane_block_failure_context_json(std::ptr::null_mut(), 1, 1).is_null());
+            assert_eq!(thurm_pane_flow_generation(std::ptr::null_mut(), 1), 0);
+            assert!(thurm_pane_flow_cards_json(std::ptr::null_mut(), 1).is_null());
         }
 
         let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -14533,13 +14713,71 @@ command_glob = "sudo *"
         assert!(!tail3.contains("row-0\n"), "older rows should be truncated: {tail3:?}");
         assert!(!fail3["command"].as_str().unwrap().contains("SECRET_CMD"));
 
-        // Alt-screen returns NULL / -1 / false; exiting alt-screen restores primary blocks.
+        // Emit a flow card through the production grid publish path (no manual sync calls).
+        let publish_frame = || {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let locked = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(locked);
+            unsafe { thurm_grid_unlock(client, 1) };
+        };
+        publish_frame();
+        let flow_gen_before = unsafe { thurm_pane_flow_generation(client, 1) };
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            let flow_apc = thurm_term::encode_flow_apc_frame(
+                br#"{"v":1,"id":"f1","title":"Check","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
+            );
+            guard.as_mut().unwrap().term.advance(&flow_apc);
+        }
+        publish_frame();
+        let flow_gen_with_card = unsafe { thurm_pane_flow_generation(client, 1) };
+        assert_ne!(flow_gen_with_card, flow_gen_before);
+        let flow_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(flow_json.as_array().unwrap().len(), 1);
+        assert_eq!(flow_json[0]["id"], "f1");
+        assert_eq!(flow_json[0]["seq"], 1);
+        assert_eq!(flow_json[0]["title"], "Check");
+        assert_eq!(flow_json[0]["icon"], "checkmark.circle");
+        assert_eq!(flow_json[0]["nodes"][0]["kind"], "badge");
+        assert_eq!(flow_json[0]["nodes"][0]["text"], "ok");
+
+        // A card emitted during DEC 2026 synchronized output must NOT be published until release.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            let term = &mut guard.as_mut().unwrap().term;
+            term.test_freeze_time();
+            let mut sync_seq = b"\x1b[?2026h".to_vec();
+            sync_seq.extend_from_slice(&thurm_term::encode_flow_apc_frame(
+                br#"{"v":1,"id":"sync1","nodes":[{"kind":"text","text":"held"}]}"#,
+            ));
+            term.advance(&sync_seq);
+        }
+        publish_frame();
+        assert_eq!(unsafe { thurm_pane_flow_generation(client, 1) }, flow_gen_with_card);
+        let held_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(held_json.as_array().unwrap().len(), 1);
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?2026l");
+        }
+        publish_frame();
+        let released_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(released_json.as_array().unwrap().len(), 2);
+
+        // Alt-screen returns NULL / -1 / false; exiting alt-screen restores primary blocks & cards.
         {
             let local = c.shared.local_entry(1).unwrap();
             let mut guard = local.pane.lock();
             guard.as_mut().unwrap().term.advance(b"\x1b[?1049h");
         }
+        publish_frame();
         unsafe {
+            assert_eq!(thurm_pane_flow_generation(client, 1), 0);
+            assert!(thurm_pane_flow_cards_json(client, 1).is_null());
             assert!(thurm_pane_blocks_json(client, 1).is_null());
             assert_eq!(thurm_pane_block_toggle_fold(client, 1, b2_id), -1);
             assert!(!thurm_pane_block_set_folded(client, 1, b2_id, true));
@@ -14551,8 +14789,72 @@ command_glob = "sudo *"
             let mut guard = local.pane.lock();
             guard.as_mut().unwrap().term.advance(b"\x1b[?1049l");
         }
+        publish_frame();
+        assert_ne!(unsafe { thurm_pane_flow_generation(client, 1) }, 0);
+        assert_eq!(
+            take_json(unsafe { thurm_pane_flow_cards_json(client, 1) })
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         let restored = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
         assert_eq!(restored.as_array().unwrap().len(), 3);
+
+        // Replacing the local terminal instance with one that has the exact same terminal-local
+        // flow_generation() but different card JSON must still allocate a fresh publication token.
+        let gen_before_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        let (target_local_gen, target_cards_json) = {
+            let local = c.shared.local_entry(1).unwrap();
+            let guard = local.pane.lock();
+            let term = &guard.as_ref().unwrap().term;
+            (term.flow_generation(), term.flow_cards().len())
+        };
+        assert_eq!(target_cards_json, 2);
+        {
+            let mut replacement_term = thurm_term::Terminal::new(
+                PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                thurm_term::EngineConfig::default(),
+            );
+            let mut step = 0usize;
+            while replacement_term.flow_generation() < target_local_gen {
+                replacement_term.advance(&thurm_term::encode_flow_apc_frame(
+                    format!(r#"{{"v":1,"id":"rep{step}","nodes":[{{"kind":"text","text":"new"}}]}} "#)
+                        .trim()
+                        .as_bytes(),
+                ));
+                step += 1;
+            }
+            assert_eq!(replacement_term.flow_generation(), target_local_gen);
+            let new_entry = LocalEntry::new(LocalPane {
+                term: replacement_term,
+                view: ClientView::new(),
+                seq: None,
+            });
+            c.shared.locals.lock().insert(1, new_entry);
+        }
+        publish_frame();
+        let gen_after_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        assert_ne!(gen_after_replace, 0);
+        assert_ne!(
+            gen_after_replace, gen_before_replace,
+            "full terminal replacement must invalidate the flow publication token"
+        );
+        let replaced_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(replaced_json[0]["id"], "rep0");
+
+        // Immediate unsubscribe at default warm limit (0) frees published_flow without a follow-up
+        // grid lock.
+        unsafe { thurm_unsubscribe(client, 1) };
+        assert!(
+            !c.shared.published_flow.lock().contains_key(&1),
+            "published_flow must be cleared immediately on unsubscribe at warm_limit == 0"
+        );
 
         // Every fire_frame call observed `entry.pane` unlocked.
         let frames = unsafe { &*probe_ptr }.frames.lock().clone();

@@ -36,6 +36,7 @@ struct LocalPane {
     view: ClientView,
     grid: Grid,
     seq: Option<u64>,
+    attach_rev: u64,
 }
 
 impl LocalPane {
@@ -58,6 +59,7 @@ pub struct Session {
     events: Vec<serde_json::Value>,
     pending_frame_panes: HashSet<PaneId>,
     next_id: u64,
+    next_attach_rev: u64,
     hello_id: u64,
     panes: HashMap<PaneId, LocalPane>,
     retained: HashMap<PaneId, LocalPane>,
@@ -150,6 +152,7 @@ impl Session {
             events: Vec::new(),
             pending_frame_panes: HashSet::new(),
             next_id: 1,
+            next_attach_rev: 0,
             hello_id: 0,
             panes: HashMap::new(),
             retained: HashMap::new(),
@@ -470,8 +473,11 @@ impl Session {
         let mut term = Terminal::new(size, self.engine.clone());
         // A browser reads no files; the daemon has replaced the pane's own media.
         term.set_reads_media(false);
+        term.set_flow_plain_fallback(Some(format_flow_card_plain));
         term.replay(state);
         let _ = term.drain_events();
+        self.next_attach_rev = self.next_attach_rev.wrapping_add(1);
+        let attach_rev = self.next_attach_rev;
         self.panes.insert(
             pane,
             LocalPane {
@@ -479,6 +485,7 @@ impl Session {
                 view: ClientView::new(),
                 grid: Grid::default(),
                 seq: None,
+                attach_rev,
             },
         );
         self.frame_event(pane);
@@ -1076,8 +1083,46 @@ impl Session {
         if let Some(snap) = p.term.snapshot(pane, &mut p.view) {
             p.grid.apply(snap.frame);
         }
-        let draw = p.grid.take_draw();
+        let mut draw = p.grid.take_draw();
+        draw.meta.attach_rev = p.attach_rev;
+        draw.meta.flow_generation = p.term.flow_generation();
         (!draw.dirty.is_empty() || draw.meta.cols > 0).then_some(draw)
+    }
+
+    /// Plain-text fallback flow cards for `pane` (empty when none or on the alternate screen).
+    pub fn flow_cards(&self, pane: PaneId) -> Vec<thurm_term::PlainFlowCardView> {
+        self.panes
+            .get(&pane)
+            .map(|p| p.term.plain_flow_cards())
+            .unwrap_or_default()
+    }
+
+    /// JSON object `{ live_seqs, cards }` for `pane`, or `None` when no cards are live or on the
+    /// alternate screen. Offscreen card text is never cloned or serialized.
+    pub fn flow_cards_json(&self, pane: PaneId) -> Option<String> {
+        let p = self.panes.get(&pane)?;
+        let (live_seqs, visible) = p.term.plain_flow_cards_viewport();
+        if live_seqs.is_empty() {
+            return None;
+        }
+        let cards: Vec<serde_json::Value> = visible
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "seq": c.seq,
+                    "abs_row": c.abs_row,
+                    "viewport_row": c.viewport_row,
+                    "text": c.text,
+                })
+            })
+            .collect();
+        Some(
+            json!({
+                "live_seqs": live_seqs,
+                "cards": cards,
+            })
+            .to_string(),
+        )
     }
 
     /// Repaint everything on the next draw (a new canvas or font).
@@ -1118,6 +1163,219 @@ impl Session {
             self.frame_event(pane);
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn format_flow_card_plain(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(payload).ok()?;
+    let out = crate::wasm::format_flow_card_plain_js(raw);
+    (!out.is_empty()).then(|| out.into_bytes())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn push_safe_flow_text(out: &mut String, s: &str, max_bytes: usize) {
+    let start = out.len();
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\r' => continue,
+            '\n' | '\t' => ' ',
+            c => c,
+        };
+        if thurm_proto::ext::is_forbidden_flow_scalar(mapped, false) {
+            continue;
+        }
+        if out.len() - start + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_flow_node_plain(
+    node: &serde_json::Value,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut String,
+) {
+    if depth > thurm_proto::ext::WIDGET_MAX_DEPTH || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Some(kind) = node.get("kind").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let line = |out: &mut String, s: &str, max_bytes: usize| {
+        push_safe_flow_text(out, s, max_bytes);
+        out.push('\n');
+    };
+    match kind {
+        "text" | "markdown" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'), 4096);
+                }
+            }
+        }
+        "code" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'), thurm_proto::ext::WIDGET_MAX_CODE_BYTES);
+                }
+            }
+        }
+        "diff" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'), thurm_proto::ext::WIDGET_MAX_DIFF_BYTES);
+                }
+            }
+        }
+        "key_value" => {
+            let k = node.get("key").and_then(serde_json::Value::as_str).unwrap_or("");
+            let v = node.get("value").and_then(serde_json::Value::as_str).unwrap_or("");
+            push_safe_flow_text(out, k, 256);
+            out.push_str(": ");
+            push_safe_flow_text(out, v, 1024);
+            out.push('\n');
+        }
+        "badge" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                out.push('[');
+                push_safe_flow_text(out, t, 256);
+                out.push_str("]\n");
+            }
+        }
+        "button" => {
+            if let Some(t) = node.get("label").and_then(serde_json::Value::as_str) {
+                out.push('[');
+                push_safe_flow_text(out, t, 256);
+                out.push_str("]\n");
+            }
+        }
+        "progress" => {
+            let label = node.get("label").and_then(serde_json::Value::as_str).unwrap_or("Progress");
+            let raw_val = node.get("value").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let val = if raw_val.is_finite() { raw_val } else { 0.0 };
+            let max = node
+                .get("max")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or(1.0);
+            let pct = ((val / max).clamp(0.0, 1.0) * 100.0).round() as u32;
+            push_safe_flow_text(out, label, 256);
+            out.push_str(&format!(": {pct}%\n"));
+        }
+        "list" => {
+            if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
+                line(out, t, 256);
+            }
+            let items = node.get("items").and_then(serde_json::Value::as_array);
+            let has_items = items.is_some_and(|a| !a.is_empty());
+            if !has_items {
+                if let Some(empty) = node.get("empty_text").and_then(serde_json::Value::as_str)
+                    && !empty.is_empty()
+                {
+                    line(out, empty, 256);
+                }
+            } else if let Some(items) = items {
+                for item in items.iter().take(64) {
+                    if *budget == 0 {
+                        break;
+                    }
+                    *budget -= 1;
+                    let t = item.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+                    out.push_str("- ");
+                    line(out, t, 256);
+                }
+            }
+        }
+        "table" => {
+            if let Some(cols) = node.get("columns").and_then(serde_json::Value::as_array) {
+                for (i, c) in cols.iter().take(16).enumerate() {
+                    if i > 0 {
+                        out.push_str("  ");
+                    }
+                    push_safe_flow_text(
+                        out,
+                        c.get("label").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        128,
+                    );
+                }
+                out.push('\n');
+            }
+            if let Some(rows) = node.get("rows").and_then(serde_json::Value::as_array) {
+                for r in rows.iter().take(128) {
+                    if let Some(cells) = r.get("cells").and_then(serde_json::Value::as_array) {
+                        for (i, c) in cells.iter().take(16).enumerate() {
+                            if i > 0 {
+                                out.push_str("  ");
+                            }
+                            push_safe_flow_text(out, c.as_str().unwrap_or(""), 256);
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        "stats" => {
+            if let Some(items) = node.get("items").and_then(serde_json::Value::as_array) {
+                for item in items.iter().take(16) {
+                    let l = item.get("label").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let v = item.get("value").and_then(serde_json::Value::as_str).unwrap_or("");
+                    push_safe_flow_text(out, l, 128);
+                    out.push_str(": ");
+                    push_safe_flow_text(out, v, 128);
+                    out.push('\n');
+                }
+            }
+        }
+        "section" | "row" => {
+            if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
+                line(out, t, 256);
+            }
+            if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+                for child in children {
+                    format_flow_node_plain(child, depth + 1, budget, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_flow_card_plain(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    if val.get("v").and_then(serde_json::Value::as_u64)
+        != Some(thurm_proto::ext::FLOW_APC_VERSION as u64)
+    {
+        return None;
+    }
+    let nodes = val.get("nodes").and_then(serde_json::Value::as_array)?;
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if let Some(title) = val.get("title").and_then(serde_json::Value::as_str) {
+        push_safe_flow_text(&mut out, title, thurm_proto::ext::WIDGET_MAX_TITLE_BYTES);
+        out.push('\n');
+    }
+    let mut budget = thurm_proto::ext::FLOW_MAX_NODES;
+    for node in nodes {
+        format_flow_node_plain(node, 1, &mut budget, &mut out);
+        if out.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+            out.truncate(out.floor_char_boundary(thurm_proto::ext::FLOW_MAX_APC_BYTES));
+            break;
+        }
+    }
+    (!out.is_empty()).then(|| out.into_bytes())
 }
 
 #[cfg(test)]
@@ -2926,5 +3184,170 @@ mod tests {
         assert_eq!(evs[0]["event"]["PaneRead"]["pane"], 2);
         assert_eq!(evs[1]["kind"], "frame");
         assert_eq!(evs[1]["pane"], 1);
+    }
+
+    #[test]
+    fn flow_card_apc_renders_sanitized_plain_text_in_browser() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"");
+        s.take_events();
+
+        // Direct formatter check verifies bidi/control stripping, long code/diff lines,
+        // small positive progress max, and empty_text list rendering.
+        let bidi_payload = br#"{"v":1,"title":"Build\u202E","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
+        let plain = String::from_utf8(format_flow_card_plain(bidi_payload).unwrap()).unwrap();
+        assert!(plain.contains("Build"), "expected title in {plain:?}");
+        assert!(!plain.contains('\u{202E}'), "bidi scalar must be stripped");
+        assert!(plain.contains("status: ok"), "expected key-value in {plain:?}");
+        assert!(plain.contains("all green"), "expected body text in {plain:?}");
+
+        let long_code = "x".repeat(5000);
+        let code_payload = format!(
+            r#"{{"v":1,"nodes":[{{"kind":"code","text":"{long_code}"}}]}}"#
+        );
+        let code_plain =
+            String::from_utf8(format_flow_card_plain(code_payload.as_bytes()).unwrap()).unwrap();
+        assert!(
+            code_plain.contains(&long_code),
+            "code line >4096 bytes must not be truncated"
+        );
+
+        let tiny_progress =
+            br#"{"v":1,"nodes":[{"kind":"progress","label":"Tiny","value":1e-12,"max":1e-12}]}"#;
+        let prog_plain = String::from_utf8(format_flow_card_plain(tiny_progress).unwrap()).unwrap();
+        assert!(prog_plain.contains("Tiny: 100%"), "got {prog_plain:?}");
+
+        let empty_list =
+            br#"{"v":1,"nodes":[{"kind":"list","items":[],"empty_text":"No failed checks"}]}"#;
+        let list_plain = String::from_utf8(format_flow_card_plain(empty_list).unwrap()).unwrap();
+        assert!(
+            list_plain.contains("No failed checks"),
+            "empty list must render empty_text, got {list_plain:?}"
+        );
+
+        let valid_payload = br#"{"v":1,"title":"Build","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
+        let mut frame = b"\x1b_thurm;flow;".to_vec();
+        frame.extend_from_slice(valid_payload);
+        frame.extend_from_slice(b"\x1b\\");
+
+        // Compare live stream with an APC against a baseline stream without the APC:
+        // VT grid text and cursor coordinates must remain identical.
+        let mut with_card = b"AB".to_vec();
+        with_card.extend_from_slice(&frame);
+        with_card.extend_from_slice(b"CD");
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: with_card,
+        })))
+        .unwrap();
+
+        let mut base = Session::new(true);
+        hello_ok(&mut base);
+        attach(&mut base, 1, b"");
+        base.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"ABCD".to_vec(),
+        })))
+        .unwrap();
+
+        assert_eq!(
+            s.panes.get(&1).unwrap().term.screen_text(),
+            base.panes.get(&1).unwrap().term.screen_text(),
+            "live browser fallback must not mutate the VT grid or cursor"
+        );
+        let d_with = s.draw(1).unwrap();
+        let d_base = base.draw(1).unwrap();
+        assert_eq!(d_with.meta.cursor, d_base.meta.cursor);
+
+        let term = &s.panes.get(&1).unwrap().term;
+        let text = term.screen_text();
+        assert!(!text.contains("thurm;flow"), "raw APC must not leak");
+        if term.flow_cards().is_empty() {
+            // Standalone browser build (`flow-cards` disabled): fallback card is exposed outside
+            // the VT grid.
+            let cards = s.flow_cards(1);
+            assert_eq!(cards.len(), 1);
+            assert!(cards[0].text.contains("Build"));
+            assert!(cards[0].text.contains("status: ok"));
+            assert!(cards[0].text.contains("all green"));
+            assert!(d_with.meta.flow_generation > 0);
+        }
+
+        // Full browser attach snapshot with ordinary text + retained card preserves both without
+        // mutating the restored VT grid.
+        let mut snap_stream = b"hello".to_vec();
+        snap_stream.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap_stream.extend_from_slice(&frame);
+        snap_stream.extend_from_slice(b"world");
+        let mut reattached = Session::new(true);
+        hello_ok(&mut reattached);
+        attach(&mut reattached, 2, &snap_stream);
+        let re_term = &reattached.panes.get(&2).unwrap().term;
+        assert!(re_term.screen_text().contains("helloworld"));
+        if re_term.flow_cards().is_empty() {
+            let cards = reattached.flow_cards(2);
+            assert_eq!(cards.len(), 1);
+            assert!(cards[0].text.contains("Build"));
+            assert_eq!(cards[0].abs_row, 0);
+
+            // Offscreen card's seq stays in live_seqs without serializing its body text.
+            let secret = "OFFSCREEN_HUGE_DIFF_SENTINEL_998877";
+            let off_payload = format!(
+                r#"{{"v":1,"nodes":[{{"kind":"text","text":"{secret}"}}]}}"#
+            );
+            let mut off_frame = b"\x1b_thurm;flow;".to_vec();
+            off_frame.extend_from_slice(off_payload.as_bytes());
+            off_frame.extend_from_slice(b"\x1b\\");
+            let mut scroll_stream = off_frame;
+            for i in 0..40 {
+                scroll_stream.extend_from_slice(format!("\r\nline-{i}").as_bytes());
+            }
+            let mut visible_frame = b"\x1b_thurm;flow;".to_vec();
+            visible_frame.extend_from_slice(br#"{"v":1,"nodes":[{"kind":"text","text":"VISIBLE_CARD"}]}"#);
+            visible_frame.extend_from_slice(b"\x1b\\");
+            scroll_stream.extend_from_slice(&visible_frame);
+            reattached
+                .receive(&server(&ServerMessage::Event(Event::Output {
+                    pane: 2,
+                    data: scroll_stream,
+                })))
+                .unwrap();
+            let raw_json = reattached.flow_cards_json(2).expect("cards json");
+            assert!(
+                !raw_json.contains(secret),
+                "offscreen card text must not be serialized: {raw_json}"
+            );
+            assert!(
+                raw_json.contains("VISIBLE_CARD"),
+                "visible card text must be serialized: {raw_json}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+            assert_eq!(parsed["live_seqs"].as_array().unwrap().len(), 3);
+            assert_eq!(parsed["cards"].as_array().unwrap().len(), 1);
+        }
+
+        // Second full Attach for an already-mounted pane bumps attach_rev even when the new
+        // terminal's flow_generation matches the previous one.
+        let mut resync = Session::new(true);
+        hello_ok(&mut resync);
+        let mut snap1 = b"first".to_vec();
+        snap1.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap1.extend_from_slice(&frame);
+        attach(&mut resync, 7, &snap1);
+        let d1 = resync.draw(7).unwrap();
+
+        let mut frame2 = b"\x1b_thurm;flow;".to_vec();
+        frame2.extend_from_slice(br#"{"v":1,"nodes":[{"kind":"text","text":"second card"}]}"#);
+        frame2.extend_from_slice(b"\x1b\\");
+        let mut snap2 = b"resync".to_vec();
+        snap2.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap2.extend_from_slice(&frame);
+        snap2.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 2));
+        snap2.extend_from_slice(&frame2);
+        attach(&mut resync, 7, &snap2);
+        let d2 = resync.draw(7).unwrap();
+        assert_eq!(d1.meta.flow_generation, d2.meta.flow_generation);
+        assert!(d2.meta.attach_rev > d1.meta.attach_rev);
     }
 }

@@ -22,4 +22,6 @@ web-time.workspace = true
 libc.workspace = true
 
 [features]
+default = ["flow-cards"]
+flow-cards = []
 testing = []

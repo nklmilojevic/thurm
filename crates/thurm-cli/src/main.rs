@@ -12,6 +12,7 @@ mod browser;
 mod clip;
 mod cp;
 mod diff;
+mod emit;
 mod events;
 mod ext;
 mod hook_pgrp;
@@ -875,6 +876,8 @@ enum Cmd {
     },
     /// Create, list, revoke, or approve ephemeral pane/workspace share links.
     Share(share::ShareArgs),
+    /// Emit a fire-and-forget rich flow output card (`ESC _ thurm;flow;<json> ESC \`) to stdout.
+    Emit(emit::EmitArgs),
     /// Start an ACP agent chat session (or translate typed CLI flags via `--typed`).
     Acp(acp::AcpArgs),
     /// Run a coding agent CLI directly with `THURM_PLAIN=1`, bypassing shell ACP wrappers.
@@ -1432,6 +1435,7 @@ fn run(cli: Cli) -> R {
                 | Cmd::Set { .. }
                 | Cmd::Reload
                 | Cmd::Migrate(_)
+                | Cmd::Emit(_)
                 | Cmd::Acp(_)
                 | Cmd::Plain(_)
         ) {
@@ -1462,6 +1466,7 @@ fn run(cli: Cli) -> R {
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
+        Cmd::Emit(args) => emit::run(args),
         // Through the dial socket, not the daemon's protocol.
         Cmd::Tailscale {
             action: tailscale::TailscaleCmd::Peers,
@@ -3054,7 +3059,8 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Mcp(_)
         | Cmd::Acp(_)
         | Cmd::Plain(_)
-        | Cmd::Theme { spec: None } => unreachable!(),
+        | Cmd::Theme { spec: None }
+        | Cmd::Emit(_) => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -4527,5 +4533,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn emit_json_payload_does_not_collide_with_global_json_flag() {
+        Cli::command().debug_assert();
+        let payload = r#"[{"kind":"badge","text":"ok"}]"#;
+        let parsed = Cli::try_parse_from(["thurm", "emit", "--json", payload]).unwrap();
+        assert!(!parsed.json);
+        match parsed.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
+        let with_root_flag =
+            Cli::try_parse_from(["thurm", "--json", "emit", "--json", payload]).unwrap();
+        assert!(with_root_flag.json);
+        match with_root_flag.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
     }
 }

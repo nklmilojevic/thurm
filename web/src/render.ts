@@ -37,6 +37,9 @@ export type Colors = {
   selection_bg: number;
 };
 
+// Matches thurm_term::TermMode::ALT_SCREEN.
+export const TERM_MODE_ALT_SCREEN = 1 << 12;
+
 export type DrawMeta = {
   cols: number;
   rows: number;
@@ -46,6 +49,8 @@ export type DrawMeta = {
   modes: number;
   colors: Colors;
   title: string;
+  flow_generation?: number;
+  attach_rev?: number;
   shift?: number;
   dirty: number[];
   clusters: [number, number, string][];

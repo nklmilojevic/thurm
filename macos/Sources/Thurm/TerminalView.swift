@@ -3,6 +3,7 @@ import Combine
 import Metal
 import QuartzCore
 import QuickLookUI
+import SwiftUI
 import CThurm
 
 private final class TerminalViewTeardown: @unchecked Sendable {
@@ -318,6 +319,19 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var commandBlocksResultFetcherForTesting: ((PaneKey) -> Core.CommandBlocksFetchResult)?
     var commandBlocksSyncFetcherForTesting: ((PaneKey, UInt64, Bool) -> Core.CommandBlocksFetchResult)?
     var commandBlocksNowProviderForTesting: (() -> CFTimeInterval)?
+    var flowCards: [FlowCardInfo] = []
+    var lastFlowCardsFetchKey: FlowCardRefreshKey?
+    var lastFlowCardsThemeKey: FlowCardThemeKey?
+    var lastFlowCardsAnchorOffset: CGFloat?
+    var flowCardBaseYPositions: [UInt64: CGFloat] = [:]
+    var flowCardCachedLayout: [(seq: UInt64, baseAnchorY: CGFloat, height: CGFloat)] = []
+    var flowCardStackScrollView: NSScrollView?
+    var flowCardUsingScrollStack: Bool = false
+    var flowCardOverlayState = FlowCardOverlayState()
+    var flowCardHostViews: [UInt64: FlowCardHostingView] = [:]
+    var flowGenerationFetcherForTesting: ((PaneKey) -> UInt64)?
+    var flowCardsFetcherForTesting: ((PaneKey) -> [FlowCardInfo])?
+    var flowCardAnchorOffsetOverrideForTesting: CGFloat?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))
@@ -708,6 +722,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         stickyCommandHeader = nil
         commandBlocks = []
         lastCommandBlocksFetchKey = nil
+        flowCards = []
+        lastFlowCardsFetchKey = nil
+        flowCardOverlayState = FlowCardOverlayState()
+        clearFlowCardOverlays()
         lastRunningStickyRefreshTime = 0
         runningStickyDeferredUntil = 0
         hoveredBlockId = nil
@@ -773,6 +791,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         reportedFocus = nil
         lastDrawnStamp = nil
         lastCommandBlocksFetchKey = nil
+        lastFlowCardsFetchKey = nil
+        flowCards = []
+        flowCardOverlayState = FlowCardOverlayState()
+        clearFlowCardOverlays()
         lastRunningStickyRefreshTime = 0
         runningStickyDeferredUntil = 0
         renderer.snapshot.invalidateGeneration()
@@ -790,6 +812,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         updateMarkedTextOverlay()
         updatePermissionDockOverlay()
         updateStickyCommandHeader()
+        layoutFlowCardOverlays()
     }
 
     private func updateScale() {
@@ -938,6 +961,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         if visible && !subscribed {
             subscribed = true
             lastCommandBlocksFetchKey = nil
+            lastFlowCardsFetchKey = nil
             Core.shared.subscribe(pane)
             Extensions.shared.fetchLenses(for: pane)
             reportedSize = nil
@@ -957,6 +981,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         } else if !visible && subscribed {
             subscribed = false
             lastCommandBlocksFetchKey = nil
+            lastFlowCardsFetchKey = nil
+            clearFlowCardOverlays()
             smoothResizeStart = 0
             renderer.clearResizeTransition()
             Core.shared.unsubscribe(pane)
@@ -1324,6 +1350,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
         refreshCommandBlocks()
+        refreshFlowCards()
         if copyModeState != nil {
             syncCopyModeStateFromCore()
         }

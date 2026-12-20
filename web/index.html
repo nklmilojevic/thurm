@@ -19,6 +19,7 @@
       <button id="permissions-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle permissions inspector">Permissions</button>
     </header>
     <nav id="tabs" aria-label="Tabs"></nav>
+    <div id="flow-card-bar" role="region" aria-label="Flow cards" hidden></div>
     <section id="notices" aria-label="Agent notices"></section>
     <footer>
       <span id="whoami"></span>
@@ -47,6 +48,7 @@
       <button id="btn-undo-close" type="button" disabled title="Restore last closed pane">Undo Close</button>
     </div>
     <main id="panes" aria-label="Terminal">
+      <div id="flow-card-drawer" role="dialog" aria-label="Flow card output" hidden></div>
       <div id="find-bar" role="search" aria-label="Scrollback search" hidden>
         <input id="find-input" type="search" placeholder="Find in scrollback…" aria-label="Find in scrollback" autocomplete="off" spellcheck="false">
         <span id="find-status" class="find-status" aria-live="polite"></span>
