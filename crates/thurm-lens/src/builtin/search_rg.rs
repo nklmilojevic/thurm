@@ -71,9 +71,12 @@ fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
 }
 
 enum HeadingMode<'a> {
-    /// Explicit `--no-heading` or `--vimgrep` forces flat output (skip heading probe entirely).
+    /// Output format is incompatible with the `(File, Line, Match)` lens (`--vimgrep`, `--column`,
+    /// effective `-I` / `--no-filename`, or `--no-heading` when filenames are not guaranteed).
+    Unsupported,
+    /// Explicit `--no-heading` with filenames guaranteed (skip heading probe entirely).
     Flat,
-    /// Headings with filenames are NOT known to be emitted (no `--heading`, or `-I` explicit).
+    /// Headings with filenames are NOT known to be emitted (no `--heading`).
     Disabled,
     /// Filenames are guaranteed to be emitted (explicit `-H`, or 0 / 2+ explicit paths with no
     /// unknown flag ambiguity).
@@ -242,6 +245,7 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
     }
     let mut heading: Option<bool> = None;
     let mut vimgrep = false;
+    let mut column: Option<bool> = None;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
     let mut has_leading_context = false;
@@ -281,6 +285,8 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             "--heading" => heading = Some(true),
             "--no-heading" => heading = Some(false),
             "--vimgrep" => vimgrep = true,
+            "--column" => column = Some(true),
+            "--no-column" => column = Some(false),
             "-H" | "--with-filename" => with_filename = Some(true),
             "-I" | "--no-filename" => with_filename = Some(false),
             "--passthru" | "--passthrough" => has_leading_context = true,
@@ -373,24 +379,35 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             }
         }
     }
-    if vimgrep || heading == Some(false) {
-        return HeadingMode::Flat;
+    if vimgrep || column == Some(true) || with_filename == Some(false) {
+        return HeadingMode::Unsupported;
+    }
+    let path_count = if has_explicit_pattern {
+        positionals
+    } else {
+        positionals.saturating_sub(1)
+    };
+    if heading == Some(false) {
+        return if with_filename == Some(true) || (!ambiguous_args && path_count != 1) {
+            HeadingMode::Flat
+        } else {
+            HeadingMode::Unsupported
+        };
     }
     if heading != Some(true) {
         return HeadingMode::Disabled;
     }
     match with_filename {
         Some(true) => HeadingMode::Always,
-        Some(false) => HeadingMode::Disabled,
+        Some(false) => HeadingMode::Unsupported,
         None => {
             if ambiguous_args {
                 return HeadingMode::Ambiguous;
             }
-            let (path_count, single_path) = if has_explicit_pattern {
-                (positionals, (positionals == 1).then_some(first_pos).flatten())
+            let single_path = if has_explicit_pattern {
+                (positionals == 1).then_some(first_pos).flatten()
             } else {
-                let count = positionals.saturating_sub(1);
-                (count, (count == 1).then_some(second_pos).flatten())
+                (path_count == 1).then_some(second_pos).flatten()
             };
             if path_count == 1 {
                 match single_path {
@@ -417,6 +434,9 @@ pub fn parse(
     }
 
     let heading_mode = inspect_rg_heading(cmd);
+    if matches!(heading_mode, HeadingMode::Unsupported) {
+        return None;
+    }
     let is_flat = matches!(heading_mode, HeadingMode::Flat);
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
@@ -440,7 +460,10 @@ pub fn parse(
                 path,
                 has_leading_context,
             } => !has_leading_context && is_under_single_path(t, path),
-            HeadingMode::Flat | HeadingMode::Disabled | HeadingMode::Ambiguous => false,
+            HeadingMode::Unsupported
+            | HeadingMode::Flat
+            | HeadingMode::Disabled
+            | HeadingMode::Ambiguous => false,
         };
         if !is_flat
             && expect_heading

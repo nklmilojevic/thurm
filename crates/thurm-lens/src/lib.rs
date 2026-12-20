@@ -1282,12 +1282,13 @@ mod tests {
         .unwrap();
         assert!(rg_single_dir_colon_match.is_none());
 
-        // Explicit `--no-heading` (and `--vimgrep`, even with `--heading`) skips the heading probe
-        // so flat context lines in numeric filenames do not abort the Native view.
+        // Explicit `--no-heading` with filenames enabled skips the heading probe so flat context
+        // lines in numeric filenames do not abort the Native view.
         for cmd in [
             "rg --no-heading -H -n -B 1 needle 42",
             "rg --heading --no-heading -H -n -B 1 needle 42",
-            "rg --vimgrep --heading -n -B 1 needle 42",
+            "rg --no-heading -I -H -n -B 1 needle 42",
+            "rg --no-heading --column --no-column -H -n -B 1 needle 42",
         ] {
             let res = apply_builtin_lens(cmd, b"42-1-before\n42:2:needle\n", Some(0), &[])
                 .unwrap()
@@ -1301,6 +1302,34 @@ mod tests {
                 ("42", "2"),
                 "unexpected row for `{cmd}`"
             );
+        }
+
+        // `--vimgrep` and `--column` emit `file:line:column:text` (and vimgrep emits multiple
+        // matches per line), so fall back to raw instead of mangling the 3-column lens.
+        for cmd in [
+            "rg --vimgrep --heading -n -B 1 needle 42",
+            "rg --vimgrep --no-column -H -n -B 1 needle 42",
+            "rg --column -H -n -B 1 needle 42",
+            "rg --heading --column -n needle",
+        ] {
+            let res =
+                apply_builtin_lens(cmd, b"42-1-before\n42:2:1:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+
+        // Effective `-I` / `--no-filename`, or `--no-heading` when filenames are not guaranteed,
+        // must not run the filename-prefixed flat parser on filename-free output.
+        for cmd in [
+            "rg --no-heading -I -n -B 1 needle notes.txt",
+            "rg --no-heading --no-filename -n -B 1 needle notes.txt",
+            "rg --no-heading -H -I -n -B 1 needle notes.txt",
+            "rg -I -n -B 1 needle notes.txt",
+            "rg --heading -I -n -B 1 needle notes.txt",
+            "rg --no-heading -n -B 1 needle notes.txt",
+            "rg --no-heading -n -B 1 --unknown-flag val needle",
+        ] {
+            let res = apply_builtin_lens(cmd, b"1-before\n2:123:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
         }
     }
 }
