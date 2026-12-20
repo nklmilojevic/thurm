@@ -26,9 +26,10 @@ pub use copy_mode::{
     CopySelectionSpan, PendingKey,
 };
 pub use flow::{
-    FLOW_APC_PREFIX, FLOW_APC_VERSION, FLOW_MAX_APC_BYTES, FLOW_MAX_CARDS, FLOW_MAX_NODES,
-    FLOW_META_APC_PREFIX, FlowCardView, PlainFlowCardView, encode_flow_apc_frame,
-    encode_flow_meta_apc_frame, parse_flow_meta_payload,
+    FLOW_ANCHOR_APC_PREFIX, FLOW_APC_PREFIX, FLOW_APC_VERSION, FLOW_MAX_APC_BYTES, FLOW_MAX_CARDS,
+    FLOW_MAX_NODES, FLOW_META_APC_PREFIX, FlowCardView, PlainFlowCardView,
+    encode_flow_anchor_apc_frame, encode_flow_apc_frame, encode_flow_meta_apc_frame,
+    parse_flow_anchor_payload, parse_flow_meta_payload,
 };
 #[cfg(feature = "flow-cards")]
 pub use flow::FlowCard;

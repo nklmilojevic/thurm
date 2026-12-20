@@ -116,7 +116,17 @@ import {
   resetFontPrefs,
   saveFontPrefs,
 } from "./prefs";
-import { type DrawMeta, type Metrics, PaneView, cssColor, measure } from "./render";
+import {
+  type FlowOverlayState,
+  type WebFlowCard,
+  applyFlowStripPlacement,
+  computeFlowStripPlacement,
+  evaluateFlowRefresh,
+  parseWebFlowPayload,
+  pruneDismissedFlowSeqs,
+  reconcileFlowCardElements,
+} from "./flow-overlay";
+import { type DrawMeta, type Metrics, PaneView, TERM_MODE_ALT_SCREEN, cssColor, measure } from "./render";
 import {
   type PeerPresence,
   type ShareBootstrap,
@@ -335,12 +345,6 @@ let metrics: Metrics;
 let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
-type WebFlowCard = {
-  seq: number;
-  abs_row: number;
-  viewport_row: number | null;
-  text: string;
-};
 
 const views = new Map<
   number,
@@ -351,24 +355,34 @@ const views = new Map<
     rows: number;
     hidden: boolean;
     lastBg?: number;
-    lastFlowGen?: number;
-    flowOverlay?: HTMLElement;
-    dismissedFlowSeqs?: Set<number>;
-  }
+  } & FlowOverlayState
 >();
 
 function syncWebFlowOverlay(
-  v: {
-    el: HTMLElement;
-    flowOverlay?: HTMLElement;
-    dismissedFlowSeqs?: Set<number>;
-  },
+  v: FlowOverlayState,
   rows: number,
+  liveSeqs: number[],
   cards: WebFlowCard[],
+  isAltScreen: boolean,
+  cursorY = v.flowCursorY ?? 0,
+  cursorH = v.flowCursorH ?? Math.max(1, metrics.ch / metrics.dpr),
 ) {
   const dismissed = v.dismissedFlowSeqs ?? (v.dismissedFlowSeqs = new Set());
-  const liveSeqs = new Set(cards.map((c) => c.seq));
-  for (const s of dismissed) if (!liveSeqs.has(s)) dismissed.delete(s);
+  v.flowRows = rows;
+  v.flowCursorY = cursorY;
+  v.flowCursorH = cursorH;
+  v.flowLiveSeqs = liveSeqs;
+  v.flowCards = cards;
+
+  if (isAltScreen) {
+    // Hide primary-screen overlay without pruning dismissals while in the alternate screen.
+    v.flowOverlay?.remove();
+    v.flowOverlay = undefined;
+    v.flowCompact = undefined;
+    return;
+  }
+
+  pruneDismissedFlowSeqs(dismissed, liveSeqs, false);
   const visible = cards.filter(
     (c) =>
       !dismissed.has(c.seq) &&
@@ -379,8 +393,10 @@ function syncWebFlowOverlay(
   if (!visible.length) {
     v.flowOverlay?.remove();
     v.flowOverlay = undefined;
+    v.flowCompact = undefined;
     return;
   }
+  const placement = computeFlowStripPlacement(rows, cursorY, cursorH);
   let container = v.flowOverlay;
   if (!container) {
     container = document.createElement("div");
@@ -401,47 +417,63 @@ function syncWebFlowOverlay(
     v.el.append(container);
     v.flowOverlay = container;
   }
-  container.replaceChildren();
-  for (const card of visible.slice(-8)) {
-    const el = document.createElement("div");
-    Object.assign(el.style, {
-      display: "flex",
-      alignItems: "flex-start",
-      gap: "8px",
-      padding: "6px 8px",
-      borderRadius: "6px",
-      border: "1px solid var(--border, rgba(128,128,128,0.35))",
-      background: "var(--surface, var(--bg, #18181b))",
-      color: "var(--fg, inherit)",
-      font: `${Math.max(11, metrics.size - 1)}px ${metrics.family}`,
-      whiteSpace: "pre-wrap",
-      wordBreak: "break-word",
+  const fontSpec = `${Math.max(11, metrics.size - 1)}px ${metrics.family}`;
+  const visibleTail = visible.slice(-8);
+  if (placement.compact) {
+    const label = visibleTail.length === 1 ? "1 card" : `${visibleTail.length} cards`;
+    if (v.flowCompact !== true || container.dataset.flowCompactLabel !== label) {
+      container.dataset.flowCompactLabel = label;
+      const pill = document.createElement("div");
+      pill.dataset.flowCompact = "1";
+      Object.assign(pill.style, {
+        display: "flex",
+        alignItems: "center",
+        gap: "6px",
+        padding: "2px 6px",
+        borderRadius: "999px",
+        border: "1px solid var(--border, rgba(128,128,128,0.35))",
+        background: "var(--surface, var(--bg, #18181b))",
+        color: "var(--fg, inherit)",
+        font: fontSpec,
+        whiteSpace: "nowrap",
+      });
+      const text = document.createElement("span");
+      text.textContent = label;
+      const dismissAll = document.createElement("button");
+      dismissAll.type = "button";
+      dismissAll.textContent = "×";
+      dismissAll.title = "Dismiss cards";
+      Object.assign(dismissAll.style, {
+        border: "none",
+        background: "transparent",
+        color: "inherit",
+        opacity: "0.75",
+        cursor: "pointer",
+        fontSize: "12px",
+        lineHeight: "1",
+        padding: "0 2px",
+      });
+      dismissAll.addEventListener("click", (e) => {
+        e.stopPropagation();
+        for (const c of visibleTail) dismissed.add(c.seq);
+        syncWebFlowOverlay(v, rows, liveSeqs, cards, false, cursorY, cursorH);
+      });
+      pill.append(text, dismissAll);
+      container.replaceChildren(pill);
+    }
+    v.flowCompact = true;
+  } else {
+    if (v.flowCompact === true) {
+      container.replaceChildren();
+      delete container.dataset.flowCompactLabel;
+    }
+    v.flowCompact = false;
+    reconcileFlowCardElements(container, visibleTail, fontSpec, (seq) => {
+      dismissed.add(seq);
+      syncWebFlowOverlay(v, rows, liveSeqs, cards, false, v.flowCursorY, v.flowCursorH);
     });
-    const pre = document.createElement("div");
-    pre.style.flex = "1";
-    pre.textContent = card.text;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = "×";
-    btn.title = "Dismiss card";
-    Object.assign(btn.style, {
-      border: "none",
-      background: "transparent",
-      color: "inherit",
-      opacity: "0.7",
-      cursor: "pointer",
-      fontSize: "14px",
-      lineHeight: "1",
-      padding: "0 2px",
-    });
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      dismissed.add(card.seq);
-      syncWebFlowOverlay(v, rows, cards);
-    });
-    el.append(pre, btn);
-    container.append(el);
   }
+  applyFlowStripPlacement(v, rows, cursorY, cursorH);
 }
 const chatPanes = new Set<number>();
 const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
@@ -3925,12 +3957,38 @@ function queueFrame() {
         v.lastBg = meta.colors.background;
         v.el.style.backgroundColor = cssColor(meta.colors.background);
       }
+      const cursorRect = v.view.cursorRect();
+      const isAltScreen = (meta.modes & TERM_MODE_ALT_SCREEN) !== 0;
+      const attachRev = meta.attach_rev ?? 0;
       const flowGen = meta.flow_generation ?? 0;
-      if (v.lastFlowGen !== flowGen) {
+      const { shouldRefresh, clearDismissals } = evaluateFlowRefresh(
+        v.lastAttachRev,
+        v.lastFlowGen,
+        attachRev,
+        flowGen,
+      );
+      if (clearDismissals) {
+        v.dismissedFlowSeqs?.clear();
+      }
+      if (shouldRefresh) {
+        v.lastAttachRev = attachRev;
         v.lastFlowGen = flowGen;
-        const rawCards = flowGen > 0 ? conn.client?.flow_cards(pane) : undefined;
-        const parsed = rawCards ? (JSON.parse(rawCards) as WebFlowCard[]) : [];
-        syncWebFlowOverlay(v, meta.rows, parsed);
+        const rawCards = !isAltScreen && flowGen > 0 ? conn.client?.flow_cards(pane) : undefined;
+        const { live_seqs, cards } = parseWebFlowPayload(rawCards);
+        syncWebFlowOverlay(v, meta.rows, live_seqs, cards, isAltScreen, cursorRect.y, cursorRect.h);
+      } else if (v.flowOverlay) {
+        const placement = applyFlowStripPlacement(v, meta.rows, cursorRect.y, cursorRect.h);
+        if (placement.compact !== Boolean(v.flowCompact)) {
+          syncWebFlowOverlay(
+            v,
+            meta.rows,
+            v.flowLiveSeqs ?? [],
+            v.flowCards ?? [],
+            isAltScreen,
+            cursorRect.y,
+            cursorRect.h,
+          );
+        }
       }
       if (copyStates.has(pane)) {
         const raw = conn.client?.copy_mode_state(pane);

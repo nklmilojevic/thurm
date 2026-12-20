@@ -229,6 +229,8 @@ pub struct StreamFilter {
     osc_bel: bool,
     /// Parameters of the CSI being passed through, or of a DEC private one (`?`).
     csi_params: Vec<u8>,
+    /// True if the current plain CSI parameter buffer exceeded `MAX_CSI_PARAMS` and truncated.
+    csi_params_overflow: bool,
     csi_private: Option<ModeParams>,
     /// The scroll region the stream set since the last [`StreamFilter::take_scroll_region`]
     /// (`Some(None)`: reset to the full screen).
@@ -279,6 +281,7 @@ impl StreamFilter {
             buf: Vec::new(),
             osc_bel: false,
             csi_params: Vec::new(),
+            csi_params_overflow: false,
             csi_private: None,
             scroll_region: None,
             mouse_format: None,
@@ -480,6 +483,7 @@ impl StreamFilter {
                                 b'[' => {
                                     self.state = State::Csi;
                                     self.csi_params.clear();
+                                    self.csi_params_overflow = false;
                                     self.csi_private = None;
                                 }
                                 b'c' => {
@@ -513,6 +517,9 @@ impl StreamFilter {
                             rest[..n].iter().for_each(|&c| p.feed(c));
                         } else {
                             let room = MAX_CSI_PARAMS.saturating_sub(self.csi_params.len());
+                            if n > room {
+                                self.csi_params_overflow = true;
+                            }
                             self.csi_params.extend_from_slice(&rest[..n.min(room)]);
                         }
                         i += n;
@@ -523,8 +530,10 @@ impl StreamFilter {
                                 self.mouse_format = Some(c);
                             }
                         } else {
+                            let truncated = self.csi_params_overflow;
+                            self.csi_params_overflow = false;
                             let params = std::mem::take(&mut self.csi_params);
-                            self.record_plain_csi_params(b, &params);
+                            self.record_plain_csi_params(b, &params, truncated);
                             self.csi_params = params;
                         }
                         let clear_event = self.pending_clear.take();
@@ -1007,8 +1016,10 @@ impl StreamFilter {
             return None;
         }
         if numeric && params_end == j {
+            let param_len = params_end - 2;
+            let truncated = param_len > MAX_CSI_PARAMS;
             let params = &bytes[2..params_end.min(2 + MAX_CSI_PARAMS)];
-            self.record_plain_csi_params(fin, params);
+            self.record_plain_csi_params(fin, params, truncated);
         }
         if bytes[2] == b'?'
             && params_end == j
@@ -1074,15 +1085,16 @@ impl StreamFilter {
         self.state = if b == 0x1b { State::Esc } else { State::Ground };
     }
 
-    fn record_plain_csi_params(&mut self, fin: u8, params: &[u8]) {
+    fn record_plain_csi_params(&mut self, fin: u8, params: &[u8], truncated: bool) {
         match fin {
             b'r' => self.scroll_region = Some(parse_decstbm(params)),
             b'J' => {
-                if csi_single_param(params) == Some(3) {
+                if !truncated && csi_single_param(params) == Some(3) {
                     self.scrollback_cleared = true;
                     self.pending_clear = Some(false);
                     self.broke_scroll_boundary = true;
-                } else if params.is_empty()
+                } else if truncated
+                    || params.is_empty()
                     || csi_has_param(params, 0)
                     || csi_has_param(params, 1)
                     || csi_has_param(params, 2)
@@ -1148,10 +1160,14 @@ fn find_esc(bytes: &[u8]) -> Option<usize> {
 }
 
 fn csi_single_param(params: &[u8]) -> Option<u32> {
-    if params.is_empty() || params.contains(&b';') || params.contains(&b':') {
+    // Match Ghostty's parameter counting: a single trailing ';' commits the preceding parameter
+    // without appending an empty second argument (`CSI 3;J`). Reject leading ';', multiple ';',
+    // and ':' subparameters.
+    let body = params.strip_suffix(b";").unwrap_or(params);
+    if body.is_empty() || body.contains(&b';') || body.contains(&b':') {
         return None;
     }
-    std::str::from_utf8(params).ok()?.parse::<u32>().ok()
+    std::str::from_utf8(body).ok()?.parse::<u32>().ok()
 }
 
 fn csi_has_param(params: &[u8], target: u32) -> bool {
@@ -2162,14 +2178,22 @@ mod tests {
 
     #[test]
     fn ed3_clear_marker_requires_single_parameter() {
-        for rejected in [&b"\x1b[3;0J"[..], &b"\x1b[0;3J"[..], &b"\x1b[3;3J"[..], &b"\x1b[3:0J"[..]] {
+        for rejected in [
+            &b"\x1b[3;0J"[..],
+            &b"\x1b[0;3J"[..],
+            &b"\x1b[3;3J"[..],
+            &b"\x1b[3;;J"[..],
+            &b"\x1b[;3J"[..],
+            &b"\x1b[3:0J"[..],
+            &b"\x1b[0000000000000003;0J"[..],
+        ] {
             // Whole CSI in one feed.
             let mut f = StreamFilter::new();
             let mut out = Vec::new();
             f.feed(rejected, &mut out);
             assert!(
                 !out.iter().any(|c| matches!(c, Chunk::ClearScrollback { .. })),
-                "multi-param ED {rejected:?} must not emit ClearScrollback"
+                "multi-param or truncated ED {rejected:?} must not emit ClearScrollback"
             );
             assert!(!f.take_scrollback_cleared(), "must not set scrollback_cleared for {rejected:?}");
 
@@ -2181,18 +2205,33 @@ mod tests {
             }
             assert!(
                 !out_split.iter().any(|c| matches!(c, Chunk::ClearScrollback { .. })),
-                "split multi-param ED {rejected:?} must not emit ClearScrollback"
+                "split multi-param or truncated ED {rejected:?} must not emit ClearScrollback"
             );
             assert!(!f_split.take_scrollback_cleared());
         }
 
-        // Valid single-parameter ED 3 (including leading zeros) still emits ClearScrollback.
-        for accepted in [&b"\x1b[3J"[..], &b"\x1b[03J"[..]] {
+        // Valid single-parameter ED 3 (including leading zeros and Ghostty's trailing semicolon)
+        // emits ClearScrollback.
+        for accepted in [&b"\x1b[3J"[..], &b"\x1b[03J"[..], &b"\x1b[3;J"[..]] {
             let mut f = StreamFilter::new();
             let mut out = Vec::new();
             f.feed(accepted, &mut out);
-            assert!(out.contains(&Chunk::ClearScrollback { full_reset: false }));
-            assert!(f.take_scrollback_cleared());
+            assert!(
+                out.contains(&Chunk::ClearScrollback { full_reset: false }),
+                "expected ClearScrollback for {accepted:?}"
+            );
+            assert!(f.take_scrollback_cleared(), "expected scrollback_cleared for {accepted:?}");
+
+            let mut f_split = StreamFilter::new();
+            let mut out_split = Vec::new();
+            for byte in accepted {
+                f_split.feed(std::slice::from_ref(byte), &mut out_split);
+            }
+            assert!(
+                out_split.contains(&Chunk::ClearScrollback { full_reset: false }),
+                "expected split ClearScrollback for {accepted:?}"
+            );
+            assert!(f_split.take_scrollback_cleared());
         }
     }
 }

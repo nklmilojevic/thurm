@@ -12,6 +12,12 @@ pub use thurm_proto::ext::{
 /// soft-wrap boundaries. Ignored on live PTY streams.
 pub const FLOW_META_APC_PREFIX: &[u8] = b"thurm;flow-meta;";
 
+/// Prefix for replay-only anchor-commit APCs (`ESC _ thurm;flow-anchor;<row_count> ESC \`)
+/// emitted at the end of primary rows (before alternate-screen entry and live carry bytes) so
+/// replaying clients anchor deferred cards on the primary screen without interrupting split
+/// escape sequences and adjust surviving rows for receiver scrollback pruning.
+pub const FLOW_ANCHOR_APC_PREFIX: &[u8] = b"thurm;flow-anchor;";
+
 /// A validated flow card anchored to a tracked row on the primary terminal screen.
 #[cfg(feature = "flow-cards")]
 pub struct FlowCard {
@@ -72,6 +78,21 @@ pub fn parse_flow_meta_payload(payload: &[u8]) -> Option<(usize, u64)> {
     let row = row_s.parse::<usize>().ok()?;
     let ord = ord_s.parse::<u64>().ok()?;
     Some((row, ord))
+}
+
+/// Encodes a replay-only `ESC _ thurm;flow-anchor;<row_count> ESC \` APC frame.
+pub fn encode_flow_anchor_apc_frame(row_count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + FLOW_ANCHOR_APC_PREFIX.len() + 24 + 2);
+    out.extend_from_slice(b"\x1b_");
+    out.extend_from_slice(FLOW_ANCHOR_APC_PREFIX);
+    out.extend_from_slice(row_count.to_string().as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
+/// Parses the body after `FLOW_ANCHOR_APC_PREFIX` (`<row_count>`).
+pub fn parse_flow_anchor_payload(payload: &[u8]) -> Option<usize> {
+    std::str::from_utf8(payload).ok()?.parse::<usize>().ok()
 }
 
 /// Resolved snapshot-relative / history-relative view of an anchored flow card.

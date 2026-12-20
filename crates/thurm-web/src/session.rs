@@ -36,6 +36,7 @@ struct LocalPane {
     view: ClientView,
     grid: Grid,
     seq: Option<u64>,
+    attach_rev: u64,
 }
 
 impl LocalPane {
@@ -58,6 +59,7 @@ pub struct Session {
     events: Vec<serde_json::Value>,
     pending_frame_panes: HashSet<PaneId>,
     next_id: u64,
+    next_attach_rev: u64,
     hello_id: u64,
     panes: HashMap<PaneId, LocalPane>,
     retained: HashMap<PaneId, LocalPane>,
@@ -150,6 +152,7 @@ impl Session {
             events: Vec::new(),
             pending_frame_panes: HashSet::new(),
             next_id: 1,
+            next_attach_rev: 0,
             hello_id: 0,
             panes: HashMap::new(),
             retained: HashMap::new(),
@@ -472,6 +475,8 @@ impl Session {
         term.set_flow_plain_fallback(Some(format_flow_card_plain));
         term.replay(state);
         let _ = term.drain_events();
+        self.next_attach_rev = self.next_attach_rev.wrapping_add(1);
+        let attach_rev = self.next_attach_rev;
         self.panes.insert(
             pane,
             LocalPane {
@@ -479,6 +484,7 @@ impl Session {
                 view: ClientView::new(),
                 grid: Grid::default(),
                 seq: None,
+                attach_rev,
             },
         );
         self.frame_event(pane);
@@ -1077,6 +1083,7 @@ impl Session {
             p.grid.apply(snap.frame);
         }
         let mut draw = p.grid.take_draw();
+        draw.meta.attach_rev = p.attach_rev;
         draw.meta.flow_generation = p.term.flow_generation();
         (!draw.dirty.is_empty() || draw.meta.cols > 0).then_some(draw)
     }
@@ -1089,13 +1096,15 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// JSON array of plain-text fallback flow cards for `pane`, or `None` when empty.
+    /// JSON object `{ live_seqs, cards }` for `pane`, or `None` when no cards are live or on the
+    /// alternate screen. Offscreen card text is never cloned or serialized.
     pub fn flow_cards_json(&self, pane: PaneId) -> Option<String> {
-        let cards = self.flow_cards(pane);
-        if cards.is_empty() {
+        let p = self.panes.get(&pane)?;
+        let (live_seqs, visible) = p.term.plain_flow_cards_viewport();
+        if live_seqs.is_empty() {
             return None;
         }
-        let arr: Vec<serde_json::Value> = cards
+        let cards: Vec<serde_json::Value> = visible
             .into_iter()
             .map(|c| {
                 json!({
@@ -1106,7 +1115,13 @@ impl Session {
                 })
             })
             .collect();
-        Some(serde_json::Value::Array(arr).to_string())
+        Some(
+            json!({
+                "live_seqs": live_seqs,
+                "cards": cards,
+            })
+            .to_string(),
+        )
     }
 
     /// Repaint everything on the next draw (a new canvas or font).
@@ -3273,6 +3288,64 @@ mod tests {
             assert_eq!(cards.len(), 1);
             assert!(cards[0].text.contains("Build"));
             assert_eq!(cards[0].abs_row, 0);
+
+            // Offscreen card's seq stays in live_seqs without serializing its body text.
+            let secret = "OFFSCREEN_HUGE_DIFF_SENTINEL_998877";
+            let off_payload = format!(
+                r#"{{"v":1,"nodes":[{{"kind":"text","text":"{secret}"}}]}}"#
+            );
+            let mut off_frame = b"\x1b_thurm;flow;".to_vec();
+            off_frame.extend_from_slice(off_payload.as_bytes());
+            off_frame.extend_from_slice(b"\x1b\\");
+            let mut scroll_stream = off_frame;
+            for i in 0..40 {
+                scroll_stream.extend_from_slice(format!("\r\nline-{i}").as_bytes());
+            }
+            let mut visible_frame = b"\x1b_thurm;flow;".to_vec();
+            visible_frame.extend_from_slice(br#"{"v":1,"nodes":[{"kind":"text","text":"VISIBLE_CARD"}]}"#);
+            visible_frame.extend_from_slice(b"\x1b\\");
+            scroll_stream.extend_from_slice(&visible_frame);
+            reattached
+                .receive(&server(&ServerMessage::Event(Event::Output {
+                    pane: 2,
+                    data: scroll_stream,
+                })))
+                .unwrap();
+            let raw_json = reattached.flow_cards_json(2).expect("cards json");
+            assert!(
+                !raw_json.contains(secret),
+                "offscreen card text must not be serialized: {raw_json}"
+            );
+            assert!(
+                raw_json.contains("VISIBLE_CARD"),
+                "visible card text must be serialized: {raw_json}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+            assert_eq!(parsed["live_seqs"].as_array().unwrap().len(), 3);
+            assert_eq!(parsed["cards"].as_array().unwrap().len(), 1);
         }
+
+        // Second full Attach for an already-mounted pane bumps attach_rev even when the new
+        // terminal's flow_generation matches the previous one.
+        let mut resync = Session::new(true);
+        hello_ok(&mut resync);
+        let mut snap1 = b"first".to_vec();
+        snap1.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap1.extend_from_slice(&frame);
+        attach(&mut resync, 7, &snap1);
+        let d1 = resync.draw(7).unwrap();
+
+        let mut frame2 = b"\x1b_thurm;flow;".to_vec();
+        frame2.extend_from_slice(br#"{"v":1,"nodes":[{"kind":"text","text":"second card"}]}"#);
+        frame2.extend_from_slice(b"\x1b\\");
+        let mut snap2 = b"resync".to_vec();
+        snap2.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 1));
+        snap2.extend_from_slice(&frame);
+        snap2.extend_from_slice(&thurm_term::encode_flow_meta_apc_frame(0, 2));
+        snap2.extend_from_slice(&frame2);
+        attach(&mut resync, 7, &snap2);
+        let d2 = resync.draw(7).unwrap();
+        assert_eq!(d1.meta.flow_generation, d2.meta.flow_generation);
+        assert!(d2.meta.attach_rev > d1.meta.attach_rev);
     }
 }

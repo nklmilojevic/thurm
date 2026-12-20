@@ -101,6 +101,10 @@ const STRIPPED_SSH_ENV: &[&str] = &[
     "SSH_ORIGINAL_COMMAND",
 ];
 
+/// Terminal multiplexer markers that must not leak from the daemon's own launch environment into
+/// native Thurm panes (a nested multiplexer started inside a pane sets its own markers).
+const STRIPPED_MULTIPLEXER_ENV: &[&str] = &["TMUX", "STY"];
+
 /// Backoff schedule (ms) when `openpty` fails transiently under concurrent `/dev/ptmx` churn.
 const OPENPTY_BACKOFF_MS: [u64; 7] = [1, 2, 3, 4, 5, 5, 5];
 
@@ -230,6 +234,9 @@ impl Pty {
         cmd.stdout(slave.try_clone()?);
         cmd.stderr(slave.try_clone()?);
         for var in STRIPPED_SSH_ENV {
+            cmd.env_remove(var);
+        }
+        for var in STRIPPED_MULTIPLEXER_ENV {
             cmd.env_remove(var);
         }
         // Never pass on a parent terminal's OSC 7577 token; each pane sets its own.
@@ -363,6 +370,9 @@ impl Pty {
         let mut env_map: std::collections::BTreeMap<OsString, OsString> =
             std::env::vars_os().collect();
         for var in STRIPPED_SSH_ENV {
+            env_map.remove(std::ffi::OsStr::new(var));
+        }
+        for var in STRIPPED_MULTIPLEXER_ENV {
             env_map.remove(std::ffi::OsStr::new(var));
         }
         env_map.remove(std::ffi::OsStr::new(thurm_proto::ENV_OSC7577_TOKEN));
@@ -1370,6 +1380,66 @@ mod tests {
                 "PI_CLIPBOARD_OSC52=1\n"
             )
         );
+    }
+
+    #[test]
+    fn spawn_strips_multiplexer_markers_on_both_paths() {
+        const SENTINEL: &str = "THURM_PTY_MUX_ENV_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::spawn_strips_multiplexer_markers_on_both_paths",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = output_locked(
+                Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, "1")
+                    .env("TMUX", "/tmp/tmux-1000/default,1234,0")
+                    .env("STY", "1234.pts-0.host"),
+            )
+            .expect("run subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "expected subprocess to run test {test_name:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        assert!(std::env::var_os("TMUX").is_some());
+        assert!(std::env::var_os("STY").is_some());
+        let script = concat!(
+            "printf 'TMUX=%s\\n' \"${TMUX-<unset>}\"; ",
+            "printf 'STY=%s\\n' \"${STY-<unset>}\""
+        );
+
+        for strict in [false, true] {
+            let mut pty = Pty::spawn(SpawnOptions {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                argv0: None,
+                cwd: None,
+                env: Vec::new(),
+                native_path: None,
+                strict_cwd: false,
+                strict_direct_exec: strict,
+                size: PaneSize::default(),
+            })
+            .expect("spawn pty");
+            let mut reader = pty.reader().expect("reader");
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            let _ = pty.try_wait();
+            let out = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
+            assert_eq!(out, "TMUX=<unset>\nSTY=<unset>\n", "strict={strict}");
+        }
     }
 
     fn spawn_and_wait_ready(script: &str) -> Pty {

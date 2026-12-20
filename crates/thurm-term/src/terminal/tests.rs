@@ -6566,6 +6566,245 @@ fn flow_cards_ordered_clear_alt_ed3_scroll_isolation_reflow_attach_and_parking()
     assert_eq!(blank_dst.flow_cards()[0].abs_row, 3);
 }
 
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_round3_ed3_wrap_join_split_sgr_prune_ordinals_and_alt_head_pin() {
+    let make_term = |cols: u16, rows: u16, scrollback: usize| {
+        Terminal::new(
+            PaneSize {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let card_frame = |id: &str, text: &str| {
+        let json = format!(r#"{{"v":1,"id":"{id}","nodes":[{{"kind":"text","text":"{text}"}}]}}"#);
+        crate::flow::encode_flow_apc_frame(json.as_bytes())
+    };
+
+    // 1. ED 3 with trailing semicolon (`CSI 3;J`) erases Ghostty history AND clears cards.
+    let mut ed3 = make_term(40, 4, 50);
+    for i in 0..8 {
+        ed3.advance(format!("hist-{i}\r\n").as_bytes());
+    }
+    ed3.advance(&card_frame("c-ed3", "gone"));
+    assert!(ed3.vt.history() > 0);
+    assert_eq!(ed3.flow_cards().len(), 1);
+    let _ = ed3.take_scrollback_cleared();
+    ed3.advance(b"\x1b[3;J");
+    assert_eq!(ed3.vt.history(), 0, "CSI 3;J must erase Ghostty history");
+    assert!(ed3.take_scrollback_cleared(), "CSI 3;J must report scrollback cleared");
+    assert!(ed3.flow_cards().is_empty(), "CSI 3;J must clear primary flow cards");
+
+    // 2. Truncated ED parameter before `;0` does NOT erase history or clear cards.
+    let mut ed_trunc = make_term(40, 4, 50);
+    for i in 0..8 {
+        ed_trunc.advance(format!("hist-{i}\r\n").as_bytes());
+    }
+    ed_trunc.advance(&card_frame("c-trunc", "keep"));
+    let hist_before = ed_trunc.vt.history();
+    let _ = ed_trunc.take_scrollback_cleared();
+    ed_trunc.advance(b"\x1b[0000000000000003;0J");
+    assert_eq!(ed_trunc.vt.history(), hist_before);
+    assert!(!ed_trunc.take_scrollback_cleared());
+    assert_eq!(ed_trunc.flow_cards().len(), 1);
+
+    // 3. Intact soft-wrap join (full-width row) and wide-char leading-spacer join anchor a
+    //    live-row-0 card on the continuation row where live text actually materializes.
+    let mut wrap_full = make_term(10, 4, 50);
+    wrap_full.advance(b"0123456789abcdefghij");
+    wrap_full.advance(b"\r\nnext1\r\nnext2\r\nnext3\r\nnext4");
+    // Construct parked (row 0 = "0123456789" wrapped) + live (row 0 = "abcdefghij" with card).
+    let mut parked_src = make_term(10, 4, 50);
+    parked_src.advance(b"0123456789");
+    parked_src.advance(b"abcdefghij\r\nl2\r\nl3\r\nl4\r\nl5");
+    let parked_snap = parked_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let mut live_full = make_term(10, 4, 50);
+    live_full.advance(b"abcdefghij");
+    live_full.advance(&card_frame("wrap-live", "after-wrap"));
+    live_full.advance(b"\r\nl2\r\nl3");
+    live_full.scrollback_join_intact = true;
+    live_full.restore_scrollback(&parked_snap).unwrap();
+    let wf_cards = live_full.flow_cards();
+    assert_eq!(wf_cards.len(), 1);
+    let wf_text = live_full.export_lines(-(live_full.vt.history() as i32), live_full.rows as i32 - 1, false);
+    assert!(
+        wf_text[wf_cards[0].abs_row].0.contains("abcdefghij"),
+        "expected card row {} to contain continuation text; rows={wf_text:?}",
+        wf_cards[0].abs_row
+    );
+
+    // Wide-char leading-spacer join: 9 ASCII + wide char at col 9 wraps to next row.
+    let mut wide_src = make_term(10, 4, 50);
+    wide_src.advance("012345678漢字\r\nw2\r\nw3\r\nw4\r\nw5".as_bytes());
+    let wide_parked = wide_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let mut wide_live = make_term(10, 4, 50);
+    wide_live.advance("漢字".as_bytes());
+    wide_live.advance(&card_frame("wide-live", "after-spacer"));
+    wide_live.advance(b"\r\nw2\r\nw3");
+    wide_live.scrollback_join_intact = true;
+    wide_live.restore_scrollback(&wide_parked).unwrap();
+    let wl_cards = wide_live.flow_cards();
+    assert_eq!(wl_cards.len(), 1);
+    let wl_text = wide_live.export_lines(-(wide_live.vt.history() as i32), wide_live.rows as i32 - 1, false);
+    assert!(
+        wl_text[wl_cards[0].abs_row].0.contains('漢'),
+        "expected card row {} to contain wide continuation; rows={wl_text:?}",
+        wl_cards[0].abs_row
+    );
+
+    // 4. Split SGR across alternate-screen attach carry + live output stays intact when snapshot
+    //    contains a retained primary card.
+    let mut alt_src = make_term(40, 6, 50);
+    alt_src.advance(b"prim-row\r\n");
+    alt_src.advance(&card_frame("prim-card", "kept"));
+    alt_src.advance(b"\x1b[?1049halt-top");
+    let mut attach_bytes = alt_src.capture_attach_snapshot().serialize();
+    attach_bytes.extend_from_slice(b"\x1b[38;2;255;0;");
+    let mut alt_dst = make_term(40, 6, 50);
+    alt_dst.replay(&attach_bytes);
+    alt_dst.advance(b"128mRED");
+    let screen = alt_dst.screen_text();
+    assert!(screen.contains("RED"), "expected RED on screen, got {screen:?}");
+    assert!(
+        !screen.contains("128m"),
+        "split SGR must not leak literal 128m onto screen: {screen:?}"
+    );
+    alt_dst.advance(b"\x1b[?1049l");
+    assert_eq!(alt_dst.flow_cards().len(), 1);
+    assert_eq!(alt_dst.flow_cards()[0].id.as_deref(), Some("prim-card"));
+
+    // 5. Smaller receiver scrollback prunes evicted cards and maps surviving cards to exact rows
+    //    rather than clamping to the last row.
+    let mut big_src = make_term(200, 4, 10_000);
+    for i in 0..800 {
+        big_src.advance(format!("L{i:03}").as_bytes());
+        if i == 2 {
+            big_src.advance(&card_frame("evicted", "old"));
+        } else if i == 785 {
+            big_src.advance(&card_frame("kept785", "mid"));
+        }
+        if i + 1 < 800 {
+            big_src.advance(b"\r\n");
+        }
+    }
+    let big_snap = big_src.capture_attach_snapshot().serialize();
+    let mut small_dst = make_term(200, 4, 1);
+    small_dst.replay(&big_snap);
+    assert!(
+        small_dst.vt.history() < big_src.vt.history(),
+        "test setup must trigger Ghostty page pruning ({} vs {})",
+        small_dst.vt.history(),
+        big_src.vt.history()
+    );
+    let kept = small_dst.flow_cards();
+    assert!(
+        kept.iter().all(|c| c.id.as_deref() != Some("evicted")),
+        "evicted card must be dropped, got {kept:?}"
+    );
+    let kept785 = kept
+        .iter()
+        .find(|c| c.id.as_deref() == Some("kept785"))
+        .expect("surviving card must remain");
+    let small_lines = small_dst.export_lines(-(small_dst.vt.history() as i32), small_dst.rows as i32 - 1, false);
+    assert!(
+        small_lines[kept785.abs_row].0.contains("L785"),
+        "kept785 row {} should contain L785; got {:?}",
+        kept785.abs_row,
+        small_lines[kept785.abs_row].0
+    );
+
+    // 6. Autosave merge at FLOW_MAX_CARDS using replay_preserving_flow_seq keeps the newest live
+    //    card when all parked ordinals are > 1.
+    let mut cap_src = make_term(40, 4, 200);
+    // Emit 2 throwaway cards so surviving parked cards start at seq >= 3.
+    cap_src.advance(&card_frame("drop1", "d1"));
+    cap_src.advance(&card_frame("drop2", "d2"));
+    for i in 0..FLOW_MAX_CARDS {
+        cap_src.advance(format!("p{i}\r\n").as_bytes());
+        cap_src.advance(&card_frame(&format!("parked-{i}"), "p"));
+    }
+    cap_src.advance(b"live0\r\n");
+    cap_src.advance(&card_frame("newest-live", "nl"));
+    cap_src.advance(b"\r\nlive1\r\nlive2");
+    let parked_cap = cap_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let live_cap_snap = {
+        // Capture only the live portion (last 4 rows) with the newest card's original ordinal.
+        let mut t = make_term(40, 4, 200);
+        let mut live_snap = cap_src.capture_attach_snapshot();
+        let h = cap_src.vt.history();
+        live_snap.primary_rows.drain(..h);
+        live_snap.flow_cards.retain(|c| c.row >= h);
+        for c in &mut live_snap.flow_cards {
+            c.row -= h;
+        }
+        let bytes = live_snap.serialize();
+        t.replay_preserving_flow_seq(&bytes);
+        t
+    };
+    let mut merged = live_cap_snap;
+    merged.restore_scrollback(&parked_cap).unwrap();
+    let merged_cards = merged.flow_cards();
+    assert_eq!(merged_cards.len(), FLOW_MAX_CARDS);
+    assert!(
+        merged_cards.iter().any(|c| c.id.as_deref() == Some("newest-live")),
+        "newest live card must survive autosave merge at cap"
+    );
+
+    // 7. Replay ending on alternate screen still captures the primary scrollback head pin so
+    //    returning to primary and pruning a page at equal net history bumps flow_generation.
+    let mut prune_src = make_term(200, 4, 1);
+    let page0_node = prune_src.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut page0_rows = 0usize;
+    for i in 0..500 {
+        let cur_y = prune_src.vt.history() + prune_src.vt.cursor().1 as usize;
+        if prune_src
+            .vt
+            .screen_ref(0, cur_y as u32)
+            .is_some_and(|r| r.node != page0_node)
+        {
+            page0_rows = cur_y;
+            break;
+        }
+        prune_src.advance(format!("warm-{i}\r\n").as_bytes());
+    }
+    assert!(page0_rows > 0, "expected page 1 spill");
+    prune_src.advance(&card_frame("alt-pin", "pinned"));
+    prune_src.advance(b"\x1b[?1049halt");
+    let alt_prune_snap = prune_src.capture_attach_snapshot().serialize();
+    let mut prune_dst = make_term(200, 4, 1);
+    prune_dst.replay(&alt_prune_snap);
+    assert!(
+        prune_dst.flow_scrollback_top_pin.is_some(),
+        "primary head pin must be captured before returning to alternate screen"
+    );
+    prune_dst.advance(b"\x1b[?1049l");
+    // Step right up to the page-0 prune boundary, then trigger a zero-net-history batch prune.
+    let mut saw_prune_bump = false;
+    for i in 0..1_500 {
+        let prev_hist = prune_dst.vt.history();
+        let prev_fg = prune_dst.flow_generation();
+        prune_dst.advance(format!("tick-{i}\r\n").as_bytes());
+        if prune_dst.vt.history() <= prev_hist {
+            assert_ne!(
+                prune_dst.flow_generation(),
+                prev_fg,
+                "flow_generation must bump when page prunes after exiting alt screen"
+            );
+            saw_prune_bump = true;
+            break;
+        }
+    }
+    assert!(saw_prune_bump, "expected page prune after exiting alt screen");
+}
+
 #[cfg(not(feature = "flow-cards"))]
 #[test]
 fn flow_cards_disabled_strips_apc_without_leaking_or_forwarding() {

@@ -40,6 +40,8 @@ pub struct Meta {
     pub title: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub flow_generation: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub attach_rev: u64,
 }
 
 /// What changed since the last [`Grid::take_draw`].
@@ -180,6 +182,7 @@ impl Grid {
             colors: f.colors,
             title: f.title,
             flow_generation: m.flow_generation,
+            attach_rev: m.attach_rev,
         };
     }
 
