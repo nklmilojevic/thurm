@@ -1446,4 +1446,107 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertFalse(c.isClosed, "cancelling re-confirmation must keep window open")
         XCTAssertTrue(c.content.paneIds.contains(busyPane), "newly added terminal pane must survive cancelled close")
     }
+
+    func testReopenedBlockDuringPendingTabCloseSurvivesOldCloseSuccess() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "reopen-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let spec = PluginBlockSpec(id: "blk-reopen", plugin: "plugin:demo", kind: "notes", title: "Original", host: "reopen-host")
+        let ws = manager.makeWorkspace(name: "reopen-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "reopen-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let key = PluginBlockKey(host: "reopen-host", id: spec.id)
+
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": "Original",
+                "has_rendered": true,
+                "updated_seq": 2,
+            ]),
+        ], host: "reopen-host")
+
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([key]) { ok in
+            closeResult = ok
+        }
+        XCTAssertNotNil(closeCompletion)
+
+        // Permanent block_closed arrives while the tab close RPC is still pending (deferred).
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "seq": 6,
+            ]),
+        ], host: "reopen-host")
+        XCTAssertNil(ext.pluginBlock(id: spec.id, host: "reopen-host"))
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "reopen-host"))
+
+        // Plugin reopens the same explicit block ID with a newer sequence before the old close replies.
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": "Reopened",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: "reopen-host")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.title, "Reopened")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.updatedSeq, 7)
+
+        // The old blocks.close RPC now replies with success.
+        closeCompletion?(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "superseded tab close must not complete tab teardown")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.updatedSeq, 7, "replacement snapshot must stay cached")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.title, "Reopened")
+        XCTAssertFalse(c.isClosed, "closing tab must stay open for the reopened block")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "reopen-host"))
+        let ctrl = try XCTUnwrap(c.content.blockControllers[key])
+        XCTAssertEqual(ctrl.spec.title, "Reopened")
+        XCTAssertFalse(ctrl.isUnavailable, "reopened block placement must remain live")
+    }
 }

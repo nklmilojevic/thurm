@@ -163,18 +163,21 @@ final class PluginBlockPaneController: NSViewController {
         model.closeError = nil
         let host = spec.effectiveHost
         let id = blockID
-        Extensions.shared.closeBlock(host: host, id: id) { [weak self] error in
+        Extensions.shared.closeBlock(host: host, id: id) { [weak self] result in
             guard let self else { return }
             self.model.isClosing = false
-            if let error {
+            switch result {
+            case .closed:
+                self.onClose?(self.blockID)
+            case .superseded:
+                return
+            case .failed(let error):
                 let message = PluginWidgetSanitizer.sanitizeText(
                     error.isEmpty ? "Failed to close block." : error,
                     maxBytes: PluginWidgetBounds.maxShortTextBytes
                 )
                 self.model.closeError = message.isEmpty ? "Failed to close block." : message
-                return
             }
-            self.onClose?(self.blockID)
         }
     }
 

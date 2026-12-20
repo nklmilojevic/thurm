@@ -2032,13 +2032,16 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func userClosePluginBlock(id: String, host: HostId) {
-        Extensions.shared.closeBlock(host: host, id: id) { [weak self] error in
+        Extensions.shared.closeBlock(host: host, id: id) { [weak self] result in
             guard let self else { return }
-            if let error {
-                tlog("failed to close plugin block \(id) on \(host): \(error)")
+            switch result {
+            case .closed:
+                self.removePluginBlockFromUI(id: id, host: host)
+            case .superseded:
                 return
+            case .failed(let error):
+                tlog("failed to close plugin block \(id) on \(host): \(error)")
             }
-            self.removePluginBlockFromUI(id: id, host: host)
         }
     }
 
@@ -2115,20 +2118,31 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         Extensions.shared.beginPendingTabClose(uniqueKeys)
         var remaining = uniqueKeys.count
-        var allSucceeded = true
+        var canCloseTab = true
         var deferredSucceededKeys: [PluginBlockKey] = []
         for key in uniqueKeys {
-            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { error in
-                let succeeded = error == nil
-                if !succeeded {
-                    allSucceeded = false
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { result in
+                let succeeded: Bool
+                let superseded: Bool
+                switch result {
+                case .closed:
+                    succeeded = true
+                    superseded = false
+                case .superseded:
+                    succeeded = false
+                    superseded = true
+                    canCloseTab = false
+                case .failed:
+                    succeeded = false
+                    superseded = false
+                    canCloseTab = false
                 }
-                if Extensions.shared.finishPendingTabClose(key: key, succeeded: succeeded) {
+                if Extensions.shared.finishPendingTabClose(key: key, succeeded: succeeded, superseded: superseded) {
                     deferredSucceededKeys.append(key)
                 }
                 remaining -= 1
                 if remaining == 0 {
-                    completion(allSucceeded)
+                    completion(canCloseTab)
                     if !deferredSucceededKeys.isEmpty {
                         Extensions.shared.flushDeferredBlockCloses(deferredSucceededKeys)
                     }
@@ -2147,8 +2161,8 @@ final class SessionManager: NSObject, CoreDelegate {
             let askedConnection = Extensions.shared.connectionGeneration(host: key.effectiveHost)
             let fallbackInfo = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id]
             let fallbackSeq = fallbackInfo?.updatedSeq
-            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { [weak self] error in
-                guard error != nil, let self, !self.isTerminating else { return }
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { [weak self] result in
+                guard case .failed(let error) = result, let self, !self.isTerminating else { return }
                 let stillLive = Set(self.liveTabs.flatMap(\.content.pluginBlockKeys))
                 let stillCached = Set(self.workspaces.compactMap(\.cachedTabs).joined().flatMap(\.content.pluginBlockKeys))
                 let stillHidden = Set(self.workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
@@ -2167,7 +2181,7 @@ final class SessionManager: NSObject, CoreDelegate {
                 if let info = liveInfo ?? (fallbackValid ? fallbackInfo : nil) {
                     Extensions.shared.mountPluginBlock(info, host: key.effectiveHost, split: nil, background: true)
                 }
-                tlog("plugin block close failed during tab cleanup: \(key.effectiveHost)/\(key.id): \(error ?? "")")
+                tlog("plugin block close failed during tab cleanup: \(key.effectiveHost)/\(key.id): \(error)")
             }
         }
     }

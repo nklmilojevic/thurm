@@ -66,6 +66,7 @@ final class Extensions {
         var blocksSnapshotLoaded = false
         var blocksEventSeq: [String: UInt64] = [:]
         var blocksClosedWithoutSeq: Set<String> = []
+        var blocksReopenGeneration: [String: UInt64] = [:]
         var blocksUpdatedDuringFetch: Set<String> = []
         var blocksClosedDuringFetch: Set<String> = []
         var lastKeyErrorByBlock: [String: (message: String, uptime: TimeInterval)] = [:]
@@ -329,6 +330,7 @@ final class Extensions {
         state.blocksSnapshotLoaded = false
         state.blocksEventSeq = [:]
         state.blocksClosedWithoutSeq = []
+        state.blocksReopenGeneration = [:]
         state.blocksUpdatedDuringFetch = []
         state.blocksClosedDuringFetch = []
         state.lastKeyErrorByBlock = [:]
@@ -620,8 +622,14 @@ final class Extensions {
                || (existing.updatedSeq == info.updatedSeq && !existing.nodes.isEmpty && info.nodes.isEmpty) {
             return (existing, false, false)
         }
+        let wasClosed = hosts[host]?.blocksClosedWithoutSeq.contains(info.id) == true
+            || (hosts[host]?.blocksEventSeq[info.id] != nil && blocksByHost[host]?[info.id] == nil)
+        let key = PluginBlockKey(host: host, id: info.id)
+        let hadDeferredClose = deferredClosedDuringTabClose.remove(key) != nil
+        if wasClosed || hadDeferredClose {
+            hosts[host, default: HostState()].blocksReopenGeneration[info.id, default: 0] &+= 1
+        }
         hosts[host]?.blocksClosedWithoutSeq.remove(info.id)
-        deferredClosedDuringTabClose.remove(PluginBlockKey(host: host, id: info.id))
         blocksByHost[host, default: [:]][info.id] = info
         return (info, true, false)
     }
@@ -792,7 +800,7 @@ final class Extensions {
     /// decides whether to complete the tab close. On failure after a deferred notice, marks
     /// mounted placements unavailable so the user can retry or remove them explicitly.
     @discardableResult
-    func finishPendingTabClose(key: PluginBlockKey, succeeded: Bool) -> Bool {
+    func finishPendingTabClose(key: PluginBlockKey, succeeded: Bool, superseded: Bool = false) -> Bool {
         if let count = pendingTabCloseCounts[key] {
             if count <= 1 {
                 pendingTabCloseCounts.removeValue(forKey: key)
@@ -803,7 +811,7 @@ final class Extensions {
         let stillPending = pendingTabCloseCounts[key, default: 0] > 0
         guard !stillPending else { return false }
         let hadDeferredClose = deferredClosedDuringTabClose.remove(key) != nil
-        guard hadDeferredClose else { return false }
+        guard hadDeferredClose, !superseded else { return false }
         if !succeeded {
             markBlockUnavailable(id: key.id, host: key.effectiveHost)
             return false
@@ -819,23 +827,37 @@ final class Extensions {
         }
     }
 
-    func closeBlock(host: HostId = localHost, id: String, completion: ((String?) -> Void)? = nil) {
+    enum BlockCloseResult: Equatable {
+        case closed
+        case superseded
+        case failed(String)
+    }
+
+    func closeBlock(host: HostId = localHost, id: String, completion: ((BlockCloseResult) -> Void)? = nil) {
         let asked = hostConnection(host)
+        let askedReopenGen = hosts[host]?.blocksReopenGeneration[id] ?? 0
         call("blocks.close", ["id": id], host: host) { [weak self] _, error in
             guard let self, self.hostConnection(host) == asked else {
-                completion?("Connection changed before the close completed.")
+                completion?(.failed("Connection changed before the close completed."))
+                return
+            }
+            let reopenedAfterClose = self.hosts[host]?.blocksReopenGeneration[id, default: 0] != askedReopenGen
+                && self.blocksByHost[host]?[id] != nil
+            if reopenedAfterClose {
+                completion?(.superseded)
                 return
             }
             if let error {
                 self.reportBlockError("Could not close block: \(error)")
-            } else {
-                if self.hosts[host]?.blocksFetchInFlight == true {
-                    self.hosts[host, default: HostState()].blocksClosedDuringFetch.insert(id)
-                    self.hosts[host, default: HostState()].blocksUpdatedDuringFetch.remove(id)
-                }
-                self.blocksByHost[host]?.removeValue(forKey: id)
+                completion?(.failed(error))
+                return
             }
-            completion?(error)
+            if self.hosts[host]?.blocksFetchInFlight == true {
+                self.hosts[host, default: HostState()].blocksClosedDuringFetch.insert(id)
+                self.hosts[host, default: HostState()].blocksUpdatedDuringFetch.remove(id)
+            }
+            self.blocksByHost[host]?.removeValue(forKey: id)
+            completion?(.closed)
         }
     }
 
