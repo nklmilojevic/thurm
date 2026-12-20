@@ -564,6 +564,8 @@ pub struct AgentStream {
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
+    /// True when the stream is driven directly by a live ACP session rather than tailing a JSONL file.
+    acp_mode: bool,
     pub(crate) media_store: AgentMediaStore,
 }
 
@@ -585,6 +587,7 @@ impl Default for AgentStream {
             tool_names_order: VecDeque::new(),
             agy_pending_calls: VecDeque::new(),
             codex_saw_response_assistant: false,
+            acp_mode: false,
             media_store: AgentMediaStore::default(),
         }
     }
@@ -667,6 +670,9 @@ impl AgentStream {
         source: Option<TranscriptSource>,
         cwd: Option<&str>,
     ) -> Option<(AgentStreamDelta, AgentStreamV2Delta)> {
+        if self.acp_mode {
+            return None;
+        }
         let changed = match (&self.source, &source) {
             (Some(a), Some(b)) => a.path != b.path || a.agent_kind != b.agent_kind,
             (None, None) => false,
@@ -844,12 +850,122 @@ impl AgentStream {
         }
     }
 
+    /// Reset this stream into live ACP mode and emit reset deltas for v1/v2 subscribers.
+    pub fn reset_acp(
+        &mut self,
+        pane: PaneId,
+        agent_kind: String,
+        session_id: Option<String>,
+    ) -> (AgentStreamDelta, AgentStreamV2Delta) {
+        self.reset(Some(TranscriptSource {
+            agent_kind: agent_kind.clone(),
+            session_id: session_id.clone(),
+            path: PathBuf::new(),
+        }));
+        self.acp_mode = true;
+        let v1 = AgentStreamDelta {
+            pane,
+            supported: true,
+            agent_kind: Some(agent_kind.clone()),
+            session_id: session_id.clone(),
+            reset: true,
+            items: Vec::new(),
+            has_more: false,
+            total_items: 0,
+        };
+        let v2 = AgentStreamV2Delta {
+            pane,
+            supported: true,
+            agent_kind: Some(agent_kind),
+            session_id,
+            reset: true,
+            items: Vec::new(),
+            has_more: false,
+            total_items: 0,
+        };
+        (v1, v2)
+    }
+
+    /// Whether this stream is currently driven by a live ACP session rather than a JSONL file.
+    pub fn is_acp_mode(&self) -> bool {
+        self.acp_mode
+    }
+
+    /// Leave live ACP mode so subsequent [`Self::sync_v1_v2`] calls resume transcript detection.
+    ///
+    /// Keeps the in-memory ACP items visible until the next sync switches to a real transcript
+    /// (or `None`). Returns `true` if the stream had been in ACP mode.
+    pub fn exit_acp_mode(&mut self) -> bool {
+        let was_acp = self.acp_mode;
+        self.acp_mode = false;
+        was_acp
+    }
+
+    fn is_in_memory_only(&self) -> bool {
+        self.acp_mode
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.path.as_os_str().is_empty())
+    }
+
+    /// Append a normalized item from a live ACP session and return incremental v1/v2 deltas.
+    pub fn push_acp_item(
+        &mut self,
+        pane: PaneId,
+        kind: AgentItemKind,
+        timestamp_ms: Option<u64>,
+    ) -> (AgentStreamDelta, AgentStreamV2Delta) {
+        self.acp_mode = true;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let item = AgentItemV2 {
+            seq: self.next_seq,
+            timestamp_ms,
+            kind,
+            attachments: Vec::new(),
+        };
+        let stored = StoredAgentItem {
+            item: item.clone(),
+            v1_text: None,
+        };
+        if self.items.len() >= self.max_stored_items {
+            self.items.pop_front();
+        }
+        self.items.push_back(stored.clone());
+        let agent_kind = self.source.as_ref().map(|s| s.agent_kind.clone());
+        let session_id = self.source.as_ref().and_then(|s| s.session_id.clone());
+        let v1 = AgentStreamDelta {
+            pane,
+            supported: true,
+            agent_kind: agent_kind.clone(),
+            session_id: session_id.clone(),
+            reset: false,
+            items: vec![stored.into_v1()],
+            has_more: false,
+            total_items: self.next_seq,
+        };
+        let v2 = AgentStreamV2Delta {
+            pane,
+            supported: true,
+            agent_kind,
+            session_id,
+            reset: false,
+            items: vec![item],
+            has_more: false,
+            total_items: self.next_seq,
+        };
+        (v1, v2)
+    }
+
     fn page_stored(
         &mut self,
         before_seq: Option<u64>,
         limit: Option<u32>,
         cwd: Option<&str>,
     ) -> (Vec<StoredAgentItem>, bool) {
+        if self.is_in_memory_only() {
+            return self.slice_stored(before_seq, limit);
+        }
         let Some(bs) = before_seq else {
             return self.slice_stored(None, limit);
         };
@@ -967,6 +1083,7 @@ impl AgentStream {
         self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
+        self.acp_mode = false;
         self.media_store.clear();
     }
 
@@ -978,9 +1095,13 @@ impl AgentStream {
         };
         let start = end.saturating_sub(cap);
         let items: Vec<StoredAgentItem> = self.items.range(start..end).cloned().collect();
-        let has_more = match items.first() {
-            Some(first) => first.item.seq > 1,
-            None => before_seq.is_some_and(|bs| bs > 1) && self.next_seq > 0,
+        let has_more = if self.is_in_memory_only() {
+            start > 0
+        } else {
+            match items.first() {
+                Some(first) => first.item.seq > 1,
+                None => before_seq.is_some_and(|bs| bs > 1) && self.next_seq > 0,
+            }
         };
         (items, has_more)
     }
@@ -6110,5 +6231,112 @@ mod tests {
         assert_eq!(dup_pop.pop_oldest(), Some(("a".into(), 10)));
         assert_eq!(dup_pop.pop_oldest(), Some(("b".into(), 20)));
         assert_eq!(dup_pop.pop_oldest(), None);
+    }
+
+    #[test]
+    fn acp_exit_resumes_transcript_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-agent-stream-acp-exit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"from file"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let source = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("file-session".into()),
+            path,
+        };
+
+        let mut stream = AgentStream::new();
+        assert!(!stream.is_acp_mode());
+        let _ = stream.reset_acp(7, "claude".into(), Some("acp-session".into()));
+        assert!(stream.is_acp_mode());
+        let _ = stream.push_acp_item(
+            7,
+            AgentItemKind::User {
+                text: "from acp".into(),
+            },
+            Some(1),
+        );
+        // While ACP is active, transcript detection is suppressed.
+        assert!(stream.sync_v1_v2(7, Some(source.clone()), None).is_none());
+
+        // Leaving ACP mode lets sync_v1_v2 resume transcript detection.
+        assert!(stream.exit_acp_mode());
+        assert!(!stream.is_acp_mode());
+        assert!(!stream.exit_acp_mode());
+
+        let (_, v2) = stream
+            .sync_v1_v2(7, Some(source), None)
+            .expect("transcript sync should resume after exiting ACP mode");
+        assert!(v2.reset);
+        assert!(v2.supported);
+        assert_eq!(v2.session_id.as_deref(), Some("file-session"));
+        assert_eq!(v2.items.len(), 1);
+        assert!(matches!(
+            &v2.items[0].kind,
+            AgentItemKind::User { text } if text == "from file"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_paging_stops_when_in_memory_history_exhausted() {
+        let mut stream = AgentStream::with_limits(3, 10);
+        let _ = stream.reset_acp(4, "claude".into(), Some("acp-1".into()));
+        for n in 1..=5 {
+            let (v1, v2) = stream.push_acp_item(
+                4,
+                AgentItemKind::Assistant {
+                    text: format!("msg {n}"),
+                },
+                Some(n),
+            );
+            assert!(!v1.has_more);
+            assert!(!v2.has_more);
+        }
+        // Only seqs 3, 4, 5 remain in memory (1 and 2 were evicted with no file backing).
+        let p1 = stream.page_v2(4, None, Some(2), None);
+        assert_eq!(p1.items.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![4, 5]);
+        assert!(p1.has_more);
+
+        let p2 = stream.page_v2(4, Some(4), Some(2), None);
+        assert_eq!(p2.items.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![3]);
+        assert!(!p2.has_more);
+
+        let p3 = stream.page_v2(4, Some(3), Some(2), None);
+        assert!(p3.items.is_empty());
+        assert!(!p3.has_more);
+
+        let s2 = stream.snapshot_v2(4, Some(4), Some(2));
+        assert_eq!(s2.items.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![3]);
+        assert!(!s2.has_more);
+
+        let s3 = stream.snapshot_v2(4, Some(3), Some(2));
+        assert!(s3.items.is_empty());
+        assert!(!s3.has_more);
+
+        // Even after exit_acp_mode() and before the next sync_v1_v2, the empty-path ACP history
+        // remains in-memory only and must not advertise nonexistent disk pages.
+        assert!(stream.exit_acp_mode());
+        let after_exit = stream.page_v2(4, Some(4), Some(2), None);
+        assert_eq!(
+            after_exit.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(!after_exit.has_more);
+        let after_exit_empty = stream.page_v2(4, Some(3), Some(2), None);
+        assert!(after_exit_empty.items.is_empty());
+        assert!(!after_exit_empty.has_more);
     }
 }

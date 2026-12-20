@@ -731,6 +731,8 @@ final class Extensions {
             invoke(payload)
         case "ui.widgets_changed":
             refreshWidgets(host: host)
+        case "acp.state_changed":
+            AgentStreamStore.shared.recordAcpState(host: host, payload: payload)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))

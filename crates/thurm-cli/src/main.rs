@@ -4,6 +4,7 @@
 //! (`$THURM_PANE_ID`), prints plain text, supports `--json`, and uses exit codes
 //! (0 ok, 1 error, 124 wait timeout).
 
+mod acp;
 mod agent;
 mod agent_prompt;
 mod attach;
@@ -874,6 +875,10 @@ enum Cmd {
     },
     /// Create, list, revoke, or approve ephemeral pane/workspace share links.
     Share(share::ShareArgs),
+    /// Start an ACP agent chat session (or translate typed CLI flags via `--typed`).
+    Acp(acp::AcpArgs),
+    /// Run a coding agent CLI directly with `THURM_PLAIN=1`, bypassing shell ACP wrappers.
+    Plain(acp::PlainArgs),
 }
 
 fn main() -> ExitCode {
@@ -892,7 +897,10 @@ fn main() -> ExitCode {
     clap_complete::CompleteEnv::with_factory(Cli::command)
         .var("THURM_COMPLETE")
         .complete();
-    let cli = Cli::parse();
+    let cli = match parse_cli_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -900,6 +908,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Parse CLI argv, isolating raw trailing arguments after `plain PROGRAM` before Clap
+/// inspects them so a first native flag containing non-UTF-8 bytes passes through unchanged.
+pub(crate) fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if let Some((prefix, tail)) = acp::split_plain_argv(&raw) {
+        let mut cli = Cli::try_parse_from(prefix)?;
+        if let Cmd::Plain(ref mut plain) = cli.cmd {
+            plain.args = tail;
+        }
+        return Ok(cli);
+    }
+    Cli::try_parse_from(raw)
 }
 
 pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
@@ -1360,7 +1386,7 @@ fn same_tab(
     }
 }
 
-fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
+pub(crate) fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
     if let Some(p) = p {
         return Ok(p);
     }
@@ -1382,7 +1408,6 @@ fn run(cli: Cli) -> R {
     let json = cli.json;
     let remote = cli.remote.clone();
     if remote.is_some() {
-        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
         if matches!(
             cli.cmd,
             Cmd::PaneId
@@ -1403,6 +1428,8 @@ fn run(cli: Cli) -> R {
                 | Cmd::Set { .. }
                 | Cmd::Reload
                 | Cmd::Migrate(_)
+                | Cmd::Acp(_)
+                | Cmd::Plain(_)
         ) {
             return Err(
                 "--remote works with commands that talk to a daemon's panes \
@@ -1427,6 +1454,7 @@ fn run(cli: Cli) -> R {
                 "iroh commands manage this machine's local daemon and config; drop --remote".into(),
             );
         }
+        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
@@ -1446,6 +1474,8 @@ fn run(cli: Cli) -> R {
         } => iroh::run_local(action, json),
         Cmd::Attach { pane } => attach::run(pane, remote.as_deref(), json),
         Cmd::Clip { action } => clip::run(action, remote.is_some()),
+        Cmd::Acp(args) => acp::run_acp(args, json),
+        Cmd::Plain(args) => acp::run_plain(args),
         Cmd::Cp { force, paths } => cp::run(&paths, force, json),
         Cmd::SocketPath => {
             println!("{}", thurm_config::socket_path().display());
@@ -3018,6 +3048,8 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Cp { .. }
         | Cmd::Migrate(_)
         | Cmd::Mcp(_)
+        | Cmd::Acp(_)
+        | Cmd::Plain(_)
         | Cmd::Theme { spec: None } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
@@ -3069,7 +3101,7 @@ fn show(c: &Client, cmd: UiCommand) {
 
 /// Shows a new pane with `cmd` (an `Open` with options), or with `plain` when the app or the
 /// daemon predates it.
-fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
+pub(crate) fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
     match ui(c, cmd) {
         Ok(()) => {}
         // No app came up: `plain` would not be shown either.

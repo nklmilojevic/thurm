@@ -131,6 +131,9 @@ use crate::upgrade;
 use crate::user_exec;
 use crate::worker_pool::{PoolPermit, WorkerPool};
 
+#[cfg(test)]
+pub(crate) use agents::sweep_expired_agent_stream;
+#[cfg(not(test))]
 use agents::sweep_expired_agent_stream;
 #[allow(unused_imports)]
 pub(crate) use panes::interactive_qos;
@@ -2438,7 +2441,8 @@ pub(crate) fn deflate_mode_from(
     }
 }
 
-fn is_droppable_event(msg: &ServerMessage) -> bool {
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn is_droppable_event(msg: &ServerMessage) -> bool {
     match msg {
         ServerMessage::Response { .. } => false,
         ServerMessage::Event(ev) => match ev {
@@ -3344,6 +3348,12 @@ pub(super) const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) struct CachedAgentStream {
     pub(super) stream: crate::agent_stream::AgentStream,
     pub(super) last_used: Instant,
+    /// True while a live ACP session owns this pane's stream (prevents TTL eviction).
+    pub(super) acp_live: bool,
+    /// True when this cached stream contains (or contained) ACP transcript items (excluded from Share).
+    pub(super) acp_history: bool,
+    /// Generation of the owning ACP session (prevents late updates/teardown from reopening/closing a newer stream).
+    pub(super) acp_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4327,6 +4337,8 @@ pub struct Daemon {
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
     pub(super) agent_stream_pool: WorkerPool,
+    /// Live ACP (Agent Client Protocol) sessions keyed by pane id.
+    pub(crate) acp: Arc<crate::acp::AcpManager>,
     /// OS-native filesystem watcher (`kqueue` / `inotify`) for active subscribed transcripts.
     pub(super) transcript_watcher: Arc<crate::transcript_watch::TranscriptWatcher>,
     /// Single lazily-spawned trailing timer for suppressed 40 ms PTY-output wakes.
@@ -4855,6 +4867,7 @@ impl Daemon {
             ),
             hook_pool: WorkerPool::new("hook", 16, 48),
             agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
+            acp: Arc::new(crate::acp::AcpManager::new()),
             transcript_watcher,
             pty_wake_scheduler,
             started_at: Instant::now(),
@@ -4970,6 +4983,7 @@ impl Daemon {
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
+        self.acp.shutdown();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
             self.remove_sealed_file(stale);

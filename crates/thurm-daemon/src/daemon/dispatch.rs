@@ -16,6 +16,7 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "launcher_allow_full_access"
                     | "launcher_allow_remote_full_access"
                     | "launcher_models"
+                    | "acp"
             )
         })
 }
@@ -538,7 +539,7 @@ impl Daemon {
         }
     }
 
-    pub(super) fn dispatch(
+    pub(crate) fn dispatch(
         self: &Arc<Self>,
         client: &Arc<Client>,
         req: Request,
@@ -863,6 +864,7 @@ impl Daemon {
                     },
                 );
                 *client.name.lock() = name;
+                self.send_active_acp_notices_to(client);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -1921,6 +1923,7 @@ impl Daemon {
                 self.flush_host_book_best_effort();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
+                self.acp.close_all();
                 if kill_panes {
                     self.hangup_all_panes();
                 }
@@ -2574,6 +2577,9 @@ impl Daemon {
                 before_seq,
                 limit,
             } => {
+                if client.is_share_or_pending() && self.acp.has_session(pane) {
+                    return Err("ACP transcripts are not available to share guests".into());
+                }
                 let p = self
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
@@ -2583,12 +2589,25 @@ impl Daemon {
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
+                        acp_live: false,
+                        acp_history: false,
+                        acp_generation: None,
                     });
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+                    let live_acp = cached.acp_live
+                        || cached.stream.is_acp_mode()
+                        || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
                     cached.last_used = Instant::now();
+                    if client.is_share_or_pending() && is_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
                     let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
                     if let Some((delta_v1, delta_v2)) = deltas {
-                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None, is_acp);
                     }
                     snap
                 };
@@ -2600,6 +2619,9 @@ impl Daemon {
                 before_seq,
                 limit,
             } => {
+                if client.is_share_or_pending() && self.acp.has_session(pane) {
+                    return Err("ACP transcripts are not available to share guests".into());
+                }
                 let p = self
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
@@ -2609,14 +2631,27 @@ impl Daemon {
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
+                        acp_live: false,
+                        acp_history: false,
+                        acp_generation: None,
                     });
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+                    let live_acp = cached.acp_live
+                        || cached.stream.is_acp_mode()
+                        || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
                     cached.last_used = Instant::now();
+                    if client.is_share_or_pending() && is_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
                     let snap = cached
                         .stream
                         .page_v2(pane, before_seq, limit, cwd.as_deref());
                     if let Some((delta_v1, delta_v2)) = deltas {
-                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None, is_acp);
                     }
                     snap
                 };

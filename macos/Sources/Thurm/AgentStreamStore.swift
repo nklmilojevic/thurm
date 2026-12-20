@@ -277,18 +277,21 @@ final class AgentPaneLiveState {
     private(set) var isSending: Bool = false
     private(set) var isEditingQueuedPrompt: Bool = false
     private(set) var suppressedThroughToolSeq: UInt64 = 0
+    private(set) var acpState: AcpSessionState? = nil
 
     init(
         pane: PaneKey,
         info: PaneInfo? = nil,
         promptQueue: AgentPanePromptQueue = .empty,
         isSending: Bool = false,
-        isEditingQueuedPrompt: Bool = false
+        isEditingQueuedPrompt: Bool = false,
+        acpState: AcpSessionState? = nil
     ) {
         self.pane = pane
         self.promptQueue = promptQueue
         self.isSending = isSending
         self.isEditingQueuedPrompt = isEditingQueuedPrompt
+        self.acpState = acpState
         sync(info: info, bumpRevision: false)
     }
 
@@ -350,6 +353,12 @@ final class AgentPaneLiveState {
     func resetSuppressedToolSeq() {
         if suppressedThroughToolSeq != 0 {
             suppressedThroughToolSeq = 0
+        }
+    }
+
+    func setAcpState(_ state: AcpSessionState?) {
+        if acpState != state {
+            acpState = state
         }
     }
 }
@@ -633,6 +642,7 @@ final class AgentStreamStore: ObservableObject {
 
     @Published private(set) var streams: [PaneKey: PaneAgentStream] = [:]
     @Published private(set) var pendingPrompts: [PaneKey: AgentPromptDetails] = [:]
+    @Published private(set) var acpStates: [PaneKey: AcpSessionState] = [:]
     @Published private(set) var promptQueues: [PaneKey: AgentPanePromptQueue] = [:]
     @Published private(set) var queuedPrompts: [PaneKey: AgentQueuedPrompt] = [:]
     @Published private(set) var sendingPanes: Set<PaneKey> = []
@@ -857,7 +867,8 @@ final class AgentStreamStore: ObservableObject {
             info: lastKnownPaneInfo[pane] ?? SessionManager.shared.panes[pane],
             promptQueue: promptQueues[pane] ?? .empty,
             isSending: sendingPanes.contains(pane),
-            isEditingQueuedPrompt: editingQueuePanes.contains(pane)
+            isEditingQueuedPrompt: editingQueuePanes.contains(pane),
+            acpState: acpStates[pane]
         )
         paneStates[pane] = created
         notifyPaneStateObservers(for: pane, state: created)
@@ -1550,6 +1561,311 @@ final class AgentStreamStore: ObservableObject {
             }
             completion?(nil)
         }
+    }
+
+    // MARK: ACP Session Controls
+
+    func acpState(for pane: PaneKey) -> AcpSessionState? {
+        acpStates[pane]
+    }
+
+    func recordAcpState(host: String, payload: [String: Any]) {
+        guard let state = AcpSessionState(json: payload) else { return }
+        let key = PaneKey(host, state.pane)
+        if state.closed {
+            acpStates.removeValue(forKey: key)
+            paneStates[key]?.setAcpState(nil)
+            pendingRewinds.removeValue(forKey: key)
+        } else {
+            acpStates[key] = state
+            paneStates[key]?.setAcpState(state)
+        }
+        SessionManager.shared.acpStateDidChange(for: key)
+    }
+
+    struct PendingRewindIdentity: Equatable {
+        let token: UInt64
+        let agentKind: String
+        let previousSessionId: String?
+        var branchSessionId: String?
+        var tentativelyPreservedSessionId: String? = nil
+    }
+
+    private var pendingRewinds: [PaneKey: PendingRewindIdentity] = [:]
+    private var nextPendingRewindToken: UInt64 = 1
+
+    func hasPendingRewindInFlight(for pane: PaneKey) -> Bool {
+        guard let pending = pendingRewinds[pane] else { return false }
+        return pending.branchSessionId == nil
+    }
+
+    @discardableResult
+    func beginPendingRewind(for pane: PaneKey) -> UInt64? {
+        if hasPendingRewindInFlight(for: pane) {
+            return nil
+        }
+        let entry = terminalDrafts[pane]
+        let acp = acpStates[pane]
+        let knownAgent = lastKnownPaneInfo[pane]?.agent
+        guard let kind = entry?.agentKind ?? acp?.agent ?? knownAgent?.kind else { return nil }
+        let prevSession = entry?.sessionId
+            ?? Self.normalizedSessionId(acp?.sessionId)
+            ?? Self.normalizedSessionId(knownAgent?.sessionId)
+        let token = nextPendingRewindToken
+        nextPendingRewindToken &+= 1
+        if nextPendingRewindToken == 0 {
+            nextPendingRewindToken = 1
+        }
+        pendingRewinds[pane] = PendingRewindIdentity(
+            token: token,
+            agentKind: kind,
+            previousSessionId: prevSession,
+            branchSessionId: nil
+        )
+        return token
+    }
+
+    func finishPendingRewind(for pane: PaneKey, token: UInt64, branchSessionId: String?, succeeded: Bool) {
+        guard let pending = pendingRewinds[pane], pending.token == token else { return }
+        let branch = Self.normalizedSessionId(branchSessionId)
+        if !succeeded {
+            pendingRewinds.removeValue(forKey: pane)
+            if pending.tentativelyPreservedSessionId != nil,
+               terminalDrafts[pane]?.sessionId != pending.previousSessionId
+            {
+                terminalDrafts[pane]?.draft.clear()
+            }
+            return
+        }
+        guard let branch else {
+            pendingRewinds.removeValue(forKey: pane)
+            return
+        }
+        if let preserved = pending.tentativelyPreservedSessionId {
+            pendingRewinds.removeValue(forKey: pane)
+            if preserved != branch {
+                terminalDrafts[pane]?.draft.clear()
+            }
+        } else if terminalDrafts[pane]?.sessionId == branch {
+            pendingRewinds.removeValue(forKey: pane)
+        } else {
+            var updated = pending
+            updated.branchSessionId = branch
+            pendingRewinds[pane] = updated
+        }
+    }
+
+    static let acpSessionMutationTimeout: TimeInterval = 30
+
+    nonisolated static func shouldWithdrawAcpPermission(
+        answeredPromptId: UInt64,
+        pendingPromptId: UInt64?,
+        acpPendingPermissionId: UInt64?,
+        paneInfoPermissionId: UInt64?
+    ) -> Bool {
+        if let pendingPromptId, pendingPromptId != answeredPromptId { return false }
+        if let acpPendingPermissionId, acpPendingPermissionId != answeredPromptId { return false }
+        if let paneInfoPermissionId, paneInfoPermissionId != answeredPromptId { return false }
+        return pendingPromptId == answeredPromptId
+            || acpPendingPermissionId == answeredPromptId
+            || paneInfoPermissionId == answeredPromptId
+    }
+
+    private func sendAcpExt(
+        pane: PaneKey,
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval = Core.mainThreadTimeout,
+        completion: (@MainActor @Sendable (String?) -> Void)?
+    ) {
+        sendAcpExtResult(pane: pane, method: method, params: params, timeout: timeout) { _, err in
+            completion?(err)
+        }
+    }
+
+    private func sendAcpExtResult(
+        pane: PaneKey,
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval = Core.mainThreadTimeout,
+        completion: (@MainActor @Sendable ([String: Any]?, String?) -> Void)?
+    ) {
+        guard let data = try? JSONSerialization.data(withJSONObject: params),
+              let paramsText = String(data: data, encoding: .utf8)
+        else {
+            completion?(nil, "failed to encode ACP request")
+            return
+        }
+        requestAsync(["Ext": ["method": method, "params": paramsText]], pane.host, timeout) { resp in
+            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                completion?(nil, err)
+                return
+            }
+            guard let d = resp as? [String: Any] else {
+                completion?(nil, "\(pane.host) is not connected")
+                return
+            }
+            let payload: [String: Any]? = jsonString(d["Text"]).flatMap { text in
+                guard let textData = text.data(using: .utf8) else { return nil }
+                return (try? JSONSerialization.jsonObject(with: textData)) as? [String: Any]
+            }
+            completion?(payload, nil)
+        }
+    }
+
+    func answerAcpPermission(
+        pane: PaneKey,
+        promptId: UInt64,
+        optionId: String?,
+        cancelled: Bool = false,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        var params: [String: Any] = [
+            "pane": pane.number,
+            "prompt_id": NSNumber(value: promptId),
+            "cancelled": cancelled,
+        ]
+        if let optionId, !optionId.isEmpty {
+            params["option_id"] = optionId
+        }
+        sendAcpExt(pane: pane, method: "acp.permission", params: params) { [weak self] err in
+            if err == nil {
+                if let self, Self.shouldWithdrawAcpPermission(
+                    answeredPromptId: promptId,
+                    pendingPromptId: self.pendingPrompts[pane]?.promptId,
+                    acpPendingPermissionId: self.acpStates[pane]?.pendingPermissionId,
+                    paneInfoPermissionId: self.lastKnownPaneInfo[pane]?.agent?.permission
+                ) {
+                    Notifications.shared.withdrawPermission(pane: pane)
+                }
+                if self?.pendingPrompts[pane]?.promptId == promptId {
+                    self?.pendingPrompts.removeValue(forKey: pane)
+                }
+            }
+            completion?(err)
+        }
+    }
+
+    func steerAcpPrompt(
+        pane: PaneKey,
+        text: String,
+        attachments: [AgentPendingAttachment] = [],
+        delivery: AcpPromptDelivery = .interrupt,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        guard !attachments.isEmpty else {
+            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery, completion: completion)
+            return
+        }
+        let epoch = connectionEpoch(pane.host)
+        guard isConnected(pane.host) else {
+            completion?("\(pane.host) is not connected")
+            return
+        }
+        materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
+            guard let self else {
+                completion?("Cancelled")
+                return
+            }
+            guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
+                completion?("\(pane.host) disconnected")
+                return
+            }
+            switch resolvedResult {
+            case .failure(let err):
+                completion?(err.message)
+            case .success(let paths):
+                self.sendAcpSteerRequest(
+                    pane: pane,
+                    text: text,
+                    attachmentPaths: paths,
+                    delivery: delivery,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    private func sendAcpSteerRequest(
+        pane: PaneKey,
+        text: String,
+        attachmentPaths: [String],
+        delivery: AcpPromptDelivery,
+        completion: (@MainActor @Sendable (String?) -> Void)?
+    ) {
+        var params: [String: Any] = [
+            "pane": pane.number,
+            "text": text,
+            "delivery": delivery.rawValue,
+        ]
+        if !attachmentPaths.isEmpty {
+            params["attachments"] = attachmentPaths
+        }
+        sendAcpExt(pane: pane, method: "acp.steer", params: params, completion: completion)
+    }
+
+    func rewindAcpSession(
+        pane: PaneKey,
+        messageId: String,
+        fingerprint: String? = nil,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        guard !hasPendingRewindInFlight(for: pane) else {
+            completion?("A rewind is already in progress for this pane.")
+            return
+        }
+        var params: [String: Any] = [
+            "pane": pane.number,
+            "message_id": messageId,
+        ]
+        if let fingerprint, !fingerprint.isEmpty {
+            params["fingerprint"] = fingerprint
+        }
+        let rewindToken = beginPendingRewind(for: pane)
+        sendAcpExtResult(
+            pane: pane,
+            method: "acp.rewind",
+            params: params,
+            timeout: Self.acpSessionMutationTimeout
+        ) { [weak self] payload, err in
+            let branchSessionId = payload.flatMap { AcpSessionState(json: $0)?.sessionId }
+            if let rewindToken {
+                self?.finishPendingRewind(
+                    for: pane,
+                    token: rewindToken,
+                    branchSessionId: branchSessionId,
+                    succeeded: err == nil
+                )
+            }
+            completion?(err)
+        }
+    }
+
+    func forkAcpSession(
+        pane: PaneKey,
+        messageId: String? = nil,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        var params: [String: Any] = ["pane": pane.number]
+        if let messageId, !messageId.isEmpty {
+            params["message_id"] = messageId
+        }
+        sendAcpExt(
+            pane: pane,
+            method: "acp.fork",
+            params: params,
+            timeout: Self.acpSessionMutationTimeout,
+            completion: completion
+        )
+    }
+
+    func cancelAcpTurn(
+        pane: PaneKey,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        sendAcpExt(pane: pane, method: "acp.cancel", params: ["pane": pane.number], completion: completion)
     }
 
     func interruptAgent(pane: PaneKey, completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
@@ -2703,8 +3019,28 @@ final class AgentStreamStore: ObservableObject {
             return prev != next
         }()
 
-        if agentDisappeared || kindChanged || sessionChanged {
+        if agentDisappeared || kindChanged {
+            pendingRewinds.removeValue(forKey: pane)
             entry.draft.clear()
+        } else if sessionChanged {
+            if var pending = pendingRewinds[pane], pending.agentKind == nextKind {
+                if let branch = pending.branchSessionId, branch == nextSession {
+                    // Confirmed rewind branch identity update: keep draft & rewind recovery intact.
+                    pendingRewinds.removeValue(forKey: pane)
+                } else if pending.branchSessionId == nil,
+                          pending.previousSessionId == entry.sessionId
+                {
+                    // Rewind RPC is still in flight on this live ACP session: tentatively preserve.
+                    pending.tentativelyPreservedSessionId = nextSession
+                    pendingRewinds[pane] = pending
+                } else {
+                    pendingRewinds.removeValue(forKey: pane)
+                    entry.draft.clear()
+                }
+            } else {
+                pendingRewinds.removeValue(forKey: pane)
+                entry.draft.clear()
+            }
         }
 
         if agent == nil || kindChanged {
@@ -2736,6 +3072,8 @@ final class AgentStreamStore: ObservableObject {
         terminalDrafts.removeValue(forKey: pane)?.draft.clear()
         mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
+        acpStates.removeValue(forKey: pane)
+        pendingRewinds.removeValue(forKey: pane)
         promptQueues.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         activeSendTokens.removeValue(forKey: pane)
@@ -2746,6 +3084,7 @@ final class AgentStreamStore: ObservableObject {
             state.setPromptQueue(.empty)
             state.setIsSending(false)
             state.setIsEditingQueuedPrompt(false)
+            state.setAcpState(nil)
         }
         turnSummaryCaches.removeValue(forKey: pane)
         AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
@@ -2816,6 +3155,7 @@ final class AgentStreamStore: ObservableObject {
             .union(pendingErrorResumePanes)
             .union(inFlightQueuedSends.keys)
             .union(pendingPrompts.keys)
+            .union(acpStates.keys)
             .union(promptQueues.keys)
             .union(queuedPrompts.keys)
             .union(activeSendTokens.keys)
@@ -2855,6 +3195,8 @@ final class AgentStreamStore: ObservableObject {
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
+            acpStates.removeValue(forKey: key)
+            pendingRewinds.removeValue(forKey: key)
             if var remainingQueue = promptQueues[key],
                !remainingQueue.isEmpty || remainingQueue.unconfirmedDeliveryMessage != nil {
                 if !remainingQueue.isEmpty {
@@ -2883,6 +3225,7 @@ final class AgentStreamStore: ObservableObject {
                 state.setPromptQueue(promptQueues[key] ?? .empty)
                 state.setIsSending(false)
                 state.setIsEditingQueuedPrompt(editingQueuePanes.contains(key))
+                state.setAcpState(nil)
             }
             turnSummaryCaches.removeValue(forKey: key)
             cleanupQLTempFiles(for: key)

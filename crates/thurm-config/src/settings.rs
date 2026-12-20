@@ -1465,6 +1465,7 @@ mod tests {
                     | "agents.launcher_allow_remote_full_access"
                     | "agents.launcher_models"
             ) && !k.starts_with("agents.launcher_models.")
+                && !k.starts_with("agents.acp.")
         }) {
             let documented = keys.contains(key)
                 || keys.iter().any(|k| k.starts_with(&format!("{key}.")))
