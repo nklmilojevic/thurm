@@ -24,6 +24,7 @@ use crate::copy_mode::{
     CopyOutcome, CopyPoint, CopyRow, CopySearchMatch, CopySelectionSpan,
 };
 use crate::filter::{Chunk, FormatChange, MouseFormat, StreamFilter};
+use crate::flow::{FLOW_APC_PREFIX, FLOW_MAX_CARDS, FlowCard, FlowCardView, encode_flow_apc_frame};
 use crate::keys;
 use crate::kitty::{Image, Media, MediaReader};
 pub use crate::mode::TermMode;
@@ -603,6 +604,14 @@ pub struct Terminal {
     zero_scrollback_ref: Option<(usize, vt::Tracked)>,
     /// Cumulative lines scrolled off top while `cfg.scrollback == 0`.
     zero_sb_scrolled_total: u64,
+    /// Fire-and-forget in-band rich flow output cards anchored to primary screen rows.
+    flow_cards: VecDeque<FlowCard>,
+    /// Monotonic sequence counter assigned to accepted flow cards (starts at 1).
+    next_flow_seq: u64,
+    /// Diagnostic counter of dropped/invalid/oversized/alt-screen flow card frames.
+    flow_dropped: u64,
+    /// Monotonic counter bumped whenever `flow_cards()` output can change.
+    flow_generation: u64,
     #[cfg(any(test, feature = "testing"))]
     clock_override: Option<Instant>,
     #[cfg(test)]
@@ -979,6 +988,10 @@ impl Terminal {
             scrollback_top_pin: None,
             zero_scrollback_ref: None,
             zero_sb_scrolled_total: 0,
+            flow_cards: VecDeque::new(),
+            next_flow_seq: 1,
+            flow_dropped: 0,
+            flow_generation: 0,
             #[cfg(any(test, feature = "testing"))]
             clock_override: None,
             #[cfg(test)]
@@ -1107,6 +1120,78 @@ impl Terminal {
 
     pub fn blocks_generation(&self) -> u64 {
         self.blocks_generation
+    }
+
+    pub fn flow_generation(&self) -> u64 {
+        self.flow_generation
+    }
+
+    pub fn flow_cards_dropped(&self) -> u64 {
+        self.flow_dropped
+    }
+
+    fn bump_flow_generation(&mut self) {
+        self.flow_generation = self.flow_generation.wrapping_add(1);
+        self.bump_blocks_generation();
+    }
+
+    fn has_scrollback_overlays(&self) -> bool {
+        !self.blocks.is_empty() || !self.flow_cards.is_empty()
+    }
+
+    fn clear_flow_cards(&mut self) {
+        if !self.flow_cards.is_empty() {
+            self.flow_cards.clear();
+            self.bump_flow_generation();
+        }
+    }
+
+    fn reconcile_flow_cards(&mut self) {
+        if self.flow_cards.is_empty() {
+            return;
+        }
+        let before = self.flow_cards.len();
+        self.flow_cards.retain(|c| c.anchor.has_value());
+        if self.flow_cards.len() != before {
+            self.bump_flow_generation();
+        }
+    }
+
+    /// Resolved views of all live anchored flow cards on the primary screen.
+    pub fn flow_cards(&self) -> Vec<FlowCardView> {
+        if self.is_alt_screen() || self.flow_cards.is_empty() {
+            return Vec::new();
+        }
+        let history = self.vt.history();
+        let fold_active = self.fold_projection_active();
+        let projection = fold_active.then(|| self.fold_projection());
+        let viewport_top = if let Some(proj) = &projection {
+            proj.projected_history(self.rows)
+                .saturating_sub(self.display_offset_with(Some(proj)))
+        } else {
+            history.saturating_sub(self.display_offset_with(None))
+        };
+        let mut out = Vec::with_capacity(self.flow_cards.len());
+        for card in &self.flow_cards {
+            let Some((_, y)) = card.anchor.screen_point() else {
+                continue;
+            };
+            let phys_abs = y as usize;
+            let abs_row = projection
+                .as_ref()
+                .map_or(phys_abs, |p| p.physical_to_projected(phys_abs));
+            let viewport_row = i32::try_from(abs_row as i64 - viewport_top as i64).ok();
+            out.push(FlowCardView {
+                id: card.id.clone(),
+                seq: card.seq,
+                title: card.title.clone(),
+                icon: card.icon.clone(),
+                nodes_json: card.nodes_json.clone(),
+                abs_row,
+                viewport_row,
+            });
+        }
+        out
     }
 
     /// Returns `(block_id, elapsed_ms)` for the currently running command block, if any, in O(1)
@@ -1424,7 +1509,13 @@ impl Terminal {
                     }
                 }
                 Chunk::Apc(body) => {
-                    if let Some(direct) = self.handle_apc(&body) {
+                    if body.starts_with(b"thurm;") {
+                        if let Some(fwd) = self.handle_flow_apc(&body)
+                            && let Some(f) = &mut self.forward
+                        {
+                            f.extend_from_slice(&fwd);
+                        }
+                    } else if let Some(direct) = self.handle_apc(&body) {
                         self.vt.write(&direct);
                         self.collect_events();
                         if let Some(f) = &mut self.forward {
@@ -1453,10 +1544,15 @@ impl Terminal {
                 }
             }
         }
+        let dropped = self.filter.take_flow_dropped();
+        if dropped > 0 {
+            self.flow_dropped = self.flow_dropped.saturating_add(dropped);
+        }
         if self.filter.take_scrollback_cleared() {
             self.scrollback_cleared = true;
             self.scrollback_join_intact = false;
             self.scrollback_top_pin = None;
+            self.clear_flow_cards();
             if !self.blocks.is_empty() {
                 self.bump_blocks_generation();
             }
@@ -1508,6 +1604,7 @@ impl Terminal {
         }
         let alt = self.vt.is_alt_screen();
         let fold_reconciled = if !alt {
+            self.reconcile_flow_cards();
             self.reconcile_blocks_after_vt_change()
         } else {
             false
@@ -1520,6 +1617,9 @@ impl Terminal {
             let had_copy = self.copy_mode.take().is_some();
             if let Some(s) = &mut self.search {
                 s.focused = None;
+            }
+            if !self.flow_cards.is_empty() {
+                self.bump_flow_generation();
             }
             if !self.blocks.is_empty() {
                 self.bump_blocks_generation();
@@ -2004,7 +2104,10 @@ impl Terminal {
         let target = offset.clamp(0, self.vt.history() as i64);
         if target != current {
             self.vt.scroll_delta((current - target) as isize);
-            if !self.blocks.is_empty() && !self.is_alt_screen() {
+            if self.has_scrollback_overlays() && !self.is_alt_screen() {
+                if !self.flow_cards.is_empty() {
+                    self.flow_generation = self.flow_generation.wrapping_add(1);
+                }
                 self.bump_blocks_generation();
             }
         }
@@ -2029,7 +2132,10 @@ impl Terminal {
             let current = self.display_offset_with(Some(p));
             let target = offset.clamp(0, max_off) as usize;
             self.folded_display_offset = Some(target);
-            if target != current && !self.blocks.is_empty() && !self.is_alt_screen() {
+            if target != current && self.has_scrollback_overlays() && !self.is_alt_screen() {
+                if !self.flow_cards.is_empty() {
+                    self.flow_generation = self.flow_generation.wrapping_add(1);
+                }
                 self.bump_blocks_generation();
             }
         } else {
@@ -3453,6 +3559,46 @@ impl Terminal {
         Some(out)
     }
 
+    /// Processes an intercepted `ESC _ thurm;... ESC \` APC frame. Fire-and-forget: never
+    /// echoes to the PTY and never writes to the VT grid. Returns canonical APC bytes to forward
+    /// through `self.forward` when accepted on the primary screen.
+    fn handle_flow_apc(&mut self, body: &[u8]) -> Option<Vec<u8>> {
+        let payload = body.strip_prefix(FLOW_APC_PREFIX)?;
+        if self.is_alt_screen() {
+            self.flow_dropped = self.flow_dropped.saturating_add(1);
+            return None;
+        }
+        let Ok((spec, nodes_json, canonical)) =
+            thurm_proto::ext::parse_and_validate_flow_card(payload)
+        else {
+            self.flow_dropped = self.flow_dropped.saturating_add(1);
+            return None;
+        };
+        let (_, cursor_row) = self.vt.cursor();
+        let abs_y = self.vt.history().saturating_add(cursor_row as usize);
+        let Some(anchor) = u32::try_from(abs_y).ok().and_then(|y| self.vt.track(0, y)) else {
+            self.flow_dropped = self.flow_dropped.saturating_add(1);
+            return None;
+        };
+        while self.flow_cards.len() >= FLOW_MAX_CARDS {
+            self.flow_cards.pop_front();
+        }
+        let seq = self.next_flow_seq;
+        self.next_flow_seq = self.next_flow_seq.saturating_add(1);
+        self.flow_cards.push_back(FlowCard {
+            seq,
+            id: spec.id,
+            title: spec.title,
+            icon: spec.icon,
+            nodes_json,
+            anchor,
+        });
+        self.bump_flow_generation();
+        self.forward
+            .is_some()
+            .then(|| encode_flow_apc_frame(&canonical))
+    }
+
     /// A kitty graphics transmission taken out of the stream (from a file or shared memory,
     /// or any APC with graphics off): what to feed instead.
     fn handle_apc(&mut self, body: &[u8]) -> Option<Vec<u8>> {
@@ -4672,7 +4818,10 @@ impl Terminal {
                 self.folded_display_offset = Some(0);
             }
             self.vt.scroll_bottom();
-            if offset != 0 && !self.blocks.is_empty() && !self.is_alt_screen() {
+            if offset != 0 && self.has_scrollback_overlays() && !self.is_alt_screen() {
+                if !self.flow_cards.is_empty() {
+                    self.flow_generation = self.flow_generation.wrapping_add(1);
+                }
                 self.bump_blocks_generation();
             }
         }
@@ -5016,6 +5165,7 @@ impl Terminal {
         self.vt.set_selection(None);
         self.copy_mode = None;
         self.scrollback_top_pin = None;
+        self.clear_flow_cards();
         self.reconcile_blocks_after_vt_change();
         self.sync_blocks_layout_generation();
         if self.fold_projection_active() {
@@ -5077,6 +5227,7 @@ impl Terminal {
         self.input_start = None;
         self.at_prompt = false;
         self.blocks.clear();
+        self.clear_flow_cards();
         self.active_block_start_id = u64::MAX;
         self.pending_command_line = None;
         self.folded_display_offset = None;
@@ -5380,6 +5531,7 @@ impl Terminal {
         self.vt.set_selection(None);
         self.copy_mode = None;
         self.scrollback_top_pin = None;
+        self.clear_flow_cards();
         self.reconcile_blocks_after_vt_change();
         self.sync_blocks_layout_generation();
         if self.fold_projection_active() {
@@ -5480,6 +5632,7 @@ impl Terminal {
         // Drop all `vt::Tracked` handles strictly before replacing `self.vt` so they
         // never outlive the `Vt` instance they reference (UAF safety invariant).
         self.blocks.clear();
+        self.clear_flow_cards();
         self.active_block_start_id = u64::MAX;
         self.pending_command_line = None;
         self.folded_display_offset = None;
@@ -5538,6 +5691,7 @@ impl Terminal {
         self.advance(&live_bytes);
 
         self.blocks.clear();
+        self.clear_flow_cards();
         self.active_block_start_id = u64::MAX;
         self.pending_command_line = None;
         self.folded_display_offset = None;

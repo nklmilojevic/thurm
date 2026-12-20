@@ -4,6 +4,7 @@
 pub mod blocks;
 pub mod copy_mode;
 pub mod filter;
+pub mod flow;
 pub mod keys;
 pub mod kitty;
 pub mod mode;
@@ -23,6 +24,10 @@ pub use copy_mode::{
     CopyAction, CopyCell, CopyCellWidth, CopyGrid, CopyKey, CopyMode, CopyModeSnapshot,
     CopyModeView, CopyOutcome, CopyPoint, CopyRow, CopySearchMatch, CopySelectionKind,
     CopySelectionSpan, PendingKey,
+};
+pub use flow::{
+    FLOW_APC_PREFIX, FLOW_APC_VERSION, FLOW_MAX_APC_BYTES, FLOW_MAX_CARDS, FLOW_MAX_NODES,
+    FlowCard, FlowCardView, encode_flow_apc_frame,
 };
 pub use mode::TermMode;
 pub use terminal::{

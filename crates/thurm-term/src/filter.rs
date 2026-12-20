@@ -91,6 +91,9 @@ const MAX_OSC: usize = 8 * 1024 * 1024;
 const MAX_OSC_7577: usize = 128 * 1024;
 /// Longest APC we accept (kitty chunks are ≤ 4 KiB, but be generous).
 const MAX_APC: usize = 64 * 1024 * 1024;
+/// Longest `thurm;...` APC body we buffer before discarding incrementally (prefix + 64 KiB JSON).
+const MAX_FLOW_APC: usize =
+    thurm_proto::ext::FLOW_APC_PREFIX.len() + thurm_proto::ext::FLOW_MAX_APC_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chunk<'a> {
@@ -239,6 +242,12 @@ pub struct StreamFilter {
     /// True if an erase-display / cursor-home / scroll / RIS sequence likely invalidated the
     /// primary active row 0 boundary since the last check.
     broke_scroll_boundary: bool,
+    /// Active byte cap for the APC currently being buffered (`MAX_FLOW_APC` for `thurm;...`).
+    apc_max: usize,
+    /// True while buffering a `thurm;...` APC so oversized drops are counted.
+    apc_is_flow: bool,
+    /// Number of oversized `thurm;...` APC frames dropped since the last `take_flow_dropped`.
+    flow_dropped: u64,
     /// Longest `buf` an intercepted OSC body reached (see [`StreamFilter::osc_append`]).
     #[cfg(test)]
     osc_peak: usize,
@@ -264,9 +273,22 @@ impl StreamFilter {
             media_more: false,
             scrollback_cleared: false,
             broke_scroll_boundary: false,
+            apc_max: MAX_APC,
+            apc_is_flow: false,
+            flow_dropped: 0,
             #[cfg(test)]
             osc_peak: 0,
         }
+    }
+
+    /// Number of oversized `thurm;...` APC frames dropped incrementally since the last call.
+    pub fn take_flow_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.flow_dropped)
+    }
+
+    fn reset_apc_meta(&mut self) {
+        self.apc_max = MAX_APC;
+        self.apc_is_flow = false;
     }
 
     /// Appends to the body of the intercepted OSC being buffered (tests watch how long it gets
@@ -744,39 +766,65 @@ impl StreamFilter {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             // Cancelled: drop it; CAN/SUB go on to the terminal.
                             self.buf.clear();
+                            self.reset_apc_meta();
                             self.state = State::Ground;
                             i += off;
                         }
                         Some(off) => {
-                            self.buf.extend_from_slice(&input[i..i + off]);
-                            i += off;
-                            if input[i] == 0x1b {
-                                self.state = State::ApcEsc;
+                            let piece = &input[i..i + off];
+                            let term = input[i + off];
+                            if self.buf.len().saturating_add(piece.len()) > self.apc_max {
+                                if self.apc_is_flow {
+                                    self.flow_dropped = self.flow_dropped.saturating_add(1);
+                                }
+                                self.buf = Vec::new();
+                                self.reset_apc_meta();
+                                self.state = if term == 0x1b {
+                                    State::DiscardEsc
+                                } else {
+                                    State::Ground
+                                };
+                                i += off + 1;
                             } else {
-                                out.push(Chunk::Apc(std::mem::take(&mut self.buf)));
-                                self.state = State::Ground;
+                                self.buf.extend_from_slice(piece);
+                                i += off;
+                                if term == 0x1b {
+                                    self.state = State::ApcEsc;
+                                } else {
+                                    out.push(Chunk::Apc(std::mem::take(&mut self.buf)));
+                                    self.reset_apc_meta();
+                                    self.state = State::Ground;
+                                }
+                                i += 1;
                             }
-                            i += 1;
                         }
                         None => {
-                            self.buf.extend_from_slice(&input[i..]);
+                            let piece = &input[i..];
+                            if self.buf.len().saturating_add(piece.len()) > self.apc_max {
+                                if self.apc_is_flow {
+                                    self.flow_dropped = self.flow_dropped.saturating_add(1);
+                                }
+                                self.buf = Vec::new();
+                                self.reset_apc_meta();
+                                self.state = State::Discard;
+                            } else {
+                                self.buf.extend_from_slice(piece);
+                            }
                             i = input.len();
                         }
-                    }
-                    if self.state == State::Apc && self.buf.len() > MAX_APC {
-                        self.buf = Vec::new();
-                        self.state = State::Discard;
                     }
                     pass_start = i;
                 }
                 State::ApcEsc => {
                     if b == b'\\' {
                         out.push(Chunk::Apc(std::mem::take(&mut self.buf)));
+                        self.reset_apc_meta();
                         self.state = State::Ground;
                         i += 1;
                     } else {
                         // Aborted APC: drop it, reprocess ESC + b.
                         self.buf.clear();
+                        self.reset_apc_meta();
                         self.state = State::Esc;
                         out.push(Chunk::Pass(Cow::Owned(Vec::new())));
                         out.pop();
@@ -786,7 +834,7 @@ impl StreamFilter {
                 State::Discard => {
                     match input[i..]
                         .iter()
-                        .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
+                        .position(|&b| matches!(b, 0x1b | 0x07 | 0x9c | CAN | SUB))
                     {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             self.state = State::Ground;
@@ -794,10 +842,10 @@ impl StreamFilter {
                         }
                         Some(off) => {
                             i += off;
-                            self.state = if input[i] == 0x07 {
-                                State::Ground
-                            } else {
+                            self.state = if input[i] == 0x1b {
                                 State::DiscardEsc
+                            } else {
+                                State::Ground
                             };
                             i += 1;
                         }
@@ -907,10 +955,17 @@ impl StreamFilter {
         Some(j + 1)
     }
 
-    /// Whether the APC whose control data is in `buf` is taken out of the stream: kitty
-    /// graphics transmissions from a file, temporary file or shared memory (and their
-    /// continuation chunks), which Thurm reads itself; everything when graphics are off.
+    /// Whether the APC whose control data is in `buf` is taken out of the stream:
+    /// `thurm;flow;...` cards (capped at `MAX_FLOW_APC`), kitty graphics transmissions from a
+    /// file, temporary file or shared memory (and their continuation chunks), which Thurm reads
+    /// itself; everything when graphics are off.
     fn takes_apc(&mut self) -> bool {
+        if self.buf == b"thurm" {
+            self.apc_max = MAX_FLOW_APC;
+            self.apc_is_flow = true;
+            return true;
+        }
+        self.reset_apc_meta();
         if self.all_apc {
             return true;
         }
@@ -1811,5 +1866,49 @@ mod tests {
         assert!(scan.only_titles(b"\x1b]0;partial"));
         assert!(!scan.only_titles(b"\x07trailing-text"));
         assert!(scan.only_titles(b"\x1b]0;fresh\x07"));
+    }
+
+    #[test]
+    fn flow_apc_framed_split_and_capped_incrementally() {
+        let mut f = StreamFilter::new();
+        let mut out = Vec::new();
+        // Valid frame split across chunks with ESC \.
+        let payload = br#"{"v":1,"title":"ok","nodes":[{"kind":"text","text":"hi"}]}"#;
+        f.feed(b"before\x1b_thurm;flow;", &mut out);
+        f.feed(&payload[..10], &mut out);
+        f.feed(&payload[10..], &mut out);
+        f.feed(b"\x1b\\after", &mut out);
+        let mut expected_apc = b"thurm;flow;".to_vec();
+        expected_apc.extend_from_slice(payload);
+        assert!(out.contains(&Chunk::Apc(expected_apc)));
+        assert_eq!(f.take_flow_dropped(), 0);
+
+        // Oversized single-write flow APC is dropped without buffering past MAX_FLOW_APC.
+        let mut big = b"\x1b_thurm;flow;".to_vec();
+        big.extend(std::iter::repeat_n(b'a', MAX_FLOW_APC + 4096));
+        big.extend_from_slice(b"\x1b\\tail");
+        let mut out2 = Vec::new();
+        f.feed(&big, &mut out2);
+        assert_eq!(f.take_flow_dropped(), 1);
+        assert!(!out2.iter().any(|c| matches!(c, Chunk::Apc(_))));
+        assert!(f.buf.capacity() <= MAX_FLOW_APC + 16 || f.buf.is_empty());
+        assert!(out2.contains(&Chunk::Pass(Cow::Borrowed(b"tail"))));
+
+        // Oversized chunked flow APC terminated with C1 ST (0x9c) recovers cleanly.
+        let mut out3 = Vec::new();
+        f.feed(b"\x1b_thurm;flow;", &mut out3);
+        let chunk = vec![b'x'; MAX_FLOW_APC];
+        f.feed(&chunk, &mut out3);
+        f.feed(b"overflow\x9crecovered", &mut out3);
+        assert_eq!(f.take_flow_dropped(), 1);
+        assert!(!out3.iter().any(|c| matches!(c, Chunk::Apc(_))));
+        assert!(out3.contains(&Chunk::Pass(Cow::Borrowed(b"recovered"))));
+
+        // Kitty graphics off (all_apc = true) still caps thurm;flow; at MAX_FLOW_APC.
+        f.all_apc = true;
+        let mut out4 = Vec::new();
+        f.feed(&big, &mut out4);
+        assert_eq!(f.take_flow_dropped(), 1);
+        assert!(!out4.iter().any(|c| matches!(c, Chunk::Apc(_))));
     }
 }

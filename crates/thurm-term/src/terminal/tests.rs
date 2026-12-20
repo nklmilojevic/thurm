@@ -6031,3 +6031,110 @@ fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_bou
     assert_eq!(all[1].1.line, top + 2_048);
     assert_eq!(all[2].0.line, top + 2_546);
 }
+
+#[test]
+fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
+    let cfg = EngineConfig {
+        kitty_graphics: false, // Flow cards must work even with kitty graphics off.
+        scrollback: 20,
+        ..EngineConfig::default()
+    };
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        cfg,
+    );
+
+    let card_json =
+        br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
+    let mut stream = b"line0\r\n".to_vec();
+    stream.extend_from_slice(&encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"line1\r\n");
+    let fwd = t.advance_forward(&stream);
+
+    // No PTY echo, no VT grid pollution.
+    let evs = t.drain_events();
+    assert!(!evs.iter().any(|e| matches!(e, TermEvent::PtyWrite(_))));
+    let screen = t.screen_text();
+    assert!(screen.contains("line0"));
+    assert!(screen.contains("line1"));
+    assert!(!screen.contains("thurm;flow"));
+    assert!(!screen.contains("passed"));
+
+    let cards = t.flow_cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].seq, 1);
+    assert_eq!(cards[0].id.as_deref(), Some("c1"));
+    assert_eq!(cards[0].title.as_deref(), Some("Build"));
+    assert_eq!(cards[0].icon.as_deref(), Some("hammer.fill"));
+    assert_eq!(cards[0].abs_row, 1);
+    assert_eq!(cards[0].viewport_row, Some(1));
+    assert_eq!(t.flow_cards_dropped(), 0);
+
+    // Forwarded stream includes accepted flow APC verbatim for thurmd -> client replay.
+    assert!(fwd.windows(b"\x1b_thurm;flow;".len()).any(|w| w == b"\x1b_thurm;flow;"));
+
+    // Invalid JSON, bad URL, bidi scalar, and oversized payload are silently dropped & counted.
+    let bad_frames: &[&[u8]] = &[
+        b"{not json",
+        br#"{"v":2,"nodes":[{"kind":"text","text":"bad ver"}]}"#,
+        br#"{"v":1,"nodes":[{"kind":"markdown","text":"[x](javascript:alert(1))"}]}"#,
+        "{\"v\":1,\"title\":\"bad\\u202E\",\"nodes\":[{\"kind\":\"text\",\"text\":\"x\"}]}".as_bytes(),
+    ];
+    let mut dropped_fwd = Vec::new();
+    for bad in bad_frames {
+        dropped_fwd.extend_from_slice(&t.advance_forward(&encode_flow_apc_frame(bad)));
+    }
+    let mut huge = b"\x1b_thurm;flow;".to_vec();
+    huge.extend(std::iter::repeat_n(b'a', crate::flow::FLOW_MAX_APC_BYTES + 128));
+    huge.extend_from_slice(b"\x1b\\");
+    dropped_fwd.extend_from_slice(&t.advance_forward(&huge));
+    assert_eq!(t.flow_cards().len(), 1);
+    assert_eq!(t.flow_cards_dropped(), 5);
+    assert!(!dropped_fwd.windows(b"\x1b_thurm;flow;".len()).any(|w| w == b"\x1b_thurm;flow;"));
+
+    // Alternate screen ignores incoming flow cards and hides primary ones until exit.
+    let gen_before_alt = t.flow_generation();
+    t.advance(b"\x1b[?1049h");
+    assert!(t.flow_cards().is_empty());
+    assert!(t.flow_generation() > gen_before_alt);
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards_dropped(), 6);
+    t.advance(b"\x1b[?1049l");
+    assert_eq!(t.flow_cards().len(), 1);
+
+    // Clear scrollback (ED 3) clears flow cards.
+    t.advance(b"\x1b[3J");
+    assert!(t.flow_cards().is_empty());
+
+    // RIS (ESC c) clears flow cards.
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards().len(), 1);
+    t.advance(b"\x1bc");
+    assert!(t.flow_cards().is_empty());
+
+    // Per-pane cap evicts oldest cards past FLOW_MAX_CARDS.
+    for i in 0..(FLOW_MAX_CARDS + 5) {
+        let j = format!(r#"{{"v":1,"id":"c{i}","nodes":[{{"kind":"text","text":"n{i}"}}]}}"#);
+        t.advance(&encode_flow_apc_frame(j.as_bytes()));
+    }
+    let capped = t.flow_cards();
+    assert_eq!(capped.len(), FLOW_MAX_CARDS);
+    assert_eq!(capped.first().unwrap().id.as_deref(), Some("c5"));
+    assert_eq!(capped.last().unwrap().id.as_deref(), Some("c68"));
+
+    // Scrolling past scrollback limit evicts old anchored cards.
+    t.clear_scrollback();
+    assert!(t.flow_cards().is_empty());
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards().len(), 1);
+    let filler = "x".repeat(70);
+    for i in 0..1000 {
+        t.advance(format!("scroll-{i}-{filler}\r\n").as_bytes());
+    }
+    assert!(t.flow_cards().is_empty());
+}

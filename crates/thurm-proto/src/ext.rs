@@ -1062,6 +1062,17 @@ pub const BLOCK_MAX_KEY_BYTES: usize = 32;
 /// Maximum modifiers attached to a block key event.
 pub const BLOCK_MAX_KEY_MODIFIERS: usize = 8;
 
+/// Protocol version for fire-and-forget in-band rich flow cards (`ESC _ thurm;flow;<json> ESC \`).
+pub const FLOW_APC_VERSION: u32 = 1;
+/// APC payload prefix identifying a rich flow card frame.
+pub const FLOW_APC_PREFIX: &[u8] = b"thurm;flow;";
+/// Maximum raw UTF-8 JSON bytes accepted for one in-band flow card APC payload.
+pub const FLOW_MAX_APC_BYTES: usize = 65_536;
+/// Maximum flow cards retained per pane scrollback buffer.
+pub const FLOW_MAX_CARDS: usize = 64;
+/// Maximum recursive AST nodes accepted in a single flow card.
+pub const FLOW_MAX_NODES: usize = WIDGET_MAX_NODES_PER_PANEL;
+
 /// Semantic tone for declarative plugin badges and widget elements.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -2311,6 +2322,224 @@ pub fn validate_panel_action_invoke(invoke: &PanelActionInvoke) -> Result<(), St
     Ok(())
 }
 
+// MARK: - In-Band Rich Flow Cards
+
+/// Payload of a fire-and-forget in-band rich flow card (`ESC _ thurm;flow;<json> ESC \`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct FlowCardSpec {
+    pub v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<WidgetNode>,
+}
+
+/// Validates inline Markdown links `[label](url)` and angle-bracket autolinks `<scheme:...>`
+/// inside a flow card node tree, rejecting any non-`http`/`https` URL or unsafe authority form.
+/// Skips fenced code blocks and inline backtick spans so code examples do not false-positive.
+fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_inline_code = false;
+    let mut inline_ticks = 0usize;
+    let mut in_fence = false;
+    let mut line_start = true;
+    while i < bytes.len() {
+        if line_start && bytes[i..].starts_with(b"```") {
+            in_fence = !in_fence;
+            i += 3;
+            line_start = false;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            line_start = true;
+            in_inline_code = false;
+            inline_ticks = 0;
+            i += 1;
+            continue;
+        }
+        line_start = false;
+        if in_fence {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while bytes.get(i + ticks) == Some(&b'`') {
+                ticks += 1;
+            }
+            if !in_inline_code {
+                in_inline_code = true;
+                inline_ticks = ticks;
+            } else if ticks == inline_ticks {
+                in_inline_code = false;
+                inline_ticks = 0;
+            }
+            i += ticks;
+            continue;
+        }
+        if in_inline_code {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            // Find matching closing bracket on the same line.
+            if let Some(close_bracket_rel) =
+                bytes[i + 1..].iter().position(|&b| b == b']' || b == b'\n')
+            {
+                let close_bracket = i + 1 + close_bracket_rel;
+                if bytes[close_bracket] == b']' && bytes.get(close_bracket + 1) == Some(&b'(') {
+                    let url_start = close_bracket + 2;
+                    let mut depth = 1usize;
+                    let mut j = url_start;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        let raw_url = text[url_start..j].trim();
+                        if !raw_url.is_empty() {
+                            validate_widget_url(raw_url)?;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Check bare autolinks `<scheme:...>` so sneaky non-http schemes cannot slip past.
+        if bytes[i] == b'<'
+            && let Some(close_rel) =
+                bytes[i + 1..].iter().position(|&b| b == b'>' || b == b'\n' || b == b' ')
+        {
+            let close = i + 1 + close_rel;
+            if bytes[close] == b'>' {
+                let inner = &text[i + 1..close];
+                if let Some((scheme, _)) = inner.split_once(':')
+                    && !scheme.is_empty()
+                    && scheme.as_bytes()[0].is_ascii_alphabetic()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                {
+                    validate_widget_url(inner)?;
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_flow_node_urls(node: &WidgetNode) -> Result<(), String> {
+    match node {
+        WidgetNode::Markdown { text } => validate_markdown_inline_urls(text)?,
+        WidgetNode::Section { children, .. } | WidgetNode::Row { children } => {
+            for child in children {
+                validate_flow_node_urls(child)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validates a [`FlowCardSpec`] for version, bounds, scalar safety, and safe Markdown URLs.
+pub fn validate_flow_card_spec(spec: &FlowCardSpec) -> Result<(), String> {
+    if spec.v != FLOW_APC_VERSION {
+        return Err(format!(
+            "unsupported flow card version {} (expected {FLOW_APC_VERSION})",
+            spec.v
+        ));
+    }
+    if let Some(ref id) = spec.id {
+        validate_widget_id(id)?;
+    }
+    if let Some(ref title) = spec.title {
+        validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "flow.title")?;
+    }
+    if let Some(ref icon) = spec.icon {
+        validate_widget_icon(icon)?;
+    }
+    if spec.nodes.is_empty() {
+        return Err("flow.nodes must not be empty".into());
+    }
+    let mut state = WidgetValidationState {
+        max_nodes: FLOW_MAX_NODES,
+        ..Default::default()
+    };
+    for node in &spec.nodes {
+        validate_widget_node(node, 1, &mut state)?;
+        validate_flow_node_urls(node)?;
+    }
+    Ok(())
+}
+
+/// Parses and validates a raw JSON flow card APC payload, returning the validated spec,
+/// its canonical JSON `nodes` array string, and the canonical JSON card payload bytes.
+pub fn parse_and_validate_flow_card(
+    json_bytes: &[u8],
+) -> Result<(FlowCardSpec, String, Vec<u8>), String> {
+    if json_bytes.len() > FLOW_MAX_APC_BYTES {
+        return Err(format!(
+            "flow card payload exceeds maximum of {FLOW_MAX_APC_BYTES} bytes"
+        ));
+    }
+    let text = std::str::from_utf8(json_bytes).map_err(|_| "flow card payload is not valid UTF-8".to_owned())?;
+    let spec: FlowCardSpec =
+        serde_json::from_str(text).map_err(|e| format!("invalid flow card JSON: {e}"))?;
+    validate_flow_card_spec(&spec)?;
+    let nodes_json = serde_json::to_string(&spec.nodes)
+        .map_err(|e| format!("failed to serialize flow nodes: {e}"))?;
+    let canonical = serde_json::to_vec(&spec)
+        .map_err(|e| format!("failed to serialize flow card: {e}"))?;
+    if canonical.len() > FLOW_MAX_APC_BYTES {
+        return Err(format!(
+            "canonical flow card payload exceeds maximum of {FLOW_MAX_APC_BYTES} bytes"
+        ));
+    }
+    Ok((spec, nodes_json, canonical))
+}
+
+/// Strips forbidden control, bidi, format, and line-separator scalars from `raw`.
+/// Useful for CLI emitters sanitizing external command output before validation.
+pub fn sanitize_widget_string(raw: &str, max_bytes: usize, allow_multiline: bool) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for c in raw.chars() {
+        let mapped = if !allow_multiline && matches!(c, '\n' | '\r' | '\t') {
+            ' '
+        } else if allow_multiline && c == '\r' {
+            continue;
+        } else {
+            c
+        };
+        if is_forbidden_widget_scalar(mapped, allow_multiline) {
+            continue;
+        }
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2921,5 +3150,98 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn flow_card_validation_bounds_urls_and_sanitization() {
+        let valid = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            id: Some("build-1".into()),
+            title: Some("Build Summary".into()),
+            icon: Some("hammer.fill".into()),
+            nodes: vec![
+                WidgetNode::Markdown {
+                    text: "See [docs](https://example.com/docs) for details.".into(),
+                },
+                WidgetNode::Table {
+                    columns: vec![TableColumn {
+                        id: "c1".into(),
+                        label: "Key".into(),
+                        align: TableAlign::Left,
+                        width_weight: None,
+                    }],
+                    rows: vec![TableRow {
+                        id: None,
+                        cells: vec!["ok".into()],
+                        tone: BadgeTone::Success,
+                    }],
+                    empty_text: None,
+                    selectable: false,
+                    selected_row: None,
+                },
+            ],
+        };
+        let raw = serde_json::to_vec(&valid).unwrap();
+        let (parsed, nodes_json, canonical) = parse_and_validate_flow_card(&raw).unwrap();
+        assert_eq!(parsed, valid);
+        assert!(nodes_json.starts_with('['));
+        assert!(canonical.len() <= FLOW_MAX_APC_BYTES);
+
+        // Wrong version rejected.
+        let mut bad_v = valid.clone();
+        bad_v.v = 2;
+        assert!(validate_flow_card_spec(&bad_v).is_err());
+
+        // Empty nodes rejected.
+        let mut empty = valid.clone();
+        empty.nodes.clear();
+        assert!(validate_flow_card_spec(&empty).is_err());
+
+        // Oversized raw JSON rejected before parsing.
+        let huge = vec![b' '; FLOW_MAX_APC_BYTES + 1];
+        assert!(parse_and_validate_flow_card(&huge).is_err());
+
+        // Non-http/https markdown links rejected.
+        for bad_md in [
+            "[click](javascript:alert(1))",
+            "[x](data:text/html,<script>)",
+            "[f](file:///etc/passwd)",
+            "<javascript:alert(1)>",
+            "<file:///etc/passwd>",
+        ] {
+            let card = FlowCardSpec {
+                v: FLOW_APC_VERSION,
+                nodes: vec![WidgetNode::Markdown {
+                    text: bad_md.into(),
+                }],
+                ..Default::default()
+            };
+            assert!(validate_flow_card_spec(&card).is_err(), "should reject {bad_md}");
+        }
+
+        // Forbidden bidi/control scalars rejected.
+        let bidi_card = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            title: Some("ok\u{202E}evil".into()),
+            nodes: vec![WidgetNode::Text {
+                text: "hi".into(),
+                tone: BadgeTone::Neutral,
+                style: TextStyle::Body,
+                multiline: false,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_flow_card_spec(&bidi_card).is_err());
+
+        // sanitize_widget_string strips forbidden scalars and preserves UTF-8 boundaries.
+        assert_eq!(
+            sanitize_widget_string("a\u{202E}b\u{0007}c\nline2", 64, false),
+            "abc line2"
+        );
+        assert_eq!(
+            sanitize_widget_string("a\r\n\tb\u{2028}c", 64, true),
+            "a\n\tbc"
+        );
+        assert_eq!(sanitize_widget_string("ééé", 4, false), "éé");
     }
 }
