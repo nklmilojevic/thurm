@@ -105,7 +105,7 @@ final class AttentionUXTests: XCTestCase {
         )
     }
 
-    private final class MarkedTextResponderView: NSView, NSTextInputClient {
+    private final class MarkedTextResponderView: NSView, @preconcurrency NSTextInputClient {
         var marked = false
         func insertText(_ string: Any, replacementRange: NSRange) {}
         override func doCommand(by selector: Selector) {}
@@ -591,7 +591,7 @@ final class AttentionUXTests: XCTestCase {
     }
 
     func testOSCPermissionWithoutNumericIDUsesDistinctIdentityAndFallbackView() throws {
-        var state = BringToMiddleState()
+        let state = BringToMiddleState()
         let t0 = Date(timeIntervalSince1970: 9000)
 
         let oscInfo = try makePaneInfo(id: 31, status: "NeedsInput", permission: nil, message: "Approve shell command?", blockedKind: "permission", updatedAtMs: 9000)
@@ -822,6 +822,50 @@ final class AttentionUXTests: XCTestCase {
         coord.cancelFlushTimer()
         XCTAssertGreaterThan(coord.flushGeneration, duringSchedule)
         XCTAssertFalse(coord.hasPendingFlush)
+    }
+
+    func testScheduleFlushSyncsUIWhenTypingPauseExpires() async throws {
+        let cfg = SessionManager.shared.config
+        let savedEnabled = cfg.bringToMiddle
+        let savedPauseMs = cfg.bringToMiddlePauseMs
+        cfg.bringToMiddle = true
+        cfg.bringToMiddlePauseMs = 200
+        defer {
+            cfg.bringToMiddle = savedEnabled
+            cfg.bringToMiddlePauseMs = savedPauseMs
+        }
+
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(92)),
+            focused: PaneKey.local(92),
+            zoomed: nil,
+            title: "Flush Test",
+            contentSize: NSSize(width: 480, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let now = Date()
+        let card = makeCandidate(paneNumber: 93, kind: .question, episode: 1, detail: "Flush me?", waitingSince: now)
+        let coord = BringToMiddleCoordinator()
+        coord.activeControllerProvider = { winCtrl }
+        coord.candidateProvider = { _ in [card] }
+        defer { coord.cancelFlushTimer() }
+
+        coord.recordUserTyping(at: now)
+        coord.refresh(now: now)
+        XCTAssertTrue(coord.hasPendingFlush)
+        XCTAssertTrue(coord.model.stack.isEmpty)
+        XCTAssertEqual(coord.state.pending.map(\.pane), [card.pane])
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while coord.model.stack.isEmpty && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertFalse(coord.hasPendingFlush)
+        XCTAssertEqual(coord.model.stack.map(\.pane), [card.pane])
+        XCTAssertTrue(coord.state.pending.isEmpty)
+        XCTAssertEqual(winCtrl.waitingAgentOverlayIfLoaded?.isHidden, false)
     }
 
     func testShouldRecordTypingSkipsOverlayCommandAndEsc() throws {

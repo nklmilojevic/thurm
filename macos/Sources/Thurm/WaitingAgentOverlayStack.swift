@@ -987,12 +987,10 @@ final class BringToMiddleCoordinator {
                 let now = Date()
                 let cfg = self.currentConfig
                 let candidates = self.gatherCandidates(now: now)
-                _ = self.state.reconcile(candidates: candidates, now: now, config: cfg)
-                if self.state.flushPending(now: now, config: cfg) {
-                    self.syncUI(now: now, restoreFocusIfEmptied: false)
-                } else if let remaining = self.state.nextFlushDelay(now: now, config: cfg) {
+                if let remaining = self.state.reconcile(candidates: candidates, now: now, config: cfg) {
                     self.scheduleFlush(after: remaining)
                 }
+                self.syncUI(now: now, restoreFocusIfEmptied: true)
             }
         }
         flushWorkItem = item
