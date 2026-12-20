@@ -92,6 +92,23 @@ settings override theme colors.
 Shell and environment changes apply to new processes. They do not change the
 environment of shells that are already running.
 
+### Agent attention on macOS
+
+Under `[agents]`, three keys control how macOS surfaces background coding agents
+that wait for input or permission:
+
+- `bring_to_middle` (default `true`): shows a centered card stack for waiting
+  background agents after a typing pause. Set it to `false` to turn off
+  automatic cards.
+- `bring_to_middle_pause_ms` (default `800`, range `200`–`5000`): delay after
+  the last keystroke before a new card appears. Values outside the range are
+  clamped.
+- `parked_urgency_sort` (default `true`): orders minimized floating pane chips
+  by urgency, then by when each wait started.
+
+When `bring_to_middle` is `false`, **Shift+Cmd+U** (`peek_next_waiting_agent`)
+still peeks the longest-waiting agent.
+
 ## Search workspaces, tabs, panes, and agents
 
 Press **Cmd+P** or select **Shell > Go to Anything…** to open the search picker.

@@ -174,6 +174,44 @@ enum TerminalURLPolicy {
         return out
     }
 
+    /// Formats approval review text so control, format, bidi, CR, and separator scalars are
+    /// visibly escaped without dropping or truncating any content.
+    static func escapedApprovalDisplayString(_ raw: String) -> (text: String, hadUnsafeScalars: Bool) {
+        var out = String()
+        out.reserveCapacity(raw.utf8.count)
+        var hadUnsafe = false
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A || v == 0x09 {
+                out.unicodeScalars.append(scalar)
+                continue
+            }
+            if v == 0x0D {
+                out.append("\\r")
+                hadUnsafe = true
+                continue
+            }
+            let isUnsafe: Bool
+            if v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v) {
+                isUnsafe = true
+            } else {
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator:
+                    isUnsafe = true
+                default:
+                    isUnsafe = false
+                }
+            }
+            if isUnsafe {
+                out.append(String(format: "\\u{%04X}", v))
+                hadUnsafe = true
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return (out, hadUnsafe)
+    }
+
     /// Formats a scheme prefix matching authority (`vscode://`) vs non-authority (`mailto:`) URLs.
     static func formattedSchemePrefix(_ scheme: String, url: URL) -> String {
         url.absoluteString.lowercased().hasPrefix("\(scheme)://") ? "\(scheme)://" : "\(scheme):"

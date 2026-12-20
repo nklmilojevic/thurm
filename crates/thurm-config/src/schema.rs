@@ -735,6 +735,34 @@ pub const DEFAULT_BRING_TO_MIDDLE_PAUSE_MS: u64 = 800;
 pub const MIN_BRING_TO_MIDDLE_PAUSE_MS: u64 = 200;
 pub const MAX_BRING_TO_MIDDLE_PAUSE_MS: u64 = 5000;
 
+fn deserialize_bring_to_middle_pause_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PauseMsVisitor;
+
+    impl serde::de::Visitor<'_> for PauseMsVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integer delay in milliseconds")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(value.clamp(
+                MIN_BRING_TO_MIDDLE_PAUSE_MS as i64,
+                MAX_BRING_TO_MIDDLE_PAUSE_MS as i64,
+            ) as u64)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(value.clamp(MIN_BRING_TO_MIDDLE_PAUSE_MS, MAX_BRING_TO_MIDDLE_PAUSE_MS))
+        }
+    }
+
+    deserializer.deserialize_any(PauseMsVisitor)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AgentsConfig {
@@ -750,6 +778,7 @@ pub struct AgentsConfig {
     pub bring_to_middle: bool,
     /// Milliseconds after the last keystroke before Bring-to-the-Middle surfaces a newly waiting
     /// agent card (clamped to `200..=5000`).
+    #[serde(deserialize_with = "deserialize_bring_to_middle_pause_ms")]
     pub bring_to_middle_pause_ms: u64,
     /// Sort minimized floating pane chips by operational urgency.
     pub parked_urgency_sort: bool,

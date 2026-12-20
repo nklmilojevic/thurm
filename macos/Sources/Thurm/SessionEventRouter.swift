@@ -194,12 +194,7 @@ extension SessionManager {
         PendingPermissionStore.shared.syncPaneInfo(info)
         AgentPromptQueue.shared.handlePaneInfoUpdated(info)
         AgentStreamStore.shared.notePaneInfoUpdated(info)
-        if old?.agent?.status != info.agent?.status
-            || old?.agent?.permission != info.agent?.permission
-            || old?.blockedKind != info.blockedKind
-            || old?.alive != info.alive
-            || old?.agent?.message != info.agent?.message
-        {
+        if BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: old, new: info) {
             BringToMiddleCoordinator.shared.refresh()
         }
         var needsSidebarRefresh = plan.needsFullSidebarRefresh

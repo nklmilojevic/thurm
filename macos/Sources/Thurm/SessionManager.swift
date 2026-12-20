@@ -121,6 +121,8 @@ final class SessionManager: NSObject, CoreDelegate {
     }
     /// Panes whose current agent state is on the Dock badge but the user has seen.
     var seenAlerts: Set<PaneKey> = []
+    /// Tracks stable wait-start timestamps for urgency-sorted minimized floating pane chips.
+    var parkedWaitTracker = ParkedPaneWaitTracker()
     private weak var lastKeyController: TerminalWindowController?
     private weak var lastRegularKeyController: TerminalWindowController?
 

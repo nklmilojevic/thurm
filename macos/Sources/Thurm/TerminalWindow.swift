@@ -617,6 +617,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             }
             if event.keyCode == 53,
                event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               (firstResponder as? TerminalView)?.isInCopyMode != true,
                BringToMiddleCoordinator.shared.handleEscapeKey(in: self) {
                 return
             }

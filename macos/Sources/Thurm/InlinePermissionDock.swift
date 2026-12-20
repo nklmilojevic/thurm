@@ -63,36 +63,48 @@ struct InlinePermissionDock: View {
 
     nonisolated static func permissionAnnouncement(for prompt: PermissionPrompt, agentName: String?) -> String {
         let name: String = {
-            if let agentName, !agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let agentName {
+                let clean = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: WaitingAgentCandidate.maxAgentNameScalars)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { return clean }
             }
-            let title = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = TerminalURLPolicy.sanitizedDisplayString(prompt.title, maxScalars: WaitingAgentCandidate.maxTitleScalars)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return title.isEmpty ? "Agent" : title
         }()
         if let verbatim = prompt.trimmedVerbatimRequest, !verbatim.isEmpty {
-            let singleLine = verbatim.replacingOccurrences(of: "\n", with: " ")
-            let preview = singleLine.count > 120 ? String(singleLine.prefix(120)) + "…" : singleLine
-            return "\(name) needs permission: \(preview)"
+            let clean = TerminalURLPolicy.sanitizedDisplayString(verbatim, maxScalars: 120)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                return "\(name) needs permission: \(clean)"
+            }
         }
         return "\(name) needs permission"
     }
 
     nonisolated static func errorAnnouncement(_ message: String) -> String? {
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = TerminalURLPolicy.sanitizedDisplayString(message, maxScalars: WaitingAgentCandidate.maxReplyErrorScalars)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return "Permission error: \(trimmed)"
     }
 
-    /// Allow is permitted ONLY when exact un-summarized tool/command text is available.
+    nonisolated static func hasUnsafeApprovalScalars(_ prompt: PermissionPrompt) -> Bool {
+        guard let verbatim = prompt.trimmedVerbatimRequest else { return false }
+        return TerminalURLPolicy.escapedApprovalDisplayString(verbatim).hadUnsafeScalars
+    }
+
+    /// Allow is permitted ONLY when exact un-summarized tool/command text is available and contains
+    /// no unsafe control/format scalars that could obscure what the user approves.
     nonisolated static func canAllow(_ prompt: PermissionPrompt) -> Bool {
-        prompt.hasVerbatimRequest
+        prompt.hasVerbatimRequest && !hasUnsafeApprovalScalars(prompt)
     }
 
     nonisolated static func canAllowForSession(
         _ prompt: PermissionPrompt,
         supportsPermissionActions: Bool
     ) -> Bool {
-        supportsPermissionActions && prompt.hasVerbatimRequest
+        supportsPermissionActions && canAllow(prompt)
     }
 
     private func color(_ rgba: ChromeRGBA) -> Color {
@@ -121,10 +133,13 @@ struct InlinePermissionDock: View {
     }
 
     private func resolvedAgentName(for prompt: PermissionPrompt) -> String {
-        if let agentName, !agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return agentName
+        if let agentName {
+            let clean = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: WaitingAgentCandidate.maxAgentNameScalars)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return clean }
         }
-        let title = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = TerminalURLPolicy.sanitizedDisplayString(prompt.title, maxScalars: WaitingAgentCandidate.maxTitleScalars)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? "Agent" : title
     }
 
@@ -258,9 +273,10 @@ struct InlinePermissionDock: View {
     private func expandedCard(for prompt: PermissionPrompt, state: DockState) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let activeError = state.validationError ?? errorMessage
-        let headerTitle = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let rawHeader = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerTitle = rawHeader.isEmpty
             ? resolvedAgentName(for: prompt)
-            : prompt.title
+            : TerminalURLPolicy.sanitizedDisplayString(rawHeader, maxScalars: WaitingAgentCandidate.maxTitleScalars)
 
         return VStack(alignment: .leading, spacing: 8) {
             // Header
@@ -388,19 +404,35 @@ struct InlinePermissionDock: View {
     private func verbatimRequestBox(for prompt: PermissionPrompt) -> some View {
         let boxShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         if let verbatim = prompt.trimmedVerbatimRequest {
-            ScrollView(.vertical) {
-                Text(verbatim)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(color(chrome.contentPrimary))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
+            let display = TerminalURLPolicy.escapedApprovalDisplayString(verbatim)
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.vertical) {
+                    Text(display.text)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                }
+                .frame(maxHeight: 110)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(boxShape.fill(color(chrome.surface)))
+                .overlay { boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5) }
+
+                if display.hadUnsafeScalars {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(warningColor)
+                            .accessibilityHidden(true)
+                        Text("Control or format characters are shown as escapes — inspect in terminal before approving.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(color(chrome.contentSecondary))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
-            .frame(maxHeight: 110)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(boxShape.fill(color(chrome.surface)))
-            .overlay { boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5) }
         } else {
             HStack(spacing: 6) {
                 Image(systemName: "eye")
@@ -491,7 +523,11 @@ struct InlinePermissionDock: View {
             .tint(accentColor)
             .controlSize(.small)
             .disabled(!canAllow)
-            .help(prompt.hasVerbatimRequest ? "Allow this request once" : "Requires exact tool command from daemon")
+            .help(
+                Self.hasUnsafeApprovalScalars(prompt)
+                    ? "Contains escaped control characters — inspect in terminal before approving"
+                    : (prompt.hasVerbatimRequest ? "Allow this request once" : "Requires exact tool command from daemon")
+            )
 
             if supportsPermissionActions {
                 Button("Allow for Session") {
@@ -500,7 +536,11 @@ struct InlinePermissionDock: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(!canAllowSession)
-                .help(prompt.hasVerbatimRequest ? "Allow similar requests for this session" : "Requires exact tool command from daemon")
+                .help(
+                    Self.hasUnsafeApprovalScalars(prompt)
+                        ? "Contains escaped control characters — inspect in terminal before approving"
+                        : (prompt.hasVerbatimRequest ? "Allow similar requests for this session" : "Requires exact tool command from daemon")
+                )
             }
 
             Button("Deny") {

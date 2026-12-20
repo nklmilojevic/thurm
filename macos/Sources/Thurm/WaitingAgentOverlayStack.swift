@@ -148,6 +148,7 @@ struct BringToMiddleState: Equatable, Sendable {
     private(set) var deferredIdentities: Set<WaitingPromptIdentity> = []
     private(set) var manuallyPeekedIdentities: Set<WaitingPromptIdentity> = []
     private(set) var pinnedFrontPane: PaneKey?
+    private(set) var pinnedFrontIdentity: WaitingPromptIdentity?
     private(set) var lastTypingAt: Date?
     private(set) var firstSeenAt: [WaitingPromptIdentity: Date] = [:]
     private(set) var episodeCounters: [PaneKey: UInt64] = [:]
@@ -187,9 +188,31 @@ struct BringToMiddleState: Equatable, Sendable {
         if !config.enabled {
             stack.removeAll { !manuallyPeekedIdentities.contains($0.promptIdentity) }
             pending.removeAll()
-            if let pinned = pinnedFrontPane, !stack.contains(where: { $0.pane == pinned }) {
+            if let pinned = pinnedFrontIdentity, !stack.contains(where: { $0.promptIdentity == pinned }) {
+                pinnedFrontIdentity = nil
                 pinnedFrontPane = nil
             }
+        }
+    }
+
+    private func applyingFirstSeenAt(_ rawCandidates: [WaitingAgentCandidate]) -> [WaitingAgentCandidate] {
+        rawCandidates.map { candidate in
+            guard let stableSince = firstSeenAt[candidate.promptIdentity],
+                  stableSince != candidate.waitingSince
+            else { return candidate }
+            return WaitingAgentCandidate(
+                pane: candidate.pane,
+                kind: candidate.kind,
+                promptIdentity: candidate.promptIdentity,
+                waitingSince: stableSince,
+                isBackground: candidate.isBackground,
+                prompt: candidate.prompt,
+                hostLabel: candidate.hostLabel,
+                tabTitle: candidate.tabTitle,
+                agentName: candidate.agentName,
+                title: candidate.title,
+                detail: candidate.detail
+            )
         }
     }
 
@@ -202,28 +225,10 @@ struct BringToMiddleState: Equatable, Sendable {
         now: Date,
         config: BringToMiddleConfig
     ) -> TimeInterval? {
-        let normalized = rawCandidates.map { candidate -> WaitingAgentCandidate in
-            let stableSince = firstSeenAt[candidate.promptIdentity] ?? candidate.waitingSince
-            if firstSeenAt[candidate.promptIdentity] == nil {
-                firstSeenAt[candidate.promptIdentity] = stableSince
-            }
-            if stableSince != candidate.waitingSince {
-                return WaitingAgentCandidate(
-                    pane: candidate.pane,
-                    kind: candidate.kind,
-                    promptIdentity: candidate.promptIdentity,
-                    waitingSince: stableSince,
-                    isBackground: candidate.isBackground,
-                    prompt: candidate.prompt,
-                    hostLabel: candidate.hostLabel,
-                    tabTitle: candidate.tabTitle,
-                    agentName: candidate.agentName,
-                    title: candidate.title,
-                    detail: candidate.detail
-                )
-            }
-            return candidate
+        for candidate in rawCandidates where firstSeenAt[candidate.promptIdentity] == nil {
+            firstSeenAt[candidate.promptIdentity] = candidate.waitingSince
         }
+        let normalized = applyingFirstSeenAt(rawCandidates)
 
         syncEpisodes(with: normalized)
 
@@ -239,24 +244,26 @@ struct BringToMiddleState: Equatable, Sendable {
                     && manuallyPeekedIdentities.contains($0.promptIdentity)
                     && !deferredIdentities.contains($0.promptIdentity)
             }
-            if let pinned = pinnedFrontPane, !kept.contains(where: { $0.pane == pinned }) {
+            if let pinned = pinnedFrontIdentity, !kept.contains(where: { $0.promptIdentity == pinned }) {
+                pinnedFrontIdentity = nil
                 pinnedFrontPane = nil
             }
-            stack = Self.sortStack(kept, pinnedFrontPane: pinnedFrontPane)
+            stack = Self.sortStack(kept, pinnedFrontIdentity: pinnedFrontIdentity)
             pending.removeAll()
             return nil
         }
 
-        let eligibleByPane: [PaneKey: WaitingAgentCandidate] = Dictionary(
-            uniqueKeysWithValues: normalized
+        let eligibleByIdentity: [WaitingPromptIdentity: WaitingAgentCandidate] = Dictionary(
+            normalized
                 .filter { $0.isBackground && !deferredIdentities.contains($0.promptIdentity) }
-                .map { ($0.pane, $0) }
+                .map { ($0.promptIdentity, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
 
-        let existingStackPanes = Set(stack.map(\.pane))
+        let existingStackIdentities = Set(stack.map(\.promptIdentity))
         var nextStack: [WaitingAgentCandidate] = []
         for card in stack {
-            if let fresh = eligibleByPane[card.pane] {
+            if let fresh = eligibleByIdentity[card.promptIdentity] {
                 nextStack.append(fresh)
             }
         }
@@ -264,7 +271,7 @@ struct BringToMiddleState: Equatable, Sendable {
         let paused = isTypingPauseActive(now: now, config: config)
         var nextPending: [WaitingAgentCandidate] = []
 
-        for candidate in eligibleByPane.values where !existingStackPanes.contains(candidate.pane) {
+        for candidate in eligibleByIdentity.values where !existingStackIdentities.contains(candidate.promptIdentity) {
             if paused {
                 nextPending.append(candidate)
             } else {
@@ -272,12 +279,13 @@ struct BringToMiddleState: Equatable, Sendable {
             }
         }
 
-        if let pinned = pinnedFrontPane, !nextStack.contains(where: { $0.pane == pinned }) {
+        if let pinned = pinnedFrontIdentity, !nextStack.contains(where: { $0.promptIdentity == pinned }) {
+            pinnedFrontIdentity = nil
             pinnedFrontPane = nil
         }
 
-        stack = Self.sortStack(nextStack, pinnedFrontPane: pinnedFrontPane)
-        pending = Self.sortStack(nextPending, pinnedFrontPane: nil)
+        stack = Self.sortStack(nextStack, pinnedFrontIdentity: pinnedFrontIdentity)
+        pending = Self.sortStack(nextPending, pinnedFrontIdentity: nil)
         return nextFlushDelay(now: now, config: config)
     }
 
@@ -306,20 +314,21 @@ struct BringToMiddleState: Equatable, Sendable {
         guard config.enabled, !pending.isEmpty else { return false }
         guard !isTypingPauseActive(now: now, config: config) else { return false }
         var combined = stack
-        let existing = Set(combined.map(\.pane))
-        for candidate in pending where !existing.contains(candidate.pane) && !deferredIdentities.contains(candidate.promptIdentity) {
+        let existingIdentities = Set(combined.map(\.promptIdentity))
+        for candidate in pending where !existingIdentities.contains(candidate.promptIdentity) && !deferredIdentities.contains(candidate.promptIdentity) {
             combined.append(candidate)
         }
         pending.removeAll()
-        stack = Self.sortStack(combined, pinnedFrontPane: pinnedFrontPane)
+        stack = Self.sortStack(combined, pinnedFrontIdentity: pinnedFrontIdentity)
         return true
     }
 
     /// Promotes a peeking card to the front of the stack.
     mutating func promote(pane: PaneKey) {
-        guard stack.contains(where: { $0.pane == pane }) else { return }
+        guard let target = stack.first(where: { $0.pane == pane }) else { return }
         pinnedFrontPane = pane
-        stack = Self.sortStack(stack, pinnedFrontPane: pane)
+        pinnedFrontIdentity = target.promptIdentity
+        stack = Self.sortStack(stack, pinnedFrontIdentity: target.promptIdentity)
     }
 
     /// Defers the front card to `AgentAttentionInbox`, suppressing the same prompt identity
@@ -330,11 +339,12 @@ struct BringToMiddleState: Equatable, Sendable {
         let card = stack.removeFirst()
         deferredIdentities.insert(card.promptIdentity)
         manuallyPeekedIdentities.remove(card.promptIdentity)
-        pending.removeAll { $0.pane == card.pane }
-        if pinnedFrontPane == card.pane {
+        pending.removeAll { $0.promptIdentity == card.promptIdentity }
+        if pinnedFrontIdentity == card.promptIdentity || pinnedFrontPane == card.pane {
+            pinnedFrontIdentity = nil
             pinnedFrontPane = nil
         }
-        stack = Self.sortStack(stack, pinnedFrontPane: pinnedFrontPane)
+        stack = Self.sortStack(stack, pinnedFrontIdentity: pinnedFrontIdentity)
         return card
     }
 
@@ -348,12 +358,11 @@ struct BringToMiddleState: Equatable, Sendable {
         stack.removeAll { $0.promptIdentity == identity }
         let prevPending = pending.count
         pending.removeAll { $0.promptIdentity == identity }
-        if let pinned = pinnedFrontPane,
-           pinned == identity.pane,
-           !stack.contains(where: { $0.pane == pinned }) {
+        if pinnedFrontIdentity == identity {
+            pinnedFrontIdentity = nil
             pinnedFrontPane = nil
         }
-        stack = Self.sortStack(stack, pinnedFrontPane: pinnedFrontPane)
+        stack = Self.sortStack(stack, pinnedFrontIdentity: pinnedFrontIdentity)
         return stack.count != prevStack || pending.count != prevPending
     }
 
@@ -363,9 +372,10 @@ struct BringToMiddleState: Equatable, Sendable {
         pending.removeAll { $0.pane == pane }
         manuallyPeekedIdentities = manuallyPeekedIdentities.filter { $0.pane != pane }
         if pinnedFrontPane == pane {
+            pinnedFrontIdentity = nil
             pinnedFrontPane = nil
         }
-        stack = Self.sortStack(stack, pinnedFrontPane: pinnedFrontPane)
+        stack = Self.sortStack(stack, pinnedFrontIdentity: pinnedFrontIdentity)
     }
 
     /// Clears all state for a closed/exited pane, including its waiting episode counter.
@@ -394,7 +404,8 @@ struct BringToMiddleState: Equatable, Sendable {
 
     /// Executes `Peek Next Waiting Agent` (`⇧⌘U`), bypassing typing pause and prior deferrals.
     mutating func peekNextWaiting(from candidates: [WaitingAgentCandidate], now: Date) -> PeekWaitingAction {
-        guard let target = Self.pickNextWaiting(from: candidates) else {
+        let normalized = applyingFirstSeenAt(candidates)
+        guard let target = Self.pickNextWaiting(from: normalized) else {
             return .none
         }
         if firstSeenAt[target.promptIdentity] == nil {
@@ -416,8 +427,8 @@ struct BringToMiddleState: Equatable, Sendable {
         case .permission:
             break
         }
-        pending.removeAll { $0.pane == target.pane }
-        var nextStack = stack.filter { $0.pane != target.pane }
+        pending.removeAll { $0.promptIdentity == target.promptIdentity }
+        var nextStack = stack.filter { $0.promptIdentity != target.promptIdentity }
         let stableSince = firstSeenAt[target.promptIdentity] ?? target.waitingSince
         let resolved = WaitingAgentCandidate(
             pane: target.pane,
@@ -434,7 +445,8 @@ struct BringToMiddleState: Equatable, Sendable {
         )
         nextStack.append(resolved)
         pinnedFrontPane = resolved.pane
-        stack = Self.sortStack(nextStack, pinnedFrontPane: resolved.pane)
+        pinnedFrontIdentity = resolved.promptIdentity
+        stack = Self.sortStack(nextStack, pinnedFrontIdentity: resolved.promptIdentity)
         return .showOverlay(resolved.pane)
     }
 
@@ -492,23 +504,30 @@ struct BringToMiddleState: Equatable, Sendable {
             agent.name,
             maxScalars: WaitingAgentCandidate.maxAgentNameScalars
         )
+        let matchingCachedPrompt: PermissionPrompt? = {
+            guard let cachedPrompt else { return nil }
+            if let permId = agent.permission {
+                return cachedPrompt.id == permId ? cachedPrompt : nil
+            }
+            return cachedPrompt
+        }()
         let sinceDate: Date = {
+            if let matchingCachedPrompt {
+                return matchingCachedPrompt.receivedAt
+            }
             if let ms = agent.updatedAtMs, ms > 0 {
                 return Date(timeIntervalSince1970: Double(ms) / 1000.0)
-            }
-            if let received = cachedPrompt?.receivedAt {
-                return received
             }
             return now
         }()
 
-        if agent.permission != nil || cachedPrompt != nil {
+        if agent.permission != nil || matchingCachedPrompt != nil {
             let resolvedPrompt: PermissionPrompt
             let promptId: UInt64
             if let permId = agent.permission {
                 promptId = permId
-                if let cachedPrompt, cachedPrompt.id == permId {
-                    resolvedPrompt = cachedPrompt
+                if let matchingCachedPrompt {
+                    resolvedPrompt = matchingCachedPrompt
                 } else {
                     resolvedPrompt = PermissionPrompt(
                         pane: info.key,
@@ -520,7 +539,7 @@ struct BringToMiddleState: Equatable, Sendable {
                     )
                 }
             } else {
-                let cached = cachedPrompt!
+                let cached = matchingCachedPrompt!
                 promptId = cached.id
                 resolvedPrompt = cached
             }
@@ -588,12 +607,12 @@ struct BringToMiddleState: Equatable, Sendable {
 
     private static func sortStack(
         _ cards: [WaitingAgentCandidate],
-        pinnedFrontPane: PaneKey?
+        pinnedFrontIdentity: WaitingPromptIdentity?
     ) -> [WaitingAgentCandidate] {
         cards.sorted { a, b in
-            if let pinnedFrontPane {
-                if a.pane == pinnedFrontPane && b.pane != pinnedFrontPane { return true }
-                if b.pane == pinnedFrontPane && a.pane != pinnedFrontPane { return false }
+            if let pinnedFrontIdentity {
+                if a.promptIdentity == pinnedFrontIdentity && b.promptIdentity != pinnedFrontIdentity { return true }
+                if b.promptIdentity == pinnedFrontIdentity && a.promptIdentity != pinnedFrontIdentity { return false }
             }
             if a.kind != b.kind {
                 return a.kind > b.kind
@@ -628,6 +647,7 @@ final class WaitingAgentOverlayModel {
     var replyError: String?
     var isSendingReply = false
     let replyDraft = WaitingAgentReplyDraftState()
+    private var draftsByIdentity: [WaitingPromptIdentity: String] = [:]
 
     var frontCard: WaitingAgentCandidate? { stack.first }
 
@@ -635,15 +655,31 @@ final class WaitingAgentOverlayModel {
         self.chrome = chrome
     }
 
-    func adoptStack(_ next: [WaitingAgentCandidate], now: Date) {
+    func clearDraft(for identity: WaitingPromptIdentity) {
+        draftsByIdentity.removeValue(forKey: identity)
+        if stack.first?.promptIdentity == identity {
+            replyDraft.text = ""
+        }
+    }
+
+    func adoptStack(
+        _ next: [WaitingAgentCandidate],
+        now: Date,
+        liveIdentities: Set<WaitingPromptIdentity>? = nil
+    ) {
         let prevIdentity = stack.first?.promptIdentity
         let nextIdentity = next.first?.promptIdentity
-        if stack != next {
-            stack = next
-        }
-        self.now = now
+        let unresolved = liveIdentities ?? Set(next.map(\.promptIdentity))
         if prevIdentity != nextIdentity {
-            replyDraft.text = ""
+            if let prevIdentity {
+                if !replyDraft.text.isEmpty && unresolved.contains(prevIdentity) {
+                    draftsByIdentity[prevIdentity] = replyDraft.text
+                } else {
+                    draftsByIdentity.removeValue(forKey: prevIdentity)
+                }
+            }
+            draftsByIdentity = draftsByIdentity.filter { unresolved.contains($0.key) }
+            replyDraft.text = nextIdentity.flatMap { draftsByIdentity[$0] } ?? ""
             replyError = nil
             isSendingReply = false
             if case .permission(let permId)? = nextIdentity?.kind, let pane = next.first?.pane {
@@ -651,7 +687,13 @@ final class WaitingAgentOverlayModel {
             } else {
                 dockState.adopt(nil)
             }
+        } else {
+            draftsByIdentity = draftsByIdentity.filter { unresolved.contains($0.key) }
         }
+        if stack != next {
+            stack = next
+        }
+        self.now = now
     }
 }
 
@@ -679,6 +721,35 @@ final class BringToMiddleCoordinator {
 
     /// Supplies waiting agent candidates; overridable in unit tests.
     var candidateProvider: (@MainActor (Date) -> [WaitingAgentCandidate])? = nil
+
+    /// Checks whether a host is currently connected; overridable in unit tests.
+    var isHostConnected: @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) }
+
+    /// Returns whether a `PaneInfo` update should trigger a `BringToMiddleCoordinator` refresh.
+    static func shouldRefreshForPaneUpdate(old: PaneInfo?, new: PaneInfo) -> Bool {
+        if old?.agent?.status != new.agent?.status
+            || old?.agent?.permission != new.agent?.permission
+            || old?.blockedKind != new.blockedKind
+            || old?.alive != new.alive
+            || old?.agent?.message != new.agent?.message
+        {
+            return true
+        }
+        let displayTitleChanged = old?.agent?.topic != new.agent?.topic
+            || old?.agent?.name != new.agent?.name
+            || old?.title != new.title
+            || old?.displayTitle != new.displayTitle
+            || old?.cwd != new.cwd
+        guard displayTitleChanged else { return false }
+        return new.agent?.status == .needsInput
+            || new.agent?.permission != nil
+            || new.blockedKind == .permission
+            || new.blockedKind == .question
+            || old?.agent?.status == .needsInput
+            || old?.agent?.permission != nil
+            || old?.blockedKind == .permission
+            || old?.blockedKind == .question
+    }
 
     /// Submits a reply to a `.question` agent pane; overridable in unit tests.
     var submitAgentPrompt: @MainActor (PaneKey, String, @escaping @MainActor @Sendable (Result<Void, Error>) -> Void) -> Void = { pane, text, completion in
@@ -763,8 +834,12 @@ final class BringToMiddleCoordinator {
         return true
     }
 
-    func applyConfig() {
+    func refreshTheme() {
         model.chrome = TerminalView.currentChromeColors()
+    }
+
+    func applyConfig() {
+        refreshTheme()
         let cfg = currentConfig
         state.updateConfig(cfg)
         if !cfg.enabled {
@@ -804,7 +879,8 @@ final class BringToMiddleCoordinator {
 
     func promote(pane: PaneKey) {
         state.promote(pane: pane)
-        if let front = state.frontCard {
+        if let front = state.frontCard, activeController != nil {
+            lastAnnouncedFrontIdentity = front.promptIdentity
             announce("Showing \(front.agentName): \(front.kind.badgeLabel)")
         }
         syncUI(now: Date(), restoreFocusIfEmptied: false)
@@ -849,7 +925,11 @@ final class BringToMiddleCoordinator {
                 SessionManager.shared.focusPane(pane, activate: true, from: nil)
                 return
             }
-            cancelFlushTimer()
+            if let delay = state.nextFlushDelay(now: now, config: currentConfig) {
+                scheduleFlush(after: delay)
+            } else {
+                cancelFlushTimer()
+            }
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
@@ -882,8 +962,8 @@ final class BringToMiddleCoordinator {
             }
             switch result {
             case .success:
+                self.model.clearDraft(for: expectedIdentity)
                 if self.model.frontCard?.promptIdentity == expectedIdentity {
-                    self.model.replyDraft.text = ""
                     self.model.replyError = nil
                 }
                 self.announce("Reply sent to \(front.agentName)")
@@ -921,6 +1001,9 @@ final class BringToMiddleCoordinator {
         if (window.firstResponder as? NSTextInputClient)?.hasMarkedText() == true {
             return false
         }
+        if (window.firstResponder as? TerminalView)?.isInCopyMode == true {
+            return false
+        }
         if ctrl.content.findBar?.isHidden == false {
             return false
         }
@@ -945,19 +1028,21 @@ final class BringToMiddleCoordinator {
         return true
     }
 
-    private func gatherCandidates(now: Date) -> [WaitingAgentCandidate] {
-        if let candidateProvider {
-            return candidateProvider(now)
-        }
-        let controller = activeController
-        let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
-        let agentEntries = SessionManager.shared.agentPanes(first: controller)
-        let panes = SessionManager.shared.panes
+    static func filterAndBuildCandidates(
+        agentEntries: [AgentPane],
+        panes: [PaneKey: PaneInfo],
+        prompts: [PaneKey: PermissionPrompt],
+        visiblePanes: Set<PaneKey>,
+        isHostConnected: @MainActor (HostId) -> Bool,
+        state: BringToMiddleState,
+        now: Date
+    ) -> [WaitingAgentCandidate] {
         var out: [WaitingAgentCandidate] = []
         out.reserveCapacity(agentEntries.count)
         for entry in agentEntries {
+            guard isHostConnected(entry.pane.host) else { continue }
             let tabTitle = entry.tab?.displayTitle(panes: panes) ?? entry.hidden?.name
-            let cachedPrompt = PendingPermissionStore.shared.prompts[entry.pane]
+            let cachedPrompt = prompts[entry.pane]
             let isBackground = !visiblePanes.contains(entry.pane)
             if let candidate = state.makeCandidate(
                 info: entry.info,
@@ -971,6 +1056,23 @@ final class BringToMiddleCoordinator {
             }
         }
         return out
+    }
+
+    private func gatherCandidates(now: Date) -> [WaitingAgentCandidate] {
+        if let candidateProvider {
+            return candidateProvider(now)
+        }
+        let controller = activeController
+        let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
+        return Self.filterAndBuildCandidates(
+            agentEntries: SessionManager.shared.agentPanes(first: controller),
+            panes: SessionManager.shared.panes,
+            prompts: PendingPermissionStore.shared.prompts,
+            visiblePanes: visiblePanes,
+            isHostConnected: isHostConnected,
+            state: state,
+            now: now
+        )
     }
 
     func scheduleFlush(after delay: TimeInterval) {
@@ -1018,7 +1120,9 @@ final class BringToMiddleCoordinator {
 
         let stack = state.stack
         let wasEmpty = model.stack.isEmpty
-        model.adoptStack(stack, now: now)
+        var unresolved = Set(state.firstSeenAt.keys)
+        unresolved.formUnion(stack.map(\.promptIdentity))
+        model.adoptStack(stack, now: now, liveIdentities: unresolved)
 
         if let front = stack.first {
             if front.promptIdentity != lastAnnouncedFrontIdentity {
@@ -1032,15 +1136,15 @@ final class BringToMiddleCoordinator {
             stopAgeTimer()
         }
 
-        currentActive.syncWaitingAgentOverlay(visible: !stack.isEmpty)
+        currentActive.syncWaitingAgentOverlay(visible: !stack.isEmpty, coordinator: self)
         for c in SessionManager.shared.liveControllers where c !== currentActive {
-            c.syncWaitingAgentOverlay(visible: false)
+            c.syncWaitingAgentOverlay(visible: false, coordinator: self)
         }
 
         if stack.isEmpty, !wasEmpty, restoreFocusIfEmptied, overlayHeldFocus {
             overlayHeldFocus = false
             if !currentActive.isClosed {
-                currentActive.content.focus(currentActive.content.focusedPane)
+                currentActive.content.focusSurface(currentActive.content.focusedSurface)
             }
         } else if stack.isEmpty {
             overlayHeldFocus = false
@@ -1073,8 +1177,9 @@ final class BringToMiddleCoordinator {
 @MainActor
 final class WaitingAgentOverlayHostView: NSView {
     private let hostingView: DockIntrinsicTrackingHostingView<WaitingAgentOverlayStackView>
-    private let coordinator: BringToMiddleCoordinator
+    let coordinator: BringToMiddleCoordinator
     private let backdropClickView = BackdropDeferView()
+    var hostingFrameForTesting: NSRect { hostingView.frame }
 
     init(coordinator: BringToMiddleCoordinator) {
         self.coordinator = coordinator
@@ -1111,15 +1216,20 @@ final class WaitingAgentOverlayHostView: NSView {
     override func layout() {
         super.layout()
         backdropClickView.frame = bounds
-        let maxWidth = min(560, max(280, bounds.width - 48))
-        let maxHeight = max(120, bounds.height - 48)
-        hostingView.frame = NSRect(x: 0, y: 0, width: maxWidth, height: maxHeight)
+        let horizontalMargin: CGFloat = bounds.width < 320 ? 8 : 24
+        let verticalMargin: CGFloat = bounds.height < 260 ? 8 : 24
+        let availableWidth = max(0, bounds.width - horizontalMargin * 2)
+        let availableHeight = max(0, bounds.height - verticalMargin * 2)
+        let maxWidth = min(560, availableWidth)
+        let minCardWidth = min(280, maxWidth)
+        hostingView.frame = NSRect(x: 0, y: 0, width: maxWidth, height: availableHeight)
         hostingView.layoutSubtreeIfNeeded()
         let fit = hostingView.fittingSize
-        let width = min(maxWidth, max(280, ceil(fit.width)))
-        let height = min(maxHeight, max(0, ceil(fit.height)))
-        let x = floor((bounds.width - width) / 2)
-        let y = floor(max(24, (bounds.height - height) * 0.34))
+        let width = min(maxWidth, max(minCardWidth, ceil(fit.width)))
+        let height = min(availableHeight, max(0, ceil(fit.height)))
+        let x = max(0, min(bounds.width - width, floor((bounds.width - width) / 2)))
+        let preferredY = max(verticalMargin, (bounds.height - height) * 0.34)
+        let y = max(0, min(bounds.height - height, floor(preferredY)))
         hostingView.frame = NSRect(x: x, y: y, width: width, height: height)
     }
 
@@ -1167,21 +1277,33 @@ struct WaitingAgentOverlayStackView: View {
         model.chrome.danger.map(color) ?? .red
     }
 
+    static func oscFallbackActionTitles(supportsInterrupt: Bool) -> [String] {
+        supportsInterrupt ? ["Go to tab", "Interrupt"] : ["Go to tab"]
+    }
+
+    static func questionActionTitles() -> [String] {
+        ["Go to tab"]
+    }
+
     var body: some View {
         let stack = model.stack
         if let front = stack.first {
             let peeking = Array(stack.dropFirst().prefix(3)).reversed()
-            VStack(spacing: -8) {
-                ForEach(Array(peeking.enumerated()), id: \.element.id) { idx, card in
-                    let depth = peeking.count - idx
-                    peekingHeader(for: card, depth: depth)
-                        .padding(.horizontal, CGFloat(depth * 10))
-                        .zIndex(Double(idx))
+            ScrollView(.vertical) {
+                VStack(spacing: -8) {
+                    ForEach(Array(peeking.enumerated()), id: \.element.id) { idx, card in
+                        let depth = peeking.count - idx
+                        peekingHeader(for: card, depth: depth)
+                            .padding(.horizontal, CGFloat(min(depth * 10, 24)))
+                            .zIndex(Double(idx))
+                    }
+                    frontCardView(for: front, stackCount: stack.count)
+                        .zIndex(10)
                 }
-                frontCardView(for: front, stackCount: stack.count)
-                    .zIndex(10)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 540)
             }
-            .frame(maxWidth: 540)
+            .scrollIndicators(.automatic)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Waiting agent prompt stack")
         }
@@ -1260,66 +1382,85 @@ struct WaitingAgentOverlayStackView: View {
     }
 
     private func cardHeader(for card: WaitingAgentCandidate, stackCount: Int, tint: Color) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: card.kind == .permission ? "exclamationmark.shield.fill" : "questionmark.bubble.fill")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-
-            Text(card.agentName)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(color(model.chrome.contentPrimary))
-                .lineLimit(1)
-
-            if let host = card.hostLabel {
-                metaBadge(host)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) {
+                headerIdentity(for: card, stackCount: stackCount, tint: tint)
+                Spacer(minLength: 6)
+                headerActions(for: card)
             }
-            if let tab = card.tabTitle {
-                metaBadge(tab)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    headerIdentity(for: card, stackCount: stackCount, tint: tint)
+                }
+                HStack(spacing: 8) {
+                    headerActions(for: card)
+                    Spacer(minLength: 0)
+                }
             }
-
-            Text(card.waitAgeLabel(now: model.now))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(color(model.chrome.contentTertiary))
-                .accessibilityLabel("Waiting \(card.waitAgeLabel(now: model.now))")
-
-            if stackCount > 1 {
-                Text("+\(stackCount - 1)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(color(model.chrome.contentSecondary))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(color(model.chrome.control)))
-                    .accessibilityLabel("\(stackCount - 1) more waiting")
-            }
-
-            Spacer(minLength: 6)
-
-            Button("Go to tab") {
-                onJump()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(accentColor)
-            .help("Jump to this agent's tab")
-            .accessibilityLabel("Go to \(card.agentName) tab")
-
-            Button {
-                onDefer()
-            } label: {
-                Text("Defer")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(color(model.chrome.contentSecondary))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(color(model.chrome.control)))
-            }
-            .buttonStyle(.plain)
-            .help("Defer to Agent Attention Inbox (Esc)")
-            .accessibilityLabel("Defer to Attention Inbox")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+    }
+
+    @ViewBuilder
+    private func headerIdentity(for card: WaitingAgentCandidate, stackCount: Int, tint: Color) -> some View {
+        Image(systemName: card.kind == .permission ? "exclamationmark.shield.fill" : "questionmark.bubble.fill")
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .accessibilityHidden(true)
+
+        Text(card.agentName)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(color(model.chrome.contentPrimary))
+            .lineLimit(1)
+
+        if let host = card.hostLabel {
+            metaBadge(host)
+        }
+        if let tab = card.tabTitle {
+            metaBadge(tab)
+        }
+
+        Text(card.waitAgeLabel(now: model.now))
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(color(model.chrome.contentTertiary))
+            .accessibilityLabel("Waiting \(card.waitAgeLabel(now: model.now))")
+
+        if stackCount > 1 {
+            Text("+\(stackCount - 1)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(color(model.chrome.contentSecondary))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(color(model.chrome.control)))
+                .accessibilityLabel("\(stackCount - 1) more waiting")
+        }
+    }
+
+    @ViewBuilder
+    private func headerActions(for card: WaitingAgentCandidate) -> some View {
+        Button("Go to tab") {
+            onJump()
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(accentColor)
+        .help("Jump to this agent's tab")
+        .accessibilityLabel("Go to \(card.agentName) tab")
+
+        Button {
+            onDefer()
+        } label: {
+            Text("Defer")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(color(model.chrome.contentSecondary))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(color(model.chrome.control)))
+        }
+        .buttonStyle(.plain)
+        .help("Defer to Agent Attention Inbox (Esc)")
+        .accessibilityLabel("Defer to Attention Inbox")
     }
 
     private func metaBadge(_ text: String) -> some View {
@@ -1337,7 +1478,7 @@ struct WaitingAgentOverlayStackView: View {
         let info = SessionManager.shared.panes[card.pane]
         let prompt = permissionStore.effectivePrompt(for: card.pane, info: info) ?? card.prompt
         let supportsActions = permissionStore.supportsPermissionActions(card.pane.host)
-        let supportsInterrupt = permissionStore.supportsAgentInterrupt(card.pane.host)
+        let supportsInterrupt = info?.agent?.status == .working && permissionStore.supportsAgentInterrupt(card.pane.host)
         let isSubmitting = prompt.map { permissionStore.isSubmitting(card.pane, promptId: $0.id) } ?? false
         let isInterrupting = permissionStore.isInterrupting(card.pane)
         let errorMessage = permissionStore.lastErrors[card.pane].map {
@@ -1348,7 +1489,7 @@ struct WaitingAgentOverlayStackView: View {
             InlinePermissionDock(
                 prompt: prompt,
                 agentName: card.agentName,
-                agentStatus: .needsInput,
+                agentStatus: info?.agent?.status,
                 supportsPermissionActions: supportsActions,
                 supportsInterrupt: supportsInterrupt,
                 showWorkingInterruptPill: false,
@@ -1435,8 +1576,9 @@ struct WaitingAgentOverlayStackView: View {
     }
 
     private func questionBody(for card: WaitingAgentCandidate) -> some View {
-        let fieldShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        return VStack(alignment: .leading, spacing: 9) {
+        // `Request::AgentPrompt` rejects `.needsInput` states (PromptTracker::reserve).
+        // Navigate directly to the waiting pane until a guarded question-reply RPC exists.
+        VStack(alignment: .leading, spacing: 9) {
             ScrollView(.vertical) {
                 Text(card.detail.isEmpty ? card.title : card.detail)
                     .font(.system(size: 12.5))
@@ -1447,59 +1589,19 @@ struct WaitingAgentOverlayStackView: View {
             .frame(maxHeight: 140)
             .fixedSize(horizontal: false, vertical: true)
 
-            if let error = model.replyError, !error.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(dangerColor)
-                        .accessibilityHidden(true)
-                    Text(error)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(color(model.chrome.contentPrimary))
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(dangerColor.opacity(0.14)))
-            }
-
             HStack(spacing: 8) {
-                TextField("Reply to \(card.agentName)…", text: Binding(
-                    get: { model.replyDraft.text },
-                    set: {
-                        model.replyDraft.text = $0
-                        if model.replyError != nil { model.replyError = nil }
-                    }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(color(model.chrome.contentPrimary))
-                .focused($replyFocused)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(fieldShape.fill(color(model.chrome.canvas)))
-                .overlay { fieldShape.strokeBorder(color(model.chrome.strokeStrong), lineWidth: 0.5) }
-                .onSubmit {
-                    onSubmitReply()
-                }
-                .onExitCommand {
-                    onDefer()
-                }
-                .onChange(of: replyFocused) { _, focused in
-                    onFocusRequested(focused)
-                }
-                .accessibilityLabel("Reply to \(card.agentName)")
-
-                Button("Send") {
-                    onSubmitReply()
+                Button("Go to tab") {
+                    onJump()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(
-                    model.isSendingReply
-                    || model.replyDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
+
+                Text("Open this tab to answer the agent's question.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(color(model.chrome.contentSecondary))
+                    .lineLimit(2)
+
+                Spacer(minLength: 0)
             }
         }
     }

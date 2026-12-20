@@ -365,24 +365,46 @@ final class AttentionUXTests: XCTestCase {
             [11, 10, 9, 8, 7, 6, 5, 4, 1, 2, 3]
         )
 
-        // Cached prompt promotes a working pane (updatedAtMs 100) to permission urgency,
-        // so it sorts before a newer permission pane (updatedAtMs 150).
+        // Cached prompt promotes a working pane to permission urgency and dates from `receivedAt`:
+        // an older `receivedAt` (0.1s) sorts before `pOld` (0.15s).
         let cachedKey = working.key
-        let cachedPrompt = PermissionPrompt(pane: cachedKey, id: 42, title: "Claude", body: "Run?")
-        let withCached = ParkedPaneSorter.sort(
+        let olderCachedPrompt = PermissionPrompt(
+            pane: cachedKey,
+            id: 42,
+            title: "Claude",
+            body: "Run?",
+            receivedAt: Date(timeIntervalSince1970: 0.1)
+        )
+        let withOlderCached = ParkedPaneSorter.sort(
             [SurfaceKey.pane(pOld.key), SurfaceKey.pane(cachedKey)],
             enabled: true,
             panes: panes,
-            prompts: [cachedKey: cachedPrompt]
+            prompts: [cachedKey: olderCachedPrompt]
         )
-        XCTAssertEqual(withCached.compactMap { $0.paneKey?.id }, [4, 11])
+        XCTAssertEqual(withOlderCached.compactMap { $0.paneKey?.id }, [4, 11])
+
+        // A newer `receivedAt` (0.5s) stays behind `pOld` (0.15s) even though `working.updatedAtMs` is 100ms.
+        let newerCachedPrompt = PermissionPrompt(
+            pane: cachedKey,
+            id: 42,
+            title: "Claude",
+            body: "Run?",
+            receivedAt: Date(timeIntervalSince1970: 0.5)
+        )
+        let withNewerCached = ParkedPaneSorter.sort(
+            [SurfaceKey.pane(pOld.key), SurfaceKey.pane(cachedKey)],
+            enabled: true,
+            panes: panes,
+            prompts: [cachedKey: newerCachedPrompt]
+        )
+        XCTAssertEqual(withNewerCached.compactMap { $0.paneKey?.id }, [11, 4])
 
         // Compared against idle (non-permission), the promoted working pane jumps to the front.
         let promotedVsIdle = ParkedPaneSorter.sort(
             [SurfaceKey.pane(idle.key), SurfaceKey.pane(cachedKey)],
             enabled: true,
             panes: panes,
-            prompts: [cachedKey: cachedPrompt]
+            prompts: [cachedKey: newerCachedPrompt]
         )
         XCTAssertEqual(promotedVsIdle.compactMap { $0.paneKey?.id }, [4, 1])
     }
@@ -429,6 +451,7 @@ final class AttentionUXTests: XCTestCase {
             [.command, .shift]
         )
         XCTAssertEqual(item.action, #selector(AppDelegate.peekNextWaitingAgent(_:)))
+        XCTAssertTrue(MainMenu.keyedItem("u", [.command, .shift], in: menu) === item)
     }
 
     // MARK: - Review Regressions (P1 #1-#6, P2 #7-#11)
@@ -491,28 +514,25 @@ final class AttentionUXTests: XCTestCase {
         let t0 = Date(timeIntervalSince1970: 8000)
         let pCard = makeCandidate(paneNumber: 9102, kind: .permission, promptId: 5, waitingSince: t0)
 
-        // Non-overlay window (overlay not loaded/visible) returns false.
-        var fresh = BringToMiddleState()
-        fresh.reconcile(candidates: [pCard], now: t0, config: BringToMiddleConfig(enabled: true, pauseMs: 800))
-        XCTAssertFalse(coord.handleEscapeKey(in: window))
+        // Seed coordinator with a real card so missing-host guard is exercised on a populated stack.
+        coord.candidateProvider = { _ in [pCard] }
+        coord.refresh(now: t0)
+        XCTAssertEqual(coord.state.stack.map(\.pane), [pCard.pane])
 
-        // Populate coordinator stack & attach overlay.
-        coord.model.adoptStack([pCard], now: t0)
-        controller.syncWaitingAgentOverlay(visible: true)
         let overlay = try XCTUnwrap(controller.waitingAgentOverlayIfLoaded)
+        XCTAssertTrue(overlay.coordinator === coord)
         XCTAssertFalse(overlay.isHidden)
         XCTAssertNotNil(overlay.superview)
 
-        // Use a real coordinator state with a card via peekNextWaiting on a helper or reconcile-via-state.
-        let paneInfo = try makePaneInfo(id: 9102, status: "NeedsInput", permission: 5, updatedAtMs: 8000)
-        SessionManager.shared.panes[paneInfo.key] = paneInfo
-        defer { SessionManager.shared.panes.removeValue(forKey: paneInfo.key) }
-
-        // Put card directly into coord.state via refresh? Wait — use a real background tab or test via key checks.
-        // Without modifying SessionManager tabs, verify overlay-attached empty-stack returns false:
+        // Missing/detached overlay host returns false and keeps the populated stack intact.
+        overlay.removeFromSuperview()
         XCTAssertFalse(coord.handleEscapeKey(in: window))
+        XCTAssertEqual(coord.state.stack.map(\.pane), [pCard.pane])
+        controller.syncWaitingAgentOverlay(visible: true, coordinator: coord)
+        XCTAssertNotNil(overlay.superview)
+        XCTAssertFalse(overlay.isHidden)
 
-        // Verify quick controller returns false:
+        // Quick controller never creates an overlay and Esc there leaves regular stack untouched.
         let quick = TerminalWindowController(
             root: .leaf(PaneKey.local(9103)),
             focused: PaneKey.local(9103),
@@ -522,12 +542,22 @@ final class AttentionUXTests: XCTestCase {
             quick: true
         )
         defer { quick.window?.close() }
+        quick.syncWaitingAgentOverlay(visible: true, coordinator: coord)
+        XCTAssertNil(quick.waitingAgentOverlayIfLoaded)
         XCTAssertFalse(coord.handleEscapeKey(in: try XCTUnwrap(quick.window)))
-
-        // Populate coord.state.stack via candidateProvider (no global SessionManager mutation).
-        coord.candidateProvider = { _ in [pCard] }
-        coord.refresh(now: t0)
         XCTAssertEqual(coord.state.stack.map(\.pane), [pCard.pane])
+        XCTAssertFalse(coord.state.deferredIdentities.contains(pCard.promptIdentity))
+
+        // 0. TerminalView in copy mode handles Escape before the waiting overlay.
+        if let term = controller.content.focusedView {
+            term.copyModeState = CopyModeState()
+            XCTAssertTrue(term.isInCopyMode)
+            XCTAssertTrue(window.makeFirstResponder(term))
+            XCTAssertFalse(coord.handleEscapeKey(in: window))
+            XCTAssertEqual(coord.state.stack.map(\.pane), [pCard.pane])
+            term.copyModeState = nil
+            XCTAssertFalse(term.isInCopyMode)
+        }
 
         // 1. NSTextInputClient with marked text returns false.
         let markedView = MarkedTextResponderView(frame: .zero)
@@ -614,7 +644,32 @@ final class AttentionUXTests: XCTestCase {
         XCTAssertEqual(ep, 1)
         XCTAssertEqual(detail, "Approve shell command?")
 
-        // Render fallback view model cleanly via NSHostingView.
+        // Verify OSC fallback action descriptor exposes navigation (no Allow/Deny).
+        XCTAssertEqual(WaitingAgentOverlayStackView.oscFallbackActionTitles(supportsInterrupt: false), ["Go to tab"])
+        XCTAssertEqual(WaitingAgentOverlayStackView.oscFallbackActionTitles(supportsInterrupt: true), ["Go to tab", "Interrupt"])
+        XCTAssertFalse(WaitingAgentOverlayStackView.oscFallbackActionTitles(supportsInterrupt: true).contains("Allow Once"))
+        XCTAssertFalse(WaitingAgentOverlayStackView.oscFallbackActionTitles(supportsInterrupt: true).contains("Deny"))
+
+        // Verify question cards navigate to the pane instead of offering a broken Send action.
+        XCTAssertEqual(WaitingAgentOverlayStackView.questionActionTitles(), ["Go to tab"])
+        XCTAssertFalse(WaitingAgentOverlayStackView.questionActionTitles().contains("Send"))
+
+        // Render OSC fallback and numeric permission positive control via NSHostingView.
+        func collectA11yLabels(in root: Any) -> [String] {
+            var out: [String] = []
+            func walk(_ node: Any) {
+                guard let el = node as? NSAccessibilityProtocol else { return }
+                if let label = el.accessibilityLabel(), !label.isEmpty { out.append(label) }
+                if let title = el.accessibilityTitle(), !title.isEmpty { out.append(title) }
+                if let val = el.accessibilityValue() as? String, !val.isEmpty { out.append(val) }
+                if let children = el.accessibilityChildren() {
+                    for child in children { walk(child) }
+                }
+            }
+            walk(root)
+            return out
+        }
+
         let model = WaitingAgentOverlayModel(chrome: TerminalView.currentChromeColors())
         model.adoptStack([oscCandidate], now: t0)
         let host = NSHostingView(
@@ -631,6 +686,51 @@ final class AttentionUXTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.width, 0)
         XCTAssertGreaterThan(host.fittingSize.height, 0)
+        let oscLabels = collectA11yLabels(in: host)
+        if !oscLabels.isEmpty {
+            XCTAssertTrue(oscLabels.contains { $0.contains("Approve shell command?") })
+            XCTAssertFalse(oscLabels.contains { $0 == "Allow Once" || $0 == "Deny" })
+        }
+
+        let numericWithVerbatim = PermissionPrompt(
+            pane: numericCandidate.pane,
+            id: 0,
+            title: "Claude",
+            body: "Needs Bash",
+            verbatimRequest: "echo ok"
+        )
+        XCTAssertTrue(InlinePermissionDock.canAllow(numericWithVerbatim))
+        let numericModel = WaitingAgentOverlayModel(chrome: TerminalView.currentChromeColors())
+        let numericWithPrompt = WaitingAgentCandidate(
+            pane: numericCandidate.pane,
+            kind: .permission,
+            promptIdentity: numericCandidate.promptIdentity,
+            waitingSince: t0,
+            isBackground: true,
+            prompt: numericWithVerbatim,
+            hostLabel: nil,
+            tabTitle: "Tab",
+            agentName: "Claude",
+            title: "Claude",
+            detail: "Needs Bash"
+        )
+        numericModel.adoptStack([numericWithPrompt], now: t0)
+        let numericHost = NSHostingView(
+            rootView: WaitingAgentOverlayStackView(
+                model: numericModel,
+                onPromote: { _ in },
+                onDefer: {},
+                onJump: {},
+                onSubmitReply: {},
+                onFocusRequested: { _ in }
+            )
+        )
+        numericHost.frame = NSRect(x: 0, y: 0, width: 480, height: 300)
+        numericHost.layoutSubtreeIfNeeded()
+        let numericLabels = collectA11yLabels(in: numericHost)
+        if !numericLabels.isEmpty {
+            XCTAssertTrue(numericLabels.contains { $0 == "Allow Once" || $0 == "Deny" })
+        }
     }
 
     func testCandidateAndAnnouncementsStripBidiControlsAndCapLengths() throws {
@@ -748,15 +848,19 @@ final class AttentionUXTests: XCTestCase {
         struct DirtyError: LocalizedError {
             var errorDescription: String? { "fail\u{202E}" + String(repeating: "x", count: 400) }
         }
-        pendingCompletion?(.failure(DirtyError()))
+        try XCTUnwrap(pendingCompletion)(.failure(DirtyError()))
+        pendingCompletion = nil
         XCTAssertTrue(coord.model.isSendingReply)
         XCTAssertEqual(coord.model.replyDraft.text, "draft-for-q2")
         XCTAssertNil(coord.model.replyError)
 
-        // Error on matching card IS sanitized and length-capped.
+        // Issue a fresh submission on q1 and deliver its callback once to verify error sanitization.
         coord.model.adoptStack([try XCTUnwrap(coord.state.frontCard)], now: t0.addingTimeInterval(4))
-        coord.model.isSendingReply = true
-        pendingCompletion?(.failure(DirtyError()))
+        coord.model.replyDraft.text = "retry"
+        coord.handleReplySubmission()
+        XCTAssertTrue(coord.model.isSendingReply)
+        let secondCompletion = try XCTUnwrap(pendingCompletion)
+        secondCompletion(.failure(DirtyError()))
         XCTAssertFalse(coord.model.isSendingReply)
         let sanitizedErr = try XCTUnwrap(coord.model.replyError)
         XCTAssertFalse(sanitizedErr.unicodeScalars.contains { $0.value == 0x202E })
@@ -794,25 +898,46 @@ final class AttentionUXTests: XCTestCase {
     }
 
     func testCoordinatorQuiescesTimersAndAnnouncementsWithoutRegularWindow() {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(70)),
+            focused: PaneKey.local(70),
+            zoomed: nil,
+            title: "Teardown Test",
+            contentSize: NSSize(width: 480, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        var hasWindow = true
         var announced: [String] = []
+        let card = makeCandidate(paneNumber: 71, kind: .question, episode: 1, detail: "Still here?", waitingSince: Date())
         let coord = BringToMiddleCoordinator()
-        coord.activeControllerProvider = { nil }
+        coord.activeControllerProvider = { hasWindow ? winCtrl : nil }
+        coord.candidateProvider = { _ in [card] }
         coord.announcementPoster = { announced.append($0) }
+
+        // First surface a card with a live regular window so the age timer is running.
+        coord.refresh(now: Date())
+        XCTAssertEqual(coord.model.stack.map(\.pane), [card.pane])
+        XCTAssertTrue(coord.isAgeTimerRunning)
+        let countBeforeLoss = announced.count
+        XCTAssertEqual(countBeforeLoss, 1)
 
         coord.scheduleFlush(after: 5.0)
         let genAfterSchedule = coord.flushGeneration
         XCTAssertTrue(coord.hasPendingFlush)
 
+        // Losing the regular window clears timers, displayed stack, and suppresses new announcements.
+        hasWindow = false
         coord.refresh(now: Date())
         XCTAssertFalse(coord.hasPendingFlush)
         XCTAssertFalse(coord.isAgeTimerRunning)
         XCTAssertGreaterThan(coord.flushGeneration, genAfterSchedule)
         XCTAssertTrue(coord.model.stack.isEmpty)
-        XCTAssertTrue(announced.isEmpty)
+        XCTAssertEqual(announced.count, countBeforeLoss)
 
         // Calling promote while no regular window is open suppresses announcements.
         coord.promote(pane: PaneKey.local(71))
-        XCTAssertTrue(announced.isEmpty)
+        XCTAssertEqual(announced.count, countBeforeLoss)
 
         // Cancelling flush increments generation so stale work items no-op.
         let beforeCancel = coord.flushGeneration
@@ -865,7 +990,10 @@ final class AttentionUXTests: XCTestCase {
         XCTAssertFalse(coord.hasPendingFlush)
         XCTAssertEqual(coord.model.stack.map(\.pane), [card.pane])
         XCTAssertTrue(coord.state.pending.isEmpty)
-        XCTAssertEqual(winCtrl.waitingAgentOverlayIfLoaded?.isHidden, false)
+        let overlay = try XCTUnwrap(winCtrl.waitingAgentOverlayIfLoaded)
+        XCTAssertFalse(overlay.isHidden)
+        XCTAssertTrue(overlay.coordinator === coord)
+        XCTAssertEqual(overlay.coordinator.model.frontCard?.pane, card.pane)
     }
 
     func testShouldRecordTypingSkipsOverlayCommandAndEsc() throws {
@@ -949,5 +1077,452 @@ final class AttentionUXTests: XCTestCase {
         store.evictHost("hostA")
         XCTAssertEqual(refreshed.count, 1)
         XCTAssertEqual(refreshed.first, [paneA, paneB])
+    }
+
+    // MARK: - Kritika PR #751 Review Regressions
+
+    func testDisconnectedHostExcludedFromCandidates() throws {
+        let now = Date(timeIntervalSince1970: 20000)
+        let offlineInfo = try makePaneInfo(
+            host: "offline-box",
+            id: 1,
+            status: "NeedsInput",
+            blockedKind: "question",
+            updatedAtMs: 1_000
+        )
+        let onlineInfo = try makePaneInfo(
+            host: "online-box",
+            id: 2,
+            status: "NeedsInput",
+            blockedKind: "question",
+            updatedAtMs: 5_000
+        )
+        let entries = [
+            AgentPane(pane: offlineInfo.key, info: offlineInfo, agent: offlineInfo.agent!, controller: nil, hidden: nil),
+            AgentPane(pane: onlineInfo.key, info: onlineInfo, agent: onlineInfo.agent!, controller: nil, hidden: nil),
+        ]
+        let panes = [offlineInfo.key: offlineInfo, onlineInfo.key: onlineInfo]
+        let filtered = BringToMiddleCoordinator.filterAndBuildCandidates(
+            agentEntries: entries,
+            panes: panes,
+            prompts: [:],
+            visiblePanes: [],
+            isHostConnected: { $0 == "online-box" },
+            state: BringToMiddleState(),
+            now: now
+        )
+        XCTAssertEqual(filtered.map(\.pane), [onlineInfo.key])
+        XCTAssertEqual(BringToMiddleState.pickNextWaiting(from: filtered)?.pane, onlineInfo.key)
+    }
+
+    func testParkedPaneWaitTrackerPreservesWaitStartAcrossMetadataUpdate() throws {
+        var tracker = ParkedPaneWaitTracker()
+        let older = try makePaneInfo(id: 101, status: "NeedsInput", blockedKind: "question", updatedAtMs: 1_000)
+        let newer = try makePaneInfo(id: 102, status: "NeedsInput", blockedKind: "question", updatedAtMs: 2_000)
+        let surfaces = [SurfaceKey.pane(older.key), SurfaceKey.pane(newer.key)]
+
+        let t1 = tracker.resolve(for: surfaces, panes: [older.key: older, newer.key: newer])
+        let sorted1 = ParkedPaneSorter.sort(surfaces, enabled: true, panes: [older.key: older, newer.key: newer], waitStarts: t1)
+        XCTAssertEqual(sorted1.compactMap { $0.paneKey?.id }, [101, 102])
+
+        // Metadata update advances updatedAtMs on the older waiter without changing its wait episode.
+        let olderBumped = try makePaneInfo(id: 101, status: "NeedsInput", message: "Updated topic", blockedKind: "question", updatedAtMs: 9_999)
+        let panes2 = [older.key: olderBumped, newer.key: newer]
+        let t2 = tracker.resolve(for: surfaces, panes: panes2)
+        let sorted2 = ParkedPaneSorter.sort(surfaces, enabled: true, panes: panes2, waitStarts: t2)
+        XCTAssertEqual(sorted2.compactMap { $0.paneKey?.id }, [101, 102])
+    }
+
+    func testShouldRefreshForPaneUpdateCoversWaitingTopicButIgnoresProgress() throws {
+        let base = try makePaneInfo(id: 201, status: "NeedsInput", blockedKind: "question", updatedAtMs: 1_000)
+        let topicJSON: [String: Any] = [
+            "id": NSNumber(value: 201),
+            "alive": true,
+            "pid": 100,
+            "title": "pane-201",
+            "cols": 80,
+            "rows": 24,
+            "agent": [
+                "name": "Claude Code",
+                "kind": "claude",
+                "status": "NeedsInput",
+                "topic": "New session topic",
+                "turns": 1,
+                "hooked": true,
+            ],
+            "programs": [
+                ["state": "blocked", "kind": "question"],
+            ],
+        ]
+        let topicChanged = try XCTUnwrap(PaneInfo(json: topicJSON, host: localHost))
+        XCTAssertTrue(BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: base, new: topicChanged))
+
+        // Progress-only change on a waiting pane should not refresh.
+        var progressDict = topicJSON
+        progressDict["progress"] = ["percent": 50]
+        let progressChanged = try XCTUnwrap(PaneInfo(json: progressDict, host: localHost))
+        XCTAssertFalse(BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: topicChanged, new: progressChanged))
+
+        // Title change on a non-waiting idle pane should not refresh.
+        let idleOld = try makePaneInfo(id: 202, status: "Idle", updatedAtMs: 1_000)
+        let idleTitleNew = try XCTUnwrap(PaneInfo(json: [
+            "id": NSNumber(value: 202),
+            "alive": true,
+            "pid": 100,
+            "title": "ls -la",
+            "cols": 80,
+            "rows": 24,
+            "agent": [
+                "name": "Claude Code",
+                "kind": "claude",
+                "status": "Idle",
+                "topic": "Done",
+                "turns": 1,
+                "hooked": true,
+            ],
+        ], host: localHost))
+        XCTAssertFalse(BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: idleOld, new: idleTitleNew))
+    }
+
+    func testMinimizedCardsBarPreservesFocusOnReorderAndMovesToOverflow() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 420, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+
+        let bar = MinimizedCardsBar(frame: NSRect(x: 0, y: 0, width: 400, height: 32))
+        win.contentView?.addSubview(bar)
+
+        let s1 = SurfaceKey.pane(PaneKey.local(301))
+        let s2 = SurfaceKey.pane(PaneKey.local(302))
+        let s3 = SurfaceKey.pane(PaneKey.local(303))
+        bar.surfaces = [s1, s2, s3]
+        _ = bar.fit(maxWidth: 600)
+
+        let chip2 = try XCTUnwrap(bar.chips.first { $0.surface == s2 })
+        XCTAssertTrue(win.makeFirstResponder(chip2))
+
+        // Reordering keeps the exact chip instance and preserves keyboard focus.
+        bar.surfaces = [s3, s2, s1]
+        _ = bar.fit(maxWidth: 600)
+        let chip2After = try XCTUnwrap(bar.chips.first { $0.surface == s2 })
+        XCTAssertTrue(chip2After === chip2)
+        XCTAssertTrue(win.firstResponder === chip2)
+
+        // Shrinking width pushes focused chip2 into overflow -> focus moves to overflow button.
+        bar.surfaces = [s3, s1, s2]
+        _ = bar.fit(maxWidth: 90)
+        XCTAssertTrue(bar.overflowSurfaces.contains(s2))
+        XCTAssertTrue(win.firstResponder === bar.overflow)
+    }
+
+    func testReplacementPromptOnPinnedPaneRespectsTypingPause() {
+        var state = BringToMiddleState()
+        let config = BringToMiddleConfig(enabled: true, pauseMs: 800)
+        let t0 = Date(timeIntervalSince1970: 21000)
+
+        let p1 = makeCandidate(paneNumber: 401, kind: .permission, promptId: 10, waitingSince: t0)
+        let pOther = makeCandidate(paneNumber: 402, kind: .permission, promptId: 20, waitingSince: t0.addingTimeInterval(1))
+        state.reconcile(candidates: [p1, pOther], now: t0, config: config)
+        state.promote(pane: p1.pane)
+        XCTAssertEqual(state.frontCard?.promptIdentity, p1.promptIdentity)
+        XCTAssertEqual(state.pinnedFrontPane, p1.pane)
+
+        // While user is typing, pane 401 replaces prompt 10 with prompt 11.
+        state.recordUserTyping(at: t0.addingTimeInterval(2))
+        let p1Replacement = makeCandidate(paneNumber: 401, kind: .permission, promptId: 11, waitingSince: t0.addingTimeInterval(2.1))
+        let delay = state.reconcile(candidates: [p1Replacement, pOther], now: t0.addingTimeInterval(2.2), config: config)
+        XCTAssertNotNil(delay)
+        XCTAssertNil(state.pinnedFrontPane)
+        XCTAssertEqual(state.stack.map(\.promptIdentity), [pOther.promptIdentity])
+        XCTAssertEqual(state.pending.map(\.promptIdentity), [p1Replacement.promptIdentity])
+    }
+
+    func testPeekRanksCandidatesByRecordedFirstSeenAt() {
+        var state = BringToMiddleState()
+        let config = BringToMiddleConfig(enabled: true, pauseMs: 800)
+        let t0 = Date(timeIntervalSince1970: 22000)
+
+        // Higher pane ID observed earlier.
+        let olderHighId = makeCandidate(paneNumber: 502, kind: .question, episode: 1, detail: "Older", waitingSince: t0)
+        let newerLowId = makeCandidate(paneNumber: 501, kind: .question, episode: 1, detail: "Newer", waitingSince: t0.addingTimeInterval(5))
+        state.reconcile(candidates: [olderHighId, newerLowId], now: t0.addingTimeInterval(6), config: config)
+
+        // Both raw peek candidates arrive with the exact same freshly generated timestamp.
+        let freshNow = t0.addingTimeInterval(20)
+        let freshHigh = makeCandidate(paneNumber: 502, kind: .question, episode: 1, detail: "Older", waitingSince: freshNow)
+        let freshLow = makeCandidate(paneNumber: 501, kind: .question, episode: 1, detail: "Newer", waitingSince: freshNow)
+        let action = state.peekNextWaiting(from: [freshLow, freshHigh], now: freshNow)
+        XCTAssertEqual(action, .showOverlay(olderHighId.pane))
+    }
+
+    func testCachedOnlyPermissionDatesFromPromptReceivedAtAndIgnoresMismatchedID() throws {
+        let state = BringToMiddleState()
+        let olderPaneTs: UInt64 = 1_000_000
+        let promptReceived = Date(timeIntervalSince1970: 5_000)
+        let now = Date(timeIntervalSince1970: 6_000)
+
+        let infoNoId = try makePaneInfo(id: 601, status: "Working", updatedAtMs: olderPaneTs)
+        let cached = PermissionPrompt(
+            pane: infoNoId.key,
+            id: 77,
+            title: "Claude",
+            body: "Run command?",
+            verbatimRequest: "ls",
+            receivedAt: promptReceived
+        )
+        let candidate = try XCTUnwrap(
+            state.makeCandidate(info: infoNoId, cachedPrompt: cached, hostLabel: nil, tabTitle: "Tab", isBackground: true, now: now)
+        )
+        XCTAssertEqual(candidate.waitingSince, promptReceived)
+
+        // If PaneInfo reports a different numeric permission ID, ignore the stale cached prompt.
+        let infoDifferentId = try makePaneInfo(id: 601, status: "NeedsInput", permission: 88, updatedAtMs: olderPaneTs)
+        let mismatched = try XCTUnwrap(
+            state.makeCandidate(info: infoDifferentId, cachedPrompt: cached, hostLabel: nil, tabTitle: "Tab", isBackground: true, now: now)
+        )
+        XCTAssertEqual(mismatched.waitingSince, Date(timeIntervalSince1970: Double(olderPaneTs) / 1000.0))
+        XCTAssertEqual(mismatched.prompt?.id, 88)
+        XCTAssertNil(mismatched.prompt?.verbatimRequest)
+    }
+
+    func testOverlayModelPreservesReplyDraftAcrossUnresolvedFrontCardSwitch() {
+        let t0 = Date(timeIntervalSince1970: 23000)
+        let q1 = makeCandidate(paneNumber: 701, kind: .question, episode: 1, detail: "Q1?", waitingSince: t0)
+        let p1 = makeCandidate(paneNumber: 702, kind: .permission, promptId: 9, waitingSince: t0.addingTimeInterval(1))
+        let model = WaitingAgentOverlayModel(chrome: TerminalView.currentChromeColors())
+
+        model.adoptStack([q1], now: t0)
+        model.replyDraft.text = "in progress answer"
+
+        // Permission takes front while q1 remains unresolved in the stack.
+        model.adoptStack([p1, q1], now: t0.addingTimeInterval(2))
+        XCTAssertEqual(model.replyDraft.text, "")
+
+        // Returning to q1 restores its draft.
+        model.adoptStack([q1, p1], now: t0.addingTimeInterval(3))
+        XCTAssertEqual(model.replyDraft.text, "in progress answer")
+
+        // Resolving q1 prunes its draft so a replacement question starts empty.
+        model.adoptStack([p1], now: t0.addingTimeInterval(4))
+        model.adoptStack([q1], now: t0.addingTimeInterval(5))
+        XCTAssertEqual(model.replyDraft.text, "")
+    }
+
+    func testPromoteAnnouncesCardOnlyOnce() {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(801)),
+            focused: PaneKey.local(801),
+            zoomed: nil,
+            title: "Promote Once",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+        let t0 = Date(timeIntervalSince1970: 24000)
+        let p1 = makeCandidate(paneNumber: 802, kind: .permission, promptId: 1, waitingSince: t0)
+        let q1 = makeCandidate(paneNumber: 803, kind: .question, episode: 1, detail: "Help?", waitingSince: t0.addingTimeInterval(1))
+
+        var announced: [String] = []
+        let coord = BringToMiddleCoordinator()
+        coord.activeControllerProvider = { winCtrl }
+        coord.candidateProvider = { _ in [p1, q1] }
+        coord.announcementPoster = { announced.append($0) }
+        coord.refresh(now: t0)
+        announced.removeAll()
+
+        coord.promote(pane: q1.pane)
+        XCTAssertEqual(coord.model.frontCard?.pane, q1.pane)
+        XCTAssertEqual(announced.count, 1)
+    }
+
+    func testManualPeekKeepsPauseTimerArmedForRemainingPendingCards() async throws {
+        let cfg = SessionManager.shared.config
+        let savedEnabled = cfg.bringToMiddle
+        let savedPauseMs = cfg.bringToMiddlePauseMs
+        cfg.bringToMiddle = true
+        cfg.bringToMiddlePauseMs = 200
+        defer {
+            cfg.bringToMiddle = savedEnabled
+            cfg.bringToMiddlePauseMs = savedPauseMs
+        }
+
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(811)),
+            focused: PaneKey.local(811),
+            zoomed: nil,
+            title: "Peek Timer",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+        let now = Date()
+        let q1 = makeCandidate(paneNumber: 812, kind: .question, episode: 1, detail: "First", waitingSince: now)
+        let q2 = makeCandidate(paneNumber: 813, kind: .question, episode: 1, detail: "Second", waitingSince: now.addingTimeInterval(1))
+
+        let coord = BringToMiddleCoordinator()
+        coord.activeControllerProvider = { winCtrl }
+        coord.candidateProvider = { _ in [q1, q2] }
+        defer { coord.cancelFlushTimer() }
+
+        coord.recordUserTyping(at: now)
+        coord.refresh(now: now)
+        XCTAssertTrue(coord.hasPendingFlush)
+        XCTAssertEqual(coord.state.pending.count, 2)
+
+        coord.peekNextWaiting(from: winCtrl)
+        XCTAssertEqual(coord.state.stack.map(\.pane), [q1.pane])
+        XCTAssertEqual(coord.state.pending.map(\.pane), [q2.pane])
+        XCTAssertTrue(coord.hasPendingFlush)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while !coord.state.stack.contains(where: { $0.pane == q2.pane }) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord.state.stack.contains(where: { $0.pane == q2.pane }))
+        XCTAssertTrue(coord.state.pending.isEmpty)
+    }
+
+    func testPermissionApprovalTextEscapesUnsafeScalarsAndDisablesAllow() {
+        let unsafeCmd = "echo safe\u{202E}evil\u{001B}[31m\r\u{200B}ok"
+        let escaped = TerminalURLPolicy.escapedApprovalDisplayString(unsafeCmd)
+        XCTAssertTrue(escaped.hadUnsafeScalars)
+        XCTAssertTrue(escaped.text.contains("\\u{202E}"))
+        XCTAssertTrue(escaped.text.contains("\\u{001B}"))
+        XCTAssertTrue(escaped.text.contains("\\r"))
+        XCTAssertTrue(escaped.text.contains("\\u{200B}"))
+        XCTAssertFalse(escaped.text.unicodeScalars.contains { $0.value == 0x202E || $0.value == 0x200B || $0.value == 0x001B })
+
+        let prompt = PermissionPrompt(
+            pane: PaneKey.local(821),
+            id: 5,
+            title: "Claude\u{202E}",
+            body: "Run command",
+            verbatimRequest: unsafeCmd
+        )
+        XCTAssertTrue(InlinePermissionDock.hasUnsafeApprovalScalars(prompt))
+        XCTAssertFalse(InlinePermissionDock.canAllow(prompt))
+        XCTAssertFalse(InlinePermissionDock.canAllowForSession(prompt, supportsPermissionActions: true))
+        XCTAssertEqual(prompt.verbatimRequest, unsafeCmd)
+
+        let spoken = InlinePermissionDock.permissionAnnouncement(for: prompt, agentName: "Claude\u{202E}")
+        XCTAssertFalse(spoken.unicodeScalars.contains { $0.value == 0x202E || $0.value == 0x200B || $0.value == 0x001B })
+    }
+
+    func testWaitingOverlayReceivesClicksOverSplitDividerAndClampsInNarrowWindow() throws {
+        let pA = PaneKey.local(831)
+        let pB = PaneKey.local(832)
+        let ctrl = TerminalWindowController(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pA), second: .leaf(pB)),
+            focused: pA,
+            zoomed: nil,
+            title: "HitTest & Narrow",
+            contentSize: NSSize(width: 600, height: 400)
+        )
+        defer { ctrl.window?.close() }
+        ctrl.content.layoutPanes()
+
+        let coord = BringToMiddleCoordinator()
+        coord.activeControllerProvider = { ctrl }
+        let card = makeCandidate(paneNumber: 833, kind: .question, episode: 1, detail: "Blocking question?", waitingSince: Date())
+        coord.candidateProvider = { _ in [card] }
+        coord.refresh(now: Date())
+
+        let overlay = try XCTUnwrap(ctrl.waitingAgentOverlayIfLoaded)
+        XCTAssertFalse(overlay.isHidden)
+        let centerInContent = NSPoint(x: ctrl.content.paneArea.midX, y: ctrl.content.paneArea.midY)
+        let centerInSuper = ctrl.content.convert(centerInContent, to: ctrl.content.superview)
+        let hit = ctrl.content.hitTest(centerInSuper)
+        XCTAssertNotNil(hit)
+        XCTAssertFalse(hit === ctrl.content)
+        XCTAssertTrue(hit === overlay || hit?.isDescendant(of: overlay) == true)
+
+        // Minimum regular window sizes (240 wide, short and normal height) keep card strictly inside bounds.
+        for size in [NSSize(width: 240, height: 180), NSSize(width: 240, height: 400)] {
+            overlay.frame = NSRect(origin: .zero, size: size)
+            overlay.refreshLayout()
+            let f = overlay.hostingFrameForTesting
+            XCTAssertGreaterThanOrEqual(f.minX, 0)
+            XCTAssertGreaterThanOrEqual(f.minY, 0)
+            XCTAssertLessThanOrEqual(f.maxX, size.width)
+            XCTAssertLessThanOrEqual(f.maxY, size.height)
+        }
+    }
+
+    func testVisiblePaneSetChangeTriggersRefreshOnZoomAndHideFloating() async throws {
+        let pA = PaneKey.local(841)
+        let pB = PaneKey.local(842)
+        let ctrl = TerminalWindowController(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pA), second: .leaf(pB)),
+            focused: pA,
+            zoomed: nil,
+            title: "Visibility Test",
+            contentSize: NSSize(width: 600, height: 400)
+        )
+        defer { ctrl.window?.close() }
+        ctrl.content.layoutPanes()
+
+        var changes = 0
+        ctrl.content.onVisiblePaneSetChangedForTesting = { changes += 1 }
+
+        // Unchanged layout must not trigger a refresh loop.
+        ctrl.content.layoutPanes()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(changes, 0)
+
+        // Zooming hides pB without moving focus -> triggers visibility refresh.
+        ctrl.content.toggleZoom()
+        ctrl.content.layoutPanes()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertGreaterThanOrEqual(changes, 1)
+        let afterZoom = changes
+
+        // Unzooming reveals pB -> triggers visibility refresh.
+        ctrl.content.toggleZoom()
+        ctrl.content.layoutPanes()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertGreaterThan(changes, afterZoom)
+
+        // Hiding a floating pane without moving focus from tiled pane triggers visibility refresh.
+        let pFloat = PaneKey.local(843)
+        ctrl.content.addFloating([FloatingPane(pane: pFloat, frame: [100, 100, 200, 150])], hidden: false)
+        ctrl.content.layoutPanes()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let afterAddFloat = changes
+        ctrl.content.floatingHidden = true
+        ctrl.content.layoutPanes()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertGreaterThan(changes, afterAddFloat)
+    }
+
+    func testShouldRecordTypingPredicateForRegularAndQuickWindows() throws {
+        let regular = TerminalWindowController(
+            root: .leaf(PaneKey.local(851)),
+            focused: PaneKey.local(851),
+            zoomed: nil,
+            title: "Regular Typing",
+            contentSize: NSSize(width: 480, height: 320)
+        )
+        defer { regular.window?.close() }
+        let quick = TerminalWindowController(
+            root: .leaf(PaneKey.local(852)),
+            focused: PaneKey.local(852),
+            zoomed: nil,
+            title: "Quick Typing",
+            contentSize: NSSize(width: 400, height: 240),
+            quick: true
+        )
+        defer { quick.window?.close() }
+
+        let coord = BringToMiddleCoordinator()
+        let printable = try makeKeyEvent(keyCode: 0, characters: "a")
+        let esc = try makeKeyEvent(keyCode: 53)
+
+        for win in [try XCTUnwrap(regular.window), try XCTUnwrap(quick.window)] {
+            XCTAssertTrue(coord.shouldRecordTyping(for: printable, in: win))
+            XCTAssertFalse(coord.shouldRecordTyping(for: esc, in: win))
+        }
     }
 }

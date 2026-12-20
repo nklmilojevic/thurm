@@ -376,13 +376,79 @@ enum ParkedPaneUrgency: Int, Comparable, Sendable {
     }
 }
 
+/// Tracks the start time of each parked pane's current waiting/status episode so metadata
+/// updates (like topic or message changes advancing `updatedAtMs`) do not push an older waiter
+/// behind a newer one.
+struct ParkedPaneWaitTracker: Sendable {
+    struct Episode: Equatable, Sendable {
+        let urgency: ParkedPaneUrgency
+        let permissionId: UInt64?
+        let startedAt: Date
+    }
+
+    private(set) var episodes: [PaneKey: Episode] = [:]
+
+    static func matchingCachedPrompt(
+        info: PaneInfo?,
+        cachedPrompt: PermissionPrompt?
+    ) -> PermissionPrompt? {
+        guard let cachedPrompt else { return nil }
+        if let permId = info?.agent?.permission {
+            return cachedPrompt.id == permId ? cachedPrompt : nil
+        }
+        return cachedPrompt
+    }
+
+    mutating func resolve(
+        for surfaces: [SurfaceKey],
+        panes: [PaneKey: PaneInfo],
+        prompts: [PaneKey: PermissionPrompt] = [:],
+        now: Date = Date()
+    ) -> [PaneKey: Date] {
+        var result: [PaneKey: Date] = [:]
+        var activeKeys = Set<PaneKey>()
+        for surface in surfaces {
+            guard let key = surface.paneKey else { continue }
+            activeKeys.insert(key)
+            let info = panes[key]
+            let cached = Self.matchingCachedPrompt(info: info, cachedPrompt: prompts[key])
+            let urgency = ParkedPaneUrgency.classify(info: info, cachedPrompt: cached)
+            let permId = info?.agent?.permission ?? cached?.id
+            if let cached {
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: cached.receivedAt)
+                result[key] = cached.receivedAt
+                continue
+            }
+            if let existing = episodes[key],
+               existing.urgency == urgency,
+               existing.permissionId == permId {
+                result[key] = existing.startedAt
+                continue
+            }
+            if let ms = info?.agent?.updatedAtMs, ms > 0 {
+                let start = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: start)
+                result[key] = start
+            } else if urgency != .idle {
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: now)
+                result[key] = now
+            } else {
+                episodes.removeValue(forKey: key)
+            }
+        }
+        episodes = episodes.filter { activeKeys.contains($0.key) }
+        return result
+    }
+}
+
 /// Pure, deterministic sorter for minimized floating pane chips.
 enum ParkedPaneSorter {
     static func sort(
         _ surfaces: [SurfaceKey],
         enabled: Bool,
         panes: [PaneKey: PaneInfo],
-        prompts: [PaneKey: PermissionPrompt] = [:]
+        prompts: [PaneKey: PermissionPrompt] = [:],
+        waitStarts: [PaneKey: Date] = [:]
     ) -> [SurfaceKey] {
         guard enabled, surfaces.count > 1 else { return surfaces }
         return surfaces.enumerated()
@@ -391,19 +457,25 @@ enum ParkedPaneSorter {
                 let keyB = b.element.paneKey
                 let infoA = keyA.flatMap { panes[$0] }
                 let infoB = keyB.flatMap { panes[$0] }
-                let urgencyA = ParkedPaneUrgency.classify(
+                let cachedA = ParkedPaneWaitTracker.matchingCachedPrompt(
                     info: infoA,
                     cachedPrompt: keyA.flatMap { prompts[$0] }
                 )
-                let urgencyB = ParkedPaneUrgency.classify(
+                let cachedB = ParkedPaneWaitTracker.matchingCachedPrompt(
                     info: infoB,
                     cachedPrompt: keyB.flatMap { prompts[$0] }
                 )
+                let urgencyA = ParkedPaneUrgency.classify(info: infoA, cachedPrompt: cachedA)
+                let urgencyB = ParkedPaneUrgency.classify(info: infoB, cachedPrompt: cachedB)
                 if urgencyA != urgencyB {
                     return urgencyA > urgencyB
                 }
-                let tsA = infoA?.agent?.updatedAtMs
-                let tsB = infoB?.agent?.updatedAtMs
+                let tsA: Date? = cachedA?.receivedAt
+                    ?? keyA.flatMap { waitStarts[$0] }
+                    ?? infoA?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
+                let tsB: Date? = cachedB?.receivedAt
+                    ?? keyB.flatMap { waitStarts[$0] }
+                    ?? infoB?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
                 switch (tsA, tsB) {
                 case let (ta?, tb?) where ta != tb:
                     return ta < tb
@@ -587,6 +659,7 @@ final class MinimizedCardsBar: NSView {
         set { surfaces = newValue.map { .pane($0) } }
     }
     private(set) var chips: [MinimizedCardChip] = []
+    private var chipsBySurface: [SurfaceKey: MinimizedCardChip] = [:]
     let overflow = NSButton(title: "", target: nil, action: nil)
     private(set) var overflowSurfaces: [SurfaceKey] = []
     var overflowPanes: [PaneKey] { overflowSurfaces.compactMap(\.paneKey) }
@@ -609,8 +682,15 @@ final class MinimizedCardsBar: NSView {
     override var isFlipped: Bool { true }
 
     private func rebuild() {
-        chips.forEach { $0.removeFromSuperview() }
+        let keepSet = Set(surfaces)
+        for (surface, chip) in chipsBySurface where !keepSet.contains(surface) {
+            chip.removeFromSuperview()
+            chipsBySurface.removeValue(forKey: surface)
+        }
         chips = surfaces.map { surface in
+            if let existing = chipsBySurface[surface] {
+                return existing
+            }
             let chip = MinimizedCardChip(surface: surface)
             chip.onClick = { [weak self] in
                 if let onRestoreSurface = self?.onRestoreSurface {
@@ -628,9 +708,25 @@ final class MinimizedCardsBar: NSView {
                 }
                 return false
             }
+            chipsBySurface[surface] = chip
             addSubview(chip)
             return chip
         }
+        var order: [ObjectIdentifier: Int] = [:]
+        order.reserveCapacity(chips.count + 1)
+        for (idx, chip) in chips.enumerated() {
+            order[ObjectIdentifier(chip)] = idx
+        }
+        order[ObjectIdentifier(overflow)] = chips.count
+        sortSubviews({ lhs, rhs, context in
+            guard let context else { return .orderedSame }
+            let map = context.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
+            let li = map[ObjectIdentifier(lhs)] ?? Int.max
+            let ri = map[ObjectIdentifier(rhs)] ?? Int.max
+            if li < ri { return .orderedAscending }
+            if li > ri { return .orderedDescending }
+            return .orderedSame
+        }, context: &order)
     }
 
     func refresh() {
@@ -654,13 +750,23 @@ final class MinimizedCardsBar: NSView {
         overflowSurfaces = chips[shown...].map(\.surface)
         overflow.isHidden = overflowSurfaces.isEmpty
         overflow.setAccessibilityLabel("\(overflowSurfaces.count) more minimized panes")
+        let hiddenChips = chips[shown...]
+        let focusedMovedToOverflow: Bool = {
+            guard !overflowSurfaces.isEmpty,
+                  let focused = window?.firstResponder as? MinimizedCardChip
+            else { return false }
+            return hiddenChips.contains { $0 === focused }
+        }()
         let views: [NSView] = Array(chips.prefix(shown)) + (overflowSurfaces.isEmpty ? [] : [overflow])
-        for chip in chips[shown...] { chip.isHidden = true }
+        for chip in hiddenChips { chip.isHidden = true }
         for chip in chips.prefix(shown) { chip.isHidden = false }
         var x: CGFloat = 0
         for (view, width) in zip(views, visibleWidths) {
             view.frame = NSRect(x: x, y: 0, width: width, height: height)
             x += width + Self.spacing
+        }
+        if focusedMovedToOverflow {
+            window?.makeFirstResponder(overflow)
         }
         return CGSize(width: rowWidth(visibleWidths), height: views.isEmpty ? 0 : height)
     }

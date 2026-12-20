@@ -544,7 +544,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    func syncWaitingAgentOverlay(visible: Bool) {
+    func syncWaitingAgentOverlay(visible: Bool, coordinator: BringToMiddleCoordinator = .shared) {
         guard !isQuick else { return }
         if !visible {
             if let existing = _waitingAgentOverlay {
@@ -554,20 +554,26 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         let overlay: WaitingAgentOverlayHostView
-        if let existing = _waitingAgentOverlay {
+        if let existing = _waitingAgentOverlay, existing.coordinator === coordinator {
             overlay = existing
         } else {
-            overlay = WaitingAgentOverlayHostView(coordinator: BringToMiddleCoordinator.shared)
+            _waitingAgentOverlay?.removeFromSuperview()
+            overlay = WaitingAgentOverlayHostView(coordinator: coordinator)
             _waitingAgentOverlay = overlay
         }
         let target = content
+        let wasHidden = overlay.isHidden
+        let reparented = overlay.superview !== target
         overlay.isHidden = false
-        if overlay.superview !== target {
+        if reparented {
             overlay.removeFromSuperview()
             target.addSubview(overlay, positioned: .above, relativeTo: nil)
             target.restack()
         }
         layoutWaitingAgentOverlay()
+        if wasHidden || reparented {
+            overlay.refreshLayout()
+        }
     }
 
     func layoutWaitingAgentOverlay() {
@@ -577,7 +583,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if overlay.frame != area {
             overlay.frame = area
         }
-        overlay.refreshLayout()
     }
 
     func layoutCursorOverlay() {
