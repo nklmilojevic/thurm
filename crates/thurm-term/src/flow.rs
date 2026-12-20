@@ -1,6 +1,7 @@
 //! Fire-and-forget in-band rich flow output cards (`ESC _ thurm;flow;<json> ESC \`) anchored to
 //! terminal scrollback rows via `vt::Tracked`.
 
+#[cfg(feature = "flow-cards")]
 use crate::vt;
 
 pub use thurm_proto::ext::{
@@ -8,6 +9,7 @@ pub use thurm_proto::ext::{
 };
 
 /// A validated flow card anchored to a tracked row on the primary terminal screen.
+#[cfg(feature = "flow-cards")]
 pub struct FlowCard {
     pub seq: u64,
     pub id: Option<String>,

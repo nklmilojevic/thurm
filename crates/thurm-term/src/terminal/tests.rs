@@ -6032,6 +6032,7 @@ fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_bou
     assert_eq!(all[2].0.line, top + 2_546);
 }
 
+#[cfg(feature = "flow-cards")]
 #[test]
 fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
     let cfg = EngineConfig {
@@ -6052,7 +6053,7 @@ fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
     let card_json =
         br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
     let mut stream = b"line0\r\n".to_vec();
-    stream.extend_from_slice(&encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
     stream.extend_from_slice(b"line1\r\n");
     let fwd = t.advance_forward(&stream);
 
@@ -6139,6 +6140,7 @@ fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
     assert!(t.flow_cards().is_empty());
 }
 
+#[cfg(feature = "flow-cards")]
 #[test]
 fn flow_cards_round_trip_unicode_escape_and_track_layout_generation() {
     let make_term = || {
@@ -6162,7 +6164,7 @@ fn flow_cards_round_trip_unicode_escape_and_track_layout_generation() {
     // Emit a flow card using \u2713 (UTF-8 ✓ contains byte 0x9c!).
     let card_json = br#"{"v":1,"id":"u1","title":"Check \u2713","nodes":[{"kind":"text","text":"done \u2713"}]}"#;
     let mut stream = b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07".to_vec();
-    stream.extend_from_slice(&encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
     stream.extend_from_slice(b"out1\r\nout2\r\nout3\r\n\x1b]133;D;0\x07");
 
     let fwd = daemon.advance_forward(&stream);
@@ -6227,4 +6229,36 @@ fn flow_cards_round_trip_unicode_escape_and_track_layout_generation() {
     client.restore_scrollback(&saved).unwrap();
     assert!(client.flow_cards().is_empty());
     assert!(client.flow_generation() > fg6);
+}
+
+#[cfg(not(feature = "flow-cards"))]
+#[test]
+fn flow_cards_disabled_strips_apc_without_leaking_or_forwarding() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            kitty_graphics: false,
+            scrollback: 20,
+            ..EngineConfig::default()
+        },
+    );
+    let card_json = br#"{"v":1,"nodes":[{"kind":"text","text":"secret"}]}"#;
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"after\r\n");
+    let fwd = t.advance_forward(&stream);
+    let screen = t.screen_text();
+    assert!(screen.contains("before"));
+    assert!(screen.contains("after"));
+    assert!(!screen.contains("thurm;flow"));
+    assert!(!screen.contains("secret"));
+    assert!(!fwd.windows(b"\x1b_thurm;flow;".len()).any(|w| w == b"\x1b_thurm;flow;"));
+    assert!(t.flow_cards().is_empty());
+    assert_eq!(t.flow_generation(), 0);
+    assert_eq!(t.flow_cards_dropped(), 1);
 }

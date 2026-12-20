@@ -24,7 +24,11 @@ use crate::copy_mode::{
     CopyOutcome, CopyPoint, CopyRow, CopySearchMatch, CopySelectionSpan,
 };
 use crate::filter::{Chunk, FormatChange, MouseFormat, StreamFilter};
-use crate::flow::{FLOW_APC_PREFIX, FLOW_MAX_CARDS, FlowCard, FlowCardView, encode_flow_apc_frame};
+#[cfg(feature = "flow-cards")]
+use crate::flow::{FLOW_APC_PREFIX, FLOW_MAX_CARDS, FlowCard, encode_flow_apc_frame};
+#[cfg(not(feature = "flow-cards"))]
+use crate::flow::FLOW_APC_PREFIX;
+use crate::flow::FlowCardView;
 use crate::keys;
 use crate::kitty::{Image, Media, MediaReader};
 pub use crate::mode::TermMode;
@@ -605,14 +609,18 @@ pub struct Terminal {
     /// Cumulative lines scrolled off top while `cfg.scrollback == 0`.
     zero_sb_scrolled_total: u64,
     /// Fire-and-forget in-band rich flow output cards anchored to primary screen rows.
+    #[cfg(feature = "flow-cards")]
     flow_cards: VecDeque<FlowCard>,
     /// Monotonic sequence counter assigned to accepted flow cards (starts at 1).
+    #[cfg(feature = "flow-cards")]
     next_flow_seq: u64,
     /// Diagnostic counter of dropped/invalid/oversized/alt-screen flow card frames.
     flow_dropped: u64,
     /// Monotonic counter bumped whenever `flow_cards()` output can change.
+    #[cfg(feature = "flow-cards")]
     flow_generation: u64,
     /// Last observed flow card layout state for detecting scrollback/viewport/fold/resize shifts.
+    #[cfg(feature = "flow-cards")]
     flow_layout_state: FlowLayoutState,
     #[cfg(any(test, feature = "testing"))]
     clock_override: Option<Instant>,
@@ -990,10 +998,14 @@ impl Terminal {
             scrollback_top_pin: None,
             zero_scrollback_ref: None,
             zero_sb_scrolled_total: 0,
+            #[cfg(feature = "flow-cards")]
             flow_cards: VecDeque::new(),
+            #[cfg(feature = "flow-cards")]
             next_flow_seq: 1,
             flow_dropped: 0,
+            #[cfg(feature = "flow-cards")]
             flow_generation: 0,
+            #[cfg(feature = "flow-cards")]
             flow_layout_state: FlowLayoutState::empty(rows as usize),
             #[cfg(any(test, feature = "testing"))]
             clock_override: None,
@@ -1126,17 +1138,26 @@ impl Terminal {
     }
 
     pub fn flow_generation(&self) -> u64 {
-        self.flow_generation
+        #[cfg(feature = "flow-cards")]
+        {
+            self.flow_generation
+        }
+        #[cfg(not(feature = "flow-cards"))]
+        {
+            0
+        }
     }
 
     pub fn flow_cards_dropped(&self) -> u64 {
         self.flow_dropped
     }
 
+    #[cfg(feature = "flow-cards")]
     fn bump_flow_generation(&mut self) {
         self.flow_generation = self.flow_generation.wrapping_add(1);
     }
 
+    #[cfg(feature = "flow-cards")]
     fn current_flow_layout_state(&self) -> FlowLayoutState {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for card in self.flow_cards.iter().take(FLOW_MAX_CARDS) {
@@ -1153,6 +1174,7 @@ impl Terminal {
         }
     }
 
+    #[cfg(feature = "flow-cards")]
     fn sync_flow_layout_generation(&mut self) {
         if self.flow_cards.is_empty() || self.alt_screen {
             return;
@@ -1164,10 +1186,21 @@ impl Terminal {
         }
     }
 
+    #[cfg(not(feature = "flow-cards"))]
+    fn sync_flow_layout_generation(&mut self) {}
+
     fn has_scrollback_overlays(&self) -> bool {
-        !self.blocks.is_empty() || !self.flow_cards.is_empty()
+        #[cfg(feature = "flow-cards")]
+        {
+            !self.blocks.is_empty() || !self.flow_cards.is_empty()
+        }
+        #[cfg(not(feature = "flow-cards"))]
+        {
+            !self.blocks.is_empty()
+        }
     }
 
+    #[cfg(feature = "flow-cards")]
     fn clear_flow_cards(&mut self) {
         self.flow_layout_state = FlowLayoutState::empty(self.rows);
         if !self.flow_cards.is_empty() {
@@ -1176,6 +1209,10 @@ impl Terminal {
         }
     }
 
+    #[cfg(not(feature = "flow-cards"))]
+    fn clear_flow_cards(&mut self) {}
+
+    #[cfg(feature = "flow-cards")]
     fn reconcile_flow_cards(&mut self) {
         if self.flow_cards.is_empty() {
             return;
@@ -1188,7 +1225,11 @@ impl Terminal {
         }
     }
 
+    #[cfg(not(feature = "flow-cards"))]
+    fn reconcile_flow_cards(&mut self) {}
+
     /// Resolved views of all live anchored flow cards on the primary screen.
+    #[cfg(feature = "flow-cards")]
     pub fn flow_cards(&self) -> Vec<FlowCardView> {
         if self.is_alt_screen() || self.flow_cards.is_empty() {
             return Vec::new();
@@ -1223,6 +1264,12 @@ impl Terminal {
             });
         }
         out
+    }
+
+    /// Resolved views of all live anchored flow cards on the primary screen.
+    #[cfg(not(feature = "flow-cards"))]
+    pub fn flow_cards(&self) -> Vec<FlowCardView> {
+        Vec::new()
     }
 
     /// Returns `(block_id, elapsed_ms)` for the currently running command block, if any, in O(1)
@@ -1651,6 +1698,7 @@ impl Terminal {
             if let Some(s) = &mut self.search {
                 s.focused = None;
             }
+            #[cfg(feature = "flow-cards")]
             if !self.flow_cards.is_empty() {
                 self.bump_flow_generation();
                 if !alt {
@@ -3598,6 +3646,7 @@ impl Terminal {
     /// Processes an intercepted `ESC _ thurm;... ESC \` APC frame. Fire-and-forget: never
     /// echoes to the PTY and never writes to the VT grid. Returns canonical APC bytes to forward
     /// through `self.forward` when accepted on the primary screen.
+    #[cfg(feature = "flow-cards")]
     fn handle_flow_apc(&mut self, body: &[u8]) -> Option<Vec<u8>> {
         let payload = body.strip_prefix(FLOW_APC_PREFIX)?;
         if self.is_alt_screen() {
@@ -3634,6 +3683,14 @@ impl Terminal {
         self.forward
             .is_some()
             .then(|| encode_flow_apc_frame(&canonical))
+    }
+
+    #[cfg(not(feature = "flow-cards"))]
+    fn handle_flow_apc(&mut self, body: &[u8]) -> Option<Vec<u8>> {
+        if body.starts_with(FLOW_APC_PREFIX) {
+            self.flow_dropped = self.flow_dropped.saturating_add(1);
+        }
+        None
     }
 
     /// A kitty graphics transmission taken out of the stream (from a file or shared memory,
@@ -6398,6 +6455,7 @@ impl BlocksLayoutState {
     }
 }
 
+#[cfg(feature = "flow-cards")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlowLayoutState {
     history: usize,
@@ -6407,6 +6465,7 @@ struct FlowLayoutState {
     card_positions_digest: u64,
 }
 
+#[cfg(feature = "flow-cards")]
 impl FlowLayoutState {
     fn empty(rows: usize) -> Self {
         Self {
