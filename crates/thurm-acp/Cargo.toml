@@ -1,0 +1,16 @@
+[package]
+name = "thurm-acp"
+description = "Agent Client Protocol (ACP) stdio client, vendor extensions, catalog, and typed CLI grammar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+libc.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"

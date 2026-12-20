@@ -1,0 +1,294 @@
+//! Redacted JSON-RPC traffic ring buffer for ACP diagnostics.
+//!
+//! Keeps the last [`CAPACITY`] messages with secret values redacted and each
+//! serialized JSON payload capped at [`MAX_JSON`] bytes.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Maximum number of messages retained in the ring buffer.
+pub const CAPACITY: usize = 2000;
+
+/// Maximum serialized JSON length kept per recorded message.
+pub const MAX_JSON: usize = 64 * 1024;
+
+/// Placeholder replacing redacted secret values.
+pub const REDACTED: &str = "<redacted>";
+
+/// Keys whose values are always redacted anywhere in a message, compared
+/// ignoring ASCII case, `-`, and `_`.
+const SECRET_KEYS: &[&str] = &[
+    "apikey",
+    "xapikey",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "authtoken",
+    "sessiontoken",
+    "bearertoken",
+    "password",
+    "secret",
+    "clientsecret",
+    "authorization",
+    "proxyauthorization",
+    "cookie",
+];
+
+/// Direction of a recorded wire message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Out,
+    In,
+}
+
+impl Direction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Out => "out",
+            Self::In => "in",
+        }
+    }
+}
+
+/// One recorded ACP JSON-RPC message (or malformed line from stdout).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficMessage {
+    /// Monotonic sequence number starting at 1.
+    pub seq: u64,
+    /// Unix timestamp in milliseconds when the message was recorded.
+    pub timestamp_ms: u64,
+    pub direction: Direction,
+    pub method: Option<String>,
+    pub id: Option<Value>,
+    pub error: bool,
+    /// Wire byte length (excluding trailing newline).
+    pub bytes: usize,
+    /// Redacted JSON text, truncated at [`MAX_JSON`] bytes.
+    pub json: String,
+}
+
+/// Bounded ring buffer of redacted JSON-RPC traffic.
+#[derive(Default)]
+pub struct TrafficRecorder {
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    ring: VecDeque<TrafficMessage>,
+    newest: u64,
+}
+
+impl TrafficRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a raw JSON-RPC message value (secrets are redacted before storage).
+    pub fn record_value(&self, direction: Direction, raw_bytes: usize, mut value: Value) {
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = value.get("id").cloned();
+        let error = value.get("error").is_some_and(|e| !e.is_null());
+        redact(&mut value);
+        let serialized = serde_json::to_string(&value).unwrap_or_default();
+        let json = clip(&serialized);
+        self.push(direction, method, id, error, raw_bytes, json);
+    }
+
+    /// Record a non-JSON line received from stdout.
+    pub fn record_raw_line(&self, direction: Direction, line: &str) {
+        let bytes = line.len();
+        let json = clip(line);
+        self.push(direction, None, None, false, bytes, json);
+    }
+
+    fn push(
+        &self,
+        direction: Direction,
+        method: Option<String>,
+        id: Option<Value>,
+        error: bool,
+        bytes: usize,
+        json: String,
+    ) {
+        let mut st = self.state.lock();
+        st.newest = st.newest.saturating_add(1);
+        let seq = st.newest;
+        if st.ring.len() >= CAPACITY {
+            st.ring.pop_front();
+        }
+        st.ring.push_back(TrafficMessage {
+            seq,
+            timestamp_ms: now_ms(),
+            direction,
+            method,
+            id,
+            error,
+            bytes,
+            json,
+        });
+    }
+
+    /// Return all recorded messages with sequence number strictly greater than `since_seq`.
+    pub fn since(&self, since_seq: u64) -> Vec<TrafficMessage> {
+        let st = self.state.lock();
+        st.ring
+            .iter()
+            .filter(|m| m.seq > since_seq)
+            .cloned()
+            .collect()
+    }
+
+    pub fn newest_seq(&self) -> u64 {
+        self.state.lock().newest
+    }
+}
+
+/// Recursively replaces secret values in `value` with [`REDACTED`].
+pub fn redact(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, val) in fields.iter_mut() {
+                if val.is_null() {
+                    continue;
+                }
+                if is_secret_key(key) {
+                    *val = Value::String(REDACTED.to_owned());
+                    continue;
+                }
+                if holds_pairs(key) {
+                    hide_pair_values(val);
+                }
+                redact(val);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    SECRET_KEYS.iter().any(|name| same_name(key, name))
+}
+
+fn same_name(key: &str, name: &str) -> bool {
+    let mut letters = key
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b'_'))
+        .map(|b| b.to_ascii_lowercase());
+    name.bytes().all(|b| letters.next() == Some(b)) && letters.next().is_none()
+}
+
+fn holds_pairs(key: &str) -> bool {
+    key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("headers")
+}
+
+fn hide_pair_values(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for v in map.values_mut().filter(|v| !v.is_null()) {
+                *v = Value::String(REDACTED.to_owned());
+            }
+        }
+        Value::Array(items) => {
+            for v in items
+                .iter_mut()
+                .filter_map(|item| item.get_mut("value"))
+                .filter(|v| !v.is_null())
+            {
+                *v = Value::String(REDACTED.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clip(text: &str) -> String {
+    if text.len() <= MAX_JSON {
+        return text.to_owned();
+    }
+    let mut end = MAX_JSON;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut clipped = String::with_capacity(end + 48);
+    clipped.push_str(&text[..end]);
+    let _ = write!(clipped, " … [truncated: {} bytes]", text.len());
+    clipped
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn redacts_secret_keys_and_env_headers() {
+        let mut msg = json!({
+            "method": "authenticate",
+            "params": {
+                "apiKey": "sk-123",
+                "_meta": { "api-key": { "apiKey": "sk-456" } },
+                "headers": { "X-Custom": "secret-val", "Empty": null },
+                "env": [
+                    { "name": "FOO", "value": "bar" },
+                    { "name": "BAZ", "value": null }
+                ],
+                "nested": { "access_token": "tok", "ok": "visible" }
+            }
+        });
+        redact(&mut msg);
+        assert_eq!(msg["params"]["apiKey"], REDACTED);
+        assert_eq!(msg["params"]["_meta"]["api-key"], REDACTED);
+        assert_eq!(msg["params"]["headers"]["X-Custom"], REDACTED);
+        assert!(msg["params"]["headers"]["Empty"].is_null());
+        assert_eq!(msg["params"]["env"][0]["value"], REDACTED);
+        assert!(msg["params"]["env"][1]["value"].is_null());
+        assert_eq!(msg["params"]["nested"]["access_token"], REDACTED);
+        assert_eq!(msg["params"]["nested"]["ok"], "visible");
+    }
+
+    #[test]
+    fn ring_buffer_bounds_and_queries_since() {
+        let rec = TrafficRecorder::new();
+        for i in 0..(CAPACITY + 5) {
+            rec.record_value(Direction::Out, 10, json!({ "method": "ping", "i": i }));
+        }
+        assert_eq!(rec.newest_seq(), (CAPACITY + 5) as u64);
+        let all = rec.since(0);
+        assert_eq!(all.len(), CAPACITY);
+        assert_eq!(all.first().unwrap().seq, 6);
+        let tail = rec.since((CAPACITY + 3) as u64);
+        assert_eq!(tail.len(), 2);
+    }
+
+    #[test]
+    fn clips_long_utf8_safely() {
+        let text = "é".repeat(MAX_JSON);
+        let out = clip(&text);
+        assert!(out.contains("[truncated:"));
+        assert!(out.len() < text.len());
+    }
+}
