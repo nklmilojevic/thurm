@@ -1188,7 +1188,7 @@ mod tests {
             assert!(res.is_none(), "expected None for `{cmd}`");
         }
         let rg_in_with_h = apply_builtin_lens(
-            "rg --heading -H -n --in paths.txt needle",
+            "rg --heading -H -n -B 1 --in paths.txt needle",
             b"2026-notes.txt\n9-before\n10:needle\n",
             Some(0),
             &[],
@@ -1372,5 +1372,647 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn kritika_round12_rg_regressions() {
+        // 1. Disabled line numbers (`-N` / `--no-line-number`) must fall back to raw instead of
+        // misparsing leading digits from match text (e.g. `123:needle`) as the Line column.
+        for cmd in [
+            "rg --no-heading -N needle src/",
+            "rg --no-heading --no-line-number needle src/",
+            "rg --no-heading -n -N needle src/",
+            "rg --no-heading -iN needle src/",
+            "rg --no-heading -nN needle src/",
+            "rg --no-heading -H -N needle src/",
+            "rg -p --no-heading -N needle src/",
+        ] {
+            let res = apply_builtin_lens(cmd, b"src/a.rs:123:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+        for cmd in [
+            "rg --heading -N needle src/",
+            "rg --heading --no-line-number needle src/",
+            "rg -p -N needle src/",
+            "rg --no-heading -p -N needle src/",
+        ] {
+            let res = apply_builtin_lens(cmd, b"src/a.rs\n123:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+
+        // Re-enabling line numbers later, or consuming `N` as a flag value (`-eN`, `-rN`, `-e -N`),
+        // keeps the Native view.
+        for cmd in [
+            "rg --no-heading -N -n needle src/",
+            "rg --no-heading --no-line-number --line-number needle src/",
+            "rg --no-heading -Nn needle src/",
+            "rg --no-heading -n -eN src/",
+            "rg --no-heading -n -rN needle src/",
+            "rg --no-heading -n -e -N src/",
+            "rg --no-heading -n -r -N needle src/",
+            "rg -p --no-heading needle src/",
+        ] {
+            let res = apply_builtin_lens(cmd, b"src/a.rs:2:123:needle\n", Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert_eq!(rows.len(), 1, "expected 1 row for `{cmd}`");
+            assert_eq!(
+                (
+                    rows[0].cells[0].as_str(),
+                    rows[0].cells[1].as_str(),
+                    rows[0].cells[2].as_str(),
+                ),
+                ("src/a.rs", "2", "123:needle"),
+                "unexpected row for `{cmd}`"
+            );
+        }
+        for cmd in ["rg -N -p needle src/", "rg --no-heading -p needle src/"] {
+            let res = apply_builtin_lens(cmd, b"src/a.rs\n2:123:needle\n", Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (
+                    rows[0].cells[0].as_str(),
+                    rows[0].cells[1].as_str(),
+                    rows[0].cells[2].as_str(),
+                ),
+                ("src/a.rs", "2", "123:needle"),
+            );
+        }
+
+        // 2. Effective byte offsets (`-b` / `--byte-offset`) must fall back to raw instead of
+        // rendering the byte offset as match text.
+        for cmd in [
+            "rg --no-heading -nb needle src/",
+            "rg --no-heading -bn needle src/",
+            "rg --no-heading -n -b needle src/",
+            "rg --no-heading -n --byte-offset needle src/",
+            "rg --no-heading -H -nb needle src/",
+            "rg --heading -nb needle src/",
+        ] {
+            let out = if cmd.contains("--heading") {
+                b"src/a.rs\n2:17:needle\n".as_slice()
+            } else {
+                b"src/a.rs:2:17:needle\n".as_slice()
+            };
+            let res = apply_builtin_lens(cmd, out, Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+        for cmd in [
+            "rg --no-heading -nb --no-byte-offset needle src/",
+            "rg --no-heading -n --byte-offset --no-byte-offset needle src/",
+            "rg --no-heading -n -eb src/",
+            "rg --no-heading -n -rb needle src/",
+        ] {
+            let res = apply_builtin_lens(cmd, b"src/a.rs:2:needle\n", Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (
+                    rows[0].cells[0].as_str(),
+                    rows[0].cells[1].as_str(),
+                    rows[0].cells[2].as_str(),
+                ),
+                ("src/a.rs", "2", "needle"),
+            );
+        }
+
+        // 3. Flat output must never silently omit matches from paths containing a colon, in either
+        // single-path or multi-path / `-H` modes (including with context flags enabled).
+        for cmd in [
+            "rg --no-heading -n needle src/",
+            "rg --no-heading -n needle src/ lib/",
+            "rg --no-heading -H -n needle src/",
+            "rg --no-heading -n -B 1 needle src/",
+            "rg --no-heading -n -C 1 needle src/ lib/",
+        ] {
+            let res = apply_builtin_lens(
+                cmd,
+                b"src/a.rs:1:needle\nsrc/a:b.rs:7:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+        // A colon-containing filename that also contains `-<digits>-` must not be swallowed as a
+        // context line when context flags are active.
+        assert!(
+            apply_builtin_lens(
+                "rg --no-heading -n -B 1 needle src/",
+                b"src/a.rs:1:needle\nsrc/a:b-1-c.rs:7:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Valid flat context lines (including hyphenated filenames) remain accepted when context
+        // flags are active.
+        for (cmd, output) in [
+            (
+                "rg --no-heading -n -B 1 needle src/",
+                b"src/my-file.rs-42-before\nsrc/my-file.rs:43:needle\n".as_slice(),
+            ),
+            (
+                "rg --no-heading -n -A 1 needle src/",
+                b"src/my-file.rs:43:needle\nsrc/my-file.rs-44-after\n".as_slice(),
+            ),
+            (
+                "rg --no-heading -n -C1 needle src/ lib/",
+                b"src/my-file.rs-42-before\nsrc/my-file.rs:43:needle\n--\nlib/x.rs:1:needle\n"
+                    .as_slice(),
+            ),
+        ] {
+            let res = apply_builtin_lens(cmd, output, Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert!(
+                rows.iter()
+                    .any(|r| r.cells[0] == "src/my-file.rs" && r.cells[1] == "43"),
+                "missing expected match for `{cmd}`: {rows:?}"
+            );
+        }
+
+        // Unrecognized line without context flags falls back to raw even if it looks like a
+        // context line.
+        assert!(
+            apply_builtin_lens(
+                "rg --no-heading -n needle src/",
+                b"src/my-file.rs-42-before\nsrc/my-file.rs:43:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 4. Stdin `-` appearing before `-e` / `-f` / `--regexp=` makes filename emission
+        // ambiguous in `--no-heading` mode without `-H`.
+        for cmd in [
+            "rg --no-heading -n - -e needle src/",
+            "rg --no-heading -n - -f patterns.txt src/",
+            "rg --no-heading -n - --regexp=needle src/",
+            "rg --no-heading -n -e needle - src/",
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, b"src/a.rs:1:needle\n", Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+        // After `--`, `-e` is a positional rather than a flag, so `-` is the pattern.
+        let dash_pattern = apply_builtin_lens(
+            "rg --no-heading -n -- - -e needle src/",
+            b"src/a.rs:1:-\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("expected Native view when `-` is pattern before literal `-e`");
+        let WidgetNode::Table { rows, .. } = &dash_pattern.nodes[1] else {
+            panic!("expected Table")
+        };
+        assert_eq!(rows[0].cells, vec!["src/a.rs", "1", "-"]);
+
+        // 5. Other format-changing flags and custom separators fall back to raw (while negations,
+        // default separators, and inline values like `-ec` stay supported).
+        for cmd in [
+            "rg --no-heading -n --stats needle src/",
+            "rg --no-heading -n --json needle src/",
+            "rg --no-heading -n -0 needle src/",
+            "rg --no-heading -n --null needle src/",
+            "rg --no-heading -n --print0 needle src/",
+            "rg --no-heading -n --null-data needle src/",
+            "rg --no-heading -n -c needle src/",
+            "rg --no-heading -n --count needle src/",
+            "rg --no-heading -n --count-matches needle src/",
+            "rg --no-heading -n -l needle src/",
+            "rg --no-heading -n --files src/",
+            "rg --no-heading -n --files-with-matches needle src/",
+            "rg --no-heading -n --files-without-match needle src/",
+            "rg --no-heading -n -q needle src/",
+            "rg --no-heading -n --quiet needle src/",
+            "rg --no-heading -n --field-match-separator='|' needle src/",
+            "rg --no-heading -n --field-match-separator '|' needle src/",
+            "rg --no-heading -n --field-context-separator='|' -B1 needle src/",
+            "rg --no-heading -n --context-separator=SEP -C1 needle src/",
+            "rg --no-heading -n --path-separator='\\' needle src/",
+        ] {
+            assert!(
+                normalize_command(cmd).is_some(),
+                "test command should normalize: `{cmd}`"
+            );
+            assert!(
+                apply_builtin_lens(cmd, b"src/a.rs:1:needle\n", Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+        for cmd in [
+            "rg --no-heading -n --stats --no-stats needle src/",
+            "rg --no-heading -n --json --no-json needle src/",
+            "rg --no-heading -n --field-match-separator='|' --field-match-separator=: needle src/",
+            "rg --no-heading -n --field-context-separator=- needle src/",
+            "rg --no-heading -n --context-separator=SEP --no-context-separator needle src/",
+            "rg --no-heading -n --context-separator=-- needle src/",
+            "rg --no-heading -n --path-separator=/ needle src/",
+            "rg --no-heading -n --path-separator= needle src/",
+            "rg --no-heading -n -ec src/",
+            "rg --no-heading -n -el src/",
+            "rg --no-heading -n -eq src/",
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, b"src/a.rs:1:needle\n", Some(0), &[])
+                    .unwrap()
+                    .is_some(),
+                "expected Native view for `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn search_rg_round13_adversarial_regressions() {
+        // Stdin redirect tracking in NormalizedCommand.
+        assert!(normalize_command("rg --heading -n needle < f.txt").unwrap().has_stdin_redirect);
+        assert!(normalize_command("rg --heading -n needle 0< f.txt").unwrap().has_stdin_redirect);
+        assert!(!normalize_command("rg --heading -n needle src/ 2>&1").unwrap().has_stdin_redirect);
+        assert!(
+            !normalize_command("rg --heading -n needle src/ 2>/dev/null")
+                .unwrap()
+                .has_stdin_redirect
+        );
+
+        // 1. Flat context lines with `:<digits>:` (timestamps) must not fabricate phantom matches,
+        // and ambiguous filenames matching both flat match and flat context fail closed when
+        // context is active (while staying parsed when context is inactive).
+        for cmd in [
+            "rg --no-heading -n -B 1 needle src/",
+            "rg -n -B 1 needle src/",
+            "grep -rn -B 1 needle src/",
+            "git grep -n -B 1 needle",
+        ] {
+            assert!(
+                apply_builtin_lens(
+                    cmd,
+                    b"src/a.rs-1-let ts = \"12:34:56\";\nsrc/a.rs:2:needle\n",
+                    Some(0),
+                    &[],
+                )
+                .unwrap()
+                .is_none(),
+                "expected None for `{cmd}` on timestamp context line"
+            );
+        }
+        assert!(
+            apply_builtin_lens(
+                "rg --no-heading -n -B 1 needle src/",
+                b"src/a-1-b.rs:5:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+        let no_ctx_hyphen_digits = apply_builtin_lens(
+            "rg --no-heading -n needle src/",
+            b"src/a-1-b.rs:5:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("without context flags, src/a-1-b.rs:5:needle is unambiguously a match");
+        let WidgetNode::Table { rows, .. } = &no_ctx_hyphen_digits.nodes[1] else {
+            panic!("expected Table");
+        };
+        assert_eq!(rows[0].cells, vec!["src/a-1-b.rs", "5", "needle"]);
+
+        // Heading mode handles context lines containing `:<digits>:` and in-group `--` separators
+        // without falling through to flat parsing.
+        for cmd in ["rg --heading -n -B 1 needle src/", "rg -n -B 1 needle src/"] {
+            let res = apply_builtin_lens(
+                cmd,
+                b"src/a.rs\n1-let ts = \"12:34:56\";\n2:needle one\n--\n7-before2\n8:needle two\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table");
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].cells, vec!["src/a.rs", "2", "needle one"]);
+            assert_eq!(rows[1].cells, vec!["src/a.rs", "8", "needle two"]);
+        }
+        // Unexpected line inside an active heading group (or context line without context flag)
+        // fails closed.
+        for (cmd, output) in [
+            (
+                "rg --heading -n -B 1 needle src/",
+                b"src/a.rs\n1-before\nunexpected prose\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle src/",
+                b"src/a.rs\n1-before\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n -B 1 needle src/",
+                b"--\nsrc/a.rs\n1:needle\n".as_slice(),
+            ),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}` on invalid heading output"
+            );
+        }
+
+        // 2. Single-file and stdin-redirected `rg` must not misparse `<line>:<digits>:<text>` or
+        // promote stdin context to a filename heading.
+        for (cmd, output) in [
+            ("rg needle file.txt", b"1:needle\n2:12:34:56 needle\n".as_slice()),
+            (
+                "rg --heading -n needle file.txt",
+                b"1:needle\n2:12:34:56 needle\n".as_slice(),
+            ),
+            ("rg needle file.txt", b"2:12:34:56 needle\n".as_slice()),
+            (
+                "rg --heading -n needle file.txt",
+                b"2:12:34:56 needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n -B 1 needle < f.txt",
+                b"1-before\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n -B 1 needle 0< f.txt",
+                b"1-before\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle < f.txt",
+                b"src/a.rs\n1:needle\n".as_slice(),
+            ),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+        // With explicit `-H`, stdin redirection emits `<stdin>` and remains supported in both
+        // heading and flat modes.
+        let stdin_heading = apply_builtin_lens(
+            "rg --heading -n -H -B 1 needle < f.txt",
+            b"<stdin>\n1-before\n2:needle one\n--\n7-before2\n8:needle two\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("rg -H --heading with stdin redirect should parse");
+        let WidgetNode::Table { rows, .. } = &stdin_heading.nodes[1] else {
+            panic!("expected Table");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells, vec!["<stdin>", "2", "needle one"]);
+        assert_eq!(rows[1].cells, vec!["<stdin>", "8", "needle two"]);
+
+        let stdin_flat = apply_builtin_lens(
+            "rg -n -H needle < f.txt",
+            b"<stdin>:2:needle one\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("rg -H flat with stdin redirect should parse");
+        let WidgetNode::Table { rows, .. } = &stdin_flat.nodes[1] else {
+            panic!("expected Table");
+        };
+        assert_eq!(rows[0].cells, vec!["<stdin>", "2", "needle one"]);
+
+        // 3. Unrecognized lines fail closed in ALL modes; heading mode keeps `src/a:1:b.rs` as a
+        // heading rather than falling through to flat parsing.
+        for cmd in [
+            "rg -n needle src/",
+            "rg --no-heading -n needle src/",
+            "grep -rn needle src/",
+            "git grep -n needle",
+        ] {
+            assert!(
+                apply_builtin_lens(
+                    cmd,
+                    b"src/a.rs:1:needle\nsrc/a:b.rs:7:needle\n",
+                    Some(0),
+                    &[],
+                )
+                .unwrap()
+                .is_none(),
+                "expected None for `{cmd}` on unparseable colon filename"
+            );
+        }
+        for cmd in [
+            "rg --heading -n needle src/",
+            "rg -n needle src/",
+            "git grep -n --heading needle",
+        ] {
+            let res = apply_builtin_lens(
+                cmd,
+                b"src/a.rs\n1:needle\n\nsrc/a:1:b.rs\n7:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table");
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].cells, vec!["src/a.rs", "1", "needle"]);
+            assert_eq!(rows[1].cells, vec!["src/a:1:b.rs", "7", "needle"]);
+        }
+        for (cmd, output) in [
+            (
+                "rg --heading -n needle src/",
+                b"src/a.rs\n1:needle\n\n10:notes.txt\n7:needle\n".as_slice(),
+            ),
+            (
+                "rg --binary -n needle src/",
+                b"src/a.rs\n1:needle\n\nsrc/bin.dat: binary file matches (found \"\\0\" byte around offset 0)\n\nsrc/b.rs\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading --binary -n needle src/",
+                b"src/a.rs\n1:needle\n\nsrc/bin.dat: binary file matches (found \"\\0\" byte around offset 0)\n\nsrc/b.rs\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle src/",
+                b"src/a.rs\n1:needle\n\nsrc/b.rs\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle src/",
+                b"src/a.rs\n\nsrc/b.rs\n1:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle src/",
+                b"src/a.rs\nsrc/b.rs\n1:needle\n".as_slice(),
+            ),
+            (
+                "rg -n needle src/",
+                b"src/a.rs:1:needle\n\nsrc/b.rs\n2:needle\n".as_slice(),
+            ),
+            (
+                "rg -n --unknown-flag val needle",
+                b"2:12:34:56 needle\n".as_slice(),
+            ),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+
+        // 4. `flat_context_text` rejects candidates whose text contains `:<digits>:` while
+        // keeping ordinary context lines containing a single colon.
+        assert!(
+            apply_builtin_lens(
+                "rg --no-heading -n -B 1 needle src/",
+                b"src/a.rs:1:needle\nsrc/a-1-b:c.rs:7:needle\n",
+                Some(0),
+                &[],
+            )
+            .unwrap()
+            .is_none()
+        );
+        let ctx_type_annotation = apply_builtin_lens(
+            "rg --no-heading -n -B 1 needle src/",
+            b"src/a.rs-1-let x: i32 = 1;\nsrc/a.rs:2:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("context line with single colon should remain accepted");
+        let WidgetNode::Table { rows, .. } = &ctx_type_annotation.nodes[1] else {
+            panic!("expected Table");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells, vec!["src/a.rs", "2", "needle"]);
+
+        // 5. `grep` and `git grep` require effective `-n` and reject incompatible output flags.
+        for (cmd, output) in [
+            ("grep needle src/a.rs src/b.rs", b"src/a.rs:123:needle\n".as_slice()),
+            ("grep -r needle src/", b"src/a.rs:123:needle\n".as_slice()),
+            ("grep -n needle f.txt", b"2:12:34:56 needle\n".as_slice()),
+            ("grep -rnb needle src/", b"src/a.rs:1:12:needle\n".as_slice()),
+            ("grep -rn -h needle src/", b"1:12:needle\n".as_slice()),
+            ("grep -rn -c needle src/", b"src/a.rs:1:2\n".as_slice()),
+            ("grep -n needle < f.txt", b"2:12:34:56 needle\n".as_slice()),
+            ("git grep needle", b"src/a.rs:123:needle\n".as_slice()),
+            ("git grep -n --no-line-number needle", b"src/a.rs:123:needle\n".as_slice()),
+            ("git grep -n --column needle", b"src/a.rs:1:4:needle\n".as_slice()),
+            ("git grep -n -h needle", b"1:12:needle\n".as_slice()),
+            ("git grep -n -p needle", b"src/a.rs=1=fn main()\nsrc/a.rs:2:needle\n".as_slice()),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+        for (cmd, output, expected_file, expected_line) in [
+            ("grep -rn needle src/", b"src/a.rs:1:needle\n".as_slice(), "src/a.rs", "1"),
+            (
+                "grep -rn -B 1 needle src/",
+                b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(),
+                "src/a.rs",
+                "2",
+            ),
+            (
+                "grep -n -H needle < f.txt",
+                b"(standard input):2:needle\n".as_slice(),
+                "(standard input)",
+                "2",
+            ),
+            ("git grep -n needle", b"src/a.rs:3:needle\n".as_slice(), "src/a.rs", "3"),
+        ] {
+            let res = apply_builtin_lens(cmd, output, Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].cells, vec![expected_file, expected_line, "needle"]);
+        }
+
+        // Round 14: `--color` / `--colour` do not consume the next arg; `grep -rn <single-file>`
+        // enforces FlatSinglePath; `-<NUM>` context shorthand & `ambiguous_args` under `-r`/`-H`;
+        // single-path `rg` heading detection enforces `is_under_single_path` on all headings.
+        for (cmd, output) in [
+            ("grep -rn --color -b needle src/", b"src/a.rs:1:12:needle\n".as_slice()),
+            ("grep -rn --color -h needle src/", b"1:needle\n".as_slice()),
+            ("grep -rn --colour -b needle src/", b"src/a.rs:1:12:needle\n".as_slice()),
+            ("grep -rn --colour -h needle src/", b"1:needle\n".as_slice()),
+            ("git grep -n --color --column needle", b"src/a.rs:1:4:needle\n".as_slice()),
+            ("git grep -n --color --no-line-number needle", b"src/a.rs:123:needle\n".as_slice()),
+            ("git grep -n --color -h needle", b"1:needle\n".as_slice()),
+            ("grep -rn needle f.txt", b"1:12:34:56 needle\n".as_slice()),
+            ("grep -rn --unknown needle src/", b"src/a.rs:1:needle\n".as_slice()),
+            ("grep -rn -H --unknown needle src/", b"src/a.rs:1:needle\n".as_slice()),
+            ("git grep -n --unknown needle", b"src/a.rs:1:needle\n".as_slice()),
+            ("grep -rn1 needle src/", b"src/a.rs-1-let ts = \"12:34:56\";\nsrc/a.rs:2:needle\n".as_slice()),
+            ("git grep -n1 needle", b"src/a.rs-1-let ts = \"12:34:56\";\nsrc/a.rs:2:needle\n".as_slice()),
+            ("rg 'foo|needle' file.txt", b"foo\n10:needle\n".as_slice()),
+            ("rg --heading 'foo|needle' file.txt", b"foo\n10:needle\n".as_slice()),
+            ("rg --heading -n needle src/", b"src/a.rs\n10:needle\n\nMakefile\n3:needle\n".as_slice()),
+            // `-0` means 0 context lines, so context-like lines remain rejected.
+            ("grep -rn0 needle src/", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice()),
+            ("git grep -n -0 needle", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice()),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
+        for (cmd, output, expected_file, expected_line) in [
+            ("grep -rn -1 needle src/", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("grep -rn1 needle src/", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("grep -rn10 needle src/", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("grep -H -1n needle src/", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("git grep -n -1 needle", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("git grep -n1 needle", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("git grep -1n needle", b"src/a.rs-1-before\nsrc/a.rs:2:needle\n".as_slice(), "src/a.rs", "2"),
+            ("rg --heading needle src/", b"src/a.rs\n10:needle\n".as_slice(), "src/a.rs", "10"),
+        ] {
+            let res = apply_builtin_lens(cmd, output, Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].cells, vec![expected_file, expected_line, "needle"]);
+        }
     }
 }

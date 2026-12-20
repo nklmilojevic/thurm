@@ -9,6 +9,8 @@ pub struct NormalizedCommand {
     pub args: Vec<String>,
     /// Normalized space-joined command line (e.g. `"git status --short"`).
     pub line: String,
+    /// Whether the original command had a stripped stdin redirection (`< file`, `0< file`).
+    pub has_stdin_redirect: bool,
 }
 
 const WRAPPERS: &[&str] = &[
@@ -61,10 +63,15 @@ fn is_line_break(ch: char) -> bool {
 /// Stdin/stderr redirections (`< file`, `0< file`, `2>&1`, `2>/dev/null`, `2>file`, `2>>file`)
 /// are stripped so commands like `git status 2>&1` remain eligible for lenses.
 pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
+    split_simple_command_inner(input).map(|(words, _)| words)
+}
+
+fn split_simple_command_inner(input: &str) -> Option<(Vec<String>, bool)> {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
     let mut words: Vec<String> = Vec::new();
+    let mut has_stdin_redirect = false;
 
     while i < len {
         // Skip word whitespace outside quotes; reject line breaks outside quotes.
@@ -99,6 +106,7 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
                 }
                 // Consume the redirected target word.
                 let (_, next_i) = parse_word(&chars, i)?;
+                has_stdin_redirect = true;
                 i = next_i;
                 continue;
             }
@@ -153,6 +161,7 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
                     return None;
                 }
                 let (_, next_i) = parse_word(&chars, i)?;
+                has_stdin_redirect = true;
                 i = next_i;
                 continue;
             }
@@ -179,7 +188,7 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
     if words.is_empty() {
         None
     } else {
-        Some(words)
+        Some((words, has_stdin_redirect))
     }
 }
 
@@ -369,7 +378,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
 /// Returns `None` for empty lines, non-simple commands (pipelines, lists, stdout redirects,
 /// subshells, heredocs, command substitutions), or wrapper invocations with no target command.
 pub fn normalize_command(raw: &str) -> Option<NormalizedCommand> {
-    let words = split_simple_command(raw)?;
+    let (words, has_stdin_redirect) = split_simple_command_inner(raw)?;
     let mut idx = 0usize;
 
     // Repeatedly strip leading env assignments and known wrappers.
@@ -412,6 +421,7 @@ pub fn normalize_command(raw: &str) -> Option<NormalizedCommand> {
         program,
         args,
         line,
+        has_stdin_redirect,
     })
 }
 
