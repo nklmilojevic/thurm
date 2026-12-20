@@ -228,6 +228,10 @@ command_blocks_gutter = "quiet"
 command_blocks_sticky_header = "scrollback"
 # Show right-aligned duration and exit-code badges on finished command prompt rows.
 command_blocks_badges = true
+# Enable declarative command lenses over finished OSC 133 command blocks.
+command_lenses = true
+# Lens IDs to disable (e.g. ["files.ls", "search.rg"]).
+disabled_lenses = []
 
 # Variables for every shell and the programs it starts.
 [terminal.env]

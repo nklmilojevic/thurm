@@ -25,6 +25,7 @@ extension SessionManager {
                 PendingPermissionStore.shared.evictPane(id)
                 BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 PostRebootResumeBannerStore.shared.clearPane(id)
+                Extensions.shared.clearLenses(for: id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":

@@ -6032,6 +6032,384 @@ fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_bou
     assert_eq!(all[2].0.line, top + 2_546);
 }
 
+#[test]
+fn grid_fallback_preserves_escaped_trailing_space_and_allows_late_633e() {
+    // 1. No 633;E: grid fallback keeps escaped trailing space in lens_command_line.
+    let mut t = term(80, 10);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07rg foo\\ \x1b]133;C\x07\r\nout\r\n\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    assert_eq!(snap.command_line.as_deref(), Some("rg foo\\ "));
+    let blocks = t.command_blocks();
+    assert_eq!(blocks[0].command, "rg foo\\");
+
+    // 2. Late 633;E after 133;C overrides grid-derived lens_command_line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07rg bar\\\x1b]133;C\x07\x1b]633;E;rg bar\\ \x07\r\nout\r\n\x1b]133;D;0\x07",
+    );
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot with late 633;E");
+    assert_eq!(snap2.command_line.as_deref(), Some("rg bar\\ "));
+}
+
+#[test]
+fn tab_boundaries_stay_aligned_across_wrap_and_rejoin_resize() {
+    let mut t = term(26, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // Wraps across two rows at width 26 with tabs on both physical rows.
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Widen so the wrapped logical line rejoins onto a single row before OSC 133;D.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    let line = snap.lines.first().expect("gh pr list line");
+    assert_eq!(
+        line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "text={:?}",
+        line.text
+    );
+
+    // Overwriting one tab cell suppresses partial tab_fields for that logical line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"1\t2\t3\rXXXX\r\n\x1b]133;D;0\x07");
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot 2");
+    assert!(
+        snap2.lines[0].tab_fields.is_empty(),
+        "overwritten tab must drop partial tab_fields: {:?}",
+        snap2.lines[0]
+    );
+}
+
+#[test]
+fn tab_span_crossing_soft_wrap_after_narrowing_stays_valid() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // "#42" occupies cols 0..3; tab expands to cols 3..8 (width 5).
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow to width 6 so the first tab splits across rows: cols 3..6 on row 0, cols 0..2 on row 1.
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let blocks = t.command_blocks();
+    let running_id = blocks[0].id;
+    let narrowed_lines = t
+        .block_lens_lines(running_id, 4096)
+        .expect("narrowed lens lines");
+    let narrowed_line = narrowed_lines.first().expect("narrowed gh pr list line");
+    assert_eq!(
+        narrowed_line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "narrowed text={:?}",
+        narrowed_line.text
+    );
+
+    // Widen back to 80 and finish: tab_fields must remain intact and pins must be released after.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot after widen");
+    assert_eq!(
+        snap.lines[0].tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "widened text={:?}",
+        snap.lines[0].text
+    );
+    assert_eq!(t.block_tab_span_count(running_id), 0);
+}
+
+#[test]
+fn tab_boundaries_suppress_overwritten_wrapped_tab_cells() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow so the first tab crosses rows (cols 3..6 on row 0, cols 0..2 on row 1).
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let running_id = t.command_blocks()[0].id;
+    let cont_row = t
+        .screen_text()
+        .lines()
+        .position(|l| l.starts_with("#42"))
+        .expect("wrapped row")
+        + 1;
+    t.advance(format!("\x1b[{};1HX", cont_row + 1).as_bytes());
+    let lines = t.block_lens_lines(running_id, 4096).expect("lens lines");
+    assert!(
+        lines[0].tab_fields.is_empty(),
+        "overwritten wrapped tab must suppress tab_fields: {:?}",
+        lines[0].tab_fields
+    );
+}
+
+#[test]
+fn finished_blocks_release_tab_span_pins_across_all_paths() {
+    // 1. With lens capture enabled, OSC 133;D extracts snapshot then drops pins.
+    let mut t1 = term(80, 12);
+    t1.set_lens_capture_enabled(true);
+    t1.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t1.advance(b"a\tb\tc\r\n");
+    let id1 = t1.command_blocks()[0].id;
+    assert!(t1.block_tab_span_count(id1) > 0, "running block tracks tabs");
+    t1.advance(b"\x1b]133;D;0\x07");
+    assert_eq!(t1.block_tab_span_count(id1), 0, "finished block releases pins");
+
+    // 2. Implicit finalization at OSC 133;A (prompt start) drops pins.
+    let mut t2 = term(80, 12);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"a\tb\tc\r\n");
+    let id2 = t2.command_blocks()[0].id;
+    assert!(t2.block_tab_span_count(id2) > 0);
+    t2.advance(b"\x1b]133;A\x07$ ");
+    assert_eq!(t2.block_tab_span_count(id2), 0, "prompt-start finalize releases pins");
+
+    // 3. Implicit finalization at OSC 133;C (command start) drops pins.
+    let mut t3 = term(80, 12);
+    t3.set_lens_capture_enabled(true);
+    t3.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t3.advance(b"a\tb\tc\r\n");
+    let id3 = t3.command_blocks()[0].id;
+    assert!(t3.block_tab_span_count(id3) > 0);
+    t3.advance(b"\x1b]133;C\x07");
+    assert_eq!(t3.block_tab_span_count(id3), 0, "command-start finalize releases pins");
+
+    // 4. Entering alt-screen clears pins on the running block immediately.
+    let mut t4 = term(80, 12);
+    t4.set_lens_capture_enabled(true);
+    t4.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t4.advance(b"a\tb\tc\r\n");
+    let id4 = t4.command_blocks()[0].id;
+    assert!(t4.block_tab_span_count(id4) > 0);
+    t4.advance(b"\x1b[?1049h");
+    assert_eq!(t4.block_tab_span_count(id4), 0, "alt-screen entry releases pins");
+}
+
+#[test]
+fn share_attach_snapshot_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "SECRET_TOKEN_XYZ_987";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+
+    let mut src = term(80, 12);
+    src.advance(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+
+    let mut owner_dst = term(80, 12);
+    owner_dst.replay(&owner_bytes);
+    let owner_blk = &owner_dst.command_blocks()[0];
+    assert_eq!(owner_blk.id, src_id);
+    assert_eq!(owner_blk.command, cmd);
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn share_attach_snapshot_with_flow_card_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "FLOW_CARD_SECRET_771";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+    let card_json =
+        br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
+
+    let mut src = term(80, 12);
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    src.advance(&stream);
+    assert_eq!(src.flow_cards().len(), 1, "source pane retains flow card");
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(owner_str.contains("thurm;flow"), "owner retains flow card frame");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+    assert!(share_str.contains("thurm;flow"), "share retains flow card frame");
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    assert_eq!(share_dst.flow_cards().len(), 1, "replayed share preserves flow card");
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
+#[test]
+fn attach_mid_command_after_output_start_evicted_retains_surviving_output() {
+    let mut src = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;seq 1 20\x07\r\n\x1b]133;C\x07");
+    for i in 1..=20 {
+        src.advance(format!("line-{i:02}\r\n").as_bytes());
+    }
+    let replay = src.capture_attach_snapshot().serialize();
+
+    // Smaller-scrollback client only retains the tail of the running command's output.
+    let mut dst = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 4,
+            ..Default::default()
+        },
+    );
+    dst.replay(&replay);
+    // Finish at column 0 after a newline.
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(out.contains("line-20"), "surviving output lost: {out:?}");
+}
+
+#[test]
+fn attach_mid_command_preserves_display_command_label_and_safe_encoding() {
+    let mut src = term(80, 12);
+    // Include `;` (escaped as `\x3b` per OSC 633;E) and trailing escaped space: display command
+    // strips trailing space, and lens_command_line must NOT leak through block_active.
+    src.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;echo a\\x3b printf x\\\\ \x07\r\n\x1b]133;C\x07running\r\n",
+    );
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(80, 12);
+    dst.replay(&replay);
+    assert!(
+        dst.blocks.back().unwrap().lens_command_line.is_none(),
+        "block_active must not transmit lens_command_line"
+    );
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].command, "echo a; printf x\\");
+}
+
+#[test]
+fn attach_inline_command_preserves_pre_c_tail_hash_for_right_prompt() {
+    let mut src = term(40, 8);
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true");
+    // Draw a right prompt on the same row past the cursor, then return cursor to after `true`.
+    src.advance(b"\x1b[1;35HRIGHT\x1b[1;7H\x1b]133;C\x07");
+    // Snapshot mid-command while inline command is still running on the prompt row.
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(40, 8);
+    dst.replay(&replay);
+    // Move to next row col 0 without modifying the right prompt tail, then finish.
+    dst.advance(b"\r\n\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(
+        out.is_empty(),
+        "untouched right prompt must not be treated as output after attach: {out:?}"
+    );
+}
+
 #[cfg(feature = "flow-cards")]
 #[test]
 fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {

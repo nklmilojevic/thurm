@@ -328,7 +328,7 @@ enum CommandBlockUIState {
 // MARK: - Sticky Command Header Overlay
 
 @MainActor
-final class StickyCommandHeaderView: NSView {
+final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
     private let accentBar = NSView()
     private let bottomHairline = NSView()
     private let commandButton = NSButton(title: "", target: nil, action: nil)
@@ -338,12 +338,17 @@ final class StickyCommandHeaderView: NSView {
     private let copyButton = NSButton(title: "", target: nil, action: nil)
     private let pinButton = NSButton(title: "", target: nil, action: nil)
     private let agentButton = NSButton(title: "", target: nil, action: nil)
+    private let lensToggleButton = NSButton(title: "Native", target: nil, action: nil)
     private let buttonsStack = NSStackView()
     private var buttonsStackTrailingConstraint: NSLayoutConstraint?
 
     private(set) var currentBlock: CommandBlockInfo?
+    private(set) var currentLens: CommandLensView?
+    private(set) var showingLens: Bool = false
     private(set) var sanitizedCommandText: String = ""
     private var lastRenderedWidth: CGFloat = 0
+    private var activeLensPopover: NSPopover?
+    private var activeLensBlockId: UInt64?
 
     var trailingInset: CGFloat = 8 {
         didSet {
@@ -357,6 +362,7 @@ final class StickyCommandHeaderView: NSView {
     var onCopyOutput: ((CommandBlockInfo) -> Void)?
     var onPinOutput: ((CommandBlockInfo) -> Void)?
     var onSendToAgent: ((CommandBlockInfo) -> Void)?
+    var onToggleLens: ((CommandBlockInfo, CommandLensView, NSView) -> Void)?
 
     static let height: CGFloat = 28
 
@@ -405,7 +411,26 @@ final class StickyCommandHeaderView: NSView {
         configureActionButton(pinButton, symbol: "pin", tooltip: "Pin Output to Floating Card", action: #selector(pinClicked))
         configureActionButton(agentButton, symbol: "sparkles", tooltip: "Send Failure to Agent…", action: #selector(agentClicked))
 
-        for btn in [jumpButton, foldButton, copyButton, pinButton, agentButton] {
+        lensToggleButton.isBordered = false
+        lensToggleButton.wantsLayer = true
+        lensToggleButton.layer?.cornerRadius = 4
+        lensToggleButton.layer?.cornerCurve = .continuous
+        lensToggleButton.font = .systemFont(ofSize: 10, weight: .semibold)
+        lensToggleButton.toolTip = "Toggle Native Lens / Raw Output"
+        lensToggleButton.setAccessibilityLabel("Toggle Native Lens or Raw Output")
+        lensToggleButton.setAccessibilityIdentifier("command-lens-toggle")
+        lensToggleButton.target = self
+        lensToggleButton.action = #selector(lensToggleClicked)
+        lensToggleButton.isHidden = true
+        lensToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        lensToggleButton.setContentHuggingPriority(.required, for: .horizontal)
+        lensToggleButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            lensToggleButton.heightAnchor.constraint(equalToConstant: 20),
+            lensToggleButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+
+        for btn in [lensToggleButton, jumpButton, foldButton, copyButton, pinButton, agentButton] {
             buttonsStack.addArrangedSubview(btn)
         }
 
@@ -460,8 +485,33 @@ final class StickyCommandHeaderView: NSView {
         ])
     }
 
-    func update(block: CommandBlockInfo, chrome: ChromePalette) {
+    func update(
+        block: CommandBlockInfo,
+        chrome: ChromePalette,
+        lens: CommandLensView? = nil,
+        showingLens: Bool = false
+    ) {
+        if activeLensBlockId != nil && (lens == nil || activeLensBlockId != block.id) {
+            closeActivePopoverOnly()
+        }
         currentBlock = block
+        currentLens = lens
+        self.showingLens = lens != nil && showingLens
+        lensToggleButton.isHidden = lens == nil
+        if let lens {
+            let safeTitle = PluginWidgetSanitizer.sanitizeText(lens.title, maxBytes: PluginWidgetBounds.maxTitleBytes)
+            let modeTitle = self.showingLens ? "Raw" : "Native"
+            if lensToggleButton.title != modeTitle {
+                lensToggleButton.title = modeTitle
+            }
+            lensToggleButton.toolTip = self.showingLens
+                ? "Show Raw Output"
+                : "Show Native View (\(safeTitle))"
+            lensToggleButton.contentTintColor = self.showingLens ? chrome.canvas : chrome.accent
+            lensToggleButton.layer?.backgroundColor = (
+                self.showingLens ? chrome.accent : chrome.accent.withAlphaComponent(0.14)
+            ).cgColor
+        }
         let sanitized = CommandBlockTextSanitizer.sanitizeSingleLine(block.command)
         sanitizedCommandText = sanitized
         if commandButton.title != sanitized {
@@ -589,6 +639,136 @@ final class StickyCommandHeaderView: NSView {
     @objc private func agentClicked() {
         guard let block = currentBlock else { return }
         onSendToAgent?(block)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            dismissLensPopover()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func closeActivePopoverOnly() {
+        guard let popover = activeLensPopover else { return }
+        activeLensPopover = nil
+        activeLensBlockId = nil
+        popover.delegate = nil
+        popover.close()
+    }
+
+    func dismissLensPopover() {
+        closeActivePopoverOnly()
+        if showingLens {
+            showingLens = false
+            if let cur = currentBlock {
+                update(block: cur, chrome: SessionManager.shared.config.chrome, lens: currentLens, showingLens: false)
+            }
+        }
+    }
+
+    func toggleLensPopover(
+        for block: CommandBlockInfo,
+        lens: CommandLensView,
+        relativeTo anchor: NSView,
+        chrome: ChromePalette,
+        onCopyRaw: @escaping () -> Void
+    ) {
+        if let existing = activeLensPopover, existing.isShown, activeLensBlockId == block.id {
+            activeLensPopover = nil
+            activeLensBlockId = nil
+            existing.close()
+            update(block: block, chrome: chrome, lens: lens, showingLens: false)
+            return
+        }
+        closeActivePopoverOnly()
+        let popover = CommandLensPresentation.makePopover(
+            lens: lens,
+            chrome: chrome,
+            onCopyRaw: onCopyRaw,
+            onClose: { [weak self] in
+                guard let self else { return }
+                self.activeLensPopover = nil
+                self.activeLensBlockId = nil
+                if let cur = self.currentBlock {
+                    self.update(block: cur, chrome: chrome, lens: self.currentLens, showingLens: false)
+                }
+            }
+        )
+        popover.delegate = self
+        activeLensPopover = popover
+        activeLensBlockId = block.id
+        update(block: block, chrome: chrome, lens: lens, showingLens: true)
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === activeLensPopover else { return }
+        activeLensPopover = nil
+        activeLensBlockId = nil
+        if let cur = currentBlock {
+            update(block: cur, chrome: SessionManager.shared.config.chrome, lens: currentLens, showingLens: false)
+        }
+    }
+
+    @objc private func lensToggleClicked() {
+        guard let block = currentBlock, let lens = currentLens else { return }
+        onToggleLens?(block, lens, lensToggleButton)
+    }
+}
+
+// MARK: - Command Lenses
+
+/// Structured view decoded from `lens_updated` / `lenses.get` for an OSC 133 command block.
+struct CommandLensView: Codable, Equatable, Sendable {
+    static let maxCachedPerPane = 64
+
+    let pane: UInt64
+    let blockId: UInt64
+    let lensId: String
+    let title: String
+    let exitCode: Int32?
+    let nodes: [PluginWidgetNode]
+    let updatedSeq: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case pane
+        case blockId = "block_id"
+        case lensId = "lens_id"
+        case title
+        case exitCode = "exit_code"
+        case nodes
+        case updatedSeq = "updated_seq"
+    }
+
+    init(
+        pane: UInt64,
+        blockId: UInt64,
+        lensId: String,
+        title: String,
+        exitCode: Int32? = nil,
+        nodes: [PluginWidgetNode] = [],
+        updatedSeq: UInt64 = 0
+    ) {
+        self.pane = pane
+        self.blockId = blockId
+        self.lensId = lensId
+        self.title = title
+        self.exitCode = exitCode
+        self.nodes = nodes
+        self.updatedSeq = updatedSeq
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane) ?? 0
+        blockId = try c.decodeIfPresent(UInt64.self, forKey: .blockId) ?? 0
+        let rawLensId = try c.decodeIfPresent(String.self, forKey: .lensId) ?? ""
+        lensId = PluginWidgetSanitizer.sanitizeId(rawLensId) ?? ""
+        let rawTitle = try c.decodeIfPresent(String.self, forKey: .title) ?? lensId
+        title = PluginWidgetSanitizer.sanitizeText(rawTitle, maxBytes: PluginWidgetBounds.maxTitleBytes)
+        exitCode = try c.decodeIfPresent(Int32.self, forKey: .exitCode)
+        nodes = try c.decodeIfPresent([PluginWidgetNode].self, forKey: .nodes) ?? []
+        updatedSeq = try c.decodeIfPresent(UInt64.self, forKey: .updatedSeq) ?? 0
     }
 }
 

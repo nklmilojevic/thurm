@@ -4583,6 +4583,7 @@ dependencies = [
  "thurm-config",
  "thurm-ffi",
  "thurm-iroh",
+ "thurm-lens",
  "thurm-lua",
  "thurm-proto",
  "thurm-remote",
@@ -4674,6 +4675,15 @@ dependencies = [
  "toml",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "thurm-lens"
+version = "0.40.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thurm-proto",
 ]
 
 [[package]]

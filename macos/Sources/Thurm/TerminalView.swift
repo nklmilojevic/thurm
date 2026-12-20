@@ -306,6 +306,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var offlineOverlay: OfflineOverlay?
     var permissionDockOverlay: PermissionDockOverlayView?
     private var permissionStoreObserver: AnyCancellable?
+    private var hasLensesObserver = false
     var hasPermissionStoreObserverForTesting: Bool { permissionStoreObserver != nil }
     var commandBlocks: [CommandBlockInfo] = []
     var lastCommandBlocksFetchKey: CommandBlockRefreshKey?
@@ -512,6 +513,42 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                        name: NSWindow.didDeminiaturizeNotification, object: window)
     }
 
+    private func installLensesObserver() {
+        guard !hasLensesObserver else { return }
+        hasLensesObserver = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(lensesDidChange(_:)),
+            name: Extensions.lensesChangedNotification,
+            object: nil
+        )
+    }
+
+    private func removeLensesObserver() {
+        guard hasLensesObserver else { return }
+        hasLensesObserver = false
+        NotificationCenter.default.removeObserver(
+            self,
+            name: Extensions.lensesChangedNotification,
+            object: nil
+        )
+    }
+
+    @objc private func lensesDidChange(_ note: Notification) {
+        guard let userInfo = note.userInfo,
+              let host = userInfo["host"] as? HostId,
+              host == pane.host
+        else { return }
+        if let paneId = userInfo["pane"] as? UInt64, paneId != pane.id {
+            return
+        }
+        if (userInfo["reconnect"] as? Bool) == true, subscribed, !isDetached, !isOffline {
+            Extensions.shared.fetchLenses(for: pane)
+            return
+        }
+        updateStickyCommandHeader()
+    }
+
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow !== window, let panel = previewPanel {
             previewURL = nil
@@ -530,6 +567,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         guard let window = window else {
             permissionStoreObserver?.cancel()
             permissionStoreObserver = nil
+            removeLensesObserver()
             updatePermissionDockOverlay()
             updateStickyCommandHeader()
             smoothResizeStart = 0
@@ -541,6 +579,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             return
         }
         installWindowObservers(for: window)
+        installLensesObserver()
         permissionStoreObserver?.cancel()
         permissionStoreObserver = PendingPermissionStore.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
@@ -675,8 +714,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         isDetached = true
         permissionStoreObserver?.cancel()
         permissionStoreObserver = nil
+        removeLensesObserver()
         permissionDockOverlay?.removeFromSuperview()
         permissionDockOverlay = nil
+        stickyCommandHeader?.dismissLensPopover()
         stickyCommandHeader?.removeFromSuperview()
         stickyCommandHeader = nil
         commandBlocks = []
@@ -922,6 +963,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             lastCommandBlocksFetchKey = nil
             lastFlowCardsFetchKey = nil
             Core.shared.subscribe(pane)
+            Extensions.shared.fetchLenses(for: pane)
             reportedSize = nil
             if shaper == nil { updateScale() }
             if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }

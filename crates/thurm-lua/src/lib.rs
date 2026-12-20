@@ -219,6 +219,7 @@ struct Shared {
     handlers: HashMap<String, Vec<Function>>,
     panel_action_hook: Option<Function>,
     block_hook: Option<Function>,
+    lens_hook: Option<Function>,
     /// Coroutines the runtime runs: only these may wait.
     managed: HashSet<usize>,
     /// The action depth of each running action coroutine, and the invocation it carries out.
@@ -557,6 +558,15 @@ impl Engine {
             "set_block_hook",
             lua.create_function(move |_, f: Function| {
                 sh.borrow_mut().block_hook = Some(f);
+                Ok(())
+            })?,
+        )?;
+
+        let sh = shared.clone();
+        p.set(
+            "set_lens_hook",
+            lua.create_function(move |_, f: Function| {
+                sh.borrow_mut().lens_hook = Some(f);
                 Ok(())
             })?,
         )?;
@@ -916,6 +926,22 @@ impl Engine {
             }
             notice::UI_PANEL_ACTION => {
                 let hook = plugin.shared.borrow().panel_action_hook.clone();
+                let Some(f) = hook else {
+                    return;
+                };
+                match to_lua(&plugin.lua, &payload) {
+                    Ok(ev) => self.start(
+                        instance,
+                        f,
+                        MultiValue::from_vec(vec![ev]),
+                        TaskKind::Handler,
+                        None,
+                    ),
+                    Err(e) => self.host.report(instance, &describe(&e)),
+                }
+            }
+            notice::LENS_INVOKE_PARSE => {
+                let hook = plugin.shared.borrow().lens_hook.clone();
                 let Some(f) = hook else {
                     return;
                 };

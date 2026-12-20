@@ -1466,6 +1466,15 @@ extension TerminalView {
     }
 
     private func addCommandBlockMenuItems(for block: CommandBlockInfo, to menu: NSMenu) {
+        if block.phase == .finished,
+           let daemonId = block.daemonId,
+           Extensions.shared.lensView(for: pane, blockId: daemonId) != nil {
+            let lensItem = menu.addItem(withTitle: "Show Native View",
+                                        action: #selector(showCommandBlockLens(_:)),
+                                        keyEquivalent: "")
+            lensItem.target = self
+            lensItem.representedObject = block.id
+        }
         if let promptRow = block.viewportPromptRow, promptRow < 0 {
             let jumpItem = menu.addItem(withTitle: "Jump to Command Top",
                                         action: #selector(jumpToCommandBlockTop(_:)),
@@ -1498,6 +1507,33 @@ extension TerminalView {
             agentItem.target = self
             agentItem.representedObject = block.id
         }
+    }
+
+    @objc private func showCommandBlockLens(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem,
+              let id = item.representedObject as? UInt64,
+              let block = commandBlocks.first(where: { $0.id == id && $0.phase == .finished }),
+              let daemonId = block.daemonId,
+              let lens = Extensions.shared.lensView(for: pane, blockId: daemonId) else { return }
+        let chrome = SessionManager.shared.config.chrome
+        let popover = CommandLensPresentation.makePopover(
+            lens: lens,
+            chrome: chrome,
+            onCopyRaw: { [weak self] in
+                guard let self else { return }
+                _ = self.commandBlockActionRouter.copyOutput(pane: self.pane, block: block, in: self)
+            },
+            onClose: {}
+        )
+        let anchorRect: NSRect
+        let cellH = cellSizePoints.height
+        if let row = block.viewportPromptRow, row >= 0, cellH > 0 {
+            let y = max(0, bounds.height - CGFloat(row + 1) * cellH)
+            anchorRect = NSRect(x: 8, y: y, width: max(40, bounds.width - 16), height: cellH)
+        } else {
+            anchorRect = NSRect(x: 8, y: max(0, bounds.height - 24), width: max(40, bounds.width - 16), height: 24)
+        }
+        popover.show(relativeTo: anchorRect, of: self, preferredEdge: .minY)
     }
 
     func commandBlockActionMenu(for block: CommandBlockInfo) -> NSMenu {

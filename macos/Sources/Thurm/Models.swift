@@ -1972,6 +1972,7 @@ enum CommandBlockPhase: String, Codable, Equatable, Sendable {
 
 struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
     let id: UInt64
+    let daemonId: UInt64?
     let phase: CommandBlockPhase
     let command: String
     let exitCode: Int32?
@@ -1988,6 +1989,7 @@ struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, phase, command, folded
+        case daemonId = "daemon_id"
         case exitCode = "exit_code"
         case durationMs = "duration_ms"
         case totalOutputLines = "total_output_lines"
@@ -2002,6 +2004,7 @@ struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
 
     init(
         id: UInt64,
+        daemonId: UInt64? = nil,
         phase: CommandBlockPhase,
         command: String = "",
         exitCode: Int32? = nil,
@@ -2017,6 +2020,7 @@ struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
         viewportEndRow: Int? = nil
     ) {
         self.id = id
+        self.daemonId = daemonId
         self.phase = phase
         self.command = command
         self.exitCode = exitCode

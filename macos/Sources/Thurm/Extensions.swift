@@ -70,6 +70,13 @@ final class Extensions {
         var blocksUpdatedDuringFetch: Set<String> = []
         var blocksClosedDuringFetch: Set<String> = []
         var lastKeyErrorByBlock: [String: (message: String, uptime: TimeInterval)] = [:]
+        var lensesClearWatermarkByPane: [UInt64: UInt64] = [:]
+        var lensesClearWatermarkByBlock: [UInt64: [UInt64: UInt64]] = [:]
+        var lensesRevisionByPane: [UInt64: UInt64] = [:]
+        var lensesBlockRevisionByPane: [UInt64: [UInt64: UInt64]] = [:]
+        var lensesFetchInFlightPanes: Set<UInt64> = []
+        var lensesFetchPendingRefreshPanes: Set<UInt64> = []
+        var lensesFetchWaitersByPane: [UInt64: [([CommandLensView]) -> Void]] = [:]
     }
 
     private struct DeferredTabClose {
@@ -145,6 +152,221 @@ final class Extensions {
     private(set) var blockTypesByHost: [HostId: [PluginBlockTypeInfo]] = [:]
     /// Live full-pane plugin block instances indexed by host and block id.
     private(set) var blocksByHost: [HostId: [String: PluginBlockInfo]] = [:]
+    /// Cached declarative command lens views indexed by host -> pane number -> block id.
+    private(set) var lensesByHost: [HostId: [UInt64: [UInt64: CommandLensView]]] = [:]
+
+    static let lensesChangedNotification = Notification.Name("ThurmCommandLensesChanged")
+
+    func lensView(for pane: PaneKey, blockId: UInt64) -> CommandLensView? {
+        lensesByHost[pane.host]?[pane.id]?[blockId]
+    }
+
+    func lensViews(for pane: PaneKey) -> [UInt64: CommandLensView] {
+        lensesByHost[pane.host]?[pane.id] ?? [:]
+    }
+
+    private func bumpLensRevision(host: HostId, pane: UInt64, blockId: UInt64?) -> UInt64 {
+        var state = hosts[host] ?? HostState()
+        let next = (state.lensesRevisionByPane[pane] ?? 0) &+ 1
+        state.lensesRevisionByPane[pane] = next
+        if let blockId {
+            var blockRevs = state.lensesBlockRevisionByPane[pane] ?? [:]
+            blockRevs[blockId] = next
+            state.lensesBlockRevisionByPane[pane] = blockRevs
+        }
+        hosts[host] = state
+        return next
+    }
+
+    private func isLensSupersededByWatermark(host: HostId, pane: UInt64, blockId: UInt64, seq: UInt64) -> Bool {
+        if let paneWm = hosts[host]?.lensesClearWatermarkByPane[pane], seq <= paneWm {
+            return true
+        }
+        if let blockWm = hosts[host]?.lensesClearWatermarkByBlock[pane]?[blockId], seq <= blockWm {
+            return true
+        }
+        return false
+    }
+
+    func storeLensView(_ view: CommandLensView, host: HostId) {
+        guard view.blockId > 0, !view.lensId.isEmpty else { return }
+        if isLensSupersededByWatermark(host: host, pane: view.pane, blockId: view.blockId, seq: view.updatedSeq) {
+            return
+        }
+        var paneMap = lensesByHost[host]?[view.pane] ?? [:]
+        if let existing = paneMap[view.blockId], existing.updatedSeq > view.updatedSeq {
+            return
+        }
+        if paneMap[view.blockId] == nil && paneMap.count >= CommandLensView.maxCachedPerPane,
+           let oldest = paneMap.min(by: { $0.value.updatedSeq < $1.value.updatedSeq })?.key {
+            paneMap.removeValue(forKey: oldest)
+        }
+        paneMap[view.blockId] = view
+        lensesByHost[host, default: [:]][view.pane] = paneMap
+        _ = bumpLensRevision(host: host, pane: view.pane, blockId: view.blockId)
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host, "pane": view.pane, "block_id": view.blockId]
+        )
+    }
+
+    func clearLenses(for pane: PaneKey, blockId: UInt64? = nil, seq: UInt64? = nil) {
+        if let seq {
+            var state = hosts[pane.host] ?? HostState()
+            if let blockId {
+                var blockWms = state.lensesClearWatermarkByBlock[pane.id] ?? [:]
+                blockWms[blockId] = max(blockWms[blockId] ?? 0, seq)
+                state.lensesClearWatermarkByBlock[pane.id] = blockWms
+            } else {
+                state.lensesClearWatermarkByPane[pane.id] = max(state.lensesClearWatermarkByPane[pane.id] ?? 0, seq)
+            }
+            hosts[pane.host] = state
+        }
+        _ = bumpLensRevision(host: pane.host, pane: pane.id, blockId: blockId)
+        if let blockId {
+            guard lensesByHost[pane.host]?[pane.id]?.removeValue(forKey: blockId) != nil else { return }
+        } else {
+            guard lensesByHost[pane.host]?.removeValue(forKey: pane.id) != nil else { return }
+        }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": pane.host, "pane": pane.id]
+        )
+    }
+
+    func clearLenses(for host: HostId) {
+        var waitersToDrain: [([CommandLensView]) -> Void] = []
+        if var state = hosts[host] {
+            state.lensesClearWatermarkByPane = [:]
+            state.lensesClearWatermarkByBlock = [:]
+            state.lensesRevisionByPane = [:]
+            state.lensesBlockRevisionByPane = [:]
+            state.lensesFetchInFlightPanes = []
+            state.lensesFetchPendingRefreshPanes = []
+            waitersToDrain = state.lensesFetchWaitersByPane.values.flatMap { $0 }
+            state.lensesFetchWaitersByPane = [:]
+            hosts[host] = state
+        }
+        for waiter in waitersToDrain {
+            waiter([])
+        }
+        guard lensesByHost.removeValue(forKey: host) != nil else { return }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host]
+        )
+    }
+
+    func fetchLenses(for pane: PaneKey, completion: (([CommandLensView]) -> Void)? = nil) {
+        let conn = hostConnection(pane.host)
+        if var state = hosts[pane.host], state.lensesFetchInFlightPanes.contains(pane.id) {
+            state.lensesFetchPendingRefreshPanes.insert(pane.id)
+            if let completion {
+                state.lensesFetchWaitersByPane[pane.id, default: []].append(completion)
+            }
+            hosts[pane.host] = state
+            return
+        }
+        if var state = hosts[pane.host] {
+            state.lensesFetchInFlightPanes.insert(pane.id)
+            hosts[pane.host] = state
+        } else {
+            var state = HostState()
+            state.lensesFetchInFlightPanes.insert(pane.id)
+            hosts[pane.host] = state
+        }
+        let startRevision = hosts[pane.host]?.lensesRevisionByPane[pane.id] ?? 0
+        let params: [String: Any] = ["pane": pane.number]
+        call("lenses.get", params, host: pane.host, timeout: 10) { [weak self] result, _ in
+            guard let self else {
+                completion?([])
+                return
+            }
+            guard self.hostConnection(pane.host) == conn else {
+                completion?([])
+                return
+            }
+            var needsRefresh = false
+            var queuedWaiters: [([CommandLensView]) -> Void] = []
+            if var state = self.hosts[pane.host] {
+                state.lensesFetchInFlightPanes.remove(pane.id)
+                needsRefresh = state.lensesFetchPendingRefreshPanes.remove(pane.id) != nil
+                queuedWaiters = state.lensesFetchWaitersByPane.removeValue(forKey: pane.id) ?? []
+                self.hosts[pane.host] = state
+            }
+            guard let raw = result,
+                  let data = try? JSONSerialization.data(withJSONObject: raw),
+                  let views = try? JSONDecoder().decode([CommandLensView].self, from: data) else {
+                if needsRefresh {
+                    self.fetchLenses(for: pane) { latest in
+                        completion?(latest)
+                        for w in queuedWaiters { w(latest) }
+                    }
+                    return
+                }
+                completion?([])
+                for w in queuedWaiters { w([]) }
+                return
+            }
+            let blockRevs = self.hosts[pane.host]?.lensesBlockRevisionByPane[pane.id] ?? [:]
+            let paneWm = self.hosts[pane.host]?.lensesClearWatermarkByPane[pane.id] ?? 0
+            let fetchedIds = Set(views.map(\.blockId))
+            var paneMap = self.lensesByHost[pane.host]?[pane.id] ?? [:]
+            var changed = false
+
+            // Reconcile removals absent from the snapshot unless updated after the fetch started.
+            for existingId in Array(paneMap.keys) where !fetchedIds.contains(existingId) {
+                if (blockRevs[existingId] ?? 0) <= startRevision {
+                    paneMap.removeValue(forKey: existingId)
+                    changed = true
+                }
+            }
+            // Merge snapshot entries, respecting clear watermarks and newer in-flight updates.
+            for v in views {
+                guard v.blockId > 0, !v.lensId.isEmpty else { continue }
+                if v.updatedSeq <= paneWm
+                    || self.isLensSupersededByWatermark(host: pane.host, pane: pane.id, blockId: v.blockId, seq: v.updatedSeq) {
+                    continue
+                }
+                if let existing = paneMap[v.blockId], existing.updatedSeq > v.updatedSeq {
+                    continue
+                }
+                if (blockRevs[v.blockId] ?? 0) > startRevision {
+                    continue
+                }
+                if paneMap[v.blockId] == nil && paneMap.count >= CommandLensView.maxCachedPerPane,
+                   let oldest = paneMap.min(by: { $0.value.updatedSeq < $1.value.updatedSeq })?.key {
+                    paneMap.removeValue(forKey: oldest)
+                }
+                paneMap[v.blockId] = v
+                changed = true
+            }
+            if paneMap.isEmpty {
+                self.lensesByHost[pane.host]?.removeValue(forKey: pane.id)
+            } else {
+                self.lensesByHost[pane.host, default: [:]][pane.id] = paneMap
+            }
+            if changed {
+                NotificationCenter.default.post(
+                    name: Self.lensesChangedNotification,
+                    object: self,
+                    userInfo: ["host": pane.host, "pane": pane.id]
+                )
+            }
+            if needsRefresh {
+                self.fetchLenses(for: pane) { latest in
+                    completion?(latest)
+                    for w in queuedWaiters { w(latest) }
+                }
+                return
+            }
+            completion?(views)
+            for w in queuedWaiters { w(views) }
+        }
+    }
 
     func pluginBlockTypes(for host: HostId = localHost) -> [PluginBlockTypeInfo] {
         blockTypesByHost[host] ?? []
@@ -301,6 +523,11 @@ final class Extensions {
             refreshBlockTypes(host: host)
             refreshBlocks(host: host)
         }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host, "reconnect": true]
+        )
     }
 
     /// Sends every remote list kept to the daemon just connected to: one it had already as
@@ -342,6 +569,7 @@ final class Extensions {
         let hadWidgets = widgets.clearHost(host)
         blockTypesByHost.removeValue(forKey: host)
         blocksByHost.removeValue(forKey: host)
+        clearLenses(for: host)
         if self === Extensions.shared {
             let allTabs = SessionManager.shared.liveControllers.flatMap(\.tabs)
                 + SessionManager.shared.workspaces.compactMap(\.cachedTabs).joined()
@@ -1329,6 +1557,15 @@ final class Extensions {
             }
         case "acp.state_changed":
             AgentStreamStore.shared.recordAcpState(host: host, payload: payload)
+        case "lens_updated":
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let view = try? JSONDecoder().decode(CommandLensView.self, from: data) else { break }
+            storeLensView(view, host: host)
+        case "lens_cleared":
+            guard let paneNum = jsonUInt64(payload["pane"]) else { break }
+            let blockId = jsonUInt64(payload["block_id"])
+            let seq = jsonUInt64(payload["seq"])
+            clearLenses(for: PaneKey(host, paneNum), blockId: blockId, seq: seq)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))

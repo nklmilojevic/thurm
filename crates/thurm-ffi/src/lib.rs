@@ -6596,6 +6596,7 @@ fn command_block_view_json(b: &CommandBlockView) -> serde_json::Value {
     };
     serde_json::json!({
         "id": b.id,
+        "daemon_id": b.daemon_id,
         "phase": phase,
         "command": b.command,
         "exit_code": b.exit_code,

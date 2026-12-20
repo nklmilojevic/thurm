@@ -108,9 +108,13 @@ pub enum Chunk<'a> {
     /// Program Resume Protocol (OSC 7577) body after `7577;` and the full sequence byte length
     /// (including `ESC ]`, `7577;`, body, and BEL/ST). Daemon-only: never forwarded or sent to VT.
     ProgramResume { body: Vec<u8>, total_len: usize },
+    /// An alternate-screen or interactive mode sequence completed at this point in the stream
+    /// (`?9h`, `?47h`, `?66h`, `?1047h`, `?1049h`, `?1000h`, `?1002h`, `?1003h`, `?1005h`,
+    /// `?1006h`, `?1015h`, `?1016h`, or `ESC =` DECKPAM). Emitted in-order relative to OSC marks.
+    ModeEnter,
     /// Ordered marker emitted immediately after `\x1b[3J` (ED 3, `full_reset: false`) or
     /// `\x1bc` (RIS, `full_reset: true`) in the pass-through stream so callers clear screen-local
-    /// metadata at the exact point in the byte stream.
+    /// metadata and blocks at the exact point in the byte stream.
     ClearScrollback { full_reset: bool },
 }
 
@@ -199,6 +203,8 @@ struct ModeParams {
     num: u16,
     /// The last mouse format mode in the list so far.
     format: Option<MouseFormat>,
+    /// True if an alt-screen or interactive mode number appeared in the list.
+    interactive: bool,
 }
 
 impl ModeParams {
@@ -216,6 +222,12 @@ impl ModeParams {
     fn end(&mut self) {
         if let Some(f) = MouseFormat::from_mode(self.num) {
             self.format = Some(f);
+        }
+        if matches!(
+            self.num,
+            9 | 47 | 66 | 1047 | 1049 | 1000 | 1002 | 1003 | 1005 | 1006 | 1015 | 1016
+        ) {
+            self.interactive = true;
         }
         self.num = 0;
     }
@@ -494,12 +506,18 @@ impl StreamFilter {
                     Some(off) => {
                         i += off;
                         match self.whole_csi(&input[i..]) {
-                            Some(n) => {
+                            Some((n, entered_mode)) => {
                                 i += n;
-                                if let Some(full_reset) = self.pending_clear.take() {
+                                let clear = self.pending_clear.take();
+                                if entered_mode || clear.is_some() {
                                     flush_pass!(i);
+                                    if entered_mode {
+                                        out.push(Chunk::ModeEnter);
+                                    }
+                                    if let Some(full_reset) = clear {
+                                        out.push(Chunk::ClearScrollback { full_reset });
+                                    }
                                     pass_start = i;
-                                    out.push(Chunk::ClearScrollback { full_reset });
                                 }
                             }
                             None => {
@@ -547,15 +565,23 @@ impl StreamFilter {
                                     self.csi_private = None;
                                 }
                                 b'c' => {
-                                    // RIS resets everything.
+                                    // RIS resets everything. Emit ClearScrollback { full_reset: true }
+                                    // after passing ESC c so callers clear blocks/cards/events at
+                                    // the exact reset boundary.
                                     self.scroll_region = Some(None);
                                     self.mouse_format = Some(FormatChange::To(MouseFormat::X10));
                                     self.media_more = false;
                                     self.scrollback_cleared = true;
                                     self.broke_scroll_boundary = true;
                                     flush_pass!(i + 1);
-                                    pass_start = i + 1;
                                     out.push(Chunk::ClearScrollback { full_reset: true });
+                                    pass_start = i + 1;
+                                }
+                                b'=' => {
+                                    // DECKPAM (application keypad mode) indicates an interactive TUI.
+                                    flush_pass!(i + 1);
+                                    out.push(Chunk::ModeEnter);
+                                    pass_start = i + 1;
                                 }
                                 _ => {}
                             }
@@ -585,10 +611,14 @@ impl StreamFilter {
                         }
                         i += n;
                     } else {
+                        let mut mode_enter = false;
                         if let Some(mut p) = self.csi_private.take() {
                             p.end();
                             if let Some(c) = p.format.and_then(|f| format_change(f, b)) {
                                 self.mouse_format = Some(c);
+                            }
+                            if b == b'h' && p.interactive {
+                                mode_enter = true;
                             }
                         } else {
                             let truncated = self.csi_params_overflow;
@@ -604,10 +634,15 @@ impl StreamFilter {
                             at_esc!();
                         } else {
                             i += 1;
-                            if let Some(full_reset) = clear_event {
+                            if mode_enter || clear_event.is_some() {
                                 flush_pass!(i);
+                                if mode_enter {
+                                    out.push(Chunk::ModeEnter);
+                                }
+                                if let Some(full_reset) = clear_event {
+                                    out.push(Chunk::ClearScrollback { full_reset });
+                                }
                                 pass_start = i;
-                                out.push(Chunk::ClearScrollback { full_reset });
                             }
                         }
                     }
@@ -1050,9 +1085,10 @@ impl StreamFilter {
     }
 
     /// Fast path for a complete, well-formed CSI at the start of `bytes` (which starts with
-    /// ESC): its length, after noting DECSTBM and mouse format modes. `None` leaves it to the
-    /// state machine (split across chunks, or bytes the state machine treats specially).
-    fn whole_csi(&mut self, bytes: &[u8]) -> Option<usize> {
+    /// ESC): its length and whether it entered an alt-screen or interactive mode, after noting
+    /// DECSTBM and mouse format modes. `None` leaves it to the state machine (split across chunks,
+    /// or bytes the state machine treats specially).
+    fn whole_csi(&mut self, bytes: &[u8]) -> Option<(usize, bool)> {
         if bytes.get(1) != Some(&b'[') {
             return None;
         }
@@ -1085,13 +1121,17 @@ impl StreamFilter {
             let params = &bytes[2..params_end.min(2 + MAX_CSI_PARAMS)];
             self.record_plain_csi_params(fin, params, truncated, ed.is_ed3());
         }
-        if bytes[2] == b'?'
-            && params_end == j
-            && let Some(c) = mode_params(&bytes[3..params_end]).and_then(|f| format_change(f, fin))
-        {
-            self.mouse_format = Some(c);
+        let mut entered_mode = false;
+        if bytes[2] == b'?' && params_end == j {
+            let (fmt, interactive) = scan_mode_params(&bytes[3..params_end]);
+            if let Some(c) = fmt.and_then(|f| format_change(f, fin)) {
+                self.mouse_format = Some(c);
+            }
+            if fin == b'h' && interactive {
+                entered_mode = true;
+            }
         }
-        Some(j + 1)
+        Some((j + 1, entered_mode))
     }
 
     /// Whether the APC whose control data is in `buf` is taken out of the stream:
@@ -1248,11 +1288,11 @@ fn parse_decstbm(params: &[u8]) -> Option<(u16, u16)> {
 
 /// The last mouse format mode in a DEC private mode CSI's parameters: libghostty-vt applies
 /// the modes in order, so it is the one that counts.
-fn mode_params(params: &[u8]) -> Option<MouseFormat> {
+fn scan_mode_params(params: &[u8]) -> (Option<MouseFormat>, bool) {
     let mut p = ModeParams::default();
     params.iter().for_each(|&c| p.feed(c));
     p.end();
-    p.format
+    (p.format, p.interactive)
 }
 
 /// The mouse format change a DEC private mode set (`h`), reset (`l`) or restore (`r`,
@@ -1434,7 +1474,7 @@ mod tests {
                         Chunk::ProgramResume { body, total_len } => {
                             seqs.push(Chunk::ProgramResume { body, total_len })
                         }
-                        Chunk::ClearScrollback { .. } => {}
+                        Chunk::ModeEnter | Chunk::ClearScrollback { .. } => {}
                     }
                 }
             }

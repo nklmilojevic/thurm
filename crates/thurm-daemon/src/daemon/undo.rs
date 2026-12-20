@@ -314,6 +314,9 @@ impl Daemon {
         st.restoring = false;
         st.nvim_owner = None;
         st.agent_subscribers.clear();
+        pane.lens_closed.store(true, Ordering::Release);
+        pane.lens_quarantined.store(false, Ordering::Release);
+        pane.lens_epoch.fetch_add(1, Ordering::Release);
         self.pty_wake_scheduler.cancel(id);
         let unwatch_token = pane.watch_lifecycle.retire();
         st.pty.hangup();
@@ -324,6 +327,7 @@ impl Daemon {
         self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
+        self.clear_pane_lenses(id);
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
@@ -356,6 +360,9 @@ impl Daemon {
             st.restoring = false;
             st.nvim_owner = None;
             st.agent_subscribers.clear();
+            pane.lens_closed.store(true, Ordering::Release);
+            pane.lens_quarantined.store(false, Ordering::Release);
+            pane.lens_epoch.fetch_add(1, Ordering::Release);
             self.pty_wake_scheduler.cancel(id);
             let token = pane.watch_lifecycle.retire();
             st.pty.hangup();
@@ -369,6 +376,7 @@ impl Daemon {
         pane.clip_spool.lock().clear();
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
+            self.clear_pane_lenses(id);
         }
         self.resume_save_due.store(true, Ordering::Relaxed);
     }
@@ -416,6 +424,7 @@ impl Daemon {
                     st.quarantined = true;
                     st.restoring = false;
                     st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
+                    self.quarantine_pane_lenses(&pane);
                     st.note_activity();
                     st.cancel_suspending();
                     st.last_broadcast_shell_title = None;
@@ -591,6 +600,7 @@ impl Daemon {
                     continue;
                 }
                 st.restoring = false;
+                pane.lens_quarantined.store(false, Ordering::Release);
                 st.info.idle_ms = st
                     .term
                     .last_output
@@ -656,6 +666,9 @@ impl Daemon {
                 st.quarantined = false;
                 st.restoring = false;
                 st.nvim_owner = None;
+                pane.lens_closed.store(true, Ordering::Release);
+                pane.lens_quarantined.store(false, Ordering::Release);
+                pane.lens_epoch.fetch_add(1, Ordering::Release);
                 if let Some(seal) = st.take_suspended_file() {
                     stale_seals.push(seal);
                 }
@@ -669,6 +682,7 @@ impl Daemon {
             let _ = pane.take_pending_meta();
             pane.clip_spool.lock().clear();
             self.remove_pane_todo(id);
+            self.clear_pane_lenses(id);
             self.resume_save_due.store(true, Ordering::Relaxed);
         }
         for seal in stale_seals {

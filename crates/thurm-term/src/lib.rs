@@ -16,9 +16,9 @@ pub mod terminal;
 pub mod vt;
 
 pub use blocks::{
-    BlockFailureContext, BlockPhase, CommandBlock, CommandBlockView, MAX_BLOCK_EXTRACT_BYTES,
-    MAX_COMMAND_BLOCKS, MAX_COMMAND_LINE_BYTES, MAX_FAILURE_CONTEXT_BYTES,
-    MAX_FAILURE_CONTEXT_LINES,
+    BlockFailureContext, BlockLensLine, BlockLensLink, BlockPhase, CommandBlock, CommandBlockView,
+    CommandLensSnapshot, MAX_BLOCK_EXTRACT_BYTES, MAX_COMMAND_BLOCKS, MAX_COMMAND_LINE_BYTES,
+    MAX_FAILURE_CONTEXT_BYTES, MAX_FAILURE_CONTEXT_LINES,
 };
 pub use copy_mode::{
     CopyAction, CopyCell, CopyCellWidth, CopyGrid, CopyKey, CopyMode, CopyModeSnapshot,

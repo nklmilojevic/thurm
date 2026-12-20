@@ -1905,7 +1905,8 @@ impl Daemon {
                 })??;
                 if !events.is_empty() {
                     let pane = self.pane(pane).ok_or("pane vanished")?;
-                    self.handle_term_events(&pane, events);
+                    let epoch = pane.lens_epoch.load(Ordering::Acquire);
+                    self.handle_term_events(&pane, events, epoch);
                 }
                 Ok(Response::Ok)
             }
@@ -1946,12 +1947,15 @@ impl Daemon {
                 }))
             }
             Request::ClearScrollback { pane } => {
-                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |p, st| {
                     let stale = st.take_suspended_file();
                     let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.clear_scrollback();
                     st.invalidate_ring();
+                    p.lens_epoch.fetch_add(1, Ordering::Release);
+                    let surviving = st.term.command_block_ids();
+                    self.retain_pane_lenses(pane, &surviving);
                     (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
@@ -1963,12 +1967,15 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::ClearScreen { pane } => {
-                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |p, st| {
                     let stale = st.take_suspended_file();
                     let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.clear_screen();
                     st.invalidate_ring();
+                    p.lens_epoch.fetch_add(1, Ordering::Release);
+                    let surviving = st.term.command_block_ids();
+                    self.retain_pane_lenses(pane, &surviving);
                     (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
@@ -1980,13 +1987,15 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Reset { pane } => {
-                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |p, st| {
                     let stale = st.take_suspended_file();
                     let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.reset();
                     st.invalidate_ring();
                     st.replay.reset_filter();
+                    p.lens_epoch.fetch_add(1, Ordering::Release);
+                    self.clear_pane_lenses(pane);
                     (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);

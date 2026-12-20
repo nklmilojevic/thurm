@@ -594,82 +594,120 @@ impl PendingAttach {
     /// `pending` overflow). If a target was bumped to `Resync` by a concurrent `Resize`, retries
     /// up to a small bounded number of attempts so `Subscribe` returns with an up-to-date attach.
     pub(super) fn commit(self) {
+        self.commit_with_hook(|_| {});
+    }
+
+    pub(super) fn commit_with_hook(self, mut after_serialize: impl FnMut(usize)) {
         let mut current = self;
         for attempt in 0..4usize {
             let max_snap_bytes =
                 thurm_proto::codec::MAX_ATTACH_BYTES.saturating_sub(current.carry.len());
-            let mut state = current.snap.serialize_with_max_bytes(max_snap_bytes);
-            state.extend_from_slice(&current.carry);
+            let mut need_owner = false;
+            let mut need_share = false;
+            for t in &current.targets {
+                if t.client.is_share_or_pending() {
+                    need_share = true;
+                } else {
+                    need_owner = true;
+                }
+            }
+            let (mut owner_state, mut share_state) =
+                current
+                    .snap
+                    .serialize_for_targets(max_snap_bytes, need_owner, need_share);
+            if let Some(ref mut s) = owner_state {
+                s.extend_from_slice(&current.carry);
+            }
+            if let Some(ref mut s) = share_state {
+                s.extend_from_slice(&current.carry);
+            }
+            after_serialize(attempt);
             let mut st = current.pane.state.lock();
             if st.is_hidden() {
                 return;
             }
-            let last = current.targets.len().saturating_sub(1);
-            let mut state = Some(state);
             let mut retry = Vec::new();
-            for (i, target) in current.targets.into_iter().enumerate() {
-                if target.client.gone.load(Ordering::Acquire)
-                    || !target
-                        .client
-                        .share_permits_pane_cached(current.pane.id)
-                {
-                    st.subscribers.remove(&target.client.id);
-                    continue;
-                }
-                let Some(sub) = st.subscribers.get_mut(&target.client.id) else {
-                    continue;
-                };
-                match &mut sub.state {
-                    SubState::Attaching {
-                        generation,
-                        pending,
-                        ..
-                    } if *generation == target.generation => {
-                        let buffered = std::mem::take(pending);
-                        let emit_size_owner = std::mem::take(&mut sub.pending_size_owner);
-                        sub.state = SubState::Active;
-                        let attach_bytes = if i == last {
-                            state.take().unwrap_or_default()
-                        } else {
-                            state.as_ref().cloned().unwrap_or_default()
-                        };
-                        Daemon::send_attach_event(
-                            &target.client,
-                            current.pane.id,
-                            current.size,
-                            attach_bytes,
-                        );
-                        if target.client.delta_attach.load(Ordering::Relaxed) {
-                            target.client.send(ServerMessage::Event(Event::AttachDelta {
-                                pane: current.pane.id,
-                                seq: current.attach_seq,
-                                data: Vec::new(),
-                            }));
-                        }
-                        if emit_size_owner && target.client.pane_owner.load(Ordering::Relaxed) {
-                            target.client.send(ServerMessage::Event(Event::SizeOwner {
-                                pane: current.pane.id,
-                                yours: st.size_owner == Some(target.client.id),
-                            }));
-                        }
-                        for chunk in buffered {
-                            target.client.send(ServerMessage::Event(Event::Output {
-                                pane: current.pane.id,
-                                data: chunk,
-                            }));
-                        }
-                    }
-                    SubState::Resync
-                        if attempt < 3
-                            && (target.send_size_owner || sub.pending_size_owner)
-                            && target.client.caught_up() =>
+            for target in current.targets {
+                let client = target.client;
+                let retry_target = {
+                    let _share_guard = client.share_transition_lock.lock();
+                    if client.gone.load(Ordering::Acquire)
+                        || !client.share_permits_pane_cached(current.pane.id)
                     {
-                        retry.push((
-                            target.client,
-                            target.send_size_owner || sub.pending_size_owner,
-                        ));
+                        st.subscribers.remove(&client.id);
+                        continue;
                     }
-                    _ => {}
+                    let is_share = client.is_share_or_pending();
+                    let Some(sub) = st.subscribers.get_mut(&client.id) else {
+                        continue;
+                    };
+                    'arm: {
+                        match &mut sub.state {
+                            SubState::Attaching {
+                                generation,
+                                pending,
+                                ..
+                            } if *generation == target.generation => {
+                                let attach_bytes = if is_share {
+                                    // Fail closed: never deliver an owner snapshot to a share client,
+                                    // even if its share flag flipped after serialization.
+                                    share_state.as_deref()
+                                } else {
+                                    owner_state.as_deref()
+                                };
+                                let Some(bytes) = attach_bytes else {
+                                    // Role changed during off-lock serialization and the matching
+                                    // variant was not prepared: keep state in Resync and retry with a
+                                    // fresh snapshot before going Active or consuming buffered output.
+                                    let emit_size_owner =
+                                        target.send_size_owner || sub.pending_size_owner;
+                                    sub.state = SubState::Resync;
+                                    break 'arm (attempt < 3 && client.caught_up())
+                                        .then_some(emit_size_owner);
+                                };
+                                let buffered = std::mem::take(pending);
+                                let emit_size_owner = std::mem::take(&mut sub.pending_size_owner);
+                                sub.state = SubState::Active;
+                                Daemon::send_attach_event(
+                                    &client,
+                                    current.pane.id,
+                                    current.size,
+                                    bytes.to_vec(),
+                                );
+                                if client.delta_attach.load(Ordering::Relaxed) {
+                                    client.send(ServerMessage::Event(Event::AttachDelta {
+                                        pane: current.pane.id,
+                                        seq: current.attach_seq,
+                                        data: Vec::new(),
+                                    }));
+                                }
+                                if emit_size_owner && client.pane_owner.load(Ordering::Relaxed) {
+                                    client.send(ServerMessage::Event(Event::SizeOwner {
+                                        pane: current.pane.id,
+                                        yours: st.size_owner == Some(client.id),
+                                    }));
+                                }
+                                for chunk in buffered {
+                                    client.send(ServerMessage::Event(Event::Output {
+                                        pane: current.pane.id,
+                                        data: chunk,
+                                    }));
+                                }
+                                None
+                            }
+                            SubState::Resync
+                                if attempt < 3
+                                    && (target.send_size_owner || sub.pending_size_owner)
+                                    && client.caught_up() =>
+                            {
+                                Some(target.send_size_owner || sub.pending_size_owner)
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(emit_size_owner) = retry_target {
+                    retry.push((client, emit_size_owner));
                 }
             }
             if retry.is_empty() {
@@ -1351,6 +1389,10 @@ pub struct Client {
     pub share_scope: Mutex<Option<thurm_proto::ShareScope>>,
     /// Wall-clock expiration timestamp (ms) for this share session.
     pub share_expires_at_ms: Mutex<Option<u64>>,
+    /// Serializes share role publication (`authenticate_share`) with `PendingAttach::commit`
+    /// scope/role checks and attach enqueueing. Never acquire `pane.state`, `panes`, `layout`,
+    /// `clients`, `shares`, or `presence` while holding this lock.
+    pub(super) share_transition_lock: Mutex<()>,
     /// Leaf-locked cache of pane IDs currently permitted for this share client.
     pub share_allowed_panes: Mutex<HashSet<PaneId>>,
     /// The plugin this client is the daemon's connection for.
@@ -1479,6 +1521,7 @@ impl Client {
             share_id: Mutex::new(None),
             share_scope: Mutex::new(None),
             share_expires_at_ms: Mutex::new(None),
+            share_transition_lock: Mutex::new(()),
             share_allowed_panes: Mutex::new(HashSet::new()),
             plugin: Mutex::new(None),
             is_script: AtomicBool::new(false),
@@ -3468,6 +3511,14 @@ pub struct Pane {
     pub(super) last_agent_stream_wake_ms: AtomicU64,
     /// Shared per-pane coordinator for OS transcript watch revisions and permanent retirement.
     pub(super) watch_lifecycle: Arc<crate::transcript_watch::WatchLifecycle>,
+    /// Monotonic epoch bumped whenever command blocks on this pane are cleared/reset so in-flight
+    /// off-lock command lens parses cannot resurrect deleted blocks.
+    pub(super) lens_epoch: AtomicU64,
+    /// True once the pane is permanently closed/finalized (distinct from `watch_lifecycle`
+    /// retirement, which happens on process exit even for held panes).
+    pub(super) lens_closed: AtomicBool,
+    /// True while the pane is quarantined for an undoable close (rejects lens commits/renders).
+    pub(super) lens_quarantined: AtomicBool,
     pub(super) pty_writer: File,
     pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,
@@ -3490,6 +3541,12 @@ impl Drop for Pane {
 }
 
 impl Pane {
+    /// True while command lenses may record pending parses or commit/render views for this pane.
+    /// Held panes remain lens-active after their process exits; closed or quarantined panes do not.
+    pub(super) fn lens_active(&self) -> bool {
+        !self.lens_closed.load(Ordering::Acquire) && !self.lens_quarantined.load(Ordering::Acquire)
+    }
+
     pub fn write(&self, data: Vec<u8>) {
         let _ = self.try_write(data);
     }
@@ -4019,6 +4076,8 @@ pub struct PaneState {
     pub(super) osc_cwd: Option<String>,
     pub(super) command_started: Option<Instant>,
     pub(super) command_line: Option<String>,
+    /// Most recent finished command block ID processed for lens evaluation (prevents blank-Enter re-eval).
+    pub(super) last_lens_block_id: Option<u64>,
     /// The unterminated end of what was parsed (an escape sequence cut by a read, or part of a
     /// UTF-8 character): an in-place upgrade replays it into the new terminal ahead of the
     /// rest, which is still in the kernel.

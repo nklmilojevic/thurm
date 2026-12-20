@@ -22,16 +22,31 @@ pub enum BlockPhase {
     Finished,
 }
 
+pub(crate) struct TabSpan {
+    pub(crate) start: vt::Tracked,
+    pub(crate) last: vt::Tracked,
+    pub(crate) width: usize,
+}
+
 pub struct CommandBlock {
     pub id: u64,
+    /// Authoritative daemon-assigned block ID when synchronized via attach replay.
+    pub daemon_id: Option<u64>,
     pub phase: BlockPhase,
     pub command_line: Option<String>,
+    /// Sanitized command line preserving trailing spaces for lens matching (e.g. `rg foo\ `).
+    pub(crate) lens_command_line: Option<String>,
+    /// True when `lens_command_line` came from the input grid fallback rather than `633;E`.
+    pub(crate) lens_command_from_grid: bool,
     pub exit_code: Option<i32>,
     pub started_at: Option<web_time::Instant>,
     pub finished_at: Option<web_time::Instant>,
     pub duration_ms: Option<u64>,
     pub folded: bool,
     pub has_output: bool,
+    /// True if alternate screen or interactive mode activated while this block was running
+    /// (suppresses lens extraction).
+    pub(crate) used_alt_screen: bool,
     pub(crate) output_below_prompt: bool,
     pub(crate) inline_output_col: Option<usize>,
     pub(crate) pre_c_tail_hash: Option<u64>,
@@ -47,12 +62,15 @@ pub struct CommandBlock {
     pub(crate) command_end_anchor: Option<vt::Tracked>,
     pub(crate) output_anchor: Option<vt::Tracked>,
     pub(crate) end_anchor: Option<vt::Tracked>,
+    /// Reflow-aware tracked endpoints `(first_cell, last_cell, width)` for each horizontal tab.
+    pub(crate) tab_spans: Vec<TabSpan>,
 }
 
 /// Resolved snapshot-relative / history-relative coordinates emitted for FFI/UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandBlockView {
     pub id: u64,
+    pub daemon_id: Option<u64>,
     pub phase: BlockPhase,
     pub command: String,
     pub exit_code: Option<i32>,
@@ -66,6 +84,32 @@ pub struct CommandBlockView {
     pub end_abs_row: usize,
     pub viewport_prompt_row: Option<i32>,
     pub viewport_end_row: Option<i32>,
+}
+
+/// A visible OSC 8 hyperlink span extracted from a command block line (excluding concealed cells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockLensLink {
+    pub url: String,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// One logical line of command block output extracted for command lens parsing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockLensLine {
+    pub text: String,
+    pub links: Vec<BlockLensLink>,
+    /// Non-empty when unoverwritten tab boundaries were recorded on this logical line.
+    pub tab_fields: Vec<String>,
+}
+
+/// Concealed-blanked snapshot captured at the exact `CommandFinished` boundary for one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandLensSnapshot {
+    pub block_id: u64,
+    pub command_line: Option<String>,
+    pub exit_code: Option<i32>,
+    pub lines: Vec<BlockLensLine>,
 }
 
 /// Bounded, sanitized failure context extracted from a command block.
@@ -449,10 +493,42 @@ pub(crate) fn sanitize_command_line(s: &str) -> String {
     truncate_utf8(trimmed, MAX_COMMAND_LINE_BYTES).to_owned()
 }
 
+pub(crate) fn sanitize_command_line_preserve_trailing(s: &str) -> String {
+    let cleaned = sanitize_text(s, false);
+    truncate_utf8(&cleaned, MAX_COMMAND_LINE_BYTES).to_owned()
+}
+
 pub(crate) fn sanitize_single_line(s: &str) -> String {
     sanitize_text(s, false).trim().to_owned()
 }
 
 pub(crate) fn sanitize_failure_text(s: &str) -> String {
     sanitize_text(s, true)
+}
+
+/// Splits a logical lens line into fields at verified unoverwritten tab spans `(start_char, end_char)`.
+pub(crate) fn split_tab_fields(text: &str, tabs: &[(usize, usize)]) -> Vec<String> {
+    if tabs.is_empty() {
+        return Vec::new();
+    }
+    let char_bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_bytes.len();
+    let byte_at = |col: usize| -> usize {
+        if col >= total_chars {
+            text.len()
+        } else {
+            char_bytes[col]
+        }
+    };
+    let mut fields = Vec::with_capacity(tabs.len() + 1);
+    let mut pos = 0usize;
+    for &(s, e) in tabs {
+        if s < pos || e <= s || e > total_chars {
+            continue;
+        }
+        fields.push(text[byte_at(pos)..byte_at(s)].to_owned());
+        pos = e;
+    }
+    fields.push(text[byte_at(pos)..].to_owned());
+    fields
 }

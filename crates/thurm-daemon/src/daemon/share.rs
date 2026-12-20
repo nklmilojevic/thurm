@@ -1213,6 +1213,7 @@ impl Daemon {
                     self.disconnect_revoked_shares(auth.sweep.expired, "share expired");
                 }
                 let allowed = self.compute_allowed_panes_for_scope(auth.scope);
+                let _share_guard = client.share_transition_lock.lock();
                 client.sanitize_for_share();
                 *client.share_id.lock() = Some(auth.share_id);
                 *client.share_scope.lock() = Some(auth.scope);
@@ -1226,6 +1227,7 @@ impl Daemon {
                 // `share_authenticated` can never observe `(false, false)`.
                 client.share_authenticated.store(true, Ordering::Release);
                 client.share_pending.store(false, Ordering::Release);
+                drop(_share_guard);
                 Ok(Response::ShareSession(client.share_session_state(false)))
             }
             Err(fail) => {

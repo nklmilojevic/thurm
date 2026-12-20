@@ -388,6 +388,9 @@ impl Daemon {
             agent_stream_deferred: AtomicBool::new(false),
             last_agent_stream_wake_ms: AtomicU64::new(0),
             watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
+            lens_epoch: AtomicU64::new(0),
+            lens_closed: AtomicBool::new(false),
+            lens_quarantined: AtomicBool::new(false),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -433,6 +436,7 @@ impl Daemon {
                 osc_cwd: p.osc_cwd,
                 command_started: None,
                 command_line: None,
+                last_lens_block_id: None,
                 carry: p.carry,
                 forwarded_carry: p.forwarded_carry,
                 pending_input: p.pending_input,
@@ -800,6 +804,7 @@ impl Daemon {
                 stale_seal,
                 stale_persist,
                 wake_kitty_after,
+                snap_lens_epoch,
             ) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
@@ -807,13 +812,25 @@ impl Daemon {
                 }
                 st.output_pgrp = group;
                 let quiet = st.is_hidden();
+                let lens_enabled = !quiet && self.config.read().terminal.command_lenses;
+                st.term.set_lens_capture_enabled(lens_enabled);
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
-                let (stale_seal, stale_persist) = if st.term.take_scrollback_cleared() {
-                    (st.take_suspended_file(), st.take_persisted_scrollback())
-                } else {
-                    (None, None)
-                };
+                let (stale_seal, stale_persist, cleared_surviving_blocks) =
+                    if st.term.take_scrollback_cleared() {
+                        pane.lens_epoch.fetch_add(1, Ordering::Release);
+                        let surviving = st.term.command_block_ids();
+                        // Serialize invalidation and clear notice ordering under pane.state
+                        // (`pane.state -> lenses_notice_lock -> lenses`); file removal stays outside.
+                        self.retain_pane_lenses(pane.id, &surviving);
+                        (
+                            st.take_suspended_file(),
+                            st.take_persisted_scrollback(),
+                            Some(surviving),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
                 let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
                     && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
@@ -830,14 +847,23 @@ impl Daemon {
                 let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
+                let snap_lens_epoch = pane.lens_epoch.load(Ordering::Acquire);
+                let mut events = st.term.drain_events();
+                if let Some(ref surviving) = cleared_surviving_blocks {
+                    events.retain(|ev| match ev {
+                        TermEvent::CommandLensReady(snap) => surviving.contains(&snap.block_id),
+                        _ => true,
+                    });
+                }
                 (
-                    st.term.drain_events(),
+                    events,
                     pending_attach,
                     quiet,
                     has_agent_subs,
                     stale_seal,
                     stale_persist,
                     wake_kitty_after,
+                    snap_lens_epoch,
                 )
             };
             if stale_seal.is_some() {
@@ -860,7 +886,7 @@ impl Daemon {
             if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
-            self.handle_term_events(pane, events);
+            self.handle_term_events(pane, events, snap_lens_epoch);
         }
     }
 
@@ -1017,7 +1043,12 @@ impl Daemon {
         }
     }
 
-    pub(super) fn handle_term_events(&self, pane: &Arc<Pane>, events: Vec<TermEvent>) {
+    pub(super) fn handle_term_events(
+        &self,
+        pane: &Arc<Pane>,
+        events: Vec<TermEvent>,
+        snap_lens_epoch: u64,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -1236,6 +1267,18 @@ impl Daemon {
                             );
                         }
                         st.command_line = None;
+                    }
+                    TermEvent::CommandLensReady(snap) => {
+                        if quiet || !self.config.read().terminal.command_lenses {
+                            continue;
+                        }
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if st.last_lens_block_id == Some(snap.block_id) {
+                            continue;
+                        }
+                        st.last_lens_block_id = Some(snap.block_id);
+                        drop(guard.take());
+                        self.evaluate_command_lens(pane, snap_lens_epoch, *snap);
                     }
                     TermEvent::Progress(p) => {
                         let st = guard.get_or_insert_with(|| pane.state.lock());
@@ -1458,6 +1501,9 @@ impl Daemon {
                 self.remove_sealed_file(stale_seal);
                 self.remove_persistent_sealed_file(stale_persist);
             }
+            pane.lens_closed.store(true, Ordering::Release);
+            pane.lens_quarantined.store(false, Ordering::Release);
+            pane.lens_epoch.fetch_add(1, Ordering::Release);
             self.panes.lock().remove(&pane.id);
             self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();
@@ -1465,6 +1511,7 @@ impl Daemon {
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
             if !self.stopping.load(Ordering::Relaxed) {
                 self.remove_pane_todo(pane.id);
+                self.clear_pane_lenses(pane.id);
             }
         }
         self.state_notify.notify();
