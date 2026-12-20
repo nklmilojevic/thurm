@@ -21409,9 +21409,59 @@ mod ai_and_replay_tests {
             .unwrap();
         assert!(p5_views.as_array().unwrap().is_empty());
 
+        // 13. Undoable close serializes with lenses_notice_lock so an admitted publication cannot
+        // be overtaken by PaneClosed.
+        let p6 = make_pane();
+        p6.state.lock().hold = true;
+        let p6_id = p6.id;
+        let pre_q_epoch = p6.lens_epoch.load(Ordering::Acquire);
+        let (q_client, q_rx) = daemon.add_client();
+        let notice_guard = daemon.ext.lock_lenses_notice_for_test();
+        let d_clone = Arc::clone(&daemon);
+        let qc_clone = Arc::clone(&q_client);
+        let q_handle = std::thread::spawn(move || {
+            d_clone
+                .quarantine_panes_at(&qc_clone, vec![p6_id], 30, Instant::now())
+                .unwrap();
+        });
+        // Wait until the closer thread holds `p6.state` and is blocked on `lenses_notice_lock`
+        // (using `try_lock` so we never invert the `pane.state -> lenses_notice_lock` order).
+        let wait_start = Instant::now();
+        while p6.state.try_lock().is_some() {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert!(
+            !q_handle.is_finished(),
+            "quarantine_panes_at must wait for lenses_notice_lock"
+        );
+        assert!(
+            !p6.lens_quarantined.load(Ordering::Acquire),
+            "lens_quarantined must not flip before acquiring lenses_notice_lock"
+        );
+        let mut saw_early_close = false;
+        while let Ok(msg) = q_rx.try_recv() {
+            if matches!(
+                msg,
+                thurm_proto::ServerMessage::Event(thurm_proto::Event::PaneClosed { pane })
+                    if pane == p6_id
+            ) {
+                saw_early_close = true;
+            }
+        }
+        assert!(
+            !saw_early_close,
+            "PaneClosed must not be emitted before lenses_notice_lock is released"
+        );
+        drop(notice_guard);
+        q_handle.join().unwrap();
+        assert!(p6.lens_quarantined.load(Ordering::Acquire));
+        assert!(p6.lens_epoch.load(Ordering::Acquire) > pre_q_epoch);
+
         for id in [p1.id, p2.id, p3.id, p4.id, p5.id] {
             daemon.close_pane(id);
         }
+        daemon.drain_undo_quarantine();
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }

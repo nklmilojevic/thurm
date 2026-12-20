@@ -70,8 +70,55 @@ fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
     false
 }
 
+/// Returns true when `rg` was invoked with explicit `--heading` and filenames remain enabled.
+fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
+    if cmd.program != "rg" {
+        return false;
+    }
+    let mut heading = false;
+    let mut with_filename = true;
+    let mut skip_value = false;
+    for arg in &cmd.args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "--heading" => heading = true,
+            "--no-heading" => heading = false,
+            "-H" | "--with-filename" => with_filename = true,
+            "-I" | "--no-filename" => with_filename = false,
+            "-e" | "-f" | "-g" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
+            | "--regexp" | "--file" | "--glob" | "--iglob" | "--type" | "--type-not"
+            | "--max-count" | "--after-context" | "--before-context" | "--context"
+            | "--max-columns" | "--threads" | "--replace" | "--color" | "--colors"
+            | "--encoding" | "--max-depth" | "--max-filesize" | "--sort" | "--sortr"
+            | "--context-separator" | "--field-context-separator" | "--field-match-separator"
+            | "--path-separator" => skip_value = true,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                // Grouped short flags (e.g. `-nI`, `-nH`). Flags taking an inline value consume the rest.
+                for ch in s[1..].chars() {
+                    match ch {
+                        'H' => with_filename = true,
+                        'I' => with_filename = false,
+                        'e' | 'f' | 'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r' => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    heading && with_filename
+}
+
 pub fn parse(
-    _cmd: &NormalizedCommand,
+    cmd: &NormalizedCommand,
     lines: &[LensLine],
     _exit_code: Option<i32>,
 ) -> Option<Vec<WidgetNode>> {
@@ -79,6 +126,7 @@ pub fn parse(
         return None;
     }
 
+    let explicit_heading = explicit_heading_with_filenames(cmd);
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
@@ -97,7 +145,7 @@ pub fn parse(
         if expect_heading
             && parse_match_line(t).is_none()
             && parse_heading_match_line(t).is_none()
-            && !is_heading_context_line(t)
+            && (explicit_heading || !is_heading_context_line(t))
             && heading_group_has_match(lines, idx + 1)
         {
             current_file = Some(t.to_owned());

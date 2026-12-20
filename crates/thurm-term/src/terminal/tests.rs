@@ -6031,3 +6031,175 @@ fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_bou
     assert_eq!(all[1].1.line, top + 2_048);
     assert_eq!(all[2].0.line, top + 2_546);
 }
+
+#[test]
+fn grid_fallback_preserves_escaped_trailing_space_and_allows_late_633e() {
+    // 1. No 633;E: grid fallback keeps escaped trailing space in lens_command_line.
+    let mut t = term(80, 10);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07rg foo\\ \x1b]133;C\x07\r\nout\r\n\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    assert_eq!(snap.command_line.as_deref(), Some("rg foo\\ "));
+    let blocks = t.command_blocks();
+    assert_eq!(blocks[0].command, "rg foo\\");
+
+    // 2. Late 633;E after 133;C overrides grid-derived lens_command_line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07rg bar\\\x1b]133;C\x07\x1b]633;E;rg bar\\ \x07\r\nout\r\n\x1b]133;D;0\x07",
+    );
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot with late 633;E");
+    assert_eq!(snap2.command_line.as_deref(), Some("rg bar\\ "));
+}
+
+#[test]
+fn tab_boundaries_stay_aligned_across_wrap_and_rejoin_resize() {
+    let mut t = term(26, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // Wraps across two rows at width 26 with tabs on both physical rows.
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Widen so the wrapped logical line rejoins onto a single row before OSC 133;D.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    let line = snap.lines.first().expect("gh pr list line");
+    assert_eq!(
+        line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "text={:?}",
+        line.text
+    );
+
+    // Overwriting one tab cell suppresses partial tab_fields for that logical line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"1\t2\t3\rXXXX\r\n\x1b]133;D;0\x07");
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot 2");
+    assert!(
+        snap2.lines[0].tab_fields.is_empty(),
+        "overwritten tab must drop partial tab_fields: {:?}",
+        snap2.lines[0]
+    );
+}
+
+#[test]
+fn attach_mid_command_after_output_start_evicted_retains_surviving_output() {
+    let mut src = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;seq 1 20\x07\r\n\x1b]133;C\x07");
+    for i in 1..=20 {
+        src.advance(format!("line-{i:02}\r\n").as_bytes());
+    }
+    let replay = src.capture_attach_snapshot().serialize();
+
+    // Smaller-scrollback client only retains the tail of the running command's output.
+    let mut dst = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 4,
+            ..Default::default()
+        },
+    );
+    dst.replay(&replay);
+    // Finish at column 0 after a newline.
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(out.contains("line-20"), "surviving output lost: {out:?}");
+}
+
+#[test]
+fn attach_mid_command_preserves_display_command_label_and_safe_encoding() {
+    let mut src = term(80, 12);
+    // Include `;` (escaped as `\x3b` per OSC 633;E) and trailing escaped space: display command
+    // strips trailing space, and lens_command_line must NOT leak through block_active.
+    src.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;echo a\\x3b printf x\\\\ \x07\r\n\x1b]133;C\x07running\r\n",
+    );
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(80, 12);
+    dst.replay(&replay);
+    assert!(
+        dst.blocks.back().unwrap().lens_command_line.is_none(),
+        "block_active must not transmit lens_command_line"
+    );
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].command, "echo a; printf x\\");
+}
+
+#[test]
+fn attach_inline_command_preserves_pre_c_tail_hash_for_right_prompt() {
+    let mut src = term(40, 8);
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true");
+    // Draw a right prompt on the same row past the cursor, then return cursor to after `true`.
+    src.advance(b"\x1b[1;35HRIGHT\x1b[1;7H\x1b]133;C\x07");
+    // Snapshot mid-command while inline command is still running on the prompt row.
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(40, 8);
+    dst.replay(&replay);
+    // Move to next row col 0 without modifying the right prompt tail, then finish.
+    dst.advance(b"\r\n\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(
+        out.is_empty(),
+        "untouched right prompt must not be treated as output after attach: {out:?}"
+    );
+}

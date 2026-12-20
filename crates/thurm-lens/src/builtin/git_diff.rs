@@ -20,16 +20,18 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
 }
 
 fn has_custom_output_indicator(args: &[String]) -> bool {
+    const INDICATORS: [&str; 3] = [
+        "--output-indicator-new",
+        "--output-indicator-old",
+        "--output-indicator-context",
+    ];
     for arg in args {
         if arg == "--" {
             break;
         }
-        if matches!(
-            arg.as_str(),
-            "--output-indicator-new" | "--output-indicator-old" | "--output-indicator-context"
-        ) || arg.starts_with("--output-indicator-new=")
-            || arg.starts_with("--output-indicator-old=")
-            || arg.starts_with("--output-indicator-context=")
+        let opt = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if opt.starts_with("--output-indicator-")
+            && INDICATORS.iter().any(|full| full.starts_with(opt))
         {
             return true;
         }

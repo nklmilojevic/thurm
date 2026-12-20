@@ -424,8 +424,7 @@ impl Daemon {
                     st.quarantined = true;
                     st.restoring = false;
                     st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
-                    pane.lens_quarantined.store(true, Ordering::Release);
-                    pane.lens_epoch.fetch_add(1, Ordering::Release);
+                    self.quarantine_pane_lenses(&pane);
                     st.note_activity();
                     st.cancel_suspending();
                     st.last_broadcast_shell_title = None;

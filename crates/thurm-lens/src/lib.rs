@@ -974,4 +974,113 @@ mod tests {
         assert!(wrapped_hidden[0].text.contains("pub "));
         assert!(wrapped_hidden[0].text.contains(" end"));
     }
+
+    #[test]
+    fn kritika_round3_lens_regressions() {
+        // cargo.test: captured prose and indented `test result:` lines are not summary boundaries.
+        let ct = apply_builtin_lens(
+            "cargo test",
+            concat!(
+                "test real::failing ... FAILED\n\n",
+                "failures:\n\n",
+                "---- real::failing stdout ----\n",
+                "failures:\n",
+                "    fake_from_stdout\n",
+                "test result: prose mentioning 99 passed; 0 failed; 0 ignored\n",
+                "    test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n",
+                "failures:\n",
+                "    real::failing\n\n",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+            )
+            .as_bytes(),
+            Some(101),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items: ct_stats } = &ct.nodes[0] else { panic!() };
+        assert_eq!(ct_stats[1].value, "0"); // Passed
+        assert_eq!(ct_stats[2].value, "1"); // Failed
+        let WidgetNode::List { items, .. } = ct
+            .nodes
+            .iter()
+            .find(|n| matches!(n, WidgetNode::List { .. }))
+            .expect("failed tests list")
+        else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "real::failing");
+        let code = ct
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                WidgetNode::Code { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("failure output code");
+        assert!(code.contains("test result: prose mentioning 99 passed"), "{code:?}");
+
+        // git.diff: abbreviated --output-indicator-* options before `--` return None, after `--` stay parsed.
+        let sample_diff = b"diff --git a/f.rs b/f.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+        for cmd in [
+            "git diff --output-indicator-c=.",
+            "git diff --output-indicator-c .",
+            "git diff --output-indicator-n=+",
+            "git diff --output-indicator-o=-",
+            "git diff --output-indicator-new=x",
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, sample_diff, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for {cmd}"
+            );
+        }
+        assert!(
+            apply_builtin_lens("git diff -- --output-indicator-c=.", sample_diff, Some(0), &[])
+                .unwrap()
+                .is_some()
+        );
+
+        // search.rg: explicit `--heading` with filenames enabled keeps `2026-notes.txt` heading.
+        let rg_digits = apply_builtin_lens(
+            "rg --heading -n needle",
+            b"2026-notes.txt\n10:needle one\n\nsrc/lib.rs\n4:needle two\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items: rg_stats } = &rg_digits.nodes[0] else { panic!() };
+        assert_eq!(rg_stats[0].value, "2");
+        assert_eq!(rg_stats[1].value, "2");
+        let WidgetNode::Table { rows, .. } = &rg_digits.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("2026-notes.txt", "10"));
+        assert_eq!((rows[1].cells[0].as_str(), rows[1].cells[1].as_str()), ("src/lib.rs", "4"));
+
+        // Leading context before a match is still preserved when heading mode has context.
+        let rg_digits_ctx = apply_builtin_lens(
+            "rg --heading -n -B 1 needle",
+            b"2026-notes.txt\n9-context line\n10:needle one\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_digits_ctx.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("2026-notes.txt", "10"));
+
+        // Without explicit `--heading`, a bare `9-context` line is still not treated as a filename heading.
+        let rg_no_heading = apply_builtin_lens(
+            "rg -n -B 1 needle",
+            b"9-context\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_no_heading.is_none());
+    }
 }

@@ -2648,6 +2648,15 @@ impl Daemon {
         }
     }
 
+    /// Marks a pane quarantined for lenses and advances its epoch under `lenses_notice_lock` so
+    /// an admitted publication completes before `PaneClosed` and later commits see the new epoch.
+    /// Callers holding `pane.state` preserve the `pane.state -> lenses_notice_lock` lock order.
+    pub(super) fn quarantine_pane_lenses(&self, pane: &super::Pane) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        pane.lens_quarantined.store(true, Ordering::Release);
+        pane.lens_epoch.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn retain_pane_lenses(&self, pane: PaneId, surviving_ids: &[u64]) {
         let _notice_guard = self.ext.lenses_notice_lock.lock();
         let notices = self.ext.lenses.lock().retain_pane(pane, surviving_ids);

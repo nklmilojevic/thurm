@@ -22,6 +22,12 @@ pub enum BlockPhase {
     Finished,
 }
 
+pub(crate) struct TabSpan {
+    pub(crate) start: vt::Tracked,
+    pub(crate) last: vt::Tracked,
+    pub(crate) width: usize,
+}
+
 pub struct CommandBlock {
     pub id: u64,
     /// Authoritative daemon-assigned block ID when synchronized via attach replay.
@@ -30,6 +36,8 @@ pub struct CommandBlock {
     pub command_line: Option<String>,
     /// Sanitized command line preserving trailing spaces for lens matching (e.g. `rg foo\ `).
     pub(crate) lens_command_line: Option<String>,
+    /// True when `lens_command_line` came from the input grid fallback rather than `633;E`.
+    pub(crate) lens_command_from_grid: bool,
     pub exit_code: Option<i32>,
     pub started_at: Option<web_time::Instant>,
     pub finished_at: Option<web_time::Instant>,
@@ -54,8 +62,8 @@ pub struct CommandBlock {
     pub(crate) command_end_anchor: Option<vt::Tracked>,
     pub(crate) output_anchor: Option<vt::Tracked>,
     pub(crate) end_anchor: Option<vt::Tracked>,
-    /// Unoverwritten horizontal tab column spans `(start_col, end_col)` per tracked row.
-    pub(crate) tab_rows: Vec<(vt::Tracked, Vec<(usize, usize)>)>,
+    /// Reflow-aware tracked endpoints `(first_cell, last_cell, width)` for each horizontal tab.
+    pub(crate) tab_spans: Vec<TabSpan>,
 }
 
 /// Resolved snapshot-relative / history-relative coordinates emitted for FFI/UI.

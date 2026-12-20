@@ -15,9 +15,9 @@ use web_time::Instant;
 use crate::blocks::{
     BlockFailureContext, BlockLensLine, BlockLensLink, BlockPhase, CommandBlock, CommandBlockView,
     CommandLensSnapshot, FoldProjection, MAX_BLOCK_EXTRACT_BYTES, MAX_COMMAND_BLOCKS,
-    MAX_FAILURE_CONTEXT_BYTES, MAX_FAILURE_CONTEXT_LINES, ProjectedRow, sanitize_command_line,
-    sanitize_command_line_preserve_trailing, split_tab_fields,
-    sanitize_failure_text, sanitize_single_line, truncate_utf8, truncate_utf8_tail,
+    MAX_COMMAND_LINE_BYTES, MAX_FAILURE_CONTEXT_BYTES, MAX_FAILURE_CONTEXT_LINES, ProjectedRow,
+    TabSpan, sanitize_command_line, sanitize_command_line_preserve_trailing, sanitize_failure_text,
+    sanitize_single_line, split_tab_fields, truncate_utf8, truncate_utf8_tail,
 };
 
 use crate::copy_mode::{
@@ -656,8 +656,32 @@ struct AttachActiveBlock {
     cmd_end: Option<(usize, usize)>,
     output_row: Option<usize>,
     inline_output_col: Option<usize>,
+    pre_c_tail_hash: Option<u64>,
+    command_line: Option<String>,
     has_output: bool,
     used_alt_screen: bool,
+}
+
+fn encode_replay_command_line(cmd: &str) -> String {
+    use base64::Engine;
+    if cmd.is_empty() {
+        return String::new();
+    }
+    base64::engine::general_purpose::STANDARD.encode(cmd.as_bytes())
+}
+
+fn decode_replay_command_line(encoded: &str) -> Option<String> {
+    use base64::Engine;
+    const MAX_ENCODED_LEN: usize = MAX_COMMAND_LINE_BYTES.div_ceil(3) * 4;
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_LEN {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
+    let clean = sanitize_command_line(&raw);
+    (!clean.is_empty()).then_some(clean)
 }
 
 pub struct AttachSnapshot {
@@ -721,8 +745,15 @@ impl AttachSnapshot {
                 Some((r, c)) => (r.to_string(), c.to_string()),
                 None => (String::new(), String::new()),
             };
+            let pre_hash_s = active
+                .pre_c_tail_hash
+                .map_or_else(String::new, |h| h.to_string());
+            let cmd_s = active
+                .command_line
+                .as_deref()
+                .map_or_else(String::new, encode_replay_command_line);
             out.push_str(&format!(
-                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{}\x07",
+                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{};{};{}\x07",
                 active.id,
                 phase_num,
                 opt_usize(active.prompt_row),
@@ -733,6 +764,8 @@ impl AttachSnapshot {
                 total_rows,
                 u8::from(active.has_output),
                 u8::from(active.used_alt_screen),
+                pre_hash_s,
+                cmd_s,
             ));
         };
         if let Some(prompt) = self.prompt {
@@ -2369,14 +2402,20 @@ impl Terminal {
         let lens_clean = sanitize_command_line_preserve_trailing(cmd);
         if let Some(last) = self.blocks.back_mut()
             && last.phase == BlockPhase::Running
-            && last.command_line.as_ref().is_none_or(String::is_empty)
+            && (last.command_line.as_ref().is_none_or(String::is_empty)
+                || last.lens_command_from_grid)
             && !lens_clean.is_empty()
         {
-            if !clean.is_empty() {
+            let mut updated_display = false;
+            if !clean.is_empty() && last.command_line.as_ref().is_none_or(String::is_empty) {
                 last.command_line = Some(clean);
+                updated_display = true;
             }
             last.lens_command_line = Some(lens_clean);
-            self.bump_blocks_generation();
+            last.lens_command_from_grid = false;
+            if updated_display {
+                self.bump_blocks_generation();
+            }
             return;
         }
         self.pending_command_line = Some(clean);
@@ -2436,7 +2475,8 @@ impl Terminal {
             last.command_end_anchor = None;
             last.command_line = None;
             last.lens_command_line = None;
-            last.tab_rows.clear();
+            last.lens_command_from_grid = false;
+            last.tab_spans.clear();
             last.inline_output_col = None;
             last.pre_c_tail_hash = None;
             last.last_end_row = prompt_abs;
@@ -2457,6 +2497,7 @@ impl Terminal {
             phase: BlockPhase::Prompt,
             command_line: None,
             lens_command_line: None,
+            lens_command_from_grid: false,
             exit_code: None,
             started_at: None,
             finished_at: None,
@@ -2476,7 +2517,7 @@ impl Terminal {
             command_end_anchor: None,
             output_anchor: None,
             end_anchor: None,
-            tab_rows: Vec::new(),
+            tab_spans: Vec::new(),
         });
     }
 
@@ -2538,6 +2579,7 @@ impl Terminal {
                 phase: BlockPhase::Prompt,
                 command_line: None,
                 lens_command_line: None,
+                lens_command_from_grid: false,
                 exit_code: None,
                 started_at: None,
                 finished_at: None,
@@ -2557,7 +2599,7 @@ impl Terminal {
                 command_end_anchor: None,
                 output_anchor: None,
                 end_anchor: None,
-                tab_rows: Vec::new(),
+                tab_spans: Vec::new(),
             });
         }
 
@@ -2585,22 +2627,28 @@ impl Terminal {
             (in_pt, pr_line)
         };
 
-        let fallback = if pending.is_none() {
-            input_pt.and_then(|(ix, iy)| {
-                let start = Point::new(
-                    iy as i32 - history as i32,
-                    (ix as usize).min(self.cols - 1),
-                );
-                if start <= cursor && cursor.line - start.line <= 8 {
-                    let raw = text_between(&mut Rows::new(self), start, cursor, true);
-                    let clean = sanitize_command_line(raw.trim_end());
-                    (!clean.is_empty()).then_some(clean)
-                } else {
-                    None
-                }
-            })
+        let (fallback, lens_fallback) = if pending.is_none() {
+            input_pt
+                .and_then(|(ix, iy)| {
+                    let start = Point::new(
+                        iy as i32 - history as i32,
+                        (ix as usize).min(self.cols - 1),
+                    );
+                    if start <= cursor && cursor.line - start.line <= 8 {
+                        let raw = text_between(&mut Rows::new(self), start, cursor, true);
+                        let clean = sanitize_command_line(raw.trim_end());
+                        if clean.is_empty() {
+                            return None;
+                        }
+                        let lens_clean = sanitize_command_line_preserve_trailing(&raw);
+                        Some((Some(clean), (!lens_clean.is_empty()).then_some(lens_clean)))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
 
         let post_newline_c = cursor.col == 0 && cursor.line > prompt_line;
@@ -2626,10 +2674,12 @@ impl Terminal {
         let output_abs = (history as i64 + cursor.line as i64).max(0) as usize;
 
         if let Some(last) = self.blocks.back_mut() {
+            let from_grid = pending_lens.is_none() && lens_fallback.is_some();
             let cmd = pending.or(fallback);
-            last.lens_command_line = pending_lens.or_else(|| cmd.clone());
+            last.lens_command_line = pending_lens.or(lens_fallback).or_else(|| cmd.clone());
+            last.lens_command_from_grid = from_grid;
             last.command_line = cmd;
-            last.tab_rows.clear();
+            last.tab_spans.clear();
             last.command_end_anchor = cmd_end_anchor;
             last.output_anchor = output_anchor;
             last.output_below_prompt = output_below_prompt;
@@ -2671,8 +2721,7 @@ impl Terminal {
             self.vt.write(bytes);
             return;
         }
-        const MAX_TAB_ROWS_PER_BLOCK: usize = 256;
-        const MAX_TAB_SPANS_PER_ROW: usize = 32;
+        const MAX_TAB_SPANS_PER_BLOCK: usize = 256 * 32;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ScanState {
             Ground,
@@ -2697,26 +2746,16 @@ impl Terminal {
                         let after = self.cursor_point();
                         let after_abs = self.vt.history() as i32 + after.line;
                         if after_abs == before_abs && after.col > before.col {
-                            let same_row = self
-                                .blocks
-                                .back()
-                                .and_then(|b| b.tab_rows.last())
-                                .and_then(|(p, _)| p.screen_point())
-                                .is_some_and(|(_, y)| y as i32 == before_abs);
-                            let pin = (!same_row).then(|| self.track(Point::new(before.line, 0)));
-                            if let Some(block) = self.blocks.back_mut()
+                            let width = after.col - before.col;
+                            let start_pin = self.track(Point::new(before.line, before.col));
+                            let last_pin = self.track(Point::new(before.line, after.col - 1));
+                            if let (Some(start), Some(last)) = (start_pin, last_pin)
+                                && let Some(block) = self.blocks.back_mut()
                                 && block.phase == BlockPhase::Running
                                 && !block.used_alt_screen
+                                && block.tab_spans.len() < MAX_TAB_SPANS_PER_BLOCK
                             {
-                                if same_row && let Some((_, spans)) = block.tab_rows.last_mut() {
-                                    if spans.len() < MAX_TAB_SPANS_PER_ROW {
-                                        spans.push((before.col, after.col));
-                                    }
-                                } else if let Some(Some(p)) = pin
-                                    && block.tab_rows.len() < MAX_TAB_ROWS_PER_BLOCK
-                                {
-                                    block.tab_rows.push((p, vec![(before.col, after.col)]));
-                                }
+                                block.tab_spans.push(TabSpan { start, last, width });
                             }
                         }
                         seg_start = i + 1;
@@ -2860,6 +2899,7 @@ impl Terminal {
                 phase: BlockPhase::Finished,
                 command_line: None,
                 lens_command_line: None,
+                lens_command_from_grid: false,
                 exit_code,
                 started_at: None,
                 finished_at: None,
@@ -2879,7 +2919,7 @@ impl Terminal {
                 command_end_anchor,
                 output_anchor,
                 end_anchor,
-                tab_rows: Vec::new(),
+                tab_spans: Vec::new(),
             });
             return;
         }
@@ -2905,6 +2945,14 @@ impl Terminal {
             let source_total = parse_opt(parts.next());
             let has_out = parts.next().and_then(|s| s.parse::<u8>().ok()).is_some_and(|v| v != 0);
             let used_alt = parts.next().and_then(|s| s.parse::<u8>().ok()).is_some_and(|v| v != 0);
+            let pre_c_tail_hash_raw = parts
+                .next()
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.parse::<u64>().ok());
+            let command_line = parts
+                .next()
+                .filter(|v| !v.is_empty())
+                .and_then(decode_replay_command_line);
             if self.blocks.iter().any(|b| b.id == id) {
                 return;
             }
@@ -2932,12 +2980,31 @@ impl Terminal {
                 (Some(r), Some(c)) => track_abs(r, c),
                 _ => None,
             };
-            let rebased_out = o_row.and_then(rebase_row);
-            let output_anchor = o_row.and_then(|r| track_abs(r, 0));
-            let inline_output_col = if rebased_out.is_some() {
-                inline_col_raw.map(|c| c.min(self.cols.saturating_sub(1)))
+            let (rebased_out, out_evicted_head) = match (o_row, source_total) {
+                (Some(r), Some(_)) => {
+                    let mapped = r as isize - delta;
+                    if mapped < 0 {
+                        (Some(0), true)
+                    } else if mapped < total as isize {
+                        (Some(mapped as usize), false)
+                    } else {
+                        (None, false)
+                    }
+                }
+                (Some(r), None) => (Some(r.min(total - 1)), false),
+                (None, _) => (None, false),
+            };
+            let output_anchor = rebased_out.and_then(|mapped| {
+                let line = mapped as i32 - history;
+                self.track(Point::new(line, 0))
+            });
+            let (inline_output_col, pre_c_tail_hash) = if rebased_out.is_some() && !out_evicted_head
+            {
+                let col = inline_col_raw.map(|c| c.min(self.cols.saturating_sub(1)));
+                let hash = col.and(pre_c_tail_hash_raw);
+                (col, hash)
             } else {
-                None
+                (None, None)
             };
             let output_below_prompt = match (o_row, ce_row) {
                 (Some(o), Some(ce)) => o > ce,
@@ -2954,8 +3021,9 @@ impl Terminal {
                 id,
                 daemon_id: Some(id),
                 phase,
-                command_line: None,
+                command_line,
                 lens_command_line: None,
+                lens_command_from_grid: false,
                 exit_code: None,
                 started_at: None,
                 finished_at: None,
@@ -2965,7 +3033,7 @@ impl Terminal {
                 used_alt_screen: used_alt,
                 output_below_prompt,
                 inline_output_col,
-                pre_c_tail_hash: None,
+                pre_c_tail_hash,
                 last_end_row,
                 end_col: 0,
                 zero_sb_anchor_scroll: self.zero_sb_scrolled_total,
@@ -2975,7 +3043,7 @@ impl Terminal {
                 command_end_anchor,
                 output_anchor,
                 end_anchor: None,
-                tab_rows: Vec::new(),
+                tab_spans: Vec::new(),
             });
         }
     }
@@ -3699,11 +3767,35 @@ impl Terminal {
         const MAX_LENS_LINKS_BYTES: usize = 128 * 1024;
         const MAX_LENS_LINK_SPANS: usize = 1024;
         let history = self.vt.history() as i32;
-        let mut tab_map: std::collections::BTreeMap<i32, &[(usize, usize)]> =
+        let mut tab_map: std::collections::BTreeMap<i32, Vec<(usize, usize)>> =
             std::collections::BTreeMap::new();
-        for (pin, spans) in &block.tab_rows {
-            if let Some((_, y)) = pin.screen_point() {
-                tab_map.insert(y as i32 - history, spans.as_slice());
+        let mut invalid_tab_rows: std::collections::BTreeSet<i32> =
+            std::collections::BTreeSet::new();
+        for span in &block.tab_spans {
+            match (span.start.screen_point(), span.last.screen_point()) {
+                (Some((sx, sy)), Some((lx, ly))) => {
+                    let s_row = sy as i32 - history;
+                    let l_row = ly as i32 - history;
+                    if sy == ly
+                        && lx >= sx
+                        && (usize::from(lx - sx) + 1) == span.width
+                    {
+                        tab_map
+                            .entry(s_row)
+                            .or_default()
+                            .push((usize::from(sx), usize::from(lx) + 1));
+                    } else {
+                        invalid_tab_rows.insert(s_row);
+                        invalid_tab_rows.insert(l_row);
+                    }
+                }
+                (Some((_, sy)), None) => {
+                    invalid_tab_rows.insert(sy as i32 - history);
+                }
+                (None, Some((_, ly))) => {
+                    invalid_tab_rows.insert(ly as i32 - history);
+                }
+                (None, None) => {}
             }
         }
         let batch_rows = i64::try_from(capped_max.clamp(16, 256)).unwrap_or(256);
@@ -3711,21 +3803,23 @@ impl Terminal {
         let mut lines: Vec<BlockLensLine> = Vec::new();
         let mut current = BlockLensLine::default();
         let mut current_tabs: Vec<(usize, usize)> = Vec::new();
+        let mut current_tabs_invalid = false;
         let mut bytes_used = 0usize;
         let mut link_bytes_left = MAX_LENS_LINKS_BYTES;
         let mut link_spans_left = MAX_LENS_LINK_SPANS;
         let mut first_row = true;
         let mut batch_start = i64::from(start_line);
         let end_i64 = i64::from(end_line);
-        let finalize_tabs = |line: &mut BlockLensLine, tabs: &mut Vec<(usize, usize)>| {
-            if tabs.is_empty() {
-                return;
-            }
-            tabs.sort_unstable();
-            tabs.dedup();
-            line.tab_fields = split_tab_fields(&line.text, tabs);
-            tabs.clear();
-        };
+        let finalize_tabs =
+            |line: &mut BlockLensLine, tabs: &mut Vec<(usize, usize)>, invalid: &mut bool| {
+                if !*invalid && !tabs.is_empty() {
+                    tabs.sort_unstable();
+                    tabs.dedup();
+                    line.tab_fields = split_tab_fields(&line.text, tabs);
+                }
+                tabs.clear();
+                *invalid = false;
+            };
         'outer: while batch_start <= end_i64 {
             let batch_end = (batch_start + batch_rows - 1).min(end_i64);
             let batch_refs = self.line_refs(batch_start as i32, batch_end as i32);
@@ -3737,13 +3831,16 @@ impl Terminal {
                 } else {
                     0
                 };
-                let row_tab_spans = tab_map.get(&line).copied().unwrap_or(&[]);
+                if invalid_tab_rows.contains(&line) {
+                    current_tabs_invalid = true;
+                }
+                let row_tab_spans = tab_map.get(&line).map_or(&[][..], Vec::as_slice);
                 let r0 = batch_refs
                     .as_ref()
                     .and_then(|refs| refs.get(offset))
                     .copied()
                     .or_else(|| self.row_ref(line));
-                let (row_text, row_links, row_tabs, wrapped) = match r0 {
+                let (row_text, row_links, row_tabs, had_invalid_tab, wrapped) = match r0 {
                     Some(r0) => self.extract_row_lens_at(
                         &r0,
                         col0,
@@ -3752,8 +3849,11 @@ impl Terminal {
                         &mut link_bytes_left,
                         &mut link_spans_left,
                     ),
-                    None => (String::new(), Vec::new(), Vec::new(), false),
+                    None => (String::new(), Vec::new(), Vec::new(), !row_tab_spans.is_empty(), false),
                 };
+                if had_invalid_tab {
+                    current_tabs_invalid = true;
+                }
                 let remaining = capped_max.saturating_sub(bytes_used);
                 if row_text.len() > remaining {
                     let prefix = truncate_utf8(&row_text, remaining);
@@ -3773,9 +3873,14 @@ impl Terminal {
                     for (s, e) in row_tabs {
                         if e <= prefix_chars {
                             current_tabs.push((s + offset_chars, e + offset_chars));
+                        } else {
+                            current_tabs_invalid = true;
                         }
                     }
-                    finalize_tabs(&mut current, &mut current_tabs);
+                    if wrapped {
+                        current_tabs_invalid = true;
+                    }
+                    finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
                     lines.push(std::mem::take(&mut current));
                     break 'outer;
                 }
@@ -3801,7 +3906,7 @@ impl Terminal {
                     current_tabs.push((s + offset_chars, e + offset_chars));
                 }
                 if !wrapped {
-                    finalize_tabs(&mut current, &mut current_tabs);
+                    finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
                     lines.push(std::mem::take(&mut current));
                     bytes_used = bytes_used.saturating_add(1);
                     if bytes_used >= capped_max {
@@ -3812,7 +3917,7 @@ impl Terminal {
             batch_start = batch_end + 1;
         }
         if !current.text.is_empty() {
-            finalize_tabs(&mut current, &mut current_tabs);
+            finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
             lines.push(current);
         }
         while lines.last().is_some_and(|l| l.text.trim().is_empty()) {
@@ -3829,12 +3934,12 @@ impl Terminal {
         row_tab_spans: &[(usize, usize)],
         link_bytes_left: &mut usize,
         link_spans_left: &mut usize,
-    ) -> (String, Vec<BlockLensLink>, Vec<(usize, usize)>, bool) {
+    ) -> (String, Vec<BlockLensLink>, Vec<(usize, usize)>, bool, bool) {
         let links_enabled =
             vt::row_has_hyperlink(r0) && *link_bytes_left > 0 && *link_spans_left > 0;
         if !links_enabled && row_tab_spans.is_empty() {
             let (text, wrapped) = self.extract_row_plain_at(r0, start_col, styles);
-            return (text, Vec::new(), Vec::new(), wrapped);
+            return (text, Vec::new(), Vec::new(), false, wrapped);
         }
         const MAX_LINKS_PER_LINE: usize = 64;
         const LINK_SPAN_OVERHEAD: usize = 32;
@@ -3985,9 +4090,11 @@ impl Terminal {
         }
         let max_chars = text.chars().count();
         let mut accepted_tabs = Vec::new();
+        let mut had_invalid_tab = false;
         if let Some(tt) = track_tabs {
             for &(ts, te) in row_tab_spans {
                 if ts < start_col || te <= ts {
+                    had_invalid_tab = true;
                     continue;
                 }
                 let expected = te - ts;
@@ -4010,11 +4117,15 @@ impl Terminal {
                     let ec = sc + expected;
                     if ec <= max_chars {
                         accepted_tabs.push((sc, ec));
+                    } else {
+                        had_invalid_tab = true;
                     }
+                } else {
+                    had_invalid_tab = true;
                 }
             }
         }
-        (text, links, accepted_tabs, wrapped)
+        (text, links, accepted_tabs, had_invalid_tab, wrapped)
     }
 
     /// Returns `(block_id, command_line, exit_code, concealed_blanked_output)` for the most
@@ -6621,6 +6732,8 @@ impl Terminal {
                     .and_then(|t| t.screen_point())
                     .map(|(_, y)| y as usize),
                 inline_output_col: b.inline_output_col,
+                pre_c_tail_hash: b.pre_c_tail_hash,
+                command_line: b.command_line.clone(),
                 has_output: b.has_output,
                 used_alt_screen: b.used_alt_screen,
             });

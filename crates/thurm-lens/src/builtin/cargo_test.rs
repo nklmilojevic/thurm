@@ -18,14 +18,37 @@ enum LibtestSection {
     Names,
 }
 
-fn parse_count_before(line: &str, keyword: &str) -> Option<usize> {
-    let idx = line.find(keyword)?;
-    let prefix = line[..idx].trim_end();
-    prefix
-        .rsplit(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+fn parse_libtest_field(field: &str, suffix: &str) -> Option<usize> {
+    field.trim().strip_suffix(suffix)?.parse::<usize>().ok()
+}
+
+/// Parses an unindented libtest summary line such as:
+/// `test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s`
+/// Returns `(passed, failed, ignored)` and rejects indented or prose lines.
+fn parse_libtest_summary(line: &str) -> Option<(usize, usize, usize)> {
+    let after_prefix = line.trim_end().strip_prefix("test result: ")?;
+    let rest = after_prefix
+        .strip_prefix("ok. ")
+        .or_else(|| after_prefix.strip_prefix("FAILED. "))?;
+    let mut fields = rest.split(';');
+    let passed = parse_libtest_field(fields.next()?, " passed")?;
+    let failed = parse_libtest_field(fields.next()?, " failed")?;
+    let ignored = parse_libtest_field(fields.next()?, " ignored")?;
+    for extra in fields {
+        let f = extra.trim();
+        let valid = parse_libtest_field(f, " measured").is_some()
+            || parse_libtest_field(f, " filtered out").is_some()
+            || f.strip_prefix("finished in ").is_some_and(|dur| {
+                let Some(num) = dur.strip_suffix('s') else {
+                    return false;
+                };
+                !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            });
+        if !valid {
+            return None;
+        }
+    }
+    Some((passed, failed, ignored))
 }
 
 /// Removes top-level parenthetical breakdowns from nextest summary stats, e.g.
@@ -118,7 +141,7 @@ pub fn parse(
     // `failure_output` instead of switching prematurely to `Names`.
     let mut name_header_indices: HashSet<usize> = HashSet::new();
     for (i, line) in lines.iter().enumerate() {
-        if !line.text.trim().starts_with("test result:") {
+        if parse_libtest_summary(&line.text).is_none() {
             continue;
         }
         let mut j = i;
@@ -138,18 +161,12 @@ pub fn parse(
         let t = line.text.trim();
         // Standard `cargo test` summary:
         // `test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out`
-        if let Some(rest) = t.strip_prefix("test result:") {
+        if let Some((p, f, ig)) = parse_libtest_summary(&line.text) {
             saw_libtest_summary = true;
             section = LibtestSection::None;
-            if let Some(n) = parse_count_before(rest, " passed") {
-                passed = passed.checked_add(n)?;
-            }
-            if let Some(n) = parse_count_before(rest, " failed") {
-                failed = failed.checked_add(n)?;
-            }
-            if let Some(n) = parse_count_before(rest, " ignored") {
-                ignored = ignored.checked_add(n)?;
-            }
+            passed = passed.checked_add(p)?;
+            failed = failed.checked_add(f)?;
+            ignored = ignored.checked_add(ig)?;
             continue;
         }
         // `cargo nextest` summary:
