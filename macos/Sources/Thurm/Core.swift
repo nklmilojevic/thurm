@@ -1570,6 +1570,27 @@ final class Core {
         return (try? JSONDecoder().decode([CommandBlockInfo].self, from: data)) ?? []
     }
 
+    // MARK: In-Band Rich Flow Output Cards
+
+    /// Snapshot-paired flow-card change token matching the latest published grid frame.
+    /// Compare for equality only; it can reset when the local terminal is replaced and returns 0
+    /// on the alternate screen or before the first published frame.
+    func flowGeneration(_ pane: PaneKey) -> UInt64 {
+        guard let c = clients[pane.host] else { return 0 }
+        return thurm_pane_flow_generation(c, pane.id)
+    }
+
+    /// Flow cards captured with the latest published grid frame (never exposing DEC 2026
+    /// synchronized-update state ahead of the displayed grid).
+    func flowCards(_ pane: PaneKey) -> [FlowCardInfo] {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_flow_cards_json(c, pane.id)
+        else { return [] }
+        defer { thurm_string_free(raw) }
+        guard let data = String(cString: raw).data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([FlowCardInfo].self, from: data)) ?? []
+    }
+
     @discardableResult
     func toggleCommandBlockFold(_ pane: PaneKey, blockId: UInt64) -> Bool? {
         guard let c = clients[pane.host] else { return nil }

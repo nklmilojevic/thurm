@@ -117,7 +117,15 @@ import {
   resetFontPrefs,
   saveFontPrefs,
 } from "./prefs";
-import { type DrawMeta, type Metrics, PaneView, cssColor, measure } from "./render";
+import {
+  type FlowOverlayState,
+  type WebFlowCard,
+  applyFlowFrameUpdate,
+  hideFlowOverlay,
+  hideFlowOverlayForTab,
+  syncFlowOverlayState,
+} from "./flow-overlay";
+import { type DrawMeta, type Metrics, PaneView, TERM_MODE_ALT_SCREEN, cssColor, measure } from "./render";
 import {
   type PeerPresence,
   type ShareBootstrap,
@@ -335,10 +343,38 @@ let metrics: Metrics;
 let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
+
 const views = new Map<
   number,
-  { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean; lastBg?: number }
+  {
+    view: PaneView;
+    el: HTMLElement;
+    cols: number;
+    rows: number;
+    hidden: boolean;
+    lastBg?: number;
+  } & FlowOverlayState
 >();
+
+function flowSyncHosts() {
+  return {
+    outsideBar: document.getElementById("flow-card-bar"),
+    drawer: document.getElementById("flow-card-drawer"),
+  };
+}
+
+function syncWebFlowOverlay(
+  v: FlowOverlayState,
+  rows: number,
+  liveSeqs: number[],
+  cards: WebFlowCard[],
+  isAltScreen: boolean,
+  cursorY = v.flowCursorY ?? 0,
+  cursorH = v.flowCursorH ?? Math.max(1, metrics.ch / metrics.dpr),
+) {
+  const fontSpec = `${Math.max(11, metrics.size - 1)}px ${metrics.family}`;
+  syncFlowOverlayState(v, rows, liveSeqs, cards, isAltScreen, cursorY, cursorH, fontSpec, flowSyncHosts());
+}
 const chatPanes = new Set<number>();
 const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
 const mediaBlobCache = new MediaBlobCache();
@@ -387,6 +423,7 @@ const unsubscribeGrace = new UnsubscribeGrace((pane) => {
   const v = views.get(pane);
   if (!v || !v.hidden) return;
   conn.with((c) => c.unsubscribe(pane));
+  hideFlowOverlay(v, flowSyncHosts());
   copyStates.delete(pane);
   v.el.remove();
   views.delete(pane);
@@ -3276,6 +3313,7 @@ function togglePaneChat(pane: number) {
   const existingView = views.get(pane);
   if (existingView) {
     conn.with((c) => c.unsubscribe(pane));
+    hideFlowOverlay(existingView, flowSyncHosts());
     existingView.el.remove();
     views.delete(pane);
     dirty.delete(pane);
@@ -3541,6 +3579,7 @@ function showTab() {
     if (chatPanes.has(pane)) {
       unsubscribeGrace.cancel(pane);
       conn.with((c) => c.unsubscribe(pane));
+      hideFlowOverlay(v, flowSyncHosts());
       v.el.remove();
       views.delete(pane);
       dirty.delete(pane);
@@ -3548,6 +3587,7 @@ function showTab() {
     }
     if (!rects.has(pane) && !v.hidden) {
       v.hidden = true;
+      hideFlowOverlayForTab(v, flowSyncHosts());
       v.view.focused = false;
       v.el.classList.remove("focused");
       v.el.remove();
@@ -3589,7 +3629,7 @@ function showTab() {
       el.append(view.canvas);
       panesEl.append(el);
       input.attach(pane, view, () => focusPane(pane));
-      v = { view, el, cols: 0, rows: 0, hidden: false };
+      v = { view, el, cols: 0, rows: 0, hidden: false, paneId: pane };
       views.set(pane, v);
       conn.with((c) => c.subscribe(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
     } else {
@@ -3609,6 +3649,17 @@ function showTab() {
     syncPaneHeaderBadges(pane, v.el);
     syncPanePresence(pane);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+    if (v.flowOverlay || v.flowOutsidePill) {
+      syncWebFlowOverlay(
+        v,
+        v.flowRows ?? rows,
+        v.flowLiveSeqs ?? [],
+        v.flowCards ?? [],
+        false,
+        v.flowCursorY,
+        v.flowCursorH,
+      );
+    }
   }
   const want = incomingPane !== null && rects.has(incomingPane) ? incomingPane : [...rects.keys()][0];
   if (want !== undefined && want !== focusedPane) {
@@ -3892,6 +3943,22 @@ function queueFrame() {
         v.lastBg = meta.colors.background;
         v.el.style.backgroundColor = cssColor(meta.colors.background);
       }
+      const cursorRect = v.view.cursorRect();
+      const isAltScreen = (meta.modes & TERM_MODE_ALT_SCREEN) !== 0;
+      const attachRev = meta.attach_rev ?? 0;
+      const flowGen = meta.flow_generation ?? 0;
+      applyFlowFrameUpdate(
+        v,
+        meta.rows,
+        isAltScreen,
+        attachRev,
+        flowGen,
+        cursorRect.y,
+        cursorRect.h,
+        `${Math.max(10, metrics.size - 1)}px ${metrics.family}`,
+        () => (!isAltScreen && flowGen > 0 ? conn.client?.flow_cards(pane) : undefined),
+        flowSyncHosts(),
+      );
       if (copyStates.has(pane)) {
         const raw = conn.client?.copy_mode_state(pane);
         if (raw) copyStates.set(pane, JSON.parse(raw) as CopyModeSnapshot);
@@ -4029,6 +4096,7 @@ function event(ev: Record<string, any> | string) {
     mediaBlobCache.revokePane(closedPane);
     const closedView = views.get(closedPane);
     if (closedView) {
+      hideFlowOverlay(closedView, flowSyncHosts());
       closedView.el.remove();
       views.delete(closedPane);
     }
@@ -4568,6 +4636,7 @@ async function main() {
       closeFindBar(false);
       osc52.clear();
       for (const [pane, v] of views) {
+        hideFlowOverlay(v, flowSyncHosts());
         v.el.remove();
         views.delete(pane);
       }
@@ -4872,7 +4941,7 @@ async function main() {
   });
   panesEl.addEventListener("pointerdown", (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill, .split-divider")) return;
+    if (target?.closest("#find-bar, #flow-card-drawer, .chat-pane, .pane-chat-pill, .split-divider")) return;
     input.focus();
   });
   if (irohBootstrap.kind === "invalid") {

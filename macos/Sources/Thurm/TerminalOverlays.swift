@@ -549,6 +549,7 @@ extension TerminalView {
         if wasStickyEffectivelyVisible != isStickyCommandHeaderEffectivelyVisible {
             updateLinkState()
         }
+        layoutFlowCardOverlays()
     }
 
     func refreshCommandBlocks(force: Bool = false) {

@@ -553,7 +553,7 @@ impl Daemon {
                         let engine = self.engine.read().clone();
                         let mut temp = Terminal::new(term_size, engine);
                         let live_bytes = live_attach.serialize();
-                        temp.replay(&live_bytes);
+                        temp.replay_preserving_flow_seq(&live_bytes);
                         match temp.restore_scrollback(&parked) {
                             Ok(()) => temp
                                 .capture_persistent_scrollback_snapshot()

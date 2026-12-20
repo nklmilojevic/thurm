@@ -12,6 +12,34 @@ extern "C" {
     fn get_random_values(buf: &mut [u8]);
 }
 
+#[wasm_bindgen(inline_js = r#"
+const B=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
+t=(v,m)=>{let r="",u=0;for(const x of v){const p=x.codePointAt(0),w=p<128?1:p<2048?2:p<65536?3:4;if(u+w>m)break;r+=x;u+=w}return r},
+s=(v,m=4096)=>typeof v=="string"?t(v.replace(/\r/g,"").replace(/[\n\t]/g," ").replace(B,""),m):"",
+M=(v,o,m=4096)=>{if(typeof v=="string")for(const l of v.split("\n"))o.push(s(l,m)+"\n")};
+function N(n,d,b,o){
+if(!n||typeof n!="object"||d>6||b.n--<=0)return;
+const k=n.kind,A=Array.isArray;
+if(k=="text"||k=="markdown")M(n.text,o,4096);
+else if(k=="code")M(n.text,o,16384);
+else if(k=="diff")M(n.text,o,32768);
+else if(k=="key_value")o.push(s(n.key,256)+": "+s(n.value,1024)+"\n");
+else if(k=="badge"||k=="button")o.push("["+s(n.text??n.label,256)+"]\n");
+else if(k=="progress"){const rm=+n.max,mx=Number.isFinite(rm)&&rm>0?rm:1,rv=+n.value,vl=Number.isFinite(rv)?rv:0;o.push((s(n.label,256)||"Progress")+": "+Math.round(Math.max(0,Math.min(1,vl/mx))*100)+"%\n")}
+else if(k=="list"){if(n.title)o.push(s(n.title,256)+"\n");const it=A(n.items)?n.items.slice(0,64):[];if(!it.length){if(n.empty_text)o.push(s(n.empty_text,256)+"\n")}else for(const i of it){if(b.n--<=0)break;o.push("- "+s(i?.title,256)+"\n")}}
+else if(k=="table"){if(A(n.columns))o.push(n.columns.slice(0,16).map(c=>s(c?.label,128)).join("  ")+"\n");if(A(n.rows))for(const r of n.rows.slice(0,128))if(A(r?.cells))o.push(r.cells.slice(0,16).map(c=>s(c,256)).join("  ")+"\n")}
+else if(k=="stats"&&A(n.items))for(const i of n.items.slice(0,16))o.push(s(i?.label,128)+": "+s(i?.value,128)+"\n");
+else if(k=="section"||k=="row"){if(n.title)o.push(s(n.title,256)+"\n");if(A(n.children))for(const c of n.children)N(c,d+1,b,o)}
+}
+export function format_flow_card_plain_js(r){
+try{const c=JSON.parse(r);if(!c||c.v!==1||!Array.isArray(c.nodes)||!c.nodes.length)return"";
+const o=[],b={n:128};if(c.title)o.push(s(c.title,256)+"\n");for(const n of c.nodes)N(n,1,b,o);return t(o.join(""),65536)}catch{return""}
+}
+"#)]
+extern "C" {
+    pub(crate) fn format_flow_card_plain_js(raw: &str) -> String;
+}
+
 /// libghostty-vt has no source of secure random bytes on wasm32-freestanding: it gets the
 /// browser's.
 unsafe extern "C" fn random_secure(_: *mut std::ffi::c_void, buf: *mut u8, len: usize) -> bool {
@@ -290,6 +318,10 @@ impl Client {
 
     pub fn selection_text(&self, id: f64) -> String {
         self.session.selection_text(pane(id))
+    }
+
+    pub fn flow_cards(&self, id: f64) -> Option<String> {
+        self.session.flow_cards_json(pane(id))
     }
 
     pub fn draw(&mut self, id: f64) -> Option<DrawOut> {
