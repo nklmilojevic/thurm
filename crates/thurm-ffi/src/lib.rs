@@ -6724,6 +6724,70 @@ pub unsafe extern "C" fn thurm_pane_block_failure_context_json(
 }
 
 // ---------------------------------------------------------------------------------------------
+// In-Band Rich Flow Output Cards
+// ---------------------------------------------------------------------------------------------
+
+fn flow_card_view_json(card: &thurm_term::FlowCardView) -> serde_json::Value {
+    let nodes: serde_json::Value =
+        serde_json::from_str(&card.nodes_json).unwrap_or_else(|_| serde_json::json!([]));
+    serde_json::json!({
+        "id": card.id,
+        "seq": card.seq,
+        "title": card.title,
+        "icon": card.icon,
+        "nodes": nodes,
+        "abs_row": card.abs_row,
+        "viewport_row": card.viewport_row,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_generation(
+    client: *mut thurm_client,
+    pane: u64,
+) -> u64 {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return 0;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return 0;
+    };
+    let guard = local.pane.lock();
+    let Some(l) = guard.as_ref() else {
+        return 0;
+    };
+    if l.term.is_alt_screen() {
+        return 0;
+    }
+    l.term.flow_generation()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_cards_json(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let cards = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        if l.term.is_alt_screen() {
+            return std::ptr::null_mut();
+        }
+        l.term.flow_cards()
+    };
+    let arr: Vec<serde_json::Value> = cards.iter().map(flow_card_view_json).collect();
+    into_c(serde_json::Value::Array(arr).to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------------------------
 
@@ -14303,6 +14367,8 @@ command_glob = "sudo *"
             assert!(!thurm_pane_block_set_folded(std::ptr::null_mut(), 1, 1, true));
             assert!(thurm_pane_block_output_text(std::ptr::null_mut(), 1, 1, 0).is_null());
             assert!(thurm_pane_block_failure_context_json(std::ptr::null_mut(), 1, 1).is_null());
+            assert_eq!(thurm_pane_flow_generation(std::ptr::null_mut(), 1), 0);
+            assert!(thurm_pane_flow_cards_json(std::ptr::null_mut(), 1).is_null());
         }
 
         let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -14513,6 +14579,26 @@ command_glob = "sudo *"
         assert!(!tail3.contains("row-0\n"), "older rows should be truncated: {tail3:?}");
         assert!(!fail3["command"].as_str().unwrap().contains("SECRET_CMD"));
 
+        // Emit a flow card and verify additive FFI readouts on primary and alt screen.
+        let flow_gen_before = unsafe { thurm_pane_flow_generation(client, 1) };
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            let flow_apc = thurm_term::encode_flow_apc_frame(
+                br#"{"v":1,"id":"f1","title":"Check","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
+            );
+            guard.as_mut().unwrap().term.advance(&flow_apc);
+        }
+        assert!(unsafe { thurm_pane_flow_generation(client, 1) } > flow_gen_before);
+        let flow_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(flow_json.as_array().unwrap().len(), 1);
+        assert_eq!(flow_json[0]["id"], "f1");
+        assert_eq!(flow_json[0]["seq"], 1);
+        assert_eq!(flow_json[0]["title"], "Check");
+        assert_eq!(flow_json[0]["icon"], "checkmark.circle");
+        assert_eq!(flow_json[0]["nodes"][0]["kind"], "badge");
+        assert_eq!(flow_json[0]["nodes"][0]["text"], "ok");
+
         // Alt-screen returns NULL / -1 / false; exiting alt-screen restores primary blocks.
         {
             let local = c.shared.local_entry(1).unwrap();
@@ -14520,6 +14606,8 @@ command_glob = "sudo *"
             guard.as_mut().unwrap().term.advance(b"\x1b[?1049h");
         }
         unsafe {
+            assert_eq!(thurm_pane_flow_generation(client, 1), 0);
+            assert!(thurm_pane_flow_cards_json(client, 1).is_null());
             assert!(thurm_pane_blocks_json(client, 1).is_null());
             assert_eq!(thurm_pane_block_toggle_fold(client, 1, b2_id), -1);
             assert!(!thurm_pane_block_set_folded(client, 1, b2_id, true));
