@@ -3731,20 +3731,23 @@ mod tests {
                 cleared_owners: Vec::new(),
                 restored_record: None,
             });
-            // Confirm `chosen_for_save` WOULD return this record if not suppressed.
+            // Confirm `chosen_for_save` WOULD return this record if not suppressed (explicitly
+            // testing the non-root trust path so Docker/musl CI running as root still verifies
+            // direct-launcher suppression rather than short-circuiting on `is_root()`).
             assert!(
                 st.resume
-                    .chosen_for_save(
+                    .chosen_for_save_with_root(
                         Some(fg_pid),
                         thurm_config::ResumeProgramsMode::All,
                         &cfg_all.resume_rules(),
                         true,
+                        false,
                     )
                     .is_some(),
                 "precondition: record is otherwise eligible under ResumeProgramsMode::All"
             );
         }
-        daemon.save_session().unwrap();
+        daemon.save_session_with_root(false).unwrap();
         let store = crate::persist::Store::new(state_dir.clone());
         let snap1 = store.load().expect("snapshot 1 saved");
         assert!(
@@ -3763,7 +3766,7 @@ mod tests {
             state_dir.clone(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        daemon_r1.restore_session();
+        daemon_r1.restore_session_with_root(false);
         let restored1 = daemon_r1.all_panes();
         assert_eq!(restored1.len(), 1);
         assert!(restored1[0].state.lock().pending_input.is_none());
@@ -3844,18 +3847,19 @@ mod tests {
             st.resume.upsert_detected(rec, Some(fg_pid));
             assert!(
                 st.resume
-                    .chosen_for_save(
+                    .chosen_for_save_with_root(
                         Some(fg_pid),
                         thurm_config::ResumeProgramsMode::Rules,
                         &rules,
                         true,
+                        false,
                     )
                     .is_some_and(|r| r.detected),
                 "precondition: detected record is otherwise eligible under ResumeProgramsMode::Rules"
             );
         }
 
-        daemon2.save_session().unwrap();
+        daemon2.save_session_with_root(false).unwrap();
         let snap2 = store.load().expect("snapshot 2 saved");
         for pid_pane in [fa_rules_pane, std_detected_pane] {
             let p_snap = snap2.panes.iter().find(|p| p.id == pid_pane).unwrap();
