@@ -13,8 +13,10 @@ thurm layout export --output project.json
 Outside a Thurm pane, add `--pane ID`. The template contains the split directions,
 split sizes, tab title, and working directories. It does not contain pane IDs,
 remote host names, terminal output, or live process arguments. Templates cannot
-hold browser previews, so `thurm layout export` fails if the tab contains one.
-Each exported pane starts a shell when you apply the template.
+hold tiled browser previews or tiled plugin blocks, so `thurm layout export`
+fails if the tab contains either. Floating terminal panes and floating plugin
+blocks are omitted with a warning. Each exported pane starts a shell when you
+apply the template.
 
 You can add a `command` argument array to a pane. For example:
 

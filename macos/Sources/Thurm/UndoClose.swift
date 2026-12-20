@@ -268,7 +268,7 @@ enum UndoCloseRestorer {
 
         let original = snapshot.layout
         var survivingFloating = (original.floating ?? []).filter { restoredSet.contains($0.pane) }
-        var root = original.root.retaining { restoredSet.contains($0) }
+        var root = original.root.retaining(retainingPluginBlocks: { _ in false }) { restoredSet.contains($0) }
 
         if root == nil, !survivingFloating.isEmpty {
             let promoted = survivingFloating.removeFirst()

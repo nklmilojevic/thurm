@@ -413,10 +413,15 @@ fn extended_nodes_and_blocks_match_contract() {
             && selected_row.as_deref() == Some("row-1")
             && columns.len() == 3
             && columns[0].width_weight == Some(2.0)
+            && columns[1].align == TableAlign::Center
             && columns[2].align == TableAlign::Right
             && rows.len() == 2
             && rows[0].id.as_deref() == Some("row-1")
+            && rows[0].cells == vec!["api", "healthy", "12"]
             && rows[0].tone == BadgeTone::Success
+            && rows[1].id.as_deref() == Some("row-2")
+            && rows[1].cells == vec!["worker", "degraded", "3"]
+            && rows[1].tone == BadgeTone::Warning
     ));
     assert!(matches!(
         &nodes[5],
@@ -477,6 +482,7 @@ fn extended_nodes_and_blocks_match_contract() {
         title: "Overview".into(),
         icon: Some("chart.bar".into()),
         description: Some("Dashboard block".into()),
+        defer_input: false,
     })
     .unwrap();
     validate_block_open_params(&BlockOpenParams {
