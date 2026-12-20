@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type FlowOverlayState,
+  applyFlowFrameUpdate,
   applyFlowStripPlacement,
   computeFlowStripPlacement,
   evaluateFlowRefresh,
+  hideFlowOverlayForTab,
   parseWebFlowPayload,
   pruneDismissedFlowSeqs,
   reconcileFlowCardElements,
@@ -267,7 +271,9 @@ describe("flow overlay helpers", () => {
       const openBtn = pill.querySelector("[data-flow-open]")!;
       const dismissBtn = pill.querySelector("[data-flow-dismiss-all]")!;
       expect(openBtn.tagName).toBe("button");
-      expect(openBtn.textContent).toBe("1 card");
+      expect(openBtn.textContent).toBe("Pane 3 · 1 card");
+      expect(openBtn.getAttribute("aria-label")).toBe("Open Pane 3 · 1 card");
+      expect(dismissBtn.getAttribute("aria-label")).toBe("Dismiss Pane 3 cards");
 
       // Open drawer from compact pill, verify card content and Escape close restoring focus.
       openBtn.click();
@@ -416,6 +422,280 @@ describe("flow overlay helpers", () => {
       expect(container.children[0].children[1]).toBe(btn10);
       expect(card11.parent).toBeNull();
       expect(container.children[1].dataset.flowSeq).toBe("12");
+    } finally {
+      dom.restore();
+    }
+  });
+
+  test("keeps flow-card-bar and flow-card-drawer out of #panes layout flow on desktop and mobile", () => {
+    const webDir = join(import.meta.dir, "..");
+    const html = readFileSync(join(webDir, "index.html"), "utf8");
+    const css = readFileSync(join(webDir, "src", "style.css"), "utf8");
+
+    // #flow-card-bar lives inside #sidebar (outside #workspace-col / #panes).
+    const sidebarStart = html.indexOf('<aside id="sidebar">');
+    const sidebarEnd = html.indexOf("</aside>", sidebarStart);
+    const sidebarHtml = html.slice(sidebarStart, sidebarEnd);
+    expect(sidebarHtml).toContain('id="flow-card-bar"');
+
+    const workspaceStart = html.indexOf('<div id="workspace-col">');
+    const panesStart = html.indexOf('<main id="panes"', workspaceStart);
+    const beforePanesHtml = html.slice(workspaceStart, panesStart);
+    expect(beforePanesHtml).not.toContain('id="flow-card-bar"');
+    expect(beforePanesHtml).toContain('id="flow-card-drawer"');
+
+    // #workspace-col is positioned so absolute #flow-card-drawer never changes #panes size.
+    const workspaceCss = css.match(/#workspace-col\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(workspaceCss).toContain("position: relative;");
+    const drawerCss = css.match(/#flow-card-drawer\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(drawerCss).toContain("position: absolute;");
+    expect(drawerCss).not.toContain("flex: none;");
+
+    // Mobile stacks #sidebar vertically, so #flow-card-bar switches to position: fixed there.
+    const mobileIdx = css.indexOf("@media (max-width: 700px)");
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+    const mobileBarCss = mobileCss.match(/#flow-card-bar\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(mobileBarCss).toContain("position: fixed;");
+  });
+
+  test("distinguishes out-of-grid pills by pane identifier across same counts and updates", () => {
+    const dom = installFakeDom();
+    try {
+      const paneAEl = dom.doc.createElement("div");
+      paneAEl.clientHeight = 32;
+      const paneBEl = dom.doc.createElement("div");
+      paneBEl.clientHeight = 32;
+      const outsideBar = dom.doc.createElement("div");
+      outsideBar.hidden = true;
+      const drawer = dom.doc.createElement("div");
+      drawer.hidden = true;
+      const hosts = {
+        outsideBar: outsideBar as unknown as HTMLElement,
+        drawer: drawer as unknown as HTMLElement,
+      };
+      const paneA: FlowOverlayState = { paneId: 11, el: paneAEl as unknown as HTMLElement };
+      const paneB: FlowOverlayState = { paneId: 22, el: paneBEl as unknown as HTMLElement };
+      const card1: WebFlowCard = { seq: 1, abs_row: 0, viewport_row: 0, text: "a1" };
+      const card2: WebFlowCard = { seq: 2, abs_row: 0, viewport_row: 0, text: "b1" };
+      const card3: WebFlowCard = { seq: 3, abs_row: 0, viewport_row: 0, text: "a2" };
+
+      syncFlowOverlayState(paneA, 2, [1], [card1], false, 16, 16, "12px monospace", hosts);
+      syncFlowOverlayState(paneB, 2, [2], [card2], false, 16, 16, "12px monospace", hosts);
+
+      const pillA = outsideBar.children[0];
+      const pillB = outsideBar.children[1];
+      expect(pillA.querySelector("[data-flow-open]")?.textContent).toBe("Pane 11 · 1 card");
+      expect(pillA.querySelector("[data-flow-open]")?.getAttribute("aria-label")).toBe(
+        "Open Pane 11 · 1 card",
+      );
+      expect(pillA.querySelector("[data-flow-dismiss-all]")?.getAttribute("aria-label")).toBe(
+        "Dismiss Pane 11 cards",
+      );
+      expect(pillB.querySelector("[data-flow-open]")?.textContent).toBe("Pane 22 · 1 card");
+      expect(pillB.querySelector("[data-flow-open]")?.getAttribute("aria-label")).toBe(
+        "Open Pane 22 · 1 card",
+      );
+      expect(pillB.querySelector("[data-flow-dismiss-all]")?.getAttribute("aria-label")).toBe(
+        "Dismiss Pane 22 cards",
+      );
+
+      // Updating card count retains the pane identifier on both controls.
+      syncFlowOverlayState(paneA, 2, [1, 3], [card1, card3], false, 16, 16, "12px monospace", hosts);
+      expect(outsideBar.children[0]).toBe(pillA);
+      expect(pillA.querySelector("[data-flow-open]")?.textContent).toBe("Pane 11 · 2 cards");
+      expect(pillA.querySelector("[data-flow-open]")?.getAttribute("aria-label")).toBe(
+        "Open Pane 11 · 2 cards",
+      );
+      expect(pillA.querySelector("[data-flow-dismiss-all]")?.getAttribute("aria-label")).toBe(
+        "Dismiss Pane 11 cards",
+      );
+    } finally {
+      dom.restore();
+    }
+  });
+
+  test("keeps focus in the drawer after dismissing a focused card so Escape still closes it", () => {
+    const dom = installFakeDom();
+    try {
+      const paneEl = dom.doc.createElement("div");
+      paneEl.clientHeight = 32; // 2-row pane with card on row 0 and cursor on row 1
+      const outsideBar = dom.doc.createElement("div");
+      outsideBar.hidden = true;
+      const drawer = dom.doc.createElement("div");
+      drawer.hidden = true;
+      const hosts = {
+        outsideBar: outsideBar as unknown as HTMLElement,
+        drawer: drawer as unknown as HTMLElement,
+      };
+      const v: FlowOverlayState = { paneId: 8, el: paneEl as unknown as HTMLElement };
+      const card1: WebFlowCard = { seq: 1, abs_row: 0, viewport_row: 0, text: "first" };
+      const card2: WebFlowCard = { seq: 2, abs_row: 0, viewport_row: 0, text: "second" };
+      const card3: WebFlowCard = { seq: 3, abs_row: 0, viewport_row: 0, text: "third" };
+
+      syncFlowOverlayState(v, 2, [1, 2], [card1, card2], false, 16, 16, "12px monospace", hosts);
+      const openBtn = outsideBar.children[0].querySelector("[data-flow-open]")!;
+      openBtn.click();
+      expect(drawer.hidden).toBe(false);
+
+      const list = drawer.querySelector("[data-flow-drawer-list]")!;
+      const btn1 = list.children[0].querySelector("button")!;
+      btn1.focus();
+      expect(dom.doc.activeElement).toBe(btn1);
+
+      // Refresh while focused card 1 survives: focus must stay on btn1.
+      syncFlowOverlayState(v, 2, [1, 2, 3], [card1, card2, card3], false, 16, 16, "12px monospace", hosts);
+      expect(dom.doc.activeElement).toBe(btn1);
+
+      // Dismiss focused card 1: focus moves to surviving card 2's dismiss button.
+      btn1.click();
+      expect(drawer.hidden).toBe(false);
+      const survivingBtn2 = list.children[0].querySelector("button")!;
+      expect(list.children[0].dataset.flowSeq).toBe("2");
+      expect(dom.doc.activeElement).toBe(survivingBtn2);
+      expect(drawer.contains(dom.doc.activeElement)).toBe(true);
+
+      // Pressing Escape reaches the drawer handler and returns focus to the pill.
+      drawer.onkeydown?.({ key: "Escape", stopPropagation() {}, preventDefault() {} });
+      expect(drawer.hidden).toBe(true);
+      expect(dom.doc.activeElement).toBe(openBtn);
+    } finally {
+      dom.restore();
+    }
+  });
+
+  test("enforces a single expansion owner for the shared drawer", () => {
+    const dom = installFakeDom();
+    try {
+      const paneAEl = dom.doc.createElement("div");
+      paneAEl.clientHeight = 32;
+      const paneBEl = dom.doc.createElement("div");
+      paneBEl.clientHeight = 32;
+      const outsideBar = dom.doc.createElement("div");
+      outsideBar.hidden = true;
+      const drawer = dom.doc.createElement("div");
+      drawer.hidden = true;
+      const hosts = {
+        outsideBar: outsideBar as unknown as HTMLElement,
+        drawer: drawer as unknown as HTMLElement,
+      };
+      const paneA: FlowOverlayState = { paneId: 1, el: paneAEl as unknown as HTMLElement };
+      const paneB: FlowOverlayState = { paneId: 2, el: paneBEl as unknown as HTMLElement };
+      const cardA1: WebFlowCard = { seq: 1, abs_row: 0, viewport_row: 0, text: "A-one" };
+      const cardA2: WebFlowCard = { seq: 2, abs_row: 0, viewport_row: 0, text: "A-two" };
+      const cardB1: WebFlowCard = { seq: 10, abs_row: 0, viewport_row: 0, text: "B-one" };
+
+      syncFlowOverlayState(paneA, 2, [1], [cardA1], false, 16, 16, "12px monospace", hosts);
+      syncFlowOverlayState(paneB, 2, [10], [cardB1], false, 16, 16, "12px monospace", hosts);
+
+      const openA = outsideBar.children[0].querySelector("[data-flow-open]")!;
+      const openB = outsideBar.children[1].querySelector("[data-flow-open]")!;
+
+      // Open A -> A owns drawer.
+      openA.click();
+      expect(drawer.dataset.flowDrawerPane).toBe("1");
+      expect(openA.getAttribute("aria-expanded")).toBe("true");
+      expect(openB.getAttribute("aria-expanded")).toBe("false");
+
+      // Open B -> ownership transfers to B and A is marked collapsed.
+      openB.click();
+      expect(drawer.dataset.flowDrawerPane).toBe("2");
+      expect(paneA.flowCompactExpanded).toBe(false);
+      expect(openA.getAttribute("aria-expanded")).toBe("false");
+      expect(openB.getAttribute("aria-expanded")).toBe("true");
+      const closeBtnB = drawer.querySelector("[data-flow-role='drawer-close']")!;
+      expect(dom.doc.activeElement).toBe(closeBtnB);
+
+      // Sync A with new cards (even if a stale flag claims expanded): B stays open & focused.
+      paneA.flowCompactExpanded = true;
+      syncFlowOverlayState(paneA, 2, [1, 2], [cardA1, cardA2], false, 16, 16, "12px monospace", hosts);
+      expect(drawer.hidden).toBe(false);
+      expect(drawer.dataset.flowDrawerPane).toBe("2");
+      expect(drawer.querySelector("[data-flow-body]")?.textContent).toBe("B-one");
+      expect(dom.doc.activeElement).toBe(closeBtnB);
+      expect(paneA.flowCompactExpanded).toBe(false);
+      expect(openA.getAttribute("aria-expanded")).toBe("false");
+      expect(openB.getAttribute("aria-expanded")).toBe("true");
+
+      // Closing B clears drawer ownership.
+      closeBtnB.click();
+      expect(drawer.hidden).toBe(true);
+      expect(drawer.dataset.flowDrawerPane).toBeUndefined();
+      expect(openB.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      dom.restore();
+    }
+  });
+
+  test("skips hidden-tab frames without consuming refresh keys and restores non-dismissed cards on return", () => {
+    const dom = installFakeDom();
+    try {
+      const paneEl = dom.doc.createElement("div");
+      paneEl.clientHeight = 48; // 3 rows -> compact outside pill
+      const outsideBar = dom.doc.createElement("div");
+      outsideBar.hidden = true;
+      const drawer = dom.doc.createElement("div");
+      drawer.hidden = true;
+      const hosts = {
+        outsideBar: outsideBar as unknown as HTMLElement,
+        drawer: drawer as unknown as HTMLElement,
+      };
+      const v: FlowOverlayState & { hidden?: boolean } = {
+        paneId: 9,
+        el: paneEl as unknown as HTMLElement,
+        hidden: false,
+      };
+      const payload1 = JSON.stringify({
+        live_seqs: [1, 2],
+        cards: [
+          { seq: 1, abs_row: 0, viewport_row: 0, text: "dismissed-card" },
+          { seq: 2, abs_row: 0, viewport_row: 0, text: "kept-card" },
+        ],
+      });
+      let fetchCount = 0;
+      const fetchPayload = () => {
+        fetchCount++;
+        return payload1;
+      };
+
+      // Initial visible frame renders cards.
+      applyFlowFrameUpdate(v, 3, false, 1, 5, 16, 16, "12px monospace", fetchPayload, hosts);
+      expect(fetchCount).toBe(1);
+      expect(outsideBar.children.length).toBe(1);
+      expect(v.lastAttachRev).toBe(1);
+      expect(v.lastFlowGen).toBe(5);
+
+      // Dismiss card 1.
+      v.dismissedFlowSeqs?.add(1);
+
+      // Switch tab away within grace period: overlay hides, lastFlowGen invalidates, attachRev & dismissals stay.
+      v.hidden = true;
+      hideFlowOverlayForTab(v, hosts);
+      expect(v.flowOutsidePill).toBeUndefined();
+      expect(outsideBar.hidden).toBe(true);
+      expect(v.lastFlowGen).toBeUndefined();
+      expect(v.lastAttachRev).toBe(1);
+      expect(v.dismissedFlowSeqs?.has(1)).toBe(true);
+
+      // Frame arrives while hidden: must NOT fetch, refill cache, or mount into shared bar.
+      applyFlowFrameUpdate(v, 3, false, 1, 6, 16, 16, "12px monospace", fetchPayload, hosts);
+      expect(fetchCount).toBe(1);
+      expect(v.lastFlowGen).toBeUndefined();
+      expect(v.lastAttachRev).toBe(1);
+      expect(outsideBar.children.length).toBe(0);
+      expect(outsideBar.hidden).toBe(true);
+
+      // Return to tab with unchanged attachRev=1 and flowGen=5: restores only non-dismissed card 2.
+      v.hidden = false;
+      applyFlowFrameUpdate(v, 3, false, 1, 5, 16, 16, "12px monospace", fetchPayload, hosts);
+      expect(fetchCount).toBe(2);
+      expect(v.lastFlowGen).toBe(5);
+      expect(v.dismissedFlowSeqs?.has(1)).toBe(true);
+      expect(outsideBar.hidden).toBe(false);
+      expect(outsideBar.children.length).toBe(1);
+      expect(outsideBar.children[0].querySelector("[data-flow-open]")?.textContent).toBe(
+        "Pane 9 · 1 card",
+      );
     } finally {
       dom.restore();
     }

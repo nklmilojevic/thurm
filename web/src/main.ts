@@ -119,10 +119,9 @@ import {
 import {
   type FlowOverlayState,
   type WebFlowCard,
-  applyFlowStripPlacement,
-  evaluateFlowRefresh,
+  applyFlowFrameUpdate,
   hideFlowOverlay,
-  parseWebFlowPayload,
+  hideFlowOverlayForTab,
   syncFlowOverlayState,
 } from "./flow-overlay";
 import { type DrawMeta, type Metrics, PaneView, TERM_MODE_ALT_SCREEN, cssColor, measure } from "./render";
@@ -3517,7 +3516,7 @@ function showTab() {
     }
     if (!rects.has(pane) && !v.hidden) {
       v.hidden = true;
-      hideFlowOverlay(v, flowSyncHosts());
+      hideFlowOverlayForTab(v, flowSyncHosts());
       v.view.focused = false;
       v.el.classList.remove("focused");
       v.el.remove();
@@ -3877,38 +3876,18 @@ function queueFrame() {
       const isAltScreen = (meta.modes & TERM_MODE_ALT_SCREEN) !== 0;
       const attachRev = meta.attach_rev ?? 0;
       const flowGen = meta.flow_generation ?? 0;
-      const { shouldRefresh, clearDismissals } = evaluateFlowRefresh(
-        v.lastAttachRev,
-        v.lastFlowGen,
+      applyFlowFrameUpdate(
+        v,
+        meta.rows,
+        isAltScreen,
         attachRev,
         flowGen,
+        cursorRect.y,
+        cursorRect.h,
+        `${Math.max(10, metrics.size - 1)}px ${metrics.family}`,
+        () => (!isAltScreen && flowGen > 0 ? conn.client?.flow_cards(pane) : undefined),
+        flowSyncHosts(),
       );
-      if (clearDismissals) {
-        v.dismissedFlowSeqs?.clear();
-      }
-      if (shouldRefresh) {
-        v.lastAttachRev = attachRev;
-        v.lastFlowGen = flowGen;
-        const rawCards = !isAltScreen && flowGen > 0 ? conn.client?.flow_cards(pane) : undefined;
-        const { live_seqs, cards } = parseWebFlowPayload(rawCards);
-        syncWebFlowOverlay(v, meta.rows, live_seqs, cards, isAltScreen, cursorRect.y, cursorRect.h);
-      } else if (v.flowOverlay || v.flowOutsidePill) {
-        const placement = applyFlowStripPlacement(v, meta.rows, cursorRect.y, cursorRect.h);
-        if (
-          placement.compact !== Boolean(v.flowCompact) ||
-          placement.outside !== Boolean(v.flowOutside)
-        ) {
-          syncWebFlowOverlay(
-            v,
-            meta.rows,
-            v.flowLiveSeqs ?? [],
-            v.flowCards ?? [],
-            isAltScreen,
-            cursorRect.y,
-            cursorRect.h,
-          );
-        }
-      }
       if (copyStates.has(pane)) {
         const raw = conn.client?.copy_mode_state(pane);
         if (raw) copyStates.set(pane, JSON.parse(raw) as CopyModeSnapshot);

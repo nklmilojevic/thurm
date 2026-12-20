@@ -312,6 +312,53 @@ export type FlowSyncHosts = {
   drawer?: HTMLElement | null;
 };
 
+const drawerOwners = new WeakMap<HTMLElement, FlowOverlayState>();
+const drawerRenderedOwners = new WeakMap<HTMLElement, FlowOverlayState>();
+
+function isDrawerOwnedBy(drawer: HTMLElement | null | undefined, v: FlowOverlayState): boolean {
+  return Boolean(drawer && drawerOwners.get(drawer) === v);
+}
+
+function setPillExpanded(v: FlowOverlayState, expanded: boolean): void {
+  const pill = v.flowOutside
+    ? v.flowOutsidePill
+    : v.flowOverlay?.querySelector<HTMLElement>("[data-flow-compact]");
+  const openBtn = pill?.querySelector<HTMLElement>("[data-flow-open]");
+  openBtn?.setAttribute("aria-expanded", String(expanded));
+}
+
+function releaseDrawerOwnership(drawer: HTMLElement | null | undefined, v?: FlowOverlayState): void {
+  if (!drawer) return;
+  const owner = drawerOwners.get(drawer);
+  if (!owner) {
+    if (v !== undefined) v.flowCompactExpanded = false;
+    return;
+  }
+  if (v !== undefined && owner !== v) {
+    v.flowCompactExpanded = false;
+    return;
+  }
+  drawerOwners.delete(drawer);
+  drawerRenderedOwners.delete(drawer);
+  owner.flowCompactExpanded = false;
+  setPillExpanded(owner, false);
+  drawer.replaceChildren();
+  drawer.hidden = true;
+  delete drawer.dataset.flowDrawerPane;
+}
+
+function claimDrawerOwnership(drawer: HTMLElement | null | undefined, nextOwner: FlowOverlayState): void {
+  if (!drawer) return;
+  const prevOwner = drawerOwners.get(drawer);
+  if (prevOwner && prevOwner !== nextOwner) {
+    prevOwner.flowCompactExpanded = false;
+    setPillExpanded(prevOwner, false);
+  }
+  drawerOwners.set(drawer, nextOwner);
+  nextOwner.flowCompactExpanded = true;
+  setPillExpanded(nextOwner, true);
+}
+
 type FocusSnapshot = {
   kind: "none" | "open" | "dismiss-all" | "card" | "drawer-close" | "drawer-dismiss-all";
   seq?: number;
@@ -335,10 +382,7 @@ function captureFocusSnapshot(
 ): FocusSnapshot {
   if (!active) return { kind: "none" };
   const activeEl = active as HTMLElement;
-  const drawerMatches =
-    drawer &&
-    (v.paneId === undefined || drawer.dataset?.flowDrawerPane === String(v.paneId)) &&
-    isWithin(drawer, activeEl);
+  const drawerMatches = Boolean(drawer && isDrawerOwnedBy(drawer, v) && isWithin(drawer, activeEl));
   if (
     !isWithin(v.flowOverlay, activeEl) &&
     !isWithin(v.flowOutsidePill, activeEl) &&
@@ -378,13 +422,7 @@ function closeDrawerIfOwned(
   v: FlowOverlayState,
   drawer: HTMLElement | null | undefined,
 ): void {
-  if (!drawer) return;
-  if (v.paneId !== undefined && drawer.dataset?.flowDrawerPane !== String(v.paneId)) {
-    return;
-  }
-  drawer.replaceChildren();
-  drawer.hidden = true;
-  delete drawer.dataset.flowDrawerPane;
+  releaseDrawerOwnership(drawer, v);
 }
 
 /**
@@ -402,15 +440,46 @@ export function hideFlowOverlay(v: FlowOverlayState, hosts: FlowSyncHosts = {}):
   syncOutsideBarVisibility(hosts.outsideBar);
 }
 
+/**
+ * Hides a pane's flow overlay when its tab is hidden during the unsubscribe grace period,
+ * invalidating only `lastFlowGen` so returning restores non-dismissed cards without clearing
+ * `lastAttachRev` or `dismissedFlowSeqs`.
+ */
+export function hideFlowOverlayForTab(v: FlowOverlayState, hosts: FlowSyncHosts = {}): void {
+  hideFlowOverlay(v, hosts);
+  v.lastFlowGen = undefined;
+}
+
+function compactPillLabels(
+  v: FlowOverlayState,
+  count: number,
+  outOfGrid: boolean,
+): { openText: string; openAria: string; dismissTitle: string; dismissAria: string } {
+  const countLabel = count === 1 ? "1 card" : `${count} cards`;
+  const paneTag = outOfGrid && v.paneId !== undefined ? `Pane ${v.paneId}` : undefined;
+  const openText = paneTag ? `${paneTag} · ${countLabel}` : countLabel;
+  const dismissLabel = paneTag ? `Dismiss ${paneTag} cards` : "Dismiss cards";
+  return {
+    openText,
+    openAria: `Open ${openText}`,
+    dismissTitle: dismissLabel,
+    dismissAria: dismissLabel,
+  };
+}
+
 function buildCompactPill(
   v: FlowOverlayState,
-  label: string,
+  count: number,
   fontSpec: string,
+  outOfGrid: boolean,
+  expanded: boolean,
   onToggleOpen: () => void,
   onDismissAll: () => void,
 ): HTMLElement {
+  const labels = compactPillLabels(v, count, outOfGrid);
   const pill = document.createElement("div");
   pill.dataset.flowCompact = "1";
+  pill.dataset.flowOutside = outOfGrid ? "1" : "0";
   if (v.paneId !== undefined) pill.dataset.flowPane = String(v.paneId);
   Object.assign(pill.style, {
     display: "inline-flex",
@@ -428,10 +497,10 @@ function buildCompactPill(
   openBtn.type = "button";
   openBtn.dataset.flowRole = "open";
   openBtn.setAttribute("data-flow-open", "1");
-  openBtn.textContent = label;
+  openBtn.textContent = labels.openText;
   openBtn.title = "Open flow cards";
-  openBtn.setAttribute("aria-label", `Open ${label}`);
-  openBtn.setAttribute("aria-expanded", String(Boolean(v.flowCompactExpanded)));
+  openBtn.setAttribute("aria-label", labels.openAria);
+  openBtn.setAttribute("aria-expanded", String(expanded));
   Object.assign(openBtn.style, {
     border: "none",
     background: "transparent",
@@ -449,8 +518,8 @@ function buildCompactPill(
   dismissAll.dataset.flowRole = "dismiss-all";
   dismissAll.setAttribute("data-flow-dismiss-all", "1");
   dismissAll.textContent = "×";
-  dismissAll.title = "Dismiss cards";
-  dismissAll.setAttribute("aria-label", "Dismiss cards");
+  dismissAll.title = labels.dismissTitle;
+  dismissAll.setAttribute("aria-label", labels.dismissAria);
   Object.assign(dismissAll.style, {
     border: "none",
     background: "transparent",
@@ -471,18 +540,32 @@ function buildCompactPill(
 
 function updateCompactPill(
   pill: HTMLElement,
-  label: string,
+  v: FlowOverlayState,
+  count: number,
   fontSpec: string,
+  outOfGrid: boolean,
   expanded: boolean,
 ): void {
+  const labels = compactPillLabels(v, count, outOfGrid);
   pill.style.font = fontSpec;
+  pill.dataset.flowOutside = outOfGrid ? "1" : "0";
   const openBtn = pill.querySelector("[data-flow-open]");
   if (openBtn) {
-    if (openBtn.textContent !== label) openBtn.textContent = label;
-    openBtn.setAttribute("aria-label", `Open ${label}`);
+    if (openBtn.textContent !== labels.openText) openBtn.textContent = labels.openText;
+    openBtn.setAttribute("aria-label", labels.openAria);
     openBtn.setAttribute("aria-expanded", String(expanded));
   }
+  const dismissAll = pill.querySelector<HTMLElement>("[data-flow-dismiss-all]");
+  if (dismissAll) {
+    dismissAll.title = labels.dismissTitle;
+    dismissAll.setAttribute("aria-label", labels.dismissAria);
+  }
 }
+
+type DrawerFocusRestore = {
+  seq: number;
+  prevActive: Element;
+};
 
 function syncFlowDrawerContent(
   v: FlowOverlayState,
@@ -492,10 +575,12 @@ function syncFlowDrawerContent(
   onClose: () => void,
   onDismissOne: (seq: number) => void,
   onDismissAll: () => void,
+  restoreFocus?: DrawerFocusRestore,
 ): void {
   const paneKey = v.paneId !== undefined ? String(v.paneId) : "0";
   let list: HTMLElement | null;
-  if (drawer.dataset.flowDrawerPane !== paneKey) {
+  if (drawerRenderedOwners.get(drawer) !== v || drawer.dataset.flowDrawerPane !== paneKey) {
+    drawerRenderedOwners.set(drawer, v);
     drawer.dataset.flowDrawerPane = paneKey;
     const header = document.createElement("div");
     Object.assign(header.style, {
@@ -544,9 +629,24 @@ function syncFlowDrawerContent(
   } else {
     list = drawer.querySelector("[data-flow-drawer-list]");
   }
+  const prevIdx =
+    restoreFocus && list
+      ? Array.from(list.children).findIndex(
+          (el) => (el as HTMLElement).dataset?.flowSeq === String(restoreFocus.seq),
+        )
+      : -1;
   drawer.hidden = false;
   if (list) {
     reconcileFlowCardElements(list, visibleTail, fontSpec, onDismissOne);
+    if (restoreFocus && !isWithin(drawer, restoreFocus.prevActive)) {
+      const surviving = Array.from(list.children) as HTMLElement[];
+      if (surviving.length > 0) {
+        const targetIdx = Math.min(Math.max(0, prevIdx), surviving.length - 1);
+        focusEl(surviving[targetIdx]?.querySelector<HTMLElement>("button"));
+      } else {
+        focusEl(drawer.querySelector<HTMLElement>("[data-flow-role='drawer-close']"));
+      }
+    }
   }
 }
 
@@ -567,7 +667,9 @@ export function syncFlowOverlayState(
   hosts: FlowSyncHosts = {},
 ): void {
   const dismissed = v.dismissedFlowSeqs ?? (v.dismissedFlowSeqs = new Set());
-  const focusSnap = captureFocusSnapshot(v, document.activeElement, hosts.drawer);
+  const prevActive = document.activeElement;
+  const wasDrawerOwner = isDrawerOwnedBy(hosts.drawer, v);
+  const focusSnap = captureFocusSnapshot(v, prevActive, hosts.drawer);
   if (focusSnap.kind === "card" && focusSnap.seq !== undefined) {
     v.lastFocusedFlowSeq = focusSnap.seq;
   }
@@ -587,7 +689,6 @@ export function syncFlowOverlayState(
   pruneDismissedFlowSeqs(dismissed, liveSeqs, false);
   const visibleTail = getVisibleFlowCards(cards, dismissed, rows);
   if (!visibleTail.length) {
-    v.flowCompactExpanded = false;
     v.lastFocusedFlowSeq = undefined;
     hideFlowOverlay(v, hosts);
     return;
@@ -622,30 +723,40 @@ export function syncFlowOverlayState(
     const curDismissed = v.dismissedFlowSeqs ?? (v.dismissedFlowSeqs = new Set());
     const curVisible = getVisibleFlowCards(curCards, curDismissed, curRows);
     for (const c of curVisible) curDismissed.add(c.seq);
-    v.flowCompactExpanded = false;
+    releaseDrawerOwnership(hosts.drawer, v);
     v.lastFocusedFlowSeq = undefined;
     rerenderFromCurrentState();
   };
 
   const toggleCompactDrawer = () => {
-    v.flowCompactExpanded = !v.flowCompactExpanded;
-    rerenderFromCurrentState();
-    if (v.flowCompactExpanded && hosts.drawer && !hosts.drawer.hidden) {
-      focusEl(hosts.drawer.querySelector<HTMLElement>("[data-flow-role='drawer-close']"));
-    } else {
-      const pill = v.flowOutside ? v.flowOutsidePill : v.flowOverlay?.querySelector<HTMLElement>("[data-flow-compact]");
+    if (!hosts.drawer) return;
+    if (isDrawerOwnedBy(hosts.drawer, v)) {
+      releaseDrawerOwnership(hosts.drawer, v);
+      rerenderFromCurrentState();
+      const pill = v.flowOutside
+        ? v.flowOutsidePill
+        : v.flowOverlay?.querySelector<HTMLElement>("[data-flow-compact]");
       focusEl(pill?.querySelector<HTMLElement>("[data-flow-open]"));
+    } else {
+      claimDrawerOwnership(hosts.drawer, v);
+      rerenderFromCurrentState();
+      if (!hosts.drawer.hidden) {
+        focusEl(hosts.drawer.querySelector<HTMLElement>("[data-flow-role='drawer-close']"));
+      }
     }
   };
 
   const closeCompactDrawer = () => {
-    v.flowCompactExpanded = false;
+    releaseDrawerOwnership(hosts.drawer, v);
     rerenderFromCurrentState();
-    const pill = v.flowOutside ? v.flowOutsidePill : v.flowOverlay?.querySelector<HTMLElement>("[data-flow-compact]");
+    const pill = v.flowOutside
+      ? v.flowOutsidePill
+      : v.flowOverlay?.querySelector<HTMLElement>("[data-flow-compact]");
     focusEl(pill?.querySelector<HTMLElement>("[data-flow-open]"));
   };
 
-  const label = visibleTail.length === 1 ? "1 card" : `${visibleTail.length} cards`;
+  const isExpanded = hosts.drawer ? isDrawerOwnedBy(hosts.drawer, v) : false;
+  v.flowCompactExpanded = isExpanded;
   const useOutside = placement.compact && placement.outside && Boolean(hosts.outsideBar);
 
   if (placement.compact) {
@@ -657,11 +768,19 @@ export function syncFlowOverlayState(
       let pill = v.flowOutsidePill;
       if (!pill || pill.parentElement !== hosts.outsideBar) {
         pill?.remove();
-        pill = buildCompactPill(v, label, fontSpec, toggleCompactDrawer, dismissCurrentVisible);
+        pill = buildCompactPill(
+          v,
+          visibleTail.length,
+          fontSpec,
+          true,
+          isExpanded,
+          toggleCompactDrawer,
+          dismissCurrentVisible,
+        );
         hosts.outsideBar.append(pill);
         v.flowOutsidePill = pill;
       } else {
-        updateCompactPill(pill, label, fontSpec, Boolean(v.flowCompactExpanded));
+        updateCompactPill(pill, v, visibleTail.length, fontSpec, true, isExpanded);
       }
       syncOutsideBarVisibility(hosts.outsideBar);
       activePill = pill;
@@ -691,10 +810,18 @@ export function syncFlowOverlayState(
       }
       let pill = container.querySelector<HTMLElement>("[data-flow-compact]");
       if (v.flowCompact !== true || v.flowOutside === true || !pill) {
-        pill = buildCompactPill(v, label, fontSpec, toggleCompactDrawer, dismissCurrentVisible);
+        pill = buildCompactPill(
+          v,
+          visibleTail.length,
+          fontSpec,
+          false,
+          isExpanded,
+          toggleCompactDrawer,
+          dismissCurrentVisible,
+        );
         container.replaceChildren(pill);
       } else {
-        updateCompactPill(pill, label, fontSpec, Boolean(v.flowCompactExpanded));
+        updateCompactPill(pill, v, visibleTail.length, fontSpec, false, isExpanded);
       }
       activePill = pill;
     }
@@ -705,7 +832,11 @@ export function syncFlowOverlayState(
       applyFlowStripPlacement(v, rows, cursorY, cursorH, resolvedVisibleH);
     }
 
-    if (v.flowCompactExpanded && hosts.drawer) {
+    if (isExpanded && hosts.drawer) {
+      const restoreFocus: DrawerFocusRestore | undefined =
+        wasDrawerOwner && focusSnap.kind === "card" && focusSnap.seq !== undefined && prevActive
+          ? { seq: focusSnap.seq, prevActive }
+          : undefined;
       syncFlowDrawerContent(
         v,
         hosts.drawer,
@@ -714,13 +845,14 @@ export function syncFlowOverlayState(
         closeCompactDrawer,
         dismissOne,
         dismissCurrentVisible,
+        restoreFocus,
       );
     } else {
       closeDrawerIfOwned(v, hosts.drawer);
     }
 
     // Restore focus when collapsing from full mode or moving the pill in/out of the grid.
-    if (focusSnap.kind === "card" && !v.flowCompactExpanded) {
+    if (focusSnap.kind === "card" && !isExpanded) {
       focusEl(activePill.querySelector<HTMLElement>("[data-flow-open]"));
     } else if (focusSnap.kind === "open") {
       focusEl(activePill.querySelector<HTMLElement>("[data-flow-open]"));
@@ -733,7 +865,6 @@ export function syncFlowOverlayState(
   // Full in-pane strip mode.
   v.flowOutsidePill?.remove();
   v.flowOutsidePill = undefined;
-  v.flowCompactExpanded = false;
   closeDrawerIfOwned(v, hosts.drawer);
   syncOutsideBarVisibility(hosts.outsideBar);
 
@@ -784,5 +915,58 @@ export function syncFlowOverlayState(
         : container.children[container.children.length - 1];
     const fallback = match ?? container.children[0];
     focusEl((fallback as HTMLElement | undefined)?.querySelector<HTMLElement>("button"));
+  }
+}
+
+/**
+ * Updates a pane's flow overlay from a drawn frame while skipping hidden views without
+ * consuming their `lastAttachRev` / `lastFlowGen` refresh keys or mounting into shared hosts.
+ */
+export function applyFlowFrameUpdate(
+  v: FlowOverlayState & { hidden?: boolean },
+  rows: number,
+  isAltScreen: boolean,
+  attachRev: number,
+  flowGen: number,
+  cursorY: number,
+  cursorH: number,
+  fontSpec: string,
+  fetchRawCards: () => string | undefined | null,
+  hosts: FlowSyncHosts = {},
+): void {
+  if (v.hidden) return;
+  const { shouldRefresh, clearDismissals } = evaluateFlowRefresh(
+    v.lastAttachRev,
+    v.lastFlowGen,
+    attachRev,
+    flowGen,
+  );
+  if (clearDismissals) {
+    v.dismissedFlowSeqs?.clear();
+  }
+  if (shouldRefresh) {
+    v.lastAttachRev = attachRev;
+    v.lastFlowGen = flowGen;
+    const rawCards = !isAltScreen && flowGen > 0 ? fetchRawCards() : undefined;
+    const { live_seqs, cards } = parseWebFlowPayload(rawCards);
+    syncFlowOverlayState(v, rows, live_seqs, cards, isAltScreen, cursorY, cursorH, fontSpec, hosts);
+  } else if (v.flowOverlay || v.flowOutsidePill) {
+    const placement = applyFlowStripPlacement(v, rows, cursorY, cursorH);
+    if (
+      placement.compact !== Boolean(v.flowCompact) ||
+      placement.outside !== Boolean(v.flowOutside)
+    ) {
+      syncFlowOverlayState(
+        v,
+        rows,
+        v.flowLiveSeqs ?? [],
+        v.flowCards ?? [],
+        isAltScreen,
+        cursorY,
+        cursorH,
+        fontSpec,
+        hosts,
+      );
+    }
   }
 }
