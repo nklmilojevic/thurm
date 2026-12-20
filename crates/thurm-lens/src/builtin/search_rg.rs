@@ -425,26 +425,26 @@ pub fn parse(
         if t == "--" {
             continue;
         }
-        let heading_allowed = match heading_mode {
+        let is_digit_dash_heading = is_heading_context_line(t);
+        let can_accept_digit_dash_heading = match heading_mode {
             HeadingMode::Always => true,
             HeadingMode::SinglePath {
                 path,
                 has_leading_context,
-            } => {
-                !is_heading_context_line(t)
-                    || (!has_leading_context && is_under_single_path(t, path))
-            }
-            HeadingMode::Disabled | HeadingMode::Ambiguous => !is_heading_context_line(t),
+            } => !has_leading_context && is_under_single_path(t, path),
+            HeadingMode::Disabled | HeadingMode::Ambiguous => false,
         };
         if expect_heading
             && parse_match_line(t).is_none()
             && parse_heading_match_line(t).is_none()
-            && heading_allowed
             && heading_group_has_match(lines, idx + 1)
         {
-            current_file = Some(t.to_owned());
-            expect_heading = false;
-            continue;
+            if !is_digit_dash_heading || can_accept_digit_dash_heading {
+                current_file = Some(t.to_owned());
+                expect_heading = false;
+                continue;
+            }
+            current_file.as_ref()?;
         }
         if let Some(ref f) = current_file
             && let Some((num, text)) = parse_heading_match_line(t)

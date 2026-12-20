@@ -1232,5 +1232,54 @@ mod tests {
         )
         .unwrap();
         assert!(rg_single_digit_file.is_none());
+
+        // Mixed `--in paths.txt` output with an ambiguous digit-dash heading must fall back to raw
+        // rather than emitting a partial Native view containing only `a.txt`.
+        let mixed_in = b"a.txt\n1:needle\n\n2026-notes.txt\n10:needle\n";
+        let rg_mixed_in = apply_builtin_lens(
+            "rg --heading -n -B 1 --in paths.txt needle",
+            mixed_in,
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_mixed_in.is_none());
+
+        let rg_mixed_in_h = apply_builtin_lens(
+            "rg --heading -H -n -B 1 --in paths.txt needle",
+            mixed_in,
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Stats { items: mixed_stats } = &rg_mixed_in_h.nodes[0] else {
+            panic!()
+        };
+        assert_eq!(mixed_stats[0].value, "2");
+        assert_eq!(mixed_stats[1].value, "2");
+        let WidgetNode::Table { rows, .. } = &rg_mixed_in_h.nodes[1] else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
+            ("a.txt", "1")
+        );
+        assert_eq!(
+            (rows[1].cells[0].as_str(), rows[1].cells[1].as_str()),
+            ("2026-notes.txt", "10")
+        );
+
+        // Digit-dash directory group under SinglePath with `-B 1` must return None instead of
+        // falling through to parse `10:12:needle` as flat match `file="10", line="12"`.
+        let rg_single_dir_colon_match = apply_builtin_lens(
+            "rg --heading -n -B 1 needle 2026-src",
+            b"2026-src/lib.rs\n10:12:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_single_dir_colon_match.is_none());
     }
 }
