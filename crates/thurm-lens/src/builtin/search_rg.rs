@@ -359,7 +359,6 @@ struct RgArgs<'a> {
     heading_mode: HeadingMode<'a>,
     has_any_context: bool,
     has_group_separator: bool,
-    allow_adjacent_headings: bool,
 }
 
 fn apply_grep_directory_mode(value: &str, recursive: &mut bool, ambiguous_args: &mut bool) {
@@ -637,7 +636,6 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         heading_mode,
         has_any_context,
         has_group_separator: has_context_flag && !no_group_separator,
-        allow_adjacent_headings: false,
     }
 }
 
@@ -827,7 +825,7 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         || unsupported_format
         || ambiguous_args
         || with_filename == Some(false)
-        || (heading == Some(true) && !has_break && has_any_context)
+        || (heading == Some(true) && !has_break)
     {
         HeadingMode::Unsupported
     } else if heading == Some(true) {
@@ -840,7 +838,6 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         heading_mode,
         has_any_context,
         has_group_separator: has_any_context,
-        allow_adjacent_headings: heading == Some(true) && !has_break && !has_any_context,
     }
 }
 
@@ -858,7 +855,6 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             heading_mode: HeadingMode::Unsupported,
             has_any_context: false,
             has_group_separator: false,
-            allow_adjacent_headings: false,
         };
     }
     let mut heading: Option<bool> = None;
@@ -1185,7 +1181,6 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         heading_mode,
         has_any_context,
         has_group_separator: has_any_context && !no_context_separator,
-        allow_adjacent_headings: false,
     }
 }
 
@@ -1323,16 +1318,6 @@ pub fn parse(
                     return None;
                 }
                 last_line_no = Some(line_no);
-                continue;
-            }
-            if rg_args.allow_adjacent_headings
-                && current_group_has_match
-                && !is_heading_context_line(t)
-                && heading_group_has_match(lines, idx + 1, rg_args.has_any_context)
-            {
-                current_file = Some(t.to_owned());
-                current_group_has_match = false;
-                last_line_no = None;
                 continue;
             }
             return None;

@@ -1831,7 +1831,7 @@ mod tests {
         for cmd in [
             "rg --heading -n needle src/",
             "rg -n needle src/",
-            "git grep -n --heading needle",
+            "git grep -n --heading --break needle",
         ] {
             let res = apply_builtin_lens(
                 cmd,
@@ -2065,11 +2065,6 @@ mod tests {
                 vec![("src/a.rs", "1", "needle")],
             ),
             (
-                "git grep -n --heading needle",
-                b"a.rs\n2:needle\nb.rs\n4:needle\n".as_slice(),
-                vec![("a.rs", "2", "needle"), ("b.rs", "4", "needle")],
-            ),
-            (
                 "git grep -n --heading --break needle",
                 b"a.rs\n2:needle\n\nb.rs\n4:needle\n".as_slice(),
                 vec![("a.rs", "2", "needle"), ("b.rs", "4", "needle")],
@@ -2089,7 +2084,7 @@ mod tests {
                 vec![("src/a.rs", "2", "foo"), ("src/a.rs", "2", "bar")],
             ),
             (
-                "git grep -n --heading -o needle",
+                "git grep -n --heading --break -o needle",
                 b"src/a.rs\n2:foo\n2:bar\n".as_slice(),
                 vec![("src/a.rs", "2", "foo"), ("src/a.rs", "2", "bar")],
             ),
@@ -2198,6 +2193,14 @@ mod tests {
             (
                 "git grep -n --heading --break --no-break -B 1 needle",
                 b"a.rs\n1-before\n2:needle\n--\nb.rs\n3-before\n4:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\nb.rs\n4:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"01.txt\n1:needle\n10:notes.txt\n12:needle\nz.txt\n1:needle\n".as_slice(),
             ),
             (
                 "git grep -n --heading needle -- .env.example 10:foo.rs",
