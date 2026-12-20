@@ -808,16 +808,18 @@ char *thurm_pane_block_output_text(thurm_client *client, thurm_pane_id pane, uin
 char *thurm_pane_block_failure_context_json(thurm_client *client, thurm_pane_id pane,
                                             uint64_t block_id);
 
-/* Current monotonic generation counter for in-band rich flow output cards on `pane`.
- * Returns 0 if `client` is NULL, `pane` has no local terminal state, or the pane is on the
- * alternate screen. */
+/* Current flow-card change token for the pane's local terminal instance, paired with the
+ * latest published grid snapshot; compare for equality. It can reset when the local terminal
+ * is replaced. Returns 0 if `client` is NULL, `pane` has no published local terminal snapshot,
+ * or the published snapshot is on the alternate screen. */
 uint64_t thurm_pane_flow_generation(thurm_client *client, thurm_pane_id pane);
 
-/* Snapshot of live anchored in-band rich flow output cards on `pane` as a JSON array:
+/* Snapshot of live anchored in-band rich flow output cards paired with the latest published
+ * grid snapshot on `pane` as a JSON array:
  *   [{"id":"..."|null,"seq":1,"title":"..."|null,"icon":"..."|null,
  *     "nodes":[...],"abs_row":12,"viewport_row":4|null}, ...]
- * Returns NULL if `client` is NULL, `pane` has no local terminal state, or the pane is on
- * the alternate screen. Free with `thurm_string_free()`. */
+ * Returns NULL if `client` is NULL, `pane` has no published local terminal snapshot, or the
+ * published snapshot is on the alternate screen. Free with `thurm_string_free()`. */
 char *thurm_pane_flow_cards_json(thurm_client *client, thurm_pane_id pane);
 
 /* ---------------------------------------------------------------------------------------

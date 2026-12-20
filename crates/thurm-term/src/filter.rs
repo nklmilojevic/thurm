@@ -108,6 +108,10 @@ pub enum Chunk<'a> {
     /// Program Resume Protocol (OSC 7577) body after `7577;` and the full sequence byte length
     /// (including `ESC ]`, `7577;`, body, and BEL/ST). Daemon-only: never forwarded or sent to VT.
     ProgramResume { body: Vec<u8>, total_len: usize },
+    /// Ordered marker emitted immediately after `\x1b[3J` (ED 3, `full_reset: false`) or
+    /// `\x1bc` (RIS, `full_reset: true`) in the pass-through stream so callers clear screen-local
+    /// metadata at the exact point in the byte stream.
+    ClearScrollback { full_reset: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,18 +243,27 @@ pub struct StreamFilter {
     media_more: bool,
     /// True if `\x1b[3J` (ED 3) or `\x1bc` (RIS) was seen since the last check.
     scrollback_cleared: bool,
+    /// Pending ordered clear marker set by `record_plain_csi_params` for the current CSI.
+    pending_clear: Option<bool>,
     /// True if an erase-display / cursor-home / scroll / RIS sequence likely invalidated the
     /// primary active row 0 boundary since the last check.
     broke_scroll_boundary: bool,
     /// Active byte cap for the APC currently being buffered (`MAX_FLOW_APC` for `thurm;...`).
     apc_max: usize,
-    /// True while buffering a `thurm;...` APC so oversized drops are counted.
+    /// True while buffering a `thurm;...` APC so oversized drops are counted and `0x9c` stays
+    /// inside UTF-8 JSON payloads.
     apc_is_flow: bool,
+    /// True while discarding an oversized `thurm;...` APC so `0x9c` stays inside the discarded
+    /// payload.
+    discard_is_flow: bool,
     /// Number of oversized `thurm;...` APC frames dropped since the last `take_flow_dropped`.
     flow_dropped: u64,
     /// Longest `buf` an intercepted OSC body reached (see [`StreamFilter::osc_append`]).
     #[cfg(test)]
     osc_peak: usize,
+    /// Longest `buf` an intercepted APC body reached (see [`StreamFilter::apc_append`]).
+    #[cfg(test)]
+    apc_peak: usize,
 }
 
 impl Default for StreamFilter {
@@ -272,12 +285,16 @@ impl StreamFilter {
             all_apc: false,
             media_more: false,
             scrollback_cleared: false,
+            pending_clear: None,
             broke_scroll_boundary: false,
             apc_max: MAX_APC,
             apc_is_flow: false,
+            discard_is_flow: false,
             flow_dropped: 0,
             #[cfg(test)]
             osc_peak: 0,
+            #[cfg(test)]
+            apc_peak: 0,
         }
     }
 
@@ -289,6 +306,16 @@ impl StreamFilter {
     fn reset_apc_meta(&mut self) {
         self.apc_max = MAX_APC;
         self.apc_is_flow = false;
+    }
+
+    /// Appends to the body of the intercepted APC being buffered (tests watch how long it gets
+    /// before a terminator or oversize drop clears it).
+    fn apc_append(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        #[cfg(test)]
+        {
+            self.apc_peak = self.apc_peak.max(self.buf.len());
+        }
     }
 
     /// Appends to the body of the intercepted OSC being buffered (tests watch how long it gets
@@ -405,7 +432,14 @@ impl StreamFilter {
                     Some(off) => {
                         i += off;
                         match self.whole_csi(&input[i..]) {
-                            Some(n) => i += n,
+                            Some(n) => {
+                                i += n;
+                                if let Some(full_reset) = self.pending_clear.take() {
+                                    flush_pass!(i);
+                                    pass_start = i;
+                                    out.push(Chunk::ClearScrollback { full_reset });
+                                }
+                            }
                             None => {
                                 at_esc!();
                             }
@@ -455,6 +489,9 @@ impl StreamFilter {
                                     self.media_more = false;
                                     self.scrollback_cleared = true;
                                     self.broke_scroll_boundary = true;
+                                    flush_pass!(i + 1);
+                                    pass_start = i + 1;
+                                    out.push(Chunk::ClearScrollback { full_reset: true });
                                 }
                                 _ => {}
                             }
@@ -490,11 +527,17 @@ impl StreamFilter {
                             self.record_plain_csi_params(b, &params);
                             self.csi_params = params;
                         }
+                        let clear_event = self.pending_clear.take();
                         self.end_csi(b);
                         if b == 0x1b {
                             at_esc!();
                         } else {
                             i += 1;
+                            if let Some(full_reset) = clear_event {
+                                flush_pass!(i);
+                                pass_start = i;
+                                out.push(Chunk::ClearScrollback { full_reset });
+                            }
                         }
                     }
                 }
@@ -759,10 +802,17 @@ impl StreamFilter {
                     }
                 }
                 State::Apc => {
-                    match input[i..]
-                        .iter()
-                        .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
-                    {
+                    let is_flow = self.apc_is_flow;
+                    let term_pos = if is_flow {
+                        input[i..]
+                            .iter()
+                            .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
+                    } else {
+                        input[i..]
+                            .iter()
+                            .position(|&b| matches!(b, 0x1b | 0x07 | 0x9c | CAN | SUB))
+                    };
+                    match term_pos {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             // Cancelled: drop it; CAN/SUB go on to the terminal.
                             self.buf.clear();
@@ -774,19 +824,21 @@ impl StreamFilter {
                             let piece = &input[i..i + off];
                             let term = input[i + off];
                             if self.buf.len().saturating_add(piece.len()) > self.apc_max {
-                                if self.apc_is_flow {
+                                if is_flow {
                                     self.flow_dropped = self.flow_dropped.saturating_add(1);
                                 }
+                                self.discard_is_flow = is_flow;
                                 self.buf = Vec::new();
                                 self.reset_apc_meta();
                                 self.state = if term == 0x1b {
                                     State::DiscardEsc
                                 } else {
+                                    self.discard_is_flow = false;
                                     State::Ground
                                 };
                                 i += off + 1;
                             } else {
-                                self.buf.extend_from_slice(piece);
+                                self.apc_append(piece);
                                 i += off;
                                 if term == 0x1b {
                                     self.state = State::ApcEsc;
@@ -801,14 +853,15 @@ impl StreamFilter {
                         None => {
                             let piece = &input[i..];
                             if self.buf.len().saturating_add(piece.len()) > self.apc_max {
-                                if self.apc_is_flow {
+                                if is_flow {
                                     self.flow_dropped = self.flow_dropped.saturating_add(1);
                                 }
+                                self.discard_is_flow = is_flow;
                                 self.buf = Vec::new();
                                 self.reset_apc_meta();
                                 self.state = State::Discard;
                             } else {
-                                self.buf.extend_from_slice(piece);
+                                self.apc_append(piece);
                             }
                             i = input.len();
                         }
@@ -832,11 +885,18 @@ impl StreamFilter {
                     pass_start = i;
                 }
                 State::Discard => {
-                    match input[i..]
-                        .iter()
-                        .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
-                    {
+                    let term_pos = if self.discard_is_flow {
+                        input[i..]
+                            .iter()
+                            .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
+                    } else {
+                        input[i..]
+                            .iter()
+                            .position(|&b| matches!(b, 0x1b | 0x07 | 0x9c | CAN | SUB))
+                    };
+                    match term_pos {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
+                            self.discard_is_flow = false;
                             self.state = State::Ground;
                             i += off;
                         }
@@ -845,6 +905,7 @@ impl StreamFilter {
                             self.state = if input[i] == 0x1b {
                                 State::DiscardEsc
                             } else {
+                                self.discard_is_flow = false;
                                 State::Ground
                             };
                             i += 1;
@@ -854,6 +915,7 @@ impl StreamFilter {
                     pass_start = i;
                 }
                 State::DiscardEsc => {
+                    self.discard_is_flow = false;
                     if b == b'\\' {
                         self.state = State::Ground;
                         i += 1;
@@ -1018,6 +1080,7 @@ impl StreamFilter {
             b'J' => {
                 if csi_has_param(params, 3) {
                     self.scrollback_cleared = true;
+                    self.pending_clear = Some(false);
                     self.broke_scroll_boundary = true;
                 } else if params.is_empty()
                     || csi_has_param(params, 0)
@@ -1174,14 +1237,26 @@ pub fn unterminated_tail(bytes: &[u8]) -> usize {
     esc
 }
 
+fn is_flow_apc_body(body: &[u8]) -> bool {
+    body.starts_with(b"thurm;")
+}
+
+fn flow_apc_terminated(body: &[u8]) -> bool {
+    body.iter().any(|&b| matches!(b, 0x07 | CAN | SUB))
+}
+
 /// The start of an unterminated string sequence (OSC, DCS, APC, PM, SOS) whose last byte is
 /// in `bytes`, when `bytes` ends inside one.
 fn string_opener(bytes: &[u8]) -> Option<usize> {
     let esc = memchr::memrchr(0x1b, bytes)?;
     let kind = *bytes.get(esc + 1)?;
     let body = &bytes[esc + 2..];
-    let open =
-        matches!(kind, b']' | b'P' | b'_' | b'^' | b'X') && (kind != b']' || !body.contains(&0x07));
+    let open = match kind {
+        b']' => !body.contains(&0x07),
+        b'_' if is_flow_apc_body(body) => !flow_apc_terminated(body),
+        b'P' | b'_' | b'^' | b'X' => true,
+        _ => false,
+    };
     open.then_some(esc)
 }
 
@@ -1200,10 +1275,15 @@ fn sequence_len(seq: &[u8]) -> usize {
             .iter()
             .position(|b| (0x40..=0x7e).contains(b))
             .map_or(usize::MAX, |i| i + 3),
-        // OSC ends with BEL or ST; the others with ST (ESC \, whose ESC we'd have found last).
+        // OSC ends with BEL or ST; intercepted flow APCs also end with BEL/CAN/SUB; the others
+        // with ST (ESC \, whose ESC we'd have found last).
         b']' => seq[2..]
             .iter()
             .position(|&b| b == 0x07)
+            .map_or(usize::MAX, |i| i + 3),
+        b'_' if is_flow_apc_body(&seq[2..]) => seq[2..]
+            .iter()
+            .position(|&b| matches!(b, 0x07 | CAN | SUB))
             .map_or(usize::MAX, |i| i + 3),
         b'P' | b'_' | b'^' | b'X' => usize::MAX,
         // ESC, intermediates, final byte.
@@ -1278,6 +1358,7 @@ mod tests {
                         Chunk::ProgramResume { body, total_len } => {
                             seqs.push(Chunk::ProgramResume { body, total_len })
                         }
+                        Chunk::ClearScrollback { .. } => {}
                     }
                 }
             }
@@ -1886,6 +1967,7 @@ mod tests {
         assert_eq!(f.take_flow_dropped(), 0);
 
         // Oversized single-write flow APC is dropped without buffering past MAX_FLOW_APC.
+        f.apc_peak = 0;
         let mut big = b"\x1b_thurm;flow;".to_vec();
         big.extend(std::iter::repeat_n(b'a', MAX_FLOW_APC + 4096));
         big.extend_from_slice(b"\x1b\\tail");
@@ -1893,10 +1975,15 @@ mod tests {
         f.feed(&big, &mut out2);
         assert_eq!(f.take_flow_dropped(), 1);
         assert!(!out2.iter().any(|c| matches!(c, Chunk::Apc(_))));
-        assert!(f.buf.capacity() <= MAX_FLOW_APC + 16 || f.buf.is_empty());
+        assert!(
+            f.apc_peak <= MAX_FLOW_APC,
+            "buffered {} bytes before oversize drop (limit {MAX_FLOW_APC})",
+            f.apc_peak
+        );
         assert!(out2.contains(&Chunk::Pass(Cow::Borrowed(b"tail"))));
 
         // Oversized chunked flow APC terminated with BEL (0x07) recovers cleanly.
+        f.apc_peak = 0;
         let mut out3 = Vec::new();
         f.feed(b"\x1b_thurm;flow;", &mut out3);
         let chunk = vec![b'x'; MAX_FLOW_APC];
@@ -1904,6 +1991,11 @@ mod tests {
         f.feed(b"overflow\x07recovered", &mut out3);
         assert_eq!(f.take_flow_dropped(), 1);
         assert!(!out3.iter().any(|c| matches!(c, Chunk::Apc(_))));
+        assert!(
+            f.apc_peak <= MAX_FLOW_APC,
+            "chunked buffered {} bytes before oversize drop (limit {MAX_FLOW_APC})",
+            f.apc_peak
+        );
         assert!(out3.contains(&Chunk::Pass(Cow::Borrowed(b"recovered"))));
 
         // Kitty graphics off (all_apc = true) still caps thurm;flow; at MAX_FLOW_APC.
@@ -2031,5 +2123,33 @@ mod tests {
         let mut out4 = Vec::new();
         f.feed(b"\x1b_thurm;flow;{\"v\":1}\x1b\\", &mut out4);
         assert!(out4.contains(&Chunk::Apc(b"thurm;flow;{\"v\":1}".to_vec())));
+    }
+
+    #[test]
+    fn non_flow_kitty_apc_preserves_8bit_st_and_flow_unterminated_tail_matches_terminators() {
+        let mut f = StreamFilter::new();
+        let mut out = Vec::new();
+        // Intercepted Kitty file APC terminated by 8-bit ST (0x9c) completes cleanly.
+        f.feed(b"\x1b_Gt=f,a=t;YWJj\x9cafter", &mut out);
+        assert!(out.contains(&Chunk::Apc(b"Gt=f,a=t;YWJj".to_vec())));
+        assert!(out.contains(&Chunk::Pass(Cow::Borrowed(b"after"))));
+
+        // Closed flow APCs (BEL, CAN, SUB) followed by plain text leave no pending carry.
+        fn tail(b: &[u8]) -> &[u8] {
+            &b[unterminated_tail(b)..]
+        }
+        assert_eq!(tail(b"\x1b_thurm;flow;{\"v\":1}\x07plain"), b"");
+        assert_eq!(tail(b"\x1b_thurm;flow;{\"v\":1}\x18plain"), b"");
+        assert_eq!(tail(b"\x1b_thurm;flow;{\"v\":1}\x1aplain"), b"");
+        assert_eq!(tail(b"\x1b_thurm;flow;{\"v\":1}\x07plain\x1b"), b"\x1b");
+        // Genuinely split flow APC stays in the carry tail.
+        assert_eq!(
+            tail(b"ok\x1b_thurm;flow;{\"v\":1"),
+            b"\x1b_thurm;flow;{\"v\":1"
+        );
+        assert_eq!(
+            tail(b"ok\x1b_thurm;flow;{\"v\":1\x1b"),
+            b"\x1b_thurm;flow;{\"v\":1\x1b"
+        );
     }
 }

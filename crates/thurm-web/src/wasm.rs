@@ -12,6 +12,31 @@ extern "C" {
     fn get_random_values(buf: &mut [u8]);
 }
 
+#[wasm_bindgen(inline_js = r#"
+const B=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
+s=(v,m=4096)=>typeof v=="string"?v.replace(/\r/g,"").replace(/[\n\t]/g," ").replace(B,"").slice(0,m):"",
+M=(v,o)=>{if(typeof v=="string")for(const l of v.split("\n"))o.push(s(l)+"\r\n")};
+function N(n,d,b,o){
+if(!n||typeof n!="object"||d>6||b.n--<=0)return;
+const k=n.kind,A=Array.isArray;
+if(k=="text"||k=="markdown"||k=="code"||k=="diff")M(n.text,o);
+else if(k=="key_value")o.push(s(n.key,256)+": "+s(n.value,1024)+"\r\n");
+else if(k=="badge"||k=="button")o.push("["+s(n.text??n.label,256)+"]\r\n");
+else if(k=="progress")o.push((s(n.label,256)||"Progress")+": "+Math.round(Math.max(0,Math.min(1,(+n.value||0)/Math.max(1e-9,+n.max||1)))*100)+"%\r\n");
+else if(k=="list"){if(n.title)o.push(s(n.title,256)+"\r\n");if(A(n.items))for(const i of n.items.slice(0,64)){if(b.n--<=0)break;o.push("- "+s(i?.title,256)+"\r\n")}}
+else if(k=="table"){if(A(n.columns))o.push(n.columns.slice(0,16).map(c=>s(c?.label,128)).join("  ")+"\r\n");if(A(n.rows))for(const r of n.rows.slice(0,128))if(A(r?.cells))o.push(r.cells.slice(0,16).map(c=>s(c,256)).join("  ")+"\r\n")}
+else if(k=="stats"&&A(n.items))for(const i of n.items.slice(0,16))o.push(s(i?.label,128)+": "+s(i?.value,128)+"\r\n");
+else if(k=="section"||k=="row"){if(n.title)o.push(s(n.title,256)+"\r\n");if(A(n.children))for(const c of n.children)N(c,d+1,b,o)}
+}
+export function format_flow_card_plain_js(r){
+try{const c=JSON.parse(r);if(!c||c.v!==1||!Array.isArray(c.nodes)||!c.nodes.length)return"";
+const o=[],b={n:128};if(c.title)o.push(s(c.title,256)+"\r\n");for(const n of c.nodes)N(n,1,b,o);return o.join("").slice(0,65536)}catch{return""}
+}
+"#)]
+extern "C" {
+    pub(crate) fn format_flow_card_plain_js(raw: &str) -> String;
+}
+
 /// libghostty-vt has no source of secure random bytes on wasm32-freestanding: it gets the
 /// browser's.
 unsafe extern "C" fn random_secure(_: *mut std::ffi::c_void, buf: *mut u8, len: usize) -> bool {

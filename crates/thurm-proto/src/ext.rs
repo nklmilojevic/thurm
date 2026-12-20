@@ -1686,20 +1686,34 @@ fn is_unicode_format_char(c: char) -> bool {
     )
 }
 
-/// Whether `c` is a forbidden control, format (`Cf`), line-separator, or bidi scalar in widget
-/// text.
+/// Whether `c` is a forbidden control, line-separator, or bidi scalar in widget text.
 ///
 /// Multiline text (`allow_multiline == true`) permits `\n` and `\t` while rejecting all other
 /// C0 (`\0`, `\u{0001}..=\u{001F}`), DEL (`\u{007F}`), C1 (`\u{0080}..=\u{009F}`), Unicode
-/// line/paragraph separators (`\u{2028}`, `\u{2029}`), and Unicode format (`Cf`) scalars
-/// (including bidi override/isolate controls, zero-width spaces, BOM, and tag characters).
+/// line/paragraph separators (`\u{2028}`, `\u{2029}`), and bidirectional override/isolate
+/// controls (`\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`, `\u{061C}`, `\u{200E}`, `\u{200F}`).
 pub fn is_forbidden_widget_scalar(c: char, allow_multiline: bool) -> bool {
     if allow_multiline && matches!(c, '\n' | '\t') {
         return false;
     }
     c.is_control()
-        || matches!(c, '\u{2028}' | '\u{2029}')
-        || is_unicode_format_char(c)
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+        )
+}
+
+/// Stricter scalar policy for untrusted in-band flow cards: rejects all Unicode format (`Cf`)
+/// scalars (including zero-width spaces, joiners, BOM, and tag characters) in addition to
+/// [`is_forbidden_widget_scalar`].
+pub fn is_forbidden_flow_scalar(c: char, allow_multiline: bool) -> bool {
+    is_forbidden_widget_scalar(c, allow_multiline) || is_unicode_format_char(c)
 }
 
 /// Validates a widget, panel, or button identifier: `1..=WIDGET_MAX_ID_BYTES` ASCII bytes in
@@ -1754,6 +1768,26 @@ pub fn validate_widget_text(
     Ok(())
 }
 
+fn validate_flow_text(
+    text: &str,
+    max_bytes: usize,
+    allow_multiline: bool,
+    field: &str,
+) -> Result<(), String> {
+    if text.len() > max_bytes {
+        return Err(format!("{field} must not exceed {max_bytes} bytes"));
+    }
+    if text
+        .chars()
+        .any(|c| is_forbidden_flow_scalar(c, allow_multiline))
+    {
+        return Err(format!(
+            "{field} contains forbidden control, format, or bidi characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a URL referenced in a declarative widget (e.g. Markdown link): allows `http://` and
 /// `https://` only and rejects whitespace, control/bidi scalars, and unsafe authority forms.
 pub fn validate_widget_url(raw: &str) -> Result<String, String> {
@@ -1782,6 +1816,23 @@ struct WidgetValidationState<'a> {
     tabs_ids: std::collections::HashSet<&'a str>,
     input_ids: std::collections::HashSet<&'a str>,
     allow_block_controls: bool,
+    strict_flow_scalars: bool,
+}
+
+impl WidgetValidationState<'_> {
+    fn check_text(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        allow_multiline: bool,
+        field: &str,
+    ) -> Result<(), String> {
+        if self.strict_flow_scalars {
+            validate_flow_text(text, max_bytes, allow_multiline, field)
+        } else {
+            validate_widget_text(text, max_bytes, allow_multiline, field)
+        }
+    }
 }
 
 fn validate_widget_node<'a>(
@@ -1804,7 +1855,7 @@ fn validate_widget_node<'a>(
     match node {
         WidgetNode::Section { title, children } => {
             if let Some(title) = title {
-                validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "section.title")?;
+                state.check_text(title, WIDGET_MAX_TITLE_BYTES, false, "section.title")?;
             }
             for child in children {
                 validate_widget_node(child, depth + 1, state)?;
@@ -1826,10 +1877,10 @@ fn validate_widget_node<'a>(
             } else {
                 WIDGET_MAX_SHORT_TEXT_BYTES
             };
-            validate_widget_text(text, max_bytes, *multiline, "text.text")?;
+            state.check_text(text, max_bytes, *multiline, "text.text")?;
         }
         WidgetNode::Markdown { text } => {
-            validate_widget_text(text, WIDGET_MAX_MARKDOWN_BYTES, true, "markdown.text")?;
+            state.check_text(text, WIDGET_MAX_MARKDOWN_BYTES, true, "markdown.text")?;
         }
         WidgetNode::KeyValue {
             key,
@@ -1837,8 +1888,8 @@ fn validate_widget_node<'a>(
             tone: _,
             monospace: _,
         } => {
-            validate_widget_text(key, WIDGET_MAX_TITLE_BYTES, false, "key_value.key")?;
-            validate_widget_text(value, WIDGET_MAX_SHORT_TEXT_BYTES, false, "key_value.value")?;
+            state.check_text(key, WIDGET_MAX_TITLE_BYTES, false, "key_value.key")?;
+            state.check_text(value, WIDGET_MAX_SHORT_TEXT_BYTES, false, "key_value.value")?;
         }
         WidgetNode::Progress {
             value,
@@ -1855,10 +1906,10 @@ fn validate_widget_node<'a>(
                 return Err("progress.max must be finite and greater than 0".into());
             }
             if let Some(label) = label {
-                validate_widget_text(label, WIDGET_MAX_SHORT_TEXT_BYTES, false, "progress.label")?;
+                state.check_text(label, WIDGET_MAX_SHORT_TEXT_BYTES, false, "progress.label")?;
             }
             if let Some(sublabel) = sublabel {
-                validate_widget_text(
+                state.check_text(
                     sublabel,
                     WIDGET_MAX_SHORT_TEXT_BYTES,
                     false,
@@ -1872,10 +1923,10 @@ fn validate_widget_node<'a>(
             empty_text,
         } => {
             if let Some(title) = title {
-                validate_widget_text(title, WIDGET_MAX_SHORT_TEXT_BYTES, false, "list.title")?;
+                state.check_text(title, WIDGET_MAX_SHORT_TEXT_BYTES, false, "list.title")?;
             }
             if let Some(empty_text) = empty_text {
-                validate_widget_text(
+                state.check_text(
                     empty_text,
                     WIDGET_MAX_SHORT_TEXT_BYTES,
                     false,
@@ -1898,14 +1949,14 @@ fn validate_widget_node<'a>(
                 if let Some(ref id) = item.id {
                     validate_widget_id(id)?;
                 }
-                validate_widget_text(
+                state.check_text(
                     &item.title,
                     WIDGET_MAX_SHORT_TEXT_BYTES,
                     false,
                     "list.item.title",
                 )?;
                 if let Some(ref subtitle) = item.subtitle {
-                    validate_widget_text(
+                    state.check_text(
                         subtitle,
                         WIDGET_MAX_SHORT_TEXT_BYTES,
                         false,
@@ -1913,7 +1964,7 @@ fn validate_widget_node<'a>(
                     )?;
                 }
                 if let Some(ref badge) = item.badge {
-                    validate_widget_text(
+                    state.check_text(
                         badge,
                         WIDGET_MAX_SHORT_TEXT_BYTES,
                         false,
@@ -1938,7 +1989,7 @@ fn validate_widget_node<'a>(
             if !state.button_ids.insert(id.as_str()) {
                 return Err(format!("duplicate button id {id:?}"));
             }
-            validate_widget_text(label, WIDGET_MAX_TITLE_BYTES, false, "button.label")?;
+            state.check_text(label, WIDGET_MAX_TITLE_BYTES, false, "button.label")?;
             if let Some(icon) = icon {
                 validate_widget_icon(icon)?;
             }
@@ -1994,7 +2045,7 @@ fn validate_widget_node<'a>(
                 if !col_ids.insert(col.id.as_str()) {
                     return Err(format!("duplicate table column id {:?}", col.id));
                 }
-                validate_widget_text(&col.label, WIDGET_MAX_TITLE_BYTES, false, "table.column.label")?;
+                state.check_text(&col.label, WIDGET_MAX_TITLE_BYTES, false, "table.column.label")?;
                 let weight = if let Some(w) = col.width_weight {
                     if !w.is_finite() || w <= 0.0 {
                         return Err(
@@ -2011,7 +2062,7 @@ fn validate_widget_node<'a>(
                 return Err("table.columns width_weight sum must be finite".into());
             }
             if let Some(empty_text) = empty_text {
-                validate_widget_text(
+                state.check_text(
                     empty_text,
                     WIDGET_MAX_SHORT_TEXT_BYTES,
                     false,
@@ -2040,7 +2091,7 @@ fn validate_widget_node<'a>(
                     return Err("table.row.cells exceeds table.columns length".into());
                 }
                 for cell in &row.cells {
-                    validate_widget_text(
+                    state.check_text(
                         cell,
                         WIDGET_MAX_SHORT_TEXT_BYTES,
                         false,
@@ -2073,12 +2124,12 @@ fn validate_widget_node<'a>(
                 if !tab_ids.insert(tab.id.as_str()) {
                     return Err(format!("duplicate tab id {:?}", tab.id));
                 }
-                validate_widget_text(&tab.label, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.label")?;
+                state.check_text(&tab.label, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.label")?;
                 if let Some(ref icon) = tab.icon {
                     validate_widget_icon(icon)?;
                 }
                 if let Some(ref badge) = tab.badge {
-                    validate_widget_text(badge, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.badge")?;
+                    state.check_text(badge, WIDGET_MAX_TITLE_BYTES, false, "tabs.tab.badge")?;
                 }
             }
             if let Some(active) = active {
@@ -2090,7 +2141,7 @@ fn validate_widget_node<'a>(
             lang,
             start_line: _,
         } => {
-            validate_widget_text(text, WIDGET_MAX_CODE_BYTES, true, "code.text")?;
+            state.check_text(text, WIDGET_MAX_CODE_BYTES, true, "code.text")?;
             if let Some(lang) = lang
                 && (lang.is_empty()
                     || lang.len() > WIDGET_MAX_LANG_BYTES
@@ -2104,9 +2155,9 @@ fn validate_widget_node<'a>(
             }
         }
         WidgetNode::Diff { text, path } => {
-            validate_widget_text(text, WIDGET_MAX_DIFF_BYTES, true, "diff.text")?;
+            state.check_text(text, WIDGET_MAX_DIFF_BYTES, true, "diff.text")?;
             if let Some(path) = path {
-                validate_widget_text(path, WIDGET_MAX_SHORT_TEXT_BYTES, false, "diff.path")?;
+                state.check_text(path, WIDGET_MAX_SHORT_TEXT_BYTES, false, "diff.path")?;
             }
         }
         WidgetNode::Stats { items } => {
@@ -2121,10 +2172,10 @@ fn validate_widget_node<'a>(
                         state.max_nodes
                     ));
                 }
-                validate_widget_text(&item.label, WIDGET_MAX_TITLE_BYTES, false, "stats.item.label")?;
-                validate_widget_text(&item.value, WIDGET_MAX_TITLE_BYTES, false, "stats.item.value")?;
+                state.check_text(&item.label, WIDGET_MAX_TITLE_BYTES, false, "stats.item.label")?;
+                state.check_text(&item.value, WIDGET_MAX_TITLE_BYTES, false, "stats.item.value")?;
                 if let Some(ref delta) = item.delta {
-                    validate_widget_text(
+                    state.check_text(
                         delta,
                         WIDGET_MAX_TITLE_BYTES,
                         false,
@@ -2137,7 +2188,7 @@ fn validate_widget_node<'a>(
             }
         }
         WidgetNode::Badge { text, tone: _, icon } => {
-            validate_widget_text(text, WIDGET_MAX_TITLE_BYTES, false, "badge.text")?;
+            state.check_text(text, WIDGET_MAX_TITLE_BYTES, false, "badge.text")?;
             if let Some(icon) = icon {
                 validate_widget_icon(icon)?;
             }
@@ -2155,9 +2206,9 @@ fn validate_widget_node<'a>(
             if !state.input_ids.insert(id.as_str()) {
                 return Err(format!("duplicate input id {id:?}"));
             }
-            validate_widget_text(value, WIDGET_MAX_INPUT_BYTES, false, "input.value")?;
+            state.check_text(value, WIDGET_MAX_INPUT_BYTES, false, "input.value")?;
             if let Some(placeholder) = placeholder {
-                validate_widget_text(
+                state.check_text(
                     placeholder,
                     WIDGET_MAX_SHORT_TEXT_BYTES,
                     false,
@@ -2165,7 +2216,7 @@ fn validate_widget_node<'a>(
                 )?;
             }
             if let Some(submit_label) = submit_label {
-                validate_widget_text(
+                state.check_text(
                     submit_label,
                     WIDGET_MAX_TITLE_BYTES,
                     false,
@@ -2360,58 +2411,44 @@ pub struct FlowCardSpec {
     pub nodes: Vec<WidgetNode>,
 }
 
-/// Scans a single Markdown segment for any `](` link target (without requiring a matched `[`,
-/// balanced `(`, or skipping backticks/fences) and any `<scheme:...>` autolink.
+/// Scans a single Markdown segment using inline token recognition matching
+/// `PluginWidgetMarkdown.parseInline`: skips confirmed inline code spans `` `...` `` (while
+/// unclosed backticks remain scanned), validates complete `[label](url)` link tokens (with
+/// non-empty label), and validates angle-bracket autolinks `<scheme:...>`.
 fn validate_markdown_segment_urls(seg: &str) -> Result<(), String> {
     let bytes = seg.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Check EVERY `](` substring so nested brackets, unclosed backticks, fenced code blocks,
-        // and unbalanced parens cannot slip past Swift's simpler Markdown inline parser.
-        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
-            let url_start = i + 2;
-            let rest = &seg[url_start..];
-            let first_close = rest.find(')');
-            let mut depth = 1usize;
-            let mut bal_close = None;
-            for (off, b) in rest.bytes().enumerate() {
-                match b {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            bal_close = Some(off);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(fc) = first_close {
-                let first_target = rest[..fc].trim();
-                if !first_target.is_empty() {
-                    validate_widget_url(first_target)?;
-                }
-            }
-            if let Some(bc) = bal_close
-                && Some(bc) != first_close
-            {
-                let bal_target = rest[..bc].trim();
-                if !bal_target.is_empty() {
-                    validate_widget_url(bal_target)?;
-                }
-            }
-            if first_close.is_none() {
-                let unclosed = rest.split_whitespace().next().unwrap_or("");
-                if !unclosed.is_empty() {
-                    validate_widget_url(unclosed)?;
-                }
-            }
-            // Advance only past `](` so nested `](` inside the target are also checked.
-            i += 2;
+        // Inline code: skip confirmed non-empty `` `...` `` spans so code examples like
+        // `items[i](value)` are not mistaken for links. Unclosed backticks are NOT skipped.
+        if bytes[i] == b'`'
+            && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'`')
+            && rel_end > 0
+        {
+            i = i + 1 + rel_end + 1;
             continue;
         }
-        // Check bare autolinks `<scheme:...>` so sneaky non-http schemes cannot slip past.
+        // Link: `[label](url)` matching Swift's `PluginWidgetMarkdown.parseInline` scan.
+        if bytes[i] == b'['
+            && let Some(rel_close_bracket) = bytes[i + 1..].iter().position(|&b| b == b']')
+        {
+            let close_bracket = i + 1 + rel_close_bracket;
+            if bytes.get(close_bracket + 1) == Some(&b'(')
+                && let Some(rel_close_paren) =
+                    bytes[close_bracket + 2..].iter().position(|&b| b == b')')
+            {
+                let label = &seg[i + 1..close_bracket];
+                let url_start = close_bracket + 2;
+                let close_paren = url_start + rel_close_paren;
+                if !label.is_empty() {
+                    let href = &seg[url_start..close_paren];
+                    validate_widget_url(href)?;
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        // Bare autolinks `<scheme:...>` outside confirmed code spans.
         if bytes[i] == b'<'
             && let Some(close_rel) =
                 bytes[i + 1..].iter().position(|&b| b == b'>' || b == b'\n' || b == b' ')
@@ -2441,8 +2478,8 @@ fn validate_markdown_segment_urls(seg: &str) -> Result<(), String> {
 /// node tree, rejecting any non-`http`/`https` URL or unsafe authority form.
 ///
 /// Scans both raw lines AND consecutive paragraph-joined lines (matching Swift's
-/// `PluginWidgetMarkdown`), and deliberately never skips backticks or fenced code blocks so
-/// parser differentials cannot bypass URL validation.
+/// `PluginWidgetMarkdown`), skipping confirmed inline code spans while keeping fenced lines and
+/// unclosed backticks validated.
 fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
     let mut paragraph: Vec<&str> = Vec::new();
     let flush_paragraph = |buf: &mut Vec<&str>| -> Result<(), String> {
@@ -2479,7 +2516,7 @@ fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
 fn validate_flow_json_scalars(value: &Value, field: &str) -> Result<(), String> {
     match value {
         Value::String(s) => {
-            if s.chars().any(|c| is_forbidden_widget_scalar(c, false)) {
+            if s.chars().any(|c| is_forbidden_flow_scalar(c, false)) {
                 return Err(format!(
                     "{field} contains forbidden control, format, or bidi characters"
                 ));
@@ -2492,7 +2529,7 @@ fn validate_flow_json_scalars(value: &Value, field: &str) -> Result<(), String> 
         }
         Value::Object(map) => {
             for (k, v) in map {
-                if k.chars().any(|c| is_forbidden_widget_scalar(c, false)) {
+                if k.chars().any(|c| is_forbidden_flow_scalar(c, false)) {
                     return Err(format!(
                         "{field} key contains forbidden control, format, or bidi characters"
                     ));
@@ -2533,7 +2570,7 @@ pub fn validate_flow_card_spec(spec: &FlowCardSpec) -> Result<(), String> {
         validate_widget_id(id)?;
     }
     if let Some(ref title) = spec.title {
-        validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "flow.title")?;
+        validate_flow_text(title, WIDGET_MAX_TITLE_BYTES, false, "flow.title")?;
     }
     if let Some(ref icon) = spec.icon {
         validate_widget_icon(icon)?;
@@ -2543,6 +2580,7 @@ pub fn validate_flow_card_spec(spec: &FlowCardSpec) -> Result<(), String> {
     }
     let mut state = WidgetValidationState {
         max_nodes: FLOW_MAX_NODES,
+        strict_flow_scalars: true,
         ..Default::default()
     };
     for node in &spec.nodes {
@@ -2596,7 +2634,7 @@ pub fn sanitize_widget_string(raw: &str, max_bytes: usize, allow_multiline: bool
         } else {
             c
         };
-        if is_forbidden_widget_scalar(mapped, allow_multiline) {
+        if is_forbidden_flow_scalar(mapped, allow_multiline) {
             continue;
         }
         if out.len() + mapped.len_utf8() > max_bytes {
@@ -3265,9 +3303,16 @@ mod tests {
         empty.nodes.clear();
         assert!(validate_flow_card_spec(&empty).is_err());
 
-        // Oversized raw JSON rejected before parsing.
-        let huge = vec![b' '; FLOW_MAX_APC_BYTES + 1];
-        assert!(parse_and_validate_flow_card(&huge).is_err());
+        // Raw JSON size limit: exact limit succeeds, +1 byte fails with raw-size error.
+        let mut padded_ok = raw.clone();
+        padded_ok.resize(FLOW_MAX_APC_BYTES, b' ');
+        assert!(parse_and_validate_flow_card(&padded_ok).is_ok());
+        padded_ok.push(b' ');
+        let huge_err = parse_and_validate_flow_card(&padded_ok).unwrap_err();
+        assert!(
+            huge_err.contains("exceeds maximum"),
+            "unexpected size-limit error: {huge_err}"
+        );
 
         // Non-http/https markdown links rejected.
         for bad_md in [
@@ -3373,10 +3418,23 @@ mod tests {
             ..Default::default()
         }).is_err());
 
-        // Unicode Cf format scalars rejected in text fields and Button args leaves/keys.
+        // Existing widget policy allows ZWJ (e.g. family emoji) in plugin badges/panels.
+        let zwj_badge = BadgeSpec {
+            id: "family".into(),
+            text: "ok 👨‍👩‍👧".into(),
+            tone: BadgeTone::Neutral,
+            icon: None,
+            tooltip: None,
+            ..Default::default()
+        };
+        assert!(validate_badge_spec(&zwj_badge).is_ok());
+        assert!(!is_forbidden_widget_scalar('\u{200D}', false));
+        assert!(is_forbidden_flow_scalar('\u{200D}', false));
+
+        // Unicode Cf format scalars rejected in flow text fields and Button args leaves/keys.
         for bad_ch in ['\u{0600}', '\u{200B}', '\u{FEFF}', '\u{E0001}', '\u{E0041}'] {
-            assert!(is_forbidden_widget_scalar(bad_ch, false));
-            assert!(is_forbidden_widget_scalar(bad_ch, true));
+            assert!(is_forbidden_flow_scalar(bad_ch, false));
+            assert!(is_forbidden_flow_scalar(bad_ch, true));
             let card = FlowCardSpec {
                 v: FLOW_APC_VERSION,
                 title: Some(format!("a{bad_ch}b")),
@@ -3423,7 +3481,7 @@ mod tests {
         assert!(validate_flow_card_spec(&btn_ctrl).is_err());
 
         // Markdown URL bypass forms rejected (unclosed backtick, fenced code block, cross-line
-        // link, nested brackets, unbalanced parens).
+        // link, nested brackets).
         for bypass_md in [
             "`[click](javascript:alert(1))",
             "```\n[click](javascript:alert(1))\n```",
@@ -3431,9 +3489,8 @@ mod tests {
             "[click](javascript:\nalert(1))",
             "[click](javascript:alert(\n1))",
             "[[ok](javascript:alert(1))](https://example.com)",
-            "[click](javascript:alert(1)",
             "[click](https://example.com)[x](data:text/html,hi)",
-            "prefix](file:///etc/passwd)",
+            "`items[i](value)` and [evil](javascript:alert(1))",
             "```\n<javascript:alert(1)>\n```",
             "`<data:text/plain,evil>",
         ] {
@@ -3450,14 +3507,23 @@ mod tests {
             );
         }
 
-        // Valid cross-line/http URLs remain accepted.
-        let ok_md = FlowCardSpec {
-            v: FLOW_APC_VERSION,
-            nodes: vec![WidgetNode::Markdown {
-                text: "See [docs](https://example.com/guide) and <https://example.org>".into(),
-            }],
-            ..Default::default()
-        };
-        assert!(validate_flow_card_spec(&ok_md).is_ok());
+        // Inert code examples with link-like text and valid cross-line/http URLs remain accepted.
+        for ok_md_text in [
+            "See [the\n  docs](https://example.com/guide) and <https://example.org>",
+            "Use `items[i](value)` and [docs](https://example.com)",
+            "Example `[safe](javascript:alert(1))` in code",
+        ] {
+            let ok_md = FlowCardSpec {
+                v: FLOW_APC_VERSION,
+                nodes: vec![WidgetNode::Markdown {
+                    text: ok_md_text.into(),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_flow_card_spec(&ok_md).is_ok(),
+                "should accept valid markdown: {ok_md_text:?}"
+            );
+        }
     }
 }

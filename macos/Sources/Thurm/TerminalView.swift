@@ -320,10 +320,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var commandBlocksNowProviderForTesting: (() -> CFTimeInterval)?
     var flowCards: [FlowCardInfo] = []
     var lastFlowCardsFetchKey: FlowCardRefreshKey?
+    var lastFlowCardsThemeKey: FlowCardThemeKey?
+    var lastFlowCardsAnchorOffset: CGFloat?
+    var flowCardBaseYPositions: [UInt64: CGFloat] = [:]
     var flowCardOverlayState = FlowCardOverlayState()
     var flowCardHostViews: [UInt64: FlowCardHostingView] = [:]
     var flowGenerationFetcherForTesting: ((PaneKey) -> UInt64)?
     var flowCardsFetcherForTesting: ((PaneKey) -> [FlowCardInfo])?
+    var flowCardAnchorOffsetOverrideForTesting: CGFloat?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))

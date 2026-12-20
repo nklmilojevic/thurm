@@ -1,8 +1,12 @@
 //! `thurm emit` — fire-and-forget in-band rich flow output (`ESC _ thurm;flow;<json> ESC \`).
 //!
-//! Writes validated APC flow cards directly to stdout when attached to a TTY (works locally and
-//! over SSH without talking to the daemon socket), or falls back to clean plain text when stdout
-//! is redirected, `--plain` is passed, or `THURM_PLAIN=1` is set.
+//! Writes validated APC flow cards directly to stdout when attached to a TTY inside a Thurm pane
+//! (`THURM_PANE_ID` set), or when `--apc` is explicitly requested (e.g. over SSH without the
+//! env marker). Falls back to clean plain text on non-Thurm TTYs, redirected stdout, `--plain`,
+//! or `THURM_PLAIN=1`.
+//!
+//! Precedence: `--plain` / `THURM_PLAIN` (truthy) always wins; otherwise `--apc` forces APC;
+//! otherwise APC is used only when stdout is a TTY and `THURM_PANE_ID` is set and non-empty.
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -32,13 +36,18 @@ pub struct EmitArgs {
     pub icon: Option<String>,
     /// Raw JSON card object (`{"v":1,"nodes":[...]}`) or JSON array of `WidgetNode`s.
     /// Pass `-` to read bounded JSON from stdin.
-    #[arg(long, value_name = "JSON|-")]
-    pub json: Option<String>,
+    #[arg(long = "json", value_name = "JSON|-")]
+    pub card_json: Option<String>,
+    /// Blocks propagation of the root global `--json` output-mode flag into `emit`, where
+    /// `--json` carries the card payload instead.
+    #[arg(id = "json", long = "thurm-internal-no-output-json", hide = true)]
+    pub _suppress_global_json: bool,
     /// Force plain-text fallback output instead of APC escape sequences.
     #[arg(long, global = true)]
     pub plain: bool,
-    /// Force APC escape output even when stdout is not a TTY (ignored if `--plain` or `THURM_PLAIN=1`).
-    #[arg(long, global = true, hide = true)]
+    /// Force APC escape output (for SSH sessions without `THURM_PANE_ID` or non-TTY sinks;
+    /// ignored if `--plain` or `THURM_PLAIN=1`).
+    #[arg(long, global = true)]
     pub apc: bool,
     #[command(subcommand)]
     pub sub: Option<EmitSub>,
@@ -93,18 +102,26 @@ fn should_emit_plain(
     plain_flag: bool,
     apc_flag: bool,
     is_tty: bool,
+    has_thurm_marker: bool,
     plain_env: Option<&str>,
 ) -> bool {
     let env_plain = plain_env
         .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "yes" | "YES"));
-    plain_flag || env_plain || (!is_tty && !apc_flag)
+    plain_flag || env_plain || (!apc_flag && !(is_tty && has_thurm_marker))
 }
 
 pub fn run(args: EmitArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let spec = build_spec(&args, &mut io::stdin().lock())?;
     let is_tty = io::stdout().is_terminal();
+    let has_thurm_marker = std::env::var_os(thurm_proto::ENV_PANE_ID).is_some_and(|v| !v.is_empty());
     let plain_env = std::env::var("THURM_PLAIN").ok();
-    let use_plain = should_emit_plain(args.plain, args.apc, is_tty, plain_env.as_deref());
+    let use_plain = should_emit_plain(
+        args.plain,
+        args.apc,
+        is_tty,
+        has_thurm_marker,
+        plain_env.as_deref(),
+    );
 
     let mut out = io::stdout().lock();
     emit_spec(&spec, use_plain, &mut out)?;
@@ -137,6 +154,9 @@ fn resolve_text_arg(
 }
 
 fn build_spec(args: &EmitArgs, stdin: &mut impl Read) -> Result<FlowCardSpec, String> {
+    if args.card_json.is_some() && args.sub.is_some() {
+        return Err("--json cannot be combined with a `card` or `table` subcommand".into());
+    }
     let clean_title = args
         .title
         .as_deref()
@@ -165,18 +185,15 @@ fn build_spec(args: &EmitArgs, stdin: &mut impl Read) -> Result<FlowCardSpec, St
             path,
             kvs,
         }) => {
-            let mut nodes = Vec::new();
-            let mut stdin_used = false;
-            let mut read_arg = |raw: &str, max_bytes: usize| -> Result<String, String> {
-                if raw == "-" {
-                    if stdin_used {
-                        return Err("stdin (`-`) can only be referenced once per command".into());
-                    }
-                    stdin_used = true;
-                }
-                resolve_text_arg(raw, stdin, max_bytes)
-            };
+            let stdin_refs = [markdown, code, diff]
+                .into_iter()
+                .filter(|opt| opt.as_deref() == Some("-"))
+                .count();
+            if stdin_refs > 1 {
+                return Err("stdin (`-`) can only be referenced once per command".into());
+            }
 
+            let mut nodes = Vec::new();
             for kv in kvs {
                 let (k, v) = kv
                     .split_once('=')
@@ -189,13 +206,13 @@ fn build_spec(args: &EmitArgs, stdin: &mut impl Read) -> Result<FlowCardSpec, St
                 });
             }
             if let Some(md) = markdown {
-                let raw = read_arg(md, WIDGET_MAX_MARKDOWN_BYTES)?;
+                let raw = resolve_text_arg(md, stdin, WIDGET_MAX_MARKDOWN_BYTES)?;
                 nodes.push(WidgetNode::Markdown {
                     text: sanitize_widget_string(&raw, WIDGET_MAX_MARKDOWN_BYTES, true),
                 });
             }
             if let Some(c) = code {
-                let raw = read_arg(c, WIDGET_MAX_CODE_BYTES)?;
+                let raw = resolve_text_arg(c, stdin, WIDGET_MAX_CODE_BYTES)?;
                 let clean_lang = lang
                     .as_deref()
                     .map(|l| sanitize_widget_string(l.trim(), WIDGET_MAX_LANG_BYTES, false))
@@ -207,7 +224,7 @@ fn build_spec(args: &EmitArgs, stdin: &mut impl Read) -> Result<FlowCardSpec, St
                 });
             }
             if let Some(d) = diff {
-                let raw = read_arg(d, WIDGET_MAX_DIFF_BYTES)?;
+                let raw = resolve_text_arg(d, stdin, WIDGET_MAX_DIFF_BYTES)?;
                 let clean_path = path
                     .as_deref()
                     .map(|p| sanitize_widget_string(p, WIDGET_MAX_SHORT_TEXT_BYTES, false))
@@ -226,7 +243,7 @@ fn build_spec(args: &EmitArgs, stdin: &mut impl Read) -> Result<FlowCardSpec, St
             }
         }
         None => {
-            let raw_json = match args.json.as_deref() {
+            let raw_json = match args.card_json.as_deref() {
                 Some(j) => resolve_text_arg(j, stdin, MAX_STDIN_BYTES)?,
                 None => return Err("provide --json <JSON|-> or a subcommand (`table`, `card`)".into()),
             };
@@ -277,38 +294,121 @@ fn parse_nodes_or_card_json(
     }
 }
 
-fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CsvFieldState {
+    Start,
+    Unquoted,
+    Quoted,
+    ClosedQuote,
+}
+
+fn parse_csv_records(raw: &str, max_records: usize) -> Result<Vec<Vec<String>>, String> {
+    let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
+    let mut state = CsvFieldState::Start;
+    let mut chars = raw.chars().peekable();
+    let mut saw_field_content = false;
+
     while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
+        match state {
+            CsvFieldState::Quoted => {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        state = CsvFieldState::ClosedQuote;
+                    }
                 } else {
-                    in_quotes = false;
+                    cur.push(c);
                 }
-            } else {
-                cur.push(c);
             }
-        } else {
-            match c {
-                '"' if cur.is_empty() => in_quotes = true,
+            CsvFieldState::ClosedQuote => match c {
                 ',' => {
                     fields.push(std::mem::take(&mut cur));
+                    state = CsvFieldState::Start;
                 }
-                _ => cur.push(c),
-            }
+                '\n' => {
+                    fields.push(std::mem::take(&mut cur));
+                    records.push(std::mem::take(&mut fields));
+                    if records.len() > max_records {
+                        return Err(format!("CSV exceeds maximum of {max_records} records"));
+                    }
+                    state = CsvFieldState::Start;
+                    saw_field_content = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    fields.push(std::mem::take(&mut cur));
+                    records.push(std::mem::take(&mut fields));
+                    if records.len() > max_records {
+                        return Err(format!("CSV exceeds maximum of {max_records} records"));
+                    }
+                    state = CsvFieldState::Start;
+                    saw_field_content = false;
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected character {c:?} after closing quote in CSV input"
+                    ));
+                }
+            },
+            CsvFieldState::Start | CsvFieldState::Unquoted => match c {
+                '"' if state == CsvFieldState::Start => {
+                    state = CsvFieldState::Quoted;
+                    saw_field_content = true;
+                }
+                ',' => {
+                    fields.push(std::mem::take(&mut cur));
+                    state = CsvFieldState::Start;
+                    saw_field_content = true;
+                }
+                '\n' | '\r' => {
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if !fields.is_empty() || !cur.is_empty() || saw_field_content {
+                        fields.push(std::mem::take(&mut cur));
+                        records.push(std::mem::take(&mut fields));
+                        if records.len() > max_records {
+                            return Err(format!("CSV exceeds maximum of {max_records} records"));
+                        }
+                    }
+                    state = CsvFieldState::Start;
+                    saw_field_content = false;
+                }
+                _ => {
+                    cur.push(c);
+                    state = CsvFieldState::Unquoted;
+                    saw_field_content = true;
+                }
+            },
         }
     }
-    if in_quotes {
+
+    if state == CsvFieldState::Quoted {
         return Err("unclosed quote in CSV input".into());
     }
-    fields.push(cur);
-    Ok(fields)
+    if !fields.is_empty() || !cur.is_empty() || saw_field_content {
+        fields.push(cur);
+        records.push(fields);
+        if records.len() > max_records {
+            return Err(format!("CSV exceeds maximum of {max_records} records"));
+        }
+    }
+    Ok(records)
+}
+
+fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
+    let mut records = parse_csv_records(line, 1)?;
+    match records.len() {
+        0 => Ok(vec![String::new()]),
+        1 => Ok(records.pop().unwrap()),
+        _ => Err("CSV flag value must be a single record".into()),
+    }
 }
 
 fn build_table_spec(
@@ -368,7 +468,6 @@ fn build_table_spec(
             id: None,
             cells: cells
                 .into_iter()
-                .take(columns.len())
                 .map(|c| sanitize_widget_string(c.trim(), WIDGET_MAX_SHORT_TEXT_BYTES, false))
                 .collect(),
             tone: Default::default(),
@@ -395,15 +494,16 @@ fn parse_table_from_text(
     raw: &str,
     format: TableFormat,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Err("table input is empty".into());
     }
+    let trimmed = raw.trim();
+    let first_line = raw.lines().find(|l| !l.is_empty());
     let effective = match format {
         TableFormat::Auto => {
             if trimmed.starts_with('[') {
                 TableFormat::Json
-            } else if trimmed.lines().next().is_some_and(|l| l.contains('\t')) {
+            } else if first_line.is_some_and(|l| l.contains('\t')) {
                 TableFormat::Tsv
             } else {
                 TableFormat::Csv
@@ -419,8 +519,24 @@ fn parse_table_from_text(
             let Some(first) = arr.first() else {
                 return Err("JSON table array is empty".into());
             };
-            if let Some(obj) = first.as_object() {
-                let headers: Vec<String> = obj.keys().cloned().collect();
+            if first.is_object() {
+                let mut headers: Vec<String> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for item in &arr {
+                    let obj = item
+                        .as_object()
+                        .ok_or("JSON table array elements must all be objects")?;
+                    for key in obj.keys() {
+                        if seen.insert(key.as_str()) {
+                            if headers.len() >= WIDGET_MAX_TABLE_COLUMNS {
+                                return Err(format!(
+                                    "table must have 1..={WIDGET_MAX_TABLE_COLUMNS} columns"
+                                ));
+                            }
+                            headers.push(key.clone());
+                        }
+                    }
+                }
                 let mut rows = Vec::with_capacity(arr.len());
                 for item in &arr {
                     let obj = item
@@ -450,7 +566,7 @@ fn parse_table_from_text(
             }
         }
         TableFormat::Tsv => {
-            let mut lines = trimmed.lines().filter(|l| !l.is_empty());
+            let mut lines = raw.lines().filter(|l| !l.is_empty());
             let hdr: Vec<String> = lines
                 .next()
                 .ok_or("TSV table input is empty")?
@@ -463,10 +579,12 @@ fn parse_table_from_text(
             Ok((hdr, rows))
         }
         TableFormat::Csv | TableFormat::Auto => {
-            let mut lines = trimmed.lines().filter(|l| !l.is_empty());
-            let hdr = parse_csv_line(lines.next().ok_or("CSV table input is empty")?)?;
-            let rows = lines.map(parse_csv_line).collect::<Result<_, _>>()?;
-            Ok((hdr, rows))
+            let mut records = parse_csv_records(raw, WIDGET_MAX_TABLE_ROWS + 1)?;
+            if records.is_empty() {
+                return Err("CSV table input is empty".into());
+            }
+            let hdr = records.remove(0);
+            Ok((hdr, records))
         }
     }
 }
@@ -494,12 +612,80 @@ fn emit_spec(spec: &FlowCardSpec, plain: bool, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if c.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F
+                | 0x0483..=0x0489
+                | 0x0591..=0x05BD
+                | 0x05BF
+                | 0x05C1..=0x05C2
+                | 0x05C4..=0x05C5
+                | 0x05C7
+                | 0x0610..=0x061A
+                | 0x064B..=0x065F
+                | 0x0670
+                | 0x06D6..=0x06DC
+                | 0x06DF..=0x06E4
+                | 0x06E7..=0x06E8
+                | 0x06EA..=0x06ED
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200F
+                | 0x20D0..=0x20FF
+                | 0xFE00..=0xFE0F
+                | 0xFE20..=0xFE2F
+                | 0xE0100..=0xE01EF
+        )
+    {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth and common emoji blocks.
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1F9FF
+            | 0x1FA00..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn push_padded_cell(out: &mut String, text: &str, col_width: usize) {
+    out.push_str(text);
+    let pad = col_width.saturating_sub(display_width(text));
+    for _ in 0..pad {
+        out.push(' ');
+    }
+}
+
 pub fn render_plain_card(spec: &FlowCardSpec) -> String {
     let mut out = String::new();
     if let Some(ref title) = spec.title {
         out.push_str(title);
         out.push('\n');
-        for _ in 0..title.chars().count().min(60) {
+        for _ in 0..display_width(title).min(60) {
             out.push('─');
         }
         out.push('\n');
@@ -584,11 +770,11 @@ fn render_plain_node(node: &WidgetNode, indent: usize, out: &mut String) {
             empty_text,
             ..
         } => {
-            let mut widths: Vec<usize> = columns.iter().map(|c| c.label.chars().count()).collect();
+            let mut widths: Vec<usize> = columns.iter().map(|c| display_width(&c.label)).collect();
             for row in rows {
                 for (i, cell) in row.cells.iter().enumerate() {
                     if let Some(w) = widths.get_mut(i) {
-                        *w = (*w).max(cell.chars().count());
+                        *w = (*w).max(display_width(cell));
                     }
                 }
             }
@@ -597,7 +783,7 @@ fn render_plain_node(node: &WidgetNode, indent: usize, out: &mut String) {
                 if i > 0 {
                     out.push_str("  ");
                 }
-                out.push_str(&format!("{:<width$}", col.label, width = widths[i]));
+                push_padded_cell(out, &col.label, widths[i]);
             }
             out.push('\n');
             if rows.is_empty() {
@@ -612,7 +798,7 @@ fn render_plain_node(node: &WidgetNode, indent: usize, out: &mut String) {
                             out.push_str("  ");
                         }
                         let cell = row.cells.get(i).map(String::as_str).unwrap_or("");
-                        out.push_str(&format!("{cell:<width$}", width = *width));
+                        push_padded_cell(out, cell, *width);
                     }
                     out.push('\n');
                 }
@@ -688,7 +874,8 @@ mod tests {
             id: Some("t1".into()),
             title: Some("Summary".into()),
             icon: Some("sparkles".into()),
-            json: Some(r#"[{"kind":"badge","text":"ok","tone":"success"}]"#.into()),
+            card_json: Some(r#"[{"kind":"badge","text":"ok","tone":"success"}]"#.into()),
+            _suppress_global_json: false,
             plain: false,
             apc: true,
             sub: None,
@@ -718,7 +905,8 @@ mod tests {
             id: None,
             title: Some("Services".into()),
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: true,
             apc: false,
             sub: Some(EmitSub::Table {
@@ -738,7 +926,8 @@ mod tests {
             id: None,
             title: None,
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: true,
             apc: false,
             sub: Some(EmitSub::Table {
@@ -748,14 +937,32 @@ mod tests {
             }),
         };
         let tsv_spec = build_spec(&tsv_args, &mut Cursor::new(b"k\tv\na\t1\n")).unwrap();
-        assert!(matches!(tsv_spec.nodes[0], WidgetNode::Table { .. }));
+        match &tsv_spec.nodes[0] {
+            WidgetNode::Table { columns, rows, .. } => {
+                assert_eq!(columns.len(), 2);
+                assert_eq!(columns[0].label, "k");
+                assert_eq!(columns[1].label, "v");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].cells, vec!["a", "1"]);
+            }
+            other => panic!("expected Table node, got {other:?}"),
+        }
 
-        // JSON array of objects from stdin.
-        let json_spec =
-            build_spec(&tsv_args, &mut Cursor::new(br#"[{"name":"x","count":3}]"#)).unwrap();
-        let json_plain = render_plain_card(&json_spec);
-        assert!(json_plain.contains("name"));
-        assert!(json_plain.contains("3"));
+        // JSON array of objects from stdin, preserving keys introduced after the first row.
+        let json_spec = build_spec(
+            &tsv_args,
+            &mut Cursor::new(br#"[{"name":"api"},{"name":"db","status":"down"}]"#),
+        )
+        .unwrap();
+        match &json_spec.nodes[0] {
+            WidgetNode::Table { columns, rows, .. } => {
+                let labels: Vec<&str> = columns.iter().map(|c| c.label.as_str()).collect();
+                assert_eq!(labels, vec!["name", "status"]);
+                assert_eq!(rows[0].cells, vec!["api", ""]);
+                assert_eq!(rows[1].cells, vec!["db", "down"]);
+            }
+            other => panic!("expected Table node, got {other:?}"),
+        }
     }
 
     #[test]
@@ -764,7 +971,8 @@ mod tests {
             id: None,
             title: Some("Patch".into()),
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: true,
             apc: false,
             sub: Some(EmitSub::Card {
@@ -792,7 +1000,8 @@ mod tests {
             id: None,
             title: None,
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: false,
             apc: true,
             sub: Some(EmitSub::Card {
@@ -809,11 +1018,19 @@ mod tests {
 
     #[test]
     fn emit_edge_cases_malformed_tables_utf8_duplicate_stdin_and_plain_env() {
+        struct PanicReader;
+        impl Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                panic!("stdin must not be read for invalid command");
+            }
+        }
+
         let table_args = |format: TableFormat| EmitArgs {
             id: None,
             title: None,
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: true,
             apc: false,
             sub: Some(EmitSub::Table {
@@ -822,6 +1039,23 @@ mod tests {
                 format,
             }),
         };
+
+        // `--json` combined with a subcommand is rejected before reading stdin.
+        let combo = EmitArgs {
+            id: None,
+            title: None,
+            icon: None,
+            card_json: Some("-".into()),
+            _suppress_global_json: false,
+            plain: true,
+            apc: false,
+            sub: Some(EmitSub::Table {
+                headers: Some("a,b".into()),
+                rows: vec!["1,2".into()],
+                format: TableFormat::Auto,
+            }),
+        };
+        assert!(build_spec(&combo, &mut PanicReader).is_err());
 
         // Empty JSON array `[]`, array of empty objects `[{}]`, and mixed JSON array.
         assert!(build_spec(&table_args(TableFormat::Json), &mut Cursor::new(b"[]")).is_err());
@@ -833,6 +1067,65 @@ mod tests {
             )
             .is_err()
         );
+
+        // Trailing characters after closing CSV quote rejected on both flags and stdin.
+        assert!(parse_csv_line("\"in\"valid,ok").is_err());
+        assert!(
+            build_spec(
+                &table_args(TableFormat::Csv),
+                &mut Cursor::new(b"a,b\n\"in\"valid,ok\n")
+            )
+            .is_err()
+        );
+
+        // Quoted newline inside a CSV field stays a single cell.
+        let multiline_csv = "h1,h2\n\"line1\r\nline2\",ok\n";
+        let ml_spec = build_spec(
+            &table_args(TableFormat::Csv),
+            &mut Cursor::new(multiline_csv.as_bytes()),
+        )
+        .unwrap();
+        match &ml_spec.nodes[0] {
+            WidgetNode::Table { columns, rows, .. } => {
+                assert_eq!(columns.len(), 2);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].cells, vec!["line1  line2", "ok"]);
+            }
+            other => panic!("expected Table node, got {other:?}"),
+        }
+
+        // Rows wider than headers are rejected rather than truncated.
+        let wide_row_args = EmitArgs {
+            id: None,
+            title: None,
+            icon: None,
+            card_json: None,
+            _suppress_global_json: false,
+            plain: true,
+            apc: false,
+            sub: Some(EmitSub::Table {
+                headers: Some("a,b".into()),
+                rows: vec!["1,2,3".into()],
+                format: TableFormat::Auto,
+            }),
+        };
+        assert!(build_spec(&wide_row_args, &mut Cursor::new(b"")).is_err());
+
+        // Leading empty TSV header field stays aligned in both explicit TSV and Auto mode.
+        for fmt in [TableFormat::Tsv, TableFormat::Auto] {
+            let spec =
+                build_spec(&table_args(fmt), &mut Cursor::new(b"\tStatus\n\tup\n")).unwrap();
+            match &spec.nodes[0] {
+                WidgetNode::Table { columns, rows, .. } => {
+                    assert_eq!(columns.len(), 2);
+                    assert_eq!(columns[0].label, "");
+                    assert_eq!(columns[1].label, "Status");
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].cells, vec!["", "up"]);
+                }
+                other => panic!("expected Table node, got {other:?}"),
+            }
+        }
 
         // Unclosed CSV quote.
         assert!(
@@ -865,12 +1158,13 @@ mod tests {
         // Invalid UTF-8 stdin rejected.
         assert!(read_bounded_stdin(&mut Cursor::new([0xff, 0xfe]), MAX_STDIN_BYTES).is_err());
 
-        // Duplicate `-` stdin reference rejected.
+        // Duplicate `-` stdin reference rejected BEFORE reading stdin.
         let dup_stdin = EmitArgs {
             id: None,
             title: None,
             icon: None,
-            json: None,
+            card_json: None,
+            _suppress_global_json: false,
             plain: true,
             apc: false,
             sub: Some(EmitSub::Card {
@@ -882,15 +1176,64 @@ mod tests {
                 kvs: vec![],
             }),
         };
-        assert!(build_spec(&dup_stdin, &mut Cursor::new(b"hello")).is_err());
+        assert!(build_spec(&dup_stdin, &mut PanicReader).is_err());
 
-        // THURM_PLAIN=1 forces plain output even when --apc and TTY are set.
-        assert!(should_emit_plain(false, true, true, Some("1")));
-        assert!(should_emit_plain(false, true, true, Some("true")));
-        assert!(should_emit_plain(false, true, true, Some("yes")));
-        assert!(should_emit_plain(true, true, true, None));
-        assert!(!should_emit_plain(false, true, false, None));
-        assert!(should_emit_plain(false, false, false, None));
-        assert!(!should_emit_plain(false, false, true, None));
+        // Plain-text table alignment uses terminal display width (wide CJK vs ASCII).
+        let wide_table = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: vec![WidgetNode::Table {
+                id: None,
+                columns: vec![
+                    TableColumn {
+                        id: "c0".into(),
+                        label: "Key".into(),
+                        align: TableAlign::Left,
+                        width_weight: None,
+                    },
+                    TableColumn {
+                        id: "c1".into(),
+                        label: "Val".into(),
+                        align: TableAlign::Left,
+                        width_weight: None,
+                    },
+                ],
+                rows: vec![
+                    TableRow {
+                        id: None,
+                        cells: vec!["列".into(), "1".into()],
+                        tone: Default::default(),
+                    },
+                    TableRow {
+                        id: None,
+                        cells: vec!["a".into(), "2".into()],
+                        tone: Default::default(),
+                    },
+                ],
+                empty_text: None,
+                selectable: false,
+                selected_row: None,
+            }],
+            ..Default::default()
+        };
+        let rendered = render_plain_card(&wide_table);
+        let lines: Vec<&str> = rendered.lines().collect();
+        let col2_pos = |line: &str, needle: &str| {
+            let idx = line.find(needle).unwrap();
+            display_width(&line[..idx])
+        };
+        assert_eq!(col2_pos(lines[0], "Val"), col2_pos(lines[1], "1"));
+        assert_eq!(col2_pos(lines[0], "Val"), col2_pos(lines[2], "2"));
+
+        // THURM_PLAIN=1 forces plain output even when --apc, TTY, and marker are set.
+        assert!(should_emit_plain(false, true, true, true, Some("1")));
+        assert!(should_emit_plain(false, true, true, true, Some("true")));
+        assert!(should_emit_plain(false, true, true, true, Some("yes")));
+        assert!(should_emit_plain(true, true, true, true, None));
+        assert!(!should_emit_plain(false, true, false, false, None));
+        assert!(should_emit_plain(false, false, false, true, None));
+        // Non-Thurm TTY (no capability marker) falls back to plain text.
+        assert!(should_emit_plain(false, false, true, false, None));
+        // Thurm TTY with capability marker emits APC.
+        assert!(!should_emit_plain(false, false, true, true, None));
     }
 }

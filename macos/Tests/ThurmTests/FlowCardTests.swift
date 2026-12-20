@@ -1,4 +1,5 @@
 import CThurm
+import SwiftUI
 import XCTest
 @testable import Thurm
 
@@ -52,37 +53,24 @@ final class FlowCardTests: XCTestCase {
 
     func testRefreshKeyAndOverlayCollapseDismissState() {
         let pane = PaneKey("local", 7)
-        let darkTheme = FlowCardThemeKey(isDark: true, surfaceRGBA: 0x111111FF, strokeRGBA: 0x333333FF, accentRGBA: 0x0088FFFF)
-        let lightTheme = FlowCardThemeKey(isDark: false, surfaceRGBA: 0xFFFFFFFF, strokeRGBA: 0xCCCCCCFF, accentRGBA: 0x0066CCFF)
         let k1 = FlowCardRefreshKey(
             paneKey: pane,
             snapshotValid: true,
             flowGeneration: 1,
             displayOffset: 0,
-            altScreen: false,
-            theme: darkTheme
+            altScreen: false
         )
         let k2 = FlowCardRefreshKey(
             paneKey: pane,
             snapshotValid: true,
             flowGeneration: 2,
             displayOffset: 0,
-            altScreen: false,
-            theme: darkTheme
-        )
-        let kLight = FlowCardRefreshKey(
-            paneKey: pane,
-            snapshotValid: true,
-            flowGeneration: 1,
-            displayOffset: 0,
-            altScreen: false,
-            theme: lightTheme
+            altScreen: false
         )
         XCTAssertTrue(FlowCardRefreshKey.shouldFetch(lastKey: nil, nextKey: k1, force: false))
         XCTAssertFalse(FlowCardRefreshKey.shouldFetch(lastKey: k1, nextKey: k1, force: false))
         XCTAssertTrue(FlowCardRefreshKey.shouldFetch(lastKey: k1, nextKey: k1, force: true))
         XCTAssertTrue(FlowCardRefreshKey.shouldFetch(lastKey: k1, nextKey: k2, force: false))
-        XCTAssertTrue(FlowCardRefreshKey.shouldFetch(lastKey: k1, nextKey: kLight, force: false))
 
         var state = FlowCardOverlayState()
         let cards = [
@@ -143,7 +131,7 @@ final class FlowCardTests: XCTestCase {
         view.flowGenerationFetcherForTesting = { _ in 1 }
         view.flowCardsFetcherForTesting = { _ in [card] }
 
-        // Add security & chrome overlays BEFORE laying out flow cards.
+        // Add security, chrome, and IME composition overlays BEFORE laying out flow cards.
         let sticky = StickyCommandHeaderView(frame: NSRect(x: 0, y: 0, width: 640, height: 28))
         view.stickyCommandHeader = sticky
         view.addSubview(sticky)
@@ -151,6 +139,10 @@ final class FlowCardTests: XCTestCase {
         dock.frame = NSRect(x: 0, y: 400, width: 640, height: 60)
         view.permissionDockOverlay = dock
         view.addSubview(dock)
+        let marked = NSTextField(labelWithString: "IME")
+        marked.frame = NSRect(x: 10, y: 40, width: 40, height: 18)
+        view.markedLabel = marked
+        view.addSubview(marked)
 
         view.refreshFlowCards(force: true)
         guard let host = view.flowCardHostViews[1] else {
@@ -159,8 +151,10 @@ final class FlowCardTests: XCTestCase {
         let hostIdx = view.subviews.firstIndex(of: host)!
         let stickyIdx = view.subviews.firstIndex(of: sticky)!
         let dockIdx = view.subviews.firstIndex(of: dock)!
+        let markedIdx = view.subviews.firstIndex(of: marked)!
         XCTAssertLessThan(hostIdx, stickyIdx, "flow card must stay below stickyCommandHeader")
         XCTAssertLessThan(hostIdx, dockIdx, "flow card must stay below permissionDockOverlay")
+        XCTAssertLessThan(hostIdx, markedIdx, "flow card must stay below IME markedLabel")
 
         // resubscribe() resets flowCardOverlayState so daemon restart resetting seq=1 stays visible.
         view.flowCardOverlayState.dismiss(1)
@@ -200,5 +194,99 @@ final class FlowCardTests: XCTestCase {
         XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("file:///etc/passwd"))
         XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("data:text/html,hi"))
         XCTAssertNotNil(PluginWidgetSanitizer.sanitizeURL("https://example.com/docs"))
+    }
+
+    @MainActor
+    func testCollisionAvoidanceBottomPlacementSmoothScrollAndThemeNoRefetch() {
+        let pane = PaneKey("local", 101)
+        let view = TerminalView(pane: pane)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+
+        var info = thurm_grid_info()
+        info.cols = 80
+        info.rows = 24
+        info.foreground = 0xCDD6F4
+        info.background = 0x1E1E2E
+        info.modes = 0
+        info.display_offset = 0
+        let cells = Array(repeating: thurm_cell(), count: 80 * 24)
+        view.renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        // Two cards on the same row (5) and a third on row 6 must never overlap.
+        let c1 = FlowCardInfo(seq: 1, title: "One", nodes: [.text(text: "first", tone: .neutral, style: .body, multiline: false)], absRow: 5, viewportRow: 5)
+        let c2 = FlowCardInfo(seq: 2, title: "Two", nodes: [.text(text: "second", tone: .neutral, style: .body, multiline: false)], absRow: 5, viewportRow: 5)
+        let c3 = FlowCardInfo(seq: 3, title: "Three", nodes: [.text(text: "third", tone: .neutral, style: .body, multiline: false)], absRow: 6, viewportRow: 6)
+
+        var fetchCount = 0
+        view.flowGenerationFetcherForTesting = { _ in 1 }
+        view.flowCardsFetcherForTesting = { _ in
+            fetchCount += 1
+            return [c1, c2, c3]
+        }
+
+        view.refreshFlowCards(force: true)
+        XCTAssertEqual(fetchCount, 1)
+        guard let h1 = view.flowCardHostViews[1],
+              let h2 = view.flowCardHostViews[2],
+              let h3 = view.flowCardHostViews[3]
+        else { return XCTFail("expected all 3 cards mounted") }
+        XCTAssertLessThanOrEqual(h1.frame.maxY, h2.frame.minY, "same-row cards must not overlap")
+        XCTAssertLessThanOrEqual(h2.frame.maxY, h3.frame.minY, "adjacent-row cards must not overlap")
+
+        // Theme-only change must NOT refetch from FFI.
+        view.lastFlowCardsThemeKey = FlowCardThemeKey(isDark: false, surfaceRGBA: 0xFFFFFFFF, strokeRGBA: 0x000000FF, accentRGBA: 0x112233FF)
+        view.refreshFlowCards()
+        XCTAssertEqual(fetchCount, 1, "theme-only update must not refetch card JSON")
+
+        // Fractional smoothScrollY change with identical fetch key must reposition hosts.
+        let beforeY = h1.frame.origin.y
+        view.flowCardAnchorOffsetOverrideForTesting = 12
+        view.refreshFlowCards()
+        XCTAssertEqual(fetchCount, 1, "smooth scroll reposition must not refetch card JSON")
+        XCTAssertNotEqual(h1.frame.origin.y, beforeY, "host frame must track fractional smoothScrollY")
+
+        // Tall expanded card anchored on the last row must still get a usable body height.
+        let tallNodes: [PluginWidgetNode] = (0..<12).map { i in
+            .text(text: "row \(i) detail", tone: .neutral, style: .body, multiline: false)
+        }
+        let bottomCard = FlowCardInfo(seq: 10, title: "Bottom", nodes: tallNodes, absRow: 23, viewportRow: 23)
+        view.flowGenerationFetcherForTesting = { _ in 2 }
+        view.flowCardsFetcherForTesting = { _ in [bottomCard] }
+        view.flowCardAnchorOffsetOverrideForTesting = 0
+        view.refreshFlowCards()
+        guard let hBottom = view.flowCardHostViews[10] else {
+            return XCTFail("expected bottom card mounted")
+        }
+        XCTAssertGreaterThan(
+            hBottom.frame.height,
+            FlowCardOverlayView.estimatedHeaderHeight + 40,
+            "expanded bottom-row card must reserve usable body viewport"
+        )
+        XCTAssertLessThanOrEqual(hBottom.frame.maxY, view.bounds.height)
+
+        // Flow card button interaction defaults to display-only mode.
+        let btnCard = FlowCardInfo(
+            seq: 11,
+            title: "Buttons",
+            nodes: [.button(id: "b1", label: "No-op", icon: nil, style: .primary, disabled: false, action: nil)],
+            absRow: 1,
+            viewportRow: 1
+        )
+        let overlay = FlowCardOverlayView(
+            card: btnCard,
+            collapsed: false,
+            chrome: SessionManager.shared.config.chrome,
+            onToggleCollapse: {},
+            onDismiss: {}
+        )
+        let btnHost = NSHostingView(rootView: overlay)
+        XCTAssertGreaterThan(btnHost.fittingSize.height, FlowCardOverlayView.estimatedHeaderHeight)
     }
 }

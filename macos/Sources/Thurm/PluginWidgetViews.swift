@@ -497,6 +497,9 @@ struct PluginWidgetInteraction {
     var onTableSelect: ((_ controlId: String?, _ rowId: String) -> Void)? = nil
     var onListSelect: ((_ itemId: String) -> Void)? = nil
     var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// When true, button nodes render as inert static labels (used by fire-and-forget flow cards
+    /// that have no action channel).
+    var buttonsDisplayOnly: Bool = false
 }
 
 private struct PluginProgressBarFillShape: Shape {
@@ -1021,33 +1024,42 @@ private struct WidgetLeafNodeView: View {
             }
         }()
 
-        Button {
-            interaction.onButton(id)
-        } label: {
-            HStack(spacing: 5) {
-                if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                Text(cleanLabel)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
+        let labelView = HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
             }
-            .foregroundStyle(fg)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(bg)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(border, lineWidth: 0.75)
-            }
-            .opacity(disabled ? 0.45 : 1.0)
+            Text(cleanLabel)
+                .font(.system(size: 11.5, weight: .semibold))
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .disabled(disabled || id.isEmpty)
+        .foregroundStyle(fg)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(bg)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
+        }
+
+        if interaction.buttonsDisplayOnly {
+            labelView
+                .opacity(0.65)
+                .accessibilityLabel(cleanLabel)
+                .accessibilityHint("Display only")
+        } else {
+            Button {
+                interaction.onButton(id)
+            } label: {
+                labelView
+                    .opacity(disabled ? 0.45 : 1.0)
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled || id.isEmpty)
+        }
     }
 }
 

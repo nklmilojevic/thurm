@@ -4495,4 +4495,27 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn emit_json_payload_does_not_collide_with_global_json_flag() {
+        Cli::command().debug_assert();
+        let payload = r#"[{"kind":"badge","text":"ok"}]"#;
+        let parsed = Cli::try_parse_from(["thurm", "emit", "--json", payload]).unwrap();
+        assert!(!parsed.json);
+        match parsed.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
+        let with_root_flag =
+            Cli::try_parse_from(["thurm", "--json", "emit", "--json", payload]).unwrap();
+        assert!(with_root_flag.json);
+        match with_root_flag.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
+    }
 }

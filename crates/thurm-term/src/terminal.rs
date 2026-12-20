@@ -488,6 +488,10 @@ struct Colors {
     bg: u32,
 }
 
+/// Optional callback that turns a raw `thurm;flow;` JSON payload into sanitized plain text
+/// when the `flow-cards` overlay feature is disabled (e.g. in the browser client).
+pub type FlowPlainFallback = fn(&[u8]) -> Option<Vec<u8>>;
+
 pub struct Terminal {
     vt: Vt,
     cols: usize,
@@ -622,6 +626,9 @@ pub struct Terminal {
     /// Last observed flow card layout state for detecting scrollback/viewport/fold/resize shifts.
     #[cfg(feature = "flow-cards")]
     flow_layout_state: FlowLayoutState,
+    /// Optional sanitized plain-text fallback callback used by non-overlay builds (e.g. browser).
+    #[cfg(not(feature = "flow-cards"))]
+    flow_plain_fallback: Option<FlowPlainFallback>,
     #[cfg(any(test, feature = "testing"))]
     clock_override: Option<Instant>,
     #[cfg(test)]
@@ -657,6 +664,8 @@ pub struct AttachSnapshot {
     palette_overrides: Vec<(usize, u32)>,
     color_overrides: Vec<(u8, u32)>,
     title: Option<String>,
+    #[cfg(feature = "flow-cards")]
+    flow_cards: Vec<(usize, Vec<u8>)>,
 }
 
 impl AttachSnapshot {
@@ -665,7 +674,18 @@ impl AttachSnapshot {
     pub fn serialize(self) -> Vec<u8> {
         let mut out = String::new();
         let mut sgr = SgrState::default();
-        format_attach_rows_into(self.primary_rows, self.clustered, false, &mut sgr, &mut out);
+        #[cfg(feature = "flow-cards")]
+        let flow_cards = self.flow_cards;
+        #[cfg(not(feature = "flow-cards"))]
+        let flow_cards: Vec<(usize, Vec<u8>)> = Vec::new();
+        format_attach_rows_into(
+            self.primary_rows,
+            &flow_cards,
+            self.clustered,
+            false,
+            &mut sgr,
+            &mut out,
+        );
         out.push_str("\x1b[0m");
         if let Some(prompt) = self.prompt {
             let redraw = if prompt.redraws {
@@ -814,12 +834,15 @@ impl AttachSnapshot {
 
 fn format_attach_rows_into(
     rows: Vec<AttachRow>,
+    flow_cards: &[(usize, Vec<u8>)],
     clustered: bool,
     trailing_newline_when_unwrapped: bool,
     sgr: &mut SgrState,
     out: &mut String,
 ) {
     let count = rows.len();
+    #[cfg(feature = "flow-cards")]
+    let mut flow_idx = 0usize;
     for (i, AttachRow { row, marks }) in rows.into_iter().enumerate() {
         let wrapped = row.wrapped;
         let mut text = format_styled_row(&row, sgr);
@@ -831,10 +854,28 @@ fn format_attach_rows_into(
             );
         }
         out.push_str(&text);
+        #[cfg(feature = "flow-cards")]
+        while flow_idx < flow_cards.len() && flow_cards[flow_idx].0 <= i {
+            let frame = encode_flow_apc_frame(&flow_cards[flow_idx].1);
+            if let Ok(frame_str) = std::str::from_utf8(&frame) {
+                out.push_str(frame_str);
+            }
+            flow_idx += 1;
+        }
         if !wrapped && (i + 1 < count || trailing_newline_when_unwrapped) {
             out.push_str("\r\n");
         }
     }
+    #[cfg(feature = "flow-cards")]
+    while flow_idx < flow_cards.len() {
+        let frame = encode_flow_apc_frame(&flow_cards[flow_idx].1);
+        if let Ok(frame_str) = std::str::from_utf8(&frame) {
+            out.push_str(frame_str);
+        }
+        flow_idx += 1;
+    }
+    #[cfg(not(feature = "flow-cards"))]
+    let _ = flow_cards;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -848,6 +889,8 @@ const SCROLLBACK_SNAP_HEADER_LEN: usize = 11;
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ScrollbackSnapshot {
     rows: Vec<AttachRow>,
+    #[cfg(feature = "flow-cards")]
+    flow_cards: Vec<(usize, Vec<u8>)>,
     clustered: bool,
     ended_non_output: bool,
     cols: u16,
@@ -876,7 +919,11 @@ impl ScrollbackSnapshot {
             | (u8::from(self.clustered) << 2);
         let mut body = String::new();
         let mut sgr = SgrState::default();
-        format_attach_rows_into(self.rows, self.clustered, true, &mut sgr, &mut body);
+        #[cfg(feature = "flow-cards")]
+        let flow_cards = self.flow_cards;
+        #[cfg(not(feature = "flow-cards"))]
+        let flow_cards: Vec<(usize, Vec<u8>)> = Vec::new();
+        format_attach_rows_into(self.rows, &flow_cards, self.clustered, true, &mut sgr, &mut body);
         if self.ended_non_output {
             body.push_str(&format!("\x1b]133;C;{}\x07", crate::osc::REPLAY_MARK));
         }
@@ -1006,7 +1053,9 @@ impl Terminal {
             #[cfg(feature = "flow-cards")]
             flow_generation: 0,
             #[cfg(feature = "flow-cards")]
-            flow_layout_state: FlowLayoutState::empty(rows as usize),
+            flow_layout_state: FlowLayoutState::empty(cols as usize, rows as usize),
+            #[cfg(not(feature = "flow-cards"))]
+            flow_plain_fallback: None,
             #[cfg(any(test, feature = "testing"))]
             clock_override: None,
             #[cfg(test)]
@@ -1157,20 +1206,50 @@ impl Terminal {
         self.flow_generation = self.flow_generation.wrapping_add(1);
     }
 
+    pub fn set_flow_plain_fallback(&mut self, fallback: Option<FlowPlainFallback>) {
+        #[cfg(not(feature = "flow-cards"))]
+        {
+            self.flow_plain_fallback = fallback;
+        }
+        #[cfg(feature = "flow-cards")]
+        {
+            let _ = fallback;
+        }
+    }
+
+    #[cfg(feature = "flow-cards")]
+    fn capture_primary_flow_cards(&self, max_rows: usize) -> Vec<(usize, Vec<u8>)> {
+        if self.flow_cards.is_empty() || max_rows == 0 {
+            return Vec::new();
+        }
+        let mut cards = Vec::with_capacity(self.flow_cards.len());
+        for card in &self.flow_cards {
+            if let Some((_, y)) = card.anchor.screen_point() {
+                let row = y as usize;
+                if row < max_rows {
+                    cards.push((row, card.canonical_json.clone()));
+                }
+            }
+        }
+        cards.sort_by_key(|(row, _)| *row);
+        cards
+    }
+
     #[cfg(feature = "flow-cards")]
     fn current_flow_layout_state(&self) -> FlowLayoutState {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for card in self.flow_cards.iter().take(FLOW_MAX_CARDS) {
             card.seq.hash(&mut h);
             card.anchor.has_value().hash(&mut h);
-            card.anchor.screen_point().map(|(_, y)| y).hash(&mut h);
+            card.anchor.active_point().map(|(_, y)| y).hash(&mut h);
         }
         FlowLayoutState {
             history: self.vt.history(),
+            cols: self.cols,
             rows: self.rows,
             fold_generation: self.fold_generation,
             display_offset: self.display_offset(),
-            card_positions_digest: h.finish(),
+            active_positions_digest: h.finish(),
         }
     }
 
@@ -1189,20 +1268,9 @@ impl Terminal {
     #[cfg(not(feature = "flow-cards"))]
     fn sync_flow_layout_generation(&mut self) {}
 
-    fn has_scrollback_overlays(&self) -> bool {
-        #[cfg(feature = "flow-cards")]
-        {
-            !self.blocks.is_empty() || !self.flow_cards.is_empty()
-        }
-        #[cfg(not(feature = "flow-cards"))]
-        {
-            !self.blocks.is_empty()
-        }
-    }
-
     #[cfg(feature = "flow-cards")]
     fn clear_flow_cards(&mut self) {
-        self.flow_layout_state = FlowLayoutState::empty(self.rows);
+        self.flow_layout_state = FlowLayoutState::empty(self.cols, self.rows);
         if !self.flow_cards.is_empty() {
             self.flow_cards.clear();
             self.bump_flow_generation();
@@ -1249,10 +1317,20 @@ impl Terminal {
                 continue;
             };
             let phys_abs = y as usize;
-            let abs_row = projection
-                .as_ref()
-                .map_or(phys_abs, |p| p.physical_to_projected(phys_abs));
-            let viewport_row = i32::try_from(abs_row as i64 - viewport_top as i64).ok();
+            let (abs_row, viewport_row) = if let Some(p) = &projection {
+                let projected = p.physical_to_projected(phys_abs);
+                let vp = if matches!(p.row_at(projected), ProjectedRow::Summary { .. }) {
+                    None
+                } else {
+                    i32::try_from(projected as i64 - viewport_top as i64).ok()
+                };
+                (projected, vp)
+            } else {
+                (
+                    phys_abs,
+                    i32::try_from(phys_abs as i64 - viewport_top as i64).ok(),
+                )
+            };
             out.push(FlowCardView {
                 id: card.id.clone(),
                 seq: card.seq,
@@ -1622,6 +1700,11 @@ impl Terminal {
                         f.push(0x07);
                     }
                 }
+                Chunk::ClearScrollback { full_reset } => {
+                    if full_reset || !self.is_alt_screen() {
+                        self.clear_flow_cards();
+                    }
+                }
             }
         }
         let dropped = self.filter.take_flow_dropped();
@@ -1632,7 +1715,6 @@ impl Terminal {
             self.scrollback_cleared = true;
             self.scrollback_join_intact = false;
             self.scrollback_top_pin = None;
-            self.clear_flow_cards();
             if !self.blocks.is_empty() {
                 self.bump_blocks_generation();
             }
@@ -2190,9 +2272,11 @@ impl Terminal {
         let target = offset.clamp(0, self.vt.history() as i64);
         if target != current {
             self.vt.scroll_delta((current - target) as isize);
-            if self.has_scrollback_overlays() && !self.is_alt_screen() {
+            if !self.is_alt_screen() {
                 self.sync_flow_layout_generation();
-                self.bump_blocks_generation();
+                if !self.blocks.is_empty() {
+                    self.bump_blocks_generation();
+                }
             }
         }
     }
@@ -2216,9 +2300,11 @@ impl Terminal {
             let current = self.display_offset_with(Some(p));
             let target = offset.clamp(0, max_off) as usize;
             self.folded_display_offset = Some(target);
-            if target != current && self.has_scrollback_overlays() && !self.is_alt_screen() {
+            if target != current && !self.is_alt_screen() {
                 self.sync_flow_layout_generation();
-                self.bump_blocks_generation();
+                if !self.blocks.is_empty() {
+                    self.bump_blocks_generation();
+                }
             }
         } else {
             self.set_vt_display_offset(offset);
@@ -3676,6 +3762,7 @@ impl Terminal {
             title: spec.title,
             icon: spec.icon,
             nodes_json,
+            canonical_json: canonical.clone(),
             anchor,
         });
         self.flow_layout_state = self.current_flow_layout_state();
@@ -3687,8 +3774,18 @@ impl Terminal {
 
     #[cfg(not(feature = "flow-cards"))]
     fn handle_flow_apc(&mut self, body: &[u8]) -> Option<Vec<u8>> {
-        if body.starts_with(FLOW_APC_PREFIX) {
-            self.flow_dropped = self.flow_dropped.saturating_add(1);
+        if let Some(payload) = body.strip_prefix(FLOW_APC_PREFIX) {
+            if let Some(fb) = self.flow_plain_fallback
+                && let Some(mut plain) = fb(payload)
+            {
+                plain.retain(|&b| matches!(b, b'\n' | b'\r' | b'\t') || (b >= 0x20 && b != 0x7f));
+                if !plain.is_empty() {
+                    self.vt.write(&plain);
+                    self.collect_events();
+                }
+            } else {
+                self.flow_dropped = self.flow_dropped.saturating_add(1);
+            }
         }
         None
     }
@@ -4915,9 +5012,11 @@ impl Terminal {
                 self.folded_display_offset = Some(0);
             }
             self.vt.scroll_bottom();
-            if offset != 0 && self.has_scrollback_overlays() && !self.is_alt_screen() {
+            if offset != 0 && !self.is_alt_screen() {
                 self.sync_flow_layout_generation();
-                self.bump_blocks_generation();
+                if !self.blocks.is_empty() {
+                    self.bump_blocks_generation();
+                }
             }
         }
     }
@@ -5555,6 +5654,8 @@ impl Terminal {
             return None;
         }
         let (rows, ended_non_output) = self.capture_primary_rows(-(history as i32), history);
+        #[cfg(feature = "flow-cards")]
+        let flow_cards = self.capture_primary_flow_cards(history);
         let clustered = self.vt.mode(vt::mode(2027, false));
         if alt {
             self.vt.write(b"\x1b[?47h");
@@ -5562,6 +5663,8 @@ impl Terminal {
         self.collect_events();
         Some(ScrollbackSnapshot {
             rows,
+            #[cfg(feature = "flow-cards")]
+            flow_cards,
             clustered,
             ended_non_output,
             cols: self.cols as u16,
@@ -5594,6 +5697,8 @@ impl Terminal {
             return None;
         }
         let (rows, ended_non_output) = self.capture_primary_rows(-(history as i32), total_rows);
+        #[cfg(feature = "flow-cards")]
+        let flow_cards = self.capture_primary_flow_cards(total_rows);
         let clustered = self.vt.mode(vt::mode(2027, false));
         if alt {
             self.vt.write(b"\x1b[?47h");
@@ -5601,6 +5706,8 @@ impl Terminal {
         self.collect_events();
         Some(ScrollbackSnapshot {
             rows,
+            #[cfg(feature = "flow-cards")]
+            flow_cards,
             clustered,
             ended_non_output,
             cols: self.cols as u16,
@@ -5626,7 +5733,9 @@ impl Terminal {
         self.vt.set_selection(None);
         self.copy_mode = None;
         self.scrollback_top_pin = None;
-        self.clear_flow_cards();
+        // ED 3 dropped parked scrollback pins while preserving live active-screen pins.
+        self.reconcile_flow_cards();
+        self.sync_flow_layout_generation();
         self.reconcile_blocks_after_vt_change();
         self.sync_blocks_layout_generation();
         if self.fold_projection_active() {
@@ -5786,7 +5895,6 @@ impl Terminal {
         self.advance(&live_bytes);
 
         self.blocks.clear();
-        self.clear_flow_cards();
         self.active_block_start_id = u64::MAX;
         self.pending_command_line = None;
         self.folded_display_offset = None;
@@ -5843,6 +5951,8 @@ impl Terminal {
         self.render = vt::Render::new();
         self.frame_rows.clear();
         self.alt_screen = self.vt.is_alt_screen();
+        self.reconcile_flow_cards();
+        self.sync_flow_layout_generation();
         self.generation += 1;
         Ok(())
     }
@@ -5862,6 +5972,8 @@ impl Terminal {
         let total_rows = history + screen;
         let top = -(history as i32);
         let (primary_rows, _) = self.capture_primary_rows(top, total_rows);
+        #[cfg(feature = "flow-cards")]
+        let flow_cards = self.capture_primary_flow_cards(total_rows);
         let clustered = self.vt.mode(vt::mode(2027, false));
         let on_screen = |row: usize| (row >= history && row - history < screen).then(|| row - history);
         let prompt = Self::tracked_row(&self.prompt_start)
@@ -5937,15 +6049,23 @@ impl Terminal {
             palette_overrides,
             color_overrides,
             title,
+            #[cfg(feature = "flow-cards")]
+            flow_cards,
         }
     }
 
     /// Replay previously serialized history (session restore).
     pub fn replay(&mut self, bytes: &[u8]) {
         // Through the stream filter, so prompt marks (OSC 133) and the scroll region apply.
+        #[cfg(not(feature = "flow-cards"))]
+        let saved_flow_fallback = self.flow_plain_fallback.take();
         let idle_since = self.last_output;
         self.advance(bytes);
         self.last_output = idle_since;
+        #[cfg(not(feature = "flow-cards"))]
+        {
+            self.flow_plain_fallback = saved_flow_fallback;
+        }
         // Responses to queries embedded in old output must not reach the new shell.
         self.events.retain(|e| !matches!(e, TermEvent::PtyWrite(_)));
         self.generation += 1;
@@ -6459,21 +6579,23 @@ impl BlocksLayoutState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlowLayoutState {
     history: usize,
+    cols: usize,
     rows: usize,
     fold_generation: u64,
     display_offset: usize,
-    card_positions_digest: u64,
+    active_positions_digest: u64,
 }
 
 #[cfg(feature = "flow-cards")]
 impl FlowLayoutState {
-    fn empty(rows: usize) -> Self {
+    fn empty(cols: usize, rows: usize) -> Self {
         Self {
             history: 0,
+            cols,
             rows,
             fold_generation: 0,
             display_offset: 0,
-            card_positions_digest: 0,
+            active_positions_digest: 0,
         }
     }
 }

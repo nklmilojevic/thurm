@@ -17,6 +17,8 @@ pub struct FlowCard {
     pub icon: Option<String>,
     /// Canonical validated JSON array of `WidgetNode` values.
     pub nodes_json: String,
+    /// Canonical validated JSON `FlowCardSpec` payload (for snapshot/attach replay).
+    pub(crate) canonical_json: Vec<u8>,
     pub(crate) anchor: vt::Tracked,
 }
 

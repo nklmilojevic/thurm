@@ -470,6 +470,7 @@ impl Session {
         // A browser reads no files; the daemon has replaced the pane's own media.
         term.set_reads_media(false);
         term.replay(state);
+        term.set_flow_plain_fallback(Some(format_flow_card_plain));
         let _ = term.drain_events();
         self.panes.insert(
             pane,
@@ -1117,6 +1118,192 @@ impl Session {
             self.frame_event(pane);
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn format_flow_card_plain(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(payload).ok()?;
+    let out = crate::wasm::format_flow_card_plain_js(raw);
+    (!out.is_empty()).then(|| out.into_bytes())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn push_safe_flow_text(out: &mut String, s: &str, max_bytes: usize) {
+    let start = out.len();
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\r' => continue,
+            '\n' | '\t' => ' ',
+            c => c,
+        };
+        if thurm_proto::ext::is_forbidden_flow_scalar(mapped, false) {
+            continue;
+        }
+        if out.len() - start + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_flow_node_plain(
+    node: &serde_json::Value,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut String,
+) {
+    if depth > thurm_proto::ext::WIDGET_MAX_DEPTH || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Some(kind) = node.get("kind").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let line = |out: &mut String, s: &str| {
+        push_safe_flow_text(out, s, 4096);
+        out.push_str("\r\n");
+    };
+    match kind {
+        "text" | "markdown" | "code" | "diff" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                for l in t.split('\n') {
+                    line(out, l.trim_end_matches('\r'));
+                }
+            }
+        }
+        "key_value" => {
+            let k = node.get("key").and_then(serde_json::Value::as_str).unwrap_or("");
+            let v = node.get("value").and_then(serde_json::Value::as_str).unwrap_or("");
+            push_safe_flow_text(out, k, 256);
+            out.push_str(": ");
+            push_safe_flow_text(out, v, 1024);
+            out.push_str("\r\n");
+        }
+        "badge" => {
+            if let Some(t) = node.get("text").and_then(serde_json::Value::as_str) {
+                out.push('[');
+                push_safe_flow_text(out, t, 256);
+                out.push_str("]\r\n");
+            }
+        }
+        "button" => {
+            if let Some(t) = node.get("label").and_then(serde_json::Value::as_str) {
+                out.push('[');
+                push_safe_flow_text(out, t, 256);
+                out.push_str("]\r\n");
+            }
+        }
+        "progress" => {
+            let label = node.get("label").and_then(serde_json::Value::as_str).unwrap_or("Progress");
+            let val = node.get("value").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let max = node.get("max").and_then(serde_json::Value::as_f64).unwrap_or(1.0).max(1e-9);
+            let pct = ((val / max).clamp(0.0, 1.0) * 100.0).round() as u32;
+            push_safe_flow_text(out, label, 256);
+            out.push_str(&format!(": {pct}%\r\n"));
+        }
+        "list" => {
+            if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
+                line(out, t);
+            }
+            if let Some(items) = node.get("items").and_then(serde_json::Value::as_array) {
+                for item in items.iter().take(64) {
+                    if *budget == 0 {
+                        break;
+                    }
+                    *budget -= 1;
+                    let t = item.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+                    out.push_str("- ");
+                    line(out, t);
+                }
+            }
+        }
+        "table" => {
+            if let Some(cols) = node.get("columns").and_then(serde_json::Value::as_array) {
+                for (i, c) in cols.iter().take(16).enumerate() {
+                    if i > 0 {
+                        out.push_str("  ");
+                    }
+                    push_safe_flow_text(
+                        out,
+                        c.get("label").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        128,
+                    );
+                }
+                out.push_str("\r\n");
+            }
+            if let Some(rows) = node.get("rows").and_then(serde_json::Value::as_array) {
+                for r in rows.iter().take(128) {
+                    if let Some(cells) = r.get("cells").and_then(serde_json::Value::as_array) {
+                        for (i, c) in cells.iter().take(16).enumerate() {
+                            if i > 0 {
+                                out.push_str("  ");
+                            }
+                            push_safe_flow_text(out, c.as_str().unwrap_or(""), 256);
+                        }
+                        out.push_str("\r\n");
+                    }
+                }
+            }
+        }
+        "stats" => {
+            if let Some(items) = node.get("items").and_then(serde_json::Value::as_array) {
+                for item in items.iter().take(16) {
+                    let l = item.get("label").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let v = item.get("value").and_then(serde_json::Value::as_str).unwrap_or("");
+                    push_safe_flow_text(out, l, 128);
+                    out.push_str(": ");
+                    push_safe_flow_text(out, v, 128);
+                    out.push_str("\r\n");
+                }
+            }
+        }
+        "section" | "row" => {
+            if let Some(t) = node.get("title").and_then(serde_json::Value::as_str) {
+                line(out, t);
+            }
+            if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+                for child in children {
+                    format_flow_node_plain(child, depth + 1, budget, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_flow_card_plain(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    if val.get("v").and_then(serde_json::Value::as_u64)
+        != Some(thurm_proto::ext::FLOW_APC_VERSION as u64)
+    {
+        return None;
+    }
+    let nodes = val.get("nodes").and_then(serde_json::Value::as_array)?;
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if let Some(title) = val.get("title").and_then(serde_json::Value::as_str) {
+        push_safe_flow_text(&mut out, title, thurm_proto::ext::WIDGET_MAX_TITLE_BYTES);
+        out.push_str("\r\n");
+    }
+    let mut budget = thurm_proto::ext::FLOW_MAX_NODES;
+    for node in nodes {
+        format_flow_node_plain(node, 1, &mut budget, &mut out);
+        if out.len() > thurm_proto::ext::FLOW_MAX_APC_BYTES {
+            out.truncate(out.floor_char_boundary(thurm_proto::ext::FLOW_MAX_APC_BYTES));
+            break;
+        }
+    }
+    (!out.is_empty()).then(|| out.into_bytes())
 }
 
 #[cfg(test)]
@@ -2924,5 +3111,42 @@ mod tests {
         assert_eq!(evs[0]["event"]["PaneRead"]["pane"], 2);
         assert_eq!(evs[1]["kind"], "frame");
         assert_eq!(evs[1]["pane"], 1);
+    }
+
+    #[test]
+    fn flow_card_apc_renders_sanitized_plain_text_in_browser() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"");
+        s.take_events();
+
+        // Direct formatter check verifies bidi/control stripping and readable output regardless
+        // of workspace feature unification.
+        let bidi_payload = br#"{"v":1,"title":"Build\u202E","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
+        let plain = String::from_utf8(format_flow_card_plain(bidi_payload).unwrap()).unwrap();
+        assert!(plain.contains("Build"), "expected title in {plain:?}");
+        assert!(!plain.contains('\u{202E}'), "bidi scalar must be stripped");
+        assert!(plain.contains("status: ok"), "expected key-value in {plain:?}");
+        assert!(plain.contains("all green"), "expected body text in {plain:?}");
+
+        let valid_payload = br#"{"v":1,"title":"Build","nodes":[{"kind":"key_value","key":"status","value":"ok"},{"kind":"text","text":"all green"}]}"#;
+        let mut frame = b"\x1b_thurm;flow;".to_vec();
+        frame.extend_from_slice(valid_payload);
+        frame.extend_from_slice(b"\x1b\\");
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: frame,
+        })))
+        .unwrap();
+
+        let term = &s.panes.get(&1).unwrap().term;
+        let text = term.screen_text();
+        assert!(!text.contains("thurm;flow"), "raw APC must not leak");
+        if term.flow_cards().is_empty() {
+            // Standalone browser build (`flow-cards` disabled): fallback text appears on screen.
+            assert!(text.contains("Build"), "expected title in {text:?}");
+            assert!(text.contains("status: ok"), "expected key-value in {text:?}");
+            assert!(text.contains("all green"), "expected body text in {text:?}");
+        }
     }
 }

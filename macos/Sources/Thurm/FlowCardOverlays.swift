@@ -111,7 +111,6 @@ struct FlowCardRefreshKey: Equatable {
     let flowGeneration: UInt64
     let displayOffset: UInt32
     let altScreen: Bool
-    let theme: FlowCardThemeKey
 
     static func shouldFetch(lastKey: FlowCardRefreshKey?, nextKey: FlowCardRefreshKey, force: Bool) -> Bool {
         force || lastKey != nextKey
@@ -210,7 +209,11 @@ struct FlowCardOverlayView: View {
     var bodyMaxHeight: CGFloat = FlowCardOverlayView.maxBodyHeight
     let onToggleCollapse: () -> Void
     let onDismiss: () -> Void
-    var onOpenURL: (URL) -> Void = FlowCardOverlayView.defaultOpenURL
+    var onOpenURL: (URL) -> Void = { url in
+        MainActor.assumeIsolated {
+            FlowCardOverlayView.defaultOpenURL(url)
+        }
+    }
 
     static let cardCornerRadius: CGFloat = 10
     static let maxBodyHeight: CGFloat = 220
@@ -265,7 +268,10 @@ struct FlowCardOverlayView: View {
                     node: entry.element,
                     depth: 1,
                     chrome: chrome,
-                    interaction: PluginWidgetInteraction(onOpenURL: onOpenURL)
+                    interaction: PluginWidgetInteraction(
+                        onOpenURL: onOpenURL,
+                        buttonsDisplayOnly: true
+                    )
                 )
             }
         }
@@ -282,7 +288,7 @@ struct FlowCardOverlayView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                         .frame(width: 10)
-                    Image(systemName: PluginWidgetIcons.resolveSFSymbol(card.icon ?? "sparkles.rectangle.stack"))
+                    Image(systemName: PluginWidgetIcons.resolveSFSymbol(card.icon, defaultFallback: "sparkles"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color(nsColor: chrome.accent))
                     Text(card.title ?? "Flow Output")
@@ -327,6 +333,7 @@ extension TerminalView {
             toastView,
             lockBadge,
             restoredBannerView,
+            markedLabel,
         ]
         let currentSubviews = subviews
         return candidates
@@ -345,6 +352,32 @@ extension TerminalView {
             view.removeFromSuperview()
         }
         flowCardHostViews.removeAll()
+        flowCardBaseYPositions.removeAll()
+        lastFlowCardsAnchorOffset = nil
+    }
+
+    private func currentFlowCardAnchorOffsetPoints() -> CGFloat {
+        if let override = flowCardAnchorOffsetOverrideForTesting {
+            return override
+        }
+        let scale = max(1, backingScale)
+        return (CGFloat(terminalAnchorOffsetPixels) + CGFloat(smoothScrollY)) / scale
+    }
+
+    func repositionFlowCardOverlays() {
+        guard !flowCardHostViews.isEmpty else { return }
+        let anchorOffsetPoints = currentFlowCardAnchorOffsetPoints()
+        if lastFlowCardsAnchorOffset == anchorOffsetPoints {
+            return
+        }
+        lastFlowCardsAnchorOffset = anchorOffsetPoints
+        for (seq, host) in flowCardHostViews {
+            guard let baseY = flowCardBaseYPositions[seq] else { continue }
+            var frame = host.frame
+            let targetY = (baseY + anchorOffsetPoints).rounded()
+            frame.origin.y = min(max(4, targetY), max(4, bounds.height - frame.height - 4))
+            host.frame = frame
+        }
     }
 
     func refreshFlowCards(force: Bool = false) {
@@ -353,6 +386,7 @@ extension TerminalView {
             let hadState = !flowCards.isEmpty || !flowCardHostViews.isEmpty || lastFlowCardsFetchKey != nil
             flowCards = []
             lastFlowCardsFetchKey = nil
+            lastFlowCardsThemeKey = nil
             if hadState {
                 clearFlowCardOverlays()
             }
@@ -366,18 +400,21 @@ extension TerminalView {
             snapshotValid: renderer.snapshot.valid,
             flowGeneration: gen,
             displayOffset: renderer.snapshot.info.display_offset,
-            altScreen: altScreen,
-            theme: themeKey
+            altScreen: altScreen
         )
-        let themeChanged = lastFlowCardsFetchKey.map { $0.theme != themeKey } ?? false
+        let themeChanged = lastFlowCardsThemeKey != themeKey
         if FlowCardRefreshKey.shouldFetch(lastKey: lastFlowCardsFetchKey, nextKey: nextKey, force: force) {
             let fetched = flowCardsFetcherForTesting?(pane) ?? Core.shared.flowCards(pane)
             flowCards = fetched
             lastFlowCardsFetchKey = nextKey
+            lastFlowCardsThemeKey = themeKey
             flowCardOverlayState.prune(keeping: Set(fetched.map(\.seq)))
             layoutFlowCardOverlays()
         } else if themeChanged {
+            lastFlowCardsThemeKey = themeKey
             layoutFlowCardOverlays()
+        } else if lastFlowCardsAnchorOffset != currentFlowCardAnchorOffsetPoints() {
+            repositionFlowCardOverlays()
         }
     }
 
@@ -400,13 +437,22 @@ extension TerminalView {
             flowCardOverlayState
                 .visibleCards(from: flowCards, viewportRows: viewportRows)
                 .suffix(Self.maxMountedFlowCardOverlays)
-        )
+        ).sorted { a, b in
+            let ra = a.viewportRow ?? 0
+            let rb = b.viewportRow ?? 0
+            if ra != rb { return ra < rb }
+            return a.seq < b.seq
+        }
         let visibleSeqs = Set(visible.map(\.seq))
         for (seq, view) in flowCardHostViews where !visibleSeqs.contains(seq) {
             view.removeFromSuperview()
             flowCardHostViews.removeValue(forKey: seq)
+            flowCardBaseYPositions.removeValue(forKey: seq)
         }
-        guard !visible.isEmpty else { return }
+        guard !visible.isEmpty else {
+            lastFlowCardsAnchorOffset = nil
+            return
+        }
 
         let scale = max(1, backingScale)
         let metrics = Self.gridMetrics(scale: scale)
@@ -414,9 +460,31 @@ extension TerminalView {
         let topPad = metrics?.padding.y ?? 0
         let sidePad: CGFloat = max(8, metrics?.padding.x ?? 8)
         let cardWidth = min(max(200, bounds.width - sidePad * 2), 680)
-        let anchorOffsetPoints = (CGFloat(terminalAnchorOffsetPixels) + CGFloat(smoothScrollY)) / scale
+        let anchorOffsetPoints = currentFlowCardAnchorOffsetPoints()
         let chrome = SessionManager.shared.config.chrome
         let chromeAnchor = lowestChromeOverlaySubview
+        let cardGap: CGFloat = 4
+        let topMargin: CGFloat = 4
+        let bottomMargin: CGFloat = 4
+        let usableViewportHeight = max(FlowCardOverlayView.estimatedHeaderHeight, bounds.height - topMargin - bottomMargin)
+
+        struct MeasuredCard {
+            let card: FlowCardInfo
+            let collapsed: Bool
+            let host: FlowCardHostingView
+            let anchorY: CGFloat
+            let unscrolledHeight: CGFloat
+            var height: CGFloat
+            let toggleCollapse: () -> Void
+            let dismissCard: () -> Void
+        }
+
+        let maxCardHeight = min(
+            FlowCardOverlayView.estimatedHeaderHeight + FlowCardOverlayView.maxBodyHeight,
+            usableViewportHeight
+        )
+        var measured: [MeasuredCard] = []
+        measured.reserveCapacity(visible.count)
 
         for card in visible {
             guard let row = card.viewportRow else { continue }
@@ -467,35 +535,93 @@ extension TerminalView {
                 host = created
             }
 
-            let targetY = (topPad + CGFloat(row) * cellHeight + anchorOffsetPoints).rounded()
-            let maxAvailHeight = max(32, bounds.height - targetY - 8)
-            let unscrolledHeight = max(28, host.fittingSize.height)
-            let maxCardHeight = FlowCardOverlayView.estimatedHeaderHeight + FlowCardOverlayView.maxBodyHeight
-            let needsScroll = !collapsed
-                && !card.nodes.isEmpty
-                && (unscrolledHeight > maxCardHeight || unscrolledHeight > maxAvailHeight)
-            let cardHeight: CGFloat
+            let anchorY = (topPad + CGFloat(row) * cellHeight + anchorOffsetPoints).rounded()
+            let unscrolledHeight = max(FlowCardOverlayView.estimatedHeaderHeight, host.fittingSize.height)
+            let height = min(unscrolledHeight, maxCardHeight)
+            measured.append(MeasuredCard(
+                card: card,
+                collapsed: collapsed,
+                host: host,
+                anchorY: anchorY,
+                unscrolledHeight: unscrolledHeight,
+                height: height,
+                toggleCollapse: toggleCollapse,
+                dismissCard: dismissCard
+            ))
+        }
+
+        // If stacked cards exceed the viewport height, shrink expanded bodies down toward the
+        // header height before positioning so every card header remains individually reachable.
+        let totalGap = cardGap * CGFloat(max(0, measured.count - 1))
+        var totalHeight = measured.reduce(0) { $0 + $1.height } + totalGap
+        if totalHeight > usableViewportHeight {
+            var excess = totalHeight - usableViewportHeight
+            // Shrink tallest expanded cards first.
+            let order = measured.indices.sorted { measured[$0].height > measured[$1].height }
+            for idx in order where excess > 0 {
+                let minH = FlowCardOverlayView.estimatedHeaderHeight
+                let reducible = max(0, measured[idx].height - minH)
+                if reducible > 0 {
+                    let cut = min(reducible, excess)
+                    measured[idx].height -= cut
+                    excess -= cut
+                }
+            }
+            totalHeight = measured.reduce(0) { $0 + $1.height } + totalGap
+        }
+
+        // Pass 1: place each card at or below its anchor without overlapping the previous card.
+        var ys = Array(repeating: topMargin, count: measured.count)
+        for i in measured.indices {
+            let minY = i == 0 ? topMargin : (ys[i - 1] + measured[i - 1].height + cardGap)
+            ys[i] = max(measured[i].anchorY, minY)
+        }
+
+        // Pass 2: if the bottom card spills past the bottom edge, shift cards upward (preserving
+        // full body height for bottom-anchored cards instead of crushing them to header height).
+        var maxBottom = bounds.height - bottomMargin
+        for i in measured.indices.reversed() {
+            let maxY = maxBottom - measured[i].height
+            if ys[i] > maxY {
+                ys[i] = maxY
+            }
+            maxBottom = ys[i] - cardGap
+        }
+
+        // Pass 3: clamp top edge forward so no header escapes above `topMargin` or overlaps.
+        var cursorY = topMargin
+        for i in measured.indices {
+            if ys[i] < cursorY {
+                ys[i] = cursorY
+            }
+            cursorY = ys[i] + measured[i].height + cardGap
+        }
+
+        lastFlowCardsAnchorOffset = anchorOffsetPoints
+        for i in measured.indices {
+            let item = measured[i]
+            let needsScroll = !item.collapsed
+                && !item.card.nodes.isEmpty
+                && item.unscrolledHeight > item.height + 0.5
             if needsScroll {
-                let targetMaxHeight = min(maxAvailHeight, maxCardHeight)
-                let bodyCap = max(24, targetMaxHeight - FlowCardOverlayView.estimatedHeaderHeight)
-                host.rootView = FlowCardOverlayView(
-                    card: card,
-                    collapsed: collapsed,
+                let bodyCap = max(24, item.height - FlowCardOverlayView.estimatedHeaderHeight)
+                item.host.rootView = FlowCardOverlayView(
+                    card: item.card,
+                    collapsed: item.collapsed,
                     chrome: chrome,
                     cardWidth: cardWidth,
                     useScrollView: true,
                     bodyMaxHeight: bodyCap,
-                    onToggleCollapse: toggleCollapse,
-                    onDismiss: dismissCard
+                    onToggleCollapse: item.toggleCollapse,
+                    onDismiss: item.dismissCard
                 )
-                host.canScrollVertically = true
-                cardHeight = min(max(28, unscrolledHeight), targetMaxHeight)
+                item.host.canScrollVertically = true
             } else {
-                host.canScrollVertically = false
-                cardHeight = min(unscrolledHeight, maxAvailHeight)
+                item.host.canScrollVertically = false
             }
-            let clampedY = min(max(4, targetY), max(4, bounds.height - cardHeight - 4))
-            host.frame = NSRect(x: sidePad, y: clampedY, width: cardWidth, height: cardHeight)
+            let clampedY = ys[i].rounded()
+            item.host.frame = NSRect(x: sidePad, y: clampedY, width: cardWidth, height: item.height)
+            flowCardBaseYPositions[item.card.seq] = clampedY - anchorOffsetPoints
         }
     }
 }
