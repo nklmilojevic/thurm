@@ -46,6 +46,15 @@ fn parse_heading_match_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn parse_heading_context_line_no(line: &str) -> Option<u64> {
+    let (num, _rest) = line.split_once('-')?;
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        num.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 fn is_heading_context_line(line: &str) -> bool {
     let Some((num, _rest)) = line.split_once('-') else {
         return false;
@@ -123,10 +132,11 @@ enum FlatLineResult {
 fn parse_flat_line(
     t: &str,
     has_any_context: bool,
+    has_group_separator: bool,
     flat_single_path: Option<&str>,
 ) -> FlatLineResult {
     if t == "--" {
-        return if has_any_context {
+        return if has_group_separator {
             FlatLineResult::Skip
         } else {
             FlatLineResult::Invalid
@@ -205,6 +215,7 @@ enum PendingValue {
     FieldContextSep,
     ContextSep,
     PathSep,
+    GrepDirectoryMode,
 }
 
 fn is_nonzero_or_unparsed_context_count(value: &str) -> bool {
@@ -347,6 +358,16 @@ fn is_known_rg_bool_long_flag(flag: &str) -> bool {
 struct RgArgs<'a> {
     heading_mode: HeadingMode<'a>,
     has_any_context: bool,
+    has_group_separator: bool,
+    allow_adjacent_headings: bool,
+}
+
+fn apply_grep_directory_mode(value: &str, recursive: &mut bool, ambiguous_args: &mut bool) {
+    match value {
+        "recurse" => *recursive = true,
+        "read" | "skip" => *recursive = false,
+        _ => *ambiguous_args = true,
+    }
 }
 
 /// Inspects `grep` arguments. Unlike `rg`, `grep` does not emit line numbers by default, so `-n`
@@ -357,7 +378,10 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     let mut recursive = false;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
+    let mut has_context_flag = false;
     let mut has_any_context = false;
+    let mut no_group_separator = false;
+    let mut bad_group_sep = false;
     let mut has_stdin_path = false;
     let mut unsupported_format = false;
     let mut ambiguous_args = false;
@@ -370,7 +394,19 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     for arg in &cmd.args {
         match pending_value {
             PendingValue::LeadingContextCount | PendingValue::AfterContextCount => {
+                has_context_flag = true;
                 has_any_context |= is_nonzero_or_unparsed_context_count(arg);
+                pending_value = PendingValue::None;
+                continue;
+            }
+            PendingValue::ContextSep => {
+                bad_group_sep = arg != "--";
+                no_group_separator = false;
+                pending_value = PendingValue::None;
+                continue;
+            }
+            PendingValue::GrepDirectoryMode => {
+                apply_grep_directory_mode(arg, &mut recursive, &mut ambiguous_args);
                 pending_value = PendingValue::None;
                 continue;
             }
@@ -378,10 +414,7 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                 pending_value = PendingValue::None;
                 continue;
             }
-            PendingValue::FieldMatchSep
-            | PendingValue::FieldContextSep
-            | PendingValue::ContextSep
-            | PendingValue::PathSep => {
+            PendingValue::FieldMatchSep | PendingValue::FieldContextSep | PendingValue::PathSep => {
                 pending_value = PendingValue::None;
                 continue;
             }
@@ -409,6 +442,14 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             "-H" | "--with-filename" => with_filename = Some(true),
             "-h" | "--no-filename" => with_filename = Some(false),
             "-r" | "-R" | "--recursive" | "--dereference-recursive" => recursive = true,
+            "-d" | "--directories" => pending_value = PendingValue::GrepDirectoryMode,
+            s if s.starts_with("--directories=") => {
+                apply_grep_directory_mode(
+                    &s["--directories=".len()..],
+                    &mut recursive,
+                    &mut ambiguous_args,
+                );
+            }
             "-c" | "--count" | "-l" | "--files-with-matches" | "-L" | "--files-without-match"
             | "-q" | "--quiet" | "--silent" | "-Z" | "--null" | "-z" | "--null-data" => {
                 unsupported_format = true;
@@ -421,24 +462,49 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                 has_explicit_pattern = true;
             }
             "-A" | "--after-context" | "-B" | "--before-context" | "-C" | "--context" => {
+                has_context_flag = true;
                 pending_value = PendingValue::AfterContextCount;
             }
             s if s.starts_with("--after-context=") => {
+                has_context_flag = true;
                 has_any_context |=
                     is_nonzero_or_unparsed_context_count(&s["--after-context=".len()..]);
             }
             s if s.starts_with("--before-context=") => {
+                has_context_flag = true;
                 has_any_context |=
                     is_nonzero_or_unparsed_context_count(&s["--before-context=".len()..]);
             }
             s if s.starts_with("--context=") => {
+                has_context_flag = true;
                 has_any_context |= is_nonzero_or_unparsed_context_count(&s["--context=".len()..]);
             }
-            "-m" | "--max-count" | "-d" | "--directories" | "-D" | "--devices" | "--include"
-            | "--exclude" | "--exclude-dir" | "--exclude-from" | "--label" | "--binary-files" => {
+            "--group-separator" => {
+                pending_value = PendingValue::ContextSep;
+            }
+            s if s.starts_with("--group-separator=") => {
+                bad_group_sep = &s["--group-separator=".len()..] != "--";
+                no_group_separator = false;
+            }
+            "--no-group-separator" => {
+                no_group_separator = true;
+                bad_group_sep = false;
+            }
+            "-m" | "--max-count" | "-D" | "--devices" | "--include" | "--exclude"
+            | "--exclude-dir" | "--exclude-from" | "--label" | "--binary-files" => {
                 pending_value = PendingValue::Other;
             }
             "--color" | "--colour" => {}
+            s if s.starts_with("--color=")
+                || s.starts_with("--colour=")
+                || s.starts_with("--max-count=")
+                || s.starts_with("--devices=")
+                || s.starts_with("--include=")
+                || s.starts_with("--exclude=")
+                || s.starts_with("--exclude-dir=")
+                || s.starts_with("--exclude-from=")
+                || s.starts_with("--label=")
+                || s.starts_with("--binary-files=") => {}
             s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                 let tail = &s[1..];
                 for (idx, ch) in tail.char_indices() {
@@ -449,9 +515,23 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                         'H' => with_filename = Some(true),
                         'h' => with_filename = Some(false),
                         'r' | 'R' => recursive = true,
+                        'd' => {
+                            if has_inline_rest {
+                                let rest = &tail[idx + ch.len_utf8()..];
+                                apply_grep_directory_mode(rest, &mut recursive, &mut ambiguous_args);
+                            } else {
+                                pending_value = PendingValue::GrepDirectoryMode;
+                            }
+                            break;
+                        }
                         'c' | 'l' | 'L' | 'q' | 'Z' | 'z' => unsupported_format = true,
-                        '1'..='9' => has_any_context = true,
-                        '0' => {}
+                        '1'..='9' => {
+                            has_context_flag = true;
+                            has_any_context = true;
+                        }
+                        '0' => {
+                            has_context_flag = true;
+                        }
                         'e' | 'f' => {
                             has_explicit_pattern = true;
                             if !has_inline_rest {
@@ -460,6 +540,7 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                             break;
                         }
                         'A' | 'B' | 'C' => {
+                            has_context_flag = true;
                             if has_inline_rest {
                                 let rest = &tail[idx + ch.len_utf8()..];
                                 has_any_context |= is_nonzero_or_unparsed_context_count(rest);
@@ -468,7 +549,7 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                             }
                             break;
                         }
-                        'm' | 'd' | 'D' => {
+                        'm' | 'D' => {
                             if !has_inline_rest {
                                 pending_value = PendingValue::Other;
                             }
@@ -483,29 +564,27 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                     }
                 }
             }
-            s if s.starts_with("--") => {
-                if !s.contains('=')
-                    && !matches!(
-                        s,
-                        "--extended-regexp"
-                            | "--fixed-strings"
-                            | "--basic-regexp"
-                            | "--perl-regexp"
-                            | "--ignore-case"
-                            | "--no-ignore-case"
-                            | "--word-regexp"
-                            | "--line-regexp"
-                            | "--invert-match"
-                            | "--only-matching"
-                            | "--no-messages"
-                            | "--text"
-                            | "--line-buffered"
-                            | "--help"
-                            | "--version"
-                    )
-                {
-                    ambiguous_args = true;
-                }
+            s if s.starts_with("--")
+                && !matches!(
+                    s,
+                    "--extended-regexp"
+                        | "--fixed-strings"
+                        | "--basic-regexp"
+                        | "--perl-regexp"
+                        | "--ignore-case"
+                        | "--no-ignore-case"
+                        | "--word-regexp"
+                        | "--line-regexp"
+                        | "--invert-match"
+                        | "--only-matching"
+                        | "--no-messages"
+                        | "--text"
+                        | "--line-buffered"
+                        | "--help"
+                        | "--version"
+                ) =>
+            {
+                ambiguous_args = true;
             }
             _ => {
                 if (has_explicit_pattern || positionals > 0) && arg == "-" {
@@ -536,6 +615,7 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     let heading_mode = if !line_number
         || byte_offset
         || unsupported_format
+        || bad_group_sep
         || with_filename == Some(false)
         || ambiguous_args
         || (has_stdin_path && with_filename != Some(true))
@@ -556,6 +636,8 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     RgArgs {
         heading_mode,
         has_any_context,
+        has_group_separator: has_context_flag && !no_group_separator,
+        allow_adjacent_headings: false,
     }
 }
 
@@ -566,6 +648,7 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     let mut line_number: Option<bool> = None;
     let mut column: Option<bool> = None;
     let mut heading: Option<bool> = None;
+    let mut has_break = false;
     let mut with_filename: Option<bool> = None;
     let mut has_any_context = false;
     let mut unsupported_format = false;
@@ -586,7 +669,8 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             PendingValue::FieldMatchSep
             | PendingValue::FieldContextSep
             | PendingValue::ContextSep
-            | PendingValue::PathSep => {
+            | PendingValue::PathSep
+            | PendingValue::GrepDirectoryMode => {
                 pending_value = PendingValue::None;
                 continue;
             }
@@ -602,6 +686,8 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             "--no-column" => column = Some(false),
             "--heading" => heading = Some(true),
             "--no-heading" => heading = Some(false),
+            "--break" => has_break = true,
+            "--no-break" => has_break = false,
             "-H" => with_filename = Some(true),
             "-h" => with_filename = Some(false),
             "-c" | "--count" | "-l" | "--files-with-matches" | "--name-only" | "-L"
@@ -613,6 +699,13 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                 pending_value = PendingValue::Other;
             }
             "--color" | "--no-color" => {}
+            s if s.starts_with("--color=")
+                || s.starts_with("--max-count=")
+                || s.starts_with("--threads=")
+                || s.starts_with("--max-depth=") => {}
+            s if s.starts_with("--open-files-in-pager=") => {
+                unsupported_format = true;
+            }
             "-A" | "--after-context" | "-B" | "--before-context" | "-C" | "--context" => {
                 pending_value = PendingValue::AfterContextCount;
             }
@@ -667,7 +760,6 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                 }
             }
             s if s.starts_with("--")
-                && !s.contains('=')
                 && !matches!(
                     s,
                     "--cached"
@@ -704,8 +796,6 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                         | "--no-full-name"
                         | "--only-matching"
                         | "--no-only-matching"
-                        | "--break"
-                        | "--no-break"
                         | "--all-match"
                         | "--no-all-match"
                         | "--ext-grep"
@@ -737,6 +827,7 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         || unsupported_format
         || ambiguous_args
         || with_filename == Some(false)
+        || (heading == Some(true) && !has_break && has_any_context)
     {
         HeadingMode::Unsupported
     } else if heading == Some(true) {
@@ -748,6 +839,8 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     RgArgs {
         heading_mode,
         has_any_context,
+        has_group_separator: has_any_context,
+        allow_adjacent_headings: heading == Some(true) && !has_break && !has_any_context,
     }
 }
 
@@ -764,6 +857,8 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
         return RgArgs {
             heading_mode: HeadingMode::Unsupported,
             has_any_context: false,
+            has_group_separator: false,
+            allow_adjacent_headings: false,
         };
     }
     let mut heading: Option<bool> = None;
@@ -777,6 +872,7 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     let mut bad_field_match_sep = false;
     let mut bad_field_context_sep = false;
     let mut bad_context_sep = false;
+    let mut no_context_separator = false;
     let mut bad_path_sep = false;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
@@ -815,6 +911,7 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             }
             PendingValue::ContextSep => {
                 bad_context_sep = arg != "--";
+                no_context_separator = false;
                 pending_value = PendingValue::None;
                 continue;
             }
@@ -823,7 +920,7 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                 pending_value = PendingValue::None;
                 continue;
             }
-            PendingValue::Other => {
+            PendingValue::Other | PendingValue::GrepDirectoryMode => {
                 pending_value = PendingValue::None;
                 continue;
             }
@@ -863,7 +960,10 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             "--no-json" => json = Some(false),
             "--stats" => stats = Some(true),
             "--no-stats" => stats = Some(false),
-            "--no-context-separator" => bad_context_sep = false,
+            "--no-context-separator" => {
+                bad_context_sep = false;
+                no_context_separator = true;
+            }
             "-0" | "--null" | "--print0" | "--null-data" | "-c" | "--count" | "--count-matches"
             | "-l" | "--files" | "--files-with-matches" | "--files-without-match" | "-q"
             | "--quiet" => unsupported_format = true,
@@ -905,6 +1005,7 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
             "--context-separator" => pending_value = PendingValue::ContextSep,
             s if s.starts_with("--context-separator=") => {
                 bad_context_sep = &s["--context-separator=".len()..] != "--";
+                no_context_separator = false;
             }
             "--path-separator" => pending_value = PendingValue::PathSep,
             s if s.starts_with("--path-separator=") => {
@@ -1083,6 +1184,8 @@ fn inspect_rg_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
     RgArgs {
         heading_mode,
         has_any_context,
+        has_group_separator: has_any_context && !no_context_separator,
+        allow_adjacent_headings: false,
     }
 }
 
@@ -1124,6 +1227,7 @@ pub fn parse(
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
     let mut current_group_has_match = false;
+    let mut last_line_no: Option<u64> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let t = line.text.trim_end();
@@ -1136,13 +1240,19 @@ pub fn parse(
             }
             current_file = None;
             current_group_has_match = false;
+            last_line_no = None;
             continue;
         }
         if output_mode == OutputMode::Undecided {
             if t == "--" || parse_heading_match_line(t).is_some() {
                 return None;
             }
-            let flat_result = parse_flat_line(t, rg_args.has_any_context, single_path);
+            let flat_result = parse_flat_line(
+                t,
+                rg_args.has_any_context,
+                rg_args.has_group_separator,
+                single_path,
+            );
             let could_be_heading = !is_heading_context_line(t)
                 && single_path.is_none_or(|p| is_under_single_path(t, p))
                 && heading_group_has_match(lines, idx + 1, rg_args.has_any_context);
@@ -1161,13 +1271,19 @@ pub fn parse(
                     output_mode = OutputMode::Heading;
                     current_file = Some(t.to_owned());
                     current_group_has_match = false;
+                    last_line_no = None;
                 }
                 (FlatLineResult::Invalid, false) => return None,
             }
             continue;
         }
         if output_mode == OutputMode::Flat {
-            match parse_flat_line(t, rg_args.has_any_context, single_path) {
+            match parse_flat_line(
+                t,
+                rg_args.has_any_context,
+                rg_args.has_group_separator,
+                single_path,
+            ) {
                 FlatLineResult::Match(m) => {
                     files.insert(m.file.clone());
                     matches.push(m);
@@ -1180,12 +1296,17 @@ pub fn parse(
         // OutputMode::Heading: never fall through to flat `parse_match_line`.
         if let Some(ref f) = current_file {
             if t == "--" {
-                if rg_args.has_any_context {
+                if rg_args.has_group_separator {
                     continue;
                 }
                 return None;
             }
             if let Some((num, text)) = parse_heading_match_line(t) {
+                let line_no = num.parse::<u64>().ok()?;
+                if last_line_no.is_some_and(|prev| line_no < prev) {
+                    return None;
+                }
+                last_line_no = Some(line_no);
                 files.insert(f.clone());
                 matches.push(SearchMatch {
                     file: f.clone(),
@@ -1195,7 +1316,23 @@ pub fn parse(
                 current_group_has_match = true;
                 continue;
             }
-            if rg_args.has_any_context && is_heading_context_line(t) {
+            if rg_args.has_any_context
+                && let Some(line_no) = parse_heading_context_line_no(t)
+            {
+                if last_line_no.is_some_and(|prev| line_no < prev) {
+                    return None;
+                }
+                last_line_no = Some(line_no);
+                continue;
+            }
+            if rg_args.allow_adjacent_headings
+                && current_group_has_match
+                && !is_heading_context_line(t)
+                && heading_group_has_match(lines, idx + 1, rg_args.has_any_context)
+            {
+                current_file = Some(t.to_owned());
+                current_group_has_match = false;
+                last_line_no = None;
                 continue;
             }
             return None;
@@ -1232,6 +1369,7 @@ pub fn parse(
         }
         current_file = Some(t.to_owned());
         current_group_has_match = false;
+        last_line_no = None;
     }
 
     if (output_mode == OutputMode::Heading && current_file.is_some() && !current_group_has_match)

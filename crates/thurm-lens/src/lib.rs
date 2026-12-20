@@ -2014,5 +2014,206 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].cells, vec![expected_file, expected_line, "needle"]);
         }
+
+        // Round 15 (Kritika round 13): GNU grep zero-context `--` separator, custom
+        // `--group-separator` and unknown `--*=` rejection, `--directories`/`-d` override of
+        // `-r`, and adjacent `git grep --heading` file groups.
+        for (cmd, output, expected_rows) in [
+            (
+                "grep -Hn --after-context=0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn -A0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn -B0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn -C0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn -0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn -A1 --group-separator=foo --no-group-separator needle a.txt",
+                b"a.txt:1:needle\na.txt-2-ctx\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -Hn --after-context=0 --no-group-separator needle a.txt",
+                b"a.txt:1:needle\na.txt:5:needle\n".as_slice(),
+                vec![("a.txt", "1", "needle"), ("a.txt", "5", "needle")],
+            ),
+            (
+                "grep -n -d skip -r needle src/",
+                b"src/a.rs:1:needle\n".as_slice(),
+                vec![("src/a.rs", "1", "needle")],
+            ),
+            (
+                "grep -n --directories=skip --directories=recurse needle src/",
+                b"src/a.rs:1:needle\n".as_slice(),
+                vec![("src/a.rs", "1", "needle")],
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\nb.rs\n4:needle\n".as_slice(),
+                vec![("a.rs", "2", "needle"), ("b.rs", "4", "needle")],
+            ),
+            (
+                "git grep -n --heading --break needle",
+                b"a.rs\n2:needle\n\nb.rs\n4:needle\n".as_slice(),
+                vec![("a.rs", "2", "needle"), ("b.rs", "4", "needle")],
+            ),
+            (
+                "git grep -n --heading --break -B 1 needle -- .env.example 2026-notes.txt",
+                b".env.example\n1-before\n2:needle1\n\n2026-notes.txt\n1-before\n2:needle2\n"
+                    .as_slice(),
+                vec![
+                    (".env.example", "2", "needle1"),
+                    ("2026-notes.txt", "2", "needle2"),
+                ],
+            ),
+            (
+                "rg --heading -n -o needle src/",
+                b"src/a.rs\n2:foo\n2:bar\n".as_slice(),
+                vec![("src/a.rs", "2", "foo"), ("src/a.rs", "2", "bar")],
+            ),
+            (
+                "git grep -n --heading -o needle",
+                b"src/a.rs\n2:foo\n2:bar\n".as_slice(),
+                vec![("src/a.rs", "2", "foo"), ("src/a.rs", "2", "bar")],
+            ),
+        ] {
+            let res = apply_builtin_lens(cmd, output, Some(0), &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected Native view for `{cmd}`"));
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`");
+            };
+            let actual: Vec<(&str, &str, &str)> = rows
+                .iter()
+                .map(|r| (r.cells[0].as_str(), r.cells[1].as_str(), r.cells[2].as_str()))
+                .collect();
+            assert_eq!(actual, expected_rows, "unexpected rows for `{cmd}`");
+        }
+        for (cmd, output) in [
+            (
+                "grep -Hn --after-context=0 needle a.txt",
+                b"a.txt-2-ctx\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn --after-context=0 --no-group-separator needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn -A1 --group-separator=summary:42:gap needle a.txt",
+                b"a.txt:1:needle\na.txt-2-ctx\nsummary:42:gap\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn -A1 --group-separator summary:42:gap needle a.txt",
+                b"a.txt:1:needle\na.txt-2-ctx\nsummary:42:gap\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn -A1 --no-group-separator --group-separator=foo needle a.txt",
+                b"a.txt:1:needle\na.txt-2-ctx\nfoo\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn --group-separator=foo needle a.txt",
+                b"a.txt:1:needle\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "grep -Hn --unknown-opt=123 needle a.txt",
+                b"a.txt:1:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --unknown-opt=123 needle",
+                b"a.rs:1:needle\n".as_slice(),
+            ),
+            (
+                "grep -rn --directories=skip needle < input.txt",
+                b"1:12:needle\n".as_slice(),
+            ),
+            (
+                "grep -rn -dskip needle < input.txt",
+                b"1:12:needle\n".as_slice(),
+            ),
+            (
+                "grep -rn -d read needle < input.txt",
+                b"1:12:needle\n".as_slice(),
+            ),
+            (
+                "grep -rn --directories=bogus needle src/",
+                b"src/a.rs:1:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\nb.rs\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\n9-notes.txt\n4:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\n--\nb.rs\n4:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle",
+                b"a.rs\n2:needle\nb.rs\nc.rs\n4:needle\n".as_slice(),
+            ),
+            (
+                "rg --heading -n needle",
+                b"a.rs\n2:needle\nb.rs\n4:needle\n".as_slice(),
+            ),
+            (
+                "rg --no-heading -H -n -A0 needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "rg --no-heading -H -n -A1 --no-context-separator needle a.txt",
+                b"a.txt:1:needle\n--\na.txt:5:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n -A0 needle",
+                b"a.rs:1:needle\n--\na.rs:5:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading -B 1 needle -- .env.example 2026-notes.txt",
+                b".env.example\n2:needle1\n--\n2026-notes.txt\n1-before\n2:needle2\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading -A 1 needle",
+                b"a.rs\n2:needle\n3-after\n--\nb.rs\n4:needle\n5-after\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading --break --no-break -B 1 needle",
+                b"a.rs\n1-before\n2:needle\n--\nb.rs\n3-before\n4:needle\n".as_slice(),
+            ),
+            (
+                "git grep -n --heading needle -- .env.example 10:foo.rs",
+                b".env.example\n2:needle1\n10:foo.rs\n1:needle3\n".as_slice(),
+            ),
+            (
+                "rg --heading -n -B 1 needle src/",
+                b"src/a.rs\n5-before\n2:needle\n".as_slice(),
+            ),
+        ] {
+            assert!(
+                apply_builtin_lens(cmd, output, Some(0), &[])
+                    .unwrap()
+                    .is_none(),
+                "expected None for `{cmd}`"
+            );
+        }
     }
 }
