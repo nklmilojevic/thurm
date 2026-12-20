@@ -1584,6 +1584,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     struct PendingRewindIdentity: Equatable {
+        let token: UInt64
         let agentKind: String
         let previousSessionId: String?
         var branchSessionId: String?
@@ -1591,24 +1592,41 @@ final class AgentStreamStore: ObservableObject {
     }
 
     private var pendingRewinds: [PaneKey: PendingRewindIdentity] = [:]
+    private var nextPendingRewindToken: UInt64 = 1
 
-    func beginPendingRewind(for pane: PaneKey) {
+    func hasPendingRewindInFlight(for pane: PaneKey) -> Bool {
+        guard let pending = pendingRewinds[pane] else { return false }
+        return pending.branchSessionId == nil
+    }
+
+    @discardableResult
+    func beginPendingRewind(for pane: PaneKey) -> UInt64? {
+        if hasPendingRewindInFlight(for: pane) {
+            return nil
+        }
         let entry = terminalDrafts[pane]
         let acp = acpStates[pane]
         let knownAgent = lastKnownPaneInfo[pane]?.agent
-        guard let kind = entry?.agentKind ?? acp?.agent ?? knownAgent?.kind else { return }
+        guard let kind = entry?.agentKind ?? acp?.agent ?? knownAgent?.kind else { return nil }
         let prevSession = entry?.sessionId
             ?? Self.normalizedSessionId(acp?.sessionId)
             ?? Self.normalizedSessionId(knownAgent?.sessionId)
+        let token = nextPendingRewindToken
+        nextPendingRewindToken &+= 1
+        if nextPendingRewindToken == 0 {
+            nextPendingRewindToken = 1
+        }
         pendingRewinds[pane] = PendingRewindIdentity(
+            token: token,
             agentKind: kind,
             previousSessionId: prevSession,
             branchSessionId: nil
         )
+        return token
     }
 
-    func finishPendingRewind(for pane: PaneKey, branchSessionId: String?, succeeded: Bool) {
-        guard let pending = pendingRewinds[pane] else { return }
+    func finishPendingRewind(for pane: PaneKey, token: UInt64, branchSessionId: String?, succeeded: Bool) {
+        guard let pending = pendingRewinds[pane], pending.token == token else { return }
         let branch = Self.normalizedSessionId(branchSessionId)
         if !succeeded {
             pendingRewinds.removeValue(forKey: pane)
@@ -1794,6 +1812,10 @@ final class AgentStreamStore: ObservableObject {
         fingerprint: String? = nil,
         completion: (@MainActor @Sendable (String?) -> Void)? = nil
     ) {
+        guard !hasPendingRewindInFlight(for: pane) else {
+            completion?("A rewind is already in progress for this pane.")
+            return
+        }
         var params: [String: Any] = [
             "pane": pane.number,
             "message_id": messageId,
@@ -1801,7 +1823,7 @@ final class AgentStreamStore: ObservableObject {
         if let fingerprint, !fingerprint.isEmpty {
             params["fingerprint"] = fingerprint
         }
-        beginPendingRewind(for: pane)
+        let rewindToken = beginPendingRewind(for: pane)
         sendAcpExtResult(
             pane: pane,
             method: "acp.rewind",
@@ -1809,11 +1831,14 @@ final class AgentStreamStore: ObservableObject {
             timeout: Self.acpSessionMutationTimeout
         ) { [weak self] payload, err in
             let branchSessionId = payload.flatMap { AcpSessionState(json: $0)?.sessionId }
-            self?.finishPendingRewind(
-                for: pane,
-                branchSessionId: branchSessionId,
-                succeeded: err == nil
-            )
+            if let rewindToken {
+                self?.finishPendingRewind(
+                    for: pane,
+                    token: rewindToken,
+                    branchSessionId: branchSessionId,
+                    succeeded: err == nil
+                )
+            }
             completion?(err)
         }
     }

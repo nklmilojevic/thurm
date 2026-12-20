@@ -1382,7 +1382,7 @@ impl AcpSession {
                 thinking_buf: String::new(),
                 staging_load_history: false,
                 staged_user_buf: String::new(),
-                staged_user_message_id: None,
+                staged_user_message_id: StagedUserMessageId::None,
                 staged_replay: VecDeque::new(),
                 staged_replay_bytes: 0,
                 staged_replay_truncated: false,
@@ -1439,6 +1439,29 @@ impl AcpSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagedUserMessageId {
+    None,
+    Valid(String),
+    Unusable,
+}
+
+impl StagedUserMessageId {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Valid(id) => Some(id.as_str()),
+            Self::None | Self::Unusable => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<String> {
+        match std::mem::replace(self, Self::None) {
+            Self::Valid(id) => Some(id),
+            Self::None | Self::Unusable => None,
+        }
+    }
+}
+
 struct AcpSessionState {
     agent_id: String,
     session_id: Option<String>,
@@ -1465,7 +1488,7 @@ struct AcpSessionState {
     thinking_buf: String,
     staging_load_history: bool,
     staged_user_buf: String,
-    staged_user_message_id: Option<String>,
+    staged_user_message_id: StagedUserMessageId,
     staged_replay: VecDeque<StagedReplayItem>,
     staged_replay_bytes: usize,
     staged_replay_truncated: bool,
@@ -1630,7 +1653,7 @@ fn run_session_loop(
                 st.staging_load_history = false;
                 replay = st.staged_replay.drain(..).collect();
                 st.staged_replay_bytes = 0;
-                st.staged_user_message_id = None;
+                st.staged_user_message_id = StagedUserMessageId::None;
                 truncated = std::mem::take(&mut st.staged_replay_truncated);
                 st.rewind_targets.clear();
                 st.rewindable_message_ids.clear();
@@ -2337,7 +2360,7 @@ fn flush_staged_user(st: &mut AcpSessionState) {
         let msg_id = st.staged_user_message_id.take();
         push_staged_item(st, AgentItemKind::User { text }, msg_id);
     } else {
-        st.staged_user_message_id = None;
+        st.staged_user_message_id = StagedUserMessageId::None;
     }
 }
 
@@ -2415,11 +2438,13 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
                     }
                     if raw_msg_id.is_some() && msg_id.is_none() {
                         flush_staged_user(&mut st);
+                        st.staged_user_message_id = StagedUserMessageId::Unusable;
                     } else if let Some(new_id) = msg_id
-                        && st
-                            .staged_user_message_id
-                            .as_deref()
-                            .is_some_and(|prev| prev != new_id)
+                        && match &st.staged_user_message_id {
+                            StagedUserMessageId::Unusable => true,
+                            StagedUserMessageId::Valid(prev) => prev != new_id,
+                            StagedUserMessageId::None => false,
+                        }
                     {
                         flush_staged_user(&mut st);
                     }
@@ -2440,8 +2465,9 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
                                 <= MAX_STAGED_REPLAY_BYTES;
                         }
                         if can_store {
-                            st.staged_user_message_id = Some(new_id.to_owned());
+                            st.staged_user_message_id = StagedUserMessageId::Valid(new_id.to_owned());
                         } else {
+                            st.staged_user_message_id = StagedUserMessageId::Unusable;
                             st.staged_replay_truncated = true;
                         }
                     }
@@ -2449,7 +2475,7 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
                     if let Some(text) = text {
                         append_staged_user_chunk(&mut st, text);
                         if st.staged_user_buf.is_empty() {
-                            st.staged_user_message_id = None;
+                            st.staged_user_message_id = StagedUserMessageId::None;
                         }
                     }
                 } else if let Some(msg_id) = msg_id {
@@ -2913,7 +2939,7 @@ fn apply_rewind_event(
         st.assistant_buf.clear();
         st.thinking_buf.clear();
         st.staged_user_buf.clear();
-        st.staged_user_message_id = None;
+        st.staged_user_message_id = StagedUserMessageId::None;
         st.staged_replay.clear();
         st.staged_replay_bytes = 0;
         st.staged_replay_truncated = false;
@@ -3122,7 +3148,7 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: false,
             staged_user_buf: String::new(),
-            staged_user_message_id: None,
+            staged_user_message_id: StagedUserMessageId::None,
             staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
@@ -3758,7 +3784,7 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: false,
             staged_user_buf: String::new(),
-            staged_user_message_id: None,
+            staged_user_message_id: StagedUserMessageId::None,
             staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
@@ -4829,7 +4855,7 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: true,
             staged_user_buf: String::new(),
-            staged_user_message_id: None,
+            staged_user_message_id: StagedUserMessageId::None,
             staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
@@ -4930,7 +4956,7 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: true,
             staged_user_buf: String::new(),
-            staged_user_message_id: None,
+            staged_user_message_id: StagedUserMessageId::None,
             staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
@@ -5162,7 +5188,7 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: true,
             staged_user_buf: String::new(),
-            staged_user_message_id: None,
+            staged_user_message_id: StagedUserMessageId::None,
             staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
@@ -5432,7 +5458,7 @@ for line in sys.stdin:
         ));
 
         // 2. Pending staged_user_message_id bytes are reserved during append_staged_user_chunk_with_limit.
-        st.staged_user_message_id = Some("x".repeat(40));
+        st.staged_user_message_id = StagedUserMessageId::Valid("x".repeat(40));
         append_staged_user_chunk_with_limit(&mut st, "hello-world", 250);
         // 204 (existing) + 40 (pending id) + 11 ("hello-world") = 255 > 250 => evicts oldest item!
         assert_eq!(st.staged_replay.len(), 1);
@@ -5514,6 +5540,97 @@ for line in sys.stdin:
             assert_eq!(st.staged_replay[0].rewind_message_id.as_deref(), Some(valid_id));
             assert_eq!(st.staged_replay[1].rewind_message_id, None);
             assert_eq!(st.staged_replay[2].rewind_message_id, None);
+        }
+
+        sess.stop();
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_replay_separates_adjacent_oversized_and_valid_user_turns() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-id-sep-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let sess = Arc::new(AcpSession::new(
+            pane_id,
+            Arc::downgrade(&pane),
+            1,
+            "claude".into(),
+            "Claude".into(),
+            base.clone(),
+            true,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        sess.state.lock().staging_load_history = true;
+
+        let too_long = "z".repeat(MAX_REWIND_MESSAGE_ID_BYTES + 1);
+        let valid_id = "valid-after";
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": too_long,
+                "content": { "text": "oversized " }
+            }),
+        );
+        // Continuation chunk with no messageId stays attached to the unusable-ID turn.
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "text": "turn" }
+            }),
+        );
+        // Immediately following valid-ID turn with no assistant/tool separator must not merge.
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": valid_id,
+                "content": { "text": "second turn" }
+            }),
+        );
+        {
+            let mut st = sess.state.lock();
+            flush_staged_buffers(&mut st);
+            assert_eq!(st.staged_replay.len(), 2);
+            assert!(matches!(
+                &st.staged_replay[0].kind,
+                AgentItemKind::User { text } if text == "oversized turn"
+            ));
+            assert_eq!(st.staged_replay[0].rewind_message_id, None);
+            assert!(matches!(
+                &st.staged_replay[1].kind,
+                AgentItemKind::User { text } if text == "second turn"
+            ));
+            assert_eq!(st.staged_replay[1].rewind_message_id.as_deref(), Some(valid_id));
         }
 
         sess.stop();

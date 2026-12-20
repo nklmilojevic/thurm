@@ -528,7 +528,7 @@ final class AcpChatModelsTests: XCTestCase {
     }
 
     @MainActor
-    func testRewindRecoverySurvivesBranchIdentityUpdateAndClearsOnReplacement() {
+    func testRewindRecoverySurvivesBranchIdentityUpdateAndClearsOnReplacement() throws {
         let store = AgentStreamStore.shared
         let host = "acp-rewind-identity-\(UUID().uuidString)"
         let pane = PaneKey(host, 201)
@@ -564,8 +564,8 @@ final class AcpChatModelsTests: XCTestCase {
         draft.draftText = "edited draft"
 
         // Case 1: Rewind RPC finishes before the forked branch PaneInfo arrives.
-        store.beginPendingRewind(for: pane)
-        store.finishPendingRewind(for: pane, branchSessionId: "s-1-forked", succeeded: true)
+        let token1 = try XCTUnwrap(store.beginPendingRewind(for: pane))
+        store.finishPendingRewind(for: pane, token: token1, branchSessionId: "s-1-forked", succeeded: true)
         draft.appendUnconfirmedPromptRecovery(
             prompt: "previous prompt",
             reason: "Rewound session while your draft changed.",
@@ -577,9 +577,9 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertEqual(draft.unconfirmedPromptRecoveries[0].prompt, "previous prompt")
 
         // Case 2: Forked branch PaneInfo arrives while rewind RPC is still in flight.
-        store.beginPendingRewind(for: pane)
+        let token2 = try XCTUnwrap(store.beginPendingRewind(for: pane))
         store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1-forked-2"))
-        store.finishPendingRewind(for: pane, branchSessionId: "s-1-forked-2", succeeded: true)
+        store.finishPendingRewind(for: pane, token: token2, branchSessionId: "s-1-forked-2", succeeded: true)
         XCTAssertEqual(draft.draftText, "edited draft")
         XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
 
@@ -600,10 +600,87 @@ final class AcpChatModelsTests: XCTestCase {
             reason: "test",
             allowLoadIntoDraft: true
         )
-        store.beginPendingRewind(for: pane)
+        let token4 = try XCTUnwrap(store.beginPendingRewind(for: pane))
         store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-unexpected"))
-        store.finishPendingRewind(for: pane, branchSessionId: nil, succeeded: false)
+        store.finishPendingRewind(for: pane, token: token4, branchSessionId: nil, succeeded: false)
         XCTAssertEqual(draft.draftText, "")
         XCTAssertTrue(draft.unconfirmedPromptRecoveries.isEmpty)
+    }
+
+    @MainActor
+    func testSecondConcurrentRewindRejectedWithoutClearingFirstPendingRecord() throws {
+        let store = AgentStreamStore.shared
+        let host = "acp-rewind-concurrent-\(UUID().uuidString)"
+        let pane = PaneKey(host, 202)
+        defer { store.clearPane(pane) }
+
+        func makeInfo(kind: String, sessionId: String) -> PaneInfo {
+            PaneInfo(
+                json: [
+                    "id": 202,
+                    "title": "Claude",
+                    "alive": true,
+                    "agent": [
+                        "name": "Claude",
+                        "kind": kind,
+                        "status": "Idle",
+                        "session_id": sessionId,
+                    ],
+                ],
+                host: host
+            )!
+        }
+
+        store.recordAcpState(host: host, payload: [
+            "pane": 202,
+            "agent": "claude",
+            "session_id": "s-1",
+            "supports_fork": true,
+            "supports_message_cut": true,
+        ])
+        let draft = store.terminalComposerDraft(for: pane)
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1"))
+        draft.draftText = "edited draft"
+        draft.appendUnconfirmedPromptRecovery(
+            prompt: "previous prompt",
+            reason: "Rewound session while your draft changed.",
+            allowLoadIntoDraft: true
+        )
+
+        let firstToken = try XCTUnwrap(store.beginPendingRewind(for: pane))
+        XCTAssertTrue(store.hasPendingRewindInFlight(for: pane))
+        XCTAssertNil(store.beginPendingRewind(for: pane))
+
+        var secondError: String?
+        store.rewindAcpSession(pane: pane, messageId: "m-2") { err in
+            secondError = err
+        }
+        XCTAssertNotNil(secondError)
+        XCTAssertTrue(store.hasPendingRewindInFlight(for: pane))
+
+        // A mismatched token cannot modify or clear the first rewind's pending record.
+        store.finishPendingRewind(
+            for: pane,
+            token: firstToken &+ 1,
+            branchSessionId: nil,
+            succeeded: false
+        )
+        XCTAssertTrue(store.hasPendingRewindInFlight(for: pane))
+
+        // First rewind's branch PaneInfo preserves both the edited draft and rewind recovery.
+        store.notePaneInfoUpdated(makeInfo(kind: "claude", sessionId: "s-1-forked"))
+        XCTAssertEqual(draft.draftText, "edited draft")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries[0].prompt, "previous prompt")
+
+        store.finishPendingRewind(
+            for: pane,
+            token: firstToken,
+            branchSessionId: "s-1-forked",
+            succeeded: true
+        )
+        XCTAssertFalse(store.hasPendingRewindInFlight(for: pane))
+        XCTAssertEqual(draft.draftText, "edited draft")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
     }
 }
