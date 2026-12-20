@@ -16,11 +16,13 @@ use crate::{
 
 /// What the app says in `Hello` besides the build's capabilities: a phone that pages between
 /// panes (the iPad too, holding the panes it shows), and takes the time of each agent's last
-/// report (`PaneActivity`; a daemon without it sends `PaneInfo`).
+/// report (`PaneActivity`; a daemon without it sends `PaneInfo`) and status transition
+/// (`PanesWithStatus` / `PaneStatus` with `status_since_ms`).
 const APP_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_AGENT_STATUS_SINCE,
     thurm_proto::CAP_PANE_TITLES,
     thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
@@ -34,6 +36,7 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_AGENT_STATUS_SINCE,
     thurm_proto::CAP_PANE_TITLES,
     thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
@@ -53,6 +56,7 @@ const REMOTE_CAPABILITIES_NO_PORTS: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_AGENT_STATUS_SINCE,
     thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -2679,6 +2683,7 @@ mod tests {
         ] {
             assert!(caps.contains(&thurm_proto::CAP_MOBILE));
             assert!(caps.contains(&thurm_proto::CAP_MOBILE_CLIPBOARD));
+            assert!(caps.contains(&thurm_proto::CAP_AGENT_STATUS_SINCE));
         }
         assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_PORT_EVENTS));

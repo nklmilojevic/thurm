@@ -158,20 +158,27 @@ fn remote_payload(host: &str, pane: u64, list: &RemoteList, initial: bool) -> Va
 pub use thurm_proto::ext::method_blocks as blocks;
 
 /// What a tailnet caller may ask of the extension API: reading action/plugin lists, plus
-/// `actions.run` and `ui.reply` when opted into [`thurm_proto::CAP_REMOTE_EXT_UI`] or
-/// [`thurm_proto::CAP_MOBILE_EXT_UI`], and `forwards.report` / `ports.report` when opted into
-/// [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running arbitrary programs (`exec`, `script.run`),
-/// registering actions/keys, hearing events and managing plugins remain for this machine's own
-/// clients and its plugins.
+/// `actions.run`, `ui.reply`, interactive block methods (`blocks.open`, `blocks.close`,
+/// `blocks.event`, `blocks.key`), and ACP controls when opted into
+/// [`thurm_proto::CAP_REMOTE_EXT_UI`] or [`thurm_proto::CAP_MOBILE_EXT_UI`], and
+/// `forwards.report` / `ports.report` when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`].
+/// Running arbitrary programs (`exec`, `script.run`), registering actions/keys, defining/rendering
+/// blocks, hearing events and managing plugins remain for this machine's own clients and its
+/// plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
         method::ACTIONS_LIST
         | method::PLUGINS_LIST
         | method::UI_WIDGETS_LIST
-        | method::BLOCKS_TYPES
-        | method::BLOCKS_LIST
         | method::ACP_AGENTS => true,
-        method::LENSES_LIST | method::LENSES_GET => !client.is_share_or_pending(),
+        method::BLOCKS_TYPES | method::BLOCKS_LIST | method::LENSES_LIST | method::LENSES_GET => {
+            !client.is_share_or_pending()
+        }
+        method::BLOCKS_OPEN | method::BLOCKS_CLOSE | method::BLOCKS_EVENT | method::BLOCKS_KEY => {
+            !client.is_share_or_pending()
+                && (client.remote_ext_ui.load(Ordering::Relaxed)
+                    || client.mobile_ext_ui.load(Ordering::Relaxed))
+        }
         method::ACTIONS_RUN
         | method::UI_REPLY
         | method::ACP_STEER
@@ -242,6 +249,25 @@ fn client_can_control_acp(client: &Client) -> bool {
     client.is_verified_local_peer()
         && !client.passive_ui.load(Ordering::Relaxed)
         && !is_non_promptable_web_or_mobile(client)
+}
+
+fn client_can_interact_with_blocks(client: &Client) -> bool {
+    if client.is_share_or_pending() {
+        return false;
+    }
+    if client_is_remote(client) {
+        return client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed);
+    }
+    // In-process Lua plugins run with `client.plugin = Some(_)` and no socket principal.
+    if client.plugin.lock().is_some() {
+        return true;
+    }
+    client.is_verified_local_peer()
+        && (client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed)
+            || (!client.passive_ui.load(Ordering::Relaxed)
+                && !is_non_promptable_web_or_mobile(client)))
 }
 
 fn is_non_promptable_web_or_mobile(c: &Client) -> bool {
@@ -1242,10 +1268,16 @@ impl Daemon {
                 }
             }
             method::BLOCKS_TYPES => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
                 let types = self.ext.blocks.lock().list_types();
                 serde_json::to_value(types).map_err(|e| e.to_string())
             }
             method::BLOCKS_OPEN => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
                 let open: ext::BlockOpenParams = params(p)?;
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let opened = {
@@ -1274,6 +1306,9 @@ impl Daemon {
                 serde_json::to_value(opened.info).map_err(|e| e.to_string())
             }
             method::BLOCKS_CLOSE => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
                 let close: ext::BlockCloseParams = params(p)?;
                 let caller_plugin = self.block_close_caller_plugin(client);
                 let (closed, persist_needed) = {
@@ -1362,6 +1397,9 @@ impl Daemon {
                 Ok(json!({ "ok": true }))
             }
             method::BLOCKS_LIST => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
                 let list = self.ext.blocks.lock().list_blocks();
                 serde_json::to_value(list).map_err(|e| e.to_string())
             }
@@ -1385,6 +1423,9 @@ impl Daemon {
                 Ok(json!({ "seq": info.updated_seq }))
             }
             method::BLOCKS_EVENT => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
                 let ev: ext::BlockEventParams = params(p)?;
                 let source = self.ext_source(client);
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
@@ -1406,6 +1447,9 @@ impl Daemon {
                 }
             }
             method::BLOCKS_KEY => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
                 let key: ext::BlockKeyParams = params(p)?;
                 let source = self.ext_source(client);
                 let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
@@ -2455,6 +2499,7 @@ impl Daemon {
                 .values()
                 .filter(|c| {
                     !c.gone.load(Ordering::Relaxed)
+                        && !c.is_share_or_pending()
                         && (c.ext.load(Ordering::Relaxed)
                             || c.ext_ui.load(Ordering::Relaxed)
                             || c.remote_ext_ui.load(Ordering::Relaxed)
@@ -4096,6 +4141,324 @@ mod tests {
         assert!(
             plain_client.queue.close().is_empty(),
             "Plain non-ext client must not receive acp.state_changed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn over_tailnet_and_ext_call_enforce_blocks_authorization_boundary() {
+        let base =
+            std::env::temp_dir().join(format!("thurm-blocks-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("daemon.sock");
+        let daemon = crate::daemon::Daemon::new(
+            thurm_config::Config::default(),
+            sock,
+            base.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let uid = unsafe { libc::getuid() };
+
+        let make_tailnet = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(
+                id,
+                crate::daemon::ClientSendQueue::new(),
+            ));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Tailscale,
+                display: "alice@example.com".into(),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        let plain_tailnet = make_tailnet(1);
+        assert!(over_tailnet(&plain_tailnet, method::BLOCKS_TYPES));
+        assert!(over_tailnet(&plain_tailnet, method::BLOCKS_LIST));
+        for m in [
+            method::BLOCKS_OPEN,
+            method::BLOCKS_CLOSE,
+            method::BLOCKS_EVENT,
+            method::BLOCKS_KEY,
+            method::BLOCKS_DEFINE,
+            method::BLOCKS_UNDEFINE,
+            method::BLOCKS_RENDER,
+            method::BLOCKS_STATE_SAVE,
+            method::BLOCKS_READY,
+            method::BLOCKS_INIT_FAILED,
+            method::BLOCKS_INPUT_ACK,
+        ] {
+            assert!(
+                !over_tailnet(&plain_tailnet, m),
+                "plain tailnet client must not call {m}"
+            );
+        }
+
+        let mobile_tailnet = make_tailnet(2);
+        mobile_tailnet.mobile_ext_ui.store(true, Ordering::Relaxed);
+        let remote_tailnet = make_tailnet(3);
+        remote_tailnet.remote_ext_ui.store(true, Ordering::Relaxed);
+        for authorized in [&mobile_tailnet, &remote_tailnet] {
+            for m in [
+                method::BLOCKS_TYPES,
+                method::BLOCKS_LIST,
+                method::BLOCKS_OPEN,
+                method::BLOCKS_CLOSE,
+                method::BLOCKS_EVENT,
+                method::BLOCKS_KEY,
+            ] {
+                assert!(
+                    over_tailnet(authorized, m),
+                    "authorized tailnet client must be allowed to call {m}"
+                );
+            }
+            for m in [
+                method::BLOCKS_DEFINE,
+                method::BLOCKS_UNDEFINE,
+                method::BLOCKS_RENDER,
+                method::BLOCKS_STATE_SAVE,
+                method::BLOCKS_READY,
+                method::BLOCKS_INIT_FAILED,
+                method::BLOCKS_INPUT_ACK,
+            ] {
+                assert!(
+                    !over_tailnet(authorized, m),
+                    "local/plugin-only {m} must never be allowed over tailnet"
+                );
+            }
+        }
+
+        // Spoofed/misconfigured remote client with ext_ui=true but without remote_ext_ui/mobile_ext_ui
+        // must fail closed on interactive block methods.
+        let remote_ext_ui_only = make_tailnet(4);
+        remote_ext_ui_only.ext_ui.store(true, Ordering::Relaxed);
+        for m in [
+            method::BLOCKS_OPEN,
+            method::BLOCKS_CLOSE,
+            method::BLOCKS_EVENT,
+            method::BLOCKS_KEY,
+        ] {
+            assert!(
+                !over_tailnet(&remote_ext_ui_only, m),
+                "remote client with only ext_ui must not call {m}"
+            );
+            assert!(!client_can_interact_with_blocks(&remote_ext_ui_only));
+        }
+
+        // Share clients (both pending and authenticated) are strictly rejected from all block
+        // read and interactive methods even when carrying mobile_ext_ui / ext_ui / local principal.
+        let share_remote = make_tailnet(5);
+        share_remote.mobile_ext_ui.store(true, Ordering::Relaxed);
+        share_remote.ext_ui.store(true, Ordering::Relaxed);
+        share_remote.share_authenticated.store(true, Ordering::Release);
+        let share_pending = make_tailnet(6);
+        share_pending.remote_ext_ui.store(true, Ordering::Relaxed);
+        share_pending.share_pending.store(true, Ordering::Release);
+        let share_local = Arc::new(Client::new_with_queue(
+            7,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *share_local.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Peer,
+            uid: Some(uid),
+            ..thurm_proto::Principal::default()
+        });
+        share_local.ext_ui.store(true, Ordering::Relaxed);
+        share_local.share_authenticated.store(true, Ordering::Release);
+
+        for share in [&share_remote, &share_pending] {
+            for m in [
+                method::BLOCKS_TYPES,
+                method::BLOCKS_LIST,
+                method::BLOCKS_OPEN,
+                method::BLOCKS_CLOSE,
+                method::BLOCKS_EVENT,
+                method::BLOCKS_KEY,
+            ] {
+                assert!(
+                    !over_tailnet(share, m),
+                    "share client must not pass over_tailnet for {m}"
+                );
+            }
+        }
+
+        let interactive_cases = [
+            (method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })),
+            (
+                method::BLOCKS_EVENT,
+                json!({ "id": "blk-1", "kind": "button", "control_id": "go" }),
+            ),
+            (method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "j" })),
+            (method::BLOCKS_CLOSE, json!({ "id": "blk-1" })),
+        ];
+
+        for share in [&share_remote, &share_pending, &share_local] {
+            for m in [method::BLOCKS_TYPES, method::BLOCKS_LIST] {
+                assert!(
+                    daemon.ext_call(share, m, json!({})).is_err(),
+                    "share client must be rejected on {m}"
+                );
+            }
+            for (m, payload) in &interactive_cases {
+                assert!(
+                    daemon.ext_call(share, m, payload.clone()).is_err(),
+                    "share client must be rejected on {m}"
+                );
+            }
+        }
+
+        // Plain tailnet client without mobile_ext_ui/remote_ext_ui is rejected on interactive calls.
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&plain_tailnet, m, payload.clone())
+                .expect_err(&format!("plain tailnet must be rejected on {m}"));
+            assert!(
+                err.contains("tailnet") || err.contains("machine"),
+                "unexpected error on {m}: {err}"
+            );
+        }
+
+        // Unverified local non-plugin client (principal = None) fails closed.
+        let none_principal = Arc::new(Client::new_with_queue(
+            8,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        none_principal.ext_ui.store(true, Ordering::Relaxed);
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&none_principal, m, payload.clone())
+                .expect_err(&format!("None principal must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        let make_local = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(
+                id,
+                crate::daemon::ClientSendQueue::new(),
+            ));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                uid: Some(uid),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        // Local plain passive_ui (without remote_ext_ui/mobile_ext_ui) fails closed.
+        let local_passive = make_local(9);
+        local_passive.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_interact_with_blocks(&local_passive));
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&local_passive, m, payload.clone())
+                .expect_err(&format!("local passive_ui must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Local non-promptable mobile/web client (without mobile_ext_ui/remote_ext_ui) fails closed.
+        let local_mobile_plain = make_local(10);
+        local_mobile_plain.mobile.store(true, Ordering::Relaxed);
+        assert!(!client_can_interact_with_blocks(&local_mobile_plain));
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&local_mobile_plain, m, payload.clone())
+                .expect_err(&format!("plain local mobile must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Verified local peer (regular Mac/CLI) is allowed.
+        let local_regular = make_local(11);
+        assert!(client_can_interact_with_blocks(&local_regular));
+
+        // SSH-tunneled remote desktop Mac (Peer + passive_ui + remote_ext_ui) is allowed.
+        let ssh_remote_mac = make_local(12);
+        ssh_remote_mac.passive_ui.store(true, Ordering::Relaxed);
+        ssh_remote_mac.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(client_can_interact_with_blocks(&ssh_remote_mac));
+
+        // SSH-paired iOS (Peer + mobile + mobile_ext_ui) is allowed.
+        let ssh_ios = make_local(13);
+        ssh_ios.mobile.store(true, Ordering::Relaxed);
+        ssh_ios.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(client_can_interact_with_blocks(&ssh_ios));
+
+        // Full end-to-end interactive flow: in-process plugin defines a block type; authorized
+        // tailnet mobile_ext_ui client opens, sends event, sends key, and closes it; share client
+        // does not receive broadcast block notices.
+        let plugin = Arc::new(Client::new_with_queue(
+            20,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin.plugin.lock() = Some("demo".into());
+        plugin.ext.store(true, Ordering::Relaxed);
+        {
+            let mut clients = daemon.clients.lock();
+            clients.insert(plugin.id, Arc::clone(&plugin));
+            clients.insert(mobile_tailnet.id, Arc::clone(&mobile_tailnet));
+            clients.insert(share_remote.id, Arc::clone(&share_remote));
+        }
+
+        daemon
+            .ext_call(
+                &plugin,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "overview", "title": "Overview" }),
+            )
+            .unwrap();
+
+        let opened = daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_OPEN,
+                json!({ "kind": "overview", "id": "blk-1" }),
+            )
+            .unwrap();
+        assert_eq!(opened["id"], "blk-1");
+
+        daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_EVENT,
+                json!({ "id": "blk-1", "kind": "button", "control_id": "go" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_KEY,
+                json!({ "id": "blk-1", "key": "j" }),
+            )
+            .unwrap();
+        let closed = daemon
+            .ext_call(&mobile_tailnet, method::BLOCKS_CLOSE, json!({ "id": "blk-1" }))
+            .unwrap();
+        assert_eq!(closed["closed"], true);
+
+        let plugin_msgs = plugin.queue.close();
+        for expected in [
+            notice::BLOCK_INVOKE_INIT,
+            notice::BLOCK_INVOKE_EVENT,
+            notice::BLOCK_INVOKE_KEY,
+            notice::BLOCK_INVOKE_CLOSE,
+        ] {
+            assert!(
+                plugin_msgs.iter().any(|m| matches!(
+                    m.msg,
+                    crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
+                        if name == expected
+                )),
+                "plugin did not receive {expected}"
+            );
+        }
+        assert!(
+            !mobile_tailnet.queue.close().is_empty(),
+            "authorized mobile tailnet client should receive block notices"
+        );
+        assert!(
+            share_remote.queue.close().is_empty(),
+            "share client must never receive block notices"
         );
 
         let _ = std::fs::remove_dir_all(&base);
