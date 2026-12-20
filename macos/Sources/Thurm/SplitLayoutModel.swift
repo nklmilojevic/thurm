@@ -72,7 +72,7 @@ indirect enum SplitNode {
         case .browser(let spec):
             return [.browser(spec.id)]
         case .pluginBlock(let spec):
-            return [.pluginBlock(spec.id)]
+            return [.pluginBlock(spec.key)]
         case .split(_, _, let first, let second):
             return first.surfaces + second.surfaces
         }
@@ -86,8 +86,15 @@ indirect enum SplitNode {
         containsSurface(.browser(id))
     }
 
-    func containsPluginBlock(_ id: String) -> Bool {
-        containsSurface(.pluginBlock(id))
+    func containsPluginBlock(_ key: PluginBlockKey) -> Bool {
+        containsSurface(.pluginBlock(key))
+    }
+
+    func containsPluginBlock(_ id: String, host: HostId? = nil) -> Bool {
+        if let host {
+            return containsSurface(.pluginBlock(PluginBlockKey(host: host, id: id)))
+        }
+        return pluginBlocks.contains { $0.id == id }
     }
 
     func containsSurface(_ target: SurfaceKey) -> Bool {
@@ -97,7 +104,7 @@ indirect enum SplitNode {
         case .browser(let spec):
             return .browser(spec.id) == target
         case .pluginBlock(let spec):
-            return .pluginBlock(spec.id) == target
+            return .pluginBlock(spec.key) == target
         case .split(_, _, let first, let second):
             return first.containsSurface(target) || second.containsSurface(target)
         }
@@ -116,19 +123,6 @@ indirect enum SplitNode {
         }
     }
 
-    func updatingPluginBlock(_ spec: PluginBlockSpec) -> SplitNode {
-        switch self {
-        case .leaf, .browser:
-            return self
-        case .pluginBlock(let existing):
-            return existing.id == spec.id ? .pluginBlock(spec) : self
-        case .split(let axis, let ratio, let first, let second):
-            return .split(axis: axis, ratio: ratio,
-                          first: first.updatingPluginBlock(spec),
-                          second: second.updatingPluginBlock(spec))
-        }
-    }
-
     /// Splits `target`, putting `newNode` on the given side with `share` of the space.
     func insertingSurface(_ newNode: SplitNode, at target: SurfaceKey, direction: SplitDirName,
                           share: CGFloat = 0.5) -> SplitNode {
@@ -137,7 +131,7 @@ indirect enum SplitNode {
             return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
         case .browser(let spec) where .browser(spec.id) == target:
             return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
-        case .pluginBlock(let spec) where .pluginBlock(spec.id) == target:
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
             return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
         case .leaf, .browser, .pluginBlock:
             return self
@@ -180,7 +174,7 @@ indirect enum SplitNode {
             return self
         case .browser(let spec) where .browser(spec.id) == target:
             return self
-        case .pluginBlock(let spec) where .pluginBlock(spec.id) == target:
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
             return self
         case .leaf, .browser, .pluginBlock:
             return nil
@@ -221,8 +215,8 @@ indirect enum SplitNode {
             if .browser(spec.id) == b { return nodeA }
             return self
         case .pluginBlock(let spec):
-            if .pluginBlock(spec.id) == a { return nodeB }
-            if .pluginBlock(spec.id) == b { return nodeA }
+            if .pluginBlock(spec.key) == a { return nodeB }
+            if .pluginBlock(spec.key) == b { return nodeA }
             return self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio,
@@ -253,7 +247,7 @@ indirect enum SplitNode {
         case .browser(let spec):
             return .browser(spec.id) == target ? nil : self
         case .pluginBlock(let spec):
-            return .pluginBlock(spec.id) == target ? nil : self
+            return .pluginBlock(spec.key) == target ? nil : self
         case .split(let axis, let ratio, let first, let second):
             let a = first.removingSurface(target)
             let b = second.removingSurface(target)
@@ -271,7 +265,7 @@ indirect enum SplitNode {
         switch self {
         case .leaf(let id): return .pane(id)
         case .browser(let spec): return .browser(spec.id)
-        case .pluginBlock(let spec): return .pluginBlock(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
         case .split: return nil
         }
     }
@@ -310,7 +304,7 @@ indirect enum SplitNode {
         case .browser(let spec):
             return [(.browser(spec.id), rect)]
         case .pluginBlock(let spec):
-            return [(.pluginBlock(spec.id), rect)]
+            return [(.pluginBlock(spec.key), rect)]
         case .split(let axis, let ratio, let first, let second):
             let (a, b, _) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
             return first.surfaceFrames(in: a, gap: gap) + second.surfaceFrames(in: b, gap: gap)

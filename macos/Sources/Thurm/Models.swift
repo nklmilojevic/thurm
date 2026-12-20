@@ -668,10 +668,29 @@ struct PaneInfo: Sendable {
 
 // MARK: - Layout (mirrors crates/thurm-proto/src/layout.rs)
 
+struct PluginBlockKey: Hashable, Equatable, Codable, Sendable {
+    var host: HostId?
+    var id: String
+
+    init(host: HostId? = nil, id: String) {
+        self.host = (host == localHost) ? nil : host
+        self.id = id
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHost = try c.decodeIfPresent(HostId.self, forKey: .host)
+        self.host = (rawHost == localHost) ? nil : rawHost
+        self.id = try c.decode(String.self, forKey: .id)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+}
+
 enum SurfaceKey: Hashable, Equatable, Sendable {
     case pane(PaneKey)
     case browser(String)
-    case pluginBlock(String)
+    case pluginBlock(PluginBlockKey)
 
     var paneKey: PaneKey? {
         if case .pane(let key) = self { return key }
@@ -683,13 +702,15 @@ enum SurfaceKey: Hashable, Equatable, Sendable {
         return nil
     }
 
-    var pluginBlockID: String? {
-        if case .pluginBlock(let id) = self { return id }
+    var pluginBlockKey: PluginBlockKey? {
+        if case .pluginBlock(let key) = self { return key }
         return nil
     }
 
+    var pluginBlockID: String? { pluginBlockKey?.id }
+
     var isBrowser: Bool { browserID != nil }
-    var isPluginBlock: Bool { pluginBlockID != nil }
+    var isPluginBlock: Bool { pluginBlockKey != nil }
     var isPane: Bool { paneKey != nil }
 }
 
@@ -714,6 +735,7 @@ struct PluginBlockSpec: Codable, Equatable, Hashable, Sendable {
     }
 
     var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
 }
 
 /// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
@@ -1091,7 +1113,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         case .browser(let spec):
             return [.browser(spec.id)]
         case .pluginBlock(let spec):
-            return [.pluginBlock(spec.id)]
+            return [.pluginBlock(spec.key)]
         case .split(_, _, let first, let second):
             return first.surfaces + second.surfaces
         }
@@ -1290,6 +1312,7 @@ struct FloatingPluginBlock: Codable, Equatable, Sendable {
     }
 
     var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
 }
 
 struct TabLayout: Codable, Equatable, Sendable {
@@ -1365,7 +1388,7 @@ struct TabLayout: Codable, Equatable, Sendable {
         root.surfaces
             + (floating ?? []).map { .pane($0.pane) }
             + (floatingBrowsers ?? []).map { .browser($0.id) }
-            + (floatingPluginBlocks ?? []).map { .pluginBlock($0.id) }
+            + (floatingPluginBlocks ?? []).map { .pluginBlock($0.key) }
     }
 
     /// The panes that `focused` and `zoomed` name.
@@ -1379,8 +1402,8 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var focusedSurface: SurfaceKey {
-        if let fpb = focusedPluginBlock, pluginBlockIDs.contains(fpb) {
-            return .pluginBlock(fpb)
+        if let fpb = focusedPluginBlock, let spec = allPluginBlocks.first(where: { $0.id == fpb }) {
+            return .pluginBlock(spec.key)
         }
         if let fb = focusedBrowser, browserIDs.contains(fb) {
             return .browser(fb)
@@ -1389,8 +1412,8 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var zoomedSurface: SurfaceKey? {
-        if let zpb = zoomedPluginBlock, root.pluginBlockIDs.contains(zpb) {
-            return .pluginBlock(zpb)
+        if let zpb = zoomedPluginBlock, let spec = root.pluginBlocks.first(where: { $0.id == zpb }) {
+            return .pluginBlock(spec.key)
         }
         if let zb = zoomedBrowser, root.browserIDs.contains(zb) {
             return .browser(zb)
@@ -1417,6 +1440,7 @@ struct TabLayout: Codable, Equatable, Sendable {
                 && fp.frame.count == 4
                 && fp.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) })
                 && fp.frame[2] > 0 && fp.frame[3] > 0
+                && (fp.chip.map { $0.count == 2 && $0.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }) } ?? true)
         }
         var floatingPanes = tab.floating ?? []
         let sanitizedRoot = tab.root.sanitizingBrowsers()

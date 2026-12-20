@@ -227,8 +227,34 @@
 ---@field pane integer?
 ---@field source string
 
+---@alias thurm.TableAlign "left"|"center"|"right"
+
+---@class thurm.WidgetTableColumn
+---@field id string
+---@field label string
+---@field align thurm.TableAlign?
+---@field width_weight number?
+
+---@class thurm.WidgetTableRow
+---@field id string?
+---@field cells string[]
+---@field tone thurm.BadgeTone?
+
+---@class thurm.WidgetTabItem
+---@field id string
+---@field label string
+---@field icon string?
+---@field badge string?
+
+---@class thurm.WidgetStatItem
+---@field label string
+---@field value string
+---@field delta string?
+---@field tone thurm.BadgeTone?
+---@field icon string?
+
 ---@class thurm.WidgetNode
----@field kind "section"|"row"|"text"|"markdown"|"key_value"|"progress"|"list"|"button"
+---@field kind "section"|"row"|"text"|"markdown"|"key_value"|"progress"|"list"|"button"|"table"|"tabs"|"code"|"diff"|"stats"|"badge"|"input"
 ---@field title string?
 ---@field children thurm.WidgetNode[]?
 ---@field text string?
@@ -241,14 +267,25 @@
 ---@field max number?
 ---@field label string?
 ---@field sublabel string?
----@field items thurm.WidgetListItem[]?
+---@field items (thurm.WidgetListItem|thurm.WidgetStatItem)[]?
 ---@field empty_text string?
----@field id string?
+---@field id string? Identifier (required for `button`, `tabs`, `input`, and `table` when `selectable = true`).
 ---@field icon string?
 ---@field disabled boolean?
 ---@field action string?
 ---@field args any?
----@field on_click fun(ev: thurm.PanelActionEvent)?
+---@field on_click fun(ev: thurm.PanelActionEvent)? Inspector panels only (blocks handle clicks via `def.event`).
+---@field columns thurm.WidgetTableColumn[]?
+---@field rows thurm.WidgetTableRow[]?
+---@field selectable boolean?
+---@field selected_row string?
+---@field tabs thurm.WidgetTabItem[]?
+---@field active string?
+---@field lang string?
+---@field start_line integer?
+---@field path string?
+---@field placeholder string?
+---@field submit_label string?
 
 ---@class thurm.PanelSpec
 ---@field id string ASCII `[a-zA-Z0-9._-]`, 1..=64 bytes.
@@ -838,12 +875,18 @@ thurm.block = {}
 ---@field render fun(self: thurm.BlockContext)
 ---@field save fun(self: thurm.BlockContext)
 
+---@class thurm.BlockViewResult
+---@field title string?
+---@field icon string?
+---@field nodes thurm.WidgetNode[]?
+---@field dock thurm.WidgetNode[]?
+
 ---@class thurm.BlockDef
 ---@field title string
 ---@field icon? string
 ---@field description? string
 ---@field init? fun(cx: thurm.BlockContext, args: any, saved: any): any
----@field view fun(state: any, cx: thurm.BlockContext): table
+---@field view fun(state: any, cx: thurm.BlockContext): thurm.BlockViewResult|thurm.WidgetNode[]
 ---@field event? fun(state: any, ev: table, cx: thurm.BlockContext)
 ---@field key? fun(state: any, key: string, cx: thurm.BlockContext, modifiers?: string[])
 ---@field save? fun(state: any): any

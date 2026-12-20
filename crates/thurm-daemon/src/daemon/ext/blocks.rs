@@ -6,7 +6,7 @@
 //! - Never perform disk I/O while holding `Ext::blocks`.
 //! - Never acquire `Daemon::clients` or `Daemon::panes` while holding `Ext::blocks`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -33,7 +33,13 @@ use thurm_proto::ext::{
 use super::widgets::{TokenBucket, json_exceeds_bytes};
 
 const BLOCKS_FILE: &str = "blocks.json";
-const MAX_BLOCKS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Per-entry JSON metadata/escaping headroom above `saved` and `args`.
+const BLOCK_PERSISTED_OVERHEAD_BYTES: usize = 4096;
+/// Maximum persisted snapshot size: guaranteed to hold `BLOCK_MAX_OPEN_TOTAL` max-size entries.
+const MAX_BLOCKS_FILE_BYTES: u64 = 64
+    + (BLOCK_MAX_OPEN_TOTAL
+        * (BLOCK_MAX_SAVED_STATE_BYTES + BLOCK_MAX_ARGS_BYTES + BLOCK_PERSISTED_OVERHEAD_BYTES))
+        as u64;
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,11 +67,13 @@ struct PersistedBlocksFile {
 
 struct BlockTypeRecord {
     owner_client_id: u64,
+    persistable: bool,
     info: BlockTypeInfo,
 }
 
 struct BlockRecord {
     owner_client_id: u64,
+    persistable: bool,
     info: BlockInfo,
     args: Value,
     saved: Value,
@@ -103,12 +111,18 @@ pub(super) struct ClientGoneBlocks {
     pub(super) persist_needed: bool,
 }
 
+type PersistedBlockKey = (String, String);
+
 #[derive(Default)]
 pub(super) struct BlockRegistry {
     types: HashMap<(u64, String), BlockTypeRecord>,
     blocks: BTreeMap<String, BlockRecord>,
     /// Keyed by `(plugin, id)` so one plugin can never overwrite another plugin's persisted state.
     persisted: BTreeMap<(String, String), PersistedBlock>,
+    /// Keys last confirmed written to `blocks.json` on disk (loaded at startup or after a
+    /// successful `write_blocks_file`). Ensures closing a block that hit disk always rewrites
+    /// the snapshot, including after a prior failed persist.
+    on_disk: BTreeSet<(String, String)>,
     rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
 }
@@ -126,8 +140,9 @@ impl BlockRegistry {
                         if !valid_persisted_entry(&entry) {
                             continue;
                         }
-                        reg.persisted
-                            .insert((entry.plugin.clone(), entry.id.clone()), entry);
+                        let key = (entry.plugin.clone(), entry.id.clone());
+                        reg.on_disk.insert(key.clone());
+                        reg.persisted.insert(key, entry);
                     }
                 }
                 Err(e) => {
@@ -153,9 +168,12 @@ impl BlockRegistry {
         self.seq
     }
 
-    pub(super) fn encode_persisted(&self) -> Result<Vec<u8>, String> {
+    pub(super) fn snapshot_persisted(&self) -> Result<(Vec<u8>, BTreeSet<PersistedBlockKey>), String> {
         let mut map: BTreeMap<(String, String), PersistedBlock> = self.persisted.clone();
         for rec in self.blocks.values() {
+            if !rec.persistable {
+                continue;
+            }
             let key = (rec.info.plugin.clone(), rec.info.id.clone());
             if let Some(existing) = map.get_mut(&key) {
                 existing.title = rec.info.title.clone();
@@ -182,7 +200,27 @@ impl BlockRegistry {
         let mut entries: Vec<PersistedBlock> = map.into_values().collect();
         entries.sort_by(|a, b| a.plugin.cmp(&b.plugin).then_with(|| a.id.cmp(&b.id)));
         entries.truncate(BLOCK_MAX_OPEN_TOTAL);
-        serde_json::to_vec(&PersistedBlocksFile { blocks: entries }).map_err(|e| e.to_string())
+        let keys: BTreeSet<(String, String)> = entries
+            .iter()
+            .map(|e| (e.plugin.clone(), e.id.clone()))
+            .collect();
+        let bytes = serde_json::to_vec(&PersistedBlocksFile { blocks: entries })
+            .map_err(|e| e.to_string())?;
+        if (bytes.len() as u64) > MAX_BLOCKS_FILE_BYTES {
+            return Err(format!(
+                "persisted blocks snapshot exceeds maximum of {MAX_BLOCKS_FILE_BYTES} bytes"
+            ));
+        }
+        Ok((bytes, keys))
+    }
+
+    pub(super) fn mark_persisted_on_disk(&mut self, keys: BTreeSet<(String, String)>) {
+        self.on_disk = keys;
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode_persisted(&self) -> Result<Vec<u8>, String> {
+        self.snapshot_persisted().map(|(bytes, _)| bytes)
     }
 
     pub(super) fn define_type(
@@ -190,6 +228,7 @@ impl BlockRegistry {
         client_id: u64,
         plugin: String,
         def: BlockTypeDef,
+        persistable: bool,
         now: Instant,
     ) -> Result<(BlockTypesChangedNotice, Vec<OpenedBlock>), String> {
         validate_block_type_def(&def)?;
@@ -214,6 +253,7 @@ impl BlockRegistry {
             key,
             BlockTypeRecord {
                 owner_client_id: client_id,
+                persistable,
                 info,
             },
         );
@@ -224,12 +264,18 @@ impl BlockRegistry {
         };
 
         // Restore any persisted blocks matching (plugin, kind) that are not already live.
-        let to_restore: Vec<PersistedBlock> = self
-            .persisted
-            .values()
-            .filter(|p| p.plugin == plugin && p.kind == def.id && !self.blocks.contains_key(&p.id))
-            .cloned()
-            .collect();
+        // Non-persistable callers (one-shot scripts, ad-hoc socket clients) never restore.
+        let to_restore: Vec<PersistedBlock> = if persistable {
+            self.persisted
+                .values()
+                .filter(|p| {
+                    p.plugin == plugin && p.kind == def.id && !self.blocks.contains_key(&p.id)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut restored = Vec::new();
         for p in to_restore {
             if self.blocks.len() >= BLOCK_MAX_OPEN_TOTAL {
@@ -267,6 +313,7 @@ impl BlockRegistry {
                 p.id.clone(),
                 BlockRecord {
                     owner_client_id: client_id,
+                    persistable: true,
                     info: binfo.clone(),
                     args: p.args,
                     saved: p.saved,
@@ -380,6 +427,7 @@ impl BlockRegistry {
         };
 
         let owner_client_id = type_rec.owner_client_id;
+        let persistable = type_rec.persistable;
         let plugin = type_rec.info.plugin.clone();
         let default_title = type_rec.info.title.clone();
         let default_icon = type_rec.info.icon.clone();
@@ -445,12 +493,15 @@ impl BlockRegistry {
             ));
         }
 
-        let saved = self
-            .persisted
-            .get(&(plugin.clone(), id.clone()))
-            .filter(|p| p.kind == params.kind)
-            .map(|p| p.saved.clone())
-            .unwrap_or(Value::Null);
+        let saved = if persistable {
+            self.persisted
+                .get(&(plugin.clone(), id.clone()))
+                .filter(|p| p.kind == params.kind)
+                .map(|p| p.saved.clone())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let args = params.args.unwrap_or(Value::Null);
         let title = params.title.unwrap_or(default_title);
         let seq = self.next_seq();
@@ -477,6 +528,7 @@ impl BlockRegistry {
             id,
             BlockRecord {
                 owner_client_id,
+                persistable,
                 info: info.clone(),
                 args,
                 saved,
@@ -494,8 +546,9 @@ impl BlockRegistry {
 
     /// Closes a live block and removes its persisted state.
     ///
-    /// When `caller_plugin` is `Some((client_id, plugin_id))`, only blocks owned by that
-    /// plugin/client may be closed. UI/CLI callers pass `None` and may close any block.
+    /// When `caller_plugin` is `Some(plugin_id)`, live blocks must be owned by
+    /// `caller_client_id` and persisted-only blocks must belong to `plugin_id`.
+    /// UI/CLI callers pass `None` and may close any block.
     pub(super) fn close_block(
         &mut self,
         caller_client_id: u64,
@@ -523,22 +576,22 @@ impl BlockRegistry {
         }
 
         let Some(rec) = self.blocks.remove(id) else {
-            let removed_persisted = if let Some(plugin_id) = caller_plugin {
-                self.persisted
-                    .remove(&(plugin_id.to_owned(), id.to_owned()))
-                    .is_some()
+            let persist_needed = if let Some(plugin_id) = caller_plugin {
+                let key = (plugin_id.to_owned(), id.to_owned());
+                let removed = self.persisted.remove(&key).is_some();
+                removed || self.on_disk.contains(&key)
             } else {
                 let before = self.persisted.len();
                 self.persisted.retain(|(_, pid), _| pid != id);
-                self.persisted.len() != before
+                let removed = self.persisted.len() != before;
+                removed || self.on_disk.iter().any(|(_, pid)| pid == id)
             };
-            return Ok((None, removed_persisted));
+            return Ok((None, persist_needed));
         };
 
-        let had_persisted = self
-            .persisted
-            .remove(&(rec.info.plugin.clone(), rec.info.id.clone()))
-            .is_some();
+        let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
+        let removed_persisted = self.persisted.remove(&pkey).is_some();
+        let persist_needed = removed_persisted || self.on_disk.contains(&pkey);
         let seq = self.next_seq();
         let closed = ClosedBlock {
             owner_client_id: rec.owner_client_id,
@@ -553,7 +606,7 @@ impl BlockRegistry {
                 kind: rec.info.kind,
             },
         };
-        Ok((Some(closed), had_persisted))
+        Ok((Some(closed), persist_needed))
     }
 
     pub(super) fn render_block(
@@ -584,24 +637,48 @@ impl BlockRegistry {
         Ok(rec.info.clone())
     }
 
+    /// Saves `params.state` for a live block. Returns `true` when the block is persistable and
+    /// the snapshot should be flushed to disk.
     pub(super) fn save_state(
         &mut self,
         client_id: u64,
         params: BlockStateSaveParams,
         now: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         validate_block_state_save_params(&params)?;
         self.take_rate_token(client_id, now)?;
+        let (owner_client_id, persistable, key) = {
+            let rec = self
+                .blocks
+                .get(&params.id)
+                .ok_or_else(|| format!("unknown block {:?}", params.id))?;
+            (
+                rec.owner_client_id,
+                rec.persistable,
+                (rec.info.plugin.clone(), rec.info.id.clone()),
+            )
+        };
+        if owner_client_id != client_id {
+            return Err("only the owning plugin may save state for this block".into());
+        }
+        if persistable
+            && !self.persisted.contains_key(&key)
+            && self.persisted.len() >= BLOCK_MAX_OPEN_TOTAL
+        {
+            return Err(format!(
+                "persisted block limit exceeded (max {BLOCK_MAX_OPEN_TOTAL})"
+            ));
+        }
         let rec = self
             .blocks
             .get_mut(&params.id)
-            .ok_or_else(|| format!("unknown block {:?}", params.id))?;
-        if rec.owner_client_id != client_id {
-            return Err("only the owning plugin may save state for this block".into());
-        }
+            .expect("block verified present above");
         rec.saved = params.state.clone();
+        if !persistable {
+            return Ok(false);
+        }
         self.persisted.insert(
-            (rec.info.plugin.clone(), rec.info.id.clone()),
+            key,
             PersistedBlock {
                 id: rec.info.id.clone(),
                 plugin: rec.info.plugin.clone(),
@@ -613,15 +690,18 @@ impl BlockRegistry {
                 saved: rec.saved.clone(),
             },
         );
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn dispatch_event(
-        &self,
+        &mut self,
+        caller_client_id: u64,
         params: BlockEventParams,
         source: String,
+        now: Instant,
     ) -> Result<DispatchedBlockEvent, String> {
         validate_block_event_params(&params)?;
+        self.take_rate_token(caller_client_id, now)?;
         let rec = self
             .blocks
             .get(&params.id)
@@ -638,11 +718,14 @@ impl BlockRegistry {
     }
 
     pub(super) fn dispatch_key(
-        &self,
+        &mut self,
+        caller_client_id: u64,
         params: BlockKeyParams,
         source: String,
+        now: Instant,
     ) -> Result<DispatchedBlockKey, String> {
         validate_block_key_params(&params)?;
+        self.take_rate_token(caller_client_id, now)?;
         let rec = self
             .blocks
             .get(&params.id)
@@ -693,7 +776,13 @@ impl BlockRegistry {
         for bid in to_remove {
             if let Some(rec) = self.blocks.remove(&bid) {
                 let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
-                if !rec.saved.is_null() || self.persisted.contains_key(&pkey) {
+                let is_on_disk = self.on_disk.contains(&pkey);
+                let has_persisted = self.persisted.contains_key(&pkey);
+                let should_persist =
+                    rec.persistable && (!rec.saved.is_null() || has_persisted || is_on_disk);
+                let kept_for_restore =
+                    should_persist && (has_persisted || self.persisted.len() < BLOCK_MAX_OPEN_TOTAL);
+                if kept_for_restore {
                     self.persisted.insert(
                         pkey,
                         PersistedBlock {
@@ -708,13 +797,17 @@ impl BlockRegistry {
                         },
                     );
                     persist_needed = true;
+                } else {
+                    if is_on_disk {
+                        persist_needed = true;
+                    }
+                    closed.push(BlockClosedNotice {
+                        id: rec.info.id,
+                        plugin: rec.info.plugin,
+                        kind: rec.info.kind,
+                        seq: self.next_seq(),
+                    });
                 }
-                closed.push(BlockClosedNotice {
-                    id: rec.info.id,
-                    plugin: rec.info.plugin,
-                    kind: rec.info.kind,
-                    seq: self.next_seq(),
-                });
             }
         }
 
@@ -795,7 +888,15 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
 }
 
 fn read_blocks_file_safe(state_dir: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let dir_fd = open_dir_nofollow(state_dir).ok()?;
+    let dir_fd = match open_dir_nofollow(state_dir) {
+        Ok(fd) => fd,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::warn!("refusing to load {}/{BLOCKS_FILE}: {e}", state_dir.display());
+            }
+            return None;
+        }
+    };
     let c_name = CString::new(BLOCKS_FILE).expect("static file name");
     let fd = unsafe {
         libc::openat(
@@ -805,26 +906,45 @@ fn read_blocks_file_safe(state_dir: &Path, max_bytes: u64) -> Option<Vec<u8>> {
         )
     };
     if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::NotFound {
+            log::warn!("refusing to load {}/{BLOCKS_FILE}: {e}", state_dir.display());
+        }
         return None;
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let e = io::Error::last_os_error();
+        log::warn!("failed to stat {}/{BLOCKS_FILE}: {e}", state_dir.display());
         return None;
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        log::warn!("ignoring non-regular {}/{BLOCKS_FILE}", state_dir.display());
         return None;
     }
     if (st.st_size.max(0) as u64) > max_bytes {
+        log::warn!(
+            "ignoring oversized {}/{BLOCKS_FILE} ({} bytes > max {max_bytes})",
+            state_dir.display(),
+            st.st_size
+        );
         return None;
     }
     let mut file = File::from(owned);
     let mut buf = Vec::new();
-    Read::by_ref(&mut file)
+    if let Err(e) = Read::by_ref(&mut file)
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .ok()?;
+    {
+        log::warn!("failed to read {}/{BLOCKS_FILE}: {e}", state_dir.display());
+        return None;
+    }
     if (buf.len() as u64) > max_bytes {
+        log::warn!(
+            "ignoring oversized {}/{BLOCKS_FILE} (> max {max_bytes} bytes)",
+            state_dir.display()
+        );
         return None;
     }
     Some(buf)
@@ -858,6 +978,12 @@ fn ensure_private_state_dir(dir: &Path) -> io::Result<()> {
 /// O_NOFOLLOW | O_CLOEXEC`, mode `0o600`), `fsync`, `renameat`, `unlinkat` on error, and
 /// `fsync(dir_fd)`.
 pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    if (bytes.len() as u64) > MAX_BLOCKS_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("blocks snapshot exceeds maximum of {MAX_BLOCKS_FILE_BYTES} bytes"),
+        ));
+    }
     ensure_private_state_dir(state_dir)?;
     let dir_fd = open_dir_nofollow(state_dir)?;
     let ts = SystemTime::now()
@@ -903,8 +1029,8 @@ pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()
         }
         return Err(err);
     }
-    unsafe {
-        libc::fsync(dir_fd.as_raw_fd());
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -943,6 +1069,7 @@ mod tests {
                     icon: Some("chart.bar".into()),
                     description: Some("Kanban board".into()),
                 },
+                true,
                 now,
             )
             .unwrap();
@@ -1030,6 +1157,7 @@ mod tests {
 
         let ev = reg
             .dispatch_event(
+                55,
                 BlockEventParams {
                     id: "b-1".into(),
                     kind: BlockEventKind::Tab,
@@ -1038,6 +1166,7 @@ mod tests {
                     ..Default::default()
                 },
                 "Thurm.app".into(),
+                now,
             )
             .unwrap();
         assert_eq!(ev.owner_client_id, 10);
@@ -1045,27 +1174,32 @@ mod tests {
 
         let key = reg
             .dispatch_key(
+                55,
                 BlockKeyParams {
                     id: "b-1".into(),
                     key: "Enter".into(),
                     modifiers: vec!["cmd".into()],
                 },
                 "Thurm.app".into(),
+                now,
             )
             .unwrap();
         assert_eq!(key.owner_client_id, 10);
 
-        reg.save_state(
-            10,
-            BlockStateSaveParams {
-                id: "b-1".into(),
-                state: serde_json::json!({"active_tab": "list"}),
-            },
-            now,
-        )
-        .unwrap();
-        let bytes = reg.encode_persisted().unwrap();
+        assert!(
+            reg.save_state(
+                10,
+                BlockStateSaveParams {
+                    id: "b-1".into(),
+                    state: serde_json::json!({"active_tab": "list"}),
+                },
+                now,
+            )
+            .unwrap()
+        );
+        let (bytes, keys) = reg.snapshot_persisted().unwrap();
         write_blocks_file(&tmp, &bytes).unwrap();
+        reg.mark_persisted_on_disk(keys);
         let mode = std::fs::metadata(tmp.join(BLOCKS_FILE))
             .unwrap()
             .permissions()
@@ -1073,10 +1207,11 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
 
-        // Plugin unloads -> live types & blocks cleaned up, persisted snapshot retained.
+        // Plugin unloads -> live types & blocks cleaned up, persisted snapshot retained,
+        // and no BLOCK_CLOSED is emitted so mounted placements survive plugin reload.
         let gone = reg.client_gone(10);
         assert!(gone.types_changed.is_some());
-        assert_eq!(gone.closed.len(), 1);
+        assert!(gone.closed.is_empty());
         assert!(gone.persist_needed);
         assert!(reg.list_types().is_empty());
         assert!(reg.list_blocks().is_empty());
@@ -1093,6 +1228,7 @@ mod tests {
                     title: "Board".into(),
                     ..Default::default()
                 },
+                true,
                 now,
             )
             .unwrap();
@@ -1112,8 +1248,9 @@ mod tests {
         let (closed, persist) = reloaded.close_block(50, None, "b-1", now).unwrap();
         assert!(closed.is_some());
         assert!(persist);
-        let bytes = reloaded.encode_persisted().unwrap();
+        let (bytes, keys) = reloaded.snapshot_persisted().unwrap();
         write_blocks_file(&tmp, &bytes).unwrap();
+        reloaded.mark_persisted_on_disk(keys);
         let mut after_close = BlockRegistry::load_from_dir(&tmp);
         let (_, restored2) = after_close
             .define_type(
@@ -1124,6 +1261,7 @@ mod tests {
                     title: "Board".into(),
                     ..Default::default()
                 },
+                true,
                 now,
             )
             .unwrap();
@@ -1144,6 +1282,7 @@ mod tests {
                 title: "Alpha".into(),
                 ..Default::default()
             },
+            true,
             now,
         )
         .unwrap();
@@ -1155,6 +1294,7 @@ mod tests {
                 title: "Beta".into(),
                 ..Default::default()
             },
+            true,
             now,
         )
         .unwrap();
@@ -1234,6 +1374,7 @@ mod tests {
                 title: "Board".into(),
                 ..Default::default()
             },
+            true,
             now,
         )
         .unwrap();
@@ -1269,9 +1410,17 @@ mod tests {
         std::os::unix::fs::symlink(&real, tmp.join(BLOCKS_FILE)).unwrap();
         assert!(BlockRegistry::load_from_dir(&tmp).persisted.is_empty());
 
-        // Symlinked state_dir rejected for both load and write.
+        // Symlinked state_dir rejected for both load and write even when the target contains a
+        // valid regular blocks.json.
+        let real_dir = fresh_tmp("real-dir");
+        write_blocks_file(
+            &real_dir,
+            br#"{"blocks":[{"id":"b-1","plugin":"plugin:x","kind":"k","title":"T"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(BlockRegistry::load_from_dir(&real_dir).persisted.len(), 1);
         let link_dir = fresh_tmp("link-parent").join("linked");
-        std::os::unix::fs::symlink(&tmp, &link_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         assert!(BlockRegistry::load_from_dir(&link_dir).persisted.is_empty());
         assert!(write_blocks_file(&link_dir, b"{}").is_err());
 
@@ -1283,6 +1432,7 @@ mod tests {
         assert!(BlockRegistry::load_from_dir(&fifo_dir).persisted.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&real_dir);
         let _ = std::fs::remove_dir_all(link_dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(&fifo_dir);
     }
@@ -1313,9 +1463,8 @@ mod tests {
     fn block_mutations_are_rate_limited() {
         let now = Instant::now();
         let mut reg = BlockRegistry::default();
-        let mut hit_limit = false;
-        for i in 0..(WIDGET_RATE_BURST + 5) {
-            let res = reg.define_type(
+        for i in 0..WIDGET_RATE_BURST {
+            reg.define_type(
                 42,
                 "plugin:noisy".into(),
                 BlockTypeDef {
@@ -1323,13 +1472,358 @@ mod tests {
                     title: "T".into(),
                     ..Default::default()
                 },
+                true,
                 now,
-            );
-            if res.is_err() {
-                hit_limit = true;
-                break;
+            )
+            .expect("full burst should succeed before rate limiting kicks in");
+        }
+        assert!(
+            reg.define_type(
+                42,
+                "plugin:noisy".into(),
+                BlockTypeDef {
+                    id: "k-0".into(),
+                    title: "T".into(),
+                    ..Default::default()
+                },
+                true,
+                now,
+            )
+            .is_err(),
+            "expected per-client block mutation rate limit after burst"
+        );
+    }
+
+    #[test]
+    fn dispatch_event_and_key_are_rate_limited() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "board".into(),
+                title: "Board".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "board".into(),
+                id: Some("b-rl".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+
+        for i in 0..WIDGET_RATE_BURST {
+            if i % 2 == 0 {
+                reg.dispatch_event(
+                    77,
+                    BlockEventParams {
+                        id: "b-rl".into(),
+                        kind: BlockEventKind::Button,
+                        control_id: Some("ok".into()),
+                        ..Default::default()
+                    },
+                    "Thurm.app".into(),
+                    now,
+                )
+                .expect("event burst within limit");
+            } else {
+                reg.dispatch_key(
+                    77,
+                    BlockKeyParams {
+                        id: "b-rl".into(),
+                        key: "j".into(),
+                        modifiers: vec![],
+                    },
+                    "Thurm.app".into(),
+                    now,
+                )
+                .expect("key burst within limit");
             }
         }
-        assert!(hit_limit, "expected per-client block mutation rate limit");
+        assert!(
+            reg.dispatch_event(
+                77,
+                BlockEventParams {
+                    id: "b-rl".into(),
+                    kind: BlockEventKind::Button,
+                    control_id: Some("ok".into()),
+                    ..Default::default()
+                },
+                "Thurm.app".into(),
+                now,
+            )
+            .is_err()
+        );
+        assert!(
+            reg.dispatch_key(
+                77,
+                BlockKeyParams {
+                    id: "b-rl".into(),
+                    key: "j".into(),
+                    modifiers: vec![],
+                },
+                "Thurm.app".into(),
+                now,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn close_rewrites_snapshot_when_live_unsaved_block_was_written_to_disk() {
+        let tmp = fresh_tmp("on-disk");
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "board".into(),
+                title: "Board".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        // Open unsaved block b-unsaved and saved block b-saved.
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "board".into(),
+                id: Some("b-unsaved".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "board".into(),
+                id: Some("b-saved".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "b-saved".into(),
+                state: serde_json::json!({"ok": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let (bytes, keys) = reg.snapshot_persisted().unwrap();
+        write_blocks_file(&tmp, &bytes).unwrap();
+        reg.mark_persisted_on_disk(keys);
+        assert!(
+            reg.on_disk
+                .contains(&("plugin:demo".into(), "b-unsaved".into()))
+        );
+
+        // Closing b-unsaved must request a rewrite even though it was never in `persisted`.
+        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "b-unsaved", now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+
+        // Simulate failed disk write (do NOT call mark_persisted_on_disk): a retry close still
+        // requests a rewrite because `on_disk` was not cleared.
+        let (closed_again, persist_retry) = reg
+            .close_block(1, Some("plugin:demo"), "b-unsaved", now)
+            .unwrap();
+        assert!(closed_again.is_none());
+        assert!(persist_retry);
+
+        let (bytes2, keys2) = reg.snapshot_persisted().unwrap();
+        write_blocks_file(&tmp, &bytes2).unwrap();
+        reg.mark_persisted_on_disk(keys2);
+        let reloaded = BlockRegistry::load_from_dir(&tmp);
+        assert!(
+            !reloaded
+                .persisted
+                .contains_key(&("plugin:demo".into(), "b-unsaved".into()))
+        );
+        assert!(
+            reloaded
+                .persisted
+                .contains_key(&("plugin:demo".into(), "b-saved".into()))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_state_rejects_new_entry_at_persisted_capacity() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        // Fill persisted to BLOCK_MAX_OPEN_TOTAL with pre-existing entries.
+        for i in 0..BLOCK_MAX_OPEN_TOTAL {
+            let key = ("plugin:old".to_owned(), format!("old-{i}"));
+            reg.persisted.insert(
+                key,
+                PersistedBlock {
+                    id: format!("old-{i}"),
+                    plugin: "plugin:old".into(),
+                    kind: "k".into(),
+                    title: "Old".into(),
+                    icon: None,
+                    pane: None,
+                    args: Value::Null,
+                    saved: serde_json::json!({"i": i}),
+                },
+            );
+        }
+        reg.define_type(
+            2,
+            "plugin:new".into(),
+            BlockTypeDef {
+                id: "k".into(),
+                title: "New".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            2,
+            BlockOpenParams {
+                kind: "k".into(),
+                id: Some("overflow".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let err = reg
+            .save_state(
+                2,
+                BlockStateSaveParams {
+                    id: "overflow".into(),
+                    state: serde_json::json!({"must": "fail"}),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(err.contains("limit"), "unexpected error: {err}");
+        assert!(
+            !reg.persisted
+                .contains_key(&("plugin:new".into(), "overflow".into()))
+        );
+    }
+
+    #[test]
+    fn snapshot_at_full_capacity_with_max_size_entries_reloads_all() {
+        let tmp = fresh_tmp("max-size");
+        let mut reg = BlockRegistry::default();
+        let big_args = serde_json::json!({ "a": "x".repeat(BLOCK_MAX_ARGS_BYTES - 16) });
+        let big_saved = serde_json::json!({ "s": "y".repeat(BLOCK_MAX_SAVED_STATE_BYTES - 16) });
+        assert!(!json_exceeds_bytes(&big_args, BLOCK_MAX_ARGS_BYTES));
+        assert!(!json_exceeds_bytes(&big_saved, BLOCK_MAX_SAVED_STATE_BYTES));
+        for i in 0..BLOCK_MAX_OPEN_TOTAL {
+            let id = format!("b-{i}");
+            let plugin = format!("plugin:p{}", i % 2);
+            reg.persisted.insert(
+                (plugin.clone(), id.clone()),
+                PersistedBlock {
+                    id,
+                    plugin,
+                    kind: "k".into(),
+                    title: "Max".into(),
+                    icon: Some("chart.bar".into()),
+                    pane: Some(i as PaneId),
+                    args: big_args.clone(),
+                    saved: big_saved.clone(),
+                },
+            );
+        }
+        let bytes = reg.encode_persisted().unwrap();
+        assert!((bytes.len() as u64) <= MAX_BLOCKS_FILE_BYTES);
+        write_blocks_file(&tmp, &bytes).unwrap();
+        let reloaded = BlockRegistry::load_from_dir(&tmp);
+        assert_eq!(reloaded.persisted.len(), BLOCK_MAX_OPEN_TOTAL);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ephemeral_blocks_never_persist_or_restore_and_emit_close_on_disconnect() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        // Seed a persisted entry for the same plugin/kind/id.
+        reg.persisted.insert(
+            ("script#1".into(), "shared".into()),
+            PersistedBlock {
+                id: "shared".into(),
+                plugin: "script#1".into(),
+                kind: "k".into(),
+                title: "Stale".into(),
+                icon: None,
+                pane: None,
+                args: Value::Null,
+                saved: serde_json::json!({"stale": true}),
+            },
+        );
+        let (_, restored) = reg
+            .define_type(
+                1,
+                "script#1".into(),
+                BlockTypeDef {
+                    id: "k".into(),
+                    title: "Script".into(),
+                    ..Default::default()
+                },
+                false,
+                now,
+            )
+            .unwrap();
+        assert!(restored.is_empty());
+
+        let opened = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "k".into(),
+                    id: Some("eph-1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(opened.init.saved.is_null());
+
+        let persist_needed = reg
+            .save_state(
+                1,
+                BlockStateSaveParams {
+                    id: "eph-1".into(),
+                    state: serde_json::json!({"temp": 1}),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(!persist_needed);
+        assert!(
+            !reg.persisted
+                .contains_key(&("script#1".into(), "eph-1".into()))
+        );
+        let (_, keys) = reg.snapshot_persisted().unwrap();
+        assert!(!keys.contains(&("script#1".into(), "eph-1".into())));
+
+        let gone = reg.client_gone(1);
+        assert!(!gone.persist_needed);
+        assert_eq!(gone.closed.len(), 1);
+        assert_eq!(gone.closed[0].id, "eph-1");
     }
 }

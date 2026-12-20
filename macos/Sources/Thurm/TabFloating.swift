@@ -46,8 +46,8 @@ extension SessionManager {
         case .browser(let bid):
             guard let spec = src.content.root.browsers.first(where: { $0.id == bid }) ?? BrowserManager.shared.specs[bid] else { return }
             topCard = FloatingCard(browser: spec, frame: frame)
-        case .pluginBlock(let bid):
-            guard let spec = src.content.root.pluginBlocks.first(where: { $0.id == bid }) else { return }
+        case .pluginBlock(let key):
+            guard let spec = src.content.root.pluginBlocks.first(where: { $0.key == key }) else { return }
             topCard = FloatingCard(pluginBlock: spec, frame: frame)
         }
         let cards = src.content.floating + [topCard]
@@ -103,16 +103,17 @@ extension SessionManager {
             nextController.content.focusSurface(surface)
             focusChanged()
             scheduleLayoutSave()
-        case .pluginBlock(let bid):
+        case .pluginBlock(let key):
             guard canMoveCards(tab), tab.content.isFloatingSurface(surface),
                   let c = tab.windowController,
-                  let spec = tab.content.floating.compactMap(\.pluginBlockSpec).first(where: { $0.id == bid }) else { return }
+                  let spec = tab.content.floating.compactMap(\.pluginBlockSpec).first(where: { $0.key == key }) else { return }
             tab.content.removeSurface(surface, teardownBrowser: false)
             if tab.isSelected { c.updateTitle() } else { refreshSidebars() }
             let anchor = next?.tab ?? tab
             let after = next?.after ?? true
             if c.usesSingleWindowTabs && group(of: c).count == 1 {
-                let newItem = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil)
+                let newItem = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil,
+                                      focusedPluginBlock: spec.id, title: spec.title)
                 let anchorIdx = c.tabs.firstIndex { $0 === anchor } ?? c.selectedTabIndex
                 let insertAt = after ? anchorIdx + 1 : anchorIdx
                 c.insertTab(newItem, at: insertAt, select: true)
@@ -124,7 +125,7 @@ extension SessionManager {
             }
             let targetController = anchor.windowController ?? c
             let nextController = makeController(root: .pluginBlock(spec), focused: .local(0), zoomed: nil,
-                                                title: spec.title, frame: nil)
+                                                title: spec.title, frame: nil, focusedPluginBlock: spec.id)
             attachAsTab(nextController, to: targetController, ordered: after ? .above : .below)
             nextController.window?.makeKeyAndOrderFront(nil)
             nextController.content.focusSurface(surface)

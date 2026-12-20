@@ -658,7 +658,7 @@ enum PluginWidgetNode: Hashable, Codable, Sendable {
     case progress(value: Double, max: Double, label: String?, sublabel: String?, style: PluginProgressStyle, tone: PluginBadgeTone)
     case list(title: String?, items: [PluginListItem], emptyText: String?)
     case button(id: String, label: String, icon: String?, style: PluginButtonStyle, disabled: Bool, action: String?)
-    case table(columns: [PluginTableColumn], rows: [PluginTableRow], emptyText: String?, selectable: Bool, selectedRow: String?)
+    case table(id: String? = nil, columns: [PluginTableColumn], rows: [PluginTableRow], emptyText: String?, selectable: Bool, selectedRow: String?)
     case tabs(id: String, tabs: [PluginTabItem], active: String?)
     case code(text: String, lang: String?, startLine: UInt32?)
     case diff(text: String, path: String?)
@@ -770,6 +770,9 @@ enum PluginWidgetNode: Hashable, Codable, Sendable {
             }
             self = .button(id: id, label: label, icon: icon, style: style, disabled: disabled, action: action)
         case "table":
+            let id = (try? c.decodeIfPresent(String.self, forKey: .id)).map {
+                PluginWidgetSanitizer.sanitizeText($0, maxBytes: PluginWidgetBounds.maxIdBytes)
+            }
             let cols = Array(((try? c.decodeIfPresent([PluginTableColumn].self, forKey: .columns)) ?? [])
                 .prefix(PluginWidgetBounds.maxTableColumns))
             let rows = Array(((try? c.decodeIfPresent([PluginTableRow].self, forKey: .rows)) ?? [])
@@ -781,7 +784,7 @@ enum PluginWidgetNode: Hashable, Codable, Sendable {
             let selectedRow = (try? c.decodeIfPresent(String.self, forKey: .selectedRow)).map {
                 PluginWidgetSanitizer.sanitizeText($0, maxBytes: PluginWidgetBounds.maxIdBytes)
             }
-            self = .table(columns: cols, rows: rows, emptyText: emptyText, selectable: selectable, selectedRow: selectedRow)
+            self = .table(id: id, columns: cols, rows: rows, emptyText: emptyText, selectable: selectable, selectedRow: selectedRow)
         case "tabs":
             let id = PluginWidgetSanitizer.sanitizeText(
                 (try? c.decodeIfPresent(String.self, forKey: .id)) ?? "",
@@ -898,8 +901,9 @@ enum PluginWidgetNode: Hashable, Codable, Sendable {
             try c.encode(style, forKey: .style)
             try c.encode(disabled, forKey: .disabled)
             try c.encodeIfPresent(action, forKey: .action)
-        case .table(let columns, let rows, let emptyText, let selectable, let selectedRow):
+        case .table(let id, let columns, let rows, let emptyText, let selectable, let selectedRow):
             try c.encode("table", forKey: .kind)
+            try c.encodeIfPresent(id, forKey: .id)
             try c.encode(columns, forKey: .columns)
             try c.encode(rows, forKey: .rows)
             try c.encodeIfPresent(emptyText, forKey: .emptyText)
@@ -956,11 +960,11 @@ enum PluginWidgetNode: Hashable, Codable, Sendable {
                 let boundedItems = Array(items.prefix(max(0, cap)))
                 remaining -= boundedItems.count
                 return .list(title: title, items: boundedItems, emptyText: emptyText)
-            case .table(let columns, let rows, let emptyText, let selectable, let selectedRow):
+            case .table(let id, let columns, let rows, let emptyText, let selectable, let selectedRow):
                 let cap = min(PluginWidgetBounds.maxTableRows, remaining)
                 let boundedRows = Array(rows.prefix(max(0, cap)))
                 remaining -= boundedRows.count
-                return .table(columns: columns, rows: boundedRows, emptyText: emptyText, selectable: selectable, selectedRow: selectedRow)
+                return .table(id: id, columns: columns, rows: boundedRows, emptyText: emptyText, selectable: selectable, selectedRow: selectedRow)
             case .tabs(let id, let tabs, let active):
                 let cap = min(PluginWidgetBounds.maxTabs, remaining)
                 let boundedTabs = Array(tabs.prefix(max(0, cap)))

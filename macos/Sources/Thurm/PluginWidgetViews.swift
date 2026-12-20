@@ -418,8 +418,8 @@ enum PluginWidgetIdentity {
             return "list:\(title ?? "")"
         case .button(let id, let label, _, _, _, _):
             return "button:\(id.isEmpty ? label : id)"
-        case .table(let columns, _, _, _, _):
-            return "table:\(columns.map(\.id).joined(separator: ","))"
+        case .table(let id, let columns, _, _, _, _):
+            return "table:\(id ?? columns.map(\.id).joined(separator: ","))"
         case .tabs(let id, _, _):
             return "tabs:\(id)"
         case .code(_, let lang, let startLine):
@@ -469,8 +469,8 @@ enum PluginWidgetIdentity {
             return "list:\(title ?? "")"
         case .button(let id, let label, _, _, _, _):
             return "button:\(id.isEmpty ? label : id)"
-        case .table(let columns, _, _, _, _):
-            return "table:\(columns.count)"
+        case .table(let id, let columns, _, _, _, _):
+            return "table:\(id ?? String(columns.count))"
         case .tabs(let id, _, _):
             return "tabs:\(id)"
         case .code(_, let lang, _):
@@ -492,10 +492,10 @@ enum PluginWidgetIdentity {
 /// Interactive callbacks for extended widget nodes (used by full-pane plugin blocks).
 struct PluginWidgetInteraction {
     var onButton: (String) -> Void = { _ in }
-    var onInputSubmit: (_ controlId: String, _ value: String) -> Void = { _, _ in }
-    var onTabSelect: (_ controlId: String, _ tabId: String) -> Void = { _, _ in }
-    var onTableSelect: (_ rowId: String) -> Void = { _ in }
-    var onListSelect: (_ itemId: String) -> Void = { _ in }
+    var onInputSubmit: ((_ controlId: String, _ value: String) -> Void)? = nil
+    var onTabSelect: ((_ controlId: String, _ tabId: String) -> Void)? = nil
+    var onTableSelect: ((_ controlId: String?, _ rowId: String) -> Void)? = nil
+    var onListSelect: ((_ itemId: String) -> Void)? = nil
     var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 }
 
@@ -611,21 +611,18 @@ struct WidgetNodeView: View {
     let node: PluginWidgetNode
     let depth: Int
     let chrome: ChromePalette
-    let maxNodes: Int
     let interaction: PluginWidgetInteraction
 
     init(
         node: PluginWidgetNode,
         depth: Int,
         chrome: ChromePalette,
-        maxNodes: Int = PluginWidgetBounds.maxNodesPerPanel,
         onButtonAction: @escaping (String) -> Void,
         onOpenURL: @escaping (URL) -> Void
     ) {
         self.node = node
         self.depth = depth
         self.chrome = chrome
-        self.maxNodes = maxNodes
         self.interaction = PluginWidgetInteraction(onButton: onButtonAction, onOpenURL: onOpenURL)
     }
 
@@ -633,13 +630,11 @@ struct WidgetNodeView: View {
         node: PluginWidgetNode,
         depth: Int,
         chrome: ChromePalette,
-        maxNodes: Int = PluginWidgetBounds.blockMaxNodes,
         interaction: PluginWidgetInteraction
     ) {
         self.node = node
         self.depth = depth
         self.chrome = chrome
-        self.maxNodes = maxNodes
         self.interaction = interaction
     }
 
@@ -704,7 +699,6 @@ struct WidgetNodeView: View {
                     node: child,
                     depth: depth + 1,
                     chrome: chrome,
-                    maxNodes: maxNodes,
                     interaction: interaction
                 )
             )
@@ -777,8 +771,9 @@ private struct WidgetLeafNodeView: View {
         case .button(let id, let label, let icon, let style, let disabled, _):
             buttonView(id: id, label: label, icon: icon, style: style, disabled: disabled)
 
-        case .table(let columns, let rows, let emptyText, let selectable, let selectedRow):
+        case .table(let id, let columns, let rows, let emptyText, let selectable, let selectedRow):
             PluginTableWidgetView(
+                tableId: id,
                 columns: columns,
                 rows: rows,
                 emptyText: emptyText,
@@ -975,9 +970,10 @@ private struct WidgetLeafNodeView: View {
                                     }
                             }
                         }
-                        if let itemId = item.id, !itemId.isEmpty {
+                        if let onListSelect = interaction.onListSelect,
+                           let itemId = item.id, !itemId.isEmpty {
                             Button {
-                                interaction.onListSelect(itemId)
+                                onListSelect(itemId)
                             } label: {
                                 rowContent
                                     .contentShape(Rectangle())
@@ -1344,13 +1340,14 @@ final class PluginBadgeStripView: NSStackView {
 
 @MainActor
 private struct PluginTableWidgetView: View {
+    let tableId: String?
     let columns: [PluginTableColumn]
     let rows: [PluginTableRow]
     let emptyText: String?
     let selectable: Bool
     let selectedRow: String?
     let chrome: ChromePalette
-    let onSelectRow: (String) -> Void
+    let onSelectRow: ((_ controlId: String?, _ rowId: String) -> Void)?
 
     private func alignment(for align: PluginTableAlign) -> Alignment {
         switch align {
@@ -1369,10 +1366,20 @@ private struct PluginTableWidgetView: View {
 
     private func weightedColumnWidth(col: PluginTableColumn, totalWidth: CGFloat, spacing: CGFloat, count: Int) -> CGFloat {
         let visible = columns.prefix(PluginWidgetBounds.maxTableColumns)
-        let totalWeight = visible.reduce(0.0) { $0 + columnWeight($1) }
         let usable = max(0, totalWidth - spacing * CGFloat(max(0, count - 1)))
-        guard totalWeight > 0 else { return usable / CGFloat(max(1, count)) }
-        return usable * CGFloat(columnWeight(col) / totalWeight)
+        let weights = visible.map { columnWeight($0) }
+        guard let maxWeight = weights.max(), maxWeight.isFinite, maxWeight > 0 else {
+            return usable / CGFloat(max(1, count))
+        }
+        let normalizedTotal = weights.reduce(0.0) { $0 + ($1 / maxWeight) }
+        guard normalizedTotal.isFinite, normalizedTotal > 0 else {
+            return usable / CGFloat(max(1, count))
+        }
+        let ratio = (columnWeight(col) / maxWeight) / normalizedTotal
+        guard ratio.isFinite, ratio >= 0 else {
+            return usable / CGFloat(max(1, count))
+        }
+        return usable * CGFloat(ratio)
     }
 
     @State private var measuredWidth: CGFloat = 0
@@ -1408,7 +1415,7 @@ private struct PluginTableWidgetView: View {
             } else {
                 ForEach(Array(rows.prefix(PluginWidgetBounds.maxTableRows).enumerated()), id: \.offset) { idx, row in
                     let isSelected = row.id != nil && row.id == selectedRow
-                    HStack(spacing: 8) {
+                    let rowContent = HStack(spacing: 8) {
                         ForEach(Array(visibleCols.enumerated()), id: \.offset) { cIdx, col in
                             let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
                             let w = measuredWidth > 0
@@ -1426,10 +1433,19 @@ private struct PluginTableWidgetView: View {
                     .padding(.vertical, 5)
                     .background(isSelected ? Color(nsColor: chrome.accent.withAlphaComponent(chrome.isDark ? 0.22 : 0.14)) : (idx % 2 == 1 ? Color(nsColor: chrome.control.withAlphaComponent(0.45)) : Color.clear))
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        if selectable, let rid = row.id, !rid.isEmpty {
-                            onSelectRow(rid)
+
+                    if selectable, let onSelectRow, let rid = row.id, !rid.isEmpty {
+                        Button {
+                            onSelectRow(tableId, rid)
+                        } label: {
+                            rowContent
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                    } else {
+                        rowContent
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                     }
                 }
             }
@@ -1455,41 +1471,52 @@ private struct PluginTabsWidgetView: View {
     let tabs: [PluginTabItem]
     let active: String?
     let chrome: ChromePalette
-    let onSelectTab: (String, String) -> Void
+    let onSelectTab: ((String, String) -> Void)?
+
+    private func tabLabel(_ tab: PluginTabItem, isActive: Bool) -> some View {
+        HStack(spacing: 5) {
+            if let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(tab.icon) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            Text(PluginWidgetSanitizer.sanitizeText(tab.label, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                .lineLimit(1)
+            if let badge = tab.badge, !badge.isEmpty {
+                Text(PluginWidgetSanitizer.sanitizeText(badge, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color(nsColor: chrome.control)))
+            }
+        }
+        .foregroundStyle(Color(nsColor: isActive ? chrome.contentPrimary : chrome.contentSecondary))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isActive ? Color(nsColor: chrome.accent.withAlphaComponent(chrome.isDark ? 0.22 : 0.14)) : Color.clear)
+        )
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 ForEach(Array(tabs.prefix(PluginWidgetBounds.maxTabs).enumerated()), id: \.offset) { _, tab in
                     let isActive = tab.id == active
-                    Button {
-                        onSelectTab(controlId, tab.id)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(tab.icon) {
-                                Image(systemName: symbol)
-                                    .font(.system(size: 10.5, weight: .medium))
-                            }
-                            Text(PluginWidgetSanitizer.sanitizeText(tab.label, maxBytes: PluginWidgetBounds.maxTitleBytes))
-                                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
-                                .lineLimit(1)
-                            if let badge = tab.badge, !badge.isEmpty {
-                                Text(PluginWidgetSanitizer.sanitizeText(badge, maxBytes: PluginWidgetBounds.maxTitleBytes))
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color(nsColor: chrome.control)))
-                            }
+                    if let onSelectTab {
+                        Button {
+                            onSelectTab(controlId, tab.id)
+                        } label: {
+                            tabLabel(tab, isActive: isActive)
                         }
-                        .foregroundStyle(Color(nsColor: isActive ? chrome.contentPrimary : chrome.contentSecondary))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isActive ? Color(nsColor: chrome.accent.withAlphaComponent(chrome.isDark ? 0.22 : 0.14)) : Color.clear)
-                        )
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+                    } else {
+                        tabLabel(tab, isActive: isActive)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(isActive ? [.isSelected] : [])
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(3)
@@ -1558,22 +1585,135 @@ private struct PluginDiffWidgetView: View {
     let path: String?
     let chrome: ChromePalette
 
-    private func lineColors(for line: String) -> (fg: Color, bg: Color) {
-        if line.hasPrefix("@@") {
+    private enum DiffLineKind {
+        case hunk
+        case added
+        case removed
+        case neutral
+    }
+
+    private static func parseHunkCounts(_ line: String) -> (oldCount: Int, newCount: Int)? {
+        guard line.hasPrefix("@@ -") else { return nil }
+        let afterPrefix = line.dropFirst(4)
+        guard let closing = afterPrefix.range(of: " @@") else { return nil }
+        let header = afterPrefix[..<closing.lowerBound]
+        guard let plusRange = header.range(of: " +") else { return nil }
+        let oldSpec = header[..<plusRange.lowerBound]
+        let newSpec = header[plusRange.upperBound...]
+
+        func parseCount(_ spec: Substring) -> Int? {
+            let parts = spec.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 1 || parts.count == 2,
+                  let _ = Int(parts[0]) else { return nil }
+            if parts.count == 1 { return 1 }
+            guard let count = Int(parts[1]), count >= 0 else { return nil }
+            return count
+        }
+
+        guard let oldCount = parseCount(oldSpec),
+              let newCount = parseCount(newSpec) else { return nil }
+        return (oldCount, newCount)
+    }
+
+    private static func isDiffFileHeader(_ line: String) -> Bool {
+        line.hasPrefix("+++ ") || line.hasPrefix("--- ")
+    }
+
+    private static func isDiffSectionHeader(_ line: String) -> Bool {
+        line.hasPrefix("diff ") || line.hasPrefix("index ") || isDiffFileHeader(line)
+    }
+
+    private static func classifyDiffLines(_ lines: [String]) -> [DiffLineKind] {
+        var result: [DiffLineKind] = []
+        result.reserveCapacity(lines.count)
+        var inHunk = false
+        var hasCounts = false
+        var oldRemaining = 0
+        var newRemaining = 0
+
+        for line in lines {
+            if line.hasPrefix("@@") {
+                if let counts = parseHunkCounts(line) {
+                    inHunk = true
+                    hasCounts = true
+                    oldRemaining = counts.oldCount
+                    newRemaining = counts.newCount
+                } else {
+                    inHunk = true
+                    hasCounts = false
+                    oldRemaining = 0
+                    newRemaining = 0
+                }
+                result.append(.hunk)
+                continue
+            }
+
+            if inHunk {
+                if hasCounts && oldRemaining == 0 && newRemaining == 0 {
+                    inHunk = false
+                    hasCounts = false
+                } else if !hasCounts && isDiffSectionHeader(line) {
+                    inHunk = false
+                    result.append(.neutral)
+                    continue
+                } else if line.hasPrefix("+") {
+                    if hasCounts && newRemaining > 0 { newRemaining -= 1 }
+                    result.append(.added)
+                    continue
+                } else if line.hasPrefix("-") {
+                    if hasCounts && oldRemaining > 0 { oldRemaining -= 1 }
+                    result.append(.removed)
+                    continue
+                } else if line.hasPrefix(" ") {
+                    if hasCounts {
+                        if oldRemaining > 0 { oldRemaining -= 1 }
+                        if newRemaining > 0 { newRemaining -= 1 }
+                    }
+                    result.append(.neutral)
+                    continue
+                } else if line.hasPrefix("\\") {
+                    result.append(.neutral)
+                    continue
+                } else {
+                    inHunk = false
+                    hasCounts = false
+                    oldRemaining = 0
+                    newRemaining = 0
+                    result.append(.neutral)
+                    continue
+                }
+            }
+
+            if isDiffSectionHeader(line) {
+                result.append(.neutral)
+            } else if line.hasPrefix("+") {
+                result.append(.added)
+            } else if line.hasPrefix("-") {
+                result.append(.removed)
+            } else {
+                result.append(.neutral)
+            }
+        }
+        return result
+    }
+
+    private func lineColors(for kind: DiffLineKind) -> (fg: Color, bg: Color) {
+        switch kind {
+        case .hunk:
             return (Color(nsColor: chrome.accent), Color(nsColor: chrome.accent.withAlphaComponent(chrome.isDark ? 0.12 : 0.08)))
-        }
-        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+        case .added:
             return (Color(nsColor: chrome.success), Color(nsColor: chrome.success.withAlphaComponent(chrome.isDark ? 0.14 : 0.10)))
-        }
-        if line.hasPrefix("-") && !line.hasPrefix("---") {
+        case .removed:
             return (Color(nsColor: chrome.danger), Color(nsColor: chrome.danger.withAlphaComponent(chrome.isDark ? 0.14 : 0.10)))
+        case .neutral:
+            return (Color(nsColor: chrome.contentPrimary), Color.clear)
         }
-        return (Color(nsColor: chrome.contentPrimary), Color.clear)
     }
 
     var body: some View {
         let clean = PluginWidgetSanitizer.sanitizeText(text, allowMultiline: true, maxBytes: PluginWidgetBounds.maxDiffBytes)
         let lines = clean.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let kinds = Self.classifyDiffLines(lines)
         VStack(alignment: .leading, spacing: 0) {
             if let path, !path.isEmpty {
                 HStack(spacing: 6) {
@@ -1593,8 +1733,8 @@ private struct PluginDiffWidgetView: View {
             }
             ScrollView(.horizontal, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        let colors = lineColors(for: line)
+                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        let colors = lineColors(for: kinds[idx])
                         Text(line.isEmpty ? " " : line)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(colors.fg)
@@ -1670,9 +1810,13 @@ private struct PluginInputWidgetView: View {
     let placeholder: String?
     let submitLabel: String?
     let chrome: ChromePalette
-    let onSubmit: (String, String) -> Void
+    let onSubmit: ((String, String) -> Void)?
 
     @State private var draft: String
+
+    private static func clamped(_ raw: String) -> String {
+        PluginWidgetSanitizer.sanitizeText(raw, maxBytes: PluginWidgetBounds.maxInputBytes)
+    }
 
     init(
         controlId: String,
@@ -1680,7 +1824,7 @@ private struct PluginInputWidgetView: View {
         placeholder: String?,
         submitLabel: String?,
         chrome: ChromePalette,
-        onSubmit: @escaping (String, String) -> Void
+        onSubmit: ((String, String) -> Void)?
     ) {
         self.controlId = controlId
         self.initialValue = initialValue
@@ -1688,43 +1832,73 @@ private struct PluginInputWidgetView: View {
         self.submitLabel = submitLabel
         self.chrome = chrome
         self.onSubmit = onSubmit
-        self._draft = State(initialValue: initialValue)
+        self._draft = State(initialValue: Self.clamped(initialValue))
+    }
+
+    private func submit(using handler: (String, String) -> Void) {
+        let clean = Self.clamped(draft)
+        if clean != draft {
+            draft = clean
+            return
+        }
+        handler(controlId, clean)
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            TextField(
-                PluginWidgetSanitizer.sanitizeText(placeholder ?? "", maxBytes: PluginWidgetBounds.maxShortTextBytes),
-                text: $draft
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 12))
-            .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.canvas)))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.75)
-            }
-            .onChange(of: initialValue) { _, newValue in
-                draft = newValue
-            }
-            .onSubmit {
-                let clean = PluginWidgetSanitizer.sanitizeText(draft, maxBytes: PluginWidgetBounds.maxInputBytes)
-                onSubmit(controlId, clean)
-            }
-            if let submitLabel, !submitLabel.isEmpty {
-                Button(PluginWidgetSanitizer.sanitizeText(submitLabel, maxBytes: PluginWidgetBounds.maxTitleBytes)) {
-                    let clean = PluginWidgetSanitizer.sanitizeText(draft, maxBytes: PluginWidgetBounds.maxInputBytes)
-                    onSubmit(controlId, clean)
+        let cleanPlaceholder = PluginWidgetSanitizer.sanitizeText(placeholder ?? "", maxBytes: PluginWidgetBounds.maxShortTextBytes)
+        if let onSubmit {
+            HStack(spacing: 6) {
+                TextField(cleanPlaceholder, text: $draft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.canvas)))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.75)
+                    }
+                    .onChange(of: initialValue) { _, newValue in
+                        draft = Self.clamped(newValue)
+                    }
+                    .onChange(of: draft) { _, newValue in
+                        let sanitized = Self.clamped(newValue)
+                        if sanitized != newValue {
+                            draft = sanitized
+                        }
+                    }
+                    .onSubmit {
+                        submit(using: onSubmit)
+                    }
+                if let submitLabel, !submitLabel.isEmpty {
+                    Button(PluginWidgetSanitizer.sanitizeText(submitLabel, maxBytes: PluginWidgetBounds.maxTitleBytes)) {
+                        submit(using: onSubmit)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.isDark ? chrome.canvas : .white))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.accent)))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color(nsColor: chrome.isDark ? chrome.canvas : .white))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.accent)))
+            }
+        } else {
+            let displayValue = Self.clamped(initialValue)
+            if !displayValue.isEmpty || !cleanPlaceholder.isEmpty {
+                Text(displayValue.isEmpty ? cleanPlaceholder : displayValue)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(nsColor: displayValue.isEmpty ? chrome.contentTertiary : chrome.contentPrimary))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.canvas)))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
+                    }
+                    .textSelection(.enabled)
             }
         }
     }

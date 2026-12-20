@@ -266,6 +266,9 @@ pub enum LayoutNode {
         first: Box<LayoutNode>,
         second: Box<LayoutNode>,
     },
+    /// Forward-compatibility fallback when decoding unrecognized node types from newer peers.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `Right` puts the new pane to the right (a vertical divider), `Down` below.
@@ -288,7 +291,10 @@ impl LayoutNode {
     pub fn panes(&self, out: &mut Vec<PaneId>) {
         match self {
             LayoutNode::Pane { id, host: None } => out.push(*id),
-            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => {}
+            LayoutNode::Pane { .. }
+            | LayoutNode::Browser { .. }
+            | LayoutNode::PluginBlock { .. }
+            | LayoutNode::Unknown => {}
             LayoutNode::Split { first, second, .. } => {
                 first.panes(out);
                 second.panes(out);
@@ -300,7 +306,9 @@ impl LayoutNode {
     pub fn leaves<'a>(&'a self, out: &mut Vec<(Option<&'a str>, PaneId)>) {
         match self {
             LayoutNode::Pane { id, host } => out.push((host.as_deref(), *id)),
-            LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => {}
+            LayoutNode::Browser { .. }
+            | LayoutNode::PluginBlock { .. }
+            | LayoutNode::Unknown => {}
             LayoutNode::Split { first, second, .. } => {
                 first.leaves(out);
                 second.leaves(out);
@@ -312,7 +320,9 @@ impl LayoutNode {
     pub fn browsers<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             LayoutNode::Browser { id, .. } => out.push(id.as_str()),
-            LayoutNode::Pane { .. } | LayoutNode::PluginBlock { .. } => {}
+            LayoutNode::Pane { .. }
+            | LayoutNode::PluginBlock { .. }
+            | LayoutNode::Unknown => {}
             LayoutNode::Split { first, second, .. } => {
                 first.browsers(out);
                 second.browsers(out);
@@ -324,7 +334,9 @@ impl LayoutNode {
     pub fn contains_browser(&self, target: &str) -> bool {
         match self {
             LayoutNode::Browser { id, .. } => id == target,
-            LayoutNode::Pane { .. } | LayoutNode::PluginBlock { .. } => false,
+            LayoutNode::Pane { .. }
+            | LayoutNode::PluginBlock { .. }
+            | LayoutNode::Unknown => false,
             LayoutNode::Split { first, second, .. } => {
                 first.contains_browser(target) || second.contains_browser(target)
             }
@@ -335,7 +347,9 @@ impl LayoutNode {
     pub fn plugin_blocks<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             LayoutNode::PluginBlock { id, .. } => out.push(id.as_str()),
-            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Pane { .. }
+            | LayoutNode::Browser { .. }
+            | LayoutNode::Unknown => {}
             LayoutNode::Split { first, second, .. } => {
                 first.plugin_blocks(out);
                 second.plugin_blocks(out);
@@ -347,7 +361,9 @@ impl LayoutNode {
     pub fn contains_plugin_block(&self, target: &str) -> bool {
         match self {
             LayoutNode::PluginBlock { id, .. } => id == target,
-            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => false,
+            LayoutNode::Pane { .. }
+            | LayoutNode::Browser { .. }
+            | LayoutNode::Unknown => false,
             LayoutNode::Split { first, second, .. } => {
                 first.contains_plugin_block(target) || second.contains_plugin_block(target)
             }
@@ -355,13 +371,15 @@ impl LayoutNode {
     }
 
     /// Replace this daemon's pane ids according to `map`, dropping panes that map to `None`;
-    /// remote leaves, browser surfaces, and plugin blocks stay. Returns `None` if the whole subtree disappears.
+    /// remote leaves, browser surfaces, plugin blocks, and unknown future nodes stay. Returns
+    /// `None` if the whole subtree disappears.
     pub fn remap(self, map: &dyn Fn(PaneId) -> Option<PaneId>) -> Option<LayoutNode> {
         match self {
             LayoutNode::Pane { id, host: None } => map(id).map(LayoutNode::local),
             remote @ LayoutNode::Pane { .. } => Some(remote),
             browser @ LayoutNode::Browser { .. } => Some(browser),
             block @ LayoutNode::PluginBlock { .. } => Some(block),
+            other @ LayoutNode::Unknown => Some(other),
             LayoutNode::Split {
                 dir,
                 ratio,
@@ -429,6 +447,7 @@ impl LayoutNode {
                     pane,
                 })
             }
+            other @ LayoutNode::Unknown => Some(other),
             LayoutNode::Split {
                 dir,
                 ratio,
@@ -505,7 +524,7 @@ impl Layout {
     pub fn validate_browsers(&self) -> Result<(), String> {
         fn check_node(node: &LayoutNode) -> Result<(), String> {
             match node {
-                LayoutNode::Pane { .. } => Ok(()),
+                LayoutNode::Pane { .. } | LayoutNode::Unknown => Ok(()),
                 LayoutNode::Browser { id, url, .. } => {
                     crate::validate_browser_id(id)?;
                     crate::validate_browser_url(url)?;
@@ -538,13 +557,8 @@ impl Layout {
             for b in &tab.floating_browsers {
                 crate::validate_browser_id(&b.id)?;
                 crate::validate_browser_url(&b.url)?;
-                let [_, _, w, h] = b.frame;
-                if !b.frame.iter().all(|v| v.is_finite())
-                    || w <= 0.0
-                    || h <= 0.0
-                    || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
-                {
-                    return Err("floating browsers need a finite, non-empty frame".into());
+                if !valid_floating_frame(b.frame, b.chip) {
+                    return Err("floating browsers need frame fractions in 0..=1".into());
                 }
             }
             for b in &tab.floating_plugin_blocks {
@@ -556,13 +570,8 @@ impl Layout {
                     b.icon.as_deref(),
                     b.host.as_deref(),
                 )?;
-                let [_, _, w, h] = b.frame;
-                if !b.frame.iter().all(|v| v.is_finite())
-                    || w <= 0.0
-                    || h <= 0.0
-                    || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
-                {
-                    return Err("floating plugin blocks need a finite, non-empty frame".into());
+                if !valid_floating_frame(b.frame, b.chip) {
+                    return Err("floating plugin blocks need frame fractions in 0..=1".into());
                 }
             }
             if let Some(origins) = &tab.wall {
@@ -645,6 +654,16 @@ pub(crate) fn validate_plugin_block_fields(
     Ok(())
 }
 
+/// Validates normalized `[x, y, width, height]` floating card fractions and optional `[x, y]`
+/// minimized chip coordinates against `0.0..=1.0`, requiring positive width and height.
+pub(crate) fn valid_floating_frame(frame: [f64; 4], chip: Option<[f64; 2]>) -> bool {
+    let [_, _, w, h] = frame;
+    frame.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        && w > 0.0
+        && h > 0.0
+        && chip.is_none_or(|c| c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)))
+}
+
 fn valid_floating_plugin_block(b: &FloatingPluginBlock) -> bool {
     if validate_plugin_block_fields(
         &b.id,
@@ -658,11 +677,7 @@ fn valid_floating_plugin_block(b: &FloatingPluginBlock) -> bool {
     {
         return false;
     }
-    let [_, _, w, h] = b.frame;
-    b.frame.iter().all(|v| v.is_finite())
-        && w > 0.0
-        && h > 0.0
-        && b.chip.is_none_or(|c| c.iter().all(|v| v.is_finite()))
+    valid_floating_frame(b.frame, b.chip)
 }
 
 fn valid_floating_browser(b: &mut FloatingBrowser) -> bool {
@@ -673,11 +688,7 @@ fn valid_floating_browser(b: &mut FloatingBrowser) -> bool {
         return false;
     };
     b.url = normalized;
-    let [_, _, w, h] = b.frame;
-    b.frame.iter().all(|v| v.is_finite())
-        && w > 0.0
-        && h > 0.0
-        && b.chip.is_none_or(|c| c.iter().all(|v| v.is_finite()))
+    valid_floating_frame(b.frame, b.chip)
 }
 
 fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
@@ -685,6 +696,7 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
         .filter_map(|mut t| {
             t.floating_browsers.retain_mut(valid_floating_browser);
             t.floating_plugin_blocks.retain(valid_floating_plugin_block);
+            let mut promoted_block_id = None;
             let root = match t.root.retain_valid_browsers() {
                 Some(root) => root,
                 None => {
@@ -703,6 +715,7 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
                         }
                     } else {
                         let pb = t.floating_plugin_blocks.pop()?;
+                        promoted_block_id = Some(pb.id.clone());
                         LayoutNode::PluginBlock {
                             id: pb.id,
                             plugin: pb.plugin,
@@ -744,6 +757,12 @@ fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
                 && !t.floating_plugin_blocks.iter().any(|b| b.id == fpb)
             {
                 t.focused_plugin_block = None;
+            }
+            if t.focused_plugin_block.is_none()
+                && t.focused_browser.is_none()
+                && let Some(id) = promoted_block_id
+            {
+                t.focused_plugin_block = Some(id);
             }
             if let Some(zpb) = t.zoomed_plugin_block.as_deref()
                 && !tiled_blocks.contains(&zpb)
@@ -772,6 +791,7 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
     tabs.into_iter()
         .filter_map(|mut t| {
             t.floating.retain(|f| f.host.is_some() || keep(f.id));
+            let mut promoted_block_id = None;
             let root = match t.root.remap(&|id| keep(id).then_some(id)) {
                 Some(root) => root,
                 // The splits are gone: the frontmost floating pane (or floating browser / plugin
@@ -792,6 +812,7 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
                         }
                     } else {
                         let pb = t.floating_plugin_blocks.pop()?;
+                        promoted_block_id = Some(pb.id.clone());
                         LayoutNode::PluginBlock {
                             id: pb.id,
                             plugin: pb.plugin,
@@ -833,6 +854,12 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
                 && !t.floating_plugin_blocks.iter().any(|b| b.id == fpb)
             {
                 t.focused_plugin_block = None;
+            }
+            if t.focused_plugin_block.is_none()
+                && t.focused_browser.is_none()
+                && let Some(id) = promoted_block_id
+            {
+                t.focused_plugin_block = Some(id);
             }
             if let Some(zpb) = t.zoomed_plugin_block.as_deref()
                 && !tiled_blocks.contains(&zpb)
@@ -1564,7 +1591,144 @@ mod tests {
             &l.windows[0].tabs[0].root,
             LayoutNode::PluginBlock { id, .. } if id == "blk-float"
         ));
+        assert_eq!(
+            l.windows[0].tabs[0].focused_plugin_block.as_deref(),
+            Some("blk-float")
+        );
         assert!(l.windows[0].tabs[0].floating_plugin_blocks.is_empty());
         assert!(!l.windows[0].tabs[0].floating_hidden);
+    }
+
+    #[test]
+    fn frontmost_floating_plugin_block_promotes_when_tiled_root_vanishes() {
+        let block = |id: &str| FloatingPluginBlock {
+            id: id.into(),
+            plugin: "plugin:demo".into(),
+            kind: "notes".into(),
+            title: id.into(),
+            icon: None,
+            host: None,
+            pane: None,
+            frame: [0.1, 0.1, 0.5, 0.5],
+            zoomed: false,
+            minimized: false,
+            chip: None,
+        };
+        let mut l = Layout {
+            windows: vec![WindowLayout {
+                tabs: vec![TabLayout {
+                    title: None,
+                    root: LayoutNode::local(1),
+                    focused: 1,
+                    zoomed: Some(1),
+                    handoff: None,
+                    wall: None,
+                    floating: Vec::new(),
+                    floating_hidden: false,
+                    pinned: false,
+                    muted: false,
+                    unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
+                    floating_plugin_blocks: vec![block("blk-back"), block("blk-front")],
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        l.retain_panes(&|_| false);
+        let tab = &l.windows[0].tabs[0];
+        assert!(matches!(
+            &tab.root,
+            LayoutNode::PluginBlock { id, .. } if id == "blk-front"
+        ));
+        assert_eq!(tab.floating_plugin_blocks.len(), 1);
+        assert_eq!(tab.floating_plugin_blocks[0].id, "blk-back");
+        assert_eq!(tab.focused_plugin_block.as_deref(), Some("blk-front"));
+        assert_eq!(tab.zoomed, None);
+    }
+
+    #[test]
+    fn floating_block_and_browser_frames_enforce_unit_fractions() {
+        let mut l = Layout {
+            windows: vec![WindowLayout {
+                tabs: vec![TabLayout {
+                    title: None,
+                    root: LayoutNode::local(1),
+                    focused: 1,
+                    zoomed: None,
+                    handoff: None,
+                    wall: None,
+                    floating: Vec::new(),
+                    floating_hidden: false,
+                    pinned: false,
+                    muted: false,
+                    unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
+                    floating_plugin_blocks: vec![FloatingPluginBlock {
+                        id: "blk-1".into(),
+                        plugin: "plugin:demo".into(),
+                        kind: "notes".into(),
+                        title: "Notes".into(),
+                        icon: None,
+                        host: None,
+                        pane: None,
+                        frame: [0.1, 0.1, 0.5, 0.5],
+                        zoomed: false,
+                        minimized: false,
+                        chip: Some([0.2, 0.8]),
+                    }],
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(l.validate_browsers().is_ok());
+        for bad in [
+            [-0.1, 0.1, 0.5, 0.5],
+            [0.1, 1.1, 0.5, 0.5],
+            [0.1, 0.1, 1.2, 0.5],
+            [0.1, 0.1, 0.0, 0.5],
+            [0.1, 0.1, 0.5, f64::NAN],
+        ] {
+            l.windows[0].tabs[0].floating_plugin_blocks[0].frame = bad;
+            assert!(l.validate_browsers().is_err(), "expected error for {bad:?}");
+        }
+        l.windows[0].tabs[0].floating_plugin_blocks[0].frame = [0.1, 0.1, 0.5, 0.5];
+        l.windows[0].tabs[0].floating_plugin_blocks[0].chip = Some([1.2, 0.5]);
+        assert!(l.validate_browsers().is_err());
+        l.sanitize_browsers();
+        assert!(l.windows[0].tabs[0].floating_plugin_blocks.is_empty());
+    }
+
+    #[test]
+    fn unknown_layout_node_does_not_reject_entire_layout() {
+        let raw = r#"{
+            "windows": [{
+                "tabs": [{
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": 1 },
+                        "second": { "type": "future_surface", "id": "x-1" }
+                    },
+                    "focused": 1
+                }]
+            }]
+        }"#;
+        let mut layout: Layout = serde_json::from_str(raw).unwrap();
+        assert!(layout.validate_browsers().is_ok());
+        assert_eq!(layout.panes(), vec![1]);
+        layout.retain_panes(&|_| false);
+        assert_eq!(layout.windows.len(), 1);
+        assert_eq!(layout.windows[0].tabs[0].root, LayoutNode::Unknown);
     }
 }

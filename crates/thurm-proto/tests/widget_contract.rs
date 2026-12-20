@@ -11,8 +11,9 @@ use thurm_proto::ext::{
     PanelActionInvoke, PanelActionNotice, PanelSpec, ProgressStyle, StatItem, TabItem,
     TableAlign, TableColumn, TableRow, TextStyle,
     WidgetNode, WidgetsChangedKind, WidgetsChangedNotice, WidgetsSnapshot, BLOCK_MAX_ARGS_BYTES,
-    BLOCK_MAX_DOCK_NODES, BLOCK_MAX_NODES, BLOCK_MAX_OPEN_PER_PLUGIN, BLOCK_MAX_OPEN_TOTAL,
-    BLOCK_MAX_RENDER_JSON_BYTES, BLOCK_MAX_SAVED_STATE_BYTES, BLOCK_MAX_TYPES_PER_PLUGIN,
+    BLOCK_MAX_DOCK_NODES, BLOCK_MAX_FILE_BYTES, BLOCK_MAX_NODES, BLOCK_MAX_OPEN_PER_PLUGIN,
+    BLOCK_MAX_OPEN_TOTAL, BLOCK_MAX_RENDER_JSON_BYTES, BLOCK_MAX_SAVED_STATE_BYTES,
+    BLOCK_MAX_TYPES_PER_PLUGIN,
     WIDGET_MAX_ACTION_ARGS_BYTES, WIDGET_MAX_BADGES_PER_PANE, WIDGET_MAX_BADGES_PER_PLUGIN,
     WIDGET_MAX_BADGES_TOTAL, WIDGET_MAX_CODE_BYTES, WIDGET_MAX_DEPTH, WIDGET_MAX_DIFF_BYTES,
     WIDGET_MAX_GLOBAL_BADGES, WIDGET_MAX_GLOBAL_PANELS, WIDGET_MAX_ICON_BYTES, WIDGET_MAX_ID_BYTES,
@@ -367,14 +368,96 @@ fn extended_nodes_and_blocks_match_contract() {
     let nodes: Vec<WidgetNode> =
         serde_json::from_value(fixture["extended_nodes"].clone()).unwrap();
     assert_eq!(nodes.len(), 7);
-    assert!(matches!(&nodes[4], WidgetNode::Table { columns, .. } if columns[2].align == TableAlign::Right));
+    assert!(matches!(
+        &nodes[0],
+        WidgetNode::Tabs { id, tabs, active }
+            if id == "view-tabs"
+                && active.as_deref() == Some("overview")
+                && tabs.len() == 2
+                && tabs[0].icon.as_deref() == Some("waveform.path.ecg")
+                && tabs[1].badge.as_deref() == Some("3")
+    ));
+    assert!(matches!(
+        &nodes[1],
+        WidgetNode::Stats { items }
+            if items.len() == 2
+                && items[0].delta.as_deref() == Some("+1")
+                && items[0].tone == BadgeTone::Accent
+                && items[0].icon.as_deref() == Some("git-pull-request")
+                && items[1].tone == BadgeTone::Success
+    ));
+    assert!(matches!(
+        &nodes[2],
+        WidgetNode::Badge { text, tone: BadgeTone::Success, icon }
+            if text == "CI green" && icon.as_deref() == Some("checkmark.circle")
+    ));
+    assert!(matches!(
+        &nodes[3],
+        WidgetNode::Input { id, value, placeholder, submit_label }
+            if id == "filter-input"
+                && value == "status:open"
+                && placeholder.as_deref() == Some("Filter issues...")
+                && submit_label.as_deref() == Some("Apply")
+    ));
+    assert!(matches!(
+        &nodes[4],
+        WidgetNode::Table {
+            id,
+            columns,
+            rows,
+            empty_text,
+            selectable: true,
+            selected_row,
+        } if id.as_deref() == Some("items-table")
+            && empty_text.as_deref() == Some("No rows")
+            && selected_row.as_deref() == Some("row-1")
+            && columns.len() == 3
+            && columns[0].width_weight == Some(2.0)
+            && columns[2].align == TableAlign::Right
+            && rows.len() == 2
+            && rows[0].id.as_deref() == Some("row-1")
+            && rows[0].tone == BadgeTone::Success
+    ));
+    assert!(matches!(
+        &nodes[5],
+        WidgetNode::Code { lang, start_line: Some(10), text }
+            if lang.as_deref() == Some("rust") && text.contains("println!")
+    ));
+    assert!(matches!(
+        &nodes[6],
+        WidgetNode::Diff { path, text }
+            if path.as_deref() == Some("src/main.rs") && text.contains("@@ -1,2 +1,2 @@")
+    ));
+    let round_tripped: Vec<WidgetNode> =
+        serde_json::from_value(serde_json::to_value(&nodes).unwrap()).unwrap();
+    assert_eq!(round_tripped, nodes);
+
+    // Full-pane blocks accept all extended controls; inspector panels reject interactive controls
+    // that have no event route (tabs, input, selectable table).
+    validate_block_render_params(&BlockRenderParams {
+        id: "ext".into(),
+        nodes: nodes.clone(),
+        ..Default::default()
+    })
+    .unwrap();
     let spec = PanelSpec {
         id: "ext".into(),
         title: "Extended".into(),
         nodes: nodes.clone(),
         ..Default::default()
     };
-    validate_panel_spec(&spec).unwrap();
+    assert!(validate_panel_spec(&spec).is_err());
+
+    // Snapshot file bound must cover all open blocks at max saved state + args + metadata.
+    let min_file_bytes = (BLOCK_MAX_OPEN_TOTAL as u64)
+        * ((BLOCK_MAX_SAVED_STATE_BYTES + BLOCK_MAX_ARGS_BYTES + 1024) as u64);
+    assert!(BLOCK_MAX_FILE_BYTES >= min_file_bytes);
+
+    // BlockStateSaveParams requires an explicit `state` field (null is valid).
+    assert!(serde_json::from_str::<BlockStateSaveParams>(r#"{"id":"blk-1"}"#).is_err());
+    let null_state: BlockStateSaveParams =
+        serde_json::from_str(r#"{"id":"blk-1","state":null}"#).unwrap();
+    assert_eq!(null_state.state, Value::Null);
 
     let block: BlockInfo = serde_json::from_value(fixture["block_sample"].clone()).unwrap();
     assert_eq!(block.id, "blk-1");
@@ -425,11 +508,12 @@ fn extended_nodes_and_blocks_match_contract() {
 
 #[test]
 fn extended_nodes_and_block_validation_rejects_invalid_cases() {
-    // 1. Table: empty columns, duplicate row id, cell overflow, bad width_weight.
+    // 1. Table: empty columns, duplicate row id, cell overflow, bad width_weight, weight sum overflow.
     let bad_table_empty_cols = PanelSpec {
         id: "t1".into(),
         title: "T".into(),
         nodes: vec![WidgetNode::Table {
+            id: None,
             columns: vec![],
             rows: vec![],
             empty_text: None,
@@ -440,10 +524,75 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
     };
     assert!(validate_panel_spec(&bad_table_empty_cols).is_err());
 
-    let bad_table_dup_row = PanelSpec {
-        id: "t2".into(),
+    // Non-selectable table without id is allowed in inspector panels.
+    let ok_panel_table = PanelSpec {
+        id: "t-ok".into(),
         title: "T".into(),
         nodes: vec![WidgetNode::Table {
+            id: None,
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: Some(1.0),
+            }],
+            rows: vec![TableRow {
+                id: Some("r1".into()),
+                cells: vec!["a".into()],
+                tone: BadgeTone::Neutral,
+            }],
+            empty_text: None,
+            selectable: false,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    validate_panel_spec(&ok_panel_table).unwrap();
+
+    // Selectable table without id is rejected in blocks, and selectable tables are rejected in panels.
+    let bad_selectable_no_id = BlockRenderParams {
+        id: "blk-1".into(),
+        nodes: vec![WidgetNode::Table {
+            id: None,
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: None,
+            }],
+            rows: vec![],
+            empty_text: None,
+            selectable: true,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_block_render_params(&bad_selectable_no_id).is_err());
+
+    let bad_panel_selectable = PanelSpec {
+        id: "t-sel".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            id: Some("tbl".into()),
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: None,
+            }],
+            rows: vec![],
+            empty_text: None,
+            selectable: true,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_panel_selectable).is_err());
+
+    let bad_table_dup_row = BlockRenderParams {
+        id: "t2".into(),
+        nodes: vec![WidgetNode::Table {
+            id: Some("tbl-dup-row".into()),
             columns: vec![TableColumn {
                 id: "c1".into(),
                 label: "Name".into(),
@@ -460,12 +609,37 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
         }],
         ..Default::default()
     };
-    assert!(validate_panel_spec(&bad_table_dup_row).is_err());
+    assert!(validate_block_render_params(&bad_table_dup_row).is_err());
+
+    let bad_table_cell_overflow = PanelSpec {
+        id: "t-cells".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            id: None,
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "Name".into(),
+                align: TableAlign::Left,
+                width_weight: Some(1.0),
+            }],
+            rows: vec![TableRow {
+                id: Some("r1".into()),
+                cells: vec!["a".into(), "extra".into()],
+                tone: BadgeTone::Neutral,
+            }],
+            empty_text: None,
+            selectable: false,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_table_cell_overflow).is_err());
 
     let bad_table_weight = PanelSpec {
         id: "t3".into(),
         title: "T".into(),
         nodes: vec![WidgetNode::Table {
+            id: None,
             columns: vec![TableColumn {
                 id: "c1".into(),
                 label: "Name".into(),
@@ -481,18 +655,56 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
     };
     assert!(validate_panel_spec(&bad_table_weight).is_err());
 
-    // 2. Tabs: empty items and duplicate tab id.
-    let bad_tabs_empty = PanelSpec {
-        id: "tabs1".into(),
+    let bad_table_weight_sum = PanelSpec {
+        id: "t-overflow".into(),
         title: "T".into(),
+        nodes: vec![WidgetNode::Table {
+            id: None,
+            columns: vec![
+                TableColumn {
+                    id: "c1".into(),
+                    label: "A".into(),
+                    align: TableAlign::Left,
+                    width_weight: Some(f64::MAX),
+                },
+                TableColumn {
+                    id: "c2".into(),
+                    label: "B".into(),
+                    align: TableAlign::Left,
+                    width_weight: Some(f64::MAX),
+                },
+            ],
+            rows: vec![],
+            empty_text: None,
+            selectable: false,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_table_weight_sum).is_err());
+
+    // 2. Tabs: rejected in panels; empty items and duplicate tab id rejected in blocks.
+    let bad_tabs_panel = PanelSpec {
+        id: "tabs-panel".into(),
+        title: "T".into(),
+        nodes: vec![WidgetNode::Tabs {
+            id: "tb".into(),
+            tabs: vec![TabItem { id: "a".into(), label: "A".into(), icon: None, badge: None }],
+            active: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_tabs_panel).is_err());
+
+    let bad_tabs_empty = BlockRenderParams {
+        id: "tabs1".into(),
         nodes: vec![WidgetNode::Tabs { id: "tb".into(), tabs: vec![], active: None }],
         ..Default::default()
     };
-    assert!(validate_panel_spec(&bad_tabs_empty).is_err());
+    assert!(validate_block_render_params(&bad_tabs_empty).is_err());
 
-    let bad_tabs_dup = PanelSpec {
+    let bad_tabs_dup = BlockRenderParams {
         id: "tabs2".into(),
-        title: "T".into(),
         nodes: vec![WidgetNode::Tabs {
             id: "tb".into(),
             tabs: vec![
@@ -503,7 +715,7 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
         }],
         ..Default::default()
     };
-    assert!(validate_panel_spec(&bad_tabs_dup).is_err());
+    assert!(validate_block_render_params(&bad_tabs_dup).is_err());
 
     // 3. Code: invalid lang (spaces / injection) and oversized text.
     let bad_code_lang = PanelSpec {
@@ -574,10 +786,22 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
     };
     assert!(validate_panel_spec(&bad_badge).is_err());
 
-    // 7. Input: oversized value.
-    let bad_input = PanelSpec {
-        id: "i1".into(),
+    // 7. Input: rejected in panels; oversized value rejected in blocks.
+    let bad_input_panel = PanelSpec {
+        id: "i-panel".into(),
         title: "T".into(),
+        nodes: vec![WidgetNode::Input {
+            id: "inp".into(),
+            value: "ok".into(),
+            placeholder: None,
+            submit_label: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_panel_spec(&bad_input_panel).is_err());
+
+    let bad_input = BlockRenderParams {
+        id: "i1".into(),
         nodes: vec![WidgetNode::Input {
             id: "inp".into(),
             value: "x".repeat(WIDGET_MAX_INPUT_BYTES + 1),
@@ -586,7 +810,7 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
         }],
         ..Default::default()
     };
-    assert!(validate_panel_spec(&bad_input).is_err());
+    assert!(validate_block_render_params(&bad_input).is_err());
 
     // 8. Duplicate control IDs across nodes + dock must be rejected.
     let dup_btn = BlockRenderParams {
@@ -646,4 +870,36 @@ fn extended_nodes_and_block_validation_rejects_invalid_cases() {
         ..Default::default()
     };
     assert!(validate_block_render_params(&dup_tabs).is_err());
+
+    let dup_table = BlockRenderParams {
+        id: "blk-1".into(),
+        nodes: vec![WidgetNode::Table {
+            id: Some("tbl".into()),
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "A".into(),
+                align: TableAlign::Left,
+                width_weight: None,
+            }],
+            rows: vec![],
+            empty_text: None,
+            selectable: true,
+            selected_row: None,
+        }],
+        dock: vec![WidgetNode::Table {
+            id: Some("tbl".into()),
+            columns: vec![TableColumn {
+                id: "c1".into(),
+                label: "B".into(),
+                align: TableAlign::Left,
+                width_weight: None,
+            }],
+            rows: vec![],
+            empty_text: None,
+            selectable: true,
+            selected_row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(validate_block_render_params(&dup_table).is_err());
 }

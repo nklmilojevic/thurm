@@ -1,15 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  BLOCK_MAX_DOCK_NODES,
+  BLOCK_MAX_NODES,
   WIDGET_MAX_ACTION_ARGS_BYTES,
   WIDGET_MAX_BADGES_PER_PANE,
   WIDGET_MAX_BADGES_PER_PLUGIN,
   WIDGET_MAX_BADGES_TOTAL,
+  WIDGET_MAX_CODE_BYTES,
   WIDGET_MAX_DEPTH,
+  WIDGET_MAX_DIFF_BYTES,
+  WIDGET_MAX_DIFF_LINES,
   WIDGET_MAX_GLOBAL_BADGES,
   WIDGET_MAX_GLOBAL_PANELS,
   WIDGET_MAX_ICON_BYTES,
   WIDGET_MAX_ID_BYTES,
+  WIDGET_MAX_INPUT_BYTES,
+  WIDGET_MAX_LANG_BYTES,
   WIDGET_MAX_LIST_ITEMS,
   WIDGET_MAX_MARKDOWN_BYTES,
   WIDGET_MAX_NODES_PER_PANEL,
@@ -18,6 +25,10 @@ import {
   WIDGET_MAX_PANELS_TOTAL,
   WIDGET_MAX_PANEL_JSON_BYTES,
   WIDGET_MAX_SHORT_TEXT_BYTES,
+  WIDGET_MAX_STATS,
+  WIDGET_MAX_TABLE_COLUMNS,
+  WIDGET_MAX_TABLE_ROWS,
+  WIDGET_MAX_TABS,
   WIDGET_MAX_TITLE_BYTES,
   WIDGET_RATE_BURST,
   WIDGET_RATE_PER_SEC,
@@ -37,6 +48,7 @@ import {
   renderWidgetNode,
   sanitizeWidgetText,
   validateSafeWidgetUrl,
+  widgetIconGlyph,
   type PanelActionInvoke,
   type PanelInfo,
 } from "./widgets";
@@ -53,6 +65,9 @@ type MockNode = {
   rel: string;
   disabled: boolean;
   type: string;
+  value: string;
+  placeholder: string;
+  tabIndex?: number;
   hidden: boolean;
   dataset: Record<string, string>;
   attributes: Record<string, string>;
@@ -65,6 +80,9 @@ type MockNode = {
   readonly nextSibling: MockNode | null;
   children: MockNode[];
   onclick: (() => void) | null;
+  oninput: (() => void) | null;
+  onkeydown: ((e: { key: string; preventDefault: () => void }) => void) | null;
+  onsubmit: ((e: { preventDefault: () => void }) => void) | null;
   focus: () => void;
   remove: () => void;
   insertBefore: (newNode: MockNode, refNode: MockNode | null) => MockNode;
@@ -113,6 +131,8 @@ function makeMockDocument() {
       rel: "",
       disabled: false,
       type: "",
+      value: "",
+      placeholder: "",
       hidden: false,
       dataset: {},
       attributes: {},
@@ -132,6 +152,9 @@ function makeMockDocument() {
       },
       children: [],
       onclick: null,
+      oninput: null,
+      onkeydown: null,
+      onsubmit: null,
       focus() {
         doc.activeElement = this;
       },
@@ -891,6 +914,317 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
       expect(dockBtns).toHaveLength(1);
       dockBtns[0].onclick?.();
       expect(events).toContainEqual({ id: "blk-ext", kind: "button", control_id: "ok" });
+    });
+  });
+
+  test("extended bounds constants match widget_contract.json", () => {
+    expect(contract.extended_bounds).toMatchObject({
+      max_table_columns: WIDGET_MAX_TABLE_COLUMNS,
+      max_table_rows: WIDGET_MAX_TABLE_ROWS,
+      max_code_bytes: WIDGET_MAX_CODE_BYTES,
+      max_diff_bytes: WIDGET_MAX_DIFF_BYTES,
+      max_tabs: WIDGET_MAX_TABS,
+      max_stats: WIDGET_MAX_STATS,
+      max_input_bytes: WIDGET_MAX_INPUT_BYTES,
+      max_lang_bytes: WIDGET_MAX_LANG_BYTES,
+      block_max_nodes: BLOCK_MAX_NODES,
+      block_max_dock_nodes: BLOCK_MAX_DOCK_NODES,
+    });
+  });
+
+  test("display-only inspector panels omit interactive affordances for tabs, input, table, and list", () => {
+    const panel: PanelInfo = {
+      plugin: "plugin:readonly",
+      id: "ro-panel",
+      pane: 1,
+      title: "Readonly",
+      icon: null,
+      order: 0,
+      updated_seq: 1,
+      nodes: [
+        {
+          kind: "tabs",
+          id: "t1",
+          active: "a",
+          tabs: [
+            { id: "a", label: "Tab A", icon: null, badge: null },
+            { id: "b", label: "Tab B", icon: null, badge: null },
+          ],
+        },
+        {
+          kind: "input",
+          id: "q",
+          value: "hello",
+          placeholder: "Search...",
+          submit_label: "Go",
+        },
+        {
+          kind: "table",
+          id: "tbl-1",
+          selectable: true,
+          selected_row: "r1",
+          empty_text: null,
+          columns: [{ id: "c1", label: "Col", align: "left", width_weight: null }],
+          rows: [{ id: "r1", cells: ["val"], tone: "accent" }],
+        },
+        {
+          kind: "list",
+          title: "Items",
+          empty_text: null,
+          items: [{ id: "li-1", title: "One", subtitle: null, badge: null, icon: null, tone: "neutral" }],
+        },
+      ],
+    };
+
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginPanel(root as unknown as HTMLElement, panel, { onAction: () => {} });
+      expect(collectNodesByTag(root, "button")).toHaveLength(0);
+      expect(collectNodesByTag(root, "input")).toHaveLength(0);
+      expect(collectNodesByTag(root, "form")).toHaveLength(0);
+      const tabSpans = collectNodesByTag(root, "span").filter((s) => s.className.includes("widget-tab"));
+      expect(tabSpans.length).toBeGreaterThanOrEqual(2);
+      expect(tabSpans.every((s) => s.className.includes("readonly") && s.onclick === null)).toBe(true);
+      const trs = collectNodesByTag(root, "tr").filter((tr) => tr.dataset.rowId === "r1");
+      expect(trs).toHaveLength(1);
+      expect(trs[0].className).not.toContain("selectable");
+      expect(trs[0].tabIndex).toBeUndefined();
+      expect(trs[0].onclick).toBeNull();
+      const lis = collectNodesByTag(root, "li");
+      expect(lis).toHaveLength(1);
+      expect(lis[0].className).not.toContain("selectable");
+      expect(lis[0].tabIndex).toBeUndefined();
+      expect(lis[0].onclick).toBeNull();
+    });
+  });
+
+  test("plugin block dispatches list_select, keyboard table_select with control_id, column weights, and stat icons", () => {
+    const decoded = decodeBlockInfo({
+      id: "blk-interactive",
+      plugin: "plugin:dash",
+      kind: "dash",
+      title: "Dash",
+      nodes: [
+        {
+          kind: "list",
+          title: "PRs",
+          items: [{ id: "pr-42", title: "Fix bug" }],
+        },
+        {
+          kind: "table",
+          id: "services",
+          selectable: true,
+          selected_row: "svc-1",
+          columns: [
+            { id: "name", label: "Name", align: "left", width_weight: 2 },
+            { id: "cpu", label: "CPU", align: "right", width_weight: 1 },
+            { id: "mem", label: "Mem", align: "center", width_weight: 1 },
+          ],
+          rows: [
+            { id: "svc-1", cells: ["api", "12%", "1G"], tone: "success" },
+            { id: "svc-2", cells: ["worker", "88%", "4G"], tone: "warning" },
+          ],
+        },
+        {
+          kind: "table",
+          columns: [
+            { id: "a", label: "A", align: "left", width_weight: 1e308 },
+            { id: "b", label: "B", align: "right", width_weight: 1e308 },
+          ],
+          rows: [{ cells: ["x", "y"] }],
+        },
+        {
+          kind: "stats",
+          items: [
+            { label: "Open PRs", value: "4", delta: "+1", tone: "accent", icon: "git-pull-request" },
+            { label: "Throughput", value: "98/s", delta: "-2", tone: "danger", icon: "chart.bar" },
+          ],
+        },
+      ],
+      dock: [],
+    });
+    expect(decoded).not.toBeNull();
+    expect(widgetIconGlyph("git-pull-request")).not.toBeNull();
+    expect(widgetIconGlyph("chart.bar")).not.toBeNull();
+
+    const events: unknown[] = [];
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, decoded!, {
+        onAction: () => {},
+        onBlockEvent: (ev) => events.push(ev),
+      });
+
+      const li = collectNodesByTag(root, "li")[0];
+      expect(li.className).toContain("selectable");
+      expect(li.tabIndex).toBe(0);
+      expect(li.attributes.role).toBe("button");
+      li.onclick?.();
+      let prevented = false;
+      li.onkeydown?.({ key: "Enter", preventDefault: () => { prevented = true; } });
+      expect(prevented).toBe(true);
+
+      const tables = collectNodesByTag(root, "table");
+      expect(tables).toHaveLength(2);
+      expect(tables[0].className).toContain("weighted");
+      const cols0 = collectNodesByTag(tables[0], "col");
+      expect(cols0.map((c) => c.style.width)).toEqual(["50.00%", "25.00%", "25.00%"]);
+      const cols1 = collectNodesByTag(tables[1], "col");
+      expect(cols1.map((c) => c.style.width)).toEqual(["50.00%", "50.00%"]);
+
+      const svcRows = collectNodesByTag(tables[0], "tr").filter((tr) => tr.dataset.rowId);
+      expect(svcRows).toHaveLength(2);
+      expect(svcRows[0].className).toContain("selected");
+      expect(svcRows[0].className).toContain("selectable");
+      expect(svcRows[0].attributes["aria-selected"]).toBe("true");
+      expect(svcRows[1].attributes["aria-selected"]).toBe("false");
+      expect(svcRows[1].tabIndex).toBe(0);
+      expect(svcRows[1].attributes.role).toBe("button");
+      svcRows[0].onclick?.();
+      let rowPrevented = false;
+      svcRows[1].onkeydown?.({ key: " ", preventDefault: () => { rowPrevented = true; } });
+      expect(rowPrevented).toBe(true);
+
+      const statIcons = collectNodesByTag(root, "span").filter((s) =>
+        s.className.includes("widget-stat-icon"),
+      );
+      expect(statIcons).toHaveLength(2);
+      expect(statIcons[0].textContent).toBe(widgetIconGlyph("git-pull-request")!);
+      expect(statIcons[1].textContent).toBe(widgetIconGlyph("chart.bar")!);
+    });
+
+    expect(events).toEqual([
+      { id: "blk-interactive", kind: "list_select", row_id: "pr-42" },
+      { id: "blk-interactive", kind: "list_select", row_id: "pr-42" },
+      { id: "blk-interactive", kind: "table_select", control_id: "services", row_id: "svc-1" },
+      { id: "blk-interactive", kind: "table_select", control_id: "services", row_id: "svc-2" },
+    ]);
+
+    const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+    for (const selector of [
+      ".widget-table.weighted",
+      ".widget-table th.align-center",
+      ".widget-table td.align-right",
+      ".widget-table tr.tone-accent",
+      ".widget-table tr.tone-success",
+      ".widget-table tr.tone-warning",
+      ".widget-table tr.tone-danger",
+      ".widget-stat-icon",
+      ".widget-stat-delta.tone-accent",
+      ".widget-stat-delta.tone-danger",
+      ".widget-diff-truncated",
+    ]) {
+      expect(css).toContain(selector);
+    }
+  });
+
+  test("caps diff DOM lines with truncation notice and classifies +++/--- inside hunks accurately", () => {
+    const hunkDiff = [
+      "diff --git a/a.rs b/a.rs",
+      "--- a/a.rs",
+      "+++ b/a.rs",
+      "@@ -1,2 +1,2 @@",
+      "---old comment",
+      "+++i;",
+      "diff --git a/b.rs b/b.rs",
+      "--- a/b.rs",
+      "+++ b/b.rs",
+    ].join("\n");
+
+    const hugeDiff = Array.from({ length: WIDGET_MAX_DIFF_LINES + 25 }, (_, i) => `+line ${i}`).join("\n");
+
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(
+        root as unknown as HTMLElement,
+        decodeBlockInfo({
+          id: "blk-diff",
+          plugin: "plugin:git",
+          kind: "diff",
+          title: "Diff",
+          nodes: [
+            { kind: "diff", path: "multi", text: hunkDiff },
+            { kind: "diff", path: "huge", text: hugeDiff },
+          ],
+          dock: [],
+        })!,
+        { onAction: () => {}, onBlockEvent: () => {} },
+      );
+
+      const diffBoxes = collectNodesByTag(root, "div").filter((d) => d.className === "widget-diff");
+      expect(diffBoxes).toHaveLength(2);
+      const lines = diffBoxes[0].children.filter((c) => c.className.startsWith("widget-diff-line"));
+      expect(lines[1].className).toBe("widget-diff-line"); // --- a/a.rs header
+      expect(lines[2].className).toBe("widget-diff-line"); // +++ b/a.rs header
+      expect(lines[3].className).toBe("widget-diff-line hunk");
+      expect(lines[4].className).toBe("widget-diff-line del"); // ---old comment inside hunk
+      expect(lines[5].className).toBe("widget-diff-line add"); // +++i; inside hunk
+      expect(lines[7].className).toBe("widget-diff-line"); // --- a/b.rs header
+      expect(lines[8].className).toBe("widget-diff-line"); // +++ b/b.rs header
+
+      const hugeLines = diffBoxes[1].children.filter((c) => c.className.startsWith("widget-diff-line"));
+      expect(hugeLines).toHaveLength(WIDGET_MAX_DIFF_LINES);
+      const trunc = diffBoxes[1].children.find((c) => c.className === "widget-diff-truncated");
+      expect(trunc?.textContent).toContain("25 more lines truncated");
+    });
+  });
+
+  test("preserves input drafts across block refreshes, clears on submit, and sets persistent aria-label", () => {
+    const makeBlock = (value: string) =>
+      decodeBlockInfo({
+        id: "blk-form",
+        plugin: "plugin:form",
+        kind: "form",
+        title: "Form",
+        nodes: [
+          {
+            kind: "input",
+            id: "filter",
+            value,
+            placeholder: "Filter items...",
+            submit_label: "Apply",
+          },
+        ],
+        dock: [],
+      })!;
+
+    const events: unknown[] = [];
+    withMockDocument(() => {
+      const container = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(container as unknown as HTMLElement, makeBlock("initial"), {
+        onAction: () => {},
+        onBlockEvent: (ev) => events.push(ev),
+      });
+
+      const input1 = collectNodesByTag(container, "input")[0];
+      expect(input1.value).toBe("initial");
+      expect(input1.attributes["aria-label"]).toBe("Filter items...");
+      input1.value = "unsaved draft";
+      input1.oninput?.();
+
+      // Re-render on refresh with server value: draft must survive.
+      renderPluginBlock(container as unknown as HTMLElement, makeBlock("initial"), {
+        onAction: () => {},
+        onBlockEvent: (ev) => events.push(ev),
+      });
+      const input2 = collectNodesByTag(container, "input")[0];
+      expect(input2.value).toBe("unsaved draft");
+
+      // Submit clears the draft so the next refresh applies the server's value.
+      const form2 = collectNodesByTag(container, "form")[0];
+      let prevented = false;
+      form2.onsubmit?.({ preventDefault: () => { prevented = true; } });
+      expect(prevented).toBe(true);
+      expect(events).toEqual([
+        { id: "blk-form", kind: "input", control_id: "filter", value: "unsaved draft" },
+      ]);
+
+      renderPluginBlock(container as unknown as HTMLElement, makeBlock("server-reset"), {
+        onAction: () => {},
+        onBlockEvent: (ev) => events.push(ev),
+      });
+      const input3 = collectNodesByTag(container, "input")[0];
+      expect(input3.value).toBe("server-reset");
     });
   });
 

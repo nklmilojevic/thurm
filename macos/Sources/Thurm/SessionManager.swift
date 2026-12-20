@@ -794,13 +794,19 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func makeController(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, title: String?,
                         frame: NSRect?, quick: Bool = false, floating: [FloatingPane]? = nil,
-                        floatingBrowsers: [FloatingBrowser]? = nil, floatingHidden: Bool? = nil,
-                        focusedBrowser: String? = nil, zoomedBrowser: String? = nil) -> TerminalWindowController {
+                        floatingBrowsers: [FloatingBrowser]? = nil,
+                        floatingPluginBlocks: [FloatingPluginBlock]? = nil,
+                        floatingHidden: Bool? = nil,
+                        focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+                        focusedPluginBlock: String? = nil, zoomedPluginBlock: String? = nil) -> TerminalWindowController {
         let c = TerminalWindowController(root: root, focused: focused, zoomed: zoomed, floating: floating ?? [],
                                          floatingBrowsers: floatingBrowsers ?? [],
+                                         floatingPluginBlocks: floatingPluginBlocks ?? [],
                                          floatingHidden: floatingHidden ?? false,
                                          focusedBrowser: focusedBrowser,
                                          zoomedBrowser: zoomedBrowser,
+                                         focusedPluginBlock: focusedPluginBlock,
+                                         zoomedPluginBlock: zoomedPluginBlock,
                                          title: title, contentSize: defaultContentSize(), quick: quick)
         if let frame = frame {
             c.window?.setFrame(frame, display: false)
@@ -1076,9 +1082,12 @@ final class SessionManager: NSObject, CoreDelegate {
                             let t = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey,
                                                    zoomed: tab.zoomedKey, title: tab.title, frame: nil,
                                                    floating: tab.floating, floatingBrowsers: tab.floatingBrowsers,
+                                                   floatingPluginBlocks: tab.floatingPluginBlocks,
                                                    floatingHidden: tab.floatingHidden,
                                                    focusedBrowser: tab.focusedBrowser,
-                                                   zoomedBrowser: tab.zoomedBrowser)
+                                                   zoomedBrowser: tab.zoomedBrowser,
+                                                   focusedPluginBlock: tab.focusedPluginBlock,
+                                                   zoomedPluginBlock: tab.zoomedPluginBlock)
                             t.adopt(tab)
                             attachAsTab(t, to: previous)
                             previous = t
@@ -1596,6 +1605,9 @@ final class SessionManager: NSObject, CoreDelegate {
     func controllerDidClose(_ c: TerminalWindowController) {
         c.isClosed = true
         pruneClosedBrowsers(c.tabs.flatMap(\.content.browserIds))
+        if !isTerminating && !isSwitchingWorkspace && !c.didTransferTabs {
+            pruneClosedPluginBlocks(c.tabs.flatMap(\.content.pluginBlockKeys))
+        }
         if c.isQuick { QuickTerminal.shared.controllerClosed(c) }
         if !isTerminating && !isSwitchingWorkspace && !c.isQuick && !regularControllers.isEmpty,
            c.workspaceID != 0,
@@ -1963,15 +1975,22 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func userClosePluginBlock(id: String, host: HostId) {
-        Extensions.shared.closeBlock(host: host, id: id)
-        removePluginBlockFromUI(id: id, host: host)
+        Extensions.shared.closeBlock(host: host, id: id) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                tlog("failed to close plugin block \(id) on \(host): \(error)")
+                return
+            }
+            self.removePluginBlockFromUI(id: id, host: host)
+        }
     }
 
     func removePluginBlockFromUI(id: String, host: HostId) {
+        let key = PluginBlockKey(host: host, id: id)
         let matchingTabs = liveTabs.filter { $0.content.containsPluginBlock(id, host: host) }
         for t in matchingTabs {
             guard let c = t.windowController else { continue }
-            let empty = t.content.removeSurface(.pluginBlock(id), teardownBrowser: false)
+            let empty = t.content.removeSurface(.pluginBlock(key), teardownBrowser: false)
             if empty {
                 if c.usesSingleWindowTabs && c.tabs.count > 1 {
                     _ = c.removeTab(t, detach: true)
@@ -1987,10 +2006,17 @@ final class SessionManager: NSObject, CoreDelegate {
             }
         }
         var hiddenChanged = false
+        let keepBlock: (PluginBlockSpec) -> Bool = { !($0.id == id && $0.effectiveHost == host) }
         for ws in workspaces where !isShown(ws) {
-            let next = retainTabs(ws.hiddenTabs, retainingPluginBlocks: { !($0.id == id && $0.effectiveHost == host) }) { _ in true }
+            let removedBeforeSelected = ws.hiddenTabs.prefix(ws.hiddenSelectedTab).filter {
+                retainTabs([$0], retainingPluginBlocks: keepBlock) { _ in true }.isEmpty
+            }.count
+            let next = retainTabs(ws.hiddenTabs, retainingPluginBlocks: keepBlock) { _ in true }
             if next != ws.hiddenTabs {
                 ws.hiddenTabs = next
+                ws.hiddenSelectedTab = next.isEmpty
+                    ? 0
+                    : min(max(0, ws.hiddenSelectedTab - removedBeforeSelected), next.count - 1)
                 hiddenChanged = true
             }
         }
@@ -2001,6 +2027,17 @@ final class SessionManager: NSObject, CoreDelegate {
         if !matchingTabs.isEmpty || hiddenChanged {
             focusChanged()
             scheduleLayoutSave()
+        }
+    }
+
+    func pruneClosedPluginBlocks(_ candidates: [PluginBlockKey]) {
+        guard !candidates.isEmpty else { return }
+        let live = Set(liveTabs.flatMap(\.content.pluginBlockKeys))
+        let cached = Set(workspaces.compactMap(\.cachedTabs).joined().flatMap(\.content.pluginBlockKeys))
+        let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
+        let kept = live.union(cached).union(hidden)
+        for key in Set(candidates) where !kept.contains(key) {
+            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id)
         }
     }
 

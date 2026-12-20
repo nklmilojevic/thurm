@@ -315,6 +315,7 @@
     },
     {
       "kind": "table",
+      "id": "items-table",
       "selectable": true,
       "selected_row": "row-1",
       "empty_text": "No rows",

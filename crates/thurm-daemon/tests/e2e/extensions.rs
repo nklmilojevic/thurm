@@ -4348,6 +4348,10 @@ fn plugin_blocks_tailnet_auth_and_lifecycle() {
     .unwrap();
     let upd = next(&ui_rx, notice::BLOCK_UPDATED);
     assert_eq!(upd["title"], "Live Overview");
+    assert_eq!(
+        upd["nodes"],
+        json!([{ "kind": "badge", "text": "ok", "tone": "success" }])
+    );
 
     // Non-owner cannot render or save state.
     assert!(call(&ui, method::BLOCKS_RENDER, json!({ "id": "blk-1", "nodes": [] })).is_err());

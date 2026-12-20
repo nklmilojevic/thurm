@@ -331,9 +331,16 @@ extension SessionManager {
             for pane in moved {
                 hiddenTabInspectorByPane.removeValue(forKey: pane)
             }
+            let hadPluginBlocks = !(tab.floatingPluginBlocks ?? []).isEmpty
+                || tab.focusedPluginBlock != nil
+                || tab.zoomedPluginBlock != nil
             let ws = makeWorkspace(name: tab.title, host: daemon)
             ws.hiddenTabs = [tab]
             openWorkspaceInNewWindow(ws)
+            if hadPluginBlocks,
+               let opened = controllerShowing(ws)?.selectedTab {
+                opened.content.applyLayout(tab)
+            }
             // Open the new window before closing an empty last window.
             for t in emptied {
                 guard let c = t.windowController else { continue }

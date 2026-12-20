@@ -5,8 +5,39 @@ import SwiftUI
 @MainActor
 final class PluginBlockHostView: NSView {
     var onKeyEvent: ((_ key: String, _ modifiers: [String]) -> Void)?
+    var onFocus: (() -> Void)?
+    private var firstResponderObservation: NSKeyValueObservation?
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        firstResponderObservation = nil
+        guard let window else { return }
+        firstResponderObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let window = self.window,
+                      let responder = window.firstResponder as? NSView,
+                      responder.isDescendant(of: self)
+                else { return }
+                self.onFocus?()
+            }
+        }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocus?()
+        }
+        return accepted
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onFocus?()
+        super.mouseDown(with: event)
+    }
 
     override func keyDown(with event: NSEvent) {
         guard let onKeyEvent else {
@@ -22,9 +53,22 @@ final class PluginBlockHostView: NSView {
 
         let keyName: String
         switch event.keyCode {
-        case 36: keyName = "Enter"
+        case 36, 76: keyName = "Enter"
         case 53: keyName = "Escape"
-        case 48: keyName = "Tab"
+        case 48:
+            if mods.isEmpty || mods == ["shift"] {
+                if let window, window.firstResponder === self {
+                    if mods.contains("shift") {
+                        window.selectPreviousKeyView(self)
+                    } else {
+                        window.selectNextKeyView(self)
+                    }
+                } else {
+                    super.keyDown(with: event)
+                }
+                return
+            }
+            keyName = "Tab"
         case 51: keyName = "Backspace"
         case 123: keyName = "Left"
         case 124: keyName = "Right"
@@ -53,11 +97,15 @@ final class PluginBlockPaneController: NSViewController {
     private(set) var spec: PluginBlockSpec
     private var model: PluginBlockViewModel
     private var hostingView: NSHostingView<PluginBlockSwiftUIView>?
+    private var hadInitialInfo: Bool
     var onClose: ((String) -> Void)?
+    var onFocus: (() -> Void)?
 
     init(spec: PluginBlockSpec, initialInfo: PluginBlockInfo? = nil) {
         self.blockID = spec.id
         self.spec = spec
+        self.hadInitialInfo = initialInfo != nil
+        let hasContent = initialInfo.map { !$0.nodes.isEmpty || !$0.dock.isEmpty } ?? false
         self.model = PluginBlockViewModel(
             block: initialInfo ?? PluginBlockInfo(
                 id: spec.id,
@@ -67,7 +115,8 @@ final class PluginBlockPaneController: NSViewController {
                 icon: spec.icon,
                 pane: spec.pane
             ),
-            chrome: SessionManager.shared.config.chrome
+            chrome: SessionManager.shared.config.chrome,
+            hasRendered: hasContent
         )
         super.init(nibName: nil, bundle: nil)
     }
@@ -75,6 +124,50 @@ final class PluginBlockPaneController: NSViewController {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    private var enclosingSplitView: TabContentView? {
+        var cursor: NSView? = view.superview
+        while let current = cursor {
+            if let split = current as? TabContentView {
+                return split
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    func claimFocus() {
+        if let onFocus {
+            onFocus()
+            return
+        }
+        guard let splitView = enclosingSplitView else { return }
+        let key = SurfaceKey.pluginBlock(PluginBlockKey(host: spec.effectiveHost, id: blockID))
+        if splitView.focusedSurface != key {
+            splitView.setFocusedSurface(key)
+        }
+    }
+
+    func requestClose() {
+        guard !model.isClosing else { return }
+        model.isClosing = true
+        model.closeError = nil
+        let host = spec.effectiveHost
+        let id = blockID
+        Extensions.shared.call("blocks.close", ["id": id], host: host) { [weak self] _, error in
+            guard let self else { return }
+            self.model.isClosing = false
+            if let error {
+                let message = PluginWidgetSanitizer.sanitizeText(
+                    error.isEmpty ? "Failed to close block." : error,
+                    maxBytes: PluginWidgetBounds.maxShortTextBytes
+                )
+                self.model.closeError = message.isEmpty ? "Failed to close block." : message
+                return
+            }
+            self.onClose?(self.blockID)
+        }
     }
 
     override func loadView() {
@@ -85,12 +178,20 @@ final class PluginBlockPaneController: NSViewController {
         hostView.onKeyEvent = { key, modifiers in
             Extensions.shared.sendBlockKey(host: host, id: id, key: key, modifiers: modifiers)
         }
+        hostView.onFocus = { [weak self] in
+            self?.claimFocus()
+        }
 
         let content = PluginBlockSwiftUIView(
             model: model,
             onClose: { [weak self] in
-                guard let self else { return }
-                self.onClose?(self.blockID)
+                self?.requestClose()
+            },
+            onDismissCloseError: { [weak self] in
+                self?.model.closeError = nil
+            },
+            onFocus: { [weak self] in
+                self?.claimFocus()
             },
             onEvent: { kind, controlId, value, rowId, tabId in
                 Extensions.shared.sendBlockEvent(
@@ -118,10 +219,23 @@ final class PluginBlockPaneController: NSViewController {
     }
 
     func update(block: PluginBlockInfo) {
+        let chromeChanged = spec.title != block.title || spec.icon != block.icon
+        let previousSeq = model.block.updatedSeq
         spec.title = block.title
         spec.icon = block.icon
         model.block = block
         model.isDisconnected = false
+        if !block.nodes.isEmpty || !block.dock.isEmpty || (hadInitialInfo && block.updatedSeq > previousSeq) {
+            model.hasRendered = true
+        }
+        hadInitialInfo = true
+        if chromeChanged {
+            if let splitView = enclosingSplitView {
+                splitView.refreshHeaders()
+                splitView.controller?.updateTitle()
+            }
+            SessionManager.shared.refreshSidebars()
+        }
     }
 
     func setDisconnected(_ disconnected: Bool) {
@@ -139,10 +253,14 @@ final class PluginBlockViewModel {
     var block: PluginBlockInfo
     var chrome: ChromePalette
     var isDisconnected = false
+    var isClosing = false
+    var closeError: String?
+    var hasRendered: Bool
 
-    init(block: PluginBlockInfo, chrome: ChromePalette) {
+    init(block: PluginBlockInfo, chrome: ChromePalette, hasRendered: Bool = false) {
         self.block = block
         self.chrome = chrome
+        self.hasRendered = hasRendered
     }
 }
 
@@ -150,6 +268,8 @@ final class PluginBlockViewModel {
 private struct PluginBlockSwiftUIView: View {
     let model: PluginBlockViewModel
     let onClose: () -> Void
+    let onDismissCloseError: () -> Void
+    let onFocus: () -> Void
     let onEvent: (
         _ kind: PluginBlockEventKind,
         _ controlId: String?,
@@ -161,21 +281,27 @@ private struct PluginBlockSwiftUIView: View {
     private var interaction: PluginWidgetInteraction {
         PluginWidgetInteraction(
             onButton: { buttonId in
+                onFocus()
                 onEvent(.button, buttonId, nil, nil, nil)
             },
             onInputSubmit: { controlId, value in
+                onFocus()
                 onEvent(.input, controlId, value, nil, nil)
             },
             onTabSelect: { controlId, tabId in
+                onFocus()
                 onEvent(.tab, controlId, nil, nil, tabId)
             },
-            onTableSelect: { rowId in
-                onEvent(.tableSelect, nil, nil, rowId, nil)
+            onTableSelect: { controlId, rowId in
+                onFocus()
+                onEvent(.tableSelect, controlId, nil, rowId, nil)
             },
             onListSelect: { itemId in
+                onFocus()
                 onEvent(.listSelect, nil, nil, itemId, nil)
             },
             onOpenURL: { url in
+                onFocus()
                 guard let safe = PluginWidgetSanitizer.sanitizeURL(url.absoluteString) else { return }
                 NSWorkspace.shared.open(safe)
             }
@@ -185,12 +311,13 @@ private struct PluginBlockSwiftUIView: View {
     var body: some View {
         let block = model.block
         let chrome = model.chrome
+        let cleanTitle = PluginWidgetSanitizer.sanitizeText(block.title, maxBytes: PluginWidgetBounds.maxTitleBytes)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: PluginWidgetIcons.resolveSFSymbol(block.icon))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.accent))
-                Text(PluginWidgetSanitizer.sanitizeText(block.title, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                Text(cleanTitle)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                     .lineLimit(1)
@@ -212,8 +339,13 @@ private struct PluginBlockSwiftUIView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(model.isClosing)
+                .opacity(model.isClosing ? 0.45 : 1.0)
+                .help("Close block")
+                .accessibilityLabel(cleanTitle.isEmpty ? "Close block" : "Close \(cleanTitle)")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -221,10 +353,37 @@ private struct PluginBlockSwiftUIView: View {
 
             Divider().background(Color(nsColor: chrome.stroke))
 
+            if let closeError = model.closeError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(nsColor: chrome.danger))
+                    Text(closeError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.danger))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(action: onDismissCloseError) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                    .accessibilityLabel("Dismiss close error")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: chrome.danger.withAlphaComponent(chrome.isDark ? 0.14 : 0.08)))
+                Divider().background(Color(nsColor: chrome.stroke))
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if block.nodes.isEmpty {
-                        Text("Waiting for block content…")
+                        Text(model.hasRendered ? "No content in this block." : "Waiting for block content…")
                             .font(.system(size: 12))
                             .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -235,7 +394,6 @@ private struct PluginBlockSwiftUIView: View {
                                 node: entry.element,
                                 depth: 1,
                                 chrome: chrome,
-                                maxNodes: PluginWidgetBounds.blockMaxNodes,
                                 interaction: interaction
                             )
                         }
@@ -248,20 +406,21 @@ private struct PluginBlockSwiftUIView: View {
 
             if !block.dock.isEmpty {
                 Divider().background(Color(nsColor: chrome.stroke))
-                HStack(spacing: 8) {
-                    ForEach(PluginWidgetIdentity.stableNodes(block.dock)) { entry in
-                        WidgetNodeView(
-                            node: entry.element,
-                            depth: 1,
-                            chrome: chrome,
-                            maxNodes: PluginWidgetBounds.blockMaxDockNodes,
-                            interaction: interaction
-                        )
+                ScrollView(.horizontal, showsIndicators: true) {
+                    HStack(spacing: 8) {
+                        ForEach(PluginWidgetIdentity.stableNodes(block.dock)) { entry in
+                            WidgetNodeView(
+                                node: entry.element,
+                                depth: 1,
+                                chrome: chrome,
+                                interaction: interaction
+                            )
+                        }
                     }
-                    Spacer(minLength: 0)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(minWidth: 0, alignment: .leading)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
                 .background(Color(nsColor: chrome.surface))
             }
         }

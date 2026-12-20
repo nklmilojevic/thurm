@@ -1227,6 +1227,19 @@ local function panel_key(panel_id, pane)
   return panel_id .. "\0"
 end
 
+local function copy_array(t, what)
+  check(type(t) == "table", "usage: " .. what .. " must be an array")
+  local n = #t
+  for k, _ in pairs(t) do
+    check(math.type(k) == "integer" and k >= 1 and k <= n, "usage: " .. what .. " must be an array")
+  end
+  local out = {}
+  for i = 1, n do
+    out[i] = t[i]
+  end
+  return out
+end
+
 local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
   check(type(nodes) == "table", usage)
   local n = #nodes
@@ -1248,14 +1261,7 @@ local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
     elseif node.kind == "list" then
       local items = {}
       if node.items ~= nil then
-        check(type(node.items) == "table", "usage: list.items must be an array")
-        local in_n = #node.items
-        for k, _ in pairs(node.items) do
-          check(math.type(k) == "integer" and k >= 1 and k <= in_n, "usage: list.items must be an array")
-        end
-        for j = 1, in_n do
-          items[j] = node.items[j]
-        end
+        items = copy_array(node.items, "list.items")
       end
       copy.items = P.array(items)
     elseif node.kind == "button" then
@@ -1265,26 +1271,31 @@ local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
       check(not (node.action ~= nil and node.on_click ~= nil),
         "usage: panel button cannot set both action and on_click")
       if node.on_click ~= nil then
+        check(callbacks ~= nil, "usage: block button cannot set on_click; handle clicks in block event()")
         check(type(node.on_click) == "function", "usage: button.on_click must be a function")
         callbacks[node.id] = node.on_click
       end
     elseif node.kind == "table" then
+      if node.id ~= nil then
+        check(type(node.id) == "string" and node.id ~= "", "usage: table.id must be a non-empty string")
+      end
+      if node.selectable == true then
+        check(type(node.id) == "string" and node.id ~= "", "usage: selectable table requires non-empty id")
+      end
       local cols = {}
       if node.columns ~= nil then
-        check(type(node.columns) == "table", "usage: table.columns must be an array")
-        for j = 1, #node.columns do cols[j] = node.columns[j] end
+        cols = copy_array(node.columns, "table.columns")
       end
       local rows = {}
       if node.rows ~= nil then
-        check(type(node.rows) == "table", "usage: table.rows must be an array")
-        for j = 1, #node.rows do
-          local r = node.rows[j]
+        local raw_rows = copy_array(node.rows, "table.rows")
+        for j = 1, #raw_rows do
+          local r = raw_rows[j]
+          check(type(r) == "table", "usage: table.rows entries must be tables")
           local rc = {}
           for k, v in pairs(r) do rc[k] = v end
-          if type(r.cells) == "table" then
-            local cells = {}
-            for ci = 1, #r.cells do cells[ci] = r.cells[ci] end
-            rc.cells = P.array(cells)
+          if r.cells ~= nil then
+            rc.cells = P.array(copy_array(r.cells, "table.row.cells"))
           end
           rows[j] = rc
         end
@@ -1294,15 +1305,13 @@ local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
     elseif node.kind == "tabs" then
       local tabs = {}
       if node.tabs ~= nil then
-        check(type(node.tabs) == "table", "usage: tabs.tabs must be an array")
-        for j = 1, #node.tabs do tabs[j] = node.tabs[j] end
+        tabs = copy_array(node.tabs, "tabs.tabs")
       end
       copy.tabs = P.array(tabs)
     elseif node.kind == "stats" then
       local items = {}
       if node.items ~= nil then
-        check(type(node.items) == "table", "usage: stats.items must be an array")
-        for j = 1, #node.items do items[j] = node.items[j] end
+        items = copy_array(node.items, "stats.items")
       end
       copy.items = P.array(items)
     end
@@ -1430,72 +1439,104 @@ end
 
 local block_defs = {}
 local block_instances = {}
+local BLOCK_MAX_PENDING_INTERACTIONS = 64
 
 thurm.block = {}
 
 local function render_block_instance(inst)
-  if inst.closed or inst.rendering then
+  if inst.closed then
+    return
+  end
+  if inst.rendering then
+    -- Ignore re-entrant calls from inside the same view/render coroutine,
+    -- but coalesce rerenders requested by another coroutine while a render is in flight.
+    if coroutine.running() ~= inst.render_co then
+      inst.render_pending = true
+    end
     return
   end
   inst.rendering = true
-  local ok, err = pcall(function()
-    local def = inst.def
-    local out = def.view(inst.state, inst.cx)
-    if inst.closed or type(out) ~= "table" then
-      return
+  inst.render_co = coroutine.running()
+  repeat
+    inst.render_pending = false
+    local ok, err = pcall(function()
+      local def = inst.def
+      local out = def.view(inst.state, inst.cx)
+      if inst.closed or type(out) ~= "table" then
+        return
+      end
+      local nodes = out.nodes
+      local dock = out.dock
+      local title = out.title
+      local icon = out.icon
+      if nodes == nil and out[1] ~= nil then
+        nodes = out
+        dock = nil
+        title = nil
+        icon = nil
+      end
+      local seen_buttons = {}
+      local wire_nodes = walk_widget_nodes(nodes or {}, seen_buttons, nil, "usage: block view must return nodes array")
+      local wire_dock = dock and walk_widget_nodes(dock, seen_buttons, nil, "usage: block dock must return nodes array") or P.array({})
+      if inst.closed then
+        return
+      end
+      call("blocks.render", {
+        id = inst.id,
+        title = title,
+        icon = icon,
+        nodes = wire_nodes,
+        dock = wire_dock,
+      })
+    end)
+    if not ok then
+      inst.rendering = false
+      inst.render_co = nil
+      inst.render_pending = false
+      error(err, 0)
     end
-    local nodes = out.nodes
-    local dock = out.dock
-    local title = out.title
-    local icon = out.icon
-    if nodes == nil and out[1] ~= nil then
-      nodes = out
-      dock = nil
-      title = nil
-      icon = nil
-    end
-    local wire_nodes = walk_widget_nodes(nodes or {}, {}, {}, "usage: block view must return nodes array")
-    local wire_dock = dock and walk_widget_nodes(dock, {}, {}, "usage: block dock must return nodes array") or P.array({})
-    if inst.closed then
-      return
-    end
-    call("blocks.render", {
-      id = inst.id,
-      title = title,
-      icon = icon,
-      nodes = wire_nodes,
-      dock = wire_dock,
-    })
-  end)
+  until inst.closed or not inst.render_pending
   inst.rendering = false
-  if not ok then
-    error(err, 0)
-  end
+  inst.render_co = nil
 end
 
 local function save_block_instance(inst)
-  if inst.closed or inst.saving then
+  if inst.closed then
     return
   end
   local def = inst.def
   if type(def.save) ~= "function" then
     return
   end
-  inst.saving = true
-  local ok, err = pcall(function()
-    local saved = def.save(inst.state)
-    if inst.closed then
-      return
+  if inst.saving then
+    if coroutine.running() ~= inst.save_co then
+      inst.save_pending = true
     end
-    call("blocks.state_save", {
-      id = inst.id,
-      state = saved == nil and thurm.json.null or saved,
-    })
-  end)
-  inst.saving = false
-  if not ok then
-    error(err, 0)
+    return
   end
+  inst.saving = true
+  inst.save_co = coroutine.running()
+  repeat
+    inst.save_pending = false
+    local ok, err = pcall(function()
+      local saved = def.save(inst.state)
+      if inst.closed then
+        return
+      end
+      call("blocks.state_save", {
+        id = inst.id,
+        state = saved == nil and thurm.json.null or saved,
+      })
+    end)
+    if not ok then
+      inst.saving = false
+      inst.save_co = nil
+      inst.save_pending = false
+      error(err, 0)
+    end
+  until inst.closed or not inst.save_pending
+  inst.saving = false
+  inst.save_co = nil
 end
 
 function thurm.block.define(id, def)
@@ -1560,6 +1601,40 @@ function thurm.block.list()
   return call("blocks.list", {})
 end
 
+local function dispatch_block_interaction(inst, notice_name, payload)
+  if inst.closed or block_instances[inst.id] ~= inst then
+    return
+  end
+  if notice_name == "block_invoke_event" then
+    if type(inst.def.event) ~= "function" then
+      return
+    end
+    local ok, err = pcall(inst.def.event, inst.state, payload.event, inst.cx)
+    if not ok then
+      P.log("error", "block event " .. inst.id .. ": " .. tostring(err))
+      return
+    end
+  elseif notice_name == "block_invoke_key" then
+    if type(inst.def.key) ~= "function" then
+      return
+    end
+    local ok, err = pcall(inst.def.key, inst.state, payload.key, inst.cx, payload.modifiers)
+    if not ok then
+      P.log("error", "block key " .. inst.id .. ": " .. tostring(err))
+      return
+    end
+  else
+    return
+  end
+  if inst.closed then
+    return
+  end
+  local rok, rerr = pcall(render_block_instance, inst)
+  if not rok then
+    P.log("error", "block render " .. inst.id .. ": " .. tostring(rerr))
+  end
+end
+
 P.set_block_hook(function(notice_name, payload)
   if type(payload) ~= "table" or type(payload.id) ~= "string" then
     return
@@ -1576,8 +1651,14 @@ P.set_block_hook(function(notice_name, payload)
       def = def,
       state = {},
       closed = false,
+      initializing = true,
+      pending_interactions = {},
       rendering = false,
+      render_co = nil,
+      render_pending = false,
       saving = false,
+      save_co = nil,
+      save_pending = false,
     }
     inst.cx = {
       id = id,
@@ -1586,11 +1667,14 @@ P.set_block_hook(function(notice_name, payload)
       render = function() render_block_instance(inst) end,
       save = function() save_block_instance(inst) end,
     }
-    -- Register before calling def.init so a close arriving while init yields marks inst.closed.
+    -- Register before calling def.init so a close arriving while init yields marks inst.closed
+    -- and interactions arriving while init yields are queued until init + initial render finish.
     block_instances[id] = inst
     if type(def.init) == "function" then
       local ok, st = pcall(def.init, inst.cx, payload.args, payload.saved)
       if not ok then
+        inst.initializing = false
+        inst.pending_interactions = nil
         if block_instances[id] == inst then
           block_instances[id] = nil
         end
@@ -1598,56 +1682,55 @@ P.set_block_hook(function(notice_name, payload)
         return
       end
       if inst.closed then
+        inst.initializing = false
+        inst.pending_interactions = nil
         return
       end
       if st ~= nil then inst.state = st end
     end
     if inst.closed then
+      inst.initializing = false
+      inst.pending_interactions = nil
       return
     end
     local ok, err = pcall(render_block_instance, inst)
     if not ok then
       P.log("error", "block render " .. id .. ": " .. tostring(err))
     end
-  elseif notice_name == "block_invoke_event" then
+    local pending = inst.pending_interactions
+    inst.initializing = false
+    inst.pending_interactions = nil
+    if not inst.closed and block_instances[id] == inst and pending then
+      for i = 1, #pending do
+        if inst.closed or block_instances[id] ~= inst then
+          break
+        end
+        local item = pending[i]
+        dispatch_block_interaction(inst, item.notice_name, item.payload)
+      end
+    end
+  elseif notice_name == "block_invoke_event" or notice_name == "block_invoke_key" then
     local inst = block_instances[id]
-    if not inst or inst.closed or type(inst.def.event) ~= "function" then
+    if not inst or inst.closed then
       return
     end
-    local ok, err = pcall(inst.def.event, inst.state, payload.event, inst.cx)
-    if not ok then
-      P.log("error", "block event " .. id .. ": " .. tostring(err))
+    if inst.initializing then
+      if inst.pending_interactions and #inst.pending_interactions < BLOCK_MAX_PENDING_INTERACTIONS then
+        inst.pending_interactions[#inst.pending_interactions + 1] = {
+          notice_name = notice_name,
+          payload = payload,
+        }
+      end
       return
     end
-    if inst.closed then
-      return
-    end
-    local rok, rerr = pcall(render_block_instance, inst)
-    if not rok then
-      P.log("error", "block render " .. id .. ": " .. tostring(rerr))
-    end
-  elseif notice_name == "block_invoke_key" then
-    local inst = block_instances[id]
-    if not inst or inst.closed or type(inst.def.key) ~= "function" then
-      return
-    end
-    local ok, err = pcall(inst.def.key, inst.state, payload.key, inst.cx, payload.modifiers)
-    if not ok then
-      P.log("error", "block key " .. id .. ": " .. tostring(err))
-      return
-    end
-    if inst.closed then
-      return
-    end
-    local rok, rerr = pcall(render_block_instance, inst)
-    if not rok then
-      P.log("error", "block render " .. id .. ": " .. tostring(rerr))
-    end
+    dispatch_block_interaction(inst, notice_name, payload)
   elseif notice_name == "block_invoke_close" then
     local inst = block_instances[id]
     block_instances[id] = nil
     if inst then
       inst.closed = true
+      inst.initializing = false
+      inst.pending_interactions = nil
       if type(inst.def.unmount) == "function" then
         local ok, err = pcall(inst.def.unmount, inst.state, inst.cx)
         if not ok then

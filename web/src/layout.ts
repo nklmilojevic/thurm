@@ -53,7 +53,7 @@ export type RawFloatingPluginBlock = {
   icon?: string;
   host?: string;
   pane?: number;
-  frame?: [number, number, number, number];
+  frame: [number, number, number, number];
   [k: string]: unknown;
 };
 
@@ -104,10 +104,24 @@ export type RawLayout = {
   [k: string]: unknown;
 };
 
+export type PlacedPluginBlock = {
+  node: Extract<LayoutNode, { type: "plugin_block" }>;
+  rect: Rect;
+};
+
 export type PanePlacement =
   | {
       kind: "split";
       siblingId: number;
+      dir: SplitDir;
+      ratio: number;
+      wasFirst: boolean;
+      workspaceId?: number;
+      title?: string | null;
+    }
+  | {
+      kind: "split_block";
+      siblingBlockId: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
@@ -167,18 +181,43 @@ export function containsLocalPane(n: LayoutNode, paneId: number): boolean {
   return containsLocalPane(n.first, paneId) || containsLocalPane(n.second, paneId);
 }
 
+export function containsPluginBlock(n: LayoutNode, blockId: string): boolean {
+  if (n.type === "plugin_block") return n.id === blockId;
+  if (n.type === "pane" || n.type === "browser") return false;
+  return containsPluginBlock(n.first, blockId) || containsPluginBlock(n.second, blockId);
+}
+
+function firstPluginBlock(n: LayoutNode): string | undefined {
+  if (n.type === "plugin_block") return n.id;
+  if (n.type === "pane" || n.type === "browser") return undefined;
+  return firstPluginBlock(n.first) ?? firstPluginBlock(n.second);
+}
+
 /**
- * Where each pane of a split tree goes in `r`; a remote host's panes go to `remote`. As in the
- * Mac app (SplitView's `init(layout:)`): `ratio` is `first`'s share, and `left`/`up` put
- * `second` on the left/top, `first` on the right/bottom.
+ * Where each pane of a split tree goes in `r`; a remote host's panes go to `remote`. When
+ * `pluginBlocks` is supplied, `plugin_block` leaves are reported there instead of `remote` so
+ * callers can mount plugin block views rather than remote-pane placeholders. As in the Mac app
+ * (SplitView's `init(layout:)`): `ratio` is `first`'s share, and `left`/`up` put `second` on the
+ * left/top, `first` on the right/bottom.
  */
-export function place(n: LayoutNode, r: Rect, out: Map<number, Rect>, remote: Rect[]) {
+export function place(
+  n: LayoutNode,
+  r: Rect,
+  out: Map<number, Rect>,
+  remote: Rect[],
+  pluginBlocks?: PlacedPluginBlock[],
+) {
   if (n.type === "pane") {
     if (n.host) remote.push(r);
     else out.set(n.id, r);
     return;
   }
-  if (n.type === "browser" || n.type === "plugin_block") {
+  if (n.type === "plugin_block") {
+    if (pluginBlocks) pluginBlocks.push({ node: n, rect: r });
+    else remote.push(r);
+    return;
+  }
+  if (n.type === "browser") {
     remote.push(r);
     return;
   }
@@ -196,8 +235,8 @@ export function place(n: LayoutNode, r: Rect, out: Map<number, Rect>, remote: Re
         { ...r, h: Math.round(r.h * share) },
         { ...r, y: r.y + Math.round(r.h * share), h: r.h - Math.round(r.h * share) },
       ];
-  place(before, a, out, remote);
-  place(after, b, out, remote);
+  place(before, a, out, remote, pluginBlocks);
+  place(after, b, out, remote, pluginBlocks);
 }
 
 /** Computes interactive divider descriptors matching `place` geometry. */
@@ -396,6 +435,8 @@ export function splitPane(
     tab.root = res.node;
     tab.focused = newPane;
     tab.zoomed = null;
+    if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+    if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
     return tab;
   });
 }
@@ -553,6 +594,8 @@ export function zoomPane(layout: RawLayout, paneId: number | null, tabPane?: num
     } else {
       tab.zoomed = paneId;
       tab.focused = paneId;
+      if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+      if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
     }
     return tab;
   });
@@ -576,18 +619,36 @@ export function resizeDivider(
   });
 }
 
-function findSplitSibling(
-  node: LayoutNode,
-  targetPane: number,
-): { siblingId: number; dir: SplitDir; ratio: number; wasFirst: boolean } | null {
+type SplitSiblingMatch =
+  | { kind: "split"; siblingId: number; dir: SplitDir; ratio: number; wasFirst: boolean }
+  | { kind: "split_block"; siblingBlockId: string; dir: SplitDir; ratio: number; wasFirst: boolean };
+
+function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMatch | null {
   if (node.type !== "split") return null;
+  const pick = (other: LayoutNode, wasFirst: boolean): SplitSiblingMatch | null => {
+    const sib = leaves(other)[0];
+    if (sib !== undefined) {
+      return { kind: "split", siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst };
+    }
+    const blockSib = firstPluginBlock(other);
+    if (blockSib !== undefined) {
+      return {
+        kind: "split_block",
+        siblingBlockId: blockSib,
+        dir: node.dir,
+        ratio: clampRatio(node.ratio),
+        wasFirst,
+      };
+    }
+    return null;
+  };
   if (node.first.type === "pane" && !node.first.host && node.first.id === targetPane) {
-    const sib = leaves(node.second)[0];
-    if (sib !== undefined) return { siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst: true };
+    const match = pick(node.second, true);
+    if (match) return match;
   }
   if (node.second.type === "pane" && !node.second.host && node.second.id === targetPane) {
-    const sib = leaves(node.first)[0];
-    if (sib !== undefined) return { siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst: false };
+    const match = pick(node.first, false);
+    if (match) return match;
   }
   return findSplitSibling(node.first, targetPane) ?? findSplitSibling(node.second, targetPane);
 }
@@ -600,7 +661,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
       if (!containsLocalPane(tab.root, paneId)) continue;
       const sib = findSplitSibling(tab.root, paneId);
       if (sib) {
-        return { kind: "split", ...sib, workspaceId: w.workspace, title: tab.title ?? null };
+        return { ...sib, workspaceId: w.workspace, title: tab.title ?? null };
       }
       return { kind: "tab", workspaceId: w.workspace, tabIndex: i, title: tab.title ?? null };
     }
@@ -612,7 +673,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
       if (!containsLocalPane(tab.root, paneId)) continue;
       const sib = findSplitSibling(tab.root, paneId);
       if (sib) {
-        return { kind: "split", ...sib, workspaceId: ws.id, title: tab.title ?? null };
+        return { ...sib, workspaceId: ws.id, title: tab.title ?? null };
       }
       return { kind: "tab", workspaceId: ws.id, tabIndex: i, title: tab.title ?? null };
     }
@@ -620,16 +681,18 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
   return null;
 }
 
+type SiblingTarget = { kind: "pane"; id: number } | { kind: "block"; id: string };
+
 function splitPaneWithOrder(
   node: LayoutNode,
-  siblingId: number,
+  sibling: SiblingTarget,
   restoredId: number,
   dir: SplitDir,
   ratio: number,
   restoredFirst: boolean,
 ): { node: LayoutNode; changed: boolean } {
   if (node.type === "pane") {
-    if (!node.host && node.id === siblingId) {
+    if (sibling.kind === "pane" && !node.host && node.id === sibling.id) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {
         node: {
@@ -644,22 +707,47 @@ function splitPaneWithOrder(
     }
     return { node, changed: false };
   }
-  if (node.type === "browser" || node.type === "plugin_block") return { node, changed: false };
-  const left = splitPaneWithOrder(node.first, siblingId, restoredId, dir, ratio, restoredFirst);
+  if (node.type === "plugin_block") {
+    if (sibling.kind === "block" && node.id === sibling.id) {
+      const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+      return {
+        node: {
+          type: "split",
+          dir,
+          ratio: clampRatio(ratio),
+          first: restoredFirst ? restoredLeaf : node,
+          second: restoredFirst ? node : restoredLeaf,
+        },
+        changed: true,
+      };
+    }
+    return { node, changed: false };
+  }
+  if (node.type === "browser") return { node, changed: false };
+  const left = splitPaneWithOrder(node.first, sibling, restoredId, dir, ratio, restoredFirst);
   if (left.changed) return { node: { ...node, first: left.node }, changed: true };
-  const right = splitPaneWithOrder(node.second, siblingId, restoredId, dir, ratio, restoredFirst);
+  const right = splitPaneWithOrder(node.second, sibling, restoredId, dir, ratio, restoredFirst);
   if (right.changed) return { node: { ...node, second: right.node }, changed: true };
   return { node, changed: false };
 }
 
 export function reinsertPane(layout: RawLayout, paneId: number, placement: PanePlacement | null): RawLayout {
-  if (placement?.kind === "split") {
+  if (placement?.kind === "split" || placement?.kind === "split_block") {
     let inserted = false;
+    const target: SiblingTarget =
+      placement.kind === "split"
+        ? { kind: "pane", id: placement.siblingId }
+        : { kind: "block", id: placement.siblingBlockId };
     const next = mapTabs(layout, (tab) => {
-      if (inserted || !containsLocalPane(tab.root, placement.siblingId)) return tab;
+      if (inserted) return tab;
+      const matches =
+        target.kind === "pane"
+          ? containsLocalPane(tab.root, target.id)
+          : containsPluginBlock(tab.root, target.id);
+      if (!matches) return tab;
       const res = splitPaneWithOrder(
         tab.root,
-        placement.siblingId,
+        target,
         paneId,
         placement.dir,
         placement.ratio,
@@ -670,6 +758,8 @@ export function reinsertPane(layout: RawLayout, paneId: number, placement: PaneP
         tab.root = res.node;
         tab.focused = paneId;
         tab.zoomed = null;
+        if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+        if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
       }
       return tab;
     });

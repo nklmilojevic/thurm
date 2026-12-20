@@ -659,9 +659,9 @@ final class PaneHeader: NSView {
             let summary: String?
             iconKind = nil
             switch surface {
-            case .pluginBlock(let id):
-                let spec = content?.blockControllers[id]?.spec
-                let block = Extensions.shared.pluginBlock(id: id, host: spec?.effectiveHost)
+            case .pluginBlock(let key):
+                let spec = content?.blockControllers[key]?.spec
+                let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost)
                 let symbol = PluginWidgetIcons.resolveSFSymbol(block?.icon ?? spec?.icon)
                 if icon.image == nil || icon.image?.name() != symbol {
                     icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Plugin Block")

@@ -889,7 +889,8 @@ final class PluginWidgetsTests: XCTestCase {
         } else {
             XCTFail("expected input node")
         }
-        if case .table(let cols, let rows, let emptyText, let selectable, let selectedRow) = nodes[4] {
+        if case .table(let id, let cols, let rows, let emptyText, let selectable, let selectedRow) = nodes[4] {
+            XCTAssertEqual(id, "items-table")
             XCTAssertEqual(cols.count, 3)
             XCTAssertEqual(cols[2].align, .right)
             XCTAssertEqual(rows.count, 2)
@@ -934,14 +935,99 @@ final class PluginWidgetsTests: XCTestCase {
 
         // SplitNode + LayoutNode pluginBlock roundtrip.
         let spec = block.toSpec(host: localHost)
+        let key = spec.key
         let tree = SplitNode.leaf(.local(1)).insertingSurface(.pluginBlock(spec), at: .pane(.local(1)), direction: .right)
         XCTAssertEqual(tree.pluginBlocks, [spec])
-        XCTAssertTrue(tree.containsPluginBlock("blk-1"))
+        XCTAssertTrue(tree.containsPluginBlock(key))
+        XCTAssertTrue(tree.containsPluginBlock("blk-1", host: localHost))
+        XCTAssertFalse(tree.containsPluginBlock("blk-1", host: "other-host"))
         let encoded = try JSONEncoder().encode(tree.layoutNode)
         let decoded = try JSONDecoder().decode(LayoutNode.self, from: encoded)
         XCTAssertEqual(decoded.pluginBlocks, [spec])
-        let removed = tree.removingSurface(.pluginBlock("blk-1"))
+        let restored = SplitNode(layout: decoded)
+        XCTAssertEqual(restored.pluginBlocks, [spec])
+        XCTAssertTrue(restored.containsPluginBlock(key))
+        let removed = restored.removingSurface(.pluginBlock(key))
         XCTAssertEqual(removed?.panes, [.local(1)])
         XCTAssertEqual(removed?.pluginBlocks, [])
+
+        // Host-scoped SurfaceKey distinguishes identical block IDs on different hosts.
+        let localKey = PluginBlockKey(host: nil, id: "blk-1")
+        let explicitLocalKey = PluginBlockKey(host: localHost, id: "blk-1")
+        let remoteKey = PluginBlockKey(host: "remote-box", id: "blk-1")
+        XCTAssertEqual(localKey, explicitLocalKey)
+        XCTAssertNotEqual(localKey, remoteKey)
+        XCTAssertEqual(SurfaceKey.pluginBlock(localKey).pluginBlockID, "blk-1")
+        XCTAssertEqual(SurfaceKey.pluginBlock(remoteKey).pluginBlockKey, remoteKey)
+    }
+
+    func testFloatingPluginBlockSanitizationMatchesDaemonBounds() {
+        let valid = FloatingPluginBlock(
+            id: "blk-valid",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Valid",
+            frame: [0.0, 0.25, 1.0, 0.5],
+            chip: [0.0, 0.9]
+        )
+        let offEdge = FloatingPluginBlock(
+            id: "blk-edge",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Edge",
+            frame: [-0.05, 1.05, 0.4, 0.3],
+            chip: [-0.1, 0.9]
+        )
+        let badChip = FloatingPluginBlock(
+            id: "blk-chip",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Bad Chip",
+            frame: [0.1, 0.1, 0.4, 0.3],
+            chip: [.nan, 0.5]
+        )
+        let emptyWidth = FloatingPluginBlock(
+            id: "blk-zero",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Zero",
+            frame: [0.1, 0.1, 0.0, 0.3]
+        )
+        let tab = TabLayout(
+            root: .pane(.local(1)),
+            focused: 1,
+            floatingPluginBlocks: [valid, offEdge, badChip, emptyWidth]
+        )
+        let sanitized = tab.sanitizingBrowsers()
+        XCTAssertEqual(sanitized?.floatingPluginBlocks?.map(\.id), ["blk-valid"])
+    }
+
+    func testRemoteLayoutExportIncludesLocalOnlyPluginBlockWindow() {
+        let localBlockTab = TabLayout(
+            root: .pluginBlock(PluginBlockSpec(id: "blk-local", plugin: "plugin:p", kind: "k", title: "Local")),
+            focused: 0,
+            focusedPluginBlock: "blk-local"
+        )
+        let base = Layout(
+            windows: [WindowLayout(frame: nil, tabs: [localBlockTab], selectedTab: 0, fullscreen: false, workspace: 1)],
+            workspaces: [WorkspaceLayout(id: 1, name: "Work", lastActive: 1, tabs: [], selectedTab: 0, host: nil)]
+        )
+        let updatedTab = TabLayout(
+            root: .pluginBlock(PluginBlockSpec(id: "blk-local", plugin: "plugin:p", kind: "k", title: "Updated", host: "box")),
+            focused: 0,
+            focusedPluginBlock: "blk-local"
+        )
+        let exported = RemoteLayoutTransform.exportLayout(
+            host: "box",
+            snapshots: [RemoteLayoutTransform.ExportWorkspaceSnapshot(
+                remoteID: 1,
+                name: "Work",
+                lastActive: Date(timeIntervalSince1970: 1),
+                tabs: [updatedTab],
+                selectedTab: 0
+            )],
+            base: base
+        )
+        XCTAssertEqual(exported?.windows.first?.tabs.first?.allPluginBlocks.first?.title, "Updated")
     }
 }

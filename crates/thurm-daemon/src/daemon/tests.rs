@@ -19817,6 +19817,7 @@ mod ai_and_replay_tests {
         assert_eq!(tab.zoomed_plugin_block.as_deref(), Some("blk-1"));
         assert_eq!(tab.floating_plugin_blocks.len(), 1);
         assert_eq!(tab.floating_plugin_blocks[0].id, "blk-float");
+        assert_eq!(tab.floating_plugin_blocks[0].frame, [0.1, 0.1, 0.4, 0.4]);
 
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);

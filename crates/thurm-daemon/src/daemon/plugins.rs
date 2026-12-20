@@ -85,6 +85,13 @@ impl Default for Plugins {
 }
 
 impl Plugins {
+    pub(super) fn is_script_client(&self, client_id: u64) -> bool {
+        self.instances
+            .lock()
+            .values()
+            .any(|i| i.client.id == client_id && i.plugin.is_none())
+    }
+
     pub(super) fn notify_stop(&self) {
         let mut stopped = self.stop_wake.0.lock();
         *stopped = true;

@@ -1923,6 +1923,16 @@ dialog.chat-lightbox::backdrop {
   background: var(--surface);
   border: 1px solid var(--overlay);
 }
+.widget-list-item.selectable {
+  cursor: pointer;
+}
+.widget-list-item.selectable:hover {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+.widget-list-item.selectable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .widget-list-icon { flex: none; font-size: 12px; }
 .widget-list-icon.tone-neutral { color: var(--muted); }
 .widget-list-icon.tone-accent { color: var(--accent); }
@@ -1997,12 +2007,25 @@ dialog.chat-lightbox::backdrop {
   border-collapse: collapse;
   font-size: 12px;
 }
+.widget-table.weighted {
+  table-layout: fixed;
+}
+.widget-table.weighted th,
+.widget-table.weighted td {
+  overflow-wrap: anywhere;
+}
 .widget-table th,
 .widget-table td {
   padding: 6px 10px;
   border-bottom: 1px solid var(--overlay);
   text-align: left;
 }
+.widget-table th.align-left,
+.widget-table td.align-left { text-align: left; }
+.widget-table th.align-center,
+.widget-table td.align-center { text-align: center; }
+.widget-table th.align-right,
+.widget-table td.align-right { text-align: right; }
 .widget-table th {
   font-size: 11px;
   font-weight: 600;
@@ -2010,10 +2033,34 @@ dialog.chat-lightbox::backdrop {
   background: color-mix(in srgb, var(--overlay) 55%, transparent);
 }
 .widget-table tr:last-child td { border-bottom: 0; }
+.widget-table tr.tone-neutral td { color: var(--text); }
+.widget-table tr.tone-accent td { color: var(--accent); }
+.widget-table tr.tone-success td { color: var(--ok); }
+.widget-table tr.tone-warning td { color: var(--warn); }
+.widget-table tr.tone-danger td { color: var(--error); }
+.widget-table tr.tone-accent:not(.selected) td {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.widget-table tr.tone-success:not(.selected) td {
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+}
+.widget-table tr.tone-warning:not(.selected) td {
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+.widget-table tr.tone-danger:not(.selected) td {
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+}
 .widget-table tr.selected td {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .widget-table tr.selectable { cursor: pointer; }
+.widget-table tr.selectable:hover td {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.widget-table tr.selectable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .widget-tabs {
   display: flex;
   gap: 4px;
@@ -2036,6 +2083,9 @@ dialog.chat-lightbox::backdrop {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--text);
   font-weight: 600;
+}
+.widget-tab.readonly {
+  cursor: default;
 }
 .widget-code {
   border: 1px solid var(--overlay);
@@ -2096,6 +2146,13 @@ dialog.chat-lightbox::backdrop {
   color: var(--error);
   background: color-mix(in srgb, var(--error) 14%, transparent);
 }
+.widget-diff-truncated {
+  padding: 5px 10px;
+  color: var(--muted);
+  font-style: italic;
+  border-top: 1px solid var(--overlay);
+  background: color-mix(in srgb, var(--overlay) 45%, transparent);
+}
 .widget-stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
@@ -2107,14 +2164,37 @@ dialog.chat-lightbox::backdrop {
   border: 1px solid var(--overlay);
   background: color-mix(in srgb, var(--overlay) 45%, transparent);
 }
+.widget-stat-label-row { display: flex; align-items: center; gap: 5px; }
+.widget-stat-icon { flex: none; font-size: 11px; line-height: 1; color: var(--muted); }
+.widget-stat-icon.tone-neutral { color: var(--muted); }
+.widget-stat-icon.tone-accent { color: var(--accent); }
+.widget-stat-icon.tone-success { color: var(--ok); }
+.widget-stat-icon.tone-warning { color: var(--warn); }
+.widget-stat-icon.tone-danger { color: var(--error); }
 .widget-stat-label { font-size: 11px; color: var(--muted); }
 .widget-stat-value-row { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; }
 .widget-stat-value { font-size: 16px; font-weight: 600; }
 .widget-stat-delta { font-size: 11px; font-weight: 600; }
+.widget-stat-delta.tone-neutral { color: var(--muted); }
+.widget-stat-delta.tone-accent { color: var(--accent); }
+.widget-stat-delta.tone-success { color: var(--ok); }
+.widget-stat-delta.tone-warning { color: var(--warn); }
+.widget-stat-delta.tone-danger { color: var(--error); }
 .widget-input-row {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.widget-input-readonly {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--overlay);
+  background: color-mix(in srgb, var(--overlay) 35%, transparent);
+  color: var(--text);
+  font-size: 12px;
+}
+.widget-input-readonly.placeholder {
+  color: var(--muted);
 }
 .widget-input {
   flex: 1;

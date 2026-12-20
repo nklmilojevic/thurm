@@ -604,7 +604,10 @@ fn strip_non_local_panes(node: LayoutNode, allowed: &HashSet<PaneId>) -> Option<
         LayoutNode::Pane { id, host: None } => {
             allowed.contains(&id).then_some(LayoutNode::local(id))
         }
-        LayoutNode::Pane { .. } | LayoutNode::Browser { .. } | LayoutNode::PluginBlock { .. } => None,
+        LayoutNode::Pane { .. }
+        | LayoutNode::Browser { .. }
+        | LayoutNode::PluginBlock { .. }
+        | LayoutNode::Unknown => None,
         LayoutNode::Split {
             dir,
             ratio,
@@ -627,51 +630,73 @@ fn strip_non_local_panes(node: LayoutNode, allowed: &HashSet<PaneId>) -> Option<
     }
 }
 
-fn filter_workspace_tabs(tabs: Vec<TabLayout>, allowed: &HashSet<PaneId>) -> Vec<TabLayout> {
-    tabs.into_iter()
-        .filter_map(|mut t| {
-            t.handoff = None;
-            t.floating_browsers.clear();
-            t.focused_browser = None;
-            t.zoomed_browser = None;
-            t.floating_plugin_blocks.clear();
-            t.focused_plugin_block = None;
-            t.zoomed_plugin_block = None;
-            t.floating
-                .retain(|f| f.host.is_none() && allowed.contains(&f.id));
-            let root = match strip_non_local_panes(t.root, allowed) {
-                Some(root) => root,
-                None => {
-                    let f = t.floating.pop()?;
-                    LayoutNode::local(f.id)
-                }
-            };
-            let mut tiled = Vec::new();
-            root.panes(&mut tiled);
-            if !tiled.contains(&t.focused) && !t.floating.iter().any(|f| f.id == t.focused) {
-                t.focused = tiled.first().copied().unwrap_or(0);
-            }
-            if t.zoomed.is_some_and(|z| !tiled.contains(&z)) {
-                t.zoomed = None;
-            }
-            t.root = root;
-            t.floating_hidden &= !t.floating.is_empty();
-            t.wall = t
-                .wall
-                .take()
-                .map(|origins| {
-                    origins
-                        .into_iter()
-                        .filter_map(|o| {
-                            let tab = filter_workspace_tabs(vec![o.tab], allowed).pop()?;
-                            Some(WallOrigin { tab, ..o })
-                        })
-                        .collect::<Vec<_>>()
+fn filter_workspace_tab(mut t: TabLayout, allowed: &HashSet<PaneId>) -> Option<TabLayout> {
+    t.handoff = None;
+    t.floating_browsers.clear();
+    t.focused_browser = None;
+    t.zoomed_browser = None;
+    t.floating_plugin_blocks.clear();
+    t.focused_plugin_block = None;
+    t.zoomed_plugin_block = None;
+    t.floating
+        .retain(|f| f.host.is_none() && allowed.contains(&f.id));
+    let root = match strip_non_local_panes(t.root, allowed) {
+        Some(root) => root,
+        None => {
+            let f = t.floating.pop()?;
+            LayoutNode::local(f.id)
+        }
+    };
+    let mut tiled = Vec::new();
+    root.panes(&mut tiled);
+    if !tiled.contains(&t.focused) && !t.floating.iter().any(|f| f.id == t.focused) {
+        t.focused = tiled.first().copied().unwrap_or(0);
+    }
+    if t.zoomed.is_some_and(|z| !tiled.contains(&z)) {
+        t.zoomed = None;
+    }
+    t.root = root;
+    t.floating_hidden &= !t.floating.is_empty();
+    t.wall = t
+        .wall
+        .take()
+        .map(|origins| {
+            origins
+                .into_iter()
+                .filter_map(|o| {
+                    let tab = filter_workspace_tab(o.tab, allowed)?;
+                    Some(WallOrigin { tab, ..o })
                 })
-                .filter(|origins| !origins.is_empty());
-            Some(t)
+                .collect::<Vec<_>>()
         })
-        .collect()
+        .filter(|origins| !origins.is_empty());
+    Some(t)
+}
+
+fn filter_workspace_tabs_with_selected(
+    tabs: Vec<TabLayout>,
+    selected: usize,
+    allowed: &HashSet<PaneId>,
+) -> (Vec<TabLayout>, usize) {
+    let mut out = Vec::new();
+    let mut new_selected = None;
+    let mut kept_before = 0usize;
+    for (idx, tab) in tabs.into_iter().enumerate() {
+        if let Some(filtered) = filter_workspace_tab(tab, allowed) {
+            if idx < selected {
+                kept_before += 1;
+            } else if idx == selected {
+                new_selected = Some(out.len());
+            }
+            out.push(filtered);
+        }
+    }
+    let selected = if out.is_empty() {
+        0
+    } else {
+        new_selected.unwrap_or_else(|| kept_before.min(out.len() - 1))
+    };
+    (out, selected)
 }
 
 fn filter_workspace_layout(layout: &Layout, ws_id: u64, allowed: &HashSet<PaneId>) -> Option<Layout> {
@@ -684,15 +709,11 @@ fn filter_workspace_layout(layout: &Layout, ws_id: u64, allowed: &HashSet<PaneId
         .iter()
         .filter(|w| w.workspace == ws_id)
         .filter_map(|w| {
-            let tabs = filter_workspace_tabs(w.tabs.clone(), allowed);
+            let (tabs, selected_tab) =
+                filter_workspace_tabs_with_selected(w.tabs.clone(), w.selected_tab, allowed);
             if tabs.is_empty() {
                 return None;
             }
-            let selected_tab = if w.selected_tab < tabs.len() {
-                w.selected_tab
-            } else {
-                tabs.len().saturating_sub(1)
-            };
             Some(WindowLayout {
                 frame: None,
                 tabs,
@@ -702,12 +723,8 @@ fn filter_workspace_layout(layout: &Layout, ws_id: u64, allowed: &HashSet<PaneId
             })
         })
         .collect();
-    let ws_tabs = filter_workspace_tabs(ws.tabs.clone(), allowed);
-    let ws_selected = if ws.selected_tab < ws_tabs.len() {
-        ws.selected_tab
-    } else {
-        ws_tabs.len().saturating_sub(1)
-    };
+    let (ws_tabs, ws_selected) =
+        filter_workspace_tabs_with_selected(ws.tabs.clone(), ws.selected_tab, allowed);
     let workspaces = if !ws_tabs.is_empty() || !windows.is_empty() {
         vec![Workspace {
             id: ws.id,
@@ -1997,5 +2014,79 @@ mod tests {
         daemon.close_pane(p1);
         daemon.close_pane(p2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_workspace_layout_remaps_selected_tab_when_plugin_tabs_dropped() {
+        let make_tab = |root: LayoutNode, focused: PaneId| TabLayout {
+            title: None,
+            root,
+            focused,
+            zoomed: None,
+            handoff: None,
+            wall: None,
+            floating: Vec::new(),
+            floating_hidden: false,
+            pinned: false,
+            muted: false,
+            unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
+        };
+        let plugin_tab = make_tab(
+            LayoutNode::PluginBlock {
+                id: "blk-1".into(),
+                plugin: "plugin:demo".into(),
+                kind: "board".into(),
+                title: "Board".into(),
+                icon: None,
+                host: None,
+                pane: None,
+            },
+            0,
+        );
+        let pane_tab = |id: PaneId| make_tab(LayoutNode::local(id), id);
+        let allowed: HashSet<PaneId> = [1, 2].into_iter().collect();
+
+        let layout = Layout {
+            windows: vec![WindowLayout {
+                frame: None,
+                tabs: vec![plugin_tab.clone(), pane_tab(1), pane_tab(2)],
+                selected_tab: 1,
+                fullscreen: false,
+                workspace: 1,
+            }],
+            workspaces: vec![Workspace {
+                id: 1,
+                name: "main".into(),
+                last_active: 0,
+                // Plugin tab dropped before selected tab 2 -> new selected index is 1 (pane 2).
+                tabs: vec![plugin_tab.clone(), pane_tab(1), pane_tab(2)],
+                selected_tab: 2,
+                host: None,
+            }],
+            quick: None,
+        };
+        let filtered = filter_workspace_layout(&layout, 1, &allowed).unwrap();
+        assert_eq!(filtered.windows[0].tabs.len(), 2);
+        assert_eq!(filtered.windows[0].selected_tab, 0);
+        assert_eq!(filtered.windows[0].tabs[0].focused, 1);
+        assert_eq!(filtered.workspaces[0].tabs.len(), 2);
+        assert_eq!(filtered.workspaces[0].selected_tab, 1);
+        assert_eq!(filtered.workspaces[0].tabs[1].focused, 2);
+
+        // When the selected plugin tab itself is dropped, selection moves to the next surviving tab.
+        let (tabs, selected) = filter_workspace_tabs_with_selected(
+            vec![plugin_tab.clone(), plugin_tab, pane_tab(1), pane_tab(2)],
+            1,
+            &allowed,
+        );
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(selected, 0);
+        assert_eq!(tabs[selected].focused, 1);
     }
 }

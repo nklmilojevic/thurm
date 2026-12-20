@@ -942,7 +942,11 @@ impl Engine {
                     .lua
                     .create_string(name)
                     .and_then(|kind_str| {
-                        let ev = to_lua(&plugin.lua, &payload)?;
+                        let ev = if name == notice::BLOCK_INVOKE_INIT {
+                            to_lua_block_init(&plugin.lua, &payload)?
+                        } else {
+                            to_lua(&plugin.lua, &payload)?
+                        };
                         Ok(MultiValue::from_vec(vec![
                             mlua::Value::String(kind_str),
                             ev,
@@ -1104,6 +1108,46 @@ fn to_lua(lua: &Lua, v: &Value) -> mlua::Result<mlua::Value> {
         }
         other => lua.to_value(other)?,
     })
+}
+
+/// Like [`to_lua`], but keeps explicit JSON `null` object fields as `thurm.json.null` so
+/// restored state can distinguish an explicit null from an absent key.
+fn to_lua_preserve_nulls(lua: &Lua, v: &Value) -> mlua::Result<mlua::Value> {
+    Ok(match v {
+        Value::Null => lua.null(),
+        Value::Object(map) => {
+            let t = lua.create_table_with_capacity(0, map.len())?;
+            for (k, v) in map {
+                t.raw_set(k.as_str(), to_lua_preserve_nulls(lua, v)?)?;
+            }
+            mlua::Value::Table(t)
+        }
+        Value::Array(items) => {
+            let t = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, v) in items.iter().enumerate() {
+                t.raw_set(i + 1, to_lua_preserve_nulls(lua, v)?)?;
+            }
+            t.set_metatable(Some(lua.array_metatable()))?;
+            mlua::Value::Table(t)
+        }
+        other => lua.to_value(other)?,
+    })
+}
+
+/// Converts a `block_invoke_init` payload with [`to_lua`], preserving explicit JSON `null`
+/// fields inside non-null `args` and `saved` values.
+fn to_lua_block_init(lua: &Lua, payload: &Value) -> mlua::Result<mlua::Value> {
+    let ev = to_lua(lua, payload)?;
+    if let (mlua::Value::Table(t), Some(map)) = (&ev, payload.as_object()) {
+        for field in ["args", "saved"] {
+            if let Some(v) = map.get(field)
+                && !v.is_null()
+            {
+                t.raw_set(field, to_lua_preserve_nulls(lua, v)?)?;
+            }
+        }
+    }
+    Ok(ev)
 }
 
 fn from_lua<T: serde::de::DeserializeOwned>(lua: &Lua, v: mlua::Value) -> mlua::Result<T> {

@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import {
   type LayoutNode,
+  type PlacedPluginBlock,
   type RawLayout,
   type Rect,
   type SplitDir,
   addTab,
   containsLocalPane,
+  containsPluginBlock,
   describePanePlacement,
   dividerRatioFromPointer,
   dividersOf,
@@ -22,7 +24,12 @@ import {
 
 const pane = (id: number, host?: string): LayoutNode => ({ type: "pane", id, ...(host ? { host } : {}) });
 const browser = (id: string, url = "http://localhost:5173"): LayoutNode => ({ type: "browser", id, url });
-const pluginBlock = (id: string, plugin = "demo", kind = "panel", title = "Demo"): LayoutNode => ({
+const pluginBlock = (
+  id: string,
+  plugin = "demo",
+  kind = "panel",
+  title = "Demo",
+): Extract<LayoutNode, { type: "plugin_block" }> => ({
   type: "plugin_block",
   id,
   plugin,
@@ -129,6 +136,17 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
   expect(out.get(1)).toEqual({ x: 0, y: 0, w: 400, h: 600 });
   expect(remote).toEqual([{ x: 400, y: 0, w: 600, h: 600 }]);
 
+  // When callers pass pluginBlocks, plugin_block leaves are reported separately from remote panes.
+  const placedBlocks: PlacedPluginBlock[] = [];
+  const blockOut = new Map<number, Rect>();
+  const blockRemote: Rect[] = [];
+  place(split("right", 0.4, pane(1), pb), { x: 0, y: 0, w: 1000, h: 600 }, blockOut, blockRemote, placedBlocks);
+  expect(blockOut.get(1)).toEqual({ x: 0, y: 0, w: 400, h: 600 });
+  expect(blockRemote).toEqual([]);
+  expect(placedBlocks).toEqual([{ node: pb, rect: { x: 400, y: 0, w: 600, h: 600 } }]);
+  expect(containsPluginBlock(split("right", 0.5, pane(1), pb), "blk-1")).toBe(true);
+  expect(containsPluginBlock(split("right", 0.5, pane(1), pb), "missing")).toBe(false);
+
   const tabs = tabsOf({
     windows: [
       {
@@ -169,6 +187,32 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
 
   const withSplit = splitPane(base, 1, 2, "down", 0.5);
   expect(leaves(withSplit.windows[0].tabs[0].root)).toEqual([1, 2]);
+  expect(withSplit.windows[0].tabs[0].focused_plugin_block).toBeNull();
+  expect(withSplit.windows[0].tabs[0].zoomed_plugin_block).toBeNull();
+
+  // Zooming a terminal pane also clears block focus and zoom.
+  const zoomedWithBlock = zoomPane(
+    {
+      ...withSplit,
+      windows: [
+        {
+          ...withSplit.windows[0],
+          tabs: [
+            {
+              ...withSplit.windows[0].tabs[0],
+              focused_plugin_block: "blk-1",
+              zoomed_plugin_block: "blk-1",
+            },
+          ],
+        },
+      ],
+    },
+    1,
+  );
+  expect(zoomedWithBlock.windows[0].tabs[0].zoomed).toBe(1);
+  expect(zoomedWithBlock.windows[0].tabs[0].focused_plugin_block).toBeNull();
+  expect(zoomedWithBlock.windows[0].tabs[0].zoomed_plugin_block).toBeNull();
+
   const placement = describePanePlacement(withSplit, 2);
   const afterRemove2 = removePane(withSplit, 2);
   expect(afterRemove2.windows[0].tabs[0].root).toEqual(split("right", 0.5, pane(1), pb));
@@ -176,11 +220,62 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
   const reinserted = reinsertPane(afterRemove2, 2, placement);
   expect(leaves(reinserted.windows[0].tabs[0].root)).toEqual([1, 2]);
 
-  // Removing the last local pane preserves the tiled plugin_block leaf.
+  // Closing the only terminal beside a plugin_block captures the block sibling and restores beside it.
+  const blockSiblingPlacement = describePanePlacement(afterRemove2, 1);
+  expect(blockSiblingPlacement).toEqual({
+    kind: "split_block",
+    siblingBlockId: "blk-1",
+    dir: "right",
+    ratio: 0.5,
+    wasFirst: true,
+    workspaceId: 1,
+    title: null,
+  });
   const onlyTiledBlock = removePane(afterRemove2, 1);
   expect(onlyTiledBlock.windows[0].tabs.length).toBe(1);
   expect(onlyTiledBlock.windows[0].tabs[0].root).toEqual(pb);
   expect(onlyTiledBlock.windows[0].tabs[0].floating_hidden).toBe(true);
+
+  const restoredBesideBlock = reinsertPane(onlyTiledBlock, 1, blockSiblingPlacement);
+  expect(restoredBesideBlock.windows[0].tabs.length).toBe(1);
+  expect(restoredBesideBlock.windows[0].tabs[0].root).toEqual(split("right", 0.5, pane(1), pb));
+  expect(restoredBesideBlock.windows[0].tabs[0].focused).toBe(1);
+
+  // Also works when the restored terminal was second (after the block).
+  const reversed: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [{ root: split("down", 0.3, pb, pane(5)), focused: 5 }],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const revPlacement = describePanePlacement(reversed, 5);
+  expect(revPlacement).toEqual({
+    kind: "split_block",
+    siblingBlockId: "blk-1",
+    dir: "down",
+    ratio: 0.3,
+    wasFirst: false,
+    workspaceId: 1,
+    title: null,
+  });
+  const revRemoved = removePane(reversed, 5);
+  const revRestored = reinsertPane(revRemoved, 5, revPlacement);
+  expect(revRestored.windows[0].tabs[0].root).toEqual(split("down", 0.3, pb, pane(5)));
+
+  // Falls back to a new tab if the plugin_block sibling is gone.
+  const withoutBlock: RawLayout = {
+    windows: [{ workspace: 1, selected_tab: 0, tabs: [{ root: pane(9), focused: 9 }] }],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const fallbackBeside = reinsertPane(withoutBlock, 1, blockSiblingPlacement);
+  expect(fallbackBeside.windows[0].tabs.length).toBe(2);
+  expect(fallbackBeside.windows[0].tabs[1].focused).toBe(1);
 
   // When root becomes empty, a floating plugin block is promoted and floating_hidden clears.
   const floatOnly: RawLayout = {

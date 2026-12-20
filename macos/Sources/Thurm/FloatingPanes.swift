@@ -13,7 +13,7 @@ struct FloatingCard: Equatable, Sendable {
             switch self {
             case .pane(let key): return .pane(key)
             case .browser(let spec): return .browser(spec.id)
-            case .pluginBlock(let spec): return .pluginBlock(spec.id)
+            case .pluginBlock(let spec): return .pluginBlock(spec.key)
             }
         }
 
@@ -723,10 +723,40 @@ final class MinimizedCardChip: NSView {
             let host = ctrl?.host ?? spec?.effectiveHost ?? localHost
             let base = rawTitle ?? URL(string: rawURL)?.host ?? rawURL
             return host == localHost ? base : "\(host) · \(base)"
-        case .pluginBlock(let id):
-            let block = Extensions.shared.pluginBlock(id: id)
-            return block?.title ?? "Plugin Block"
+        case .pluginBlock(let key):
+            if let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost) {
+                return block.title
+            }
+            if let savedTitle = savedPluginBlockTitle(for: key) {
+                return savedTitle
+            }
+            return "Plugin Block"
         }
+    }
+
+    private static func savedPluginBlockTitle(for key: PluginBlockKey) -> String? {
+        for tab in SessionManager.shared.liveTabs {
+            if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                .first(where: { $0.key == key }), !spec.title.isEmpty {
+                return spec.title
+            }
+        }
+        for ws in SessionManager.shared.workspaces {
+            if let cached = ws.cachedTabs {
+                for tab in cached {
+                    if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                        .first(where: { $0.key == key }), !spec.title.isEmpty {
+                        return spec.title
+                    }
+                }
+            }
+            for tab in ws.hiddenTabs {
+                if let spec = tab.allPluginBlocks.first(where: { $0.key == key }), !spec.title.isEmpty {
+                    return spec.title
+                }
+            }
+        }
+        return nil
     }
 
     func refresh() {

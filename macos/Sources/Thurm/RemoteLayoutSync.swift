@@ -268,6 +268,7 @@ enum RemoteLayoutTransform {
                     !$0.surfaces.isEmpty
                         && $0.panes.allSatisfy(\.isRemote)
                         && $0.allBrowsers.allSatisfy { $0.host != nil && $0.host != localHost }
+                        && $0.allPluginBlocks.allSatisfy { $0.host != nil && $0.host != localHost }
                 })
             if isThirdPartyRemoteWindow {
                 outWindows.append(bw)

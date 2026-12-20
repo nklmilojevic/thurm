@@ -1284,7 +1284,20 @@ extension SessionManager {
                 }
             }
         }
-        let blockHost = currentController?.selectedTab.focusedPane.host ?? localHost
+        let blockHost: HostId = {
+            guard let tab = currentController?.selectedTab else { return localHost }
+            switch tab.content.focusedSurface {
+            case .pane(let key):
+                return key.host
+            case .browser(let id):
+                return tab.content.browserControllers[id]?.host
+                    ?? tab.content.root.browsers.first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.content.floating.compactMap(\.browserSpec).first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.host
+            case .pluginBlock(let key):
+                return key.effectiveHost
+            }
+        }()
         for blockType in Extensions.shared.pluginBlockTypes(for: blockHost) {
             items.append(CommandPalette.Item(
                 title: "New \(blockType.title) block",

@@ -213,7 +213,7 @@ final class TabItem {
     func displayTitle(panes: [PaneKey: PaneInfo] = SessionManager.shared.panes) -> String {
         let base: String = {
             if let titleOverride { return titleOverride }
-            if content.focusedSurface.isBrowser {
+            if content.focusedSurface.isBrowser || content.focusedSurface.isPluginBlock {
                 return MinimizedCardChip.title(for: content.focusedSurface)
             }
             return panes[focusedPane]?.displayTitle ?? "Thurm"
@@ -284,6 +284,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Set when this window's tabs were transferred to another window (e.g. native -> sidebar)
     /// so `windowWillClose` leaves their `TabContentView`s alive and attached elsewhere.
     private var tabsTransferred = false
+    var didTransferTabs: Bool { tabsTransferred }
     /// Deferred sidebar match in native-tab mode: applied lazily if this hidden tab is later shown.
     weak var pendingSidebarMatch: TabSplitViewController?
     /// The workspace this window shows (every hosted tab belongs to it).
@@ -394,7 +395,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                         if controller.content.focusedSurface != .browser(id) {
                             controller.content.setFocusedSurface(.browser(id))
                         }
-                        break
+                        return
+                    }
+                }
+                for (key, blockCtrl) in controller.content.blockControllers {
+                    if responderView.isDescendant(of: blockCtrl.view) {
+                        if controller.content.focusedSurface != .pluginBlock(key) {
+                            controller.content.setFocusedSurface(.pluginBlock(key))
+                        }
+                        return
                     }
                 }
             }
@@ -418,12 +427,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-                     floatingBrowsers: [FloatingBrowser] = [], floatingHidden: Bool = false,
+                     floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
+                     floatingHidden: Bool = false,
                      focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+                     focusedPluginBlock: String? = nil, zoomedPluginBlock: String? = nil,
                      title: String?, contentSize: NSSize, quick: Bool = false) {
         let tab = TabItem(root: root, focused: focused, zoomed: zoomed, floating: floating,
-                          floatingBrowsers: floatingBrowsers, floatingHidden: floatingHidden,
-                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser, title: title)
+                          floatingBrowsers: floatingBrowsers,
+                          floatingPluginBlocks: floatingPluginBlocks,
+                          floatingHidden: floatingHidden,
+                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser,
+                          focusedPluginBlock: focusedPluginBlock, zoomedPluginBlock: zoomedPluginBlock,
+                          title: title)
         self.init(tabs: [tab], selectedIndex: 0, contentSize: contentSize, quick: quick)
     }
 
@@ -805,6 +821,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
         let removedBrowsers = detach ? tab.content.browserIds : []
+        let removedBlocks = detach ? tab.content.pluginBlockKeys : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -813,6 +830,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tab.isClosed = true
             tab.content.detachAll()
             SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
+            SessionManager.shared.pruneClosedPluginBlocks(removedBlocks)
         }
         if index < selectedTabIndex {
             selectedTabIndex -= 1
@@ -1600,18 +1618,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             SessionManager.shared.userClosePane(pane)
         case .browser(let id):
             SessionManager.shared.userCloseBrowser(id)
-        case .pluginBlock(let id):
-            let host = content.blockControllers[id]?.spec.effectiveHost
-                ?? Extensions.shared.pluginBlockHost(id: id)
-                ?? localHost
-            SessionManager.shared.userClosePluginBlock(id: id, host: host)
+        case .pluginBlock(let key):
+            SessionManager.shared.userClosePluginBlock(id: key.id, host: key.effectiveHost)
         }
     }
 
     @objc func copyPaneID(_ sender: Any?) {
         switch content.focusedSurface {
-        case .browser(let id), .pluginBlock(let id):
+        case .browser(let id):
             PasteboardCache.shared.writeString(id)
+        case .pluginBlock(let key):
+            PasteboardCache.shared.writeString(key.id)
         case .pane:
             PasteboardCache.shared.writeString(focusedPane.copyText)
         }

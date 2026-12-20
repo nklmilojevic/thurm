@@ -68,6 +68,7 @@ import {
 } from "./iroh-transport";
 import {
   type PanePlacement,
+  type PlacedPluginBlock,
   type RawLayout,
   type Rect,
   type SplitDir,
@@ -3264,18 +3265,28 @@ function showTab() {
   const inspectorChanged = loadActiveTabInspector(tab, incomingPane);
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
+  const pluginBlocks: PlacedPluginBlock[] = [];
   const box = panesEl.getBoundingClientRect();
   if (tab && zoomed !== null) {
     rects.set(zoomed, { x: 0, y: 0, w: box.width, h: box.height });
   } else if (tab) {
-    place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote);
+    place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote, pluginBlocks);
   }
-  panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
+  panesEl.querySelectorAll(".remote, .plugin-block-slot, .split-divider").forEach((e) => e.remove());
   for (const r of remote) {
     const el = document.createElement("div");
     el.className = "pane remote";
     Object.assign(el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     el.textContent = "A pane on another host: open it from that host's page.";
+    panesEl.append(el);
+  }
+  for (const pb of pluginBlocks) {
+    const el = document.createElement("div");
+    el.className = "pane remote plugin-block-slot";
+    el.dataset.blockId = pb.id;
+    Object.assign(el.style, { left: `${pb.rect.x}px`, top: `${pb.rect.y}px`, width: `${pb.rect.w}px`, height: `${pb.rect.h}px` });
+    const title = pb.title || "Plugin block";
+    el.textContent = pb.host ? `${title} (${pb.host})` : title;
     panesEl.append(el);
   }
   if (tab && zoomed === null && !shareState.is_share && shareState.can_edit_layout && compatible) {

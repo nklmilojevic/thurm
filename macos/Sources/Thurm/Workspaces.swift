@@ -747,8 +747,10 @@ extension SessionManager {
             for tab in target.hiddenTabs {
                 let t = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: nil, floating: tab.floating,
-                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
-                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingPluginBlocks: tab.floatingPluginBlocks,
+                                       floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser,
+                                       focusedPluginBlock: tab.focusedPluginBlock, zoomedPluginBlock: tab.zoomedPluginBlock)
                 t.adopt(tab)
                 add(t)
             }
@@ -1466,8 +1468,10 @@ extension SessionManager {
             for tab in ws.hiddenTabs {
                 let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
-                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingPluginBlocks: tab.floatingPluginBlocks,
+                                       floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser,
+                                       focusedPluginBlock: tab.focusedPluginBlock, zoomedPluginBlock: tab.zoomedPluginBlock)
                 c.workspaceID = ws.id
                 c.adopt(tab)
                 if let prev = previous { attachAsTab(c, to: prev) } else { showAsNewWindow(c, frame: frame) }

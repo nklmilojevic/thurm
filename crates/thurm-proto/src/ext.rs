@@ -1041,9 +1041,16 @@ pub const BLOCK_MAX_OPEN_TOTAL: usize = 64;
 /// Maximum raw UTF-8 JSON bytes accepted for `blocks.render`.
 pub const BLOCK_MAX_RENDER_JSON_BYTES: usize = 131_072;
 /// Maximum serialized JSON bytes persisted per block via `blocks.state_save`.
+///
+/// Paired with [`BLOCK_MAX_FILE_BYTES`], which sizes the persisted snapshot file to hold
+/// [`BLOCK_MAX_OPEN_TOTAL`] blocks at max saved state, max args, and metadata overhead.
 pub const BLOCK_MAX_SAVED_STATE_BYTES: usize = 262_144;
 /// Maximum serialized JSON bytes for `blocks.open` `args` or event `args`.
 pub const BLOCK_MAX_ARGS_BYTES: usize = 16_384;
+/// Upper bound for the persisted blocks snapshot file covering [`BLOCK_MAX_OPEN_TOTAL`] blocks
+/// at their maximum saved-state, args, and JSON metadata sizes.
+pub const BLOCK_MAX_FILE_BYTES: u64 = (BLOCK_MAX_OPEN_TOTAL as u64)
+    * ((BLOCK_MAX_SAVED_STATE_BYTES + BLOCK_MAX_ARGS_BYTES + 4096) as u64);
 /// Maximum recursive AST nodes in a block's main body.
 pub const BLOCK_MAX_NODES: usize = 512;
 /// Maximum recursive AST nodes in a block's dock bar.
@@ -1282,6 +1289,8 @@ pub enum WidgetNode {
         args: Option<Value>,
     },
     Table {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(default)]
         columns: Vec<TableColumn>,
         #[serde(default)]
@@ -1508,7 +1517,6 @@ pub struct BlockRenderParams {
 
 /// Parameters of [`method::BLOCKS_STATE_SAVE`].
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
 pub struct BlockStateSaveParams {
     pub id: String,
     pub state: Value,
@@ -1738,8 +1746,10 @@ struct WidgetValidationState<'a> {
     node_count: usize,
     max_nodes: usize,
     button_ids: std::collections::HashSet<&'a str>,
+    table_ids: std::collections::HashSet<&'a str>,
     tabs_ids: std::collections::HashSet<&'a str>,
     input_ids: std::collections::HashSet<&'a str>,
+    allow_block_controls: bool,
 }
 
 fn validate_widget_node<'a>(
@@ -1917,12 +1927,24 @@ fn validate_widget_node<'a>(
             }
         }
         WidgetNode::Table {
+            id,
             columns,
             rows,
             empty_text,
-            selectable: _,
+            selectable,
             selected_row,
         } => {
+            if *selectable && !state.allow_block_controls {
+                return Err("selectable table is not supported in inspector panels".into());
+            }
+            if let Some(id) = id {
+                validate_widget_id(id)?;
+                if !state.table_ids.insert(id.as_str()) {
+                    return Err(format!("duplicate table id {id:?}"));
+                }
+            } else if *selectable {
+                return Err("selectable table requires an id".into());
+            }
             if columns.is_empty() || columns.len() > WIDGET_MAX_TABLE_COLUMNS {
                 return Err(format!(
                     "table.columns must have 1..={WIDGET_MAX_TABLE_COLUMNS} items"
@@ -1934,17 +1956,27 @@ fn validate_widget_node<'a>(
                 ));
             }
             let mut col_ids = std::collections::HashSet::with_capacity(columns.len());
+            let mut weight_sum: f64 = 0.0;
             for col in columns {
                 validate_widget_id(&col.id)?;
                 if !col_ids.insert(col.id.as_str()) {
                     return Err(format!("duplicate table column id {:?}", col.id));
                 }
                 validate_widget_text(&col.label, WIDGET_MAX_TITLE_BYTES, false, "table.column.label")?;
-                if let Some(w) = col.width_weight
-                    && (!w.is_finite() || w <= 0.0)
-                {
-                    return Err("table.column.width_weight must be finite and greater than 0".into());
-                }
+                let weight = if let Some(w) = col.width_weight {
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(
+                            "table.column.width_weight must be finite and greater than 0".into(),
+                        );
+                    }
+                    w
+                } else {
+                    1.0
+                };
+                weight_sum += weight;
+            }
+            if !weight_sum.is_finite() || weight_sum <= 0.0 {
+                return Err("table.columns width_weight sum must be finite".into());
             }
             if let Some(empty_text) = empty_text {
                 validate_widget_text(
@@ -1986,6 +2018,9 @@ fn validate_widget_node<'a>(
             }
         }
         WidgetNode::Tabs { id, tabs, active } => {
+            if !state.allow_block_controls {
+                return Err("tabs widget is not supported in inspector panels".into());
+            }
             validate_widget_id(id)?;
             if !state.tabs_ids.insert(id.as_str()) {
                 return Err(format!("duplicate tabs id {id:?}"));
@@ -2081,6 +2116,9 @@ fn validate_widget_node<'a>(
             placeholder,
             submit_label,
         } => {
+            if !state.allow_block_controls {
+                return Err("input widget is not supported in inspector panels".into());
+            }
             validate_widget_id(id)?;
             if !state.input_ids.insert(id.as_str()) {
                 return Err(format!("duplicate input id {id:?}"));
@@ -2187,6 +2225,7 @@ pub fn validate_block_render_params(params: &BlockRenderParams) -> Result<(), St
     }
     let mut state = WidgetValidationState {
         max_nodes: BLOCK_MAX_NODES,
+        allow_block_controls: true,
         ..Default::default()
     };
     for node in &params.nodes {
