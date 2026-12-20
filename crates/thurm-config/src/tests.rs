@@ -2803,6 +2803,50 @@ fn command_blocks_settings_default_validate_and_roundtrip() {
 }
 
 #[test]
+fn command_lenses_settings_default_validate_and_roundtrip() {
+    let def = Config::default();
+    assert!(def.terminal.command_lenses);
+    assert!(def.terminal.disabled_lenses.is_empty());
+
+    let parsed = Config::parse(
+        "[terminal]\ncommand_lenses = false\ndisabled_lenses = [\"files.ls\", \"search.rg\"]\n",
+    )
+    .unwrap();
+    assert!(!parsed.terminal.command_lenses);
+    assert_eq!(parsed.terminal.disabled_lenses, vec!["files.ls", "search.rg"]);
+
+    // Reject invalid lens IDs.
+    assert!(Config::parse("[terminal]\ndisabled_lenses = [\"bad id\"]\n").is_err());
+    assert!(Config::parse("[terminal]\ndisabled_lenses = [\"\"]\n").is_err());
+
+    let dir = std::env::temp_dir().join(format!("thurm-cmd-lenses-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.command_lenses",
+        &serde_json::json!(false),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.disabled_lenses",
+        &serde_json::json!(["docker.ps", "docker.ps", "files.ls"]),
+    )
+    .unwrap();
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!reloaded.terminal.command_lenses);
+    assert_eq!(
+        reloaded.terminal.disabled_lenses,
+        vec!["docker.ps", "files.ls"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sidebar_defaults_parse_validate_and_roundtrip() {
     let def = Config::default();
     assert_eq!(def.window.tab_style, TabStyle::Sidebar);

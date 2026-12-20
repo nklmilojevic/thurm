@@ -1194,6 +1194,11 @@ impl Daemon {
                         st.info.last_exit_status = code;
                         info_changed = true;
                         let started = st.command_started.take();
+                        let saved_cmd_for_lens = if !quiet {
+                            st.command_line.clone()
+                        } else {
+                            None
+                        };
                         if !quiet {
                             if let Some(start) = started {
                                 let secs = cfg.command_finished_secs;
@@ -1236,6 +1241,22 @@ impl Daemon {
                             );
                         }
                         st.command_line = None;
+                        let lens_snapshot = if !quiet {
+                            st.term
+                                .last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
+                                .and_then(|(block_id, block_cmd, block_exit, output)| {
+                                    let cmd = block_cmd
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or(saved_cmd_for_lens);
+                                    cmd.map(|c| (block_id, c, block_exit.or(code), output))
+                                })
+                        } else {
+                            None
+                        };
+                        drop(guard.take());
+                        if let Some((block_id, cmd, exit_code, output)) = lens_snapshot {
+                            self.evaluate_command_lens(pane.id, block_id, &cmd, exit_code, &output);
+                        }
                     }
                     TermEvent::Progress(p) => {
                         let st = guard.get_or_insert_with(|| pane.state.lock());
@@ -1464,6 +1485,7 @@ impl Daemon {
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
             if !self.stopping.load(Ordering::Relaxed) {
                 self.remove_pane_todo(pane.id);
+                self.clear_pane_lenses(pane.id);
             }
         }
         self.state_notify.notify();

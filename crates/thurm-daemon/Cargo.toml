@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 thurm-proto.workspace = true
+thurm-lens.workspace = true
 thurm-client.workspace = true
 thurm-config.workspace = true
 thurm-term.workspace = true

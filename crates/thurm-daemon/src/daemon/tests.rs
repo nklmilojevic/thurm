@@ -19822,4 +19822,163 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn command_lenses_builtin_plugin_lru_and_security_boundaries() {
+        use serde_json::json;
+        let dir = test_dir("command-lenses");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (local, local_rx) = daemon.add_client();
+        local.ext.store(true, Ordering::Relaxed);
+        local.ext_ui.store(true, Ordering::Relaxed);
+
+        let (share_client, share_rx) = daemon.add_client();
+        share_client.ext.store(true, Ordering::Relaxed);
+        share_client
+            .share_authenticated
+            .store(true, Ordering::Release);
+        *share_client.share_id.lock() = Some("share-123".into());
+
+        let (remote, _remote_rx) = daemon.add_client();
+        *remote.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            display: "peer".into(),
+            node: Some("peer.ts.net".into()),
+            ..Default::default()
+        });
+
+        // Built-in catalog lists all 10 built-in lenses.
+        let catalog = daemon
+            .ext_call(&local, thurm_proto::ext::method::LENSES_LIST, json!({}))
+            .unwrap();
+        let arr = catalog.as_array().unwrap();
+        assert_eq!(arr.len(), 10);
+
+        // Built-in evaluation stores view, broadcasts LENS_UPDATED to local, NOT share clients,
+        // and blanks SGR 8 concealed text.
+        daemon.evaluate_command_lens(
+            1,
+            10,
+            "git status --short",
+            Some(0),
+            "M  src/a.rs\n\x1b[8mTOP_SECRET_TOKEN\x1b[28m\n",
+        );
+        let views = daemon
+            .ext_call(
+                &local,
+                thurm_proto::ext::method::LENSES_GET,
+                json!({ "pane": 1, "block_id": 10 }),
+            )
+            .unwrap();
+        let encoded = serde_json::to_string(&views).unwrap();
+        assert!(encoded.contains("git.status"));
+        assert!(!encoded.contains("TOP_SECRET_TOKEN"));
+
+        // Local received LENS_UPDATED; share client did NOT.
+        let mut saw_local = false;
+        while let Ok(msg) = local_rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, .. }) = msg
+                && name == thurm_proto::ext::notice::LENS_UPDATED
+            {
+                saw_local = true;
+            }
+        }
+        assert!(saw_local, "local client should receive LENS_UPDATED");
+        assert!(
+            share_rx.try_recv().is_err(),
+            "share client must never receive LENS_UPDATED"
+        );
+
+        // Share clients are rejected from all lens ext methods.
+        for m in [
+            thurm_proto::ext::method::LENSES_LIST,
+            thurm_proto::ext::method::LENSES_GET,
+            thurm_proto::ext::method::LENSES_DEFINE,
+            thurm_proto::ext::method::LENSES_UNDEFINE,
+            thurm_proto::ext::method::LENSES_RENDER,
+        ] {
+            assert!(
+                daemon.ext_call(&share_client, m, json!({ "pane": 1 })).is_err(),
+                "share client must be refused for {m}"
+            );
+        }
+
+        // Tailnet caller may read list/get, cannot define/undefine/render.
+        assert!(
+            daemon
+                .ext_call(&remote, thurm_proto::ext::method::LENSES_LIST, json!({}))
+                .is_ok()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &remote,
+                    thurm_proto::ext::method::LENSES_GET,
+                    json!({ "pane": 1 }),
+                )
+                .is_ok()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &remote,
+                    thurm_proto::ext::method::LENSES_DEFINE,
+                    json!({ "id": "x", "title": "X", "patterns": ["echo *"] }),
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &remote,
+                    thurm_proto::ext::method::LENSES_UNDEFINE,
+                    json!({ "id": "x" }),
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &remote,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({ "pane": 1, "block_id": 10, "lens_id": "x", "nodes": [] }),
+                )
+                .is_err()
+        );
+
+        // LRU cap at 64 blocks per pane evicts oldest entries.
+        for bid in 1..=70u64 {
+            daemon.evaluate_command_lens(2, bid, "git status --short", Some(0), "M  a.rs\n");
+        }
+        let capped = daemon
+            .ext_call(
+                &local,
+                thurm_proto::ext::method::LENSES_GET,
+                json!({ "pane": 2 }),
+            )
+            .unwrap();
+        let capped_arr = capped.as_array().unwrap();
+        assert_eq!(capped_arr.len(), thurm_proto::ext::LENS_MAX_VIEWS_PER_PANE);
+        assert_eq!(capped_arr[0]["block_id"], 7);
+        assert_eq!(capped_arr.last().unwrap()["block_id"], 70);
+
+        // clear_pane_lenses clears cache and broadcasts LENS_CLEARED.
+        daemon.clear_pane_lenses(2);
+        let after_clear = daemon
+            .ext_call(
+                &local,
+                thurm_proto::ext::method::LENSES_GET,
+                json!({ "pane": 2 }),
+            )
+            .unwrap();
+        assert!(after_clear.as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

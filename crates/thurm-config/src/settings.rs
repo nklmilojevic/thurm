@@ -436,6 +436,16 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Command block badges",
         Kind::Bool,
     ),
+    (
+        "terminal.command_lenses",
+        "Command lenses",
+        Kind::Bool,
+    ),
+    (
+        "terminal.disabled_lenses",
+        "Disabled command lenses",
+        Kind::List,
+    ),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (
         "session.persist_scrollback_encrypted",
@@ -947,6 +957,33 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
             } else {
                 Some(toml_edit::Value::from(raw).to_string())
             }
+        }
+        _ if key == "terminal.disabled_lenses" => {
+            let raw_items = parse_string_list(value).map_err(|e| format!("{key}: {e}"))?;
+            if raw_items.len() > 128 {
+                return Err(format!("{key}: at most 128 entries"));
+            }
+            let mut normalized = Vec::with_capacity(raw_items.len());
+            for item in raw_items {
+                let id = item.trim();
+                if id.is_empty()
+                    || id.len() > 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(format!(
+                        "{key}: invalid lens id {item:?} (expected [a-zA-Z0-9._-]+, max 64 bytes)"
+                    ));
+                }
+                if !normalized.iter().any(|existing: &String| existing == id) {
+                    normalized.push(id.to_owned());
+                }
+            }
+            Some(
+                toml_edit::Value::Array(normalized.iter().map(String::as_str).collect())
+                    .to_string(),
+            )
         }
         _ if key == "terminal.trusted_url_schemes" => {
             let raw_items = parse_string_list(value).map_err(|e| format!("{key}: {e}"))?;

@@ -4407,3 +4407,77 @@ fn plugin_block_preserves_nulls_queues_interactions_coalesces_and_validates() {
         assert!(saw_err, "{ctrl}: expected validation error");
     }
 }
+
+#[test]
+fn lens_define_parse_render_and_undefine() {
+    struct LensHost {
+        events: Sender<(String, Value)>,
+    }
+    impl Host for LensHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params));
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".to_owned(), json!(error)));
+        }
+    }
+    let (tx, rx) = unbounded();
+    let host = Arc::new(LensHost { events: tx });
+    let rt = Runtime::start(host).unwrap();
+    let next_for = |rx: &Receiver<(String, Value)>, want: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (m, p) = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("waiting for {want}: {e}"));
+            if m == want {
+                return p;
+            }
+            assert_ne!(m, "report", "unexpected lua error: {p}");
+        }
+    };
+    let src = r#"
+        thurm.lens.define("demo.echo", {
+            title = "Demo Echo",
+            match = { "echo *" },
+            priority = 10,
+            parse = function(run, lines)
+                if #lines == 0 then return nil end
+                return {
+                    { kind = "badge", text = lines[1].text, tone = "accent" }
+                }
+            end,
+        })
+    "#;
+    let done = rt.load(spec(94, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    let def = next_for(&rx, "lenses.define");
+    assert_eq!(def["id"], "demo.echo");
+    assert_eq!(def["title"], "Demo Echo");
+    assert_eq!(def["patterns"], json!(["echo *"]));
+    assert_eq!(def["priority"], 10);
+
+    rt.notice(
+        94,
+        notice::LENS_INVOKE_PARSE,
+        json!({
+            "pane": 7,
+            "block_id": 42,
+            "lens_id": "demo.echo",
+            "command": "echo hello",
+            "exit_code": 0,
+            "lines": [{ "text": "hello", "links": [] }],
+        }),
+    );
+    let rendered = next_for(&rx, "lenses.render");
+    assert_eq!(rendered["pane"], 7);
+    assert_eq!(rendered["block_id"], 42);
+    assert_eq!(rendered["lens_id"], "demo.echo");
+    assert_eq!(rendered["nodes"][0]["kind"], "badge");
+    assert_eq!(rendered["nodes"][0]["text"], "hello");
+
+    rt.unload(94);
+}

@@ -3,6 +3,7 @@
 //! CLI on the socket, or a plugin the daemon runs, through a client of its own.
 
 pub mod blocks;
+pub mod lenses;
 pub mod registry;
 pub mod widgets;
 
@@ -70,6 +71,7 @@ pub struct Ext {
     registry: Mutex<Registry>,
     widgets: Mutex<widgets::WidgetRegistry>,
     blocks: Mutex<blocks::BlockRegistry>,
+    lenses: Mutex<lenses::LensRegistry>,
     blocks_save_lock: Mutex<()>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
@@ -157,6 +159,7 @@ fn over_tailnet(client: &Client, method: &str) -> bool {
         | method::UI_WIDGETS_LIST
         | method::BLOCKS_TYPES
         | method::BLOCKS_LIST => true,
+        method::LENSES_LIST | method::LENSES_GET => !client.is_share_or_pending(),
         method::ACTIONS_RUN | method::UI_REPLY => {
             client.remote_ext_ui.load(Ordering::Relaxed)
                 || client.mobile_ext_ui.load(Ordering::Relaxed)
@@ -1332,6 +1335,65 @@ impl Daemon {
                 }
                 Ok(json!({ "ok": true }))
             }
+            method::LENSES_DEFINE => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let def: ext::LensDef = params(p)?;
+                let source = self.ext_source(client);
+                let info = self
+                    .ext
+                    .lenses
+                    .lock()
+                    .define(client.id, source, def, std::time::Instant::now())?;
+                Ok(json!(info))
+            }
+            method::LENSES_UNDEFINE => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let id = str_param(&p, "id")?;
+                let removed = self.ext.lenses.lock().undefine(client.id, id);
+                Ok(json!({ "removed": removed }))
+            }
+            method::LENSES_LIST => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let (enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
+                let list = self.ext.lenses.lock().list(enabled, &disabled);
+                Ok(json!(list))
+            }
+            method::LENSES_GET => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let req: ext::LensGetParams = params(p)?;
+                let views = self.ext.lenses.lock().get(req.pane, req.block_id);
+                Ok(json!(views))
+            }
+            method::LENSES_RENDER => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                if widgets::json_exceeds_bytes(&p, ext::LENS_MAX_RENDER_JSON_BYTES) {
+                    return Err(format!(
+                        "lens render payload exceeds maximum of {} bytes",
+                        ext::LENS_MAX_RENDER_JSON_BYTES
+                    ));
+                }
+                let render: ext::LensRenderParams = params(p)?;
+                let view = self.ext.lenses.lock().render_from_plugin(
+                    client.id,
+                    render,
+                    std::time::Instant::now(),
+                )?;
+                self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(view));
+                Ok(json!(view))
+            }
             other => self.plugin_method(client, other, p),
         }
     }
@@ -2115,6 +2177,7 @@ impl Daemon {
         if let Some(tc) = gone_blocks.types_changed {
             self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(tc));
         }
+        self.ext.lenses.lock().client_gone(client);
     }
 
     fn live_client(&self, id: u64) -> Option<Arc<Client>> {
@@ -2160,6 +2223,121 @@ impl Daemon {
         };
         for c in clients {
             send_ext(&c, name, payload);
+        }
+    }
+
+    fn broadcast_lenses_notice(&self, name: &str, payload: &Value) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| {
+                    !c.gone.load(Ordering::Relaxed)
+                        && !c.is_share_or_pending()
+                        && (c.ext.load(Ordering::Relaxed)
+                            || c.ext_ui.load(Ordering::Relaxed)
+                            || c.remote_ext_ui.load(Ordering::Relaxed)
+                            || c.mobile_ext_ui.load(Ordering::Relaxed)
+                            || c.widget_actions.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            send_ext(&c, name, payload);
+        }
+    }
+
+    /// Evaluates matching plugin or built-in command lens on already-extracted,
+    /// concealed-blanked command block output.
+    ///
+    /// MUST be called with `pane.state` unlocked so parsing and dispatch never block hot locks.
+    pub(super) fn evaluate_command_lens(
+        &self,
+        pane: PaneId,
+        block_id: u64,
+        command: &str,
+        exit_code: Option<i32>,
+        concealed_blanked_output: &str,
+    ) {
+        if block_id == 0 {
+            return;
+        }
+        let (enabled, disabled) = {
+            let cfg = self.config.read();
+            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+        };
+        if !enabled {
+            return;
+        }
+        let Some(cmd) = thurm_lens::normalize_command(command) else {
+            return;
+        };
+        let plugin_match = self.ext.lenses.lock().match_plugin(&cmd.line, &disabled);
+        if let Some(matched) = plugin_match {
+            let Ok(lines) = thurm_lens::normalize_plain_lines(concealed_blanked_output) else {
+                return;
+            };
+            let invoke_lines: Vec<ext::LensInvokeLine> = lines
+                .into_iter()
+                .take(ext::LENS_MAX_INVOKE_LINES)
+                .map(|l| ext::LensInvokeLine {
+                    text: l.text,
+                    links: l
+                        .links
+                        .into_iter()
+                        .map(|lnk| ext::LensInvokeLink {
+                            url: lnk.url,
+                            start_col: lnk.start_col,
+                            end_col: lnk.end_col,
+                        })
+                        .collect(),
+                })
+                .collect();
+            if let Some(owner) = self.live_client(matched.owner_client_id) {
+                let payload = ext::LensInvokeParse {
+                    pane,
+                    block_id,
+                    lens_id: matched.lens_id,
+                    command: cmd.line,
+                    exit_code,
+                    lines: invoke_lines,
+                };
+                send_ext(&owner, notice::LENS_INVOKE_PARSE, &json!(payload));
+            }
+            return;
+        }
+        let Some(builtin) = thurm_lens::match_builtin(&cmd, &disabled) else {
+            return;
+        };
+        let Ok(lines) = thurm_lens::normalize_plain_lines(concealed_blanked_output) else {
+            return;
+        };
+        let Some(nodes) = thurm_lens::run_builtin(builtin, &cmd, &lines, exit_code) else {
+            return;
+        };
+        let view = ext::LensView {
+            pane,
+            block_id,
+            lens_id: builtin.id.to_owned(),
+            title: builtin.title.to_owned(),
+            exit_code,
+            nodes,
+            updated_seq: 0,
+        };
+        let stored = match self.ext.lenses.lock().store_builtin(view) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("builtin lens {} rejected: {e}", builtin.id);
+                return;
+            }
+        };
+        self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(stored));
+    }
+
+    pub(super) fn clear_pane_lenses(&self, pane: PaneId) {
+        if let Some(cleared) = self.ext.lenses.lock().clear_pane(pane) {
+            self.broadcast_lenses_notice(notice::LENS_CLEARED, &json!(cleared));
         }
     }
 

@@ -598,6 +598,10 @@ pub struct TerminalConfig {
     pub command_blocks_sticky_header: CommandBlockStickyHeader,
     /// Show right-aligned duration and exit-code badges on finished command prompt rows.
     pub command_blocks_badges: bool,
+    /// Enable declarative command lenses over finished OSC 133 command blocks.
+    pub command_lenses: bool,
+    /// Lens IDs disabled by the user (e.g. `["files.ls", "search.rg"]`).
+    pub disabled_lenses: Vec<String>,
 }
 
 impl Default for TerminalConfig {
@@ -626,6 +630,8 @@ impl Default for TerminalConfig {
             command_blocks_gutter: CommandBlockGutter::Quiet,
             command_blocks_sticky_header: CommandBlockStickyHeader::Scrollback,
             command_blocks_badges: true,
+            command_lenses: true,
+            disabled_lenses: Vec::new(),
         }
     }
 }

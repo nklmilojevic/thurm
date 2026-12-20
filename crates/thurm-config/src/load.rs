@@ -342,6 +342,24 @@ impl Config {
         for scheme in &t.trusted_url_schemes {
             validate_trusted_url_scheme(scheme)?;
         }
+        if t.disabled_lenses.len() > 128 {
+            return Err(format!(
+                "terminal.disabled_lenses has {} entries (at most 128)",
+                t.disabled_lenses.len()
+            ));
+        }
+        for lens_id in &t.disabled_lenses {
+            if lens_id.is_empty()
+                || lens_id.len() > 64
+                || !lens_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(format!(
+                    "terminal.disabled_lenses: invalid lens id {lens_id:?}"
+                ));
+            }
+        }
         for (name, wg) in &self.wireguard {
             validate_wireguard_profile(name, wg)?;
         }

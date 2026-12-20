@@ -913,6 +913,31 @@ function thurm.block.close(id) end
 ---@return table[]
 function thurm.block.list() end
 
+--- Declarative command lenses over OSC 133 command blocks.
+thurm.lens = {}
+
+---@class thurm.LensDef
+---@field match string[]
+---@field title? string
+---@field icon? string
+---@field priority? integer
+---@field parse fun(run: table, lines: table[]): table[]|nil
+
+---@param id string
+---@param def thurm.LensDef
+function thurm.lens.define(id, def) end
+
+---@param id string
+function thurm.lens.undefine(id) end
+
+---@return table[]
+function thurm.lens.list() end
+
+---@param pane integer
+---@param block_id? integer
+---@return table[]
+function thurm.lens.get(pane, block_id) end
+
 thurm.browser = {}
 
 --- Opens or focuses a native WKWebView browser preview surface (`http`/`https` only).

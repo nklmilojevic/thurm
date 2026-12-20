@@ -326,6 +326,7 @@ impl Daemon {
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
+            self.clear_pane_lenses(id);
         }
         self.state_notify.notify();
         // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save
@@ -367,6 +368,7 @@ impl Daemon {
         pane.clip_spool.lock().clear();
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
+            self.clear_pane_lenses(id);
         }
         self.resume_save_due.store(true, Ordering::Relaxed);
     }
@@ -667,6 +669,7 @@ impl Daemon {
             let _ = pane.take_pending_meta();
             pane.clip_spool.lock().clear();
             self.remove_pane_todo(id);
+            self.clear_pane_lenses(id);
             self.resume_save_due.store(true, Ordering::Relaxed);
         }
         for seal in stale_seals {

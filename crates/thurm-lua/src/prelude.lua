@@ -1601,6 +1601,91 @@ function thurm.block.list()
   return call("blocks.list", {})
 end
 
+local lens_defs = {}
+
+thurm.lens = {}
+
+function thurm.lens.define(id, def)
+  local usage = "usage: thurm.lens.define(id, { match = { ... }, title?, icon?, priority?, parse = function(run, lines) ... end })"
+  check(type(id) == "string" and id ~= "" and type(def) == "table", usage)
+  check(type(def.match) == "table" and #def.match > 0, usage)
+  check(type(def.parse) == "function", usage)
+  check(def.title == nil or type(def.title) == "string", usage)
+  check(def.icon == nil or (type(def.icon) == "string" and def.icon ~= ""), usage)
+  check(def.priority == nil or type(def.priority) == "number", usage)
+  local patterns = {}
+  for i = 1, #def.match do
+    check(type(def.match[i]) == "string" and def.match[i] ~= "", usage)
+    patterns[i] = def.match[i]
+  end
+  local prev = lens_defs[id]
+  lens_defs[id] = def
+  local ok, res = pcall(call, "lenses.define", {
+    id = id,
+    title = def.title or id,
+    icon = def.icon,
+    patterns = patterns,
+    priority = def.priority or 0,
+  })
+  if not ok then
+    lens_defs[id] = prev
+    error(res, 2)
+  end
+  return res
+end
+
+function thurm.lens.undefine(id)
+  check(type(id) == "string" and id ~= "", "usage: thurm.lens.undefine(id)")
+  local res = call("lenses.undefine", { id = id })
+  lens_defs[id] = nil
+  return res
+end
+
+function thurm.lens.list()
+  return call("lenses.list", {})
+end
+
+function thurm.lens.get(pane, block_id)
+  check(type(pane) == "number", "usage: thurm.lens.get(pane, block_id?)")
+  return call("lenses.get", { pane = pane, block_id = block_id })
+end
+
+P.set_lens_hook(function(payload)
+  if type(payload) ~= "table" or type(payload.lens_id) ~= "string" then
+    return
+  end
+  local def = lens_defs[payload.lens_id]
+  if not def or type(def.parse) ~= "function" then
+    return
+  end
+  local run = {
+    pane = payload.pane,
+    block_id = payload.block_id,
+    lens_id = payload.lens_id,
+    command = payload.command,
+    exit_code = payload.exit_code,
+  }
+  local ok, nodes = pcall(def.parse, run, payload.lines or {})
+  if not ok then
+    P.log("error", "lens parse " .. payload.lens_id .. ": " .. tostring(nodes))
+    return
+  end
+  if type(nodes) ~= "table" or #nodes == 0 then
+    return
+  end
+  local title = def.title or payload.lens_id
+  local rok, rerr = pcall(call, "lenses.render", {
+    pane = payload.pane,
+    block_id = payload.block_id,
+    lens_id = payload.lens_id,
+    title = title,
+    nodes = nodes,
+  })
+  if not rok then
+    P.log("error", "lens render " .. payload.lens_id .. ": " .. tostring(rerr))
+  end
+end)
+
 local function dispatch_block_interaction(inst, notice_name, payload)
   if inst.closed or block_instances[inst.id] ~= inst then
     return

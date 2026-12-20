@@ -3119,6 +3119,27 @@ impl Terminal {
         (text, wrapped)
     }
 
+    /// Returns `(block_id, command_line, exit_code, concealed_blanked_output)` for the most
+    /// recently finished command block in O(1) lookup, or `None` on alt-screen / when absent.
+    pub fn last_finished_block_snapshot(
+        &self,
+        max_bytes: usize,
+    ) -> Option<(u64, Option<String>, Option<i32>, String)> {
+        if self.is_alt_screen() {
+            return None;
+        }
+        let block = self
+            .blocks
+            .iter()
+            .rev()
+            .find(|b| b.phase == BlockPhase::Finished)?;
+        let id = block.id;
+        let cmd = block.command_line.clone();
+        let exit_code = block.exit_code;
+        let output = self.block_output_text(id, max_bytes)?;
+        Some((id, cmd, exit_code, output))
+    }
+
     pub fn block_output_text(&self, block_id: u64, max_bytes: usize) -> Option<String> {
         if self.is_alt_screen() {
             return None;
