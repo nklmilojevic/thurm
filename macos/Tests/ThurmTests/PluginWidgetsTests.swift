@@ -1549,4 +1549,124 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertEqual(ctrl.spec.title, "Reopened")
         XCTAssertFalse(ctrl.isUnavailable, "reopened block placement must remain live")
     }
+
+    func testMultiBlockTabCloseKeepsTabOpenWhenFirstBlockReopensBeforeSecondCompletes() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let host = "multi-reopen-host"
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: host)
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletions: [String: (Any?, String?) -> Void] = [:]
+        ext.performExtCall = { method, params, _, _, completion in
+            if method == "blocks.close", let dict = params as? [String: Any], let id = dict["id"] as? String, let completion {
+                closeCompletions[id] = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let specA = PluginBlockSpec(id: "blk-a", plugin: "plugin:demo", kind: "notes", title: "Original A", host: host)
+        let specB = PluginBlockSpec(id: "blk-b", plugin: "plugin:demo", kind: "notes", title: "Original B", host: host)
+        let keyA = PluginBlockKey(host: host, id: specA.id)
+        let keyB = PluginBlockKey(host: host, id: specB.id)
+        let ws = manager.makeWorkspace(name: "multi-reopen-ws")
+        let layout = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(specA), second: .pluginBlock(specB)),
+            focused: 0,
+            focusedPluginBlock: specA.id,
+            focusedPluginBlockHost: host
+        )
+        let c = manager.makeController(tabs: [TabItem(layout: layout)], frame: nil)
+        c.workspaceID = ws.id
+
+        for (spec, seq) in [(specA, 2), (specB, 3)] {
+            ext.handle([
+                "name": "block_updated",
+                "payload": JSON.encode([
+                    "id": spec.id,
+                    "plugin": spec.plugin,
+                    "kind": spec.kind,
+                    "title": spec.title,
+                    "has_rendered": true,
+                    "updated_seq": seq,
+                ]),
+            ], host: host)
+        }
+
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([keyA, keyB]) { ok in
+            closeResult = ok
+        }
+        let closeA = try XCTUnwrap(closeCompletions[specA.id])
+        let closeB = try XCTUnwrap(closeCompletions[specB.id])
+
+        // 1. A's close notice and successful reply arrive while B is still pending.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 6]),
+        ], host: host)
+        closeA(["ok": true], nil)
+        XCTAssertNil(closeResult, "tab close must wait for sibling block B")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host))
+        XCTAssertTrue(c.content.containsPluginBlock(specB.id, host: host))
+
+        // 2. A reopens with the same explicit ID while B's close is still pending.
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": specA.id,
+                "plugin": specA.plugin,
+                "kind": specA.kind,
+                "title": "Reopened A",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: host)
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.updatedSeq, 7)
+
+        // 3. B's close notice and successful reply complete the batch.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specB.id, "seq": 10]),
+        ], host: host)
+        closeB(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "multi-block tab close must stay open when A reopened")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertFalse(c.isClosed, "closing tab must stay open for reopened block A")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host), "reopened block A must stay mounted")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.updatedSeq, 7, "reopened block A snapshot must stay cached")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+        let ctrlA = try XCTUnwrap(c.content.blockControllers[keyA])
+        XCTAssertEqual(ctrlA.spec.title, "Reopened A")
+        XCTAssertFalse(ctrlA.isUnavailable, "reopened block A must remain live")
+        XCTAssertFalse(c.content.containsPluginBlock(specB.id, host: host), "sibling block B's deferred close must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specB.id, host: host), "sibling block B must remain removed from cache")
+    }
 }

@@ -2116,12 +2116,23 @@ final class SessionManager: NSObject, CoreDelegate {
             completion(true)
             return
         }
+        struct BlockCloseOutcome {
+            let key: PluginBlockKey
+            let connection: Int
+            let reopenGeneration: UInt64
+            let succeeded: Bool
+            let superseded: Bool
+        }
         Extensions.shared.beginPendingTabClose(uniqueKeys)
         var remaining = uniqueKeys.count
         var canCloseTab = true
-        var deferredSucceededKeys: [PluginBlockKey] = []
+        var outcomes: [BlockCloseOutcome] = []
+        outcomes.reserveCapacity(uniqueKeys.count)
         for key in uniqueKeys {
-            Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { result in
+            let host = key.effectiveHost
+            let connection = Extensions.shared.connectionGeneration(host: host)
+            let reopenGeneration = Extensions.shared.reopenGeneration(host: host, id: key.id)
+            Extensions.shared.closeBlock(host: host, id: key.id) { result in
                 let succeeded: Bool
                 let superseded: Bool
                 switch result {
@@ -2137,15 +2148,40 @@ final class SessionManager: NSObject, CoreDelegate {
                     superseded = false
                     canCloseTab = false
                 }
-                if Extensions.shared.finishPendingTabClose(key: key, succeeded: succeeded, superseded: superseded) {
-                    deferredSucceededKeys.append(key)
-                }
+                outcomes.append(BlockCloseOutcome(
+                    key: key,
+                    connection: connection,
+                    reopenGeneration: reopenGeneration,
+                    succeeded: succeeded,
+                    superseded: superseded
+                ))
                 remaining -= 1
-                if remaining == 0 {
-                    completion(canCloseTab)
-                    if !deferredSucceededKeys.isEmpty {
-                        Extensions.shared.flushDeferredBlockCloses(deferredSucceededKeys)
+                guard remaining == 0 else { return }
+
+                var deferredSucceededKeys: [PluginBlockKey] = []
+                for outcome in outcomes {
+                    let reopened = !outcome.superseded && Extensions.shared.hasReopenedLiveBlock(
+                        host: outcome.key.effectiveHost,
+                        id: outcome.key.id,
+                        sinceConnection: outcome.connection,
+                        sinceReopenGeneration: outcome.reopenGeneration
+                    )
+                    let finalSucceeded = outcome.succeeded && !reopened
+                    let finalSuperseded = outcome.superseded || reopened
+                    if finalSuperseded {
+                        canCloseTab = false
                     }
+                    if Extensions.shared.finishPendingTabClose(
+                        key: outcome.key,
+                        succeeded: finalSucceeded,
+                        superseded: finalSuperseded
+                    ) {
+                        deferredSucceededKeys.append(outcome.key)
+                    }
+                }
+                completion(canCloseTab)
+                if !deferredSucceededKeys.isEmpty {
+                    Extensions.shared.flushDeferredBlockCloses(deferredSucceededKeys)
                 }
             }
         }

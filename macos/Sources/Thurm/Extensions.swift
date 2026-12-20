@@ -774,6 +774,23 @@ final class Extensions {
         hostConnection(host)
     }
 
+    func reopenGeneration(host: HostId = localHost, id: String) -> UInt64 {
+        hosts[host]?.blocksReopenGeneration[id] ?? 0
+    }
+
+    /// Returns whether `(host, id)` currently has a live replacement block on a different
+    /// connection or with a newer reopen generation than when a close request started.
+    func hasReopenedLiveBlock(
+        host: HostId = localHost,
+        id: String,
+        sinceConnection: Int,
+        sinceReopenGeneration: UInt64
+    ) -> Bool {
+        guard blocksByHost[host]?[id] != nil else { return false }
+        return hostConnection(host) != sinceConnection
+            || hosts[host]?.blocksReopenGeneration[id, default: 0] != sinceReopenGeneration
+    }
+
     /// Returns whether a permanent `block_closed` notice (or connection change) has invalidated
     /// a block snapshot captured at `connection` with `updatedSeq == seq`.
     func isBlockInvalidatedByClose(host: HostId, id: String, connection: Int, seq: UInt64?) -> Bool {
