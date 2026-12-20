@@ -149,3 +149,53 @@ if status is-interactive; and set -q __thurm_resume_ready
         status job-control $jc
     end
 end
+
+# Opt-in ACP chat interception for interactive agent CLIs (`THURM_ACP_AUTO=1`).
+# Uses native fish functions (no POSIX quoting or eval). Bypassed when
+# `THURM_PLAIN=1`, stdin/stdout is not a TTY, or the CLI is in `THURM_ACP_KEEP_TUI`.
+if status is-interactive; and test "$THURM_ACP_AUTO" = 1; and test "$THURM_PLAIN" != 1
+    function __thurm_acp_dispatch
+        set -l cli $argv[1]
+        set -e argv[1]
+        if test "$THURM_ACP_AUTO" != 1; or test "$THURM_PLAIN" = 1; or not isatty stdin; or not isatty stdout
+            command env -- $cli $argv
+            return $status
+        end
+        if set -q THURM_ACP_KEEP_TUI
+            set -l keep (string split -n ',' -- (string replace -a ' ' ',' -- "$THURM_ACP_KEEP_TUI"))
+            if contains -- $cli $keep
+                command env -- $cli $argv
+                return $status
+            end
+        end
+        if command -sq thurm
+            command thurm acp $cli --typed=$cli $argv
+        else
+            command env -- $cli $argv
+        end
+    end
+
+    for __thurm_cli in claude codex copilot agy
+        if not functions -q $__thurm_cli
+            switch $__thurm_cli
+                case claude
+                    function claude --wraps claude
+                        __thurm_acp_dispatch claude $argv
+                    end
+                case codex
+                    function codex --wraps codex
+                        __thurm_acp_dispatch codex $argv
+                    end
+                case copilot
+                    function copilot --wraps copilot
+                        __thurm_acp_dispatch copilot $argv
+                    end
+                case agy
+                    function agy --wraps agy
+                        __thurm_acp_dispatch agy $argv
+                    end
+            end
+        end
+    end
+    set -e __thurm_cli
+end

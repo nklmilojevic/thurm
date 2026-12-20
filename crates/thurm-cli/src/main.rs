@@ -4,6 +4,7 @@
 //! (`$THURM_PANE_ID`), prints plain text, supports `--json`, and uses exit codes
 //! (0 ok, 1 error, 124 wait timeout).
 
+mod acp;
 mod agent;
 mod agent_prompt;
 mod attach;
@@ -874,6 +875,10 @@ enum Cmd {
     },
     /// Create, list, revoke, or approve ephemeral pane/workspace share links.
     Share(share::ShareArgs),
+    /// Start an ACP agent chat session (or translate typed CLI flags via `--typed`).
+    Acp(acp::AcpArgs),
+    /// Run a coding agent CLI directly with `THURM_PLAIN=1`, bypassing shell ACP wrappers.
+    Plain(acp::PlainArgs),
 }
 
 fn main() -> ExitCode {
@@ -1446,6 +1451,8 @@ fn run(cli: Cli) -> R {
         } => iroh::run_local(action, json),
         Cmd::Attach { pane } => attach::run(pane, remote.as_deref(), json),
         Cmd::Clip { action } => clip::run(action, remote.is_some()),
+        Cmd::Acp(args) => acp::run_acp(args, json),
+        Cmd::Plain(args) => acp::run_plain(args),
         Cmd::Cp { force, paths } => cp::run(&paths, force, json),
         Cmd::SocketPath => {
             println!("{}", thurm_config::socket_path().display());
@@ -3018,6 +3025,8 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Cp { .. }
         | Cmd::Migrate(_)
         | Cmd::Mcp(_)
+        | Cmd::Acp(_)
+        | Cmd::Plain(_)
         | Cmd::Theme { spec: None } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
