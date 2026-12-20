@@ -69,12 +69,32 @@ pub(super) struct MatchedPluginLens {
     pub(super) lens_id: String,
 }
 
+/// Maximum number of distinct panes retained in the lens cache.
+const LENS_MAX_CACHED_PANES: usize = 256;
+
+/// Maximum pending plugin-lens parse dispatches tracked concurrently.
+const LENS_MAX_PENDING_PARSES: usize = 256;
+
+struct PendingParse {
+    owner_client_id: u64,
+    lens_id: String,
+    exit_code: Option<i32>,
+    #[allow(dead_code)]
+    dispatched_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct LensRegistry {
     /// Plugin lens definitions keyed by `(owner_client_id, lens_id)`.
     defs: BTreeMap<(u64, String), PluginLensRecord>,
     /// Bounded LRU cache of parsed lens views per pane.
     panes: HashMap<PaneId, PaneLensCache>,
+    /// Pane LRU order: front = oldest, back = most recently used.
+    pane_lru: VecDeque<PaneId>,
+    /// Pending authorized plugin-lens dispatches keyed by `(pane, block_id)`.
+    pending: HashMap<(PaneId, u64), PendingParse>,
+    /// Pending dispatch LRU order: front = oldest, back = most recently used.
+    pending_lru: VecDeque<(PaneId, u64)>,
     rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
 }
@@ -83,6 +103,46 @@ impl LensRegistry {
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
+    }
+
+    fn touch_pane_lru(&mut self, pane: PaneId) {
+        self.pane_lru.retain(|&p| p != pane);
+        if !self.panes.contains_key(&pane)
+            && self.panes.len() >= LENS_MAX_CACHED_PANES
+            && let Some(oldest) = self.pane_lru.pop_front()
+        {
+            self.panes.remove(&oldest);
+        }
+        self.pane_lru.push_back(pane);
+    }
+
+    pub(super) fn record_pending(
+        &mut self,
+        pane: PaneId,
+        block_id: u64,
+        owner_client_id: u64,
+        lens_id: String,
+        exit_code: Option<i32>,
+        now: Instant,
+    ) {
+        let key = (pane, block_id);
+        self.pending_lru.retain(|&k| k != key);
+        if !self.pending.contains_key(&key)
+            && self.pending.len() >= LENS_MAX_PENDING_PARSES
+            && let Some(oldest) = self.pending_lru.pop_front()
+        {
+            self.pending.remove(&oldest);
+        }
+        self.pending.insert(
+            key,
+            PendingParse {
+                owner_client_id,
+                lens_id,
+                exit_code,
+                dispatched_at: now,
+            },
+        );
+        self.pending_lru.push_back(key);
     }
 
     fn take_rate_token(&mut self, client_id: u64, now: Instant) -> Result<(), String> {
@@ -138,11 +198,16 @@ impl LensRegistry {
     }
 
     pub(super) fn undefine(&mut self, client_id: u64, id: &str) -> bool {
+        self.pending
+            .retain(|_, p| !(p.owner_client_id == client_id && p.lens_id == id));
+        self.pending_lru.retain(|k| self.pending.contains_key(k));
         self.defs.remove(&(client_id, id.to_owned())).is_some()
     }
 
     pub(super) fn client_gone(&mut self, client_id: u64) {
         self.defs.retain(|(owner, _), _| *owner != client_id);
+        self.pending.retain(|_, p| p.owner_client_id != client_id);
+        self.pending_lru.retain(|k| self.pending.contains_key(k));
         self.rate_limits.remove(&client_id);
     }
 
@@ -217,6 +282,7 @@ impl LensRegistry {
     pub(super) fn store_builtin(&mut self, mut view: LensView) -> Result<LensView, String> {
         validate_lens_view(&view)?;
         view.updated_seq = self.next_seq();
+        self.touch_pane_lru(view.pane);
         self.panes
             .entry(view.pane)
             .or_default()
@@ -228,26 +294,41 @@ impl LensRegistry {
         &mut self,
         client_id: u64,
         params: LensRenderParams,
+        pane_alive: bool,
         now: Instant,
     ) -> Result<LensView, String> {
         self.take_rate_token(client_id, now)?;
         validate_lens_render_params(&params)?;
+        if !pane_alive {
+            return Err(format!("pane {} is not active", params.pane));
+        }
         let key = (client_id, params.lens_id.clone());
         let def = self
             .defs
             .get(&key)
             .ok_or_else(|| format!("unknown lens {:?} for this caller", params.lens_id))?;
+        let pending_key = (params.pane, params.block_id);
+        let Some(pending) = self.pending.get(&pending_key) else {
+            return Err("no pending lens parse dispatch for this pane and block".into());
+        };
+        if pending.owner_client_id != client_id || pending.lens_id != params.lens_id {
+            return Err("caller is not authorized to render this pane and block".into());
+        }
+        let exit_code = pending.exit_code;
         let title = params.title.unwrap_or_else(|| def.def.title.clone());
         let view = LensView {
             pane: params.pane,
             block_id: params.block_id,
             lens_id: params.lens_id,
             title,
-            exit_code: None,
+            exit_code,
             nodes: params.nodes,
             updated_seq: self.next_seq(),
         };
         validate_lens_view(&view)?;
+        self.pending.remove(&pending_key);
+        self.pending_lru.retain(|&k| k != pending_key);
+        self.touch_pane_lru(view.pane);
         self.panes
             .entry(view.pane)
             .or_default()
@@ -256,6 +337,10 @@ impl LensRegistry {
     }
 
     pub(super) fn get(&mut self, pane: PaneId, block_id: Option<u64>) -> Vec<LensView> {
+        if !self.panes.contains_key(&pane) {
+            return Vec::new();
+        }
+        self.touch_pane_lru(pane);
         let Some(cache) = self.panes.get_mut(&pane) else {
             return Vec::new();
         };
@@ -266,6 +351,9 @@ impl LensRegistry {
     }
 
     pub(super) fn clear_pane(&mut self, pane: PaneId) -> Option<LensClearedNotice> {
+        self.pending.retain(|&(p, _), _| p != pane);
+        self.pending_lru.retain(|&(p, _)| p != pane);
+        self.pane_lru.retain(|&p| p != pane);
         self.panes.remove(&pane)?;
         Some(LensClearedNotice {
             pane,
@@ -276,9 +364,15 @@ impl LensRegistry {
 
     #[allow(dead_code)]
     pub(super) fn clear_block(&mut self, pane: PaneId, block_id: u64) -> Option<LensClearedNotice> {
+        self.pending.remove(&(pane, block_id));
+        self.pending_lru.retain(|&k| k != (pane, block_id));
         let cache = self.panes.get_mut(&pane)?;
         if !cache.remove_block(block_id) {
             return None;
+        }
+        if cache.views.is_empty() {
+            self.panes.remove(&pane);
+            self.pane_lru.retain(|&p| p != pane);
         }
         Some(LensClearedNotice {
             pane,

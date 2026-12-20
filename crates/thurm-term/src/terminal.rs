@@ -1418,6 +1418,9 @@ impl Terminal {
             match chunk {
                 Chunk::Pass(b) => {
                     self.vt.write(&b);
+                    if self.vt.is_alt_screen() || contains_alt_screen_enter(&b) {
+                        self.mark_running_block_alt_screen();
+                    }
                     self.collect_events();
                     if let Some(f) = &mut self.forward {
                         f.extend_from_slice(&b);
@@ -1426,6 +1429,9 @@ impl Terminal {
                 Chunk::Apc(body) => {
                     if let Some(direct) = self.handle_apc(&body) {
                         self.vt.write(&direct);
+                        if self.vt.is_alt_screen() || contains_alt_screen_enter(&direct) {
+                            self.mark_running_block_alt_screen();
+                        }
                         self.collect_events();
                         if let Some(f) = &mut self.forward {
                             f.extend_from_slice(&direct);
@@ -1434,6 +1440,9 @@ impl Terminal {
                 }
                 Chunk::Private(b) => {
                     self.vt.write(&b);
+                    if self.vt.is_alt_screen() || contains_alt_screen_enter(&b) {
+                        self.mark_running_block_alt_screen();
+                    }
                     self.collect_events();
                 }
                 Chunk::ProgramResume { body, total_len } => {
@@ -1507,6 +1516,9 @@ impl Terminal {
             self.sync_since = None;
         }
         let alt = self.vt.is_alt_screen();
+        if alt {
+            self.mark_running_block_alt_screen();
+        }
         let fold_reconciled = if !alt {
             self.reconcile_blocks_after_vt_change()
         } else {
@@ -2281,6 +2293,7 @@ impl Terminal {
             duration_ms: None,
             folded: false,
             has_output: false,
+            used_alt_screen: false,
             output_below_prompt: false,
             inline_output_col: None,
             pre_c_tail_hash: None,
@@ -2357,6 +2370,7 @@ impl Terminal {
                 duration_ms: None,
                 folded: false,
                 has_output: false,
+                used_alt_screen: false,
                 output_below_prompt: false,
                 inline_output_col: None,
                 pre_c_tail_hash: None,
@@ -2445,6 +2459,7 @@ impl Terminal {
             last.phase = BlockPhase::Running;
             last.started_at = Some(now);
             last.has_output = false;
+            last.used_alt_screen = false;
             last.fully_in_scrollback = false;
             let last_id = last.id;
             self.active_block_start_id = self.active_block_start_id.min(last_id);
@@ -2453,20 +2468,28 @@ impl Terminal {
         }
     }
 
-    fn on_block_command_finished(&mut self, code: Option<i32>) {
-        self.sample_zero_sb_scroll();
-        let now = self.now();
-        self.finalize_running_block(code, now);
+    fn mark_running_block_alt_screen(&mut self) {
+        if let Some(block) = self
+            .blocks
+            .iter_mut()
+            .rev()
+            .find(|b| b.phase == BlockPhase::Running)
+        {
+            block.used_alt_screen = true;
+        }
     }
 
-    fn finalize_running_block(&mut self, code: Option<i32>, now: Instant) {
-        let Some(idx) = self
+    fn on_block_command_finished(&mut self, code: Option<i32>) -> Option<u64> {
+        self.sample_zero_sb_scroll();
+        let now = self.now();
+        self.finalize_running_block(code, now)
+    }
+
+    fn finalize_running_block(&mut self, code: Option<i32>, now: Instant) -> Option<u64> {
+        let idx = self
             .blocks
             .iter()
-            .rposition(|b| b.phase == BlockPhase::Running)
-        else {
-            return;
-        };
+            .rposition(|b| b.phase == BlockPhase::Running)?;
         let cursor = self.cursor_point();
         let history = self.vt.history() as i32;
         let output_row = self.blocks[idx]
@@ -2536,6 +2559,7 @@ impl Terminal {
         self.refresh_active_block_tracking();
         self.blocks_layout_state = self.current_blocks_layout_state();
         self.bump_blocks_generation();
+        Some(block_id)
     }
 
     fn reconcile_blocks_after_vt_change(&mut self) -> bool {
@@ -3133,6 +3157,9 @@ impl Terminal {
             .iter()
             .rev()
             .find(|b| b.phase == BlockPhase::Finished)?;
+        if block.used_alt_screen {
+            return None;
+        }
         let id = block.id;
         let cmd = block.command_line.clone();
         let exit_code = block.exit_code;
@@ -6223,6 +6250,53 @@ impl BlocksLayoutState {
             active_blocks_digest: 0,
         }
     }
+}
+
+fn contains_alt_screen_enter(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let params_start = if bytes[i] == 0x1b
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'['
+            && bytes[i + 2] == b'?'
+        {
+            i + 3
+        } else if bytes[i] == 0x9b && i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+            i + 2
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut j = params_start;
+        let mut num: u16 = 0;
+        let mut has_digit = false;
+        let mut saw_alt = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                num = num.saturating_mul(10).saturating_add((b - b'0') as u16);
+                has_digit = true;
+                j += 1;
+            } else if b == b';' {
+                if has_digit && matches!(num, 47 | 1047 | 1049) {
+                    saw_alt = true;
+                }
+                num = 0;
+                has_digit = false;
+                j += 1;
+            } else {
+                if has_digit && matches!(num, 47 | 1047 | 1049) {
+                    saw_alt = true;
+                }
+                if b == b'h' && saw_alt {
+                    return true;
+                }
+                break;
+            }
+        }
+        i = j;
+    }
+    false
 }
 
 fn block_eviction_status(block: &CommandBlock) -> (bool, bool) {

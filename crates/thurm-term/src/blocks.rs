@@ -32,6 +32,8 @@ pub struct CommandBlock {
     pub duration_ms: Option<u64>,
     pub folded: bool,
     pub has_output: bool,
+    /// True if alternate screen mode activated while this block was running (suppresses lens extraction).
+    pub(crate) used_alt_screen: bool,
     pub(crate) output_below_prompt: bool,
     pub(crate) inline_output_col: Option<usize>,
     pub(crate) pre_c_tail_hash: Option<u64>,

@@ -6060,6 +6060,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 osc_cwd: None,
                 command_started: None,
                 command_line: None,
+                last_lens_block_id: None,
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 pending_input: None,
@@ -6563,6 +6564,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             osc_cwd: None,
             command_started: None,
             command_line: None,
+            last_lens_block_id: None,
             carry: Vec::new(),
             forwarded_carry: Vec::new(),
             pending_input: None,
@@ -19980,5 +19982,279 @@ mod ai_and_replay_tests {
         assert!(after_clear.as_array().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_lenses_plugin_lifecycle_pending_auth_and_disconnect_cleanup() {
+        use serde_json::json;
+        let dir = test_dir("command-lenses-plugin-lifecycle");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (plugin, plugin_rx) = daemon.add_client();
+        plugin.ext.store(true, Ordering::Relaxed);
+        let (other, _other_rx) = daemon.add_client();
+        other.ext.store(true, Ordering::Relaxed);
+        let (viewer, viewer_rx) = daemon.add_client();
+        viewer.ext_ui.store(true, Ordering::Relaxed);
+
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("create_pane");
+
+        // Define plugin lens and a decoy lens on `other`.
+        daemon
+            .ext_call(
+                &plugin,
+                thurm_proto::ext::method::LENSES_DEFINE,
+                json!({
+                    "id": "demo.custom",
+                    "title": "Custom Lens",
+                    "patterns": ["demo *"],
+                    "priority": 100
+                }),
+            )
+            .expect("define plugin lens");
+        daemon
+            .ext_call(
+                &other,
+                thurm_proto::ext::method::LENSES_DEFINE,
+                json!({
+                    "id": "demo.custom",
+                    "title": "Forged Lens",
+                    "patterns": ["never *"],
+                    "priority": 1
+                }),
+            )
+            .expect("define decoy lens");
+
+        // Unsolicited render without pending dispatch must fail.
+        assert!(
+            daemon
+                .ext_call(
+                    &plugin,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({
+                        "pane": pane,
+                        "block_id": 77,
+                        "lens_id": "demo.custom",
+                        "nodes": [{ "kind": "badge", "text": "unsolicited", "tone": "neutral" }]
+                    }),
+                )
+                .is_err()
+        );
+
+        // Drain earlier notices, then evaluate command matching plugin lens.
+        while plugin_rx.try_recv().is_ok() {}
+        while viewer_rx.try_recv().is_ok() {}
+        daemon.evaluate_command_lens(pane, 77, "demo status", Some(42), "row1\nrow2\n");
+
+        // Owning plugin receives LENS_INVOKE_PARSE with exit_code=42.
+        let mut saw_invoke = false;
+        while let Ok(msg) = plugin_rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, payload }) = msg
+                && name == thurm_proto::ext::notice::LENS_INVOKE_PARSE
+            {
+                let params: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(params["pane"], pane);
+                assert_eq!(params["block_id"], 77);
+                assert_eq!(params["lens_id"], "demo.custom");
+                assert_eq!(params["exit_code"], 42);
+                saw_invoke = true;
+            }
+        }
+        assert!(saw_invoke, "plugin must receive LENS_INVOKE_PARSE");
+
+        // Another client attempting to render the same (pane, block_id) must be rejected.
+        assert!(
+            daemon
+                .ext_call(
+                    &other,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({
+                        "pane": pane,
+                        "block_id": 77,
+                        "lens_id": "demo.custom",
+                        "nodes": [{ "kind": "badge", "text": "forged", "tone": "danger" }]
+                    }),
+                )
+                .is_err()
+        );
+
+        // Owning plugin's authorized render succeeds, preserves exit_code=42, and broadcasts LENS_UPDATED.
+        let rendered = daemon
+            .ext_call(
+                &plugin,
+                thurm_proto::ext::method::LENSES_RENDER,
+                json!({
+                    "pane": pane,
+                    "block_id": 77,
+                    "lens_id": "demo.custom",
+                    "nodes": [{ "kind": "badge", "text": "ok", "tone": "success" }]
+                }),
+            )
+            .expect("authorized render should succeed");
+        assert_eq!(rendered["exit_code"], 42);
+
+        let mut saw_updated = false;
+        while let Ok(msg) = viewer_rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, payload }) = msg
+                && name == thurm_proto::ext::notice::LENS_UPDATED
+            {
+                let params: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(params["pane"], pane);
+                assert_eq!(params["block_id"], 77);
+                assert_eq!(params["exit_code"], 42);
+                saw_updated = true;
+            }
+        }
+        assert!(saw_updated, "viewer must receive LENS_UPDATED");
+
+        // Replaying the consumed (pane, block_id) must be rejected.
+        assert!(
+            daemon
+                .ext_call(
+                    &plugin,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({
+                        "pane": pane,
+                        "block_id": 77,
+                        "lens_id": "demo.custom",
+                        "nodes": [{ "kind": "badge", "text": "replay", "tone": "neutral" }]
+                    }),
+                )
+                .is_err()
+        );
+
+        // Undefine clears pending dispatches for that lens.
+        daemon.evaluate_command_lens(pane, 78, "demo run", Some(0), "line\n");
+        let undef = daemon
+            .ext_call(
+                &plugin,
+                thurm_proto::ext::method::LENSES_UNDEFINE,
+                json!({ "id": "demo.custom" }),
+            )
+            .unwrap();
+        assert_eq!(undef["removed"], true);
+        assert!(
+            daemon
+                .ext_call(
+                    &plugin,
+                    thurm_proto::ext::method::LENSES_RENDER,
+                    json!({
+                        "pane": pane,
+                        "block_id": 78,
+                        "lens_id": "demo.custom",
+                        "nodes": []
+                    }),
+                )
+                .is_err()
+        );
+
+        // Disconnecting a client purges its lens definitions and pending dispatches.
+        daemon
+            .ext_call(
+                &plugin,
+                thurm_proto::ext::method::LENSES_DEFINE,
+                json!({
+                    "id": "demo.temp",
+                    "title": "Temp",
+                    "patterns": ["temp *"]
+                }),
+            )
+            .unwrap();
+        daemon.evaluate_command_lens(pane, 79, "temp go", Some(1), "hi\n");
+        plugin.gone.store(true, Ordering::SeqCst);
+        daemon.ext_client_gone(plugin.id);
+        let list = daemon
+            .ext_call(&viewer, thurm_proto::ext::method::LENSES_LIST, json!({}))
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&list).unwrap().contains("demo.temp"),
+            "disconnected plugin lens must be removed"
+        );
+        // Define after disconnect must fail inside the lock check.
+        assert!(
+            daemon
+                .ext_call(
+                    &plugin,
+                    thurm_proto::ext::method::LENSES_DEFINE,
+                    json!({
+                        "id": "demo.after",
+                        "title": "After",
+                        "patterns": ["after *"]
+                    }),
+                )
+                .is_err()
+        );
+
+        // End-to-end pane cap: 260 distinct panes leaves only 256 cached.
+        for pid in 1000..1260u64 {
+            daemon.evaluate_command_lens(pid, 1, "git status --short", Some(0), "M  a.rs\n");
+        }
+        let evicted = daemon
+            .ext_call(
+                &viewer,
+                thurm_proto::ext::method::LENSES_GET,
+                json!({ "pane": 1000 }),
+            )
+            .unwrap();
+        assert!(evicted.as_array().unwrap().is_empty());
+        let kept = daemon
+            .ext_call(
+                &viewer,
+                thurm_proto::ext::method::LENSES_GET,
+                json!({ "pane": 1259 }),
+            )
+            .unwrap();
+        assert_eq!(kept.as_array().unwrap().len(), 1);
+
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_lenses_end_to_end_terminal_sgr8_blanking_and_alt_screen_suppression() {
+        let mut term = thurm_term::Terminal::new(
+            PaneSize {
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            },
+            EngineConfig::default(),
+        );
+        // Normal finished block with SGR 8 concealed secret.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status --short\x07\x1b]133;C\x07\r\n");
+        term.advance(b"M  src/a.rs\r\nsecret=\x1b[8mTOP_SECRET_123\x1b[28m end\r\n\x1b]133;D;0\x07");
+        let (id, cmd, code, out) = term
+            .last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
+            .expect("normal finished block snapshot");
+        assert!(id > 0);
+        assert_eq!(cmd.as_deref(), Some("git status --short"));
+        assert_eq!(code, Some(0));
+        assert!(out.contains("M  src/a.rs"));
+        assert!(
+            !out.contains("TOP_SECRET_123"),
+            "SGR 8 text must be blanked in last_finished_block_snapshot: {out:?}"
+        );
+
+        // Block that entered and exited alt-screen while running (e.g., `git log` via `less`).
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git log\x07\x1b]133;C\x07\r\n");
+        term.advance(b"\x1b[?1049hALT PAGE\x1b[?1049l\x1b]133;D;0\x07");
+        assert!(
+            term.last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
+                .is_none(),
+            "block that activated alt-screen must return None from last_finished_block_snapshot"
+        );
     }
 }

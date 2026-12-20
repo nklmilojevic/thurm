@@ -98,6 +98,9 @@ mod tests {
             .expect("should normalize");
         assert_eq!(c4.program, "rg");
         assert_eq!(c4.args, vec!["hello world", "src/"]);
+        let c5 = normalize_command("rg '' src/").expect("empty quoted arg must normalize");
+        assert_eq!(c5.program, "rg");
+        assert_eq!(c5.args, vec!["", "src/"]);
     }
 
     #[test]
@@ -112,6 +115,11 @@ mod tests {
             "git diff > out.patch",
             "git diff >> out.patch",
             "git diff 1> out.patch",
+            "git status '' > out.txt",
+            "git status\nrm -rf /tmp/x",
+            "git status\rrm -rf /tmp/x",
+            "git status\u{2028}rm -rf /tmp/x",
+            "git status\u{2029}rm -rf /tmp/x",
             "echo $(git status)",
             "echo \"$(git status)\"",
             "echo `git status`",
@@ -120,6 +128,8 @@ mod tests {
             "cat <<<hi",
             "sudo -l",
             "env",
+            "env -S 'git status'",
+            "env --split-string='git status'",
             "git 'unclosed",
         ] {
             assert!(
@@ -144,13 +154,17 @@ mod tests {
 
     #[test]
     fn line_normalizer_blanks_sgr8_and_handles_subparams() {
-        // SGR 8 conceals `SECRET`; `:8` in truecolor SGR must NOT enable conceal.
-        let raw = b"token=\x1b[8mSECRET\x1b[28m end\n\x1b[38:2:8:8:8mvisible\x1b[0m\n";
+        // SGR 8 conceals `SECRET`; `:8` in truecolor SGR and `8` in `38;5;8` / `38;2;8;8;8` must NOT enable conceal.
+        let raw = b"token=\x1b[8mSECRET\x1b[28m end\n\x1b[38:2:8:8:8mvisible\x1b[0m\n\x1b[38;5;8mvisible\x1b[0m\n\x1b[38;2;8;8;8mvisible\x1b[0m\niso=\x1b[38;2;0;8;8;8;8mhidden\x1b[0m\nsec=\x1b[8msecret\x1b[0m\n";
         let lines = normalize_lines(raw).unwrap();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 6);
         assert_eq!(lines[0].text, "token=       end");
         assert!(!lines[0].text.contains("SECRET"));
         assert_eq!(lines[1].text, "visible");
+        assert_eq!(lines[2].text, "visible");
+        assert_eq!(lines[3].text, "visible");
+        assert_eq!(lines[4].text, "iso=");
+        assert_eq!(lines[5].text, "sec=");
     }
 
     #[test]
@@ -164,10 +178,11 @@ mod tests {
         assert_eq!(lines[1].links[0].start_col, 0);
         assert_eq!(lines[1].links[0].end_col, 4);
 
-        // file:// links allowed
+        // file:// and userinfo URLs are rejected.
         let file_link = b"\x1b]8;;file:///tmp/a.rs\x07a.rs\x1b]8;;\x07";
         let flines = normalize_lines(file_link).unwrap();
-        assert_eq!(flines[0].links[0].url, "file:///tmp/a.rs");
+        assert!(flines[0].links.is_empty());
+        assert!(validate_osc8_url("https://user:pass@example.com/path").is_none());
     }
 
     #[test]
@@ -334,5 +349,73 @@ mod tests {
         .expect("gh pr view should parse");
         assert_eq!(pr_view.lens_id, "gh.pr");
         assert_valid_nodes("gh.pr", &pr_view.nodes);
+    }
+
+    #[test]
+    fn gh_pr_space_expanded_and_tab_rows_and_tones() {
+        let spaced = apply_builtin_lens(
+            "gh pr list",
+            b"#42 Add lenses   feat/lenses OPEN\n#41   Plugin blocks   feat/blocks   MERGED\n#40 Old PR   old-branch CLOSED\n#39 WIP   feat/wip DRAFT\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("space-expanded gh pr list should parse");
+        assert_valid_nodes("gh.pr", &spaced.nodes);
+        let WidgetNode::Table { rows, .. } = &spaced.nodes[0] else {
+            panic!("expected Table node");
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].cells, vec!["#42", "Add lenses", "feat/lenses", "OPEN"]);
+        assert_eq!(rows[0].tone, BadgeTone::Success);
+        assert_eq!(rows[1].cells, vec!["#41", "Plugin blocks", "feat/blocks", "MERGED"]);
+        assert_eq!(rows[1].tone, BadgeTone::Accent);
+        assert_eq!(rows[2].cells, vec!["#40", "Old PR", "old-branch", "CLOSED"]);
+        assert_eq!(rows[2].tone, BadgeTone::Danger);
+        assert_eq!(rows[3].cells, vec!["#39", "WIP", "feat/wip", "DRAFT"]);
+        assert_eq!(rows[3].tone, BadgeTone::Warning);
+    }
+
+    #[test]
+    fn duplicate_headers_dedup_column_ids_in_docker_and_k8s() {
+        for (cmd, expected_id) in [("docker ps", "docker.ps"), ("kubectl get pods", "k8s.get")] {
+            let parsed = apply_builtin_lens(cmd, b"COL_1  COL_1  COL_1\na      b      c\n", Some(0), &[])
+                .unwrap()
+                .expect("should parse");
+            assert_eq!(parsed.lens_id, expected_id);
+            assert_valid_nodes(expected_id, &parsed.nodes);
+            let WidgetNode::Table { columns, .. } = &parsed.nodes[0] else {
+                panic!("expected Table node");
+            };
+            let ids: std::collections::HashSet<&str> = columns.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids.len(), columns.len(), "duplicate column IDs in {expected_id}: {columns:?}");
+        }
+    }
+
+    #[test]
+    fn git_status_empty_nonzero_and_cargo_test_failures_status() {
+        // Non-zero exit code with empty stdout must NOT claim clean working tree.
+        assert_eq!(
+            apply_builtin_lens("git status", b"", Some(128), &[]).unwrap(),
+            None
+        );
+        // Zero exit code with empty stdout still reports clean.
+        assert!(apply_builtin_lens("git status", b"", Some(0), &[]).unwrap().is_some());
+
+        // `cargo test` with failure line but exit_code 0 / missing summary failed count must report FAIL.
+        let parsed = apply_builtin_lens(
+            "cargo test",
+            b"test alpha::boom ... FAILED\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .expect("should parse");
+        assert_valid_nodes("cargo.test", &parsed.nodes);
+        let WidgetNode::Stats { items } = &parsed.nodes[0] else {
+            panic!("expected Stats node");
+        };
+        assert_eq!(items[0].value, "FAIL");
+        assert_eq!(items[0].tone, BadgeTone::Danger);
     }
 }

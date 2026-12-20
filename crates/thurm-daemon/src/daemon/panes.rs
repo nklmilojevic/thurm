@@ -433,6 +433,7 @@ impl Daemon {
                 osc_cwd: p.osc_cwd,
                 command_started: None,
                 command_line: None,
+                last_lens_block_id: None,
                 carry: p.carry,
                 forwarded_carry: p.forwarded_carry,
                 pending_input: p.pending_input,
@@ -1244,7 +1245,11 @@ impl Daemon {
                         let lens_snapshot = if !quiet {
                             st.term
                                 .last_finished_block_snapshot(thurm_term::MAX_BLOCK_EXTRACT_BYTES)
+                                .filter(|(block_id, _, _, _)| {
+                                    st.last_lens_block_id != Some(*block_id)
+                                })
                                 .and_then(|(block_id, block_cmd, block_exit, output)| {
+                                    st.last_lens_block_id = Some(block_id);
                                     let cmd = block_cmd
                                         .filter(|s| !s.trim().is_empty())
                                         .or(saved_cmd_for_lens);

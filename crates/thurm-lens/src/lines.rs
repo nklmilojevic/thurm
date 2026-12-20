@@ -40,40 +40,13 @@ pub struct LensLine {
     pub links: Vec<LensLink>,
 }
 
-/// Validates an OSC 8 hyperlink URL: permits only `http://`, `https://`, and `file://`.
+/// Validates an OSC 8 hyperlink URL: permits only `http://` and `https://` without userinfo.
 pub fn validate_osc8_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_LINK_URL_BYTES {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || is_forbidden_widget_scalar(c, false))
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        let rest = &trimmed["https://".len()..];
-        if rest.is_empty() {
-            return None;
-        }
-        Some(format!("https://{rest}"))
-    } else if lower.starts_with("http://") {
-        let rest = &trimmed["http://".len()..];
-        if rest.is_empty() {
-            return None;
-        }
-        Some(format!("http://{rest}"))
-    } else if lower.starts_with("file://") {
-        let rest = &trimmed["file://".len()..];
-        if rest.is_empty() {
-            return None;
-        }
-        Some(format!("file://{rest}"))
-    } else {
-        None
-    }
+    thurm_proto::ext::validate_widget_url(trimmed).ok()
 }
 
 struct ActiveLink {
@@ -161,16 +134,43 @@ fn update_sgr_concealed(params: &str, concealed: &mut bool) {
         *concealed = false;
         return;
     }
-    for part in params.split(';') {
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
         // Ignore sub-parameter forms (e.g. `38:2:r:g:b` or `4:3`) so `:8` is never misread as SGR 8.
         if part.contains(':') {
+            i += 1;
             continue;
         }
         match part {
-            "" | "0" => *concealed = false,
-            "8" => *concealed = true,
-            "28" => *concealed = false,
-            _ => {}
+            "38" | "48" | "58" => match parts.get(i + 1).copied() {
+                Some("5") => i += 3,
+                Some("2") => {
+                    let remaining = parts.len().saturating_sub(i + 2);
+                    if remaining >= 5 {
+                        i += 6;
+                    } else {
+                        i += 5;
+                    }
+                }
+                _ => i += 1,
+            },
+            "" | "0" => {
+                *concealed = false;
+                i += 1;
+            }
+            "8" => {
+                *concealed = true;
+                i += 1;
+            }
+            "28" => {
+                *concealed = false;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
 }
@@ -216,7 +216,7 @@ fn handle_osc(payload: &str, current: &mut LineBuilder) {
 /// - Strips ANSI/CSI/OSC/DCS/APC escapes.
 /// - Blanks SGR 8 concealed text to spaces.
 /// - Resolves `\r` progress-bar overwrites.
-/// - Preserves validated `http`/`https`/`file` OSC 8 hyperlinks.
+/// - Preserves validated `http`/`https` OSC 8 hyperlinks.
 /// - Joins soft-wrapped lines when `wrap_cols` is supplied and a line exactly fills `wrap_cols`
 ///   with non-whitespace right at the margin.
 pub fn normalize_lines_with_cols(

@@ -115,5 +115,29 @@ final class CommandLensesTests: XCTestCase {
 
         header.update(block: block, chrome: chrome, lens: lens, showingLens: true)
         XCTAssertTrue(header.showingLens)
+
+        header.update(block: block, chrome: chrome, lens: nil, showingLens: false)
+        XCTAssertNil(header.currentLens)
+        XCTAssertFalse(header.showingLens)
+    }
+
+    func testLensViewDecodeSanitizesTitleAndLensId() throws {
+        let json = """
+        {
+            "pane": 1,
+            "block_id": 2,
+            "lens_id": "bad id!\\u001b[31m",
+            "title": "Git\\u001b[31m\\nStatus\\u202e",
+            "updated_seq": 3,
+            "nodes": []
+        }
+        """
+        let view = try JSONDecoder().decode(CommandLensView.self, from: Data(json.utf8))
+        XCTAssertEqual(view.lensId, "")
+        XCTAssertFalse(view.title.contains("\u{001B}"))
+        XCTAssertFalse(view.title.contains("\n"))
+        XCTAssertFalse(view.title.contains("\u{202E}"))
+        XCTAssertTrue(view.title.contains("Git"))
+        XCTAssertTrue(view.title.contains("Status"))
     }
 }

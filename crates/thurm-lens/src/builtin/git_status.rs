@@ -34,9 +34,12 @@ fn parse_porcelain_code(code: &str) -> (&'static str, BadgeTone) {
 pub fn parse(
     _cmd: &NormalizedCommand,
     lines: &[LensLine],
-    _exit_code: Option<i32>,
+    exit_code: Option<i32>,
 ) -> Option<Vec<WidgetNode>> {
     if lines.is_empty() {
+        if exit_code.unwrap_or(0) != 0 {
+            return None;
+        }
         return Some(vec![WidgetNode::Badge {
             text: "Working tree clean".into(),
             tone: BadgeTone::Success,

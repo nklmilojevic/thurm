@@ -490,18 +490,22 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
         lens: CommandLensView? = nil,
         showingLens: Bool = false
     ) {
+        if activeLensBlockId != nil && (lens == nil || activeLensBlockId != block.id) {
+            closeActivePopoverOnly()
+        }
         currentBlock = block
         currentLens = lens
         self.showingLens = lens != nil && showingLens
         lensToggleButton.isHidden = lens == nil
         if let lens {
+            let safeTitle = PluginWidgetSanitizer.sanitizeText(lens.title, maxBytes: PluginWidgetBounds.maxTitleBytes)
             let modeTitle = self.showingLens ? "Raw" : "Native"
             if lensToggleButton.title != modeTitle {
                 lensToggleButton.title = modeTitle
             }
             lensToggleButton.toolTip = self.showingLens
                 ? "Show Raw Output"
-                : "Show Native View (\(lens.title))"
+                : "Show Native View (\(safeTitle))"
             lensToggleButton.contentTintColor = self.showingLens ? chrome.canvas : chrome.accent
             lensToggleButton.layer?.backgroundColor = (
                 self.showingLens ? chrome.accent : chrome.accent.withAlphaComponent(0.14)
@@ -636,6 +640,30 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
         onSendToAgent?(block)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            dismissLensPopover()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func closeActivePopoverOnly() {
+        guard let popover = activeLensPopover else { return }
+        activeLensPopover = nil
+        activeLensBlockId = nil
+        popover.close()
+    }
+
+    func dismissLensPopover() {
+        closeActivePopoverOnly()
+        if showingLens {
+            showingLens = false
+            if let cur = currentBlock {
+                update(block: cur, chrome: SessionManager.shared.config.chrome, lens: currentLens, showingLens: false)
+            }
+        }
+    }
+
     func toggleLensPopover(
         for block: CommandBlockInfo,
         lens: CommandLensView,
@@ -644,13 +672,13 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
         onCopyRaw: @escaping () -> Void
     ) {
         if let existing = activeLensPopover, existing.isShown, activeLensBlockId == block.id {
-            existing.close()
             activeLensPopover = nil
             activeLensBlockId = nil
+            existing.close()
             update(block: block, chrome: chrome, lens: lens, showingLens: false)
             return
         }
-        activeLensPopover?.close()
+        closeActivePopoverOnly()
         let popover = CommandLensPresentation.makePopover(
             lens: lens,
             chrome: chrome,
@@ -731,8 +759,10 @@ struct CommandLensView: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pane = try c.decodeIfPresent(UInt64.self, forKey: .pane) ?? 0
         blockId = try c.decodeIfPresent(UInt64.self, forKey: .blockId) ?? 0
-        lensId = try c.decodeIfPresent(String.self, forKey: .lensId) ?? ""
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? lensId
+        let rawLensId = try c.decodeIfPresent(String.self, forKey: .lensId) ?? ""
+        lensId = PluginWidgetSanitizer.sanitizeId(rawLensId) ?? ""
+        let rawTitle = try c.decodeIfPresent(String.self, forKey: .title) ?? lensId
+        title = PluginWidgetSanitizer.sanitizeText(rawTitle, maxBytes: PluginWidgetBounds.maxTitleBytes)
         exitCode = try c.decodeIfPresent(Int32.self, forKey: .exitCode)
         nodes = try c.decodeIfPresent([PluginWidgetNode].self, forKey: .nodes) ?? []
         updatedSeq = try c.decodeIfPresent(UInt64.self, forKey: .updatedSeq) ?? 0

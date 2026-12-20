@@ -79,8 +79,14 @@ pub fn parse(
         .map(|(i, (label, _))| {
             let mut id = col_id_from_label(label, i);
             if !seen_ids.insert(id.clone()) {
-                id = format!("col_{i}");
-                seen_ids.insert(id.clone());
+                let mut suffix = i;
+                loop {
+                    id = format!("col_{suffix}");
+                    if seen_ids.insert(id.clone()) {
+                        break;
+                    }
+                    suffix += 1;
+                }
             }
             TableColumn {
                 id,

@@ -3964,6 +3964,8 @@ pub struct PaneState {
     pub(super) osc_cwd: Option<String>,
     pub(super) command_started: Option<Instant>,
     pub(super) command_line: Option<String>,
+    /// Most recent finished command block ID processed for lens evaluation (prevents blank-Enter re-eval).
+    pub(super) last_lens_block_id: Option<u64>,
     /// The unterminated end of what was parsed (an escape sequence cut by a read, or part of a
     /// UTF-8 character): an in-place upgrade replays it into the new terminal ahead of the
     /// rest, which is still in the kernel.

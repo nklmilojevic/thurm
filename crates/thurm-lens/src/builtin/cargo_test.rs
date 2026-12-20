@@ -106,7 +106,7 @@ pub fn parse(
         return None;
     }
 
-    let ok = failed == 0 && exit_code.unwrap_or(0) == 0;
+    let ok = failed == 0 && failures.is_empty() && exit_code.unwrap_or(0) == 0;
     let mut nodes = vec![WidgetNode::Stats {
         items: vec![
             StatItem {

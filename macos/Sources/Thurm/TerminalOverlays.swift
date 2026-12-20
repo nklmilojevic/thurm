@@ -642,6 +642,7 @@ extension TerminalView {
               )
         else {
             let wasVisible = stickyCommandHeader?.isHidden == false
+            stickyCommandHeader?.dismissLensPopover()
             stickyCommandHeader?.isHidden = true
             if wasVisible {
                 layoutOverlays()
@@ -766,10 +767,14 @@ extension TerminalView {
     /// reconnecting…" (with the retry countdown), and input is blocked. nil: connected.
     func setOffline(_ message: String?) {
         guard let message else {
+            let wasOffline = offlineOverlay != nil
             offlineOverlay?.removeFromSuperview()
             offlineOverlay = nil
             updatePermissionDockOverlay()
             updateStickyCommandHeader()
+            if wasOffline, subscribed, !isDetached {
+                Extensions.shared.fetchLenses(for: pane)
+            }
             return
         }
         if isInCopyMode {

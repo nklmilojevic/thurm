@@ -47,6 +47,14 @@ fn program_basename(raw: &str) -> &str {
     raw.rsplit('/').next().unwrap_or(raw)
 }
 
+fn is_word_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn is_line_break(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 /// Splits a simple shell command line into words while rejecting pipelines, lists,
 /// stdout redirections, subshells, heredocs, and command substitutions.
 ///
@@ -57,19 +65,21 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
     let len = chars.len();
     let mut i = 0usize;
     let mut words: Vec<String> = Vec::new();
-    let mut skip_next_word = false;
 
     while i < len {
-        // Skip ASCII/Unicode whitespace outside quotes.
-        while i < len && chars[i].is_whitespace() {
+        // Skip word whitespace outside quotes; reject line breaks outside quotes.
+        while i < len && is_word_space(chars[i]) {
             i += 1;
         }
         if i >= len {
             break;
         }
 
-        // Reject shell control operators outside quotes.
+        // Reject shell control operators and line breaks outside quotes.
         let ch = chars[i];
+        if is_line_break(ch) {
+            return None;
+        }
         match ch {
             '|' | ';' | '(' | ')' | '{' | '}' | '`' => return None,
             '&' => return None,
@@ -81,10 +91,10 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
                 }
                 // Strip stdin redirection: `<file` or `< file`.
                 i += 1;
-                while i < len && chars[i].is_whitespace() {
+                while i < len && is_word_space(chars[i]) {
                     i += 1;
                 }
-                if i >= len {
+                if i >= len || is_line_break(chars[i]) {
                     return None;
                 }
                 // Consume the redirected target word.
@@ -111,18 +121,20 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
                 if i < len && chars[i] == '&' {
                     i += 1;
                     // `2>&1` or `2>&-`
-                    while i < len && !chars[i].is_whitespace() {
-                        if matches!(chars[i], '|' | ';' | '&' | '>' | '<' | '(' | ')' | '`') {
+                    while i < len && !is_word_space(chars[i]) {
+                        if is_line_break(chars[i])
+                            || matches!(chars[i], '|' | ';' | '&' | '>' | '<' | '(' | ')' | '`')
+                        {
                             return None;
                         }
                         i += 1;
                     }
                     continue;
                 }
-                while i < len && chars[i].is_whitespace() {
+                while i < len && is_word_space(chars[i]) {
                     i += 1;
                 }
-                if i >= len {
+                if i >= len || is_line_break(chars[i]) {
                     return None;
                 }
                 let (_, next_i) = parse_word(&chars, i)?;
@@ -134,10 +146,10 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
                     return None;
                 }
                 i += 2;
-                while i < len && chars[i].is_whitespace() {
+                while i < len && is_word_space(chars[i]) {
                     i += 1;
                 }
-                if i >= len {
+                if i >= len || is_line_break(chars[i]) {
                     return None;
                 }
                 let (_, next_i) = parse_word(&chars, i)?;
@@ -150,29 +162,18 @@ pub fn split_simple_command(input: &str) -> Option<Vec<String>> {
         let (word, next_i) = parse_word(&chars, i)?;
         i = next_i;
 
-        // Check if this unquoted word ends a comment (`#...`)? Only skip if nothing parsed yet.
-        if skip_next_word {
-            skip_next_word = false;
-            continue;
-        }
-
         // If the word was attached directly to a trailing stdin/stderr redir we already stopped inside parse_word.
         if i < len && chars[i] == '>' {
             // Only allow `2>` which we handle above; attached `foo>bar` is a stdout redirect.
             return None;
         }
 
-        if word.is_empty() && i == next_i {
-            break;
-        }
         words.push(word);
 
         // If immediately after a word there's `<` without space, handle in next iteration.
         if i < len && chars[i] == '<' && i + 1 < len && chars[i + 1] == '<' {
             return None;
         }
-        // Keep compiler happy on skip_next_word usage
-        let _ = skip_next_word;
     }
 
     if words.is_empty() {
@@ -223,7 +224,10 @@ fn parse_word(chars: &[char], mut i: usize) -> Option<(String, usize)> {
             continue;
         }
 
-        if ch.is_whitespace() {
+        if is_line_break(ch) {
+            return None;
+        }
+        if is_word_space(ch) {
             break;
         }
         match ch {
@@ -299,8 +303,9 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut idx: usize) -> Option
                 _ => idx += 1,
             },
             "env" => match w {
-                "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" => idx += 2,
-                "-v" | "--version" | "--help" => return None,
+                "-u" | "--unset" | "-C" | "--chdir" => idx += 2,
+                "-S" | "--split-string" | "-v" | "--version" | "--help" => return None,
+                s if s.starts_with("-S") || s.starts_with("--split-string=") => return None,
                 _ => idx += 1,
             },
             "nice" => match w {

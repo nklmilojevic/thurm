@@ -362,6 +362,11 @@ final class Extensions {
             refreshBlockTypes(host: host)
             refreshBlocks(host: host)
         }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host, "reconnect": true]
+        )
     }
 
     /// Sends every remote list kept to the daemon just connected to: one it had already as

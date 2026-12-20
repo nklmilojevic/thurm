@@ -1341,11 +1341,13 @@ impl Daemon {
                 }
                 let def: ext::LensDef = params(p)?;
                 let source = self.ext_source(client);
-                let info = self
-                    .ext
-                    .lenses
-                    .lock()
-                    .define(client.id, source, def, std::time::Instant::now())?;
+                let info = {
+                    let mut lenses = self.ext.lenses.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    lenses.define(client.id, source, def, std::time::Instant::now())?
+                };
                 Ok(json!(info))
             }
             method::LENSES_UNDEFINE => {
@@ -1386,11 +1388,19 @@ impl Daemon {
                     ));
                 }
                 let render: ext::LensRenderParams = params(p)?;
-                let view = self.ext.lenses.lock().render_from_plugin(
-                    client.id,
-                    render,
-                    std::time::Instant::now(),
-                )?;
+                let pane_alive = self.pane(render.pane).is_some();
+                let view = {
+                    let mut lenses = self.ext.lenses.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    lenses.render_from_plugin(
+                        client.id,
+                        render,
+                        pane_alive,
+                        std::time::Instant::now(),
+                    )?
+                };
                 self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(view));
                 Ok(json!(view))
             }
@@ -2295,15 +2305,33 @@ impl Daemon {
                 })
                 .collect();
             if let Some(owner) = self.live_client(matched.owner_client_id) {
-                let payload = ext::LensInvokeParse {
-                    pane,
-                    block_id,
-                    lens_id: matched.lens_id,
-                    command: cmd.line,
-                    exit_code,
-                    lines: invoke_lines,
+                let recorded = {
+                    let mut lenses = self.ext.lenses.lock();
+                    if owner.gone.load(Ordering::SeqCst) {
+                        false
+                    } else {
+                        lenses.record_pending(
+                            pane,
+                            block_id,
+                            matched.owner_client_id,
+                            matched.lens_id.clone(),
+                            exit_code,
+                            std::time::Instant::now(),
+                        );
+                        true
+                    }
                 };
-                send_ext(&owner, notice::LENS_INVOKE_PARSE, &json!(payload));
+                if recorded {
+                    let payload = ext::LensInvokeParse {
+                        pane,
+                        block_id,
+                        lens_id: matched.lens_id,
+                        command: cmd.line,
+                        exit_code,
+                        lines: invoke_lines,
+                    };
+                    send_ext(&owner, notice::LENS_INVOKE_PARSE, &json!(payload));
+                }
             }
             return;
         }

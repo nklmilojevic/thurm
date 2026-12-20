@@ -495,7 +495,11 @@ struct CommandLensPopoverView: View {
     let chrome: ChromePalette
     let onCopyRaw: () -> Void
     let onShowRaw: () -> Void
-    var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var onOpenURL: (URL) -> Void = { url in
+        if let safe = PluginWidgetSanitizer.sanitizeURL(url.absoluteString) {
+            NSWorkspace.shared.open(safe)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -503,11 +507,11 @@ struct CommandLensPopoverView: View {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.accent))
-                Text(lens.title)
+                Text(PluginWidgetSanitizer.sanitizeText(lens.title, maxBytes: PluginWidgetBounds.maxTitleBytes))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                     .lineLimit(1)
-                Text(lens.lensId)
+                Text(PluginWidgetSanitizer.sanitizeId(lens.lensId) ?? "")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                     .lineLimit(1)
