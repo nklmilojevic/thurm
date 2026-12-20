@@ -703,7 +703,17 @@ final class AttentionUXTests: XCTestCase {
         XCTAssertEqual(numericPresentation.denialEditorActionTitles, ["Send Denial", "Cancel"])
 
         // Render OSC fallback and numeric permission positive control in real offscreen windows.
-        func collectRenderedLabels(in host: NSView) -> [String] {
+        let savedSupportsActions = PendingPermissionStore.shared.supportsPermissionActions
+        PendingPermissionStore.shared.supportsPermissionActions = { _ in true }
+        defer { PendingPermissionStore.shared.supportsPermissionActions = savedSupportsActions }
+
+        func collectRenderedLabels(in content: some View) -> (labels: [String], host: NSView, keyProxyCount: Int) {
+            var collected: [String] = []
+            let host = NSHostingView(
+                rootView: content.onPreferenceChange(RenderedControlLabelsKey.self) { values in
+                    collected = values
+                }
+            )
             let win = NSWindow(
                 contentRect: NSRect(x: -10000, y: -10000, width: 480, height: 320),
                 styleMask: [.borderless],
@@ -714,32 +724,31 @@ final class AttentionUXTests: XCTestCase {
             defer { win.close() }
             win.contentView = host
             host.frame = NSRect(x: 0, y: 0, width: 480, height: 320)
+            win.orderBack(nil)
             host.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             host.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
 
-            var out: [String] = []
+            var out = collected
+            var keyProxyCount = 0
             var seen = Set<ObjectIdentifier>()
-            let labelSel = #selector(NSAccessibilityProtocol.accessibilityLabel)
-            let titleSel = #selector(NSAccessibilityProtocol.accessibilityTitle)
-            let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
-            let navChildrenSel = #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder)
-            func walkAX(_ node: AnyObject) {
+            func walk(_ node: AnyObject) {
                 guard seen.insert(ObjectIdentifier(node)).inserted else { return }
-                if let obj = node as? NSObject {
-                    if obj.responds(to: labelSel),
-                       let label = obj.perform(labelSel)?.takeUnretainedValue() as? String,
-                       !label.isEmpty { out.append(label) }
-                    if obj.responds(to: titleSel),
-                       let title = obj.perform(titleSel)?.takeUnretainedValue() as? String,
-                       !title.isEmpty { out.append(title) }
-                    if obj.responds(to: childrenSel),
-                       let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
-                        for child in children { walkAX(child as AnyObject) }
+                let typeName = String(describing: type(of: node))
+                if typeName.contains("KeyViewProxy") {
+                    keyProxyCount += 1
+                }
+                if let ax = node as? NSAccessibilityProtocol {
+                    if let label = ax.accessibilityLabel(), !label.isEmpty { out.append(label) }
+                    if let title = ax.accessibilityTitle(), !title.isEmpty { out.append(title) }
+                    if let strVal = ax.accessibilityValue() as? String, !strVal.isEmpty { out.append(strVal) }
+                    if let children = ax.accessibilityChildren() {
+                        for child in children { walk(child as AnyObject) }
                     }
-                    if obj.responds(to: navChildrenSel),
-                       let navChildren = obj.perform(navChildrenSel)?.takeUnretainedValue() as? [Any] {
-                        for child in navChildren { walkAX(child as AnyObject) }
+                    if let navChildren = ax.accessibilityChildrenInNavigationOrder() {
+                        for child in navChildren { walk(child as AnyObject) }
                     }
                 }
                 if let view = node as? NSView {
@@ -749,17 +758,17 @@ final class AttentionUXTests: XCTestCase {
                     if let field = view as? NSTextField, !field.stringValue.isEmpty {
                         out.append(field.stringValue)
                     }
-                    for sub in view.subviews { walkAX(sub) }
+                    for sub in view.subviews { walk(sub) }
                 }
             }
-            walkAX(host)
-            return out
+            walk(host)
+            return (out, host, keyProxyCount)
         }
 
         let model = WaitingAgentOverlayModel(chrome: TerminalView.currentChromeColors())
         model.adoptStack([oscCandidate], now: t0)
-        let host = NSHostingView(
-            rootView: WaitingAgentOverlayStackView(
+        let oscResult = collectRenderedLabels(
+            in: WaitingAgentOverlayStackView(
                 model: model,
                 onPromote: { _ in },
                 onDefer: {},
@@ -768,14 +777,13 @@ final class AttentionUXTests: XCTestCase {
                 onFocusRequested: { _ in }
             )
         )
-        let oscLabels = collectRenderedLabels(in: host)
-        XCTAssertGreaterThan(host.fittingSize.width, 0)
-        XCTAssertGreaterThan(host.fittingSize.height, 0)
-        if !oscLabels.isEmpty {
-            XCTAssertTrue(oscLabels.contains { $0.contains("Approve shell command?") }, "labels: \(oscLabels)")
-            XCTAssertTrue(oscLabels.contains { $0.contains("Go to tab") }, "labels: \(oscLabels)")
-            XCTAssertFalse(oscLabels.contains { $0 == "Allow Once" || $0 == "Deny" }, "labels: \(oscLabels)")
-        }
+        XCTAssertGreaterThan(oscResult.host.fittingSize.width, 0)
+        XCTAssertGreaterThan(oscResult.host.fittingSize.height, 0)
+        XCTAssertEqual(oscResult.keyProxyCount, 3, "OSC fallback card should expose Go to tab, Defer, and body Go to tab")
+        XCTAssertFalse(oscResult.labels.isEmpty, "expected rendered OSC fallback controls")
+        XCTAssertTrue(oscResult.labels.contains { $0.contains("Approve shell command?") }, "labels: \(oscResult.labels)")
+        XCTAssertTrue(oscResult.labels.contains { $0.contains("Go to tab") }, "labels: \(oscResult.labels)")
+        XCTAssertFalse(oscResult.labels.contains { $0 == "Allow Once" || $0 == "Deny" }, "labels: \(oscResult.labels)")
 
         let numericModel = WaitingAgentOverlayModel(chrome: TerminalView.currentChromeColors())
         let numericWithPrompt = WaitingAgentCandidate(
@@ -792,8 +800,8 @@ final class AttentionUXTests: XCTestCase {
             detail: "Needs Bash"
         )
         numericModel.adoptStack([numericWithPrompt], now: t0)
-        let numericHost = NSHostingView(
-            rootView: WaitingAgentOverlayStackView(
+        let numericResult = collectRenderedLabels(
+            in: WaitingAgentOverlayStackView(
                 model: numericModel,
                 onPromote: { _ in },
                 onDefer: {},
@@ -802,13 +810,15 @@ final class AttentionUXTests: XCTestCase {
                 onFocusRequested: { _ in }
             )
         )
-        let numericLabels = collectRenderedLabels(in: numericHost)
-        XCTAssertGreaterThan(numericHost.fittingSize.width, 0)
-        XCTAssertGreaterThan(numericHost.fittingSize.height, 0)
-        if numericLabels.count > 1 {
-            XCTAssertTrue(numericLabels.contains("Allow Once"), "labels: \(numericLabels)")
-            XCTAssertTrue(numericLabels.contains("Deny"), "labels: \(numericLabels)")
-        }
+        XCTAssertGreaterThan(numericResult.host.fittingSize.width, 0)
+        XCTAssertGreaterThan(numericResult.host.fittingSize.height, 0)
+        XCTAssertGreaterThan(numericResult.keyProxyCount, oscResult.keyProxyCount)
+        XCTAssertFalse(numericResult.labels.isEmpty, "expected rendered numeric permission controls")
+        XCTAssertTrue(numericResult.labels.contains("echo ok"), "labels: \(numericResult.labels)")
+        XCTAssertTrue(numericResult.labels.contains("Allow Once"), "labels: \(numericResult.labels)")
+        XCTAssertTrue(numericResult.labels.contains("Allow for Session"), "labels: \(numericResult.labels)")
+        XCTAssertTrue(numericResult.labels.contains("Deny"), "labels: \(numericResult.labels)")
+        XCTAssertTrue(numericResult.labels.contains("Deny with Reason…"), "labels: \(numericResult.labels)")
     }
 
     func testCandidateAndAnnouncementsStripBidiControlsAndCapLengths() throws {
@@ -1738,91 +1748,235 @@ final class AttentionUXTests: XCTestCase {
         defer { winCtrl.window?.close() }
 
         let remoteHost = "remote-defer-test"
+        let permPane = PaneKey(remoteHost, 10)
         let remoteQuestionPane = PaneKey(remoteHost, 11)
+        let remoteOSCPane = PaneKey(remoteHost, 12)
         let t0 = Date(timeIntervalSince1970: 30_000)
         var connected = Set<HostId>([remoteHost])
 
-        let perm42 = makeRemoteCandidate(host: remoteHost, paneNumber: 10, kind: .permission, promptId: 42, waitingSince: t0)
-        let perm43 = makeRemoteCandidate(host: remoteHost, paneNumber: 10, kind: .permission, promptId: 43, waitingSince: t0.addingTimeInterval(30))
-        var q1 = WaitingAgentCandidate(
-            pane: remoteQuestionPane,
-            kind: .question,
-            promptIdentity: WaitingPromptIdentity(pane: remoteQuestionPane, kind: .question(episode: 1, detail: "Still there?")),
-            waitingSince: t0.addingTimeInterval(1),
-            isBackground: true,
-            prompt: nil,
-            hostLabel: remoteHost,
-            tabTitle: "Q Tab",
-            agentName: "Claude",
-            title: "Q",
-            detail: "Still there?"
+        let perm42Info = try makePaneInfo(
+            host: remoteHost, id: 10, status: "NeedsInput", permission: 42,
+            message: "Run tool?", blockedKind: "permission", updatedAtMs: 30_000_000
         )
-        var snapshot: [WaitingAgentCandidate] = [perm42, q1]
+        let perm43Info = try makePaneInfo(
+            host: remoteHost, id: 10, status: "NeedsInput", permission: 43,
+            message: "Run tool?", blockedKind: "permission", updatedAtMs: 30_030_000
+        )
+        let questionInfo = try makePaneInfo(
+            host: remoteHost, id: 11, status: "NeedsInput", permission: nil,
+            message: "Still there?", blockedKind: "question", updatedAtMs: 30_001_000
+        )
+        let oscInfo = try makePaneInfo(
+            host: remoteHost, id: 12, status: "NeedsInput", permission: nil,
+            message: "Approve shell command?", blockedKind: "permission", updatedAtMs: 30_002_000
+        )
+        let perm42Prompt = PermissionPrompt(
+            pane: permPane, id: 42, title: "Claude", body: "Run tool?",
+            verbatimRequest: "echo ok", receivedAt: t0
+        )
+        let perm43Prompt = PermissionPrompt(
+            pane: permPane, id: 43, title: "Claude", body: "Run tool?",
+            verbatimRequest: "echo ok", receivedAt: t0.addingTimeInterval(30)
+        )
+
+        var activeInfos: [PaneInfo] = [perm42Info, questionInfo, oscInfo]
+        var activePrompts: [PaneKey: PermissionPrompt] = [permPane: perm42Prompt]
 
         let coord = BringToMiddleCoordinator()
         coord.activeControllerProvider = { winCtrl }
         coord.isHostConnected = { connected.contains($0) }
-        coord.candidateProvider = { _ in snapshot }
+        coord.candidateProvider = { [weak coord] now in
+            guard let coord else { return [] }
+            let entries = activeInfos.compactMap { info in
+                info.agent.map { agent in
+                    AgentPane(pane: info.key, info: info, agent: agent, controller: nil, hidden: nil, tab: nil)
+                }
+            }
+            let panesByKey = Dictionary(uniqueKeysWithValues: activeInfos.map { ($0.key, $0) })
+            return BringToMiddleCoordinator.filterAndBuildCandidates(
+                agentEntries: entries,
+                panes: panesByKey,
+                prompts: activePrompts,
+                visiblePanes: [],
+                isHostConnected: { _ in true },
+                state: coord.state,
+                now: now
+            )
+        }
         defer { coord.cancelFlushTimer() }
 
-        // Defer permission 42 and question episode 1 while connected.
+        let perm42Identity = WaitingPromptIdentity(pane: permPane, kind: .permission(42))
+        let perm43Identity = WaitingPromptIdentity(pane: permPane, kind: .permission(43))
+        let q1Identity = WaitingPromptIdentity(pane: remoteQuestionPane, kind: .question(episode: 1, detail: "Still there?"))
+        let q2Identity = WaitingPromptIdentity(pane: remoteQuestionPane, kind: .question(episode: 2, detail: "Still there?"))
+        let osc1Identity = WaitingPromptIdentity(pane: remoteOSCPane, kind: .oscPermission(episode: 1, detail: "Approve shell command?"))
+        let osc2Identity = WaitingPromptIdentity(pane: remoteOSCPane, kind: .oscPermission(episode: 2, detail: "Approve shell command?"))
+
+        // Defer numeric permission 42, OSC permission episode 1, and question episode 1 while connected.
         coord.refresh(now: t0)
-        XCTAssertEqual(coord.state.frontCard?.promptIdentity, perm42.promptIdentity)
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, perm42Identity)
         coord.deferFront(restoreFocus: false)
-        XCTAssertEqual(coord.state.frontCard?.promptIdentity, q1.promptIdentity)
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, osc1Identity)
+        coord.deferFront(restoreFocus: false)
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, q1Identity)
         coord.deferFront(restoreFocus: false)
         XCTAssertTrue(coord.state.stack.isEmpty)
-        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42.promptIdentity))
-        XCTAssertTrue(coord.state.deferredIdentities.contains(q1.promptIdentity))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42Identity))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(osc1Identity))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(q1Identity))
 
-        // Transient disconnect: cards stay hidden and excluded from Peek, deferrals & episodes survive.
+        // Transient disconnect: cards stay hidden and excluded from Peek.
+        // Numeric permission deferral survives; fallback question & OSC episode identities clear
+        // while their monotonic episode counters stay at 1.
         connected.remove(remoteHost)
         coord.refresh(now: t0.addingTimeInterval(5))
         XCTAssertTrue(coord.state.stack.isEmpty)
         XCTAssertTrue(coord.state.pending.isEmpty)
-        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42.promptIdentity))
-        XCTAssertTrue(coord.state.deferredIdentities.contains(q1.promptIdentity))
-        XCTAssertEqual(coord.state.firstSeenAt[perm42.promptIdentity], t0)
-        XCTAssertEqual(coord.state.activeEpisodes[remoteQuestionPane], .init(kind: .question, number: 1))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42Identity))
+        XCTAssertFalse(coord.state.deferredIdentities.contains(osc1Identity))
+        XCTAssertFalse(coord.state.deferredIdentities.contains(q1Identity))
+        XCTAssertEqual(coord.state.firstSeenAt[perm42Identity], t0)
+        XCTAssertNil(coord.state.firstSeenAt[osc1Identity])
+        XCTAssertNil(coord.state.firstSeenAt[q1Identity])
+        XCTAssertNil(coord.state.activeEpisodes[remoteQuestionPane])
+        XCTAssertNil(coord.state.activeEpisodes[remoteOSCPane])
+        XCTAssertEqual(coord.state.episodeCounters[remoteQuestionPane], 1)
+        XCTAssertEqual(coord.state.episodeCounters[remoteOSCPane], 1)
         coord.peekNextWaiting(from: winCtrl)
         XCTAssertTrue(coord.state.stack.isEmpty)
 
-        // Reconnect with the exact same numeric permission ID and question episode: stays deferred.
+        // Reconnect with identical wording for question and OSC permission, and same numeric promptId 42:
+        // (a) question surfaces as a fresh waiter with episode 2
+        // (b) OSC permission fallback surfaces as a fresh waiter with episode 2
+        // (c) numeric permission 42 stays deferred
         connected.insert(remoteHost)
         coord.refresh(now: t0.addingTimeInterval(15))
-        XCTAssertTrue(coord.state.stack.isEmpty)
-        XCTAssertTrue(coord.state.pending.isEmpty)
-        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42.promptIdentity))
-        XCTAssertTrue(coord.state.deferredIdentities.contains(q1.promptIdentity))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(perm42Identity))
+        XCTAssertEqual(coord.state.stack.map(\.promptIdentity), [osc2Identity, q2Identity])
+        XCTAssertEqual(coord.state.activeEpisodes[remoteOSCPane], .init(kind: .oscPermission, number: 2))
+        XCTAssertEqual(coord.state.activeEpisodes[remoteQuestionPane], .init(kind: .question, number: 2))
 
         // Replacement permission ID 43 prunes old deferral 42 and surfaces normally.
-        snapshot = [perm43]
+        activeInfos = [perm43Info]
+        activePrompts = [permPane: perm43Prompt]
         coord.refresh(now: t0.addingTimeInterval(30))
-        XCTAssertFalse(coord.state.deferredIdentities.contains(perm42.promptIdentity))
-        XCTAssertFalse(coord.state.deferredIdentities.contains(q1.promptIdentity))
-        XCTAssertEqual(coord.state.frontCard?.promptIdentity, perm43.promptIdentity)
+        XCTAssertFalse(coord.state.deferredIdentities.contains(perm42Identity))
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, perm43Identity)
 
-        // Verify disconnected refresh with an empty snapshot still preserves deferrals when host is offline.
+        // Verify disconnected refresh with an empty snapshot still preserves numeric deferrals.
         coord.deferFront(restoreFocus: false)
-        XCTAssertTrue(coord.state.deferredIdentities.contains(perm43.promptIdentity))
+        XCTAssertTrue(coord.state.deferredIdentities.contains(perm43Identity))
         connected.remove(remoteHost)
-        snapshot = []
+        activeInfos = []
+        activePrompts = [:]
         coord.refresh(now: t0.addingTimeInterval(35))
-        XCTAssertTrue(coord.state.deferredIdentities.contains(perm43.promptIdentity))
-        q1 = WaitingAgentCandidate(
-            pane: remoteQuestionPane,
-            kind: .question,
-            promptIdentity: WaitingPromptIdentity(pane: remoteQuestionPane, kind: .question(episode: 1, detail: "Still there?")),
-            waitingSince: t0,
-            isBackground: true,
-            prompt: nil,
-            hostLabel: remoteHost,
-            tabTitle: "Q Tab",
-            agentName: "Claude",
-            title: "Q",
-            detail: "Still there?"
+        XCTAssertTrue(coord.state.deferredIdentities.contains(perm43Identity))
+    }
+
+    func testRemoteWaitingCardsHiddenWhileReconciliationPending() throws {
+        let remoteHost = "remote-reconciling-test"
+        let activePane = PaneKey.local(950)
+        let localWaiterKey = PaneKey.local(951)
+        let remoteWaiterKey = PaneKey(remoteHost, 10)
+
+        let remoteInfo = try makePaneInfo(
+            host: remoteHost, id: 10, status: "NeedsInput", permission: 55,
+            message: "Stale remote prompt?", blockedKind: "permission", updatedAtMs: 1_000
         )
-        XCTAssertEqual(q1.pane, remoteQuestionPane)
+        let localInfo = try makePaneInfo(
+            host: localHost, id: 951, status: "NeedsInput", permission: nil,
+            message: "Live local question?", blockedKind: "question", updatedAtMs: 5_000
+        )
+
+        let winCtrl = TerminalWindowController(
+            root: .leaf(activePane),
+            focused: activePane,
+            zoomed: nil,
+            title: "Reconciliation Readiness",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let sm = SessionManager.shared
+        let savedPanes = sm.panes
+        let savedWorkspaces = sm.workspaces
+        let savedReconciling = sm.reconcilingRemoteEpochs
+        defer {
+            sm.panes = savedPanes
+            sm.workspaces = savedWorkspaces
+            sm.reconcilingRemoteEpochs = savedReconciling
+        }
+
+        let remoteWS = Workspace(
+            id: 99_950,
+            name: "Remote Test",
+            hiddenTabs: [TabLayout(title: "Remote BG", root: .pane(remoteWaiterKey), focused: remoteWaiterKey.id)],
+            host: remoteHost
+        )
+        let localWS = Workspace(
+            id: 99_951,
+            name: "Local Test",
+            hiddenTabs: [TabLayout(title: "Local BG", root: .pane(localWaiterKey), focused: localWaiterKey.id)],
+            host: localHost
+        )
+        sm.panes[remoteWaiterKey] = remoteInfo
+        sm.panes[localWaiterKey] = localInfo
+        sm.workspaces = [remoteWS, localWS]
+        sm.reconcilingRemoteEpochs[remoteHost] = 7
+
+        // Direct check of the single readiness predicate.
+        XCTAssertFalse(BringToMiddleCoordinator.isHostReady(
+            remoteHost,
+            isHostConnected: { _ in true },
+            reconcilingRemoteEpochs: [remoteHost: 7]
+        ))
+        XCTAssertTrue(BringToMiddleCoordinator.isHostReady(
+            localHost,
+            isHostConnected: { _ in true },
+            reconcilingRemoteEpochs: [localHost: 7]
+        ))
+        XCTAssertFalse(BringToMiddleCoordinator.isHostReady(
+            remoteHost,
+            isHostConnected: { _ in false },
+            reconcilingRemoteEpochs: [:]
+        ))
+        XCTAssertTrue(BringToMiddleCoordinator.isHostReady(
+            remoteHost,
+            isHostConnected: { _ in true },
+            reconcilingRemoteEpochs: [:]
+        ))
+
+        let coord = BringToMiddleCoordinator()
+        coord.activeControllerProvider = { winCtrl }
+        coord.isHostConnected = { _ in true }
+        coord.candidateProvider = nil
+        defer { coord.cancelFlushTimer() }
+
+        // While connected AND reconciling, refresh and Peek skip the stale older remote waiter
+        // in favor of the live local waiter.
+        coord.refresh(now: Date(timeIntervalSince1970: 10))
+        XCTAssertEqual(coord.state.stack.map(\.pane), [localWaiterKey])
+
+        coord.peekNextWaiting(from: winCtrl)
+        XCTAssertEqual(coord.state.frontCard?.pane, localWaiterKey)
+
+        // When no live waiter exists, refresh and Peek both stay empty while reconciling.
+        sm.workspaces = [remoteWS]
+        coord.refresh(now: Date(timeIntervalSince1970: 11))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertTrue(coord.state.pending.isEmpty)
+        coord.peekNextWaiting(from: winCtrl)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Once reconciliation finishes, the remote waiter is eligible again.
+        sm.reconcilingRemoteEpochs.removeValue(forKey: remoteHost)
+        coord.refresh(now: Date(timeIntervalSince1970: 12))
+        XCTAssertEqual(coord.state.frontCard?.pane, remoteWaiterKey)
+
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        coord.peekNextWaiting(from: winCtrl)
+        XCTAssertEqual(coord.state.frontCard?.pane, remoteWaiterKey)
     }
 
     func testPermissionDockActionsReflowAndRemainReachableInNarrowInspectorLayout() throws {

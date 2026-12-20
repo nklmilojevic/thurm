@@ -612,6 +612,7 @@ struct InlinePermissionDock: View {
         .tint(accentColor)
         .controlSize(.small)
         .disabled(!canAllow)
+        .recordRenderedLabel("Allow Once")
         .help(
             Self.hasUnsafeApprovalScalars(prompt)
                 ? "Contains escaped control characters — inspect in terminal before approving"
@@ -625,6 +626,7 @@ struct InlinePermissionDock: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!canAllowSession)
+            .recordRenderedLabel("Allow for Session")
             .help(
                 Self.hasUnsafeApprovalScalars(prompt)
                     ? "Contains escaped control characters — inspect in terminal before approving"
@@ -638,9 +640,11 @@ struct InlinePermissionDock: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .disabled(isSubmitting)
+        .recordRenderedLabel("Deny")
 
         if supportsPermissionActions {
-            Button(state.denyReasonOpen ? "Hide Reason" : "Deny with Reason…") {
+            let denyTitle = state.denyReasonOpen ? "Hide Reason" : "Deny with Reason…"
+            Button(denyTitle) {
                 dockState.adopt(prompt.identity)
                 dockState.denyReasonOpen.toggle()
                 dockState.validationError = nil
@@ -652,6 +656,7 @@ struct InlinePermissionDock: View {
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(color(chrome.contentSecondary))
             .disabled(isSubmitting)
+            .recordRenderedLabel(denyTitle)
         }
     }
 

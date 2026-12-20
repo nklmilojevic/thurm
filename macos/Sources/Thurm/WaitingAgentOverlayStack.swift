@@ -33,6 +33,12 @@ struct WaitingPromptIdentity: Hashable, Sendable {
 
     let pane: PaneKey
     let kind: Kind
+
+    /// Only numeric daemon permission prompts have a stable ID across disconnects/reconciliations.
+    var hasStableDaemonID: Bool {
+        if case .permission = kind { return true }
+        return false
+    }
 }
 
 /// Snapshot of a waiting agent pane evaluated by `BringToMiddleState`.
@@ -218,9 +224,11 @@ struct BringToMiddleState: Equatable, Sendable {
 
     /// Reconciles the state machine against the latest snapshot of all waiting agent panes.
     /// Hosts in `unavailableHosts` are temporarily disconnected/unreachable: their cards are
-    /// hidden from `stack`, `pending`, and manual peek, while their `deferredIdentities`,
-    /// `firstSeenAt`, and `activeEpisodes` are retained until the host reconnects with a fresh
-    /// snapshot confirming whether each prompt is still live, replaced, or resolved.
+    /// hidden from `stack`, `pending`, and manual peek. Numeric permission deferrals (stable
+    /// daemon `promptId`) and `firstSeenAt` entries survive the outage, while fallback
+    /// `.question` and `.oscPermission` episode identities are cleared from `activeEpisodes`,
+    /// `deferredIdentities`, and `firstSeenAt` (keeping `episodeCounters` monotonic so the next
+    /// post-reconnect candidate gets a fresh episode identity instead of inheriting an old deferral).
     /// Returns the delay (in seconds) before the single coalesced typing-pause timer should fire,
     /// or `nil` if no timer is needed.
     @discardableResult
@@ -238,15 +246,17 @@ struct BringToMiddleState: Equatable, Sendable {
         }
         let normalized = applyingFirstSeenAt(availableCandidates)
 
-        syncEpisodes(with: normalized, unavailableHosts: unavailableHosts)
+        syncEpisodes(with: normalized)
 
         let liveIdentities = Set(normalized.map(\.promptIdentity))
         let backgroundIdentities = Set(normalized.filter(\.isBackground).map(\.promptIdentity))
         firstSeenAt = firstSeenAt.filter {
-            liveIdentities.contains($0.key) || unavailableHosts.contains($0.key.pane.host)
+            liveIdentities.contains($0.key)
+                || ($0.key.hasStableDaemonID && unavailableHosts.contains($0.key.pane.host))
         }
         deferredIdentities = deferredIdentities.filter {
-            liveIdentities.contains($0) || unavailableHosts.contains($0.pane.host)
+            liveIdentities.contains($0)
+                || ($0.hasStableDaemonID && unavailableHosts.contains($0.pane.host))
         }
         manuallyPeekedIdentities = manuallyPeekedIdentities.filter { backgroundIdentities.contains($0) }
 
@@ -301,10 +311,7 @@ struct BringToMiddleState: Equatable, Sendable {
         return nextFlushDelay(now: now, config: config)
     }
 
-    private mutating func syncEpisodes(
-        with candidates: [WaitingAgentCandidate],
-        unavailableHosts: Set<HostId>
-    ) {
+    private mutating func syncEpisodes(with candidates: [WaitingAgentCandidate]) {
         var liveEpisodePanes = Set<PaneKey>()
         for candidate in candidates {
             switch candidate.promptIdentity.kind {
@@ -320,9 +327,9 @@ struct BringToMiddleState: Equatable, Sendable {
                 break
             }
         }
-        activeEpisodes = activeEpisodes.filter {
-            liveEpisodePanes.contains($0.key) || unavailableHosts.contains($0.key.host)
-        }
+        // Clear fallback episode identities for absent or unavailable panes while keeping
+        // `episodeCounters` monotonic so reconnected prompts cannot inherit a stale deferral.
+        activeEpisodes = activeEpisodes.filter { liveEpisodePanes.contains($0.key) }
     }
 
     /// Moves pending cards into `stack` if the typing pause has elapsed.
@@ -1080,20 +1087,45 @@ final class BringToMiddleCoordinator {
         return out
     }
 
+    /// Single host-readiness predicate for the live snapshot: a host is ready when connected
+    /// and, for remote hosts, not waiting on post-connect pane list reconciliation.
+    static func isHostReady(
+        _ host: HostId,
+        isHostConnected: @MainActor (HostId) -> Bool,
+        reconcilingRemoteEpochs: [HostId: Int]
+    ) -> Bool {
+        guard isHostConnected(host) else { return false }
+        if host != localHost && reconcilingRemoteEpochs[host] != nil {
+            return false
+        }
+        return true
+    }
+
     private func gatherSnapshot(now: Date) -> (candidates: [WaitingAgentCandidate], unavailableHosts: Set<HostId>) {
         var unavailable = Set<HostId>()
         let candidates: [WaitingAgentCandidate]
+        let isReady: @MainActor (HostId) -> Bool
         if let candidateProvider {
+            isReady = isHostConnected
             let raw = candidateProvider(now)
-            for candidate in raw where !isHostConnected(candidate.pane.host) {
+            for candidate in raw where !isReady(candidate.pane.host) {
                 unavailable.insert(candidate.pane.host)
             }
-            candidates = raw.filter { isHostConnected($0.pane.host) }
+            candidates = raw.filter { isReady($0.pane.host) }
         } else {
+            let connected = isHostConnected
+            let reconciling = SessionManager.shared.reconcilingRemoteEpochs
+            isReady = { host in
+                Self.isHostReady(
+                    host,
+                    isHostConnected: connected,
+                    reconcilingRemoteEpochs: reconciling
+                )
+            }
             let controller = activeController
             let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
             let entries = SessionManager.shared.agentPanes(first: controller)
-            for entry in entries where !isHostConnected(entry.pane.host) {
+            for entry in entries where !isReady(entry.pane.host) {
                 unavailable.insert(entry.pane.host)
             }
             candidates = Self.filterAndBuildCandidates(
@@ -1101,24 +1133,24 @@ final class BringToMiddleCoordinator {
                 panes: SessionManager.shared.panes,
                 prompts: PendingPermissionStore.shared.prompts,
                 visiblePanes: visiblePanes,
-                isHostConnected: isHostConnected,
+                isHostConnected: isReady,
                 state: state,
                 now: now
             )
         }
-        for identity in state.deferredIdentities where !isHostConnected(identity.pane.host) {
+        for identity in state.deferredIdentities where !isReady(identity.pane.host) {
             unavailable.insert(identity.pane.host)
         }
-        for identity in state.firstSeenAt.keys where !isHostConnected(identity.pane.host) {
+        for identity in state.firstSeenAt.keys where !isReady(identity.pane.host) {
             unavailable.insert(identity.pane.host)
         }
-        for pane in state.activeEpisodes.keys where !isHostConnected(pane.host) {
+        for pane in state.activeEpisodes.keys where !isReady(pane.host) {
             unavailable.insert(pane.host)
         }
-        for card in state.stack where !isHostConnected(card.pane.host) {
+        for card in state.stack where !isReady(card.pane.host) {
             unavailable.insert(card.pane.host)
         }
-        for card in state.pending where !isHostConnected(card.pane.host) {
+        for card in state.pending where !isReady(card.pane.host) {
             unavailable.insert(card.pane.host)
         }
         return (candidates, unavailable)
@@ -1662,6 +1694,7 @@ struct WaitingAgentOverlayStackView: View {
                     .foregroundStyle(color(model.chrome.contentPrimary))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .recordRenderedLabel(presentation.bodyText)
             }
             .frame(maxHeight: 140)
             .fixedSize(horizontal: false, vertical: true)
@@ -1690,14 +1723,17 @@ struct WaitingAgentOverlayStackView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .recordRenderedLabel("Go to tab")
 
                     if supportsInterrupt {
-                        Button(isInterrupting ? "Interrupting…" : "Interrupt") {
+                        let interruptLabel = isInterrupting ? "Interrupting…" : "Interrupt"
+                        Button(interruptLabel) {
                             permissionStore.interruptAgent(pane: card.pane)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(isInterrupting)
+                        .recordRenderedLabel(interruptLabel)
                     }
 
                     Spacer(minLength: 0)
@@ -1708,14 +1744,17 @@ struct WaitingAgentOverlayStackView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .recordRenderedLabel("Go to tab")
 
                     if supportsInterrupt {
-                        Button(isInterrupting ? "Interrupting…" : "Interrupt") {
+                        let interruptLabel = isInterrupting ? "Interrupting…" : "Interrupt"
+                        Button(interruptLabel) {
                             permissionStore.interruptAgent(pane: card.pane)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(isInterrupting)
+                        .recordRenderedLabel(interruptLabel)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1740,6 +1779,7 @@ struct WaitingAgentOverlayStackView: View {
                     .foregroundStyle(color(model.chrome.contentPrimary))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .recordRenderedLabel(presentation.bodyText)
             }
             .frame(maxHeight: 140)
             .fixedSize(horizontal: false, vertical: true)
@@ -1774,5 +1814,28 @@ struct WaitingAgentOverlayStackView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+}
+
+#if DEBUG
+/// Test seam that records labels emitted by rendered SwiftUI control branches.
+/// Headless macOS `xctest` does not materialize SwiftUI accessibility nodes on
+/// `NSHostingView` without an active VoiceOver/AX client.
+struct RenderedControlLabelsKey: PreferenceKey {
+    static let defaultValue: [String] = []
+    static func reduce(value: inout [String], nextValue: () -> [String]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+#endif
+
+extension View {
+    @ViewBuilder
+    func recordRenderedLabel(_ label: String) -> some View {
+        #if DEBUG
+        preference(key: RenderedControlLabelsKey.self, value: [label])
+        #else
+        self
+        #endif
     }
 }
