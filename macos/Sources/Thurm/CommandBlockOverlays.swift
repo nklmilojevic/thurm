@@ -651,6 +651,7 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
         guard let popover = activeLensPopover else { return }
         activeLensPopover = nil
         activeLensBlockId = nil
+        popover.delegate = nil
         popover.close()
     }
 
@@ -700,6 +701,7 @@ final class StickyCommandHeaderView: NSView, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === activeLensPopover else { return }
         activeLensPopover = nil
         activeLensBlockId = nil
         if let cur = currentBlock {

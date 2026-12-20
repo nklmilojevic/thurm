@@ -147,8 +147,7 @@ fn update_sgr_concealed(params: &str, concealed: &mut bool) {
             "38" | "48" | "58" => match parts.get(i + 1).copied() {
                 Some("5") => i += 3,
                 Some("2") => {
-                    let remaining = parts.len().saturating_sub(i + 2);
-                    if remaining >= 5 {
+                    if parts.get(i + 2) == Some(&"") {
                         i += 6;
                     } else {
                         i += 5;

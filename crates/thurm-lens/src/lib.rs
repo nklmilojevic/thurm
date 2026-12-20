@@ -165,6 +165,22 @@ mod tests {
         assert_eq!(lines[3].text, "visible");
         assert_eq!(lines[4].text, "iso=");
         assert_eq!(lines[5].text, "sec=");
+
+        // Semicolon truecolor consumes 3 params (r;g;b), or 4 when the colorspace slot is explicitly empty.
+        let tc = concat!(
+            "\x1b[38;2;0;0;0;8;48;2;0;0;0mSECRET\x1b[0m\n",
+            "\x1b[38;2;255;0;0;8;1mSECRET\x1b[0m\n",
+            "\x1b[38;2;8;8;8mvisible\x1b[0m\n",
+            "\x1b[38;2;;8;8;8mvisible\x1b[0m\n",
+        );
+        let tc_lines = normalize_lines(tc.as_bytes()).unwrap();
+        assert_eq!(tc_lines.len(), 4);
+        assert_eq!(tc_lines[0].text, "");
+        assert!(!tc_lines[0].text.contains("SECRET"));
+        assert_eq!(tc_lines[1].text, "");
+        assert!(!tc_lines[1].text.contains("SECRET"));
+        assert_eq!(tc_lines[2].text, "visible");
+        assert_eq!(tc_lines[3].text, "visible");
     }
 
     #[test]
