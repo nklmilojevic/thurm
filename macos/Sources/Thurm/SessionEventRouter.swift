@@ -198,7 +198,6 @@ extension SessionManager {
             || old?.agent?.permission != info.agent?.permission
             || old?.blockedKind != info.blockedKind
             || old?.alive != info.alive
-            || old?.agent?.updatedAtMs != info.agent?.updatedAtMs
             || old?.agent?.message != info.agent?.message
         {
             BringToMiddleCoordinator.shared.refresh()

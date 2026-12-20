@@ -27,7 +27,8 @@ enum WaitingAgentKind: Int, Comparable, Sendable {
 struct WaitingPromptIdentity: Hashable, Sendable {
     enum Kind: Hashable, Sendable {
         case permission(UInt64)
-        case question(updatedAtMs: UInt64?, detail: String)
+        case oscPermission(episode: UInt64, detail: String)
+        case question(episode: UInt64, detail: String)
     }
 
     let pane: PaneKey
@@ -36,6 +37,14 @@ struct WaitingPromptIdentity: Hashable, Sendable {
 
 /// Snapshot of a waiting agent pane evaluated by `BringToMiddleState`.
 struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
+    static let maxAgentNameScalars = 64
+    static let maxHostLabelScalars = 64
+    static let maxTabTitleScalars = 120
+    static let maxTitleScalars = 160
+    static let maxDetailScalars = 2000
+    static let maxReplyErrorScalars = 300
+    static let maxAnnouncementScalars = 300
+
     var id: PaneKey { pane }
     let pane: PaneKey
     let kind: WaitingAgentKind
@@ -49,6 +58,41 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
     let agentName: String
     let title: String
     let detail: String
+
+    var isOSCPermission: Bool {
+        if case .oscPermission = promptIdentity.kind { return true }
+        return false
+    }
+
+    init(
+        pane: PaneKey,
+        kind: WaitingAgentKind,
+        promptIdentity: WaitingPromptIdentity,
+        waitingSince: Date,
+        isBackground: Bool,
+        prompt: PermissionPrompt?,
+        hostLabel: String?,
+        tabTitle: String?,
+        agentName: String,
+        title: String,
+        detail: String
+    ) {
+        self.pane = pane
+        self.kind = kind
+        self.promptIdentity = promptIdentity
+        self.waitingSince = waitingSince
+        self.isBackground = isBackground
+        self.prompt = prompt
+        self.hostLabel = hostLabel.map {
+            TerminalURLPolicy.sanitizedDisplayString($0, maxScalars: Self.maxHostLabelScalars)
+        }
+        self.tabTitle = tabTitle.map {
+            TerminalURLPolicy.sanitizedDisplayString($0, maxScalars: Self.maxTabTitleScalars)
+        }
+        self.agentName = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: Self.maxAgentNameScalars)
+        self.title = TerminalURLPolicy.sanitizedDisplayString(title, maxScalars: Self.maxTitleScalars)
+        self.detail = TerminalURLPolicy.sanitizedDisplayString(detail, maxScalars: Self.maxDetailScalars)
+    }
 
     func waitAgeLabel(now: Date = Date()) -> String {
         let seconds = max(0, now.timeIntervalSince(waitingSince))
@@ -89,14 +133,36 @@ enum PeekWaitingAction: Equatable, Sendable {
 /// Pure, deterministic state machine for Bring-to-the-Middle typing-pause gating,
 /// urgency stacking, peeking-card promotion, Esc deferral, and `⇧⌘U` peeking.
 struct BringToMiddleState: Equatable, Sendable {
+    struct ActiveEpisode: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
+            case question
+            case oscPermission
+        }
+
+        let kind: Kind
+        let number: UInt64
+    }
+
     private(set) var stack: [WaitingAgentCandidate] = []
     private(set) var pending: [WaitingAgentCandidate] = []
     private(set) var deferredIdentities: Set<WaitingPromptIdentity> = []
+    private(set) var manuallyPeekedIdentities: Set<WaitingPromptIdentity> = []
     private(set) var pinnedFrontPane: PaneKey?
     private(set) var lastTypingAt: Date?
     private(set) var firstSeenAt: [WaitingPromptIdentity: Date] = [:]
+    private(set) var episodeCounters: [PaneKey: UInt64] = [:]
+    private(set) var activeEpisodes: [PaneKey: ActiveEpisode] = [:]
 
     var frontCard: WaitingAgentCandidate? { stack.first }
+
+    /// Returns the active episode number for `pane` if it is already in `kind`,
+    /// otherwise the next episode number (without mutating state).
+    func currentEpisode(for pane: PaneKey, kind: ActiveEpisode.Kind) -> UInt64 {
+        if let active = activeEpisodes[pane], active.kind == kind {
+            return active.number
+        }
+        return (episodeCounters[pane] ?? 0) &+ 1
+    }
 
     /// Records the timestamp of user typing so newly waiting agents wait for a typing pause.
     mutating func recordUserTyping(at now: Date) {
@@ -115,13 +181,15 @@ struct BringToMiddleState: Equatable, Sendable {
         return max(0, config.pauseInterval - elapsed)
     }
 
-    /// Applies updated config. Disabling clears visible cards and pending queue while keeping
-    /// `deferredIdentities` so re-enabling does not re-pop deferred prompts.
+    /// Applies updated config. Disabling clears auto-surfaced cards and pending queue while
+    /// keeping `deferredIdentities` and manually peeked cards (via `⇧⌘U`).
     mutating func updateConfig(_ config: BringToMiddleConfig) {
         if !config.enabled {
-            stack.removeAll()
+            stack.removeAll { !manuallyPeekedIdentities.contains($0.promptIdentity) }
             pending.removeAll()
-            pinnedFrontPane = nil
+            if let pinned = pinnedFrontPane, !stack.contains(where: { $0.pane == pinned }) {
+                pinnedFrontPane = nil
+            }
         }
     }
 
@@ -157,14 +225,25 @@ struct BringToMiddleState: Equatable, Sendable {
             return candidate
         }
 
+        syncEpisodes(with: normalized)
+
         let liveIdentities = Set(normalized.map(\.promptIdentity))
+        let backgroundIdentities = Set(normalized.filter(\.isBackground).map(\.promptIdentity))
         firstSeenAt = firstSeenAt.filter { liveIdentities.contains($0.key) }
         deferredIdentities = deferredIdentities.filter { liveIdentities.contains($0) }
+        manuallyPeekedIdentities = manuallyPeekedIdentities.filter { backgroundIdentities.contains($0) }
 
         guard config.enabled else {
-            stack.removeAll()
+            let kept = normalized.filter {
+                $0.isBackground
+                    && manuallyPeekedIdentities.contains($0.promptIdentity)
+                    && !deferredIdentities.contains($0.promptIdentity)
+            }
+            if let pinned = pinnedFrontPane, !kept.contains(where: { $0.pane == pinned }) {
+                pinnedFrontPane = nil
+            }
+            stack = Self.sortStack(kept, pinnedFrontPane: pinnedFrontPane)
             pending.removeAll()
-            pinnedFrontPane = nil
             return nil
         }
 
@@ -202,6 +281,25 @@ struct BringToMiddleState: Equatable, Sendable {
         return nextFlushDelay(now: now, config: config)
     }
 
+    private mutating func syncEpisodes(with candidates: [WaitingAgentCandidate]) {
+        var liveEpisodePanes = Set<PaneKey>()
+        for candidate in candidates {
+            switch candidate.promptIdentity.kind {
+            case .question(let episode, _):
+                liveEpisodePanes.insert(candidate.pane)
+                activeEpisodes[candidate.pane] = ActiveEpisode(kind: .question, number: episode)
+                episodeCounters[candidate.pane] = max(episodeCounters[candidate.pane] ?? 0, episode)
+            case .oscPermission(let episode, _):
+                liveEpisodePanes.insert(candidate.pane)
+                activeEpisodes[candidate.pane] = ActiveEpisode(kind: .oscPermission, number: episode)
+                episodeCounters[candidate.pane] = max(episodeCounters[candidate.pane] ?? 0, episode)
+            case .permission:
+                break
+            }
+        }
+        activeEpisodes = activeEpisodes.filter { liveEpisodePanes.contains($0.key) }
+    }
+
     /// Moves pending cards into `stack` if the typing pause has elapsed.
     @discardableResult
     mutating func flushPending(now: Date, config: BringToMiddleConfig) -> Bool {
@@ -231,6 +329,7 @@ struct BringToMiddleState: Equatable, Sendable {
         guard !stack.isEmpty else { return nil }
         let card = stack.removeFirst()
         deferredIdentities.insert(card.promptIdentity)
+        manuallyPeekedIdentities.remove(card.promptIdentity)
         pending.removeAll { $0.pane == card.pane }
         if pinnedFrontPane == card.pane {
             pinnedFrontPane = nil
@@ -239,14 +338,41 @@ struct BringToMiddleState: Equatable, Sendable {
         return card
     }
 
+    /// Suppresses an answered prompt identity so stale refreshes cannot re-pop it, and removes
+    /// its pane from `stack`/`pending` only if the pane still holds that exact identity.
+    @discardableResult
+    mutating func markAnswered(_ identity: WaitingPromptIdentity) -> Bool {
+        deferredIdentities.insert(identity)
+        manuallyPeekedIdentities.remove(identity)
+        let prevStack = stack.count
+        stack.removeAll { $0.promptIdentity == identity }
+        let prevPending = pending.count
+        pending.removeAll { $0.promptIdentity == identity }
+        if let pinned = pinnedFrontPane,
+           pinned == identity.pane,
+           !stack.contains(where: { $0.pane == pinned }) {
+            pinnedFrontPane = nil
+        }
+        stack = Self.sortStack(stack, pinnedFrontPane: pinnedFrontPane)
+        return stack.count != prevStack || pending.count != prevPending
+    }
+
     /// Removes a pane from both the visible stack and pending queue (on resolution, close, or focus).
     mutating func removePane(_ pane: PaneKey) {
         stack.removeAll { $0.pane == pane }
         pending.removeAll { $0.pane == pane }
+        manuallyPeekedIdentities = manuallyPeekedIdentities.filter { $0.pane != pane }
         if pinnedFrontPane == pane {
             pinnedFrontPane = nil
         }
         stack = Self.sortStack(stack, pinnedFrontPane: pinnedFrontPane)
+    }
+
+    /// Clears all state for a closed/exited pane, including its waiting episode counter.
+    mutating func paneClosed(_ pane: PaneKey) {
+        removePane(pane)
+        activeEpisodes.removeValue(forKey: pane)
+        episodeCounters.removeValue(forKey: pane)
     }
 
     /// Selects the longest-waiting unresolved agent across all tabs/hosts, including previously
@@ -279,6 +405,17 @@ struct BringToMiddleState: Equatable, Sendable {
             return .focusDirectly(target.pane)
         }
         deferredIdentities.remove(target.promptIdentity)
+        manuallyPeekedIdentities.insert(target.promptIdentity)
+        switch target.promptIdentity.kind {
+        case .question(let episode, _):
+            activeEpisodes[target.pane] = ActiveEpisode(kind: .question, number: episode)
+            episodeCounters[target.pane] = max(episodeCounters[target.pane] ?? 0, episode)
+        case .oscPermission(let episode, _):
+            activeEpisodes[target.pane] = ActiveEpisode(kind: .oscPermission, number: episode)
+            episodeCounters[target.pane] = max(episodeCounters[target.pane] ?? 0, episode)
+        case .permission:
+            break
+        }
         pending.removeAll { $0.pane == target.pane }
         var nextStack = stack.filter { $0.pane != target.pane }
         let stableSince = firstSeenAt[target.promptIdentity] ?? target.waitingSince
@@ -301,6 +438,36 @@ struct BringToMiddleState: Equatable, Sendable {
         return .showOverlay(resolved.pane)
     }
 
+    /// Builds a `WaitingAgentCandidate` using this state's current waiting episode counter.
+    func makeCandidate(
+        info: PaneInfo,
+        cachedPrompt: PermissionPrompt?,
+        hostLabel: String?,
+        tabTitle: String?,
+        isBackground: Bool,
+        now: Date
+    ) -> WaitingAgentCandidate? {
+        let epKind = Self.episodeKind(info: info, cachedPrompt: cachedPrompt)
+        let episode = epKind.map { currentEpisode(for: info.key, kind: $0) } ?? 1
+        return Self.candidate(
+            info: info,
+            cachedPrompt: cachedPrompt,
+            hostLabel: hostLabel,
+            tabTitle: tabTitle,
+            isBackground: isBackground,
+            now: now,
+            episode: episode
+        )
+    }
+
+    static func episodeKind(info: PaneInfo, cachedPrompt: PermissionPrompt?) -> ActiveEpisode.Kind? {
+        guard info.alive, let agent = info.agent else { return nil }
+        if agent.permission != nil || cachedPrompt != nil { return nil }
+        if agent.status == .needsInput && info.blockedKind == .permission { return .oscPermission }
+        if agent.status == .needsInput || info.blockedKind == .question { return .question }
+        return nil
+    }
+
     /// Builds a `WaitingAgentCandidate` from a `PaneInfo` and optional cached prompt.
     /// Returns `nil` when the pane is dead or not in a waiting (`.permission` / `.question`) state.
     static func candidate(
@@ -309,11 +476,22 @@ struct BringToMiddleState: Equatable, Sendable {
         hostLabel: String?,
         tabTitle: String?,
         isBackground: Bool,
-        now: Date
+        now: Date,
+        episode: UInt64 = 1
     ) -> WaitingAgentCandidate? {
         guard info.alive, let agent = info.agent else { return nil }
-        let detail = agent.statusDetail(blockedKind: info.blockedKind)
-        let title = agent.title(paneTitle: info.title, cwd: info.cwd)
+        let safeDetail = TerminalURLPolicy.sanitizedDisplayString(
+            agent.statusDetail(blockedKind: info.blockedKind),
+            maxScalars: WaitingAgentCandidate.maxDetailScalars
+        )
+        let safeTitle = TerminalURLPolicy.sanitizedDisplayString(
+            agent.title(paneTitle: info.title, cwd: info.cwd),
+            maxScalars: WaitingAgentCandidate.maxTitleScalars
+        )
+        let safeAgentName = TerminalURLPolicy.sanitizedDisplayString(
+            agent.name,
+            maxScalars: WaitingAgentCandidate.maxAgentNameScalars
+        )
         let sinceDate: Date = {
             if let ms = agent.updatedAtMs, ms > 0 {
                 return Date(timeIntervalSince1970: Double(ms) / 1000.0)
@@ -324,11 +502,8 @@ struct BringToMiddleState: Equatable, Sendable {
             return now
         }()
 
-        if agent.permission != nil
-            || cachedPrompt != nil
-            || (agent.status == .needsInput && info.blockedKind == .permission)
-        {
-            let resolvedPrompt: PermissionPrompt?
+        if agent.permission != nil || cachedPrompt != nil {
+            let resolvedPrompt: PermissionPrompt
             let promptId: UInt64
             if let permId = agent.permission {
                 promptId = permId
@@ -338,19 +513,16 @@ struct BringToMiddleState: Equatable, Sendable {
                     resolvedPrompt = PermissionPrompt(
                         pane: info.key,
                         id: permId,
-                        title: agent.name,
-                        body: detail,
+                        title: safeAgentName,
+                        body: safeDetail,
                         verbatimRequest: nil,
                         receivedAt: sinceDate
                     )
                 }
-            } else if let cachedPrompt {
-                promptId = cachedPrompt.id
-                resolvedPrompt = cachedPrompt
             } else {
-                // OSC 7501 blocked=permission without a numeric daemon prompt id.
-                promptId = 0
-                resolvedPrompt = nil
+                let cached = cachedPrompt!
+                promptId = cached.id
+                resolvedPrompt = cached
             }
             return WaitingAgentCandidate(
                 pane: info.key,
@@ -361,9 +533,29 @@ struct BringToMiddleState: Equatable, Sendable {
                 prompt: resolvedPrompt,
                 hostLabel: hostLabel,
                 tabTitle: tabTitle,
-                agentName: agent.name,
-                title: title,
-                detail: detail
+                agentName: safeAgentName,
+                title: safeTitle,
+                detail: safeDetail
+            )
+        }
+
+        if agent.status == .needsInput && info.blockedKind == .permission {
+            // OSC 7501 blocked=permission without a numeric daemon prompt id.
+            return WaitingAgentCandidate(
+                pane: info.key,
+                kind: .permission,
+                promptIdentity: WaitingPromptIdentity(
+                    pane: info.key,
+                    kind: .oscPermission(episode: episode, detail: safeDetail)
+                ),
+                waitingSince: sinceDate,
+                isBackground: isBackground,
+                prompt: nil,
+                hostLabel: hostLabel,
+                tabTitle: tabTitle,
+                agentName: safeAgentName,
+                title: safeTitle,
+                detail: safeDetail
             )
         }
 
@@ -373,16 +565,16 @@ struct BringToMiddleState: Equatable, Sendable {
                 kind: .question,
                 promptIdentity: WaitingPromptIdentity(
                     pane: info.key,
-                    kind: .question(updatedAtMs: agent.updatedAtMs, detail: detail)
+                    kind: .question(episode: episode, detail: safeDetail)
                 ),
                 waitingSince: sinceDate,
                 isBackground: isBackground,
                 prompt: nil,
                 hostLabel: hostLabel,
                 tabTitle: tabTitle,
-                agentName: agent.name,
-                title: title,
-                detail: detail
+                agentName: safeAgentName,
+                title: safeTitle,
+                detail: safeDetail
             )
         }
 
@@ -471,9 +663,27 @@ final class BringToMiddleCoordinator {
     let model: WaitingAgentOverlayModel
     private nonisolated(unsafe) var flushWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var ageTimer: Timer?
+    private(set) var flushGeneration: UInt64 = 0
     private var storeObserver: AnyCancellable?
     private var lastAnnouncedFrontIdentity: WaitingPromptIdentity?
     private var overlayHeldFocus = false
+
+    var hasPendingFlush: Bool { flushWorkItem != nil }
+    var isAgeTimerRunning: Bool { ageTimer != nil }
+
+    /// Resolves the active regular window controller; overridable in unit tests.
+    var activeControllerProvider: @MainActor () -> TerminalWindowController? = {
+        guard let c = SessionManager.shared.currentRegularController, !c.isClosed else { return nil }
+        return c
+    }
+
+    /// Supplies waiting agent candidates; overridable in unit tests.
+    var candidateProvider: (@MainActor (Date) -> [WaitingAgentCandidate])? = nil
+
+    /// Submits a reply to a `.question` agent pane; overridable in unit tests.
+    var submitAgentPrompt: @MainActor (PaneKey, String, @escaping @MainActor @Sendable (Result<Void, Error>) -> Void) -> Void = { pane, text, completion in
+        Core.shared.submitAgentPromptAsync(pane, text: text, completion: completion)
+    }
 
     /// Posts a high-priority VoiceOver announcement; overridable in unit tests.
     var announcementPoster: @MainActor (String) -> Void = { message in
@@ -486,6 +696,16 @@ final class BringToMiddleCoordinator {
                 .priority: NSAccessibilityPriorityLevel.high.rawValue,
             ]
         )
+    }
+
+    private func announce(_ message: String) {
+        guard activeController != nil else { return }
+        let safe = TerminalURLPolicy.sanitizedDisplayString(
+            message,
+            maxScalars: WaitingAgentCandidate.maxAnnouncementScalars
+        )
+        guard !safe.isEmpty else { return }
+        announcementPoster(safe)
     }
 
     init() {
@@ -513,15 +733,34 @@ final class BringToMiddleCoordinator {
     }
 
     private var activeController: TerminalWindowController? {
-        guard let c = SessionManager.shared.currentRegularController, !c.isClosed else { return nil }
+        guard let c = activeControllerProvider(), !c.isClosed else { return nil }
         return c
     }
 
     func recordUserTyping(at now: Date = Date()) {
         state.recordUserTyping(at: now)
+        guard activeController != nil else {
+            cancelFlushTimer()
+            return
+        }
         if let delay = state.nextFlushDelay(now: now, config: currentConfig) {
             scheduleFlush(after: delay)
         }
+    }
+
+    func shouldRecordTyping(for event: NSEvent, in window: NSWindow) -> Bool {
+        guard event.type == .keyDown,
+              !event.modifierFlags.contains(.command),
+              event.keyCode != 53
+        else { return false }
+        if let ctrl = window.windowController as? TerminalWindowController,
+           !ctrl.isQuick,
+           let overlay = ctrl.waitingAgentOverlayIfLoaded,
+           let responderView = window.firstResponder as? NSView,
+           responderView.isDescendant(of: overlay) {
+            return false
+        }
+        return true
     }
 
     func applyConfig() {
@@ -537,6 +776,12 @@ final class BringToMiddleCoordinator {
     }
 
     func refresh(now: Date = Date()) {
+        guard activeController != nil else {
+            stopAgeTimer()
+            cancelFlushTimer()
+            syncUI(now: now, restoreFocusIfEmptied: false)
+            return
+        }
         let cfg = currentConfig
         let candidates = gatherCandidates(now: now)
         let delay = state.reconcile(candidates: candidates, now: now, config: cfg)
@@ -551,7 +796,7 @@ final class BringToMiddleCoordinator {
     func paneClosedOrExited(_ pane: PaneKey) {
         let hadPane = state.stack.contains(where: { $0.pane == pane })
             || state.pending.contains(where: { $0.pane == pane })
-        state.removePane(pane)
+        state.paneClosed(pane)
         if hadPane {
             syncUI(now: Date(), restoreFocusIfEmptied: true)
         }
@@ -560,14 +805,14 @@ final class BringToMiddleCoordinator {
     func promote(pane: PaneKey) {
         state.promote(pane: pane)
         if let front = state.frontCard {
-            announcementPoster("Showing \(front.agentName): \(front.kind.badgeLabel)")
+            announce("Showing \(front.agentName): \(front.kind.badgeLabel)")
         }
         syncUI(now: Date(), restoreFocusIfEmptied: false)
     }
 
     func deferFront(restoreFocus: Bool = true) {
         guard let deferred = state.deferFront() else { return }
-        announcementPoster("Deferred \(deferred.agentName) to Attention Inbox")
+        announce("Deferred \(deferred.agentName) to Attention Inbox")
         if AgentAttentionInboxController.shared.isVisible {
             AgentAttentionInboxController.shared.refreshItems()
         }
@@ -597,9 +842,22 @@ final class BringToMiddleCoordinator {
             syncUI(now: now, restoreFocusIfEmptied: false)
             SessionManager.shared.focusPane(pane, activate: true, from: host ?? activeController)
         case .showOverlay(let pane):
+            let targetHost = (host?.isClosed == false ? host : nil) ?? activeController
+            guard let targetHost, let window = targetHost.window else {
+                state.removePane(pane)
+                syncUI(now: now, restoreFocusIfEmptied: false)
+                SessionManager.shared.focusPane(pane, activate: true, from: nil)
+                return
+            }
             cancelFlushTimer()
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+            NSApp?.activate(ignoringOtherApps: true)
             if let front = state.frontCard, front.pane == pane {
-                announcementPoster("Peeking \(front.agentName): \(front.kind.badgeLabel)")
+                lastAnnouncedFrontIdentity = front.promptIdentity
+                announce("Peeking \(front.agentName): \(front.kind.badgeLabel)")
             }
             syncUI(now: now, restoreFocusIfEmptied: false)
         }
@@ -617,21 +875,26 @@ final class BringToMiddleCoordinator {
         model.replyError = nil
         let targetPane = front.pane
         let expectedIdentity = front.promptIdentity
-        Core.shared.submitAgentPromptAsync(targetPane, text: trimmed) { [weak self] result in
+        submitAgentPrompt(targetPane, trimmed) { [weak self] result in
             guard let self else { return }
-            self.model.isSendingReply = false
+            if self.model.frontCard?.promptIdentity == expectedIdentity {
+                self.model.isSendingReply = false
+            }
             switch result {
             case .success:
                 if self.model.frontCard?.promptIdentity == expectedIdentity {
                     self.model.replyDraft.text = ""
                     self.model.replyError = nil
                 }
-                self.announcementPoster("Reply sent to \(front.agentName)")
-                self.state.removePane(targetPane)
+                self.announce("Reply sent to \(front.agentName)")
+                self.state.markAnswered(expectedIdentity)
                 self.syncUI(now: Date(), restoreFocusIfEmptied: true)
             case .failure(let error):
                 if self.model.frontCard?.promptIdentity == expectedIdentity {
-                    self.model.replyError = error.localizedDescription
+                    self.model.replyError = TerminalURLPolicy.sanitizedDisplayString(
+                        error.localizedDescription,
+                        maxScalars: WaitingAgentCandidate.maxReplyErrorScalars
+                    )
                 }
             }
         }
@@ -642,24 +905,50 @@ final class BringToMiddleCoordinator {
     }
 
     /// Handles `Esc` when the overlay stack is visible over the active tab.
-    /// Returns true if the event was consumed to defer the front card.
+    /// Returns true if the event was consumed to defer the front card or dismiss the deny editor.
     func handleEscapeKey(in window: NSWindow) -> Bool {
         guard !state.stack.isEmpty,
+              let ctrl = window.windowController as? TerminalWindowController,
+              !ctrl.isQuick,
+              let overlay = ctrl.waitingAgentOverlayIfLoaded,
+              overlay.superview != nil,
+              !overlay.isHidden,
+              !CommandPalette.shared.isVisible,
               window.attachedSheet == nil,
-              !AgentAttentionInboxController.shared.isVisible
+              !AgentAttentionInboxController.shared.isVisible,
+              window.childWindows?.contains(where: { $0.isVisible }) != true
         else { return false }
-        if let tv = window.firstResponder as? NSTextView, tv.hasMarkedText() {
+        if (window.firstResponder as? NSTextInputClient)?.hasMarkedText() == true {
             return false
         }
-        // If InlinePermissionDock's deny-reason editor is open, let it close first.
-        if model.dockState.denyReasonOpen {
+        if ctrl.content.findBar?.isHidden == false {
             return false
+        }
+        let focusInOverlay = (window.firstResponder as? NSView)?.isDescendant(of: overlay) == true
+        if !focusInOverlay,
+           window.firstResponder is NSText
+            || window.firstResponder is NSTextView
+            || window.firstResponder is NSTextField
+        {
+            return false
+        }
+        // If InlinePermissionDock's deny-reason editor is open, let `.onExitCommand` close it
+        // when focus is inside the overlay; otherwise close it here.
+        if model.dockState.denyReasonOpen {
+            if focusInOverlay {
+                return false
+            }
+            model.dockState.denyReasonOpen = false
+            return true
         }
         deferFront(restoreFocus: true)
         return true
     }
 
     private func gatherCandidates(now: Date) -> [WaitingAgentCandidate] {
+        if let candidateProvider {
+            return candidateProvider(now)
+        }
         let controller = activeController
         let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
         let agentEntries = SessionManager.shared.agentPanes(first: controller)
@@ -670,7 +959,7 @@ final class BringToMiddleCoordinator {
             let tabTitle = entry.tab?.displayTitle(panes: panes) ?? entry.hidden?.name
             let cachedPrompt = PendingPermissionStore.shared.prompts[entry.pane]
             let isBackground = !visiblePanes.contains(entry.pane)
-            if let candidate = WaitingAgentStateFactory.make(
+            if let candidate = state.makeCandidate(
                 info: entry.info,
                 cachedPrompt: cachedPrompt,
                 hostLabel: entry.hostLabel,
@@ -684,12 +973,17 @@ final class BringToMiddleCoordinator {
         return out
     }
 
-    private func scheduleFlush(after delay: TimeInterval) {
+    func scheduleFlush(after delay: TimeInterval) {
         cancelFlushTimer()
+        let generation = flushGeneration
         let item = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.flushGeneration == generation else { return }
                 self.flushWorkItem = nil
+                guard self.activeController != nil else {
+                    self.stopAgeTimer()
+                    return
+                }
                 let now = Date()
                 let cfg = self.currentConfig
                 let candidates = self.gatherCandidates(now: now)
@@ -705,12 +999,25 @@ final class BringToMiddleCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: item)
     }
 
-    private func cancelFlushTimer() {
+    func cancelFlushTimer() {
+        flushGeneration &+= 1
         flushWorkItem?.cancel()
         flushWorkItem = nil
     }
 
     private func syncUI(now: Date, restoreFocusIfEmptied: Bool) {
+        guard let currentActive = activeController else {
+            stopAgeTimer()
+            cancelFlushTimer()
+            lastAnnouncedFrontIdentity = nil
+            overlayHeldFocus = false
+            model.adoptStack([], now: now)
+            for c in SessionManager.shared.liveControllers {
+                c.syncWaitingAgentOverlay(visible: false)
+            }
+            return
+        }
+
         let stack = state.stack
         let wasEmpty = model.stack.isEmpty
         model.adoptStack(stack, now: now)
@@ -719,7 +1026,7 @@ final class BringToMiddleCoordinator {
             if front.promptIdentity != lastAnnouncedFrontIdentity {
                 lastAnnouncedFrontIdentity = front.promptIdentity
                 let location = front.tabTitle ?? front.hostLabel ?? "background tab"
-                announcementPoster("\(front.agentName) needs \(front.kind.badgeLabel.lowercased()) in \(location)")
+                announce("\(front.agentName) needs \(front.kind.badgeLabel.lowercased()) in \(location)")
             }
             startAgeTimerIfNeeded()
         } else {
@@ -727,18 +1034,15 @@ final class BringToMiddleCoordinator {
             stopAgeTimer()
         }
 
-        for c in SessionManager.shared.liveControllers {
-            if c === activeController {
-                c.syncWaitingAgentOverlay(visible: !stack.isEmpty)
-            } else {
-                c.syncWaitingAgentOverlay(visible: false)
-            }
+        currentActive.syncWaitingAgentOverlay(visible: !stack.isEmpty)
+        for c in SessionManager.shared.liveControllers where c !== currentActive {
+            c.syncWaitingAgentOverlay(visible: false)
         }
 
         if stack.isEmpty, !wasEmpty, restoreFocusIfEmptied, overlayHeldFocus {
             overlayHeldFocus = false
-            if let c = activeController, !c.isClosed {
-                c.content.focus(c.content.focusedPane)
+            if !currentActive.isClosed {
+                currentActive.content.focus(currentActive.content.focusedPane)
             }
         } else if stack.isEmpty {
             overlayHeldFocus = false
@@ -746,10 +1050,10 @@ final class BringToMiddleCoordinator {
     }
 
     private func startAgeTimerIfNeeded() {
-        guard ageTimer == nil else { return }
+        guard ageTimer == nil, activeController != nil else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.state.stack.isEmpty else {
+                guard let self, self.activeController != nil, !self.state.stack.isEmpty else {
                     self?.stopAgeTimer()
                     return
                 }
@@ -763,26 +1067,6 @@ final class BringToMiddleCoordinator {
     private func stopAgeTimer() {
         ageTimer?.invalidate()
         ageTimer = nil
-    }
-}
-
-private enum WaitingAgentStateFactory {
-    static func make(
-        info: PaneInfo,
-        cachedPrompt: PermissionPrompt?,
-        hostLabel: String?,
-        tabTitle: String?,
-        isBackground: Bool,
-        now: Date
-    ) -> WaitingAgentCandidate? {
-        BringToMiddleState.candidate(
-            info: info,
-            cachedPrompt: cachedPrompt,
-            hostLabel: hostLabel,
-            tabTitle: tabTitle,
-            isBackground: isBackground,
-            now: now
-        )
     }
 }
 
@@ -1050,6 +1334,7 @@ struct WaitingAgentOverlayStackView: View {
             .background(Capsule().fill(color(model.chrome.control)))
     }
 
+    @ViewBuilder
     private func permissionBody(for card: WaitingAgentCandidate) -> some View {
         let info = SessionManager.shared.panes[card.pane]
         let prompt = permissionStore.effectivePrompt(for: card.pane, info: info) ?? card.prompt
@@ -1057,42 +1342,112 @@ struct WaitingAgentOverlayStackView: View {
         let supportsInterrupt = permissionStore.supportsAgentInterrupt(card.pane.host)
         let isSubmitting = prompt.map { permissionStore.isSubmitting(card.pane, promptId: $0.id) } ?? false
         let isInterrupting = permissionStore.isInterrupting(card.pane)
-        let errorMessage = permissionStore.lastErrors[card.pane]
+        let errorMessage = permissionStore.lastErrors[card.pane].map {
+            TerminalURLPolicy.sanitizedDisplayString($0, maxScalars: WaitingAgentCandidate.maxReplyErrorScalars)
+        }
 
-        return InlinePermissionDock(
-            prompt: prompt,
-            agentName: card.agentName,
-            agentStatus: .needsInput,
-            supportsPermissionActions: supportsActions,
-            supportsInterrupt: supportsInterrupt,
-            showWorkingInterruptPill: false,
-            isSubmitting: isSubmitting,
-            isInterrupting: isInterrupting,
-            errorMessage: errorMessage,
-            chrome: model.chrome,
-            dockState: $model.dockState,
-            onAction: { action in
-                guard let prompt else { return }
-                permissionStore.answerPermission(pane: card.pane, promptId: prompt.id, action: action)
-            },
-            onInterrupt: {
-                permissionStore.interruptAgent(pane: card.pane)
-            },
-            onDismissError: {
-                permissionStore.clearError(for: card.pane)
-            },
-            onFocusRequested: onFocusRequested
-        )
+        if let prompt {
+            InlinePermissionDock(
+                prompt: prompt,
+                agentName: card.agentName,
+                agentStatus: .needsInput,
+                supportsPermissionActions: supportsActions,
+                supportsInterrupt: supportsInterrupt,
+                showWorkingInterruptPill: false,
+                isSubmitting: isSubmitting,
+                isInterrupting: isInterrupting,
+                errorMessage: errorMessage,
+                chrome: model.chrome,
+                dockState: $model.dockState,
+                onAction: { action in
+                    permissionStore.answerPermission(pane: card.pane, promptId: prompt.id, action: action)
+                },
+                onInterrupt: {
+                    permissionStore.interruptAgent(pane: card.pane)
+                },
+                onDismissError: {
+                    permissionStore.clearError(for: card.pane)
+                },
+                onFocusRequested: onFocusRequested
+            )
+        } else {
+            oscPermissionFallbackBody(
+                for: card,
+                supportsInterrupt: supportsInterrupt,
+                isInterrupting: isInterrupting,
+                errorMessage: errorMessage
+            )
+        }
+    }
+
+    private func oscPermissionFallbackBody(
+        for card: WaitingAgentCandidate,
+        supportsInterrupt: Bool,
+        isInterrupting: Bool,
+        errorMessage: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ScrollView(.vertical) {
+                Text(card.detail.isEmpty ? card.title : card.detail)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(color(model.chrome.contentPrimary))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let error = errorMessage, !error.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(dangerColor)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(color(model.chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(dangerColor.opacity(0.14)))
+            }
+
+            HStack(spacing: 8) {
+                Button("Go to tab") {
+                    onJump()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                if supportsInterrupt {
+                    Button(isInterrupting ? "Interrupting…" : "Interrupt") {
+                        permissionStore.interruptAgent(pane: card.pane)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isInterrupting)
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(2)
     }
 
     private func questionBody(for card: WaitingAgentCandidate) -> some View {
         let fieldShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         return VStack(alignment: .leading, spacing: 9) {
-            Text(card.detail.isEmpty ? card.title : card.detail)
-                .font(.system(size: 12.5))
-                .foregroundStyle(color(model.chrome.contentPrimary))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView(.vertical) {
+                Text(card.detail.isEmpty ? card.title : card.detail)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(color(model.chrome.contentPrimary))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let error = model.replyError, !error.isEmpty {
                 HStack(spacing: 6) {
