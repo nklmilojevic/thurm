@@ -3,7 +3,8 @@
 // content-hashed names (served as immutable) and .br / .gz copies; index.html names them.
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 
 const root = import.meta.dir;
@@ -71,9 +72,27 @@ const font = (style: string) =>
       ),
     ),
   );
-const css = readFileSync(join(root, "src/style.css"), "utf8")
+const rawCss = readFileSync(join(root, "src/style.css"), "utf8")
   .replace("__FONT_NORMAL__", font("normal"))
   .replace("__FONT_ITALIC__", font("italic"));
+const cssTmpDir = mkdtempSync(join(tmpdir(), "thurm-web-css-"));
+let css: string;
+try {
+  const cssTmpPath = join(cssTmpDir, "style.css");
+  writeFileSync(cssTmpPath, rawCss);
+  const cssResult = await Bun.build({
+    entrypoints: [cssTmpPath],
+    minify: true,
+    external: ["/assets/*"],
+  });
+  if (!cssResult.success) {
+    for (const log of cssResult.logs) console.error(log);
+    process.exit(1);
+  }
+  css = await cssResult.outputs[0].text();
+} finally {
+  rmSync(cssTmpDir, { recursive: true, force: true });
+}
 const style = asset("app", ".css", css);
 
 const app = asset(
@@ -89,6 +108,7 @@ const app = asset(
 writeFileSync(
   join(out, "index.html"),
   readFileSync(join(root, "index.html"), "utf8")
+    .replace(/>\s+</g, "><")
     .replace("__STYLE__", style)
     .replace("__APP__", app),
 );

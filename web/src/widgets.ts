@@ -359,60 +359,99 @@ export function parseWidgetIcon(raw: unknown): string | null {
   return VALID_ID_RE.test(raw) ? raw : null;
 }
 
+function normChoice<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof raw === "string" && (allowed as readonly string[]).includes(raw)
+    ? (raw as T)
+    : fallback;
+}
+
+const BADGE_TONES = ["neutral", "accent", "success", "warning", "danger"] as const;
+const BADGE_TARGETS = ["both", "sidebar", "header"] as const;
+const TEXT_STYLES = ["body", "caption", "mono"] as const;
+const PROGRESS_STYLES = ["ring", "bar"] as const;
+const BUTTON_STYLES = ["secondary", "primary", "destructive"] as const;
+
 export function normalizeBadgeTone(raw: unknown): BadgeTone {
-  switch (raw) {
-    case "neutral":
-    case "accent":
-    case "success":
-    case "warning":
-    case "danger":
-      return raw;
-    default:
-      return "neutral";
-  }
+  return normChoice(raw, BADGE_TONES, "neutral");
 }
 
 export function normalizeBadgeTarget(raw: unknown): BadgeTarget {
-  switch (raw) {
-    case "both":
-    case "sidebar":
-    case "header":
-      return raw;
-    default:
-      return "both";
-  }
+  return normChoice(raw, BADGE_TARGETS, "both");
 }
 
 export function normalizeTextStyle(raw: unknown): TextStyle {
-  switch (raw) {
-    case "body":
-    case "caption":
-    case "mono":
-      return raw;
-    default:
-      return "body";
-  }
+  return normChoice(raw, TEXT_STYLES, "body");
 }
 
 export function normalizeProgressStyle(raw: unknown): ProgressStyle {
-  switch (raw) {
-    case "ring":
-    case "bar":
-      return raw;
-    default:
-      return "ring";
-  }
+  return normChoice(raw, PROGRESS_STYLES, "ring");
 }
 
 export function normalizeButtonStyle(raw: unknown): ButtonStyle {
-  switch (raw) {
-    case "secondary":
-    case "primary":
-    case "destructive":
-      return raw;
-    default:
-      return "secondary";
+  return normChoice(raw, BUTTON_STYLES, "secondary");
+}
+
+function optStr(raw: unknown, maxBytes: number): string | null {
+  return typeof raw === "string" ? sanitizeWidgetText(raw, false, maxBytes) : null;
+}
+
+function optId(raw: unknown): string | null {
+  return raw === undefined || raw === null ? null : parseWidgetId(raw);
+}
+
+function decodeNodes(
+  raw: unknown,
+  depth: number,
+  state: { count: number; maxNodes?: number },
+): WidgetNode[] {
+  const out: WidgetNode[] = [];
+  if (Array.isArray(raw)) {
+    for (const c of raw) {
+      const decoded = decodeWidgetNode(c, depth, state);
+      if (decoded) out.push(decoded);
+    }
   }
+  return out;
+}
+
+function mk<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function mkIcon(icon: string | null | undefined, className: string): HTMLSpanElement | null {
+  const glyph = widgetIconGlyph(icon);
+  if (!glyph) return null;
+  const el = mk("span", className, glyph);
+  el.setAttribute("aria-hidden", "true");
+  return el;
+}
+
+function bindSelect(el: HTMLElement, onSelect: () => void): void {
+  el.tabIndex = 0;
+  el.setAttribute("tabindex", "0");
+  el.setAttribute("role", "button");
+  el.onclick = onSelect;
+  el.onkeydown = (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onSelect();
+    }
+  };
+}
+
+function setProgressAria(el: HTMLElement, max: number, val: number, label: string | null): void {
+  el.setAttribute("role", "progressbar");
+  el.setAttribute("aria-valuemin", "0");
+  el.setAttribute("aria-valuemax", String(max));
+  el.setAttribute("aria-valuenow", String(val));
+  if (label) el.setAttribute("aria-label", label);
 }
 
 function asPaneId(raw: unknown): number | null {
@@ -467,10 +506,7 @@ function decodeBadgeInfo(raw: unknown): BadgeInfo | null {
     text: sanitizeWidgetText(raw.text, false, WIDGET_MAX_TITLE_BYTES),
     icon: parseWidgetIcon(raw.icon),
     tone: normalizeBadgeTone(raw.tone),
-    tooltip:
-      typeof raw.tooltip === "string"
-        ? sanitizeWidgetText(raw.tooltip, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-        : null,
+    tooltip: optStr(raw.tooltip, WIDGET_MAX_SHORT_TEXT_BYTES),
     target: normalizeBadgeTarget(raw.target),
     order: asInt(raw.order, 0),
     updated_seq: asNonNegInt(raw.updated_seq, 0),
@@ -479,19 +515,11 @@ function decodeBadgeInfo(raw: unknown): BadgeInfo | null {
 
 function decodeListItem(raw: unknown): ListItem | null {
   if (!isPlainRecord(raw)) return null;
-  const title = sanitizeWidgetText(raw.title, false, WIDGET_MAX_SHORT_TEXT_BYTES);
-  const id = raw.id === undefined || raw.id === null ? null : parseWidgetId(raw.id);
   return {
-    id,
-    title,
-    subtitle:
-      typeof raw.subtitle === "string"
-        ? sanitizeWidgetText(raw.subtitle, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-        : null,
-    badge:
-      typeof raw.badge === "string"
-        ? sanitizeWidgetText(raw.badge, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-        : null,
+    id: optId(raw.id),
+    title: sanitizeWidgetText(raw.title, false, WIDGET_MAX_SHORT_TEXT_BYTES),
+    subtitle: optStr(raw.subtitle, WIDGET_MAX_SHORT_TEXT_BYTES),
+    badge: optStr(raw.badge, WIDGET_MAX_SHORT_TEXT_BYTES),
     icon: parseWidgetIcon(raw.icon),
     tone: normalizeBadgeTone(raw.tone),
   };
@@ -503,8 +531,7 @@ function decodeWidgetNode(
   state: { count: number; maxNodes?: number },
 ): WidgetNode | null {
   const maxNodes = state.maxNodes ?? WIDGET_MAX_NODES_PER_PANEL;
-  if (depth > WIDGET_MAX_DEPTH) return null;
-  if (state.count >= maxNodes) return null;
+  if (depth > WIDGET_MAX_DEPTH || state.count >= maxNodes) return null;
   state.count += 1;
 
   if (!isPlainRecord(raw) || typeof raw.kind !== "string") {
@@ -512,36 +539,17 @@ function decodeWidgetNode(
   }
 
   switch (raw.kind) {
-    case "section": {
-      const children: WidgetNode[] = [];
-      if (Array.isArray(raw.children)) {
-        for (const c of raw.children) {
-          const decoded = decodeWidgetNode(c, depth + 1, state);
-          if (decoded) children.push(decoded);
-        }
-      }
+    case "section":
       return {
         kind: "section",
-        title:
-          typeof raw.title === "string"
-            ? sanitizeWidgetText(raw.title, false, WIDGET_MAX_TITLE_BYTES)
-            : null,
-        children,
+        title: optStr(raw.title, WIDGET_MAX_TITLE_BYTES),
+        children: decodeNodes(raw.children, depth + 1, state),
       };
-    }
-    case "row": {
-      const children: WidgetNode[] = [];
-      if (Array.isArray(raw.children)) {
-        for (const c of raw.children) {
-          const decoded = decodeWidgetNode(c, depth + 1, state);
-          if (decoded) children.push(decoded);
-        }
-      }
+    case "row":
       return {
         kind: "row",
-        children,
+        children: decodeNodes(raw.children, depth + 1, state),
       };
-    }
     case "text": {
       const multiline = raw.multiline === true;
       return {
@@ -576,14 +584,8 @@ function decodeWidgetNode(
         kind: "progress",
         value: Math.max(0, rawVal),
         max: rawMax > 0 ? rawMax : 1.0,
-        label:
-          typeof raw.label === "string"
-            ? sanitizeWidgetText(raw.label, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
-        sublabel:
-          typeof raw.sublabel === "string"
-            ? sanitizeWidgetText(raw.sublabel, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
+        label: optStr(raw.label, WIDGET_MAX_SHORT_TEXT_BYTES),
+        sublabel: optStr(raw.sublabel, WIDGET_MAX_SHORT_TEXT_BYTES),
         style: normalizeProgressStyle(raw.style),
         tone: normalizeBadgeTone(raw.tone),
       };
@@ -592,8 +594,7 @@ function decodeWidgetNode(
       const items: ListItem[] = [];
       if (Array.isArray(raw.items)) {
         for (const item of raw.items) {
-          if (items.length >= WIDGET_MAX_LIST_ITEMS) break;
-          if (state.count >= maxNodes) break;
+          if (items.length >= WIDGET_MAX_LIST_ITEMS || state.count >= maxNodes) break;
           const decoded = decodeListItem(item);
           if (decoded) {
             state.count += 1;
@@ -603,15 +604,9 @@ function decodeWidgetNode(
       }
       return {
         kind: "list",
-        title:
-          typeof raw.title === "string"
-            ? sanitizeWidgetText(raw.title, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
+        title: optStr(raw.title, WIDGET_MAX_SHORT_TEXT_BYTES),
         items,
-        empty_text:
-          typeof raw.empty_text === "string"
-            ? sanitizeWidgetText(raw.empty_text, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
+        empty_text: optStr(raw.empty_text, WIDGET_MAX_SHORT_TEXT_BYTES),
       };
     }
     case "button": {
@@ -624,10 +619,7 @@ function decodeWidgetNode(
         icon: parseWidgetIcon(raw.icon),
         style: normalizeButtonStyle(raw.style),
         disabled: raw.disabled === true,
-        action:
-          typeof raw.action === "string"
-            ? sanitizeWidgetText(raw.action, false, WIDGET_MAX_ID_BYTES)
-            : null,
+        action: optStr(raw.action, WIDGET_MAX_ID_BYTES),
         args: raw.args ?? null,
       };
     }
@@ -639,55 +631,44 @@ function decodeWidgetNode(
           if (!isPlainRecord(col)) continue;
           const id = parseWidgetId(col.id);
           if (!id) continue;
-          const align: TableAlign =
-            col.align === "center" || col.align === "right" ? col.align : "left";
-          const ww =
-            typeof col.width_weight === "number" &&
-            Number.isFinite(col.width_weight) &&
-            col.width_weight > 0
-              ? col.width_weight
-              : null;
           columns.push({
             id,
             label: sanitizeWidgetText(col.label, false, WIDGET_MAX_TITLE_BYTES),
-            align,
-            width_weight: ww,
+            align: normChoice<TableAlign>(col.align, ["left", "center", "right"], "left"),
+            width_weight:
+              typeof col.width_weight === "number" &&
+              Number.isFinite(col.width_weight) &&
+              col.width_weight > 0
+                ? col.width_weight
+                : null,
           });
         }
       }
       const rows: TableRow[] = [];
       if (Array.isArray(raw.rows)) {
         for (const row of raw.rows) {
-          if (rows.length >= WIDGET_MAX_TABLE_ROWS) break;
-          if (state.count >= maxNodes) break;
+          if (rows.length >= WIDGET_MAX_TABLE_ROWS || state.count >= maxNodes) break;
           if (!isPlainRecord(row)) continue;
           state.count += 1;
-          const cells = Array.isArray(row.cells)
-            ? row.cells
-                .slice(0, columns.length || WIDGET_MAX_TABLE_COLUMNS)
-                .map((cell) => sanitizeWidgetText(cell, false, WIDGET_MAX_SHORT_TEXT_BYTES))
-            : [];
           rows.push({
-            id: row.id === undefined || row.id === null ? null : parseWidgetId(row.id),
-            cells,
+            id: optId(row.id),
+            cells: Array.isArray(row.cells)
+              ? row.cells
+                  .slice(0, columns.length || WIDGET_MAX_TABLE_COLUMNS)
+                  .map((cell) => sanitizeWidgetText(cell, false, WIDGET_MAX_SHORT_TEXT_BYTES))
+              : [],
             tone: normalizeBadgeTone(row.tone),
           });
         }
       }
       return {
         kind: "table",
-        id: raw.id === undefined || raw.id === null ? null : parseWidgetId(raw.id),
+        id: optId(raw.id),
         columns,
         rows,
-        empty_text:
-          typeof raw.empty_text === "string"
-            ? sanitizeWidgetText(raw.empty_text, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
+        empty_text: optStr(raw.empty_text, WIDGET_MAX_SHORT_TEXT_BYTES),
         selectable: raw.selectable === true,
-        selected_row:
-          raw.selected_row === undefined || raw.selected_row === null
-            ? null
-            : parseWidgetId(raw.selected_row),
+        selected_row: optId(raw.selected_row),
       };
     }
     case "tabs": {
@@ -696,8 +677,7 @@ function decodeWidgetNode(
       const tabs: TabItem[] = [];
       if (Array.isArray(raw.tabs)) {
         for (const tab of raw.tabs) {
-          if (tabs.length >= WIDGET_MAX_TABS) break;
-          if (state.count >= maxNodes) break;
+          if (tabs.length >= WIDGET_MAX_TABS || state.count >= maxNodes) break;
           if (!isPlainRecord(tab)) continue;
           const tid = parseWidgetId(tab.id);
           if (!tid) continue;
@@ -706,62 +686,41 @@ function decodeWidgetNode(
             id: tid,
             label: sanitizeWidgetText(tab.label, false, WIDGET_MAX_TITLE_BYTES),
             icon: parseWidgetIcon(tab.icon),
-            badge:
-              typeof tab.badge === "string"
-                ? sanitizeWidgetText(tab.badge, false, WIDGET_MAX_TITLE_BYTES)
-                : null,
+            badge: optStr(tab.badge, WIDGET_MAX_TITLE_BYTES),
           });
         }
       }
-      return {
-        kind: "tabs",
-        id,
-        tabs,
-        active:
-          raw.active === undefined || raw.active === null ? null : parseWidgetId(raw.active),
-      };
+      return { kind: "tabs", id, tabs, active: optId(raw.active) };
     }
     case "code": {
-      const startLine =
-        typeof raw.start_line === "number" && Number.isFinite(raw.start_line) && raw.start_line >= 0
-          ? Math.trunc(raw.start_line)
-          : null;
-      const rawLang =
-        typeof raw.lang === "string"
-          ? sanitizeWidgetText(raw.lang, false, WIDGET_MAX_LANG_BYTES)
-          : null;
-      const lang = rawLang && SAFE_CODE_LANG_RE.test(rawLang) ? rawLang : null;
+      const rawLang = optStr(raw.lang, WIDGET_MAX_LANG_BYTES);
       return {
         kind: "code",
         text: sanitizeWidgetText(raw.text, true, WIDGET_MAX_CODE_BYTES),
-        lang,
-        start_line: startLine,
+        lang: rawLang && SAFE_CODE_LANG_RE.test(rawLang) ? rawLang : null,
+        start_line:
+          typeof raw.start_line === "number" && Number.isFinite(raw.start_line) && raw.start_line >= 0
+            ? Math.trunc(raw.start_line)
+            : null,
       };
     }
     case "diff":
       return {
         kind: "diff",
         text: sanitizeWidgetText(raw.text, true, WIDGET_MAX_DIFF_BYTES),
-        path:
-          typeof raw.path === "string"
-            ? sanitizeWidgetText(raw.path, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
+        path: optStr(raw.path, WIDGET_MAX_SHORT_TEXT_BYTES),
       };
     case "stats": {
       const items: StatItem[] = [];
       if (Array.isArray(raw.items)) {
         for (const item of raw.items) {
-          if (items.length >= WIDGET_MAX_STATS) break;
-          if (state.count >= maxNodes) break;
+          if (items.length >= WIDGET_MAX_STATS || state.count >= maxNodes) break;
           if (!isPlainRecord(item)) continue;
           state.count += 1;
           items.push({
             label: sanitizeWidgetText(item.label, false, WIDGET_MAX_TITLE_BYTES),
             value: sanitizeWidgetText(item.value, false, WIDGET_MAX_TITLE_BYTES),
-            delta:
-              typeof item.delta === "string"
-                ? sanitizeWidgetText(item.delta, false, WIDGET_MAX_TITLE_BYTES)
-                : null,
+            delta: optStr(item.delta, WIDGET_MAX_TITLE_BYTES),
             tone: normalizeBadgeTone(item.tone),
             icon: parseWidgetIcon(item.icon),
           });
@@ -783,14 +742,8 @@ function decodeWidgetNode(
         kind: "input",
         id,
         value: sanitizeWidgetText(raw.value, false, WIDGET_MAX_INPUT_BYTES),
-        placeholder:
-          typeof raw.placeholder === "string"
-            ? sanitizeWidgetText(raw.placeholder, false, WIDGET_MAX_SHORT_TEXT_BYTES)
-            : null,
-        submit_label:
-          typeof raw.submit_label === "string"
-            ? sanitizeWidgetText(raw.submit_label, false, WIDGET_MAX_TITLE_BYTES)
-            : null,
+        placeholder: optStr(raw.placeholder, WIDGET_MAX_SHORT_TEXT_BYTES),
+        submit_label: optStr(raw.submit_label, WIDGET_MAX_TITLE_BYTES),
       };
     }
     default:
@@ -803,14 +756,6 @@ function decodePanelInfo(raw: unknown): PanelInfo | null {
   const plugin = sanitizeWidgetText(raw.plugin, false, 128);
   const id = parseWidgetId(raw.id);
   if (!plugin || !id) return null;
-  const nodes: WidgetNode[] = [];
-  const state = { count: 0 };
-  if (Array.isArray(raw.nodes)) {
-    for (const n of raw.nodes) {
-      const decoded = decodeWidgetNode(n, 1, state);
-      if (decoded) nodes.push(decoded);
-    }
-  }
   return {
     plugin,
     id,
@@ -818,7 +763,7 @@ function decodePanelInfo(raw: unknown): PanelInfo | null {
     title: sanitizeWidgetText(raw.title, false, WIDGET_MAX_TITLE_BYTES) || id,
     icon: parseWidgetIcon(raw.icon),
     order: asInt(raw.order, 0),
-    nodes,
+    nodes: decodeNodes(raw.nodes, 1, { count: 0 }),
     updated_seq: asNonNegInt(raw.updated_seq, 0),
   };
 }
@@ -912,22 +857,6 @@ export function decodeBlockInfo(raw: unknown): BlockInfo | null {
   const plugin = sanitizeWidgetText(raw.plugin, false, 128);
   const kind = parseWidgetId(raw.kind);
   if (!id || !plugin || !kind) return null;
-  const nodes: WidgetNode[] = [];
-  const state = { count: 0, maxNodes: BLOCK_MAX_NODES };
-  if (Array.isArray(raw.nodes)) {
-    for (const n of raw.nodes) {
-      const decoded = decodeWidgetNode(n, 1, state);
-      if (decoded) nodes.push(decoded);
-    }
-  }
-  const dock: WidgetNode[] = [];
-  const dockState = { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES };
-  if (Array.isArray(raw.dock)) {
-    for (const n of raw.dock) {
-      const decoded = decodeWidgetNode(n, 1, dockState);
-      if (decoded) dock.push(decoded);
-    }
-  }
   return {
     id,
     plugin,
@@ -935,8 +864,8 @@ export function decodeBlockInfo(raw: unknown): BlockInfo | null {
     title: sanitizeWidgetText(raw.title, false, WIDGET_MAX_TITLE_BYTES) || kind,
     icon: parseWidgetIcon(raw.icon),
     pane: asPaneId(raw.pane),
-    nodes,
-    dock,
+    nodes: decodeNodes(raw.nodes, 1, { count: 0, maxNodes: BLOCK_MAX_NODES }),
+    dock: decodeNodes(raw.dock, 1, { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES }),
     updated_seq: asNonNegInt(raw.updated_seq, 0),
   };
 }
@@ -1288,25 +1217,13 @@ export function renderSafeMarkdown(rawText: string): DocumentFragment {
 }
 
 export function renderBadgePill(badge: BadgeInfo): HTMLElement {
-  const pill = document.createElement("span");
-  pill.className = `widget-badge-pill tone-${badge.tone}`;
+  const pill = mk("span", `widget-badge-pill tone-${badge.tone}`);
   pill.dataset.plugin = badge.plugin;
   pill.dataset.badgeId = badge.id;
-  if (badge.tooltip) pill.title = badge.tooltip;
-  else if (badge.text) pill.title = badge.text;
-
-  const glyph = widgetIconGlyph(badge.icon);
-  if (glyph) {
-    const iconEl = document.createElement("span");
-    iconEl.className = "widget-badge-icon";
-    iconEl.setAttribute("aria-hidden", "true");
-    iconEl.textContent = glyph;
-    pill.append(iconEl);
-  }
-  const textEl = document.createElement("span");
-  textEl.className = "widget-badge-text";
-  textEl.textContent = badge.text;
-  pill.append(textEl);
+  if (badge.tooltip || badge.text) pill.title = badge.tooltip || badge.text;
+  const iconEl = mkIcon(badge.icon, "widget-badge-icon");
+  if (iconEl) pill.append(iconEl);
+  pill.append(mk("span", "widget-badge-text", badge.text));
   return pill;
 }
 
@@ -1366,16 +1283,9 @@ export function renderWidgetNode(
       return null;
 
     case "section": {
-      const sec = document.createElement("section");
-      sec.className = "widget-section";
-      if (node.title) {
-        const title = document.createElement("div");
-        title.className = "widget-section-title";
-        title.textContent = node.title;
-        sec.append(title);
-      }
-      const body = document.createElement("div");
-      body.className = "widget-section-body";
+      const sec = mk("section", "widget-section");
+      if (node.title) sec.append(mk("div", "widget-section-title", node.title));
+      const body = mk("div", "widget-section-body");
       for (const child of node.children) {
         const el = renderWidgetNode(child, panel, opts, depth + 1, state);
         if (el) body.append(el);
@@ -1385,8 +1295,7 @@ export function renderWidgetNode(
     }
 
     case "row": {
-      const row = document.createElement("div");
-      row.className = "widget-row";
+      const row = mk("div", "widget-row");
       for (const child of node.children) {
         const el = renderWidgetNode(child, panel, opts, depth + 1, state);
         if (el) row.append(el);
@@ -1394,181 +1303,88 @@ export function renderWidgetNode(
       return row;
     }
 
-    case "text": {
-      const el = document.createElement("div");
-      el.className = `widget-text tone-${node.tone} style-${node.style}${node.multiline ? " multiline" : ""}`;
-      el.textContent = node.text;
-      return el;
-    }
+    case "text":
+      return mk(
+        "div",
+        `widget-text tone-${node.tone} style-${node.style}${node.multiline ? " multiline" : ""}`,
+        node.text,
+      );
 
     case "markdown": {
-      const el = document.createElement("div");
-      el.className = "widget-markdown";
+      const el = mk("div", "widget-markdown");
       el.append(renderSafeMarkdown(node.text));
       return el;
     }
 
     case "key_value": {
-      const row = document.createElement("div");
-      row.className = "widget-kv";
-      const k = document.createElement("span");
-      k.className = "widget-kv-key";
-      k.textContent = node.key;
-      const v = document.createElement("span");
-      v.className = `widget-kv-value tone-${node.tone}${node.monospace ? " mono" : ""}`;
-      v.textContent = node.value;
-      row.append(k, v);
+      const row = mk("div", "widget-kv");
+      row.append(
+        mk("span", "widget-kv-key", node.key),
+        mk("span", `widget-kv-value tone-${node.tone}${node.monospace ? " mono" : ""}`, node.value),
+      );
       return row;
     }
 
     case "progress": {
       const max = Number.isFinite(node.max) && node.max > 0 ? node.max : 1.0;
       const val = Number.isFinite(node.value) && node.value >= 0 ? node.value : 0;
-      const ratio = Math.min(1, Math.max(0, val / max));
-      const pct = Math.round(ratio * 100);
-
-      const wrap = document.createElement("div");
-      wrap.className = `widget-progress style-${node.style} tone-${node.tone}`;
+      const pct = Math.round(Math.min(1, Math.max(0, val / max)) * 100);
+      const wrap = mk("div", `widget-progress style-${node.style} tone-${node.tone}`);
 
       if (node.style === "ring") {
-        const ring = document.createElement("div");
-        ring.className = "widget-progress-ring";
-        ring.setAttribute("role", "progressbar");
-        ring.setAttribute("aria-valuemin", "0");
-        ring.setAttribute("aria-valuemax", String(max));
-        ring.setAttribute("aria-valuenow", String(val));
-        if (node.label) ring.setAttribute("aria-label", node.label);
+        const ring = mk("div", "widget-progress-ring");
+        setProgressAria(ring, max, val, node.label);
         ring.style.setProperty("--widget-progress", `${pct}%`);
-        const inner = document.createElement("span");
-        inner.className = "widget-progress-ring-pct";
-        inner.textContent = `${pct}%`;
-        ring.append(inner);
+        ring.append(mk("span", "widget-progress-ring-pct", `${pct}%`));
         wrap.append(ring);
-
         if (node.label || node.sublabel) {
-          const meta = document.createElement("div");
-          meta.className = "widget-progress-meta";
-          if (node.label) {
-            const lbl = document.createElement("div");
-            lbl.className = "widget-progress-label";
-            lbl.textContent = node.label;
-            meta.append(lbl);
-          }
-          if (node.sublabel) {
-            const sub = document.createElement("div");
-            sub.className = "widget-progress-sublabel";
-            sub.textContent = node.sublabel;
-            meta.append(sub);
-          }
+          const meta = mk("div", "widget-progress-meta");
+          if (node.label) meta.append(mk("div", "widget-progress-label", node.label));
+          if (node.sublabel) meta.append(mk("div", "widget-progress-sublabel", node.sublabel));
           wrap.append(meta);
         }
       } else {
         if (node.label || node.sublabel) {
-          const head = document.createElement("div");
-          head.className = "widget-progress-bar-head";
-          if (node.label) {
-            const lbl = document.createElement("span");
-            lbl.className = "widget-progress-label";
-            lbl.textContent = node.label;
-            head.append(lbl);
-          }
-          if (node.sublabel) {
-            const sub = document.createElement("span");
-            sub.className = "widget-progress-sublabel";
-            sub.textContent = node.sublabel;
-            head.append(sub);
-          }
+          const head = mk("div", "widget-progress-bar-head");
+          if (node.label) head.append(mk("span", "widget-progress-label", node.label));
+          if (node.sublabel) head.append(mk("span", "widget-progress-sublabel", node.sublabel));
           wrap.append(head);
         }
-        const track = document.createElement("div");
-        track.className = "widget-progress-track";
-        track.setAttribute("role", "progressbar");
-        track.setAttribute("aria-valuemin", "0");
-        track.setAttribute("aria-valuemax", String(max));
-        track.setAttribute("aria-valuenow", String(val));
-        if (node.label) track.setAttribute("aria-label", node.label);
-        const fill = document.createElement("div");
-        fill.className = "widget-progress-fill";
+        const track = mk("div", "widget-progress-track");
+        setProgressAria(track, max, val, node.label);
+        const fill = mk("div", "widget-progress-fill");
         fill.style.width = `${pct}%`;
         track.append(fill);
         wrap.append(track);
       }
-
       return wrap;
     }
 
     case "list": {
-      const box = document.createElement("div");
-      box.className = "widget-list";
-      if (node.title) {
-        const title = document.createElement("div");
-        title.className = "widget-list-title";
-        title.textContent = node.title;
-        box.append(title);
-      }
+      const box = mk("div", "widget-list");
+      if (node.title) box.append(mk("div", "widget-list-title", node.title));
       if (node.items.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "widget-list-empty";
-        empty.textContent = node.empty_text ?? "No items.";
-        box.append(empty);
+        box.append(mk("div", "widget-list-empty", node.empty_text ?? "No items."));
         return box;
       }
-      const ul = document.createElement("ul");
-      ul.className = "widget-list-items";
+      const ul = mk("ul", "widget-list-items");
       for (const item of node.items.slice(0, WIDGET_MAX_LIST_ITEMS)) {
         if (state.count >= maxNodes) break;
         state.count += 1;
-        const li = document.createElement("li");
         const isSelectable = interactive && Boolean(item.id);
-        li.className = isSelectable ? "widget-list-item selectable" : "widget-list-item";
+        const li = mk("li", isSelectable ? "widget-list-item selectable" : "widget-list-item");
         if (item.id) li.dataset.itemId = item.id;
         if (isSelectable && item.id) {
           const itemId = item.id;
-          li.tabIndex = 0;
-          li.setAttribute("tabindex", "0");
-          li.setAttribute("role", "button");
-          const selectItem = () => {
-            opts.onBlockEvent?.({ id: panel.id, kind: "list_select", row_id: itemId });
-          };
-          li.onclick = selectItem;
-          li.onkeydown = (e: KeyboardEvent) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              selectItem();
-            }
-          };
+          bindSelect(li, () => opts.onBlockEvent?.({ id: panel.id, kind: "list_select", row_id: itemId }));
         }
-
-        const glyph = widgetIconGlyph(item.icon);
-        if (glyph) {
-          const iconEl = document.createElement("span");
-          iconEl.className = `widget-list-icon tone-${item.tone}`;
-          iconEl.setAttribute("aria-hidden", "true");
-          iconEl.textContent = glyph;
-          li.append(iconEl);
-        }
-
-        const main = document.createElement("div");
-        main.className = "widget-list-main";
-        const title = document.createElement("div");
-        title.className = "widget-list-item-title";
-        title.textContent = item.title;
-        main.append(title);
-        if (item.subtitle) {
-          const sub = document.createElement("div");
-          sub.className = "widget-list-item-subtitle";
-          sub.textContent = item.subtitle;
-          main.append(sub);
-        }
+        const iconEl = mkIcon(item.icon, `widget-list-icon tone-${item.tone}`);
+        if (iconEl) li.append(iconEl);
+        const main = mk("div", "widget-list-main");
+        main.append(mk("div", "widget-list-item-title", item.title));
+        if (item.subtitle) main.append(mk("div", "widget-list-item-subtitle", item.subtitle));
         li.append(main);
-
-        if (item.badge) {
-          const badge = document.createElement("span");
-          badge.className = `widget-badge-pill tone-${item.tone}`;
-          badge.textContent = item.badge;
-          li.append(badge);
-        }
-
+        if (item.badge) li.append(mk("span", `widget-badge-pill tone-${item.tone}`, item.badge));
         ul.append(li);
       }
       box.append(ul);
@@ -1576,34 +1392,17 @@ export function renderWidgetNode(
     }
 
     case "button": {
-      const btn = document.createElement("button");
+      const btn = mk("button", `widget-btn style-${node.style}`);
       btn.type = "button";
-      btn.className = `widget-btn style-${node.style}`;
       btn.dataset.buttonId = node.id;
-      const busy = opts.busyButtonIds?.has(node.id) ?? false;
-      btn.disabled = node.disabled || busy;
-
-      const glyph = widgetIconGlyph(node.icon);
-      if (glyph) {
-        const iconEl = document.createElement("span");
-        iconEl.className = "widget-btn-icon";
-        iconEl.setAttribute("aria-hidden", "true");
-        iconEl.textContent = glyph;
-        btn.append(iconEl);
-      }
-      const lbl = document.createElement("span");
-      lbl.textContent = node.label;
-      btn.append(lbl);
-
+      btn.disabled = node.disabled || (opts.busyButtonIds?.has(node.id) ?? false);
+      const iconEl = mkIcon(node.icon, "widget-btn-icon");
+      if (iconEl) btn.append(iconEl);
+      btn.append(mk("span", undefined, node.label));
       btn.onclick = () => {
         if (btn.disabled) return;
         opts.onAction(
-          {
-            plugin: panel.plugin,
-            panel_id: panel.id,
-            button_id: node.id,
-            pane: panel.pane,
-          },
+          { plugin: panel.plugin, panel_id: panel.id, button_id: node.id, pane: panel.pane },
           node,
         );
       };
@@ -1611,10 +1410,8 @@ export function renderWidgetNode(
     }
 
     case "table": {
-      const wrap = document.createElement("div");
-      wrap.className = "widget-table-wrap";
-      const table = document.createElement("table");
-      table.className = "widget-table";
+      const wrap = mk("div", "widget-table-wrap");
+      const table = mk("table", "widget-table");
       const cols = node.columns.slice(0, WIDGET_MAX_TABLE_COLUMNS);
       const weights = cols.map((col) =>
         typeof col.width_weight === "number" && Number.isFinite(col.width_weight) && col.width_weight > 0
@@ -1629,74 +1426,51 @@ export function renderWidgetNode(
         const total = scaled.reduce((acc, w) => acc + w, 0);
         if (Number.isFinite(total) && total > 0) {
           table.className = "widget-table weighted";
-          const colgroup = document.createElement("colgroup");
+          const colgroup = mk("colgroup");
           for (const w of scaled) {
-            const colEl = document.createElement("col");
-            const pct = Math.min(100, Math.max(0, (w / total) * 100));
-            colEl.style.width = `${pct.toFixed(2)}%`;
+            const colEl = mk("col");
+            colEl.style.width = `${Math.min(100, Math.max(0, (w / total) * 100)).toFixed(2)}%`;
             colgroup.append(colEl);
           }
           table.append(colgroup);
         }
       }
-      const thead = document.createElement("thead");
-      const hrow = document.createElement("tr");
-      for (const col of cols) {
-        const th = document.createElement("th");
-        th.className = `align-${col.align}`;
-        th.textContent = col.label;
-        hrow.append(th);
-      }
+      const thead = mk("thead");
+      const hrow = mk("tr");
+      for (const col of cols) hrow.append(mk("th", `align-${col.align}`, col.label));
       thead.append(hrow);
       table.append(thead);
 
-      const tbody = document.createElement("tbody");
+      const tbody = mk("tbody");
       if (node.rows.length === 0) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
+        const tr = mk("tr");
+        const td = mk("td", "widget-table-empty", node.empty_text ?? "No rows.");
         td.colSpan = Math.max(1, cols.length);
-        td.className = "widget-table-empty";
-        td.textContent = node.empty_text ?? "No rows.";
         tr.append(td);
         tbody.append(tr);
       } else {
         for (const row of node.rows.slice(0, WIDGET_MAX_TABLE_ROWS)) {
           if (state.count >= maxNodes) break;
           state.count += 1;
-          const tr = document.createElement("tr");
           const isSelected = Boolean(row.id && row.id === node.selected_row);
           const isSelectable = interactive && node.selectable && Boolean(row.id);
-          tr.className = `tone-${row.tone}${isSelected ? " selected" : ""}${isSelectable ? " selectable" : ""}`;
+          const tr = mk(
+            "tr",
+            `tone-${row.tone}${isSelected ? " selected" : ""}${isSelectable ? " selectable" : ""}`,
+          );
           if (row.id) tr.dataset.rowId = row.id;
           for (let i = 0; i < cols.length; i++) {
-            const td = document.createElement("td");
-            td.className = `align-${cols[i].align}`;
-            td.textContent = row.cells[i] ?? "";
-            tr.append(td);
+            tr.append(mk("td", `align-${cols[i].align}`, row.cells[i] ?? ""));
           }
           if (isSelectable && row.id) {
             const rid = row.id;
             const tableId = node.id;
-            tr.tabIndex = 0;
-            tr.setAttribute("tabindex", "0");
-            tr.setAttribute("role", "button");
             tr.setAttribute("aria-selected", String(isSelected));
-            const selectRow = () => {
-              const ev: BlockEventInvoke = {
-                id: panel.id,
-                kind: "table_select",
-                row_id: rid,
-              };
+            bindSelect(tr, () => {
+              const ev: BlockEventInvoke = { id: panel.id, kind: "table_select", row_id: rid };
               if (tableId) ev.control_id = tableId;
               opts.onBlockEvent?.(ev);
-            };
-            tr.onclick = selectRow;
-            tr.onkeydown = (e: KeyboardEvent) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                selectRow();
-              }
-            };
+            });
           }
           tbody.append(tr);
         }
@@ -1707,77 +1481,49 @@ export function renderWidgetNode(
     }
 
     case "tabs": {
-      const bar = document.createElement("div");
-      bar.className = "widget-tabs";
+      const bar = mk("div", "widget-tabs");
       if (interactive) bar.setAttribute("role", "tablist");
       bar.dataset.tabsId = node.id;
       for (const tab of node.tabs.slice(0, WIDGET_MAX_TABS)) {
         if (state.count >= maxNodes) break;
         state.count += 1;
         const active = tab.id === node.active;
-        const item = interactive
-          ? document.createElement("button")
-          : document.createElement("span");
+        const item = mk(
+          interactive ? "button" : "span",
+          `widget-tab${active ? " active" : ""}${interactive ? "" : " readonly"}`,
+        );
         if (interactive) {
           const btn = item as HTMLButtonElement;
           btn.type = "button";
           btn.setAttribute("role", "tab");
           btn.setAttribute("aria-selected", String(active));
-          btn.onclick = () => {
+          btn.onclick = () =>
             opts.onBlockEvent?.({ id: panel.id, kind: "tab", control_id: node.id, tab_id: tab.id });
-          };
         }
-        item.className = `widget-tab${active ? " active" : ""}${interactive ? "" : " readonly"}`;
         item.dataset.tabId = tab.id;
-        const glyph = widgetIconGlyph(tab.icon);
-        if (glyph) {
-          const iconEl = document.createElement("span");
-          iconEl.className = "widget-tab-icon";
-          iconEl.setAttribute("aria-hidden", "true");
-          iconEl.textContent = glyph;
-          item.append(iconEl);
-        }
-        const lbl = document.createElement("span");
-        lbl.textContent = tab.label;
-        item.append(lbl);
-        if (tab.badge) {
-          const badge = document.createElement("span");
-          badge.className = "widget-tab-badge";
-          badge.textContent = tab.badge;
-          item.append(badge);
-        }
+        const iconEl = mkIcon(tab.icon, "widget-tab-icon");
+        if (iconEl) item.append(iconEl);
+        item.append(mk("span", undefined, tab.label));
+        if (tab.badge) item.append(mk("span", "widget-tab-badge", tab.badge));
         bar.append(item);
       }
       return bar;
     }
 
     case "code": {
-      const box = document.createElement("div");
-      box.className = "widget-code";
+      const box = mk("div", "widget-code");
       const safeLang = node.lang && SAFE_CODE_LANG_RE.test(node.lang) ? node.lang : null;
-      if (safeLang) {
-        const hdr = document.createElement("div");
-        hdr.className = "widget-code-lang";
-        hdr.textContent = safeLang;
-        box.append(hdr);
-      }
-      const pre = document.createElement("pre");
-      const code = document.createElement("code");
-      if (safeLang) code.className = `lang-${safeLang}`;
+      if (safeLang) box.append(mk("div", "widget-code-lang", safeLang));
+      const pre = mk("pre");
+      const code = mk("code", safeLang ? `lang-${safeLang}` : undefined);
       if (node.start_line !== null && Number.isFinite(node.start_line) && node.start_line >= 0) {
         const lines = node.text.split("\n");
         const base = Math.trunc(node.start_line);
         for (let i = 0; i < lines.length; i += 1) {
-          const row = document.createElement("span");
-          row.className = "widget-code-line";
-          const ln = document.createElement("span");
-          ln.className = "widget-code-lineno";
+          const row = mk("span", "widget-code-line");
+          const ln = mk("span", "widget-code-lineno", String(base + i));
           ln.setAttribute("aria-hidden", "true");
-          ln.textContent = String(base + i);
-          const content = document.createElement("span");
-          content.className = "widget-code-text";
-          content.textContent = lines[i];
-          row.append(ln, content);
+          row.append(ln, mk("span", "widget-code-text", lines[i]));
           code.append(row);
           if (i + 1 < lines.length) code.append(document.createTextNode("\n"));
         }
@@ -1790,14 +1536,8 @@ export function renderWidgetNode(
     }
 
     case "diff": {
-      const box = document.createElement("div");
-      box.className = "widget-diff";
-      if (node.path) {
-        const hdr = document.createElement("div");
-        hdr.className = "widget-diff-path";
-        hdr.textContent = node.path;
-        box.append(hdr);
-      }
+      const box = mk("div", "widget-diff");
+      if (node.path) box.append(mk("div", "widget-diff-path", node.path));
       const lines = node.text.split("\n");
       const limit = Math.min(lines.length, WIDGET_MAX_DIFF_LINES);
       let inHunk = false;
@@ -1805,23 +1545,16 @@ export function renderWidgetNode(
       let newRem = 0;
       for (let i = 0; i < limit; i++) {
         const line = lines[i];
-        const el = document.createElement("div");
         let cls = "widget-diff-line";
         if (line.startsWith("@@")) {
           cls += " hunk";
           inHunk = true;
           const m = HUNK_HEADER_RE.exec(line);
-          if (m) {
-            oldRem = m[1] === undefined ? 1 : Number(m[1]);
-            newRem = m[2] === undefined ? 1 : Number(m[2]);
-          } else {
-            oldRem = Infinity;
-            newRem = Infinity;
-          }
+          oldRem = m ? (m[1] === undefined ? 1 : Number(m[1])) : Infinity;
+          newRem = m ? (m[2] === undefined ? 1 : Number(m[2])) : Infinity;
         } else if (line.startsWith("diff --git ")) {
           inHunk = false;
-          oldRem = 0;
-          newRem = 0;
+          oldRem = newRem = 0;
         } else if (inHunk) {
           if (line.startsWith("+")) {
             cls += " add";
@@ -1844,54 +1577,30 @@ export function renderWidgetNode(
           if (line.startsWith("+")) cls += " add";
           else if (line.startsWith("-")) cls += " del";
         }
-        el.className = cls;
-        el.textContent = line || " ";
-        box.append(el);
+        box.append(mk("div", cls, line || " "));
       }
       if (lines.length > limit) {
         const remaining = lines.length - limit;
-        const trunc = document.createElement("div");
-        trunc.className = "widget-diff-truncated";
-        trunc.textContent = `… ${remaining} more line${remaining === 1 ? "" : "s"} truncated`;
-        box.append(trunc);
+        box.append(
+          mk("div", "widget-diff-truncated", `… ${remaining} more line${remaining === 1 ? "" : "s"} truncated`),
+        );
       }
       return box;
     }
 
     case "stats": {
-      const grid = document.createElement("div");
-      grid.className = "widget-stats";
+      const grid = mk("div", "widget-stats");
       for (const item of node.items.slice(0, WIDGET_MAX_STATS)) {
         if (state.count >= maxNodes) break;
         state.count += 1;
-        const card = document.createElement("div");
-        card.className = `widget-stat-card tone-${item.tone}`;
-        const labelRow = document.createElement("div");
-        labelRow.className = "widget-stat-label-row";
-        const glyph = widgetIconGlyph(item.icon);
-        if (glyph) {
-          const iconEl = document.createElement("span");
-          iconEl.className = `widget-stat-icon tone-${item.tone}`;
-          iconEl.setAttribute("aria-hidden", "true");
-          iconEl.textContent = glyph;
-          labelRow.append(iconEl);
-        }
-        const label = document.createElement("div");
-        label.className = "widget-stat-label";
-        label.textContent = item.label;
-        labelRow.append(label);
-        const valRow = document.createElement("div");
-        valRow.className = "widget-stat-value-row";
-        const val = document.createElement("span");
-        val.className = "widget-stat-value";
-        val.textContent = item.value;
-        valRow.append(val);
-        if (item.delta) {
-          const delta = document.createElement("span");
-          delta.className = `widget-stat-delta tone-${item.tone}`;
-          delta.textContent = item.delta;
-          valRow.append(delta);
-        }
+        const card = mk("div", `widget-stat-card tone-${item.tone}`);
+        const labelRow = mk("div", "widget-stat-label-row");
+        const iconEl = mkIcon(item.icon, `widget-stat-icon tone-${item.tone}`);
+        if (iconEl) labelRow.append(iconEl);
+        labelRow.append(mk("div", "widget-stat-label", item.label));
+        const valRow = mk("div", "widget-stat-value-row");
+        valRow.append(mk("span", "widget-stat-value", item.value));
+        if (item.delta) valRow.append(mk("span", `widget-stat-delta tone-${item.tone}`, item.delta));
         card.append(labelRow, valRow);
         grid.append(card);
       }
@@ -1899,37 +1608,26 @@ export function renderWidgetNode(
     }
 
     case "badge": {
-      const pill = document.createElement("span");
-      pill.className = `widget-badge-pill tone-${node.tone}`;
-      const glyph = widgetIconGlyph(node.icon);
-      if (glyph) {
-        const iconEl = document.createElement("span");
-        iconEl.className = "widget-badge-icon";
-        iconEl.setAttribute("aria-hidden", "true");
-        iconEl.textContent = glyph;
-        pill.append(iconEl);
-      }
-      const txt = document.createElement("span");
-      txt.textContent = node.text;
-      pill.append(txt);
+      const pill = mk("span", `widget-badge-pill tone-${node.tone}`);
+      const iconEl = mkIcon(node.icon, "widget-badge-icon");
+      if (iconEl) pill.append(iconEl);
+      pill.append(mk("span", undefined, node.text));
       return pill;
     }
 
     case "input": {
       if (!interactive) {
-        const display = document.createElement("div");
-        display.className = node.value
-          ? "widget-input-readonly"
-          : "widget-input-readonly placeholder";
+        const display = mk(
+          "div",
+          node.value ? "widget-input-readonly" : "widget-input-readonly placeholder",
+          node.value || node.placeholder || "",
+        );
         display.dataset.inputId = node.id;
-        display.textContent = node.value || node.placeholder || "";
         return display;
       }
-      const form = document.createElement("form");
-      form.className = "widget-input-row";
-      const input = document.createElement("input");
+      const form = mk("form", "widget-input-row");
+      const input = mk("input", "widget-input");
       input.type = "text";
-      input.className = "widget-input";
       input.dataset.inputId = node.id;
       const draftKey = `${panelSelectionKey(panel)}\0${node.id}`;
       const drafts = opts.inputDrafts;
@@ -1941,10 +1639,8 @@ export function renderWidgetNode(
       };
       form.append(input);
       if (node.submit_label) {
-        const submit = document.createElement("button");
+        const submit = mk("button", "widget-btn style-primary", node.submit_label);
         submit.type = "submit";
-        submit.className = "widget-btn style-primary";
-        submit.textContent = node.submit_label;
         form.append(submit);
       }
       form.onsubmit = (e) => {
@@ -1985,8 +1681,7 @@ export function renderPluginBlock(
       }
     },
   };
-  const body = document.createElement("div");
-  body.className = "widget-block-body";
+  const body = mk("div", "widget-block-body");
   const bodyState = { count: 0, maxNodes: BLOCK_MAX_NODES };
   for (const node of block.nodes) {
     const el = renderWidgetNode(node, pseudoPanel, blockOpts, 1, bodyState);
@@ -1994,8 +1689,7 @@ export function renderPluginBlock(
   }
   const parts: HTMLElement[] = [body];
   if (block.dock.length > 0) {
-    const dock = document.createElement("div");
-    dock.className = "widget-block-dock";
+    const dock = mk("div", "widget-block-dock");
     const dockState = { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES };
     for (const node of block.dock) {
       const el = renderWidgetNode(node, pseudoPanel, blockOpts, 1, dockState);
@@ -2011,38 +1705,20 @@ export function renderPluginPanel(
   panel: PanelInfo,
   opts: RenderPanelOptions,
 ): void {
-  const head = document.createElement("div");
-  head.className = "widget-panel-head";
+  const head = mk("div", "widget-panel-head");
+  const titleWrap = mk("div", "widget-panel-title-wrap");
+  const iconEl = mkIcon(panel.icon, "widget-panel-icon");
+  if (iconEl) titleWrap.append(iconEl);
+  titleWrap.append(mk("span", "widget-panel-title", panel.title));
+  head.append(
+    titleWrap,
+    mk("span", "widget-panel-scope", panel.pane !== null ? `Pane ${panel.pane}` : "Global"),
+  );
 
-  const titleWrap = document.createElement("div");
-  titleWrap.className = "widget-panel-title-wrap";
-  const glyph = widgetIconGlyph(panel.icon);
-  if (glyph) {
-    const iconEl = document.createElement("span");
-    iconEl.className = "widget-panel-icon";
-    iconEl.setAttribute("aria-hidden", "true");
-    iconEl.textContent = glyph;
-    titleWrap.append(iconEl);
-  }
-  const titleEl = document.createElement("span");
-  titleEl.className = "widget-panel-title";
-  titleEl.textContent = panel.title;
-  titleWrap.append(titleEl);
-
-  const scopeEl = document.createElement("span");
-  scopeEl.className = "widget-panel-scope";
-  scopeEl.textContent = panel.pane !== null ? `Pane ${panel.pane}` : "Global";
-
-  head.append(titleWrap, scopeEl);
-
-  const body = document.createElement("div");
-  body.className = "widget-panel-body";
-
+  const body = mk("div", "widget-panel-body");
   if (opts.errorMessage) {
-    const err = document.createElement("div");
-    err.className = "widget-panel-error";
+    const err = mk("div", "widget-panel-error", opts.errorMessage);
     err.setAttribute("role", "alert");
-    err.textContent = opts.errorMessage;
     body.append(err);
   }
 
@@ -2057,14 +1733,7 @@ export function renderPluginPanel(
       renderedCount++;
     }
   }
-
-  if (renderedCount === 0) {
-    const empty = document.createElement("div");
-    empty.className = "todo-empty";
-    empty.textContent = "No items to display.";
-    body.append(empty);
-  }
-
+  if (renderedCount === 0) body.append(mk("div", "todo-empty", "No items to display."));
   container.replaceChildren(head, body);
 }
 
