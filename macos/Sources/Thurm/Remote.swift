@@ -850,6 +850,7 @@ final class Remotes {
         Core.shared.disconnect(host)
         HandoffCoordinator.shared.refreshFromSession()
         SessionManager.shared.remotePortsUnknown(host)
+        BringToMiddleCoordinator.shared.refresh()
         updateOverlays(host)
         syncCountdown()
         SessionManager.shared.refreshSidebars()
@@ -1599,6 +1600,7 @@ extension SessionManager {
         // Drain queued deep links AFTER pane placement AND the gone-panes notice so an explicit
         // user link open targeting a vanished pane keeps its own failure notice visible.
         noteRemoteReconciliationCompleted(host, epoch: epoch)
+        BringToMiddleCoordinator.shared.refresh()
         // Just added (here or with `thurm remote add`) and empty: a first workspace on it, so it
         // shows in the sidebar. Taken once it has its shell, or once the host shows it has
         // panes or a workspace already: an empty host that connects again gets none, and one

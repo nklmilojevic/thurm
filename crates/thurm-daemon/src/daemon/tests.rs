@@ -19812,4 +19812,172 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pane_status_since_capability_negotiation() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pane-status-since-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let p = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let expected_uid = daemon.pane(p).unwrap().state.lock().uid.clone().unwrap();
+        let mut agent = agent(AgentStatus::NeedsInput, None);
+        agent.updated_at_ms = Some(1_800_000_000_500);
+        agent.status_since_ms = Some(1_800_000_000_100);
+        {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            st.info.agent = Some(agent);
+        }
+
+        // 1. Client with both CAP_AGENT_STATUS_SINCE and CAP_PANE_UID gets PaneStatus/PanesWithStatus with uid.
+        let (status_uid, rx_status_uid) = daemon.add_client();
+        let Response::Hello { capabilities, .. } = daemon
+            .dispatch(
+                &status_uid,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "status-uid".into(),
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_PANE_UID.into(),
+                        thurm_proto::CAP_AGENT_STATUS_SINCE.into(),
+                    ],
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Response::Hello");
+        };
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE));
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PANE_UID));
+
+        let Response::PanesWithStatus(list) =
+            daemon.dispatch(&status_uid, Request::ListPanes).unwrap()
+        else {
+            panic!("expected Response::PanesWithStatus");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].info.id, p);
+        assert_eq!(list[0].status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(list[0].updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(list[0].uid.as_deref(), Some(expected_uid.as_str()));
+
+        let Response::PaneStatus(single) = daemon
+            .dispatch(&status_uid, Request::PaneInfo { pane: p })
+            .unwrap()
+        else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(single.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(single.uid.as_deref(), Some(expected_uid.as_str()));
+
+        // 2. Client with CAP_AGENT_STATUS_SINCE alone receives PaneStatus with uid: None.
+        let (status_only, _rx_status_only) = daemon.add_client();
+        daemon
+            .dispatch(
+                &status_only,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "status-only".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_AGENT_STATUS_SINCE.into()],
+                },
+            )
+            .unwrap();
+        let Response::PaneStatus(no_uid) = daemon
+            .dispatch(&status_only, Request::PaneInfo { pane: p })
+            .unwrap()
+        else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(no_uid.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(no_uid.uid, None);
+
+        // 3. Client with only CAP_PANE_UID continues receiving PaneIdentity / PanesWithIdentity.
+        let (uid_only, rx_uid_only) = daemon.add_client();
+        daemon
+            .dispatch(
+                &uid_only,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-only".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            daemon.dispatch(&uid_only, Request::ListPanes).unwrap(),
+            Response::PanesWithIdentity(_)
+        ));
+        assert!(matches!(
+            daemon.dispatch(&uid_only, Request::PaneInfo { pane: p }).unwrap(),
+            Response::PaneIdentity(_)
+        ));
+
+        // 4. Broadcast routes Event::PaneStatus to status clients and Event::PaneIdentity to uid-only clients.
+        let outgoing = {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            Outgoing::pane_info(&mut st)
+        };
+        daemon.broadcast_outgoing(outgoing, true);
+        match rx_status_uid.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneStatus(ps)) => {
+                assert_eq!(ps.info.id, p);
+                assert_eq!(ps.status_since_ms, Some(1_800_000_000_100));
+                assert_eq!(ps.uid.as_deref(), Some(expected_uid.as_str()));
+            }
+            other => panic!("expected Event::PaneStatus, got {other:?}"),
+        }
+        match rx_uid_only.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.info.id, p);
+                assert_eq!(pi.uid, expected_uid);
+            }
+            other => panic!("expected Event::PaneIdentity, got {other:?}"),
+        }
+
+        // 5. Title-only Outgoing::pane_titles also routes as Event::PaneStatus to status clients.
+        let title_outgoing = {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            st.shell_title = Some("vim main.rs".into());
+            Outgoing::pane_titles(&mut st)
+        };
+        daemon.broadcast_outgoing(title_outgoing, true);
+        match rx_status_uid.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneStatus(ps)) => {
+                assert_eq!(ps.info.id, p);
+                assert_eq!(ps.status_since_ms, Some(1_800_000_000_100));
+                assert_eq!(ps.shell_title.as_deref(), Some("vim main.rs"));
+            }
+            other => panic!("expected title-only Event::PaneStatus, got {other:?}"),
+        }
+        match rx_uid_only.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.shell_title.as_deref(), Some("vim main.rs"));
+            }
+            other => panic!("expected title-only Event::PaneIdentity, got {other:?}"),
+        }
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

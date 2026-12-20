@@ -587,6 +587,9 @@ impl Daemon {
                     if has(thurm_proto::CAP_PANE_UID) {
                         client.pane_uid.store(true, Ordering::Relaxed);
                     }
+                    if has(thurm_proto::CAP_AGENT_STATUS_SINCE) {
+                        client.pane_status_since.store(true, Ordering::Relaxed);
+                    }
                     if has(thurm_proto::CAP_SHARE) {
                         client.share_cap.store(true, Ordering::Relaxed);
                     }
@@ -616,6 +619,7 @@ impl Daemon {
                                 thurm_proto::CAP_WIDGET_ACTIONS,
                                 thurm_proto::CAP_PANE_TITLES,
                                 thurm_proto::CAP_PANE_UID,
+                            thurm_proto::CAP_AGENT_STATUS_SINCE,
                                 thurm_proto::CAP_BROWSER,
                                 thurm_proto::CAP_EXT_OPEN_APP,
                                 thurm_proto::CAP_EXACT_GIT_ROOT,
@@ -654,6 +658,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_PANE_UID) {
                     client.pane_uid.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_STATUS_SINCE) {
+                    client.pane_status_since.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_PENDING_PROMPT) {
                     client.pending_prompt.store(true, Ordering::Relaxed);
@@ -873,6 +880,7 @@ impl Daemon {
                             thurm_proto::CAP_WIDGET_ACTIONS,
                             thurm_proto::CAP_PANE_TITLES,
                             thurm_proto::CAP_PANE_UID,
+                            thurm_proto::CAP_AGENT_STATUS_SINCE,
                             thurm_proto::CAP_BROWSER,
                             thurm_proto::CAP_EXT_OPEN_APP,
                             thurm_proto::CAP_EXACT_GIT_ROOT,
@@ -1012,7 +1020,22 @@ impl Daemon {
                 if client.is_share_authenticated() {
                     return Ok(self.filtered_list_panes_for_share(client));
                 }
-                if client.pane_uid.load(Ordering::Relaxed) {
+                if client.pane_status_since.load(Ordering::Relaxed) {
+                    let include_uid = client.pane_uid.load(Ordering::Relaxed);
+                    let panes = self
+                        .all_panes()
+                        .iter()
+                        .map(|p| {
+                            let st = p.state.lock();
+                            thurm_proto::PaneStatus::from_info(
+                                st.info.clone(),
+                                st.shell_title.clone(),
+                                include_uid.then(|| st.uid.clone()).flatten(),
+                            )
+                        })
+                        .collect();
+                    Ok(Response::PanesWithStatus(panes))
+                } else if client.pane_uid.load(Ordering::Relaxed) {
                     let panes = self
                         .all_panes()
                         .iter()
@@ -1049,7 +1072,18 @@ impl Daemon {
                 }
             }
             Request::PaneInfo { pane } => self.with_pane(pane, |_, st| {
-                if client.pane_uid.load(Ordering::Relaxed)
+                if client.pane_status_since.load(Ordering::Relaxed) {
+                    let uid = client
+                        .pane_uid
+                        .load(Ordering::Relaxed)
+                        .then(|| st.uid.clone())
+                        .flatten();
+                    Response::PaneStatus(thurm_proto::PaneStatus::from_info(
+                        st.info.clone(),
+                        st.shell_title.clone(),
+                        uid,
+                    ))
+                } else if client.pane_uid.load(Ordering::Relaxed)
                     && let Some(uid) = st.uid.clone()
                 {
                     Response::PaneIdentity(thurm_proto::PaneIdentity::from_info(
