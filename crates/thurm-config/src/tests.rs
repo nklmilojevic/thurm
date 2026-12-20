@@ -2996,3 +2996,25 @@ fn agent_launcher_full_access_settings_default_false_and_cannot_be_enabled_in_ov
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn attention_ux_defaults_and_pause_clamping() {
+    let default_cfg = Config::parse("").unwrap();
+    assert!(default_cfg.agents.bring_to_middle);
+    assert_eq!(default_cfg.agents.bring_to_middle_pause_ms, 800);
+    assert!(default_cfg.agents.parked_urgency_sort);
+
+    let low = Config::parse(
+        "[agents]\nbring_to_middle = false\nbring_to_middle_pause_ms = 50\nparked_urgency_sort = false\n",
+    )
+    .unwrap();
+    assert!(!low.agents.bring_to_middle);
+    assert_eq!(low.agents.bring_to_middle_pause_ms, 200);
+    assert!(!low.agents.parked_urgency_sort);
+
+    let high = Config::parse("[agents]\nbring_to_middle_pause_ms = 99999\n").unwrap();
+    assert_eq!(high.agents.bring_to_middle_pause_ms, 5000);
+
+    let exact = Config::parse("[agents]\nbring_to_middle_pause_ms = 1250\n").unwrap();
+    assert_eq!(exact.agents.bring_to_middle_pause_ms, 1250);
+}
