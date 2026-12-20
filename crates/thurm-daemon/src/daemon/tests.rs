@@ -21465,4 +21465,80 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mixed_owner_and_share_attach_redacts_active_command_label_only_for_guest() {
+        use base64::Engine;
+        let dir = test_dir("mixed-share-attach");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+
+        let secret = "SHARE_ATTACH_SECRET_42";
+        let cmd = format!("curl --header Bearer:{secret}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+        let stream = format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07ok\r\n");
+        daemon.parse_output(&pane, stream.as_bytes(), None);
+
+        let (owner, owner_rx) = daemon.add_client();
+        let (guest, guest_rx) = daemon.add_client();
+        guest.share_authenticated.store(true, Ordering::Release);
+        guest.share_pending.store(false, Ordering::Release);
+        *guest.share_scope.lock() = Some(thurm_proto::ShareScope::Pane(pane_id));
+        guest.share_allowed_panes.lock().insert(pane_id);
+
+        let pending = pane
+            .state
+            .lock()
+            .prepare_attach(&pane, vec![(owner.clone(), false), (guest.clone(), false)])
+            .expect("pending attach");
+        pending.commit();
+
+        let mut owner_bytes = Vec::new();
+        while let Ok(msg) = owner_rx.try_recv() {
+            match msg {
+                ServerMessage::Event(Event::Attach { state, .. }) => {
+                    owner_bytes.extend_from_slice(&state)
+                }
+                ServerMessage::Event(Event::AttachChunk { data, .. }) => {
+                    owner_bytes.extend_from_slice(&data)
+                }
+                _ => {}
+            }
+        }
+        let mut guest_bytes = Vec::new();
+        while let Ok(msg) = guest_rx.try_recv() {
+            match msg {
+                ServerMessage::Event(Event::Attach { state, .. }) => {
+                    guest_bytes.extend_from_slice(&state)
+                }
+                ServerMessage::Event(Event::AttachChunk { data, .. }) => {
+                    guest_bytes.extend_from_slice(&data)
+                }
+                _ => {}
+            }
+        }
+        let owner_str = String::from_utf8_lossy(&owner_bytes);
+        let guest_str = String::from_utf8_lossy(&guest_bytes);
+        assert!(owner_str.contains(&encoded), "owner receives full command label");
+        assert!(!guest_str.contains(&encoded), "guest must not receive encoded label");
+        assert!(!guest_str.contains(secret), "guest must not receive secret argument");
+        assert!(guest_str.contains("block_active="), "guest retains active block metadata");
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

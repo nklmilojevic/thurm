@@ -6119,6 +6119,169 @@ fn tab_boundaries_stay_aligned_across_wrap_and_rejoin_resize() {
 }
 
 #[test]
+fn tab_span_crossing_soft_wrap_after_narrowing_stays_valid() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // "#42" occupies cols 0..3; tab expands to cols 3..8 (width 5).
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow to width 6 so the first tab splits across rows: cols 3..6 on row 0, cols 0..2 on row 1.
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let blocks = t.command_blocks();
+    let running_id = blocks[0].id;
+    let narrowed_lines = t
+        .block_lens_lines(running_id, 4096)
+        .expect("narrowed lens lines");
+    let narrowed_line = narrowed_lines.first().expect("narrowed gh pr list line");
+    assert_eq!(
+        narrowed_line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "narrowed text={:?}",
+        narrowed_line.text
+    );
+
+    // Widen back to 80 and finish: tab_fields must remain intact and pins must be released after.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot after widen");
+    assert_eq!(
+        snap.lines[0].tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "widened text={:?}",
+        snap.lines[0].text
+    );
+    assert_eq!(t.block_tab_span_count(running_id), 0);
+}
+
+#[test]
+fn tab_boundaries_suppress_overwritten_wrapped_tab_cells() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow so the first tab crosses rows (cols 3..6 on row 0, cols 0..2 on row 1).
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let running_id = t.command_blocks()[0].id;
+    let cont_row = t
+        .screen_text()
+        .lines()
+        .position(|l| l.starts_with("#42"))
+        .expect("wrapped row")
+        + 1;
+    t.advance(format!("\x1b[{};1HX", cont_row + 1).as_bytes());
+    let lines = t.block_lens_lines(running_id, 4096).expect("lens lines");
+    assert!(
+        lines[0].tab_fields.is_empty(),
+        "overwritten wrapped tab must suppress tab_fields: {:?}",
+        lines[0].tab_fields
+    );
+}
+
+#[test]
+fn finished_blocks_release_tab_span_pins_across_all_paths() {
+    // 1. With lens capture enabled, OSC 133;D extracts snapshot then drops pins.
+    let mut t1 = term(80, 12);
+    t1.set_lens_capture_enabled(true);
+    t1.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t1.advance(b"a\tb\tc\r\n");
+    let id1 = t1.command_blocks()[0].id;
+    assert!(t1.block_tab_span_count(id1) > 0, "running block tracks tabs");
+    t1.advance(b"\x1b]133;D;0\x07");
+    assert_eq!(t1.block_tab_span_count(id1), 0, "finished block releases pins");
+
+    // 2. Implicit finalization at OSC 133;A (prompt start) drops pins.
+    let mut t2 = term(80, 12);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"a\tb\tc\r\n");
+    let id2 = t2.command_blocks()[0].id;
+    assert!(t2.block_tab_span_count(id2) > 0);
+    t2.advance(b"\x1b]133;A\x07$ ");
+    assert_eq!(t2.block_tab_span_count(id2), 0, "prompt-start finalize releases pins");
+
+    // 3. Implicit finalization at OSC 133;C (command start) drops pins.
+    let mut t3 = term(80, 12);
+    t3.set_lens_capture_enabled(true);
+    t3.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t3.advance(b"a\tb\tc\r\n");
+    let id3 = t3.command_blocks()[0].id;
+    assert!(t3.block_tab_span_count(id3) > 0);
+    t3.advance(b"\x1b]133;C\x07");
+    assert_eq!(t3.block_tab_span_count(id3), 0, "command-start finalize releases pins");
+
+    // 4. Entering alt-screen clears pins on the running block immediately.
+    let mut t4 = term(80, 12);
+    t4.set_lens_capture_enabled(true);
+    t4.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t4.advance(b"a\tb\tc\r\n");
+    let id4 = t4.command_blocks()[0].id;
+    assert!(t4.block_tab_span_count(id4) > 0);
+    t4.advance(b"\x1b[?1049h");
+    assert_eq!(t4.block_tab_span_count(id4), 0, "alt-screen entry releases pins");
+}
+
+#[test]
+fn share_attach_snapshot_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "SECRET_TOKEN_XYZ_987";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+
+    let mut src = term(80, 12);
+    src.advance(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+
+    let mut owner_dst = term(80, 12);
+    owner_dst.replay(&owner_bytes);
+    let owner_blk = &owner_dst.command_blocks()[0];
+    assert_eq!(owner_blk.id, src_id);
+    assert_eq!(owner_blk.command, cmd);
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
+#[test]
 fn attach_mid_command_after_output_start_evicted_retains_surviving_output() {
     let mut src = Terminal::new(
         PaneSize {

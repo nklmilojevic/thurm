@@ -70,51 +70,95 @@ fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
     false
 }
 
-/// Returns true when `rg` was invoked with explicit `--heading` and filenames remain enabled.
+/// Returns true when `rg` was invoked with explicit `--heading` and filenames are known to be
+/// emitted (explicit `-H`/`--with-filename`, or default behavior with 0 or 2+ path arguments —
+/// never assumed for a single explicit input, where ripgrep omits filenames for a file).
 fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
     if cmd.program != "rg" {
         return false;
     }
     let mut heading = false;
-    let mut with_filename = true;
+    let mut with_filename: Option<bool> = None;
+    let mut has_explicit_pattern = false;
+    let mut positionals = 0usize;
     let mut skip_value = false;
+    let mut after_dashdash = false;
     for arg in &cmd.args {
         if skip_value {
             skip_value = false;
             continue;
         }
+        if after_dashdash {
+            positionals += 1;
+            continue;
+        }
         if arg == "--" {
-            break;
+            after_dashdash = true;
+            continue;
         }
         match arg.as_str() {
             "--heading" => heading = true,
             "--no-heading" => heading = false,
-            "-H" | "--with-filename" => with_filename = true,
-            "-I" | "--no-filename" => with_filename = false,
-            "-e" | "-f" | "-g" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
-            | "--regexp" | "--file" | "--glob" | "--iglob" | "--type" | "--type-not"
+            "-H" | "--with-filename" => with_filename = Some(true),
+            "-I" | "--no-filename" => with_filename = Some(false),
+            "-e" | "-f" | "--regexp" | "--file" => {
+                has_explicit_pattern = true;
+                skip_value = true;
+            }
+            s if s.starts_with("--regexp=") || s.starts_with("--file=") => {
+                has_explicit_pattern = true;
+            }
+            "-g" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
+            | "--glob" | "--iglob" | "--type" | "--type-not"
             | "--max-count" | "--after-context" | "--before-context" | "--context"
             | "--max-columns" | "--threads" | "--replace" | "--color" | "--colors"
             | "--encoding" | "--max-depth" | "--max-filesize" | "--sort" | "--sortr"
             | "--context-separator" | "--field-context-separator" | "--field-match-separator"
             | "--path-separator" => skip_value = true,
             s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
-                // Grouped short flags (e.g. `-nI`, `-nH`). Flags taking an inline value consume the rest.
-                for ch in s[1..].chars() {
+                // Grouped short flags (e.g. `-nI`, `-nH`, `-nB1`, `-nB 1`, `-efoo`).
+                // Flags taking a value consume the rest of this arg, or the next arg if empty.
+                let tail = &s[1..];
+                for (idx, ch) in tail.char_indices() {
+                    let has_inline_rest = idx + ch.len_utf8() < tail.len();
                     match ch {
-                        'H' => with_filename = true,
-                        'I' => with_filename = false,
-                        'e' | 'f' | 'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r' => {
+                        'H' => with_filename = Some(true),
+                        'I' => with_filename = Some(false),
+                        'e' | 'f' => {
+                            has_explicit_pattern = true;
+                            if !has_inline_rest {
+                                skip_value = true;
+                            }
+                            break;
+                        }
+                        'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r' => {
+                            if !has_inline_rest {
+                                skip_value = true;
+                            }
                             break;
                         }
                         _ => {}
                     }
                 }
             }
-            _ => {}
+            s if s.starts_with("--") => {}
+            _ => positionals += 1,
         }
     }
-    heading && with_filename
+    if !heading {
+        return false;
+    }
+    match with_filename {
+        Some(explicit) => explicit,
+        None => {
+            let path_count = if has_explicit_pattern {
+                positionals
+            } else {
+                positionals.saturating_sub(1)
+            };
+            path_count != 1
+        }
+    }
 }
 
 pub fn parse(

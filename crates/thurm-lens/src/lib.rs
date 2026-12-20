@@ -1073,6 +1073,53 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("2026-notes.txt", "10"));
 
+        // Single explicit input without `-H` omits filenames in ripgrep; `9-context` must not become a heading.
+        let rg_single_file = apply_builtin_lens(
+            "rg --heading -n -B 1 needle file.txt",
+            b"9-context\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_single_file.is_none());
+
+        // With explicit `-e` and one path argument, filename emission is still ambiguous without `-H`.
+        let rg_single_file_e = apply_builtin_lens(
+            "rg --heading -n -B 1 -e needle file.txt",
+            b"9-context\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_single_file_e.is_none());
+
+        // With explicit `-H` / `--with-filename`, a digit-dash filename heading is still recognized.
+        let rg_single_file_h = apply_builtin_lens(
+            "rg --heading -H -n -B 1 needle 2026-notes.txt",
+            b"2026-notes.txt\n9-context line\n10:needle one\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_single_file_h.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("2026-notes.txt", "10"));
+
+        // Multiple explicit paths emit filenames by default in ripgrep.
+        let rg_multi_file = apply_builtin_lens(
+            "rg --heading -n -B 1 needle 2026-notes.txt src/lib.rs",
+            b"2026-notes.txt\n9-context line\n10:needle one\n\nsrc/lib.rs\n4:needle two\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_multi_file.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].cells[0].as_str(), rows[0].cells[1].as_str()), ("2026-notes.txt", "10"));
+        assert_eq!((rows[1].cells[0].as_str(), rows[1].cells[1].as_str()), ("src/lib.rs", "4"));
+
         // Without explicit `--heading`, a bare `9-context` line is still not treated as a filename heading.
         let rg_no_heading = apply_builtin_lens(
             "rg -n -B 1 needle",

@@ -598,16 +598,35 @@ impl PendingAttach {
         for attempt in 0..4usize {
             let max_snap_bytes =
                 thurm_proto::codec::MAX_ATTACH_BYTES.saturating_sub(current.carry.len());
-            let mut state = current.snap.serialize_with_max_bytes(max_snap_bytes);
-            state.extend_from_slice(&current.carry);
+            let owner_count = current
+                .targets
+                .iter()
+                .filter(|t| !t.client.is_share_or_pending())
+                .count();
+            let share_count = current.targets.len().saturating_sub(owner_count);
+            let (mut owner_state, mut share_state) = current
+                .snap
+                .serialize_for_targets(max_snap_bytes, owner_count > 0, share_count > 0);
+            if let Some(ref mut s) = owner_state {
+                s.extend_from_slice(&current.carry);
+            }
+            if let Some(ref mut s) = share_state {
+                s.extend_from_slice(&current.carry);
+            }
             let mut st = current.pane.state.lock();
             if st.is_hidden() {
                 return;
             }
-            let last = current.targets.len().saturating_sub(1);
-            let mut state = Some(state);
+            let mut owner_left = owner_count;
+            let mut share_left = share_count;
             let mut retry = Vec::new();
-            for (i, target) in current.targets.into_iter().enumerate() {
+            for target in current.targets {
+                let is_share = target.client.is_share_or_pending();
+                if is_share {
+                    share_left = share_left.saturating_sub(1);
+                } else {
+                    owner_left = owner_left.saturating_sub(1);
+                }
                 if target.client.gone.load(Ordering::Acquire)
                     || !target
                         .client
@@ -628,10 +647,19 @@ impl PendingAttach {
                         let buffered = std::mem::take(pending);
                         let emit_size_owner = std::mem::take(&mut sub.pending_size_owner);
                         sub.state = SubState::Active;
-                        let attach_bytes = if i == last {
-                            state.take().unwrap_or_default()
+                        let attach_bytes = if is_share {
+                            // Fail closed: never deliver an owner snapshot to a share client, even
+                            // if its share flag flipped after serialization.
+                            if share_left == 0 {
+                                share_state.take()
+                            } else {
+                                share_state.clone()
+                            }
+                            .unwrap_or_default()
+                        } else if owner_left == 0 {
+                            owner_state.take().unwrap_or_default()
                         } else {
-                            state.as_ref().cloned().unwrap_or_default()
+                            owner_state.as_ref().cloned().unwrap_or_default()
                         };
                         Daemon::send_attach_event(
                             &target.client,

@@ -795,6 +795,56 @@ impl AttachSnapshot {
     /// Like [`AttachSnapshot::serialize`], but drops whole excess flow-card frames (oldest first)
     /// so the serialized stream stays within `max_bytes` whenever the non-flow snapshot fits.
     pub fn serialize_with_max_bytes(self, max_bytes: usize) -> Vec<u8> {
+        self.serialize_with_options(max_bytes, true)
+    }
+
+    /// Like [`AttachSnapshot::serialize_with_max_bytes`], optionally omitting the active block's
+    /// OSC `633;E` command label (used for read-only share guest snapshots).
+    pub fn serialize_with_options(
+        self,
+        max_bytes: usize,
+        include_active_command_label: bool,
+    ) -> Vec<u8> {
+        let (bytes, _) = self.serialize_impl(max_bytes, include_active_command_label);
+        bytes
+    }
+
+    /// Serializes snapshots for owner and/or share targets in a single pass.
+    ///
+    /// When both `need_owner` and `need_share` are requested, the base stream is built once with
+    /// the owner command label and the share copy removes only that exact encoded label range.
+    pub fn serialize_for_targets(
+        self,
+        max_bytes: usize,
+        need_owner: bool,
+        need_share: bool,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        match (need_owner, need_share) {
+            (false, false) => (None, None),
+            (true, false) => (Some(self.serialize_with_options(max_bytes, true)), None),
+            (false, true) => (None, Some(self.serialize_with_options(max_bytes, false))),
+            (true, true) => {
+                let (owner, cmd_tail) = self.serialize_impl(max_bytes, true);
+                let mut share = owner.clone();
+                if let Some((cmd_len, tail_len)) = cmd_tail
+                    && owner.len() >= cmd_len + tail_len
+                {
+                    let end = share.len() - tail_len;
+                    let start = end - cmd_len;
+                    share.drain(start..end);
+                }
+                (Some(owner), Some(share))
+            }
+        }
+    }
+
+    /// Returns `(serialized_bytes, Some((encoded_cmd_len, trailing_bytes_after_cmd)))` when an
+    /// active command label was emitted.
+    fn serialize_impl(
+        self,
+        max_bytes: usize,
+        include_active_command_label: bool,
+    ) -> (Vec<u8>, Option<(usize, usize)>) {
         let mut out = String::new();
         let mut sgr = SgrState::default();
         #[cfg(feature = "flow-cards")]
@@ -876,7 +926,11 @@ impl AttachSnapshot {
             ));
         }
         let rm = crate::osc::REPLAY_MARK;
-        let emit_active_block = |out: &mut String, active: &AttachActiveBlock, total_rows: usize| {
+        let mut active_cmd_range: Option<std::ops::Range<usize>> = None;
+        let emit_active_block = |out: &mut String,
+                                 active: &AttachActiveBlock,
+                                 total_rows: usize,
+                                 cmd_range: &mut Option<std::ops::Range<usize>>| {
             let phase_num = match active.phase {
                 BlockPhase::Prompt => 0u8,
                 BlockPhase::Running => 1u8,
@@ -889,12 +943,17 @@ impl AttachSnapshot {
             let pre_hash_s = active
                 .pre_c_tail_hash
                 .map_or_else(String::new, |h| h.to_string());
-            let cmd_s = active
-                .command_line
-                .as_deref()
-                .map_or_else(String::new, encode_replay_command_line);
+            let cmd_s = if include_active_command_label {
+                active
+                    .command_line
+                    .as_deref()
+                    .map(encode_replay_command_line)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{};{};{}\x07",
+                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{};{};",
                 active.id,
                 phase_num,
                 opt_usize(active.prompt_row),
@@ -906,8 +965,13 @@ impl AttachSnapshot {
                 u8::from(active.has_output),
                 u8::from(active.used_alt_screen),
                 pre_hash_s,
-                cmd_s,
             ));
+            if !cmd_s.is_empty() {
+                let start = out.len();
+                out.push_str(&cmd_s);
+                *cmd_range = Some(start..out.len());
+            }
+            out.push('\x07');
         };
         if let Some(prompt) = self.prompt {
             let redraw = if prompt.redraws {
@@ -930,7 +994,7 @@ impl AttachSnapshot {
                     }
                 }
                 Some(active) => {
-                    emit_active_block(&mut out, active, self.total_rows);
+                    emit_active_block(&mut out, active, self.total_rows, &mut active_cmd_range);
                     out.push_str(&format!(
                         "\x1b[{};1H\x1b]133;A{redraw};{rm}\x07",
                         prompt.start_row + 1
@@ -956,7 +1020,7 @@ impl AttachSnapshot {
                 }
             }
         } else if let Some(active) = &self.active_block {
-            emit_active_block(&mut out, active, self.total_rows);
+            emit_active_block(&mut out, active, self.total_rows, &mut active_cmd_range);
         }
         out.push_str(&format!(
             "\x1b]133;P;{rm};block_sync={}\x07",
@@ -1086,10 +1150,11 @@ impl AttachSnapshot {
                 title.replace(['\x07', '\x1b'], "")
             ));
         }
+        let cmd_tail = active_cmd_range.map(|r| (r.end - r.start, out.len() - r.end));
         #[cfg(feature = "flow-cards")]
         {
             if insert_offsets.is_empty() {
-                return out.into_bytes();
+                return (out.into_bytes(), cmd_tail);
             }
             let base = out.into_bytes();
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(flow_cards.len());
@@ -1116,7 +1181,7 @@ impl AttachSnapshot {
                 }
             }
             if added == 0 {
-                return base;
+                return (base, cmd_tail);
             }
             let mut result = Vec::with_capacity(base.len() + added + anchor_frame.len());
             let mut cursor = 0usize;
@@ -1138,12 +1203,12 @@ impl AttachSnapshot {
             if cursor < base.len() {
                 result.extend_from_slice(&base[cursor..]);
             }
-            result
+            (result, cmd_tail)
         }
         #[cfg(not(feature = "flow-cards"))]
         {
             let _ = max_bytes;
-            out.into_bytes()
+            (out.into_bytes(), cmd_tail)
         }
     }
 }
@@ -3057,12 +3122,14 @@ impl Terminal {
                 } else {
                     None
                 };
-                if self.lens_capture_enabled
-                    && let Some(block_id) = finalized_id
-                    && let Some(snap) = self.capture_block_lens_snapshot(block_id)
-                {
-                    self.events
-                        .push(TermEvent::CommandLensReady(Box::new(snap)));
+                if let Some(block_id) = finalized_id {
+                    if self.lens_capture_enabled
+                        && let Some(snap) = self.capture_block_lens_snapshot(block_id)
+                    {
+                        self.events
+                            .push(TermEvent::CommandLensReady(Box::new(snap)));
+                    }
+                    self.clear_block_tab_spans(block_id);
                 }
                 self.events.push(TermEvent::CommandFinished(code));
             }
@@ -3169,8 +3236,9 @@ impl Terminal {
             .blocks
             .back()
             .is_some_and(|b| b.phase == BlockPhase::Running)
+            && let Some(prev_id) = self.finalize_running_block(None, now)
         {
-            self.finalize_running_block(None, now);
+            self.clear_block_tab_spans(prev_id);
         }
         self.pending_command_line = None;
         self.pending_lens_command_line = None;
@@ -3253,8 +3321,9 @@ impl Terminal {
             .blocks
             .back()
             .is_some_and(|b| b.phase == BlockPhase::Running)
+            && let Some(prev_id) = self.finalize_running_block(None, now)
         {
-            self.finalize_running_block(None, now);
+            self.clear_block_tab_spans(prev_id);
         }
         if !self
             .blocks
@@ -3757,6 +3826,21 @@ impl Terminal {
         }
     }
 
+    fn clear_block_tab_spans(&mut self, block_id: u64) {
+        if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.id == block_id) {
+            block.tab_spans.clear();
+            block.tab_spans.shrink_to_fit();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_tab_span_count(&self, block_id: u64) -> usize {
+        self.blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .map_or(0, |b| b.tab_spans.len())
+    }
+
     fn mark_running_block_alt_screen(&mut self) {
         if let Some(block) = self
             .blocks
@@ -3765,6 +3849,8 @@ impl Terminal {
             .find(|b| b.phase == BlockPhase::Running)
         {
             block.used_alt_screen = true;
+            block.tab_spans.clear();
+            block.tab_spans.shrink_to_fit();
         }
     }
 
@@ -4476,8 +4562,24 @@ impl Terminal {
         const MAX_LINKS_PER_LINE: usize = 64;
         const MAX_LENS_LINKS_BYTES: usize = 128 * 1024;
         const MAX_LENS_LINK_SPANS: usize = 1024;
+        #[derive(Clone, Copy)]
+        struct WrappedTabStart {
+            start_col: usize,
+            end_row: i32,
+            end_col: usize,
+            width: usize,
+        }
+        struct PendingWrappedTab {
+            start_char: usize,
+            end_row: i32,
+            end_col: usize,
+            expected_cells: usize,
+            seen_cells: usize,
+        }
         let history = self.vt.history() as i32;
         let mut tab_map: std::collections::BTreeMap<i32, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        let mut wrapped_tab_starts: std::collections::BTreeMap<i32, Vec<WrappedTabStart>> =
             std::collections::BTreeMap::new();
         let mut invalid_tab_rows: std::collections::BTreeSet<i32> =
             std::collections::BTreeSet::new();
@@ -4486,14 +4588,26 @@ impl Terminal {
                 (Some((sx, sy)), Some((lx, ly))) => {
                     let s_row = sy as i32 - history;
                     let l_row = ly as i32 - history;
-                    if sy == ly
-                        && lx >= sx
-                        && (usize::from(lx - sx) + 1) == span.width
+                    let sx_u = usize::from(sx);
+                    let lx_u = usize::from(lx);
+                    if s_row == l_row {
+                        if lx_u >= sx_u && (lx_u - sx_u + 1) == span.width {
+                            tab_map.entry(s_row).or_default().push((sx_u, lx_u + 1));
+                        } else {
+                            invalid_tab_rows.insert(s_row);
+                        }
+                    } else if s_row < l_row
+                        && span.width > 0
+                        && (l_row - s_row) as usize <= span.width
                     {
-                        tab_map
-                            .entry(s_row)
-                            .or_default()
-                            .push((usize::from(sx), usize::from(lx) + 1));
+                        wrapped_tab_starts.entry(s_row).or_default().push(
+                            WrappedTabStart {
+                                start_col: sx_u,
+                                end_row: l_row,
+                                end_col: lx_u,
+                                width: span.width,
+                            },
+                        );
                     } else {
                         invalid_tab_rows.insert(s_row);
                         invalid_tab_rows.insert(l_row);
@@ -4513,6 +4627,7 @@ impl Terminal {
         let mut lines: Vec<BlockLensLine> = Vec::new();
         let mut current = BlockLensLine::default();
         let mut current_tabs: Vec<(usize, usize)> = Vec::new();
+        let mut pending_wrapped_tabs: Vec<PendingWrappedTab> = Vec::new();
         let mut current_tabs_invalid = false;
         let mut bytes_used = 0usize;
         let mut link_bytes_left = MAX_LENS_LINKS_BYTES;
@@ -4520,16 +4635,46 @@ impl Terminal {
         let mut first_row = true;
         let mut batch_start = i64::from(start_line);
         let end_i64 = i64::from(end_line);
-        let finalize_tabs =
-            |line: &mut BlockLensLine, tabs: &mut Vec<(usize, usize)>, invalid: &mut bool| {
-                if !*invalid && !tabs.is_empty() {
-                    tabs.sort_unstable();
-                    tabs.dedup();
-                    line.tab_fields = split_tab_fields(&line.text, tabs);
+        let finalize_tabs = |line: &mut BlockLensLine,
+                             tabs: &mut Vec<(usize, usize)>,
+                             pending: &mut Vec<PendingWrappedTab>,
+                             invalid: &mut bool| {
+            if !pending.is_empty() {
+                *invalid = true;
+                pending.clear();
+            }
+            if !*invalid && !tabs.is_empty() {
+                tabs.sort_unstable();
+                tabs.dedup();
+                line.tab_fields = split_tab_fields(&line.text, tabs);
+            }
+            tabs.clear();
+            *invalid = false;
+        };
+        let validate_cell_range = |tt: &[(usize, usize, bool)],
+                                   ts: usize,
+                                   te: usize,
+                                   start_col: usize|
+         -> Option<(usize, usize)> {
+            if ts < start_col || te <= ts {
+                return None;
+            }
+            let expected = te - ts;
+            let mut count = 0usize;
+            let mut s_char = None;
+            for &(cell_x, cell_c, ok) in tt {
+                if cell_x >= ts && cell_x < te {
+                    if s_char.is_none() {
+                        s_char = Some(cell_c);
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    count += 1;
                 }
-                tabs.clear();
-                *invalid = false;
-            };
+            }
+            (count == expected).then_some((s_char?, expected))
+        };
         'outer: while batch_start <= end_i64 {
             let batch_end = (batch_start + batch_rows - 1).min(end_i64);
             let batch_refs = self.line_refs(batch_start as i32, batch_end as i32);
@@ -4544,23 +4689,59 @@ impl Terminal {
                 if invalid_tab_rows.contains(&line) {
                     current_tabs_invalid = true;
                 }
-                let row_tab_spans = tab_map.get(&line).map_or(&[][..], Vec::as_slice);
+                let row_single_tabs = tab_map.get(&line).map_or(&[][..], Vec::as_slice);
+                let row_wrapped_starts = wrapped_tab_starts
+                    .get(&line)
+                    .map_or(&[][..], Vec::as_slice);
+                let need_raw_tab_cells =
+                    !pending_wrapped_tabs.is_empty() || !row_wrapped_starts.is_empty();
+                let mut combined_tab_ranges: Vec<(usize, usize)> = Vec::new();
+                let row_tab_spans: &[(usize, usize)] = if need_raw_tab_cells {
+                    combined_tab_ranges.extend_from_slice(row_single_tabs);
+                    for p in &pending_wrapped_tabs {
+                        let end_excl = if line < p.end_row {
+                            self.cols
+                        } else {
+                            p.end_col.saturating_add(1).min(self.cols)
+                        };
+                        if end_excl > 0 {
+                            combined_tab_ranges.push((0, end_excl));
+                        }
+                    }
+                    for w in row_wrapped_starts {
+                        if w.start_col < self.cols {
+                            combined_tab_ranges.push((w.start_col, self.cols));
+                        }
+                    }
+                    &combined_tab_ranges
+                } else {
+                    row_single_tabs
+                };
                 let r0 = batch_refs
                     .as_ref()
                     .and_then(|refs| refs.get(offset))
                     .copied()
                     .or_else(|| self.row_ref(line));
-                let (row_text, row_links, row_tabs, had_invalid_tab, wrapped) = match r0 {
-                    Some(r0) => self.extract_row_lens_at(
-                        &r0,
-                        col0,
-                        &mut plain_styles,
-                        row_tab_spans,
-                        &mut link_bytes_left,
-                        &mut link_spans_left,
-                    ),
-                    None => (String::new(), Vec::new(), Vec::new(), !row_tab_spans.is_empty(), false),
-                };
+                let (row_text, row_links, row_tabs, had_invalid_tab, wrapped, raw_track_tabs) =
+                    match r0 {
+                        Some(r0) => self.extract_row_lens_at(
+                            &r0,
+                            col0,
+                            &mut plain_styles,
+                            row_single_tabs,
+                            need_raw_tab_cells && !row_tab_spans.is_empty(),
+                            &mut link_bytes_left,
+                            &mut link_spans_left,
+                        ),
+                        None => (
+                            String::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            !row_tab_spans.is_empty(),
+                            false,
+                            None,
+                        ),
+                    };
                 if had_invalid_tab {
                     current_tabs_invalid = true;
                 }
@@ -4587,14 +4768,20 @@ impl Terminal {
                             current_tabs_invalid = true;
                         }
                     }
-                    if wrapped {
+                    if need_raw_tab_cells || wrapped {
                         current_tabs_invalid = true;
                     }
-                    finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
+                    finalize_tabs(
+                        &mut current,
+                        &mut current_tabs,
+                        &mut pending_wrapped_tabs,
+                        &mut current_tabs_invalid,
+                    );
                     lines.push(std::mem::take(&mut current));
                     break 'outer;
                 }
                 let offset_chars = current.text.chars().count();
+                let row_chars = row_text.chars().count();
                 bytes_used += row_text.len();
                 current.text.push_str(&row_text);
                 for mut lnk in row_links {
@@ -4615,8 +4802,67 @@ impl Terminal {
                 for (s, e) in row_tabs {
                     current_tabs.push((s + offset_chars, e + offset_chars));
                 }
+                if need_raw_tab_cells {
+                    let tt = raw_track_tabs.as_deref().unwrap_or(&[]);
+                    let mut still_pending = Vec::new();
+                    for mut p in pending_wrapped_tabs.drain(..) {
+                        if line < p.end_row {
+                            if wrapped
+                                && let Some((_, count)) =
+                                    validate_cell_range(tt, 0, self.cols, col0)
+                            {
+                                p.seen_cells = p.seen_cells.saturating_add(count);
+                                if p.seen_cells <= p.expected_cells {
+                                    still_pending.push(p);
+                                } else {
+                                    current_tabs_invalid = true;
+                                }
+                            } else {
+                                current_tabs_invalid = true;
+                            }
+                        } else if line == p.end_row {
+                            let end_excl = p.end_col.saturating_add(1);
+                            if let Some((sc, count)) = validate_cell_range(tt, 0, end_excl, col0)
+                                && p.seen_cells.saturating_add(count) == p.expected_cells
+                                && sc + count <= row_chars
+                            {
+                                current_tabs
+                                    .push((p.start_char, p.start_char + p.expected_cells));
+                            } else {
+                                current_tabs_invalid = true;
+                            }
+                        } else {
+                            current_tabs_invalid = true;
+                        }
+                    }
+                    pending_wrapped_tabs = still_pending;
+                    for w in row_wrapped_starts {
+                        if wrapped
+                            && w.end_row > line
+                            && w.end_col < self.cols
+                            && let Some((sc, count)) =
+                                validate_cell_range(tt, w.start_col, self.cols, col0)
+                            && count <= w.width
+                        {
+                            pending_wrapped_tabs.push(PendingWrappedTab {
+                                start_char: offset_chars + sc,
+                                end_row: w.end_row,
+                                end_col: w.end_col,
+                                expected_cells: w.width,
+                                seen_cells: count,
+                            });
+                        } else {
+                            current_tabs_invalid = true;
+                        }
+                    }
+                }
                 if !wrapped {
-                    finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
+                    finalize_tabs(
+                        &mut current,
+                        &mut current_tabs,
+                        &mut pending_wrapped_tabs,
+                        &mut current_tabs_invalid,
+                    );
                     lines.push(std::mem::take(&mut current));
                     bytes_used = bytes_used.saturating_add(1);
                     if bytes_used >= capped_max {
@@ -4627,7 +4873,12 @@ impl Terminal {
             batch_start = batch_end + 1;
         }
         if !current.text.is_empty() {
-            finalize_tabs(&mut current, &mut current_tabs, &mut current_tabs_invalid);
+            finalize_tabs(
+                &mut current,
+                &mut current_tabs,
+                &mut pending_wrapped_tabs,
+                &mut current_tabs_invalid,
+            );
             lines.push(current);
         }
         while lines.last().is_some_and(|l| l.text.trim().is_empty()) {
@@ -4636,20 +4887,30 @@ impl Terminal {
         Some(lines)
     }
 
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn extract_row_lens_at(
         &self,
         r0: &GridRef,
         start_col: usize,
         styles: &mut PageStyleCache<PlainStyleInfo>,
         row_tab_spans: &[(usize, usize)],
+        return_raw_tab_cells: bool,
         link_bytes_left: &mut usize,
         link_spans_left: &mut usize,
-    ) -> (String, Vec<BlockLensLink>, Vec<(usize, usize)>, bool, bool) {
+    ) -> (
+        String,
+        Vec<BlockLensLink>,
+        Vec<(usize, usize)>,
+        bool,
+        bool,
+        Option<Vec<(usize, usize, bool)>>,
+    ) {
         let links_enabled =
             vt::row_has_hyperlink(r0) && *link_bytes_left > 0 && *link_spans_left > 0;
-        if !links_enabled && row_tab_spans.is_empty() {
+        let track_tab_cells = !row_tab_spans.is_empty() || return_raw_tab_cells;
+        if !links_enabled && !track_tab_cells {
             let (text, wrapped) = self.extract_row_plain_at(r0, start_col, styles);
-            return (text, Vec::new(), Vec::new(), false, wrapped);
+            return (text, Vec::new(), Vec::new(), false, wrapped, None);
         }
         const MAX_LINKS_PER_LINE: usize = 64;
         const LINK_SPAN_OVERHEAD: usize = 32;
@@ -4661,7 +4922,7 @@ impl Terminal {
         let mut last_non_blank_len = 0usize;
         let mut links: Vec<BlockLensLink> = Vec::new();
         let mut active_link: Option<(String, usize)> = None;
-        let mut track_tabs: Option<Vec<(usize, usize, bool)>> = (!row_tab_spans.is_empty())
+        let mut track_tabs: Option<Vec<(usize, usize, bool)>> = track_tab_cells
             .then(|| Vec::with_capacity(self.cols.saturating_sub(start_col)));
 
         let close_link = |active: &mut Option<(String, usize)>,
@@ -4801,7 +5062,7 @@ impl Terminal {
         let max_chars = text.chars().count();
         let mut accepted_tabs = Vec::new();
         let mut had_invalid_tab = false;
-        if let Some(tt) = track_tabs {
+        if let Some(ref tt) = track_tabs {
             for &(ts, te) in row_tab_spans {
                 if ts < start_col || te <= ts {
                     had_invalid_tab = true;
@@ -4811,7 +5072,7 @@ impl Terminal {
                 let mut count = 0usize;
                 let mut all_ok = true;
                 let mut s_char = None;
-                for &(cell_x, cell_c, ok) in &tt {
+                for &(cell_x, cell_c, ok) in tt {
                     if cell_x >= ts && cell_x < te {
                         if s_char.is_none() {
                             s_char = Some(cell_c);
@@ -4835,7 +5096,12 @@ impl Terminal {
                 }
             }
         }
-        (text, links, accepted_tabs, had_invalid_tab, wrapped)
+        let raw_out = if return_raw_tab_cells {
+            track_tabs
+        } else {
+            None
+        };
+        (text, links, accepted_tabs, had_invalid_tab, wrapped, raw_out)
     }
 
     /// Returns `(block_id, command_line, exit_code, concealed_blanked_output)` for the most
