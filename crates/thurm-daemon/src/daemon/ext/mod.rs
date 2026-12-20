@@ -251,6 +251,22 @@ fn client_can_control_acp(client: &Client) -> bool {
         && !is_non_promptable_web_or_mobile(client)
 }
 
+fn is_remote_or_mobile_ui_client(client: &Client) -> bool {
+    client_is_remote(client)
+        || client.remote_ext_ui.load(Ordering::Relaxed)
+        || client.mobile_ext_ui.load(Ordering::Relaxed)
+}
+
+fn client_receives_blocks_notice(client: &Client) -> bool {
+    !client.gone.load(Ordering::Relaxed)
+        && !client.is_share_or_pending()
+        && (client.ext.load(Ordering::Relaxed)
+            || client.ext_ui.load(Ordering::Relaxed)
+            || client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed)
+            || client.widget_actions.load(Ordering::Relaxed))
+}
+
 fn client_can_interact_with_blocks(client: &Client) -> bool {
     if client.is_share_or_pending() {
         return false;
@@ -1288,8 +1304,9 @@ impl Daemon {
                     blocks.open_block(client.id, open, std::time::Instant::now())?
                 };
                 if opened.newly_opened {
-                    let mut payload = json!(opened.info);
-                    if let Some(obj) = payload.as_object_mut() {
+                    let neutral_payload = json!(opened.info);
+                    let mut placement_payload = neutral_payload.clone();
+                    if let Some(obj) = placement_payload.as_object_mut() {
                         if let Some(ref split) = opened.split {
                             obj.insert("split".into(), json!(split));
                         }
@@ -1298,7 +1315,19 @@ impl Daemon {
                         }
                         obj.insert("open".into(), json!(true));
                     }
-                    self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &payload);
+                    if is_remote_or_mobile_ui_client(client) {
+                        // Remote/mobile/SSH UI opens must not mount tabs or splits in other
+                        // clients' windows: deliver placement only to the initiating client and
+                        // send neutral metadata to everyone else.
+                        self.broadcast_blocks_notice_with_initiator(
+                            notice::BLOCK_UPDATED,
+                            &neutral_payload,
+                            client.id,
+                            &placement_payload,
+                        );
+                    } else {
+                        self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &placement_payload);
+                    }
                     if let Some(owner) = self.live_client(opened.owner_client_id) {
                         send_ext(&owner, notice::BLOCK_INVOKE_INIT, &json!(opened.init));
                     }
@@ -1311,6 +1340,7 @@ impl Daemon {
                 }
                 let close: ext::BlockCloseParams = params(p)?;
                 let caller_plugin = self.block_close_caller_plugin(client);
+                let live_only = is_remote_or_mobile_ui_client(client);
                 let (closed, persist_needed) = {
                     let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                     let (closed, persist_needed) = {
@@ -1322,6 +1352,7 @@ impl Daemon {
                             client.id,
                             caller_plugin.as_deref(),
                             &close.id,
+                            live_only,
                             std::time::Instant::now(),
                         )?
                     };
@@ -2497,20 +2528,36 @@ impl Daemon {
             self.clients
                 .lock()
                 .values()
-                .filter(|c| {
-                    !c.gone.load(Ordering::Relaxed)
-                        && !c.is_share_or_pending()
-                        && (c.ext.load(Ordering::Relaxed)
-                            || c.ext_ui.load(Ordering::Relaxed)
-                            || c.remote_ext_ui.load(Ordering::Relaxed)
-                            || c.mobile_ext_ui.load(Ordering::Relaxed)
-                            || c.widget_actions.load(Ordering::Relaxed))
-                })
+                .filter(|c| client_receives_blocks_notice(c))
                 .cloned()
                 .collect()
         };
         for c in clients {
             send_ext(&c, name, payload);
+        }
+    }
+
+    fn broadcast_blocks_notice_with_initiator(
+        &self,
+        name: &str,
+        neutral_payload: &Value,
+        initiator_id: u64,
+        initiator_payload: &Value,
+    ) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| client_receives_blocks_notice(c))
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            if c.id == initiator_id {
+                send_ext(&c, name, initiator_payload);
+            } else {
+                send_ext(&c, name, neutral_payload);
+            }
         }
     }
 
@@ -4294,20 +4341,45 @@ mod tests {
             (method::BLOCKS_CLOSE, json!({ "id": "blk-1" })),
         ];
 
-        for share in [&share_remote, &share_pending, &share_local] {
+        for share in [&share_remote, &share_pending] {
             for m in [method::BLOCKS_TYPES, method::BLOCKS_LIST] {
-                assert!(
-                    daemon.ext_call(share, m, json!({})).is_err(),
-                    "share client must be rejected on {m}"
+                let err = daemon
+                    .ext_call(share, m, json!({}))
+                    .expect_err(&format!("remote share client must be rejected on {m}"));
+                assert_eq!(
+                    err,
+                    format!("{m} is for this machine's own clients, not over the tailnet or WireGuard")
                 );
             }
             for (m, payload) in &interactive_cases {
-                assert!(
-                    daemon.ext_call(share, m, payload.clone()).is_err(),
-                    "share client must be rejected on {m}"
+                let err = daemon
+                    .ext_call(share, m, payload.clone())
+                    .expect_err(&format!("remote share client must be rejected on {m}"));
+                assert_eq!(
+                    err,
+                    format!("{m} is for this machine's own clients, not over the tailnet or WireGuard")
                 );
             }
         }
+        for m in [method::BLOCKS_TYPES, method::BLOCKS_LIST] {
+            let err = daemon
+                .ext_call(&share_local, m, json!({}))
+                .expect_err(&format!("local share client must be rejected on {m}"));
+            assert_eq!(err, "not allowed for share clients");
+        }
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&share_local, m, payload.clone())
+                .expect_err(&format!("local share client must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Verify recipient selection predicate directly excludes pending/authenticated Share
+        // clients even when carrying otherwise eligible UI flags.
+        assert!(!client_receives_blocks_notice(&share_remote));
+        assert!(!client_receives_blocks_notice(&share_pending));
+        assert!(!client_receives_blocks_notice(&share_local));
+        assert!(client_receives_blocks_notice(&mobile_tailnet));
 
         // Plain tailnet client without mobile_ext_ui/remote_ext_ui is rejected on interactive calls.
         for (m, payload) in &interactive_cases {
@@ -4385,17 +4457,22 @@ mod tests {
         assert!(client_can_interact_with_blocks(&ssh_ios));
 
         // Full end-to-end interactive flow: in-process plugin defines a block type; authorized
-        // tailnet mobile_ext_ui client opens, sends event, sends key, and closes it; share client
-        // does not receive broadcast block notices.
+        // tailnet mobile_ext_ui client opens (with placement hint), sends event, sends key, and
+        // closes it; a second desktop UI receives neutral metadata without open/placement hints;
+        // share client does not receive broadcast block notices; remote close does not purge
+        // saved-only blocks.
         let plugin = Arc::new(Client::new_with_queue(
             20,
             crate::daemon::ClientSendQueue::new(),
         ));
         *plugin.plugin.lock() = Some("demo".into());
         plugin.ext.store(true, Ordering::Relaxed);
+        let desktop_ui = make_local(21);
+        desktop_ui.ext_ui.store(true, Ordering::Relaxed);
         {
             let mut clients = daemon.clients.lock();
             clients.insert(plugin.id, Arc::clone(&plugin));
+            clients.insert(desktop_ui.id, Arc::clone(&desktop_ui));
             clients.insert(mobile_tailnet.id, Arc::clone(&mobile_tailnet));
             clients.insert(share_remote.id, Arc::clone(&share_remote));
         }
@@ -4412,7 +4489,7 @@ mod tests {
             .ext_call(
                 &mobile_tailnet,
                 method::BLOCKS_OPEN,
-                json!({ "kind": "overview", "id": "blk-1" }),
+                json!({ "kind": "overview", "id": "blk-1", "split": "right", "background": true }),
             )
             .unwrap();
         assert_eq!(opened["id"], "blk-1");
@@ -4452,14 +4529,118 @@ mod tests {
                 "plugin did not receive {expected}"
             );
         }
+        let desktop_msgs = desktop_ui.queue.close();
+        let desktop_upd = desktop_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_UPDATED =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-1").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("desktop UI must receive neutral block_updated");
         assert!(
-            !mobile_tailnet.queue.close().is_empty(),
-            "authorized mobile tailnet client should receive block notices"
+            desktop_upd.get("open").is_none()
+                && desktop_upd.get("split").is_none()
+                && desktop_upd.get("background").is_none(),
+            "desktop UI must not receive placement hints from remote open: {desktop_upd}"
         );
+        let mobile_msgs = mobile_tailnet.queue.close();
+        let mobile_upd = mobile_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_UPDATED =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-1").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("initiating mobile client must receive block_updated");
+        assert_eq!(mobile_upd["open"], true);
+        assert_eq!(mobile_upd["split"], "right");
+        assert_eq!(mobile_upd["background"], true);
         assert!(
             share_remote.queue.close().is_empty(),
             "share client must never receive block notices"
         );
+
+        // Saved-only block must survive an ordinary remote close.
+        let plugin2 = Arc::new(Client::new_with_queue(
+            22,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin2.plugin.lock() = Some("demo".into());
+        plugin2.ext.store(true, Ordering::Relaxed);
+        daemon.clients.lock().insert(plugin2.id, Arc::clone(&plugin2));
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "saved_view", "title": "Saved View" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_OPEN,
+                json!({ "kind": "saved_view", "id": "blk-saved" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_STATE_SAVE,
+                json!({ "id": "blk-saved", "state": { "n": 42 } }),
+            )
+            .unwrap();
+        // Disconnect plugin2 so blk-saved becomes saved-only (not live).
+        let _ = daemon.ext.blocks.lock().client_gone(plugin2.id);
+        daemon.clients.lock().remove(&plugin2.id);
+
+        // Remote close of a saved-only block returns closed: false and preserves snapshot.
+        let remote_close_saved = daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_CLOSE,
+                json!({ "id": "blk-saved" }),
+            )
+            .unwrap();
+        assert_eq!(remote_close_saved["closed"], false);
+
+        // Re-defining the block type restores blk-saved with its saved state intact.
+        let plugin3 = Arc::new(Client::new_with_queue(
+            23,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin3.plugin.lock() = Some("demo".into());
+        plugin3.ext.store(true, Ordering::Relaxed);
+        daemon.clients.lock().insert(plugin3.id, Arc::clone(&plugin3));
+        daemon
+            .ext_call(
+                &plugin3,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "saved_view", "title": "Saved View" }),
+            )
+            .unwrap();
+        let plugin3_msgs = plugin3.queue.close();
+        let restored_init = plugin3_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_INVOKE_INIT =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-saved").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("saved-only block must still restore after remote close");
+        assert_eq!(restored_init["saved"], json!({ "n": 42 }));
 
         let _ = std::fs::remove_dir_all(&base);
     }

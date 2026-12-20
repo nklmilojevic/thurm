@@ -4329,6 +4329,57 @@ fn plugin_blocks_tailnet_auth_and_lifecycle() {
     call(&plugin, method::BLOCKS_DEFINE, json!({ "id": "overview", "title": "Overview" })).unwrap();
     let _ = next(&ui_rx, notice::BLOCK_TYPES_CHANGED);
 
+    // Real tailnet mobile client negotiating CAP_MOBILE + CAP_MOBILE_EXT_UI over Hello can open,
+    // interact with, and close blocks; other desktop UI receives neutral metadata without open or
+    // placement hints.
+    let (mobile_ext, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let remote_opened = call(
+        &mobile_ext,
+        method::BLOCKS_OPEN,
+        json!({ "kind": "overview", "id": "blk-remote", "split": "right" }),
+    )
+    .unwrap();
+    assert_eq!(remote_opened["id"], "blk-remote");
+    let remote_init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
+    assert_eq!(remote_init["id"], "blk-remote");
+    let desktop_upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(desktop_upd["id"], "blk-remote");
+    assert!(
+        desktop_upd.get("open").is_none()
+            && desktop_upd.get("split").is_none()
+            && desktop_upd.get("background").is_none(),
+        "desktop UI must receive neutral metadata on remote open: {desktop_upd}"
+    );
+    let mobile_upd = next(&mobile_rx, notice::BLOCK_UPDATED);
+    assert_eq!(mobile_upd["id"], "blk-remote");
+    assert_eq!(mobile_upd["open"], true);
+    assert_eq!(mobile_upd["split"], "right");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_EVENT,
+        json!({ "id": "blk-remote", "kind": "button", "control_id": "tap" }),
+    )
+    .unwrap();
+    let remote_ev = next(&plugin_rx, notice::BLOCK_INVOKE_EVENT);
+    assert_eq!(remote_ev["id"], "blk-remote");
+    assert_eq!(remote_ev["event"]["control_id"], "tap");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_KEY,
+        json!({ "id": "blk-remote", "key": "Enter" }),
+    )
+    .unwrap();
+    let remote_k = next(&plugin_rx, notice::BLOCK_INVOKE_KEY);
+    assert_eq!(remote_k["id"], "blk-remote");
+    assert_eq!(remote_k["key"], "Enter");
+
+    call(&mobile_ext, method::BLOCKS_CLOSE, json!({ "id": "blk-remote" })).unwrap();
+    let remote_close = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
+    assert_eq!(remote_close["id"], "blk-remote");
+    let _ = next(&ui_rx, notice::BLOCK_CLOSED);
+
     let opened = call(&ui, method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })).unwrap();
     assert_eq!(opened["id"], "blk-1");
     let init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);

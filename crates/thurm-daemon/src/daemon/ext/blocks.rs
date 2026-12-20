@@ -776,12 +776,15 @@ impl BlockRegistry {
     ///
     /// When `caller_plugin` is `Some(plugin_id)`, live blocks must be owned by
     /// `caller_client_id` and persisted-only blocks must belong to `plugin_id`.
-    /// UI/CLI callers pass `None` and may close any block.
+    /// When `live_only` is `true` (ordinary remote/mobile/SSH UI closes), missing
+    /// live blocks return `(None, false)` without purging saved-only snapshots.
+    /// Local UI/CLI callers pass `(None, false)` and may close any block.
     pub(super) fn close_block(
         &mut self,
         caller_client_id: u64,
         caller_plugin: Option<&str>,
         id: &str,
+        live_only: bool,
         now: Instant,
     ) -> Result<(Option<ClosedBlock>, bool), String> {
         validate_widget_id(id)?;
@@ -793,7 +796,8 @@ impl BlockRegistry {
             {
                 return Err("only the owning plugin may close this block".into());
             }
-            if !self.blocks.contains_key(id)
+            if !live_only
+                && !self.blocks.contains_key(id)
                 && self
                     .persisted
                     .keys()
@@ -804,6 +808,9 @@ impl BlockRegistry {
         }
 
         let Some(rec) = self.blocks.remove(id) else {
+            if live_only {
+                return Ok((None, false));
+            }
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
                 let removed = self.persisted.remove(&key).is_some();
@@ -1522,7 +1529,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            reg.close_block(99, Some("plugin:other"), "b-1", now)
+            reg.close_block(99, Some("plugin:other"), "b-1", false, now)
                 .is_err()
         );
 
@@ -1616,6 +1623,11 @@ mod tests {
         // Simulate daemon restart: reload from disk, plugin re-defines type -> block restored.
         let mut reloaded = BlockRegistry::load_from_dir(&tmp);
         assert!(reloaded.list_blocks().is_empty());
+        // A remote/live-only close must not purge a saved-only snapshot or request a disk write.
+        let (remote_closed, remote_persist) =
+            reloaded.close_block(50, None, "b-1", true, now).unwrap();
+        assert!(remote_closed.is_none());
+        assert!(!remote_persist);
         let (_, restored) = reloaded
             .define_type(
                 20,
@@ -1642,7 +1654,7 @@ mod tests {
         assert_eq!(restored[0].owner_client_id, 20);
 
         // UI/CLI caller (caller_plugin = None) may close any block.
-        let (closed, persist) = reloaded.close_block(50, None, "b-1", now).unwrap();
+        let (closed, persist) = reloaded.close_block(50, None, "b-1", false, now).unwrap();
         assert!(closed.is_some());
         assert!(persist);
         let (bytes, keys) = reloaded.snapshot_persisted().unwrap();
@@ -1734,7 +1746,7 @@ mod tests {
 
         // Beta cannot close Alpha's persisted entry or collide with its explicit ID.
         assert!(
-            reg.close_block(2, Some("plugin:beta"), "shared-id", now)
+            reg.close_block(2, Some("plugin:beta"), "shared-id", false, now)
                 .is_err()
         );
         assert!(
@@ -2031,14 +2043,16 @@ mod tests {
         );
 
         // Closing b-unsaved must request a rewrite even though it was never in `persisted`.
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "b-unsaved", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "b-unsaved", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
         // Simulate failed disk write (do NOT call mark_persisted_on_disk): a retry close still
         // requests a rewrite because `on_disk` was not cleared.
         let (closed_again, persist_retry) = reg
-            .close_block(1, Some("plugin:demo"), "b-unsaved", now)
+            .close_block(1, Some("plugin:demo"), "b-unsaved", false, now)
             .unwrap();
         assert!(closed_again.is_none());
         assert!(persist_retry);
@@ -2266,7 +2280,9 @@ mod tests {
         assert!(keys.contains(&("plugin:demo".into(), "n-1".into())));
 
         // Close before finish_persisted_write: must still request rewrite!
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
@@ -2331,7 +2347,7 @@ mod tests {
         }
         assert!(saw_limit);
         // Same UI client can still close the block immediately.
-        let (closed, _) = reg.close_block(2, None, "p-1", now).unwrap();
+        let (closed, _) = reg.close_block(2, None, "p-1", false, now).unwrap();
         assert!(closed.is_some());
 
         // Re-open, save, disconnect owner -> returned in `disconnected`, not `closed`.
@@ -2491,7 +2507,9 @@ mod tests {
         assert!(!reg.dir_sync_dirty());
 
         // First close removes the block and needs persistence.
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
@@ -2503,14 +2521,16 @@ mod tests {
         assert!(reg.dir_sync_dirty());
 
         let (closed_retry, persist_retry) =
-            reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+            reg.close_block(1, Some("plugin:demo"), "n-1", false, now).unwrap();
         assert!(closed_retry.is_none());
         assert!(persist_retry);
 
         // Successful sync clears the debt.
         reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
         assert!(!reg.dir_sync_dirty());
-        let (_, persist_clean) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (_, persist_clean) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(!persist_clean);
     }
 
@@ -2642,7 +2662,8 @@ mod tests {
             )
             .unwrap();
         let gen1 = first.init.generation;
-        reg.close_block(1, Some("plugin:demo"), "b-1", now).unwrap();
+        reg.close_block(1, Some("plugin:demo"), "b-1", false, now)
+            .unwrap();
 
         let second = reg
             .open_block(
