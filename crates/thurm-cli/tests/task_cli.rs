@@ -22,14 +22,21 @@ struct TempFixture {
 }
 
 impl TempFixture {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "thurm-task-cli-{name}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let pid = std::process::id();
+        let dir = loop {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            // Keep socket paths well under macOS SUN_LEN (104 bytes) even when TMPDIR is long.
+            let candidate = PathBuf::from(format!("/tmp/tc-{pid}-{id}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp fixture dir {}: {e}", candidate.display()),
+            }
+        };
         let repo = dir.join("repo");
         let state_dir = dir.join("state");
         let config_dir = dir.join("config");
