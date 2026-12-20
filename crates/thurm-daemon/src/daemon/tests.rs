@@ -19923,4 +19923,447 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn opaque_nodes_are_negotiated_separately_from_plugin_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-opaque-layout-caps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (full, _frx) = make_desktop_app_client(&daemon);
+        full.plugin_block_layout.store(true, Ordering::Relaxed);
+        full.opaque_layout_nodes.store(true, Ordering::Relaxed);
+
+        let (block_only, _brx) = make_desktop_app_client(&daemon);
+        block_only.plugin_block_layout.store(true, Ordering::Relaxed);
+
+        // Malformed layout node without string type is rejected before replacing stored JSON.
+        assert!(
+            daemon
+                .dispatch(
+                    &full,
+                    Request::SetLayout {
+                        json: r#"{"windows":[{"tabs":[{"root":{"id":1},"focused":1}]}]}"#.into(),
+                    }
+                )
+                .is_err()
+        );
+
+        let layout_json = serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "title": "Mix",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": 1 },
+                        "second": {
+                            "type": "split",
+                            "dir": "down",
+                            "ratio": 0.5,
+                            "first": {
+                                "type": "plugin_block",
+                                "id": "blk-1",
+                                "plugin": "plugin:demo",
+                                "kind": "notes",
+                                "title": "Notes"
+                            },
+                            "second": {
+                                "type": "future_surface",
+                                "id": "fut-1",
+                                "meta": 42
+                            }
+                        }
+                    },
+                    "focused": 1,
+                    "floating_order": [{ "type": "future_card", "id": "fc-1" }]
+                }]
+            }]
+        })
+        .to_string();
+
+        daemon
+            .dispatch(&full, Request::SetLayout { json: layout_json })
+            .unwrap();
+
+        // Block-only client receives terminal + plugin_block, without unknown nodes or refs.
+        let Response::LayoutVersioned {
+            json: Some(proj),
+            rev,
+        } = daemon
+            .dispatch(&block_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        assert!(proj.contains("plugin_block"));
+        assert!(!proj.contains("future_surface"));
+        assert!(!proj.contains("future_card"));
+
+        // Block-only client cannot overwrite a layout containing opaque unknown nodes.
+        assert!(
+            daemon
+                .dispatch(
+                    &block_only,
+                    Request::SetLayoutIfMatch {
+                        json: proj,
+                        expected_rev: rev,
+                    }
+                )
+                .is_err()
+        );
+
+        // Full client still sees the opaque future node intact.
+        let Response::Layout(Some(full_loaded)) =
+            daemon.dispatch(&full, Request::GetLayout).unwrap()
+        else {
+            panic!("expected full layout");
+        };
+        assert!(full_loaded.contains("future_surface"));
+        assert!(full_loaded.contains("future_card"));
+
+        // Opaque-only client strips plugin blocks while keeping opaque nodes and floating refs.
+        let (opaque_only, _orx) = make_desktop_app_client(&daemon);
+        opaque_only.opaque_layout_nodes.store(true, Ordering::Relaxed);
+        let Response::LayoutVersioned {
+            json: Some(opaque_proj),
+            rev: opaque_rev,
+        } = daemon
+            .dispatch(&opaque_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned for opaque-only client");
+        };
+        assert!(!opaque_proj.contains("plugin_block"));
+        assert!(opaque_proj.contains("future_surface"));
+        assert!(opaque_proj.contains("future_card"));
+        // Still cannot overwrite while stored layout contains plugin blocks.
+        assert!(
+            daemon
+                .dispatch(
+                    &opaque_only,
+                    Request::SetLayoutIfMatch {
+                        json: opaque_proj,
+                        expected_rev: opaque_rev,
+                    }
+                )
+                .is_err()
+        );
+
+        // When stored layout has opaque nodes and no plugin blocks, opaque-only round-trips safely.
+        let opaque_only_layout = serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "title": "Future",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": 1 },
+                        "second": { "type": "future_surface", "id": "fut-2", "meta": 99 }
+                    },
+                    "focused": 1,
+                    "floating_order": [{ "type": "future_card", "id": "fc-2" }]
+                }]
+            }]
+        })
+        .to_string();
+        daemon
+            .dispatch(
+                &full,
+                Request::SetLayout {
+                    json: opaque_only_layout,
+                },
+            )
+            .unwrap();
+        let Response::LayoutVersioned {
+            json: Some(seen),
+            rev: seen_rev,
+        } = daemon
+            .dispatch(&opaque_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        let edited = seen.replace("\"Future\"", "\"Future Renamed\"");
+        daemon
+            .dispatch(
+                &opaque_only,
+                Request::SetLayoutIfMatch {
+                    json: edited,
+                    expected_rev: seen_rev,
+                },
+            )
+            .unwrap();
+        let Response::Layout(Some(after)) = daemon.dispatch(&full, Request::GetLayout).unwrap()
+        else {
+            panic!("expected full layout after opaque-only edit");
+        };
+        assert!(after.contains("Future Renamed"));
+        assert!(after.contains("future_surface"));
+        assert!(after.contains("future_card"));
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_block_capable_client_preserves_plugin_block_across_versioned_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-web-block-layout-edit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (web, _wrx) = make_desktop_app_client(&daemon);
+        web.plugin_block_layout.store(true, Ordering::Relaxed);
+
+        let pane = daemon
+            .create_pane(thurm_proto::CreatePane::default(), None)
+            .unwrap();
+        let initial = serde_json::json!({
+            "windows": [{
+                "workspace": 1,
+                "selected_tab": 0,
+                "tabs": [{
+                    "title": "Mixed",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": pane },
+                        "second": {
+                            "type": "plugin_block",
+                            "id": "blk-w",
+                            "plugin": "plugin:demo",
+                            "kind": "board",
+                            "title": "Board"
+                        }
+                    },
+                    "focused": pane
+                }]
+            }]
+        })
+        .to_string();
+
+        daemon
+            .dispatch(&web, Request::SetLayout { json: initial })
+            .unwrap();
+        let Response::LayoutVersioned {
+            json: Some(loaded),
+            rev,
+        } = daemon.dispatch(&web, Request::GetLayoutVersioned).unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        let mut parsed: Layout = serde_json::from_str(&loaded).unwrap();
+        assert!(parsed.has_plugin_blocks());
+        if let thurm_proto::LayoutNode::Split { ratio, .. } = &mut parsed.windows[0].tabs[0].root {
+            *ratio = 0.65;
+        }
+        let updated = serde_json::to_string(&parsed).unwrap();
+        let Response::LayoutUpdate { applied, .. } = daemon
+            .dispatch(
+                &web,
+                Request::SetLayoutIfMatch {
+                    json: updated,
+                    expected_rev: rev,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected LayoutUpdate");
+        };
+        assert!(applied);
+        let Response::Layout(Some(after)) = daemon.dispatch(&web, Request::GetLayout).unwrap()
+        else {
+            panic!("expected updated layout");
+        };
+        assert!(after.contains("blk-w"));
+        assert!(after.contains("0.65"));
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_status_since_capability_negotiation() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pane-status-since-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let p = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let expected_uid = daemon.pane(p).unwrap().state.lock().uid.clone().unwrap();
+        let mut agent = agent(AgentStatus::NeedsInput, None);
+        agent.updated_at_ms = Some(1_800_000_000_500);
+        agent.status_since_ms = Some(1_800_000_000_100);
+        {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            st.info.agent = Some(agent);
+        }
+
+        // 1. Client with both CAP_AGENT_STATUS_SINCE and CAP_PANE_UID gets PaneStatus/PanesWithStatus with uid.
+        let (status_uid, rx_status_uid) = daemon.add_client();
+        let Response::Hello { capabilities, .. } = daemon
+            .dispatch(
+                &status_uid,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "status-uid".into(),
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_PANE_UID.into(),
+                        thurm_proto::CAP_AGENT_STATUS_SINCE.into(),
+                    ],
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Response::Hello");
+        };
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE));
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PANE_UID));
+
+        let Response::PanesWithStatus(list) =
+            daemon.dispatch(&status_uid, Request::ListPanes).unwrap()
+        else {
+            panic!("expected Response::PanesWithStatus");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].info.id, p);
+        assert_eq!(list[0].status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(list[0].updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(list[0].uid.as_deref(), Some(expected_uid.as_str()));
+
+        let Response::PaneStatus(single) = daemon
+            .dispatch(&status_uid, Request::PaneInfo { pane: p })
+            .unwrap()
+        else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(single.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(single.uid.as_deref(), Some(expected_uid.as_str()));
+
+        // 2. Client with CAP_AGENT_STATUS_SINCE alone receives PaneStatus with uid: None.
+        let (status_only, _rx_status_only) = daemon.add_client();
+        daemon
+            .dispatch(
+                &status_only,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "status-only".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_AGENT_STATUS_SINCE.into()],
+                },
+            )
+            .unwrap();
+        let Response::PaneStatus(no_uid) = daemon
+            .dispatch(&status_only, Request::PaneInfo { pane: p })
+            .unwrap()
+        else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(no_uid.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(no_uid.uid, None);
+
+        // 3. Client with only CAP_PANE_UID continues receiving PaneIdentity / PanesWithIdentity.
+        let (uid_only, rx_uid_only) = daemon.add_client();
+        daemon
+            .dispatch(
+                &uid_only,
+                Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "uid-only".into(),
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PANE_UID.into()],
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            daemon.dispatch(&uid_only, Request::ListPanes).unwrap(),
+            Response::PanesWithIdentity(_)
+        ));
+        assert!(matches!(
+            daemon.dispatch(&uid_only, Request::PaneInfo { pane: p }).unwrap(),
+            Response::PaneIdentity(_)
+        ));
+
+        // 4. Broadcast routes Event::PaneStatus to status clients and Event::PaneIdentity to uid-only clients.
+        let outgoing = {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            Outgoing::pane_info(&mut st)
+        };
+        daemon.broadcast_outgoing(outgoing, true);
+        match rx_status_uid.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneStatus(ps)) => {
+                assert_eq!(ps.info.id, p);
+                assert_eq!(ps.status_since_ms, Some(1_800_000_000_100));
+                assert_eq!(ps.uid.as_deref(), Some(expected_uid.as_str()));
+            }
+            other => panic!("expected Event::PaneStatus, got {other:?}"),
+        }
+        match rx_uid_only.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.info.id, p);
+                assert_eq!(pi.uid, expected_uid);
+            }
+            other => panic!("expected Event::PaneIdentity, got {other:?}"),
+        }
+
+        // 5. Title-only Outgoing::pane_titles also routes as Event::PaneStatus to status clients.
+        let title_outgoing = {
+            let pane_arc = daemon.pane(p).unwrap();
+            let mut st = pane_arc.state.lock();
+            st.shell_title = Some("vim main.rs".into());
+            Outgoing::pane_titles(&mut st)
+        };
+        daemon.broadcast_outgoing(title_outgoing, true);
+        match rx_status_uid.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneStatus(ps)) => {
+                assert_eq!(ps.info.id, p);
+                assert_eq!(ps.status_since_ms, Some(1_800_000_000_100));
+                assert_eq!(ps.shell_title.as_deref(), Some("vim main.rs"));
+            }
+            other => panic!("expected title-only Event::PaneStatus, got {other:?}"),
+        }
+        match rx_uid_only.try_recv().unwrap() {
+            ServerMessage::Event(Event::PaneIdentity(pi)) => {
+                assert_eq!(pi.shell_title.as_deref(), Some("vim main.rs"));
+            }
+            other => panic!("expected title-only Event::PaneIdentity, got {other:?}"),
+        }
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

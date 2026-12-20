@@ -1093,15 +1093,364 @@ impl Daemon {
         }]
     }
 
+    /// Reset `pane`'s `AgentStream` into live ACP mode and broadcast reset deltas.
+    #[allow(dead_code)]
+    pub(crate) fn reset_acp_stream(
+        &self,
+        pane_id: PaneId,
+        generation: u64,
+        agent_kind: &str,
+        session_id: Option<&str>,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        self.reset_acp_stream_for_pane(&pane, generation, agent_kind, session_id);
+    }
+
+    /// Reset a specific `Arc<Pane>`'s `AgentStream` into live ACP mode (startup installation).
+    /// Works during undo quarantine.
+    pub(crate) fn reset_acp_stream_for_pane(
+        &self,
+        pane: &Arc<Pane>,
+        generation: u64,
+        agent_kind: &str,
+        session_id: Option<&str>,
+    ) {
+        let mut guard = pane.agent_stream.lock();
+        let cached = guard.get_or_insert_with(|| CachedAgentStream {
+            stream: crate::agent_stream::AgentStream::new(),
+            last_used: Instant::now(),
+            acp_live: true,
+            acp_history: true,
+            acp_generation: Some(generation),
+        });
+        cached.acp_live = true;
+        cached.acp_history = true;
+        cached.acp_generation = Some(generation);
+        let (v1, v2) =
+            cached
+                .stream
+                .reset_acp(pane.id, agent_kind.to_owned(), session_id.map(str::to_owned));
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(pane, v1, v2, None, true);
+    }
+
+    /// Reset a live ACP stream in place for a rewind belonging to `generation`.
+    /// Returns `false` if the pane no longer has a live ACP stream owned by `generation`
+    /// (for example, because the session was closed or replaced while the rewind was in flight).
+    pub(crate) fn rewind_acp_stream_for_pane(
+        &self,
+        pane: &Arc<Pane>,
+        generation: u64,
+        agent_kind: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        let mut guard = pane.agent_stream.lock();
+        let Some(cached) = guard.as_mut() else {
+            return false;
+        };
+        if !cached.acp_live || cached.acp_generation != Some(generation) {
+            return false;
+        }
+        let (v1, v2) =
+            cached
+                .stream
+                .reset_acp(pane.id, agent_kind.to_owned(), session_id.map(str::to_owned));
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(pane, v1, v2, None, true);
+        true
+    }
+
+    /// Append a normalized ACP item to `pane`'s `AgentStream` and broadcast incremental deltas.
+    /// Returns the assigned monotonic `seq` for correlating rewindable user turns.
+    #[allow(dead_code)]
+    pub(crate) fn push_acp_stream_item(
+        &self,
+        pane_id: PaneId,
+        generation: u64,
+        kind: thurm_proto::AgentItemKind,
+        timestamp_ms: Option<u64>,
+    ) -> Option<u64> {
+        let pane = self.pane(pane_id)?;
+        self.push_acp_stream_item_for_pane(&pane, generation, kind, timestamp_ms)
+    }
+
+    /// Append a normalized ACP item directly onto `pane` (preserved even during undo quarantine).
+    /// Rejects late appends from generations that no longer own the live stream.
+    pub(crate) fn push_acp_stream_item_for_pane(
+        &self,
+        pane: &Arc<Pane>,
+        generation: u64,
+        kind: thurm_proto::AgentItemKind,
+        timestamp_ms: Option<u64>,
+    ) -> Option<u64> {
+        let mut guard = pane.agent_stream.lock();
+        let cached = guard.as_mut()?;
+        if !cached.acp_live || cached.acp_generation != Some(generation) {
+            return None;
+        }
+        let (v1, v2) = cached.stream.push_acp_item(pane.id, kind, timestamp_ms);
+        let seq = v2.items.first().map(|item| item.seq);
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(pane, v1, v2, None, true);
+        seq
+    }
+
+    /// Mark a pane's cached ACP stream as no longer live so subsequent transcript syncs resume
+    /// JSONL detection and the cache TTL sweep can reclaim it later while keeping `acp_history`
+    /// set so Share guests remain excluded until the ACP items are evicted or replaced.
+    /// Ignores teardown from generations that no longer own the stream.
+    pub(crate) fn mark_acp_stream_closed(&self, pane: &Arc<Pane>, generation: u64) {
+        let mut guard = pane.agent_stream.lock();
+        if let Some(cached) = guard.as_mut()
+            && cached.acp_generation == Some(generation)
+        {
+            cached.acp_live = false;
+            cached.stream.exit_acp_mode();
+            cached.last_used = Instant::now();
+        }
+    }
+
+    /// Synchronize a cached stream with a non-ACP transcript source and update provenance.
+    /// Clears `acp_history` when a closed ACP buffer is replaced by a non-ACP source so Share
+    /// guests resume receiving JSONL resets, deltas, snapshots, and pages.
+    pub(crate) fn sync_cached_agent_stream(
+        &self,
+        pane: PaneId,
+        cached: &mut CachedAgentStream,
+        source: Option<crate::agent_stream::TranscriptSource>,
+        cwd: Option<&str>,
+    ) -> (
+        Option<(thurm_proto::AgentStreamDelta, thurm_proto::AgentStreamV2Delta)>,
+        bool,
+    ) {
+        let has_non_acp_source = source.is_some();
+        let deltas = cached.stream.sync_v1_v2(pane, source, cwd);
+        if !cached.acp_live
+            && cached.acp_history
+            && has_non_acp_source
+            && deltas.as_ref().is_some_and(|(_, v2)| v2.reset)
+        {
+            cached.acp_history = false;
+            cached.acp_generation = None;
+        }
+        let is_acp = cached.acp_live
+            || cached.acp_history
+            || cached.stream.is_acp_mode()
+            || self.acp.has_session(pane);
+        (deltas, is_acp)
+    }
+
+    /// Update `pane`'s `AgentState` from a live ACP session and broadcast `PaneInfo`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn update_acp_pane_agent(
+        &self,
+        pane_id: PaneId,
+        kind: &str,
+        name: &str,
+        status: thurm_proto::AgentStatus,
+        session_id: Option<&str>,
+        permission: Option<u64>,
+        now_ms: u64,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        self.update_acp_pane_agent_for_pane(
+            &pane, kind, name, status, session_id, permission, now_ms,
+        );
+    }
+
+    /// Update `pane`'s `AgentState` directly (works during undo quarantine; skips broadcast when hidden).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_acp_pane_agent_for_pane(
+        &self,
+        pane: &Arc<Pane>,
+        kind: &str,
+        name: &str,
+        status: thurm_proto::AgentStatus,
+        session_id: Option<&str>,
+        permission: Option<u64>,
+        now_ms: u64,
+    ) {
+        let mut st = pane.state.lock();
+        let prev = st.info.agent.as_ref();
+        let turns = prev.map_or(0, |a| a.turns)
+            + u32::from(
+                matches!(status, thurm_proto::AgentStatus::Done)
+                    && !matches!(prev.map(|a| a.status), Some(thurm_proto::AgentStatus::Done)),
+            );
+        st.info.agent = Some(thurm_proto::AgentState {
+            updated_at_ms: Some(now_ms),
+            status_since_ms: Some(now_ms),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            status,
+            session_id: session_id
+                .map(str::to_owned)
+                .or_else(|| prev.and_then(|a| a.session_id.clone())),
+            message: None,
+            turn_ms: None,
+            turns,
+            hooked: true,
+            topic: prev.and_then(|a| a.topic.clone()),
+            permission,
+        });
+        if !st.is_hidden() {
+            self.broadcast_pane_info(&mut st, false);
+        }
+    }
+
+    /// Clear `pane`'s `AgentState` when an ACP session closes explicitly (or exits).
+    pub(crate) fn clear_acp_pane_agent(&self, pane: &Arc<Pane>, kind: &str) {
+        let mut st = pane.state.lock();
+        if st.info.agent.as_ref().is_some_and(|a| a.kind == kind) {
+            st.info.agent = None;
+            if !st.is_hidden() {
+                self.broadcast_pane_info(&mut st, false);
+            }
+        }
+    }
+
+    pub(crate) fn client_receives_acp_notices(c: &Client) -> bool {
+        if c.gone.load(Ordering::Relaxed) || c.is_share_or_pending() {
+            return false;
+        }
+        let has_trusted_ui =
+            c.remote_ext_ui.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed);
+        if c.is_verified_local_peer() {
+            c.ext.load(Ordering::Relaxed) || c.ext_ui.load(Ordering::Relaxed) || has_trusted_ui
+        } else {
+            has_trusted_ui
+        }
+    }
+
+    /// Affirmative recipient check for ACP permission prompt details: verified local peers or
+    /// trusted remote/mobile UI clients only, never pending/authenticated Share guests or
+    /// uninitialized/plain remote connections.
+    pub(crate) fn client_receives_acp_permission_details(c: &Client) -> bool {
+        if c.gone.load(Ordering::Relaxed) || c.is_share_or_pending() {
+            return false;
+        }
+        c.is_verified_local_peer()
+            || c.remote_ext_ui.load(Ordering::Relaxed)
+            || c.mobile_ext_ui.load(Ordering::Relaxed)
+    }
+
+    fn replay_pending_acp_permission(
+        client: &Client,
+        state: &thurm_proto::ext::AcpStateNotice,
+    ) {
+        if let Some(perm_id) = state.pending_permission_id
+            && client.pending_prompt.load(Ordering::Relaxed)
+            && Self::client_receives_acp_permission_details(client)
+        {
+            let body = state
+                .pending_permission_title
+                .clone()
+                .unwrap_or_else(|| "Permission requested".into());
+            client.send(ServerMessage::Event(Event::NotifyPrompt {
+                pane: state.pane,
+                title: state.agent.clone(),
+                body,
+                permission: Some(perm_id),
+                sound: None,
+                request: state.pending_permission_request.clone(),
+            }));
+        }
+    }
+
+    /// Broadcast an ACP permission prompt strictly to verified local peers or trusted
+    /// remote/mobile UI clients (never Share, pending Share, uninitialized, or plain remote clients).
+    pub(crate) fn broadcast_acp_permission_prompt(
+        &self,
+        pane: PaneId,
+        title: String,
+        body: String,
+        permission: u64,
+        request: Option<String>,
+    ) {
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            if !Self::client_receives_acp_permission_details(&c) {
+                continue;
+            }
+            c.send(ServerMessage::Event(Event::NotifyPrompt {
+                pane,
+                title: title.clone(),
+                body: body.clone(),
+                permission: Some(permission),
+                sound: None,
+                request: request.clone(),
+            }));
+        }
+    }
+
+    /// Broadcast an `Event::Ext` notice to eligible connected extension/UI clients (never Share guests).
+    pub(crate) fn broadcast_acp_notice(&self, state: &thurm_proto::ext::AcpStateNotice) {
+        let Ok(payload) = serde_json::to_string(state) else {
+            return;
+        };
+        let clients: Vec<_> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| Self::client_receives_acp_notices(c))
+            .cloned()
+            .collect();
+        for c in clients {
+            c.send(ServerMessage::Event(Event::Ext {
+                name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+                payload: payload.clone(),
+            }));
+        }
+    }
+
+    /// Replay the active ACP notice (and pending permission request details) for `pane` to `client` if eligible.
+    pub(crate) fn send_acp_notice_for_pane_to(&self, client: &Client, pane: PaneId) {
+        if !Self::client_receives_acp_notices(client) {
+            return;
+        }
+        let Some(state) = self.acp.notice_for_pane(pane) else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_string(&state) else {
+            return;
+        };
+        client.send(ServerMessage::Event(Event::Ext {
+            name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+            payload,
+        }));
+        Self::replay_pending_acp_permission(client, &state);
+    }
+
+    /// Replay all active ACP notices (and pending permission request details) to a newly connected eligible client.
+    pub(crate) fn send_active_acp_notices_to(&self, client: &Client) {
+        if !Self::client_receives_acp_notices(client) {
+            return;
+        }
+        for state in self.acp.active_notices() {
+            if let Ok(payload) = serde_json::to_string(&state) {
+                client.send(ServerMessage::Event(Event::Ext {
+                    name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+                    payload,
+                }));
+                Self::replay_pending_acp_permission(client, &state);
+            }
+        }
+    }
+
     /// Broadcast an incremental `AgentStreamDelta` to subscribed clients while the caller still
     /// holds `pane.agent_stream` (strictly preserving `pane.agent_stream` -> `pane.state` ->
     /// `self.clients` lock order and preventing delta reordering).
-    pub(super) fn broadcast_agent_stream_delta(
+    pub(crate) fn broadcast_agent_stream_delta(
         &self,
         pane: &Arc<Pane>,
         delta_v1: thurm_proto::AgentStreamDelta,
         delta_v2: thurm_proto::AgentStreamV2Delta,
         exclude_client: Option<u64>,
+        is_acp: bool,
     ) {
         let subs: Vec<(u64, super::AgentStreamVersion)> = {
             let st = pane.state.lock();
@@ -1121,7 +1470,10 @@ impl Daemon {
             let clients = self.clients.lock();
             subs.into_iter()
                 .filter_map(|(id, ver)| clients.get(&id).cloned().map(|c| (c, ver)))
-                .filter(|(c, _)| c.agent_stream.load(Ordering::Relaxed))
+                .filter(|(c, _)| {
+                    c.agent_stream.load(Ordering::Relaxed)
+                        && (!is_acp || !c.is_share_or_pending())
+                })
                 .collect()
         };
         for (c, ver) in targets {
@@ -1157,7 +1509,7 @@ impl Daemon {
 
     /// Subscribe `client` to `pane`'s v2 agent stream (with [`AgentMediaRef`] attachments).
     /// Inserts `AgentStreamVersion::V2` strictly per subscription regardless of `Hello` flags.
-    pub(super) fn subscribe_agent_v2_inner(
+    pub(crate) fn subscribe_agent_v2_inner(
         self: &Arc<Self>,
         client: &Arc<Client>,
         pane: PaneId,
@@ -1181,6 +1533,9 @@ impl Daemon {
         build_snapshot: impl FnOnce(&mut crate::agent_stream::AgentStream) -> S,
         on_snapshot: impl FnOnce(S),
     ) -> Result<S, String> {
+        if client.is_share_or_pending() && self.acp.has_session(pane) {
+            return Err("ACP transcripts are not available to share guests".into());
+        }
         let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
         let (p, pre_token) = self.with_pane(pane, |p, st| {
             // Opening a pane in Agent view reads it without taking terminal resize ownership.
@@ -1249,14 +1604,29 @@ impl Daemon {
             let cached = guard.get_or_insert_with(|| CachedAgentStream {
                 stream: crate::agent_stream::AgentStream::new(),
                 last_used: Instant::now(),
+                acp_live: false,
+                acp_history: false,
+                acp_generation: None,
             });
-            let deltas = cached
-                .stream
-                .sync_v1_v2(pane, resolved.source, resolved.cwd.as_deref());
+            let live_acp = cached.acp_live
+                || cached.stream.is_acp_mode()
+                || self.acp.has_session(pane);
+            if client.is_share_or_pending() && live_acp {
+                return Err("ACP transcripts are not available to share guests".into());
+            }
+            let (deltas, is_acp) = self.sync_cached_agent_stream(
+                pane,
+                cached,
+                resolved.source,
+                resolved.cwd.as_deref(),
+            );
             cached.last_used = Instant::now();
+            if client.is_share_or_pending() && is_acp {
+                return Err("ACP transcripts are not available to share guests".into());
+            }
             let snap = build_snapshot(&mut cached.stream);
             if let Some((delta_v1, delta_v2)) = deltas {
-                self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
+                self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id), is_acp);
             }
             on_snapshot(snap.clone());
             let mut st = p.state.lock();
@@ -1298,6 +1668,7 @@ impl Daemon {
         if deferred || (will_subscribe && subscribed) {
             self.schedule_agent_stream_delta(&p);
         }
+        self.send_acp_notice_for_pane_to(client, pane);
         Ok(snap)
     }
 
@@ -1488,14 +1859,19 @@ impl Daemon {
         let cached = guard.get_or_insert_with(|| CachedAgentStream {
             stream: crate::agent_stream::AgentStream::new(),
             last_used: Instant::now(),
+            acp_live: false,
+            acp_history: false,
+            acp_generation: None,
         });
+        let (deltas, is_acp) = self.sync_cached_agent_stream(
+            pane.id,
+            cached,
+            resolved.source,
+            resolved.cwd.as_deref(),
+        );
         cached.last_used = Instant::now();
-        if let Some((delta_v1, delta_v2)) =
-            cached
-                .stream
-                .sync_v1_v2(pane.id, resolved.source, resolved.cwd.as_deref())
-        {
-            self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None);
+        if let Some((delta_v1, delta_v2)) = deltas {
+            self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None, is_acp);
         }
         drop(guard);
         if !nonblocking {
@@ -1530,11 +1906,11 @@ pub(super) struct ResolvedTranscript {
     pub(super) cwd: Option<String>,
 }
 
-pub(super) fn sweep_expired_agent_stream(pane: &Arc<Pane>) {
+pub(crate) fn sweep_expired_agent_stream(pane: &Arc<Pane>) {
     if let Some(mut guard) = pane.agent_stream.try_lock()
-        && guard
-            .as_ref()
-            .is_some_and(|c| c.last_used.elapsed() >= AGENT_STREAM_CACHE_TTL)
+        && guard.as_ref().is_some_and(|c| {
+            !c.acp_live && !c.stream.is_acp_mode() && c.last_used.elapsed() >= AGENT_STREAM_CACHE_TTL
+        })
     {
         *guard = None;
     }

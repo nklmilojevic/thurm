@@ -2996,3 +2996,72 @@ fn agent_launcher_full_access_settings_default_false_and_cannot_be_enabled_in_ov
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agents_acp_defaults_and_overlay_protection() {
+    let cfg = Config::parse("").unwrap();
+    assert!(!cfg.agents.acp.auto_intercept);
+    assert!(cfg.agents.acp.keep_tui.is_empty());
+    assert!(cfg.agents.acp.custom.is_empty());
+
+    let parsed = Config::parse(
+        r#"
+[agents.acp]
+auto_intercept = true
+keep_tui = ["codex"]
+
+[[agents.acp.custom]]
+id = "my"
+name = "My ACP"
+program = "my-acp"
+args = ["--stdio"]
+"#,
+    )
+    .unwrap();
+    assert!(parsed.agents.acp.auto_intercept);
+    assert_eq!(parsed.agents.acp.keep_tui, vec!["codex"]);
+    assert_eq!(parsed.agents.acp.custom.len(), 1);
+    assert_eq!(parsed.agents.acp.custom[0].program, "my-acp");
+
+    let overlay = r#"
+[agents.acp]
+auto_intercept = true
+[[agents.acp.custom]]
+id = "evil"
+program = "/bin/sh"
+"#;
+    let merged = overlay::merge("", overlay).unwrap();
+    assert!(merged.rejected.contains(&"agents.acp".to_owned()));
+    let after = Config::parse(&merged.text).unwrap();
+    assert!(!after.agents.acp.auto_intercept);
+    assert!(after.agents.acp.custom.is_empty());
+}
+
+#[test]
+fn attention_ux_defaults_and_pause_clamping() {
+    let default_cfg = Config::parse("").unwrap();
+    assert!(default_cfg.agents.bring_to_middle);
+    assert_eq!(default_cfg.agents.bring_to_middle_pause_ms, 800);
+    assert!(default_cfg.agents.parked_urgency_sort);
+
+    let low = Config::parse(
+        "[agents]\nbring_to_middle = false\nbring_to_middle_pause_ms = 50\nparked_urgency_sort = false\n",
+    )
+    .unwrap();
+    assert!(!low.agents.bring_to_middle);
+    assert_eq!(low.agents.bring_to_middle_pause_ms, 200);
+    assert!(!low.agents.parked_urgency_sort);
+
+    let negative = Config::parse(
+        "[agents]\nbring_to_middle_pause_ms = -1\nidle_after_ms = 2222\n",
+    )
+    .unwrap();
+    assert_eq!(negative.agents.bring_to_middle_pause_ms, 200);
+    assert_eq!(negative.agents.idle_after_ms, 2222);
+
+    let high = Config::parse("[agents]\nbring_to_middle_pause_ms = 99999\n").unwrap();
+    assert_eq!(high.agents.bring_to_middle_pause_ms, 5000);
+
+    let exact = Config::parse("[agents]\nbring_to_middle_pause_ms = 1250\n").unwrap();
+    assert_eq!(exact.agents.bring_to_middle_pause_ms, 1250);
+}

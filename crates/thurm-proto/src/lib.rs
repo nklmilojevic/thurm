@@ -487,6 +487,11 @@ pub const CAP_PANE_TITLES: &str = "pane-titles";
 /// `updated_at_ms` and `shell_title`.
 pub const CAP_PANE_UID: &str = "pane-uid";
 
+/// The client accepts `PaneStatus` events and responses in place of `PaneInfo` /
+/// `PaneActivity` / `PaneTitles` / `PaneIdentity`, carrying `status_since_ms` alongside
+/// `updated_at_ms`, `shell_title`, and optional non-reused per-pane `uid`.
+pub const CAP_AGENT_STATUS_SINCE: &str = "agent-status-since";
+
 /// Maximum UTF-8 byte length of a per-pane session identity (`PaneIdentity::uid`).
 pub const MAX_PANE_UID_BYTES: usize = 64;
 
@@ -660,10 +665,16 @@ pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
 /// injecting PTY keystrokes before the prompt UI mounts.
 pub const CAP_HOOK_DECISION: &str = "hook-decision";
 
-/// The client understands `plugin_block` layout nodes, floating plugin blocks, and opaque
-/// future layout nodes. Clients without this capability receive a legacy projection without
-/// plugin block surfaces or unknown nodes so older typed decoders do not reject the layout.
+/// The client understands `plugin_block` layout nodes and floating plugin blocks.
+/// Clients without this capability receive a legacy projection without plugin block surfaces
+/// so older typed decoders do not reject the layout.
 pub const CAP_PLUGIN_BLOCK_LAYOUT: &str = "plugin-block-layout";
+
+/// The client preserves unrecognized future layout node types and unknown `floating_order`
+/// references without rejecting the layout or dropping them on write. Clients without this
+/// capability receive layouts with unknown nodes projected out and cannot overwrite a layout
+/// that contains them.
+pub const CAP_OPAQUE_LAYOUT_NODES: &str = "opaque-layout-nodes";
 
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
 pub const MAX_BROWSER_URL_BYTES: usize = 8192;
@@ -2182,6 +2193,12 @@ pub enum Response {
     /// Native allow/deny outcome returned to a synchronous permission hook
     /// ([`Request::AgentHookWithDecision`], [`CAP_HOOK_DECISION`]).
     HookDecision(HookDecision),
+    /// Pane snapshot with status episode start timestamp, activity timestamp, preserved shell
+    /// title, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PaneStatus(PaneStatus),
+    /// Pane list with status episode start timestamps, activity timestamps, preserved shell
+    /// titles, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PanesWithStatus(Vec<PaneStatus>),
 }
 
 /// Native allow/deny decision returned by [`Request::AgentHookWithDecision`].
@@ -2637,6 +2654,40 @@ pub enum Event {
     /// Pane snapshot with non-reused per-pane identity, activity timestamp, and preserved shell
     /// title ([`CAP_PANE_UID`]).
     PaneIdentity(PaneIdentity),
+    /// Pane snapshot with status episode start timestamp, activity timestamp, preserved shell
+    /// title, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PaneStatus(PaneStatus),
+}
+
+/// An extended pane snapshot carrying `status_since_ms` (when the current agent status run
+/// began) alongside `PaneInfo`, activity timestamp, preserved `shell_title`, and optional `uid`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PaneStatus {
+    pub info: PaneInfo,
+    pub updated_at_ms: Option<u64>,
+    /// Raw terminal/shell title (OSC 0/2) when non-empty, preserved even when
+    /// `info.title` carries an agent's generated or renamed `topic`.
+    pub shell_title: Option<String>,
+    /// Non-reused per-pane identifier when negotiated and available (`CAP_PANE_UID`).
+    pub uid: Option<String>,
+    /// When the current agent status run began (Unix ms). Stays unchanged across metadata-only
+    /// updates (topic, message, turn_ms, first-arriving session_id) and strictly advances on
+    /// every new run or status transition.
+    pub status_since_ms: Option<u64>,
+}
+
+impl PaneStatus {
+    pub fn from_info(info: PaneInfo, shell_title: Option<String>, uid: Option<String>) -> Self {
+        let updated_at_ms = info.agent.as_ref().and_then(|a| a.updated_at_ms);
+        let status_since_ms = info.agent.as_ref().and_then(|a| a.status_since_ms);
+        Self {
+            info,
+            updated_at_ms,
+            shell_title,
+            uid,
+            status_since_ms,
+        }
+    }
 }
 
 /// An extended pane snapshot carrying a non-reused per-pane session identity (`uid`) alongside
@@ -6740,5 +6791,95 @@ mod tests {
             panic!("expected HookDecision::Deny");
         };
         assert_eq!(reason.as_deref(), Some("Blocked by policy"));
+    }
+
+    #[test]
+    fn pane_status_wire_compat_and_cap_name() {
+        assert_eq!(CAP_AGENT_STATUS_SINCE, "agent-status-since");
+        assert!(
+            !CAPABILITIES.contains(&CAP_AGENT_STATUS_SINCE),
+            "CAP_AGENT_STATUS_SINCE is opt-in and must stay outside shared CAPABILITIES"
+        );
+        let info = PaneInfo {
+            id: 9,
+            title: "claude".into(),
+            alive: true,
+            agent: Some(AgentState {
+                updated_at_ms: Some(1_800_000_000_500),
+                status_since_ms: Some(1_800_000_000_100),
+                name: "Claude Code".into(),
+                kind: "claude".into(),
+                status: AgentStatus::NeedsInput,
+                session_id: Some("sess-1".into()),
+                message: Some("Which option?".into()),
+                turn_ms: None,
+                turns: 2,
+                hooked: true,
+                topic: Some("Review".into()),
+                permission: None,
+            }),
+            ..Default::default()
+        };
+        let status = PaneStatus::from_info(
+            info,
+            Some("zsh ~/code".into()),
+            Some("0123456789abcdef".into()),
+        );
+        assert_eq!(status.updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(status.status_since_ms, Some(1_800_000_000_100));
+
+        let resp = Response::PaneStatus(status.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(
+            resp_bytes[0], 63,
+            "Response::PaneStatus postcard wire tag must stay pinned at 63"
+        );
+        let Response::PaneStatus(decoded) = postcard::from_bytes(&resp_bytes).unwrap() else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(decoded.info.id, 9);
+        assert_eq!(decoded.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(decoded.updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(decoded.shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(decoded.uid.as_deref(), Some("0123456789abcdef"));
+
+        let list_resp = Response::PanesWithStatus(vec![status.clone()]);
+        let list_bytes = postcard::to_allocvec(&list_resp).unwrap();
+        assert_eq!(
+            list_bytes[0], 64,
+            "Response::PanesWithStatus postcard wire tag must stay pinned at 64"
+        );
+        let Response::PanesWithStatus(list_decoded) = postcard::from_bytes(&list_bytes).unwrap()
+        else {
+            panic!("expected Response::PanesWithStatus");
+        };
+        assert_eq!(list_decoded.len(), 1);
+        assert_eq!(list_decoded[0].status_since_ms, Some(1_800_000_000_100));
+
+        let ev = Event::PaneStatus(status.clone());
+        let ev_bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(
+            ev_bytes[0], 42,
+            "Event::PaneStatus postcard wire tag must stay pinned at 42"
+        );
+        let Event::PaneStatus(ev_decoded) = postcard::from_bytes(&ev_bytes).unwrap() else {
+            panic!("expected Event::PaneStatus");
+        };
+        assert_eq!(ev_decoded.status_since_ms, Some(1_800_000_000_100));
+
+        let json_val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            json_val["PaneStatus"]["status_since_ms"].as_u64(),
+            Some(1_800_000_000_100)
+        );
+        assert_eq!(
+            json_val["PaneStatus"]["updated_at_ms"].as_u64(),
+            Some(1_800_000_000_500)
+        );
+        assert!(
+            json_val["PaneStatus"]["info"]["agent"]
+                .get("status_since_ms")
+                .is_none()
+        );
     }
 }

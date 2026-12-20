@@ -314,6 +314,12 @@ idle_after_ms = 1500
 session_titles = true
 # Default view for panes running a supported coding agent: "terminal" or "chat".
 default_view = "terminal"
+# Surface background agents waiting for permission or input in a centered overlay stack.
+bring_to_middle = true
+# Milliseconds to wait after the last keystroke before surfacing a waiting agent (200 to 5000).
+bring_to_middle_pause_ms = 800
+# Order minimized floating pane chips by urgency (permission, question, failed, done, working).
+parked_urgency_sort = true
 # Launch presets for the command palette (default: every detected agent CLI on PATH).
 # presets = [{ name = "Claude (plan mode)", command = ["claude", "--permission-mode", "plan"] }]
 # Add Thurm's status hooks to Claude Code's / Codex's settings when one is launched without
@@ -367,6 +373,20 @@ launcher_allow_remote_full_access = false
 # allow_outside_repo = false        # opt-in: allow paths outside the git repo
 # allow_shell_operators = false     # opt-in: allow pipes, &&, ;, redirections, subshells
 # allow_destructive = false         # opt-in: allow destructive commands or wrappers
+
+# Host-only ACP (Agent Client Protocol) agent chat settings.
+# Protected: only read from `config.toml`; ignored in `settings.toml` overlays.
+# [agents.acp]
+# auto_intercept = false            # opt-in: wrap agent CLIs in new Thurm shells to open ACP chat
+# keep_tui = []                     # agent ids kept in their native TUI when auto_intercept is true
+#
+# Define custom ACP-speaking agent adapters (ids must be unique and not collide with built-ins):
+# [[agents.acp.custom]]
+# id = "my-acp-agent"
+# name = "My ACP Agent"
+# program = "my-acp-agent"
+# args = ["--acp"]
+# env = { MY_FLAG = "1" }           # optional environment overrides
 
 [programs]
 # Show known programs (Neovim, Node, htop…) with an icon for their kind in pane headers and

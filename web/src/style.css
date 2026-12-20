@@ -2011,6 +2011,12 @@ dialog.chat-lightbox::backdrop {
 .widget-btn:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .widget-btn-icon { flex: none; font-size: 11px; }
 
+.plugin-block-live {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
 .widget-block-body {
   display: flex;
   flex-direction: column;
@@ -2020,7 +2026,23 @@ dialog.chat-lightbox::backdrop {
   flex: 1;
   min-height: 0;
 }
+.widget-block-body > * {
+  flex-shrink: 0;
+}
+.widget-block-error {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--error) 12%, var(--surface));
+  color: var(--error);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .widget-block-dock {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

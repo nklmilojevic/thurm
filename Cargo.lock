@@ -4485,6 +4485,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurm-acp"
+version = "0.40.0"
+dependencies = [
+ "crossbeam-channel",
+ "libc",
+ "log",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thurm-config",
+]
+
+[[package]]
 name = "thurm-cli"
 version = "0.40.0"
 dependencies = [
@@ -4500,6 +4514,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "thurm-acp",
  "thurm-client",
  "thurm-config",
  "thurm-direct",
@@ -4563,6 +4578,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
+ "thurm-acp",
  "thurm-client",
  "thurm-config",
  "thurm-ffi",

@@ -249,7 +249,7 @@ final class RestoredBannerView: NSView {
     override func scrollWheel(with event: NSEvent) {}
 }
 
-private final class DockIntrinsicTrackingHostingView<Content: View>: NSHostingView<Content> {
+final class DockIntrinsicTrackingHostingView<Content: View>: NSHostingView<Content> {
     var onIntrinsicSizeChanged: (() -> Void)?
 
     override func invalidateIntrinsicContentSize() {

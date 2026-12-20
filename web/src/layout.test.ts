@@ -6,6 +6,7 @@ import {
   type Rect,
   type SplitDir,
   addTab,
+  canonicalBlockHost,
   containsLocalPane,
   containsPluginBlock,
   describePanePlacement,
@@ -226,6 +227,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
+    siblingSubtree: '["b","","blk-1"]',
     dir: "right",
     ratio: 0.5,
     wasFirst: true,
@@ -259,6 +261,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
+    siblingSubtree: '["b","","blk-1"]',
     dir: "down",
     ratio: 0.3,
     wasFirst: false,
@@ -569,4 +572,106 @@ test("tabsOf retains standalone plugin block tabs", () => {
   const found = tabsOf(layout);
   expect(found.length).toBe(1);
   expect(found[0].title).toBe("Board");
+});
+
+test("reinsertPane matches exact sibling subtree instead of enclosing split with browser", () => {
+  const twoBlocks = split(
+    "down",
+    0.5,
+    { type: "plugin_block", id: "blk-a", plugin: "plugin:demo", kind: "notes" },
+    { type: "plugin_block", id: "blk-b", plugin: "plugin:demo", kind: "notes" },
+  );
+  const inner = split("right", 0.4, pane(20), twoBlocks);
+  const browser: LayoutNode = { type: "browser", id: "br-1", url: "https://example.com" };
+  const outer = split("right", 0.3, browser, inner);
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [{ title: "Mixed", root: outer, focused: 20 }],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+  };
+  const placement = describePanePlacement(layout, 20);
+  const removed = removePane(layout, 20);
+  expect(removed.windows[0].tabs[0].root).toEqual(split("right", 0.3, browser, twoBlocks));
+  const restored = reinsertPane(removed, 20, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual(outer);
+});
+
+test("deeply nested block sibling fingerprint encodes once and round-trips undo", () => {
+  expect(canonicalBlockHost(undefined)).toBeUndefined();
+  expect(canonicalBlockHost("")).toBeUndefined();
+  expect(canonicalBlockHost("local")).toBeUndefined();
+  expect(canonicalBlockHost("box")).toBe("box");
+
+  let deep: LayoutNode = pluginBlock("blk-leaf", "plugin:demo", "notes", "Leaf");
+  for (let i = 0; i < 60; i++) {
+    deep = split("right", 0.5, deep, pluginBlock(`blk-${i}`, "plugin:demo", "notes", `N${i}`));
+  }
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [{ root: split("down", 0.25, pane(7), deep), focused: 7 }],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const placement = describePanePlacement(layout, 7);
+  expect(placement?.kind).toBe("split_block");
+  if (placement?.kind === "split_block") {
+    expect((placement.siblingSubtree?.length ?? 0) < 10_000).toBe(true);
+  }
+  const afterClose = removePane(layout, 7);
+  const restored = reinsertPane(afterClose, 7, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual(split("down", 0.25, pane(7), deep));
+});
+
+test("reinsertPane matches local block sibling after explicit local host is omitted", () => {
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            root: split(
+              "right",
+              0.4,
+              pane(11),
+              { ...pluginBlock("blk-local", "plugin:demo", "notes", "Local"), host: "local" },
+            ),
+            focused: 11,
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const placement = describePanePlacement(layout, 11);
+  expect(placement?.kind).toBe("split_block");
+  if (placement?.kind === "split_block") {
+    expect(placement.siblingBlockHost).toBeUndefined();
+  }
+  const afterClose = removePane(layout, 11);
+  const omittedHostLayout: RawLayout = {
+    ...afterClose,
+    windows: [
+      {
+        ...afterClose.windows[0],
+        tabs: [{ root: pluginBlock("blk-local", "plugin:demo", "notes", "Local"), focused: 0 }],
+      },
+    ],
+  };
+  const restored = reinsertPane(omittedHostLayout, 11, placement);
+  expect(restored.windows[0].tabs).toHaveLength(1);
+  expect(restored.windows[0].tabs[0].root).toEqual(
+    split("right", 0.4, pane(11), pluginBlock("blk-local", "plugin:demo", "notes", "Local")),
+  );
 });

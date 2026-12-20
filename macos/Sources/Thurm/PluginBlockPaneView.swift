@@ -98,9 +98,13 @@ final class PluginBlockPaneController: NSViewController {
     private var model: PluginBlockViewModel
     private var hostingView: NSHostingView<PluginBlockSwiftUIView>?
     private var hadInitialInfo: Bool
+    private var keyErrorClearWorkItem: DispatchWorkItem?
     var onClose: ((String) -> Void)?
     var onDismissUnavailable: ((String) -> Void)?
     var onFocus: (() -> Void)?
+
+    var displayedKeyError: String? { model.keyError }
+    var isUnavailable: Bool { model.isUnavailable }
 
     init(spec: PluginBlockSpec, initialInfo: PluginBlockInfo? = nil, initiallyUnavailable: Bool = false) {
         self.blockID = spec.id
@@ -159,18 +163,21 @@ final class PluginBlockPaneController: NSViewController {
         model.closeError = nil
         let host = spec.effectiveHost
         let id = blockID
-        Extensions.shared.closeBlock(host: host, id: id) { [weak self] error in
+        Extensions.shared.closeBlock(host: host, id: id) { [weak self] result in
             guard let self else { return }
             self.model.isClosing = false
-            if let error {
+            switch result {
+            case .closed:
+                self.onClose?(self.blockID)
+            case .superseded:
+                return
+            case .failed(let error):
                 let message = PluginWidgetSanitizer.sanitizeText(
                     error.isEmpty ? "Failed to close block." : error,
                     maxBytes: PluginWidgetBounds.maxShortTextBytes
                 )
                 self.model.closeError = message.isEmpty ? "Failed to close block." : message
-                return
             }
-            self.onClose?(self.blockID)
         }
     }
 
@@ -193,6 +200,9 @@ final class PluginBlockPaneController: NSViewController {
             },
             onDismissCloseError: { [weak self] in
                 self?.model.closeError = nil
+            },
+            onDismissKeyError: { [weak self] in
+                self?.clearKeyError()
             },
             onDismissUnavailable: { [weak self] in
                 guard let self else { return }
@@ -237,6 +247,7 @@ final class PluginBlockPaneController: NSViewController {
         if block.hasRendered || !block.nodes.isEmpty || !block.dock.isEmpty || (hadInitialInfo && block.updatedSeq > previousSeq) {
             model.hasRendered = true
         }
+        clearKeyError()
         hadInitialInfo = true
         if chromeChanged {
             if let splitView = enclosingSplitView {
@@ -261,6 +272,48 @@ final class PluginBlockPaneController: NSViewController {
         }
     }
 
+    static func coalescedKeyErrorMessage(_ rawError: String) -> String {
+        let lower = rawError.lowercased()
+        if lower.contains("busy") || lower.contains("in-flight") || lower.contains("queue") {
+            return "Block is busy; some keystrokes were not sent."
+        }
+        if lower.contains("rate") || lower.contains("limit") || lower.contains("too many") {
+            return "Sending keys too fast; some keystrokes were dropped."
+        }
+        if lower.contains("disconnect") || lower.contains("not connected") || lower.contains("connection") {
+            return "Block disconnected; keystrokes could not be sent."
+        }
+        let sanitized = PluginWidgetSanitizer.sanitizeText(
+            rawError.isEmpty ? "Key could not be sent." : rawError,
+            maxBytes: PluginWidgetBounds.maxShortTextBytes
+        )
+        return sanitized.isEmpty ? "Key could not be sent." : sanitized
+    }
+
+    func showKeyError(_ rawError: String) {
+        let message = Self.coalescedKeyErrorMessage(rawError)
+        if model.keyError != message {
+            model.keyError = message
+        }
+        keyErrorClearWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.model.keyError = nil
+                self?.keyErrorClearWorkItem = nil
+            }
+        }
+        keyErrorClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    func clearKeyError() {
+        keyErrorClearWorkItem?.cancel()
+        keyErrorClearWorkItem = nil
+        if model.keyError != nil {
+            model.keyError = nil
+        }
+    }
+
     func applyTheme() {
         model.chrome = SessionManager.shared.config.chrome
     }
@@ -275,6 +328,7 @@ final class PluginBlockViewModel {
     var isUnavailable = false
     var isClosing = false
     var closeError: String?
+    var keyError: String?
     var hasRendered: Bool
 
     init(block: PluginBlockInfo, chrome: ChromePalette, hasRendered: Bool = false, isUnavailable: Bool = false) {
@@ -290,6 +344,7 @@ private struct PluginBlockSwiftUIView: View {
     let model: PluginBlockViewModel
     let onClose: () -> Void
     let onDismissCloseError: () -> Void
+    let onDismissKeyError: () -> Void
     let onDismissUnavailable: () -> Void
     let onFocus: () -> Void
     let onEvent: (
@@ -417,6 +472,31 @@ private struct PluginBlockSwiftUIView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color(nsColor: chrome.danger.withAlphaComponent(chrome.isDark ? 0.14 : 0.08)))
+                Divider().background(Color(nsColor: chrome.stroke))
+            } else if let keyError = model.keyError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                    Text(keyError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(action: onDismissKeyError) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss status")
+                    .accessibilityLabel("Dismiss key error")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: chrome.warning.withAlphaComponent(chrome.isDark ? 0.14 : 0.08)))
                 Divider().background(Color(nsColor: chrome.stroke))
             }
 

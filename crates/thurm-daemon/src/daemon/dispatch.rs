@@ -2,13 +2,50 @@
 
 use super::*;
 
-pub(super) fn project_legacy_layout_json(raw: &str) -> Option<String> {
-    let layout: Layout = serde_json::from_str(raw).ok()?;
-    if !layout.has_non_legacy_surfaces() {
+pub(super) fn project_layout_json_for_client(
+    raw: &str,
+    plugin_blocks: bool,
+    opaque_nodes: bool,
+) -> Option<String> {
+    if plugin_blocks && opaque_nodes {
         return Some(raw.to_owned());
     }
-    let projected = layout.project_legacy_plugin_blocks();
-    serde_json::to_string(&projected).ok()
+    let layout: Layout = serde_json::from_str(raw).ok()?;
+    match (plugin_blocks, opaque_nodes) {
+        (true, true) => Some(raw.to_owned()),
+        (false, false) => {
+            if !layout.has_non_legacy_surfaces() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_legacy_plugin_blocks()).ok()
+        }
+        (false, true) => {
+            if !layout.has_plugin_blocks() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_plugin_blocks()).ok()
+        }
+        (true, false) => {
+            if !layout.has_unknown_nodes() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_unknown_nodes()).ok()
+        }
+    }
+}
+
+fn write_blocked_by_caps(
+    existing: &Layout,
+    plugin_blocks: bool,
+    opaque_nodes: bool,
+) -> Option<&'static str> {
+    if !plugin_blocks && existing.has_plugin_blocks() {
+        Some("update Thurm to modify a layout containing plugin blocks")
+    } else if !opaque_nodes && existing.has_unknown_nodes() {
+        Some("update Thurm to modify a layout containing newer surface types")
+    } else {
+        None
+    }
 }
 
 pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
@@ -25,6 +62,7 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "launcher_allow_full_access"
                     | "launcher_allow_remote_full_access"
                     | "launcher_models"
+                    | "acp"
             )
         })
 }
@@ -547,7 +585,7 @@ impl Daemon {
         }
     }
 
-    pub(super) fn dispatch(
+    pub(crate) fn dispatch(
         self: &Arc<Self>,
         client: &Arc<Client>,
         req: Request,
@@ -596,6 +634,9 @@ impl Daemon {
                     if has(thurm_proto::CAP_PANE_UID) {
                         client.pane_uid.store(true, Ordering::Relaxed);
                     }
+                    if has(thurm_proto::CAP_AGENT_STATUS_SINCE) {
+                        client.pane_status_since.store(true, Ordering::Relaxed);
+                    }
                     if has(thurm_proto::CAP_SHARE) {
                         client.share_cap.store(true, Ordering::Relaxed);
                     }
@@ -625,10 +666,12 @@ impl Daemon {
                                 thurm_proto::CAP_WIDGET_ACTIONS,
                                 thurm_proto::CAP_PANE_TITLES,
                                 thurm_proto::CAP_PANE_UID,
+                            thurm_proto::CAP_AGENT_STATUS_SINCE,
                                 thurm_proto::CAP_BROWSER,
                                 thurm_proto::CAP_EXT_OPEN_APP,
                                 thurm_proto::CAP_EXACT_GIT_ROOT,
                                 thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+                                thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                             ])
                             .map(str::to_owned)
                             .collect(),
@@ -664,6 +707,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_PANE_UID) {
                     client.pane_uid.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_STATUS_SINCE) {
+                    client.pane_status_since.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_PENDING_PROMPT) {
                     client.pending_prompt.store(true, Ordering::Relaxed);
@@ -720,6 +766,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT) {
                     client.plugin_block_layout.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_OPAQUE_LAYOUT_NODES) {
+                    client.opaque_layout_nodes.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_HOST_BOOK_SYNC) {
                     client.host_book_sync.store(true, Ordering::Relaxed);
@@ -869,6 +918,7 @@ impl Daemon {
                     },
                 );
                 *client.name.lock() = name;
+                self.send_active_acp_notices_to(client);
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -886,10 +936,12 @@ impl Daemon {
                             thurm_proto::CAP_WIDGET_ACTIONS,
                             thurm_proto::CAP_PANE_TITLES,
                             thurm_proto::CAP_PANE_UID,
+                            thurm_proto::CAP_AGENT_STATUS_SINCE,
                             thurm_proto::CAP_BROWSER,
                             thurm_proto::CAP_EXT_OPEN_APP,
                             thurm_proto::CAP_EXACT_GIT_ROOT,
                             thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+                            thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                         ])
                         .map(str::to_owned)
                         .collect(),
@@ -1026,7 +1078,22 @@ impl Daemon {
                 if client.is_share_authenticated() {
                     return Ok(self.filtered_list_panes_for_share(client));
                 }
-                if client.pane_uid.load(Ordering::Relaxed) {
+                if client.pane_status_since.load(Ordering::Relaxed) {
+                    let include_uid = client.pane_uid.load(Ordering::Relaxed);
+                    let panes = self
+                        .all_panes()
+                        .iter()
+                        .map(|p| {
+                            let st = p.state.lock();
+                            thurm_proto::PaneStatus::from_info(
+                                st.info.clone(),
+                                st.shell_title.clone(),
+                                include_uid.then(|| st.uid.clone()).flatten(),
+                            )
+                        })
+                        .collect();
+                    Ok(Response::PanesWithStatus(panes))
+                } else if client.pane_uid.load(Ordering::Relaxed) {
                     let panes = self
                         .all_panes()
                         .iter()
@@ -1063,7 +1130,18 @@ impl Daemon {
                 }
             }
             Request::PaneInfo { pane } => self.with_pane(pane, |_, st| {
-                if client.pane_uid.load(Ordering::Relaxed)
+                if client.pane_status_since.load(Ordering::Relaxed) {
+                    let uid = client
+                        .pane_uid
+                        .load(Ordering::Relaxed)
+                        .then(|| st.uid.clone())
+                        .flatten();
+                    Response::PaneStatus(thurm_proto::PaneStatus::from_info(
+                        st.info.clone(),
+                        st.shell_title.clone(),
+                        uid,
+                    ))
+                } else if client.pane_uid.load(Ordering::Relaxed)
                     && let Some(uid) = st.uid.clone()
                 {
                     Response::PaneIdentity(thurm_proto::PaneIdentity::from_info(
@@ -1380,19 +1458,19 @@ impl Daemon {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
-                let legacy_client = !client.plugin_block_layout.load(Ordering::Relaxed);
+                let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                 let old_raw = {
                     let mut store = self.layout.lock();
-                    if legacy_client
-                        && store
-                            .json
-                            .as_deref()
-                            .and_then(|r| serde_json::from_str::<Layout>(r).ok())
-                            .is_some_and(|existing| existing.has_non_legacy_surfaces())
+                    if let Some(reason) = store
+                        .json
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Layout>(r).ok())
+                        .and_then(|existing| {
+                            write_blocked_by_caps(&existing, plugin_blocks, opaque_nodes)
+                        })
                     {
-                        return Err(
-                            "update Thurm to modify a layout containing plugin blocks".into(),
-                        );
+                        return Err(reason.into());
                     }
                     let prev = store.json.clone();
                     store.json = Some(json.clone());
@@ -1408,12 +1486,12 @@ impl Daemon {
                 if client.is_share_authenticated() {
                     Ok(Response::Layout(self.filtered_layout_for_share(client)))
                 } else {
+                    let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                    let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                     let raw = self.sanitized_layout(&[]);
-                    let json = if client.plugin_block_layout.load(Ordering::Relaxed) {
-                        raw
-                    } else {
-                        raw.and_then(|r| project_legacy_layout_json(&r))
-                    };
+                    let json = raw.and_then(|r| {
+                        project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
+                    });
                     Ok(Response::Layout(json))
                 }
             }
@@ -1422,12 +1500,12 @@ impl Daemon {
                     let (json, rev) = self.filtered_layout_versioned_for_share(client);
                     Ok(Response::LayoutVersioned { json, rev })
                 } else {
+                    let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                    let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                     let (raw, rev) = self.sanitized_layout_versioned(&[]);
-                    let json = if client.plugin_block_layout.load(Ordering::Relaxed) {
-                        raw
-                    } else {
-                        raw.and_then(|r| project_legacy_layout_json(&r))
-                    };
+                    let json = raw.and_then(|r| {
+                        project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
+                    });
                     Ok(Response::LayoutVersioned { json, rev })
                 }
             }
@@ -1435,23 +1513,25 @@ impl Daemon {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
-                let legacy_client = !client.plugin_block_layout.load(Ordering::Relaxed);
+                let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                 enum Outcome {
                     Applied { rev: u64, old_raw: Option<String> },
                     Conflict { rev: u64, raw: Option<String> },
-                    LegacyBlocked,
+                    Blocked(&'static str),
                 }
                 let outcome = {
                     let mut store = self.layout.lock();
                     if store.rev == expected_rev {
-                        if legacy_client
-                            && store
-                                .json
-                                .as_deref()
-                                .and_then(|r| serde_json::from_str::<Layout>(r).ok())
-                                .is_some_and(|existing| existing.has_non_legacy_surfaces())
+                        if let Some(reason) = store
+                            .json
+                            .as_deref()
+                            .and_then(|r| serde_json::from_str::<Layout>(r).ok())
+                            .and_then(|existing| {
+                                write_blocked_by_caps(&existing, plugin_blocks, opaque_nodes)
+                            })
                         {
-                            Outcome::LegacyBlocked
+                            Outcome::Blocked(reason)
                         } else {
                             let old_raw = store.json.clone();
                             store.json = Some(json.clone());
@@ -1469,9 +1549,7 @@ impl Daemon {
                     }
                 };
                 match outcome {
-                    Outcome::LegacyBlocked => Err(
-                        "update Thurm to modify a layout containing plugin blocks".into(),
-                    ),
+                    Outcome::Blocked(reason) => Err(reason.into()),
                     Outcome::Applied { rev, old_raw } => {
                         self.on_layout_committed(old_raw, &json);
                         self.broadcast_except(Event::LayoutChanged, false, client.id);
@@ -1486,11 +1564,7 @@ impl Daemon {
                         let json = raw
                             .and_then(|r| self.sanitize_layout_raw(&r, &[]))
                             .and_then(|r| {
-                                if legacy_client {
-                                    project_legacy_layout_json(&r)
-                                } else {
-                                    Some(r)
-                                }
+                                project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
                             });
                         Ok(Response::LayoutUpdate {
                             applied: false,
@@ -1947,6 +2021,7 @@ impl Daemon {
                 self.flush_host_book_best_effort();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
+                self.acp.close_all();
                 if kill_panes {
                     self.hangup_all_panes();
                 }
@@ -2600,6 +2675,9 @@ impl Daemon {
                 before_seq,
                 limit,
             } => {
+                if client.is_share_or_pending() && self.acp.has_session(pane) {
+                    return Err("ACP transcripts are not available to share guests".into());
+                }
                 let p = self
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
@@ -2609,12 +2687,25 @@ impl Daemon {
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
+                        acp_live: false,
+                        acp_history: false,
+                        acp_generation: None,
                     });
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+                    let live_acp = cached.acp_live
+                        || cached.stream.is_acp_mode()
+                        || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
                     cached.last_used = Instant::now();
+                    if client.is_share_or_pending() && is_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
                     let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
                     if let Some((delta_v1, delta_v2)) = deltas {
-                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None, is_acp);
                     }
                     snap
                 };
@@ -2626,6 +2717,9 @@ impl Daemon {
                 before_seq,
                 limit,
             } => {
+                if client.is_share_or_pending() && self.acp.has_session(pane) {
+                    return Err("ACP transcripts are not available to share guests".into());
+                }
                 let p = self
                     .pane(pane)
                     .ok_or_else(|| format!("no such pane: {pane}"))?;
@@ -2635,14 +2729,27 @@ impl Daemon {
                     let cached = guard.get_or_insert_with(|| CachedAgentStream {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
+                        acp_live: false,
+                        acp_history: false,
+                        acp_generation: None,
                     });
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+                    let live_acp = cached.acp_live
+                        || cached.stream.is_acp_mode()
+                        || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
                     cached.last_used = Instant::now();
+                    if client.is_share_or_pending() && is_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
                     let snap = cached
                         .stream
                         .page_v2(pane, before_seq, limit, cwd.as_deref());
                     if let Some((delta_v1, delta_v2)) = deltas {
-                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None, is_acp);
                     }
                     snap
                 };

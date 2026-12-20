@@ -295,6 +295,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// so `windowWillClose` leaves their `TabContentView`s alive and attached elsewhere.
     private var tabsTransferred = false
     var didTransferTabs: Bool { tabsTransferred }
+    /// Block keys whose UI dismissal was explicitly layout-only (must not trigger `blocks.close`
+    /// when the enclosing window closes).
+    var suppressedCloseBlockKeys: Set<PluginBlockKey> = []
     /// Deferred sidebar match in native-tab mode: applied lazily if this hidden tab is later shown.
     weak var pendingSidebarMatch: TabSplitViewController?
     /// The workspace this window shows (every hosted tab belongs to it).
@@ -477,6 +480,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
     private var _arenaBannerBar: ArenaBannerBar?
     var arenaBannerBarIfLoaded: ArenaBannerBar? { _arenaBannerBar }
+    private var _waitingAgentOverlay: WaitingAgentOverlayHostView?
+    var waitingAgentOverlayIfLoaded: WaitingAgentOverlayHostView? { _waitingAgentOverlay }
 
     func syncCursorEffectOverlay() {
         guard cursorEffectRouter.hasActivePipeline else {
@@ -578,6 +583,47 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let frame = NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
         if bar.frame != frame {
             bar.frame = frame
+        }
+    }
+
+    func syncWaitingAgentOverlay(visible: Bool, coordinator: BringToMiddleCoordinator = .shared) {
+        guard !isQuick else { return }
+        if !visible {
+            if let existing = _waitingAgentOverlay {
+                existing.isHidden = true
+                existing.removeFromSuperview()
+            }
+            return
+        }
+        let overlay: WaitingAgentOverlayHostView
+        if let existing = _waitingAgentOverlay, existing.coordinator === coordinator {
+            overlay = existing
+        } else {
+            _waitingAgentOverlay?.removeFromSuperview()
+            overlay = WaitingAgentOverlayHostView(coordinator: coordinator)
+            _waitingAgentOverlay = overlay
+        }
+        let target = content
+        let wasHidden = overlay.isHidden
+        let reparented = overlay.superview !== target
+        overlay.isHidden = false
+        if reparented {
+            overlay.removeFromSuperview()
+            target.addSubview(overlay, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+        layoutWaitingAgentOverlay()
+        if wasHidden || reparented {
+            overlay.refreshLayout()
+        }
+    }
+
+    func layoutWaitingAgentOverlay() {
+        guard let overlay = _waitingAgentOverlay, overlay.superview === content, !overlay.isHidden else { return }
+        let area = content.paneArea
+        guard area.width > 0 && area.height > 0 else { return }
+        if overlay.frame != area {
+            overlay.frame = area
         }
     }
 
@@ -757,6 +803,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.needsLayout = true
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     func syncTodoInspectorFocus() {
@@ -784,6 +832,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if changed { cursorEffectRouter.resetForTabSwitch() }
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
 
         if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
@@ -833,12 +883,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
     func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true,
-                   pruneBlocks: Bool = true) -> Bool {
+                   pruneBlocks: Bool = true,
+                   excludingBlockKeys: Set<PluginBlockKey> = []) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
         let removedBrowsers = detach ? tab.content.browserIds : []
-        let removedBlocks = (detach && pruneBlocks) ? tab.content.pluginBlockKeys : []
+        let removedBlocks = (detach && pruneBlocks)
+            ? tab.content.pluginBlockKeys.filter { !excludingBlockKeys.contains($0) }
+            : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -933,6 +986,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
         if let window, let responder = active.content.activeResponder(for: active.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -963,6 +1018,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
         if let window, let responder = selectedTab.content.activeResponder(for: selectedTab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -1105,6 +1162,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.needsLayout = true
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     required init?(coder: NSCoder) {
@@ -1158,6 +1217,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.applyConfig(cfg)
         syncCursorEffectOverlay()
         syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     /// Behind-window blur for translucent windows. With `window.blur` it is an untinted visual
@@ -1425,10 +1486,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 if !addedPanes.isEmpty {
                     let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
                     guard confirmed else { return }
-                    let shouldCloseWindow = self.completeTabClose(
+                    let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
                         target,
                         handoffRemove: handoffRemove,
-                        arenaRemoveGroup: arenaRemoveGroup
+                        arenaRemoveGroup: arenaRemoveGroup,
+                        closeWindowIfNeeded: sheetWindow ?? self.window
                     )
                     if shouldCloseWindow, let win = sheetWindow ?? self.window {
                         self.closingWithoutConfirmation = true
@@ -1437,7 +1499,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                     Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
                     return
                 }
-                let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: nil,
+                    arenaRemoveGroup: nil,
+                    closeWindowIfNeeded: sheetWindow ?? self.window
+                )
                 if shouldCloseWindow, let win = sheetWindow ?? self.window {
                     self.closingWithoutConfirmation = true
                     win.close()
@@ -1535,6 +1602,64 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
+    /// Awaits daemon close acknowledgments for any last-placement plugin blocks in `target`
+    /// before completing the tab or window close, keeping placements reachable on failure.
+    private func closeTabAwaitingBlocksIfNeeded(
+        _ target: TabItem,
+        handoffRemove: String?,
+        arenaRemoveGroup: String?,
+        closeWindowIfNeeded: NSWindow?,
+        alreadyClosedBlocks: Set<PluginBlockKey> = []
+    ) -> Bool {
+        let manager = SessionManager.shared
+        let lastBlocks = manager.lastPlacementPluginBlocks(in: target).filter { !alreadyClosedBlocks.contains($0) }
+        guard !lastBlocks.isEmpty else {
+            return completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: !alreadyClosedBlocks.isEmpty
+            )
+        }
+        let expectedWorkspace = self.workspaceID
+        let confirmedPaneIds = Set(target.content.paneIds)
+        let closedAfterThisBatch = alreadyClosedBlocks.union(lastBlocks)
+        manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target, weak closeWindowIfNeeded] ok in
+            guard let self, let target, ok, !self.isClosed, !target.isClosed,
+                  self.workspaceID == expectedWorkspace,
+                  target.windowController === self,
+                  self.tabs.contains(where: { $0 === target }) else { return }
+            let addedPanes = Set(target.content.paneIds).subtracting(confirmedPaneIds)
+            if !addedPanes.isEmpty {
+                let (reconfirmed, newHandoffRemove, newArenaRemoveGroup) = self.confirmClose(tab: target)
+                guard reconfirmed else { return }
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: newHandoffRemove,
+                    arenaRemoveGroup: newArenaRemoveGroup,
+                    closeWindowIfNeeded: closeWindowIfNeeded,
+                    alreadyClosedBlocks: closedAfterThisBatch
+                )
+                if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+                return
+            }
+            let shouldCloseWindow = self.completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: true
+            )
+            if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                self.closingWithoutConfirmation = true
+                win.close()
+            }
+        }
+        return false
+    }
+
     // MARK: NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1544,19 +1669,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let target = selectedTab
         let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
         guard confirmed else { return false }
-        if usesSingleWindowTabs && tabs.count > 1 {
-            let lastBlocks = manager.lastPlacementPluginBlocks(in: target)
-            if !lastBlocks.isEmpty {
-                manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target] ok in
-                    guard let self, let target, ok, !self.isClosed, !target.isClosed else { return }
-                    _ = self.completeTabClose(target, handoffRemove: handoffRemove,
-                                              arenaRemoveGroup: arenaRemoveGroup,
-                                              blocksAlreadyClosed: true)
-                }
-                return false
-            }
-        }
-        return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+        return closeTabAwaitingBlocksIfNeeded(
+            target,
+            handoffRemove: handoffRemove,
+            arenaRemoveGroup: arenaRemoveGroup,
+            closeWindowIfNeeded: sender
+        )
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -1577,6 +1695,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if let bar = _arenaBannerBar {
             bar.removeFromSuperview()
             _arenaBannerBar = nil
+        }
+        if let waiting = _waitingAgentOverlay {
+            waiting.removeFromSuperview()
+            _waitingAgentOverlay = nil
         }
         if let overlay = _cursorEffectOverlay {
             overlay.stopAndHide()
@@ -1626,6 +1748,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         layoutArenaBar()
+        layoutWaitingAgentOverlay()
         SessionManager.shared.scheduleLayoutSave()
     }
 

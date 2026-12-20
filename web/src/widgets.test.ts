@@ -1283,4 +1283,82 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
       expect(listItems).toHaveLength(160);
     });
   });
+
+  test("renderPluginBlock disables buttons and blocks clicks when readOnly", () => {
+    const decoded = decodeBlockInfo({
+      id: "blk-ro",
+      plugin: "plugin:p",
+      kind: "k",
+      title: "RO",
+      init_failed: true,
+      init_error: "boom",
+      nodes: [{ kind: "button", id: "go", label: "Run" }],
+      dock: [],
+      updated_seq: 3,
+    });
+    expect(decoded?.init_failed).toBe(true);
+    expect(decoded?.init_error).toBe("boom");
+    let clicked = 0;
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, decoded!, {
+        readOnly: true,
+        onAction: () => {
+          clicked++;
+        },
+      });
+      const buttons = collectNodesByTag(root, "button");
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0].disabled).toBe(true);
+      buttons[0].onclick?.();
+      expect(clicked).toBe(0);
+    });
+  });
+
+  test("renderPluginBlock shows accessible init failure message even when nodes are empty", () => {
+    const failed = decodeBlockInfo({
+      id: "blk-err",
+      plugin: "plugin:p",
+      kind: "k",
+      title: "Broken",
+      init_failed: true,
+      init_error: "missing token",
+      nodes: [],
+      dock: [],
+      updated_seq: 4,
+    });
+    expect(failed?.init_failed).toBe(true);
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, failed!, {
+        readOnly: true,
+        onAction: () => {},
+      });
+      const body = root.children[0];
+      const alert = body.children.find((c) => c.className === "widget-block-error");
+      expect(alert).toBeDefined();
+      expect(alert?.attributes.role).toBe("alert");
+      expect(alert?.textContent).toBe("missing token");
+    });
+
+    const fallback = decodeBlockInfo({
+      id: "blk-err-2",
+      plugin: "plugin:p",
+      kind: "k",
+      title: "Broken 2",
+      init_failed: true,
+      nodes: [],
+      dock: [],
+      updated_seq: 5,
+    });
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, fallback!, {
+        readOnly: true,
+        onAction: () => {},
+      });
+      const alert = root.children[0].children.find((c) => c.className === "widget-block-error");
+      expect(alert?.textContent).toBe("Block failed to initialize.");
+    });
+  });
 });

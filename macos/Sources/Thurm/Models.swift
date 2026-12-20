@@ -205,6 +205,9 @@ enum AgentStatus: String, Sendable {
 
 struct AgentState: Equatable, Sendable {
     var updatedAtMs: UInt64? = nil
+    /// When the current status run began (Unix ms), from `PaneStatus` (`CAP_AGENT_STATUS_SINCE`).
+    /// Nil on older daemons.
+    var statusSinceMs: UInt64? = nil
     var name: String
     var kind: String
     var status: AgentStatus
@@ -229,6 +232,7 @@ extension AgentState {
               let statusName = jsonString(a["status"]),
               let status = AgentStatus(rawValue: statusName) else { return nil }
         self.init(updatedAtMs: Self.activityTimestamp(payload["updated_at_ms"]),
+                  statusSinceMs: Self.activityTimestamp(payload["status_since_ms"]),
                   name: jsonString(a["name"]) ?? "Agent",
                   kind: jsonString(a["kind"]) ?? "",
                   status: status,
@@ -558,8 +562,8 @@ struct PaneInfo: Sendable {
     var git: GitInfo?
     var programs: [ProgramRecord] = []
 
-    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity"]
-    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity"]
+    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity", "PaneStatus"]
+    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity", "PanesWithStatus"]
 
     init?(json: Any?, host: HostId = localHost) {
         guard let payload = json as? [String: Any] else { return nil }
@@ -1054,7 +1058,9 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encode(spec.kind, forKey: .kind)
             try c.encode(spec.title, forKey: .title)
             try c.encodeIfPresent(spec.icon, forKey: .icon)
-            try c.encodeIfPresent(spec.host, forKey: .host)
+            if let host = spec.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
             try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
@@ -1299,7 +1305,9 @@ struct FloatingPluginBlock: Codable, Equatable, Sendable {
         try c.encode(kind, forKey: .kind)
         try c.encode(title, forKey: .title)
         try c.encodeIfPresent(icon, forKey: .icon)
-        try c.encodeIfPresent(host, forKey: .host)
+        if let host, host != localHost {
+            try c.encode(host, forKey: .host)
+        }
         try c.encodeIfPresent(pane, forKey: .pane)
         try c.encode(frame, forKey: .frame)
         if zoomed { try c.encode(true, forKey: .zoomed) }
@@ -1482,7 +1490,7 @@ struct TabLayout: Codable, Equatable, Sendable {
                 let target = PluginBlockKey(host: host, id: fpb)
                 match = allPluginBlocks.first(where: { $0.key == target })
             } else {
-                match = allPluginBlocks.first(where: { $0.id == fpb && $0.host == nil })
+                match = allPluginBlocks.first(where: { $0.id == fpb && $0.effectiveHost == localHost })
                     ?? allPluginBlocks.first(where: { $0.id == fpb })
             }
             if let spec = match {
@@ -1502,7 +1510,7 @@ struct TabLayout: Codable, Equatable, Sendable {
                 let target = PluginBlockKey(host: host, id: zpb)
                 match = root.pluginBlocks.first(where: { $0.key == target })
             } else {
-                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.host == nil })
+                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.effectiveHost == localHost })
                     ?? root.pluginBlocks.first(where: { $0.id == zpb })
             }
             if let spec = match {
