@@ -7217,6 +7217,23 @@ pub unsafe extern "C" fn thurm_agent_policy_save(json: *const c_char) -> *mut c_
 mod tests {
     use super::*;
 
+    fn short_socket_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            // Keep socket paths well under macOS SUN_LEN (104 bytes) even when TMPDIR is long.
+            let dir = std::path::PathBuf::from(format!("/tmp/tf-{tag}-{pid}-{n}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create short socket dir {}: {e}", dir.display()),
+            }
+        }
+    }
+
     #[test]
     fn port_events_reach_the_app_saying_whether_they_are_initial() {
         // The JSON the app decodes: the event's name, then its fields, `initial` among them.
@@ -7376,8 +7393,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use thurm_proto::{Envelope, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-look-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("lk");
         let sock = dir.join("s");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
@@ -9608,9 +9624,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use thurm_proto::{Envelope, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-hello-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("hl");
         let sock = dir.join("s.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let hello_count = Arc::new(AtomicUsize::new(0));
@@ -9700,9 +9714,7 @@ mod tests {
             assert!(!remote_capabilities().contains(&thurm_proto::CAP_EXT_OPEN_APP));
         }
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-rcaps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("rc");
         let sock = dir.join("ssh-like.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let (caps_tx, caps_rx) = std::sync::mpsc::channel();
@@ -9802,9 +9814,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use thurm_proto::{Envelope, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-hstout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("hs");
         let sock = dir.join("stalled.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let server = std::thread::spawn(move || {
@@ -14188,9 +14198,7 @@ mod tests {
     fn connect_to_advertises_agent_policy_capability() {
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-caps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("cp");
         let sock = dir.join("thurm.sock");
         let listener = UnixListener::bind(&sock).unwrap();
 
@@ -16744,15 +16752,7 @@ command_glob = "sudo *"
         use std::os::unix::net::UnixListener;
         use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
 
-        let tmp = std::env::temp_dir().join(format!(
-            "thurm-ffi-connect-flags-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = short_socket_dir("cf");
         let sock_path = tmp.join("d.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 

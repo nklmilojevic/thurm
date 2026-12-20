@@ -3283,10 +3283,10 @@ function showTab() {
   for (const pb of pluginBlocks) {
     const el = document.createElement("div");
     el.className = "pane remote plugin-block-slot";
-    el.dataset.blockId = pb.id;
+    el.dataset.blockId = pb.node.id;
     Object.assign(el.style, { left: `${pb.rect.x}px`, top: `${pb.rect.y}px`, width: `${pb.rect.w}px`, height: `${pb.rect.h}px` });
-    const title = pb.title || "Plugin block";
-    el.textContent = pb.host ? `${title} (${pb.host})` : title;
+    const title = pb.node.title || "Plugin block";
+    el.textContent = pb.node.host ? `${title} (${pb.node.host})` : title;
     panesEl.append(el);
   }
   if (tab && zoomed === null && !shareState.is_share && shareState.can_edit_layout && compatible) {
