@@ -175,6 +175,16 @@ pub mod method {
     pub const BLOCKS_KEY: &str = "blocks.key";
     /// [`super::BlockStateSaveParams`]: persist bounded JSON state for a live plugin block.
     pub const BLOCKS_STATE_SAVE: &str = "blocks.state_save";
+    /// [`super::LensDef`]: register or update a declarative command lens owned by the caller.
+    pub const LENSES_DEFINE: &str = "lenses.define";
+    /// `{id}`: unregister a command lens owned by the caller.
+    pub const LENSES_UNDEFINE: &str = "lenses.undefine";
+    /// List registered built-in and plugin command lenses: `[LensInfo]`.
+    pub const LENSES_LIST: &str = "lenses.list";
+    /// [`super::LensGetParams`]: fetch cached [`super::LensView`]s for a pane (or one block).
+    pub const LENSES_GET: &str = "lenses.get";
+    /// [`super::LensRenderParams`]: publish a parsed `WidgetNode` tree for a command block.
+    pub const LENSES_RENDER: &str = "lenses.render";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -215,6 +225,12 @@ pub mod notice {
     pub const BLOCK_INVOKE_KEY: &str = "block_invoke_key";
     /// [`super::BlockInvokeClose`]: notify a block's owning plugin that an instance closed.
     pub const BLOCK_INVOKE_CLOSE: &str = "block_invoke_close";
+    /// [`super::LensView`]: a command block's parsed lens view was created or updated.
+    pub const LENS_UPDATED: &str = "lens_updated";
+    /// [`super::LensClearedNotice`]: cached lens view(s) for a pane or block were cleared.
+    pub const LENS_CLEARED: &str = "lens_cleared";
+    /// [`super::LensInvokeParse`]: ask the owning plugin to parse a finished command block.
+    pub const LENS_INVOKE_PARSE: &str = "lens_invoke_parse";
 }
 
 /// Events of the daemon's own that [`method::EVENTS_SUBSCRIBE`] takes. Each payload has
@@ -1062,6 +1078,19 @@ pub const BLOCK_MAX_KEY_BYTES: usize = 32;
 /// Maximum modifiers attached to a block key event.
 pub const BLOCK_MAX_KEY_MODIFIERS: usize = 8;
 
+/// Maximum command lenses registered by a single plugin.
+pub const LENS_MAX_DEFS_PER_PLUGIN: usize = 32;
+/// Maximum glob match patterns per lens definition.
+pub const LENS_MAX_PATTERNS_PER_DEF: usize = 16;
+/// Maximum UTF-8 byte length of a single lens glob pattern.
+pub const LENS_MAX_PATTERN_BYTES: usize = 128;
+/// Maximum cached lens views retained per pane (LRU evicted).
+pub const LENS_MAX_VIEWS_PER_PANE: usize = 64;
+/// Maximum JSON byte size of a `lenses.render` request payload.
+pub const LENS_MAX_RENDER_JSON_BYTES: usize = 131_072;
+/// Maximum normalized lines dispatched to a Lua plugin lens parser.
+pub const LENS_MAX_INVOKE_LINES: usize = 2000;
+
 /// Semantic tone for declarative plugin badges and widget elements.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1645,6 +1674,118 @@ pub struct BlockInvokeKey {
 pub struct BlockInvokeClose {
     pub id: String,
     pub kind: String,
+}
+
+// MARK: - Declarative Command Lenses
+
+/// Definition of a declarative command lens sent via [`method::LENSES_DEFINE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensDef {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub priority: i32,
+}
+
+/// Catalog entry returned by [`method::LENSES_LIST`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensInfo {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Parameters of [`method::LENSES_GET`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensGetParams {
+    pub pane: crate::PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<u64>,
+}
+
+/// Parameters of [`method::LENSES_RENDER`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LensRenderParams {
+    pub pane: crate::PaneId,
+    pub block_id: u64,
+    pub lens_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<WidgetNode>,
+}
+
+/// Structured command lens view emitted by [`method::LENSES_GET`] and [`notice::LENS_UPDATED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LensView {
+    pub pane: crate::PaneId,
+    pub block_id: u64,
+    pub lens_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub nodes: Vec<WidgetNode>,
+    pub updated_seq: u64,
+}
+
+/// Payload of [`notice::LENS_CLEARED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensClearedNotice {
+    pub pane: crate::PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<u64>,
+    pub seq: u64,
+}
+
+/// Validated hyperlink attached to a [`LensInvokeLine`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensInvokeLink {
+    pub url: String,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// One normalized line passed to a plugin lens parser via [`notice::LENS_INVOKE_PARSE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensInvokeLine {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LensInvokeLink>,
+}
+
+/// Payload of [`notice::LENS_INVOKE_PARSE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LensInvokeParse {
+    pub pane: crate::PaneId,
+    pub block_id: u64,
+    pub lens_id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub lines: Vec<LensInvokeLine>,
 }
 
 /// Whether `c` is a forbidden control, line-separator, or bidi scalar in widget text.
@@ -2308,6 +2449,63 @@ pub fn validate_panel_action_invoke(invoke: &PanelActionInvoke) -> Result<(), St
     validate_widget_text(&invoke.plugin, 128, false, "plugin")?;
     validate_widget_id(&invoke.panel_id)?;
     validate_widget_id(&invoke.button_id)?;
+    Ok(())
+}
+
+/// Validates a [`LensDef`] sent via [`method::LENSES_DEFINE`].
+pub fn validate_lens_def(def: &LensDef) -> Result<(), String> {
+    validate_widget_id(&def.id)?;
+    validate_widget_text(&def.title, WIDGET_MAX_TITLE_BYTES, false, "lens.title")?;
+    if let Some(ref icon) = def.icon {
+        validate_widget_icon(icon)?;
+    }
+    if def.patterns.is_empty() || def.patterns.len() > LENS_MAX_PATTERNS_PER_DEF {
+        return Err(format!(
+            "lens.patterns must have 1..={LENS_MAX_PATTERNS_PER_DEF} entries"
+        ));
+    }
+    for pat in &def.patterns {
+        if pat.is_empty() {
+            return Err("lens pattern must not be empty".into());
+        }
+        validate_widget_text(pat, LENS_MAX_PATTERN_BYTES, false, "lens.pattern")?;
+    }
+    Ok(())
+}
+
+/// Validates a [`LensRenderParams`] payload sent via [`method::LENSES_RENDER`].
+pub fn validate_lens_render_params(params: &LensRenderParams) -> Result<(), String> {
+    if params.block_id == 0 {
+        return Err("lens block_id must be non-zero".into());
+    }
+    validate_widget_id(&params.lens_id)?;
+    if let Some(ref title) = params.title {
+        validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "lens.title")?;
+    }
+    let mut state = WidgetValidationState {
+        max_nodes: BLOCK_MAX_NODES,
+        ..Default::default()
+    };
+    for node in &params.nodes {
+        validate_widget_node(node, 1, &mut state)?;
+    }
+    Ok(())
+}
+
+/// Validates a [`LensView`] payload before storing or broadcasting.
+pub fn validate_lens_view(view: &LensView) -> Result<(), String> {
+    if view.block_id == 0 {
+        return Err("lens block_id must be non-zero".into());
+    }
+    validate_widget_id(&view.lens_id)?;
+    validate_widget_text(&view.title, WIDGET_MAX_TITLE_BYTES, false, "lens.title")?;
+    let mut state = WidgetValidationState {
+        max_nodes: BLOCK_MAX_NODES,
+        ..Default::default()
+    };
+    for node in &view.nodes {
+        validate_widget_node(node, 1, &mut state)?;
+    }
     Ok(())
 }
 
