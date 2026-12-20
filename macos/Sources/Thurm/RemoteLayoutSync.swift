@@ -50,6 +50,11 @@ enum RemoteLayoutTransform {
             var next = spec
             next.host = targetHost == localHost ? nil : targetHost
             return .browser(next)
+        case .pluginBlock(let spec):
+            guard spec.effectiveHost == expectedHost else { return nil }
+            var next = spec
+            next.host = targetHost == localHost ? nil : targetHost
+            return .pluginBlock(next)
         case .split(let dir, let ratio, let first, let second):
             let a = rewriteNode(first, onlyHost: expectedHost, to: targetHost)
             let b = rewriteNode(second, onlyHost: expectedHost, to: targetHost)

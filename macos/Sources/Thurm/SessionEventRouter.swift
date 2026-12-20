@@ -274,6 +274,9 @@ extension SessionManager {
                 case .browser(var spec):
                     if daemon != localHost && spec.host == nil { spec.host = daemon }
                     return .browser(spec)
+                case .pluginBlock(var spec):
+                    if daemon != localHost && spec.host == nil { spec.host = daemon }
+                    return .pluginBlock(spec)
                 case .split(let dir, let ratio, let first, let second):
                     return .split(dir: dir, ratio: ratio, first: onHost(first), second: onHost(second))
                 }

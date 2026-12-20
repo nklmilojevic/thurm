@@ -7,11 +7,13 @@ struct FloatingCard: Equatable, Sendable {
     enum Target: Equatable, Sendable {
         case pane(PaneKey)
         case browser(BrowserSurfaceSpec)
+        case pluginBlock(PluginBlockSpec)
 
         var surfaceKey: SurfaceKey {
             switch self {
             case .pane(let key): return .pane(key)
             case .browser(let spec): return .browser(spec.id)
+            case .pluginBlock(let spec): return .pluginBlock(spec.id)
             }
         }
 
@@ -22,6 +24,11 @@ struct FloatingCard: Equatable, Sendable {
 
         var browserSpec: BrowserSurfaceSpec? {
             if case .browser(let spec) = self { return spec }
+            return nil
+        }
+
+        var pluginBlockSpec: PluginBlockSpec? {
+            if case .pluginBlock(let spec) = self { return spec }
             return nil
         }
     }
@@ -39,6 +46,7 @@ struct FloatingCard: Equatable, Sendable {
 
     var surfaceKey: SurfaceKey { target.surfaceKey }
     var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
+    var pluginBlockSpec: PluginBlockSpec? { target.pluginBlockSpec }
 
     var pane: PaneKey? { target.paneKey }
 
@@ -55,6 +63,16 @@ struct FloatingCard: Equatable, Sendable {
     init(browser: BrowserSurfaceSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
          chip: CGPoint? = nil) {
         self.target = .browser(browser)
+        self.frame = frame
+        self.zoomed = zoomed
+        self.cells = nil
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(pluginBlock: PluginBlockSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
+         chip: CGPoint? = nil) {
+        self.target = .pluginBlock(pluginBlock)
         self.frame = frame
         self.zoomed = zoomed
         self.cells = nil
@@ -678,6 +696,9 @@ final class MinimizedCardChip: NSView {
             let host = ctrl?.host ?? spec?.effectiveHost ?? localHost
             let base = rawTitle ?? URL(string: rawURL)?.host ?? rawURL
             return host == localHost ? base : "\(host) · \(base)"
+        case .pluginBlock(let id):
+            let block = Extensions.shared.pluginBlock(id: id)
+            return block?.title ?? "Plugin Block"
         }
     }
 
@@ -706,6 +727,13 @@ final class MinimizedCardChip: NSView {
             iconKind = nil
             if icon.image == nil {
                 icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            }
+            status = nil
+            dot.isHidden = true
+        case .pluginBlock:
+            iconKind = nil
+            if icon.image == nil {
+                icon.image = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: "Plugin Block")
             }
             status = nil
             dot.isHidden = true

@@ -1284,6 +1284,22 @@ extension SessionManager {
                 }
             }
         }
+        let blockHost = currentController?.selectedTab.focusedPane.host ?? localHost
+        for blockType in Extensions.shared.pluginBlockTypes(for: blockHost) {
+            items.append(CommandPalette.Item(
+                title: "New \(blockType.title) block",
+                detail: blockType.plugin,
+                searchText: "\(blockType.id) \(blockType.description ?? "") block plugin",
+                action: {
+                    Extensions.shared.openBlock(
+                        host: blockHost,
+                        plugin: blockType.plugin,
+                        kind: blockType.id,
+                        title: blockType.title
+                    )
+                }
+            ))
+        }
         CommandPalette.shared.show(items: items, over: currentController?.window,
                                    footer: "\u{21A9} run \u{00B7} \u{2318}, open setting")
     }

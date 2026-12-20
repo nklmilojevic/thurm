@@ -16,6 +16,7 @@ final class TabContentView: NSView {
     }
     private(set) var views: [PaneKey: TerminalView] = [:]
     private(set) var browserControllers: [String: BrowserPaneController] = [:]
+    private(set) var blockControllers: [String: PluginBlockPaneController] = [:]
     private var headers: [SurfaceKey: PaneHeader] = [:]
     private(set) var chatPanes: Set<PaneKey> = []
     private(set) var explicitTerminalPanes: Set<PaneKey> = []
@@ -403,6 +404,35 @@ final class TabContentView: NSView {
             }
         }
 
+        let allBlockSpecs = root.pluginBlocks + floating.compactMap(\.pluginBlockSpec)
+        let activeBlockIDs = Set(allBlockSpecs.map(\.id))
+        for (bid, ctrl) in blockControllers where !activeBlockIDs.contains(bid) {
+            blockControllers.removeValue(forKey: bid)
+            let surface = SurfaceKey.pluginBlock(bid)
+            let header = headers.removeValue(forKey: surface)
+            if keepingClosed {
+                leaving[surface] = (ctrl.view, header, .zero)
+            } else {
+                ctrl.view.removeFromSuperview()
+                header?.removeFromSuperview()
+            }
+        }
+        for spec in allBlockSpecs where blockControllers[spec.id] == nil {
+            let initial = Extensions.shared.pluginBlock(id: spec.id, host: spec.effectiveHost)
+            let ctrl = PluginBlockPaneController(spec: spec, initialInfo: initial)
+            ctrl.onClose = { [weak self] blockId in
+                guard let self else { return }
+                let host = spec.effectiveHost
+                _ = self.removeSurface(.pluginBlock(blockId), teardownBrowser: false)
+                Extensions.shared.closeBlock(host: host, id: blockId)
+            }
+            blockControllers[spec.id] = ctrl
+            if ctrl.view.superview !== self {
+                ctrl.view.removeFromSuperview()
+                addSubview(ctrl.view, positioned: .below, relativeTo: chrome)
+            }
+        }
+
         for (id, parts) in cardParts where !isFloatingSurface(id) && !(keepingClosed && leaving[id] != nil) {
             parts.back.removeFromSuperview()
             parts.rim.removeFromSuperview()
@@ -423,6 +453,7 @@ final class TabContentView: NSView {
         switch surface {
         case .pane(let key): return views[key]
         case .browser(let id): return browserControllers[id]?.view
+        case .pluginBlock(let id): return blockControllers[id]?.view
         }
     }
 
@@ -435,7 +466,8 @@ final class TabContentView: NSView {
         for (i, view) in subviews.enumerated() { rank[ObjectIdentifier(view)] = 100_000 + i }
         set(backdrop, 0)
         let browserViewSet = Set(browserControllers.values.map { ObjectIdentifier($0.view) })
-        for (i, view) in subviews.enumerated() where view is TerminalView || browserViewSet.contains(ObjectIdentifier(view)) {
+        let blockViewSet = Set(blockControllers.values.map { ObjectIdentifier($0.view) })
+        for (i, view) in subviews.enumerated() where view is TerminalView || browserViewSet.contains(ObjectIdentifier(view)) || blockViewSet.contains(ObjectIdentifier(view)) {
             set(view, 100 + i)
         }
         for (i, view) in subviews.enumerated() where view is AgentChatHostView {
@@ -453,8 +485,11 @@ final class TabContentView: NSView {
             switch ($0, $1) {
             case (.pane(let a), .pane(let b)): return a.id < b.id
             case (.browser(let a), .browser(let b)): return a < b
-            case (.pane, .browser): return true
-            case (.browser, .pane): return false
+            case (.pluginBlock(let a), .pluginBlock(let b)): return a < b
+            case (.pane, _): return true
+            case (_, .pane): return false
+            case (.browser, .pluginBlock): return true
+            case (.pluginBlock, .browser): return false
             }
         }
         let cards = floating.map(\.surfaceKey) + sortedLeaving
@@ -1191,7 +1226,7 @@ final class TabContentView: NSView {
             switch id {
             case .pane(let pk):
                 return (views[pk] ?? (leaving[id]?.view as? TerminalView))?.surfaceColorDrawn ?? bg
-            case .browser:
+            case .browser, .pluginBlock:
                 return cfg.chrome.surface.withAlphaComponent(1)
             }
         }
@@ -1318,6 +1353,10 @@ final class TabContentView: NSView {
                 ?? floating.compactMap(\.browserSpec).first { $0.id == id }
                 ?? BrowserManager.shared.specs[id]
             return spec.map { .browser($0) }
+        case .pluginBlock(let id):
+            let spec = root.pluginBlocks.first { $0.id == id }
+                ?? floating.compactMap(\.pluginBlockSpec).first { $0.id == id }
+            return spec.map { .pluginBlock($0) }
         }
     }
 
@@ -1390,6 +1429,7 @@ final class TabContentView: NSView {
                 switch nodeB {
                 case .leaf(let pk): floating[ia].target = .pane(pk)
                 case .browser(let spec): floating[ia].target = .browser(spec)
+                case .pluginBlock(let spec): floating[ia].target = .pluginBlock(spec)
                 case .split: break
                 }
             } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
@@ -1397,6 +1437,7 @@ final class TabContentView: NSView {
                 switch nodeA {
                 case .leaf(let pk): floating[ib].target = .pane(pk)
                 case .browser(let spec): floating[ib].target = .browser(spec)
+                case .pluginBlock(let spec): floating[ib].target = .pluginBlock(spec)
                 case .split: break
                 }
             }
@@ -1471,6 +1512,7 @@ final class TabContentView: NSView {
             switch card.target {
             case .pane(let pk): return .leaf(pk)
             case .browser(let spec): return .browser(spec)
+            case .pluginBlock(let spec): return .pluginBlock(spec)
             }
         } : nil
         guard var newRoot = root.removingSurface(surface) ?? promoted else {
@@ -1487,6 +1529,10 @@ final class TabContentView: NSView {
                 }
                 if teardownBrowser {
                     BrowserManager.shared.closeSurface(id: bid)
+                }
+            case .pluginBlock(let bid):
+                if let ctrl = blockControllers.removeValue(forKey: bid) {
+                    ctrl.view.removeFromSuperview()
                 }
             }
             headers.removeValue(forKey: surface)?.removeFromSuperview()
@@ -1637,6 +1683,8 @@ final class TabContentView: NSView {
             return views[pane]
         case .browser(let id):
             return browserControllers[id]?.webView
+        case .pluginBlock(let id):
+            return blockControllers[id]?.view
         }
     }
 
@@ -1988,6 +2036,10 @@ final class TabContentView: NSView {
             ctrl.view.removeFromSuperview()
         }
         browserControllers.removeAll()
+        for ctrl in blockControllers.values {
+            ctrl.view.removeFromSuperview()
+        }
+        blockControllers.removeAll()
         for cardView in pinnedOutputViews.values {
             cardView.removeFromSuperview()
         }
@@ -2169,6 +2221,7 @@ final class TabContentView: NSView {
             }
         }
         browserControllers.values.forEach { $0.applyTheme() }
+        blockControllers.values.forEach { $0.applyTheme() }
         chatDrawerDividers.values.forEach { $0.applyTheme() }
         layoutPanes()
         refreshHeaders()

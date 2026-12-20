@@ -853,4 +853,95 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].borderWidthForTesting, 0.5, accuracy: 0.01)
         XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].cornerRadiusForTesting, 7.5, accuracy: 0.01)
     }
+
+    func testExtendedWidgetNodesAndBlockContractParity() throws {
+        let root = try loadWidgetContract()
+
+        let extendedData = try JSONSerialization.data(withJSONObject: try XCTUnwrap(root["extended_nodes"]))
+        let nodes = try JSONDecoder().decode([PluginWidgetNode].self, from: extendedData)
+        XCTAssertEqual(nodes.count, 7)
+
+        if case .tabs(let id, let tabs, let active) = nodes[0] {
+            XCTAssertEqual(id, "view-tabs")
+            XCTAssertEqual(tabs.count, 2)
+            XCTAssertEqual(active, "overview")
+        } else {
+            XCTFail("expected tabs node")
+        }
+        if case .stats(let items) = nodes[1] {
+            XCTAssertEqual(items.count, 2)
+            XCTAssertEqual(items[0].delta, "+1")
+        } else {
+            XCTFail("expected stats node")
+        }
+        if case .badge(let text, let tone, let icon) = nodes[2] {
+            XCTAssertEqual(text, "CI green")
+            XCTAssertEqual(tone, .success)
+            XCTAssertEqual(icon, "checkmark.circle")
+        } else {
+            XCTFail("expected badge node")
+        }
+        if case .input(let id, let value, let placeholder, let submitLabel) = nodes[3] {
+            XCTAssertEqual(id, "filter-input")
+            XCTAssertEqual(value, "status:open")
+            XCTAssertEqual(placeholder, "Filter issues...")
+            XCTAssertEqual(submitLabel, "Apply")
+        } else {
+            XCTFail("expected input node")
+        }
+        if case .table(let cols, let rows, let emptyText, let selectable, let selectedRow) = nodes[4] {
+            XCTAssertEqual(cols.count, 3)
+            XCTAssertEqual(cols[2].align, .right)
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertEqual(emptyText, "No rows")
+            XCTAssertTrue(selectable)
+            XCTAssertEqual(selectedRow, "row-1")
+        } else {
+            XCTFail("expected table node")
+        }
+        if case .code(let text, let lang, let startLine) = nodes[5] {
+            XCTAssertEqual(lang, "rust")
+            XCTAssertEqual(startLine, 10)
+            XCTAssertTrue(text.contains("println!"))
+        } else {
+            XCTFail("expected code node")
+        }
+        if case .diff(let text, let path) = nodes[6] {
+            XCTAssertEqual(path, "src/main.rs")
+            XCTAssertTrue(text.contains("+let x = 2;"))
+        } else {
+            XCTFail("expected diff node")
+        }
+
+        let blockData = try JSONSerialization.data(withJSONObject: root["block_sample"]!)
+        let block = try JSONDecoder().decode(PluginBlockInfo.self, from: blockData)
+        XCTAssertEqual(block.id, "blk-1")
+        XCTAssertEqual(block.plugin, "plugin:dashboard")
+        XCTAssertEqual(block.nodes.count, 2)
+        XCTAssertEqual(block.dock.count, 1)
+
+        // Extended bounds parity.
+        let eb = root["extended_bounds"] as! [String: Int]
+        XCTAssertEqual(eb["max_table_columns"], PluginWidgetBounds.maxTableColumns)
+        XCTAssertEqual(eb["max_table_rows"], PluginWidgetBounds.maxTableRows)
+        XCTAssertEqual(eb["max_code_bytes"], PluginWidgetBounds.maxCodeBytes)
+        XCTAssertEqual(eb["max_diff_bytes"], PluginWidgetBounds.maxDiffBytes)
+        XCTAssertEqual(eb["max_tabs"], PluginWidgetBounds.maxTabs)
+        XCTAssertEqual(eb["max_stats"], PluginWidgetBounds.maxStats)
+        XCTAssertEqual(eb["max_input_bytes"], PluginWidgetBounds.maxInputBytes)
+        XCTAssertEqual(eb["block_max_nodes"], PluginWidgetBounds.blockMaxNodes)
+        XCTAssertEqual(eb["block_max_dock_nodes"], PluginWidgetBounds.blockMaxDockNodes)
+
+        // SplitNode + LayoutNode pluginBlock roundtrip.
+        let spec = block.toSpec(host: localHost)
+        let tree = SplitNode.leaf(.local(1)).insertingSurface(.pluginBlock(spec), at: .pane(.local(1)), direction: .right)
+        XCTAssertEqual(tree.pluginBlocks, [spec])
+        XCTAssertTrue(tree.containsPluginBlock("blk-1"))
+        let encoded = try JSONEncoder().encode(tree.layoutNode)
+        let decoded = try JSONDecoder().decode(LayoutNode.self, from: encoded)
+        XCTAssertEqual(decoded.pluginBlocks, [spec])
+        let removed = tree.removingSurface(.pluginBlock("blk-1"))
+        XCTAssertEqual(removed?.panes, [.local(1)])
+        XCTAssertEqual(removed?.pluginBlocks, [])
+    }
 }

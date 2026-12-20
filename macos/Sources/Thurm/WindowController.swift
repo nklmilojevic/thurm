@@ -1593,13 +1593,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             SessionManager.shared.userClosePane(pane)
         case .browser(let id):
             SessionManager.shared.userCloseBrowser(id)
+        case .pluginBlock(let id):
+            let host = Extensions.shared.pluginBlockHost(id: id) ?? localHost
+            content.removeSurface(.pluginBlock(id), teardownBrowser: false)
+            Extensions.shared.closeBlock(host: host, id: id)
         }
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        if case .browser(let id) = content.focusedSurface {
+        switch content.focusedSurface {
+        case .browser(let id), .pluginBlock(let id):
             PasteboardCache.shared.writeString(id)
-        } else {
+        case .pane:
             PasteboardCache.shared.writeString(focusedPane.copyText)
         }
     }

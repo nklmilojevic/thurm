@@ -122,6 +122,31 @@ final class Extensions {
     private var remotePorts = RemotePorts()
     /// Declarative plugin badges and inspector panels indexed per host.
     let widgets = PluginWidgetStore()
+    /// Registered plugin block types indexed per host.
+    private(set) var blockTypesByHost: [HostId: [PluginBlockTypeInfo]] = [:]
+    /// Live full-pane plugin block instances indexed by host and block id.
+    private(set) var blocksByHost: [HostId: [String: PluginBlockInfo]] = [:]
+
+    func pluginBlockTypes(for host: HostId = localHost) -> [PluginBlockTypeInfo] {
+        blockTypesByHost[host] ?? []
+    }
+
+    func pluginBlock(id: String, host: HostId? = nil) -> PluginBlockInfo? {
+        if let host {
+            return blocksByHost[host]?[id]
+        }
+        for map in blocksByHost.values {
+            if let found = map[id] { return found }
+        }
+        return nil
+    }
+
+    func pluginBlockHost(id: String) -> HostId? {
+        for (host, map) in blocksByHost where map[id] != nil {
+            return host
+        }
+        return nil
+    }
     /// Optional `Ext` RPC override for isolated unit tests.
     var performExtCall: ((_ method: String, _ params: Any?, _ host: HostId, _ timeout: TimeInterval,
                           _ completion: ((Any?, String?) -> Void)?) -> Void)?
@@ -256,6 +281,8 @@ final class Extensions {
             registerAppActions()
             refresh(host: localHost)
             refreshWidgets(host: localHost)
+            refreshBlockTypes(host: localHost)
+            refreshBlocks(host: localHost)
             // Only a list read: one that failed would say this app has no forwards.
             if let list = Extensions.forwardList(Core.shared.remoteCall(["op": "forward_list"])) {
                 reportForwards(list, change: nil)
@@ -264,6 +291,8 @@ final class Extensions {
         } else {
             refresh(host: host)
             refreshWidgets(host: host)
+            refreshBlockTypes(host: host)
+            refreshBlocks(host: host)
         }
     }
 
@@ -293,6 +322,8 @@ final class Extensions {
         state.widgetsRefreshNeeded = false
         hosts[host] = state
         let hadWidgets = widgets.clearHost(host)
+        blockTypesByHost.removeValue(forKey: host)
+        blocksByHost.removeValue(forKey: host)
         if host == localHost {
             appActions = []
         }
@@ -456,6 +487,123 @@ final class Extensions {
             if self.hosts[host]?.widgetsRefreshNeeded == true {
                 self.hosts[host]?.widgetsRefreshNeeded = false
                 self.refreshWidgets(host: host)
+            }
+        }
+    }
+
+    // MARK: - Full-Pane Plugin Blocks
+
+    func refreshBlockTypes(host: HostId = localHost) {
+        let asked = hostConnection(host)
+        call("blocks.types", host: host) { [weak self] value, error in
+            guard let self, self.hostConnection(host) == asked, error == nil, let value else { return }
+            guard let data = try? JSONSerialization.data(withJSONObject: value),
+                  let types = try? JSONDecoder().decode([PluginBlockTypeInfo].self, from: data) else { return }
+            self.blockTypesByHost[host] = types
+        }
+    }
+
+    func refreshBlocks(host: HostId = localHost) {
+        let asked = hostConnection(host)
+        call("blocks.list", host: host) { [weak self] value, error in
+            guard let self, self.hostConnection(host) == asked, error == nil, let value else { return }
+            guard let data = try? JSONSerialization.data(withJSONObject: value),
+                  let list = try? JSONDecoder().decode([PluginBlockInfo].self, from: data) else { return }
+            var map: [String: PluginBlockInfo] = [:]
+            for info in list where !info.id.isEmpty {
+                map[info.id] = info
+            }
+            self.blocksByHost[host] = map
+            for info in list {
+                self.notifyBlockUpdated(info, host: host)
+            }
+        }
+    }
+
+    func openBlock(
+        host: HostId = localHost,
+        plugin: String? = nil,
+        kind: String,
+        title: String? = nil,
+        pane: UInt64? = nil,
+        split: SplitDirName? = nil
+    ) {
+        var params: [String: Any] = ["kind": kind]
+        if let plugin { params["plugin"] = plugin }
+        if let title { params["title"] = title }
+        if let pane { params["pane"] = NSNumber(value: pane) }
+        if let split { params["split"] = split.rawValue }
+        let asked = hostConnection(host)
+        call("blocks.open", params, host: host) { [weak self] value, error in
+            guard let self, self.hostConnection(host) == asked, error == nil, let value else { return }
+            guard let data = try? JSONSerialization.data(withJSONObject: value),
+                  let info = try? JSONDecoder().decode(PluginBlockInfo.self, from: data),
+                  !info.id.isEmpty else { return }
+            self.blocksByHost[host, default: [:]][info.id] = info
+            let spec = info.toSpec(host: host)
+            if let wc = SessionManager.shared.liveControllers.first(where: { $0.window?.isKeyWindow == true })
+                ?? SessionManager.shared.liveControllers.first
+            {
+                if let split {
+                    let target = wc.content.focusedSurface
+                    wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: target, direction: split))
+                    wc.content.focusSurface(.pluginBlock(spec.id))
+                } else if wc.usesSingleWindowTabs {
+                    let item = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil)
+                    wc.insertTab(item, at: wc.selectedTabIndex + 1, select: true)
+                    item.content.focusSurface(.pluginBlock(spec.id))
+                } else {
+                    wc.content.setRoot(wc.content.root.insertingSurface(.pluginBlock(spec), at: wc.content.focusedSurface, direction: .right))
+                    wc.content.focusSurface(.pluginBlock(spec.id))
+                }
+            }
+        }
+    }
+
+    func closeBlock(host: HostId = localHost, id: String) {
+        blocksByHost[host]?.removeValue(forKey: id)
+        call("blocks.close", ["id": id], host: host) { _, _ in }
+    }
+
+    func sendBlockEvent(
+        host: HostId = localHost,
+        id: String,
+        kind: PluginBlockEventKind,
+        controlId: String? = nil,
+        value: String? = nil,
+        rowId: String? = nil,
+        tabId: String? = nil
+    ) {
+        var params: [String: Any] = ["id": id, "kind": kind.rawValue]
+        if let controlId { params["control_id"] = controlId }
+        if let value { params["value"] = value }
+        if let rowId { params["row_id"] = rowId }
+        if let tabId { params["tab_id"] = tabId }
+        call("blocks.event", params, host: host) { _, _ in }
+    }
+
+    func sendBlockKey(host: HostId = localHost, id: String, key: String, modifiers: [String] = []) {
+        call("blocks.key", ["id": id, "key": key, "modifiers": modifiers], host: host) { _, _ in }
+    }
+
+    private func notifyBlockUpdated(_ info: PluginBlockInfo, host: HostId) {
+        guard self === Extensions.shared else { return }
+        for wc in SessionManager.shared.liveControllers {
+            for tab in wc.tabs {
+                if let ctrl = tab.content.blockControllers[info.id] {
+                    ctrl.update(block: info)
+                }
+            }
+        }
+    }
+
+    private func notifyBlockClosed(id: String, host: HostId) {
+        guard self === Extensions.shared else { return }
+        for wc in SessionManager.shared.liveControllers {
+            for tab in wc.tabs {
+                if tab.content.blockControllers[id] != nil {
+                    _ = tab.content.removeSurface(.pluginBlock(id), teardownBrowser: false)
+                }
             }
         }
     }
@@ -731,6 +879,19 @@ final class Extensions {
             invoke(payload)
         case "ui.widgets_changed":
             refreshWidgets(host: host)
+        case "block_types_changed":
+            refreshBlockTypes(host: host)
+        case "block_updated":
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let info = try? JSONDecoder().decode(PluginBlockInfo.self, from: data),
+                  !info.id.isEmpty else { break }
+            blocksByHost[host, default: [:]][info.id] = info
+            notifyBlockUpdated(info, host: host)
+        case "block_closed":
+            if let id = jsonString(payload["id"]) {
+                blocksByHost[host]?.removeValue(forKey: id)
+                notifyBlockClosed(id: id, host: host)
+            }
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))

@@ -671,6 +671,7 @@ struct PaneInfo: Sendable {
 enum SurfaceKey: Hashable, Equatable, Sendable {
     case pane(PaneKey)
     case browser(String)
+    case pluginBlock(String)
 
     var paneKey: PaneKey? {
         if case .pane(let key) = self { return key }
@@ -682,8 +683,37 @@ enum SurfaceKey: Hashable, Equatable, Sendable {
         return nil
     }
 
+    var pluginBlockID: String? {
+        if case .pluginBlock(let id) = self { return id }
+        return nil
+    }
+
     var isBrowser: Bool { browserID != nil }
+    var isPluginBlock: Bool { pluginBlockID != nil }
     var isPane: Bool { paneKey != nil }
+}
+
+/// Pure Foundation specification for a full-pane Lua plugin block surface (shared with `thurm-ios`).
+struct PluginBlockSpec: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String?
+    var host: HostId?
+    var pane: UInt64?
+
+    init(id: String, plugin: String, kind: String, title: String, icon: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
 }
 
 /// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
@@ -937,10 +967,13 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
     case pane(PaneKey)
     /// A native `WKWebView` browser preview surface.
     case browser(BrowserSurfaceSpec)
+    /// A full-pane declarative Lua plugin block surface.
+    case pluginBlock(PluginBlockSpec)
     case split(dir: SplitDirName, ratio: Double, first: LayoutNode, second: LayoutNode)
 
     private enum CodingKeys: String, CodingKey {
         case type, id, host, dir, ratio, first, second, url, title, pane
+        case plugin, kind, icon
     }
 
     init(from decoder: Decoder) throws {
@@ -957,6 +990,15 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             let host = try c.decodeIfPresent(String.self, forKey: .host)
             let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
             self = .browser(BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane))
+        case "plugin_block":
+            let id = try c.decode(String.self, forKey: .id)
+            let plugin = try c.decode(String.self, forKey: .plugin)
+            let kind = try c.decode(String.self, forKey: .kind)
+            let title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+            let icon = try c.decodeIfPresent(String.self, forKey: .icon)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+            self = .pluginBlock(PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane))
         case "split":
             let dir = try c.decode(SplitDirName.self, forKey: .dir)
             let ratio = try c.decodeIfPresent(Double.self, forKey: .ratio) ?? 0.5
@@ -983,6 +1025,15 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encodeIfPresent(spec.title, forKey: .title)
             try c.encodeIfPresent(spec.host, forKey: .host)
             try c.encodeIfPresent(spec.pane, forKey: .pane)
+        case .pluginBlock(let spec):
+            try c.encode("plugin_block", forKey: .type)
+            try c.encode(spec.id, forKey: .id)
+            try c.encode(spec.plugin, forKey: .plugin)
+            try c.encode(spec.kind, forKey: .kind)
+            try c.encode(spec.title, forKey: .title)
+            try c.encodeIfPresent(spec.icon, forKey: .icon)
+            try c.encodeIfPresent(spec.host, forKey: .host)
+            try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
             try c.encode(dir, forKey: .dir)
@@ -996,7 +1047,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         switch self {
         case .pane(let key):
             return [key]
-        case .browser:
+        case .browser, .pluginBlock:
             return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
@@ -1005,7 +1056,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     var browsers: [BrowserSurfaceSpec] {
         switch self {
-        case .pane:
+        case .pane, .pluginBlock:
             return []
         case .browser(let spec):
             return [spec]
@@ -1014,8 +1065,23 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         }
     }
 
+    var pluginBlocks: [PluginBlockSpec] {
+        switch self {
+        case .pane, .browser:
+            return []
+        case .pluginBlock(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.pluginBlocks + second.pluginBlocks
+        }
+    }
+
     var browserIDs: [String] {
         browsers.map(\.id)
+    }
+
+    var pluginBlockIDs: [String] {
+        pluginBlocks.map(\.id)
     }
 
     var surfaces: [SurfaceKey] {
@@ -1024,6 +1090,8 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             return [.pane(key)]
         case .browser(let spec):
             return [.browser(spec.id)]
+        case .pluginBlock(let spec):
+            return [.pluginBlock(spec.id)]
         case .split(_, _, let first, let second):
             return first.surfaces + second.surfaces
         }
@@ -1036,6 +1104,8 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             return keep(key) ? self : nil
         case .browser(let spec):
             return keepBrowser(spec.id) ? self : nil
+        case .pluginBlock:
+            return self
         case .split(let dir, let ratio, let first, let second):
             let a = first.retaining(retainingBrowsers: keepBrowser, keep)
             let b = second.retaining(retainingBrowsers: keepBrowser, keep)
@@ -1046,7 +1116,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     func sanitizingBrowsers() -> LayoutNode? {
         switch self {
-        case .pane:
+        case .pane, .pluginBlock:
             return self
         case .browser(var spec):
             guard BrowserURLValidator.isValidBrowserID(spec.id),

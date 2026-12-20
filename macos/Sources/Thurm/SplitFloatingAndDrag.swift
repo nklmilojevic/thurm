@@ -203,6 +203,12 @@ extension TabContentView {
             } else {
                 card = nil
             }
+        case .pluginBlock(let bid):
+            if let spec = root.pluginBlocks.first(where: { $0.id == bid }) {
+                card = FloatingCard(pluginBlock: spec, frame: frame, minimized: minimized)
+            } else {
+                card = nil
+            }
         }
         guard let card else { return false }
         transitionLayout {
