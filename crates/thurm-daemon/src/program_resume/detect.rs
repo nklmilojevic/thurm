@@ -592,7 +592,7 @@ pub struct ProgramResumeState {
     /// `pid -> (birth, last_accepted_time_secs)` to block out-of-order replays within the window.
     pub(super) last_times: HashMap<u32, (u64, u64)>,
     next_order: u64,
-    /// `(pid, birth)` of the record [`Self::chosen_for_save`] last picked (`None` when it
+    /// `(pid, birth)` of the record [`Self::chosen_for_save_with_root`] last picked (`None` when it
     /// picked none): a repeated report that changes the pick is still worth saving.
     pub(super) saved_winner: Option<(u32, u64)>,
     /// Last foreground `(pid, argv)` probed by the monitor, to avoid redundant `/proc` or `sysctl`
@@ -1202,19 +1202,20 @@ impl ProgramResumeState {
     }
 
     /// Returns the chosen record as a [`SavedProgramResume`] if currently trusted for persistence.
-    pub fn chosen_for_save(
+    pub(crate) fn chosen_for_save_with_root(
         &mut self,
         foreground_pgrp: Option<u32>,
         mode: ResumeProgramsMode,
         rules: &[ResumeRule],
         detect_foreground: bool,
+        running_as_root: bool,
     ) -> Option<SavedProgramResume> {
         self.saved_winner = self.chosen(foreground_pgrp).map(|r| (r.pid, r.birth));
-        if mode == ResumeProgramsMode::Off || is_root() {
+        if mode == ResumeProgramsMode::Off || running_as_root {
             return None;
         }
         let chosen = self.chosen(foreground_pgrp)?;
-        let trust = evaluate_trust(
+        let trust = super::trust::evaluate_trust_with_options(
             &TrustSubject {
                 argv: &chosen.argv,
                 cwd: chosen.cwd.as_deref(),
@@ -1226,6 +1227,7 @@ impl ProgramResumeState {
             mode,
             rules,
             false,
+            running_as_root,
             detect_foreground,
         );
         match trust {

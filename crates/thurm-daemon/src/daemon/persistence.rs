@@ -128,16 +128,25 @@ impl Daemon {
     /// Writes the layout and each pane's cwd, command, agent, and (when opted in) encrypted
     /// scrollback handles without waking idle-suspended panes.
     pub fn save_session(&self) -> std::io::Result<()> {
-        self.save_session_inner(false)
+        self.save_session_inner(false, program_resume::is_root())
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_session_with_root(&self, running_as_root: bool) -> std::io::Result<()> {
+        self.save_session_inner(false, running_as_root)
     }
 
     /// Shutdown/SIGTERM session save: wakes any idle-suspended panes first so their full
     /// scrollback is captured and sealed before exit.
     pub fn save_session_for_shutdown(&self) -> std::io::Result<()> {
-        self.save_session_inner(true)
+        self.save_session_inner(true, program_resume::is_root())
     }
 
-    fn save_session_inner(&self, wake_suspended: bool) -> std::io::Result<()> {
+    fn save_session_inner(
+        &self,
+        wake_suspended: bool,
+        running_as_root: bool,
+    ) -> std::io::Result<()> {
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -221,11 +230,12 @@ impl Daemon {
                 // could persist and replay Full Access bypass flags after host revocation.
                 None
             } else {
-                let chosen = st.resume.chosen_for_save(
+                let chosen = st.resume.chosen_for_save_with_root(
                     foreground,
                     resume_mode,
                     &resume_rules,
                     detect_foreground,
+                    running_as_root,
                 );
                 if st.direct_launcher {
                     // Discard foreground-detected records (`detect = true`) on direct-launcher

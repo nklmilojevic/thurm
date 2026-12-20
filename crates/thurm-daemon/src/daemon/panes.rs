@@ -1708,26 +1708,69 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
 }
 
 /// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars)
-/// using OS cryptographic randomness (`getentropy`, falling back to `/dev/urandom` when
-/// `getrandom`/`getentropy` is unavailable on Linux musl, and failing closed if both OS
-/// randomness sources fail — never falling back to guessable time/PID/counter inputs).
+/// using OS cryptographic randomness (`getrandom(2)` on Linux, `getentropy(2)` on other Unix
+/// platforms, falling back to `/dev/urandom` if the kernel call fails, and failing closed if both
+/// OS randomness sources fail — never falling back to guessable time/PID/counter inputs).
 pub(super) fn generate_pane_uid() -> anyhow::Result<String> {
     generate_pane_uid_with(fill_os_random)
 }
 
 fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
-    fill_os_random_with(buf, fill_getentropy, fill_urandom)
+    fill_os_random_with(buf, fill_kernel_random, fill_urandom)
 }
 
-fn fill_getentropy(buf: &mut [u8]) -> std::io::Result<()> {
-    // SAFETY: `libc::getentropy` fills `buf` (16 <= 256 bytes) with kernel CSPRNG output
-    // directly (macOS `getentropy(2)` / Linux `getrandom(2)` via libc).
-    let rc = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn fill_getrandom_with(
+    buf: &mut [u8],
+    mut getrandom_fn: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let rest = &mut buf[filled..];
+        match getrandom_fn(rest) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "getrandom returned 0 bytes",
+                ));
+            }
+            Ok(n) if n > rest.len() => {
+                return Err(std::io::Error::other(
+                    "getrandom returned more bytes than requested",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fill_kernel_random(buf: &mut [u8]) -> std::io::Result<()> {
+    fill_getrandom_with(buf, |rest| {
+        // SAFETY: `rest` is a valid writable slice; `libc::getrandom` writes at most `rest.len()`
+        // bytes into it and returns the byte count written or -1 with `errno` set.
+        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(usize::try_from(n).expect("non-negative getrandom return fits usize"))
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_kernel_random(buf: &mut [u8]) -> std::io::Result<()> {
+    for chunk in buf.chunks_mut(256) {
+        // SAFETY: `libc::getentropy` fills `chunk` (1..=256 bytes) with kernel CSPRNG output.
+        let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn fill_urandom(buf: &mut [u8]) -> std::io::Result<()> {
@@ -1745,7 +1788,9 @@ pub(super) fn fill_os_random_with(
         Err(primary_err) => fallback(buf).map_err(|fallback_err| {
             std::io::Error::new(
                 fallback_err.kind(),
-                format!("getentropy failed ({primary_err}); /dev/urandom failed ({fallback_err})"),
+                format!(
+                    "kernel CSPRNG failed ({primary_err}); /dev/urandom failed ({fallback_err})"
+                ),
             )
         }),
     }
