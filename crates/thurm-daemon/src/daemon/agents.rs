@@ -1098,19 +1098,21 @@ impl Daemon {
     pub(crate) fn reset_acp_stream(
         &self,
         pane_id: PaneId,
+        generation: u64,
         agent_kind: &str,
         session_id: Option<&str>,
     ) {
         let Some(pane) = self.pane(pane_id) else {
             return;
         };
-        self.reset_acp_stream_for_pane(&pane, agent_kind, session_id);
+        self.reset_acp_stream_for_pane(&pane, generation, agent_kind, session_id);
     }
 
     /// Reset a specific `Arc<Pane>`'s `AgentStream` into live ACP mode (works during undo quarantine).
     pub(crate) fn reset_acp_stream_for_pane(
         &self,
         pane: &Arc<Pane>,
+        generation: u64,
         agent_kind: &str,
         session_id: Option<&str>,
     ) {
@@ -1120,9 +1122,11 @@ impl Daemon {
             last_used: Instant::now(),
             acp_live: true,
             acp_history: true,
+            acp_generation: Some(generation),
         });
         cached.acp_live = true;
         cached.acp_history = true;
+        cached.acp_generation = Some(generation);
         let (v1, v2) =
             cached
                 .stream
@@ -1137,29 +1141,28 @@ impl Daemon {
     pub(crate) fn push_acp_stream_item(
         &self,
         pane_id: PaneId,
+        generation: u64,
         kind: thurm_proto::AgentItemKind,
         timestamp_ms: Option<u64>,
     ) -> Option<u64> {
         let pane = self.pane(pane_id)?;
-        self.push_acp_stream_item_for_pane(&pane, kind, timestamp_ms)
+        self.push_acp_stream_item_for_pane(&pane, generation, kind, timestamp_ms)
     }
 
     /// Append a normalized ACP item directly onto `pane` (preserved even during undo quarantine).
+    /// Rejects late appends from generations that no longer own the live stream.
     pub(crate) fn push_acp_stream_item_for_pane(
         &self,
         pane: &Arc<Pane>,
+        generation: u64,
         kind: thurm_proto::AgentItemKind,
         timestamp_ms: Option<u64>,
     ) -> Option<u64> {
         let mut guard = pane.agent_stream.lock();
-        let cached = guard.get_or_insert_with(|| CachedAgentStream {
-            stream: crate::agent_stream::AgentStream::new(),
-            last_used: Instant::now(),
-            acp_live: true,
-            acp_history: true,
-        });
-        cached.acp_live = true;
-        cached.acp_history = true;
+        let cached = guard.as_mut()?;
+        if !cached.acp_live || cached.acp_generation != Some(generation) {
+            return None;
+        }
         let (v1, v2) = cached.stream.push_acp_item(pane.id, kind, timestamp_ms);
         let seq = v2.items.first().map(|item| item.seq);
         cached.last_used = Instant::now();
@@ -1170,13 +1173,46 @@ impl Daemon {
     /// Mark a pane's cached ACP stream as no longer live so subsequent transcript syncs resume
     /// JSONL detection and the cache TTL sweep can reclaim it later while keeping `acp_history`
     /// set so Share guests remain excluded until the ACP items are evicted or replaced.
-    pub(crate) fn mark_acp_stream_closed(&self, pane: &Arc<Pane>) {
+    /// Ignores teardown from generations that no longer own the stream.
+    pub(crate) fn mark_acp_stream_closed(&self, pane: &Arc<Pane>, generation: u64) {
         let mut guard = pane.agent_stream.lock();
-        if let Some(cached) = guard.as_mut() {
+        if let Some(cached) = guard.as_mut()
+            && cached.acp_generation == Some(generation)
+        {
             cached.acp_live = false;
             cached.stream.exit_acp_mode();
             cached.last_used = Instant::now();
         }
+    }
+
+    /// Synchronize a cached stream with a non-ACP transcript source and update provenance.
+    /// Clears `acp_history` when a closed ACP buffer is replaced by a non-ACP source so Share
+    /// guests resume receiving JSONL resets, deltas, snapshots, and pages.
+    pub(crate) fn sync_cached_agent_stream(
+        &self,
+        pane: PaneId,
+        cached: &mut CachedAgentStream,
+        source: Option<crate::agent_stream::TranscriptSource>,
+        cwd: Option<&str>,
+    ) -> (
+        Option<(thurm_proto::AgentStreamDelta, thurm_proto::AgentStreamV2Delta)>,
+        bool,
+    ) {
+        let has_non_acp_source = source.is_some();
+        let deltas = cached.stream.sync_v1_v2(pane, source, cwd);
+        if !cached.acp_live
+            && cached.acp_history
+            && has_non_acp_source
+            && deltas.as_ref().is_some_and(|(_, v2)| v2.reset)
+        {
+            cached.acp_history = false;
+            cached.acp_generation = None;
+        }
+        let is_acp = cached.acp_live
+            || cached.acp_history
+            || cached.stream.is_acp_mode()
+            || self.acp.has_session(pane);
+        (deltas, is_acp)
     }
 
     /// Update `pane`'s `AgentState` from a live ACP session and broadcast `PaneInfo`.
@@ -1286,6 +1322,34 @@ impl Daemon {
         }
     }
 
+    /// Broadcast an ACP permission prompt strictly to non-Share, non-pending clients.
+    pub(crate) fn broadcast_acp_permission_prompt(
+        &self,
+        pane: PaneId,
+        title: String,
+        body: String,
+        permission: u64,
+        request: Option<String>,
+    ) {
+        let clients: Vec<_> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| !c.is_share_or_pending())
+            .cloned()
+            .collect();
+        for c in clients {
+            c.send(ServerMessage::Event(Event::NotifyPrompt {
+                pane,
+                title: title.clone(),
+                body: body.clone(),
+                permission: Some(permission),
+                sound: None,
+                request: request.clone(),
+            }));
+        }
+    }
+
     /// Broadcast an `Event::Ext` notice to eligible connected extension/UI clients (never Share guests).
     pub(crate) fn broadcast_acp_notice(&self, state: &thurm_proto::ext::AcpStateNotice) {
         let Ok(payload) = serde_json::to_string(state) else {
@@ -1343,7 +1407,7 @@ impl Daemon {
     /// Broadcast an incremental `AgentStreamDelta` to subscribed clients while the caller still
     /// holds `pane.agent_stream` (strictly preserving `pane.agent_stream` -> `pane.state` ->
     /// `self.clients` lock order and preventing delta reordering).
-    pub(super) fn broadcast_agent_stream_delta(
+    pub(crate) fn broadcast_agent_stream_delta(
         &self,
         pane: &Arc<Pane>,
         delta_v1: thurm_proto::AgentStreamDelta,
@@ -1505,18 +1569,24 @@ impl Daemon {
                 last_used: Instant::now(),
                 acp_live: false,
                 acp_history: false,
+                acp_generation: None,
             });
-            let is_acp = cached.acp_live
-                || cached.acp_history
+            let live_acp = cached.acp_live
                 || cached.stream.is_acp_mode()
                 || self.acp.has_session(pane);
+            if client.is_share_or_pending() && live_acp {
+                return Err("ACP transcripts are not available to share guests".into());
+            }
+            let (deltas, is_acp) = self.sync_cached_agent_stream(
+                pane,
+                cached,
+                resolved.source,
+                resolved.cwd.as_deref(),
+            );
+            cached.last_used = Instant::now();
             if client.is_share_or_pending() && is_acp {
                 return Err("ACP transcripts are not available to share guests".into());
             }
-            let deltas = cached
-                .stream
-                .sync_v1_v2(pane, resolved.source, resolved.cwd.as_deref());
-            cached.last_used = Instant::now();
             let snap = build_snapshot(&mut cached.stream);
             if let Some((delta_v1, delta_v2)) = deltas {
                 self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id), is_acp);
@@ -1754,14 +1824,16 @@ impl Daemon {
             last_used: Instant::now(),
             acp_live: false,
             acp_history: false,
+            acp_generation: None,
         });
-        let is_acp = cached.acp_live || cached.acp_history;
+        let (deltas, is_acp) = self.sync_cached_agent_stream(
+            pane.id,
+            cached,
+            resolved.source,
+            resolved.cwd.as_deref(),
+        );
         cached.last_used = Instant::now();
-        if let Some((delta_v1, delta_v2)) =
-            cached
-                .stream
-                .sync_v1_v2(pane.id, resolved.source, resolved.cwd.as_deref())
-        {
+        if let Some((delta_v1, delta_v2)) = deltas {
             self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None, is_acp);
         }
         drop(guard);

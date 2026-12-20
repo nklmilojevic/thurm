@@ -254,7 +254,7 @@ final class AcpChatModelsTests: XCTestCase {
             originalAttachmentIDs: [],
             currentAttachmentIDs: []
         ))
-        XCTAssertTrue(AgentChatAcpPolicy.shouldApplyRewoundDraft(
+        XCTAssertFalse(AgentChatAcpPolicy.shouldApplyRewoundDraft(
             expectedGeneration: 3,
             currentGeneration: 4,
             originalText: "old",
@@ -320,5 +320,174 @@ final class AcpChatModelsTests: XCTestCase {
         store.clearHost(host)
         XCTAssertNil(store.acpState(for: pane))
         XCTAssertNil(live.acpState)
+    }
+
+    @MainActor
+    func testPaneAgentStreamMergesAcpDiffToolCallAndResultAcrossSnapshotAndDeltas() {
+        let announce = AgentItem(
+            seq: 1,
+            kind: .toolCall(callId: "tc-1", name: "edit", summary: "Edit main.rs", detail: nil, isDiff: false)
+        )
+        let diff = AgentItem(
+            seq: 2,
+            kind: .toolCall(callId: "tc-1", name: "edit", summary: "Edit main.rs", detail: "--- a\n+++ a\n-old\n+new", isDiff: true)
+        )
+        let result = AgentItem(
+            seq: 3,
+            kind: .toolResult(callId: "tc-1", name: "edit", output: "ok", isError: false, truncated: false)
+        )
+
+        // Snapshot path
+        let snapStream = PaneAgentStream()
+        _ = snapStream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 1,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "s-1",
+                items: [announce, diff, result],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+        let snapTools = snapStream.timeline.compactMap { entry -> AgentToolRun? in
+            if case .tool(let run) = entry { return run }
+            return nil
+        }
+        XCTAssertEqual(snapTools.count, 1)
+        XCTAssertTrue(snapTools[0].completed)
+        XCTAssertTrue(snapTools[0].isDiff)
+        XCTAssertEqual(snapTools[0].detail, "--- a\n+++ a\n-old\n+new")
+        XCTAssertEqual(snapTools[0].output, "ok")
+
+        let snapActivity = snapStream.displayItems.compactMap { item -> [AgentToolRun]? in
+            if case .activity(let group) = item {
+                return group.steps.compactMap { step -> AgentToolRun? in
+                    if case .tool(let run) = step { return run }
+                    return nil
+                }
+            }
+            return nil
+        }.flatMap { $0 }
+        XCTAssertEqual(snapActivity.count, 1)
+        XCTAssertTrue(snapActivity[0].completed)
+        XCTAssertTrue(snapActivity[0].isDiff)
+
+        // Delta path
+        let deltaStream = PaneAgentStream()
+        deltaStream.applyDelta(AgentStreamDelta(
+            pane: 1, supported: true, agentKind: "claude", sessionId: "s-1", reset: true, items: [announce], hasMore: false, totalItems: 1
+        ))
+        deltaStream.applyDelta(AgentStreamDelta(
+            pane: 1, supported: true, agentKind: "claude", sessionId: "s-1", reset: false, items: [diff], hasMore: false, totalItems: 2
+        ))
+        deltaStream.applyDelta(AgentStreamDelta(
+            pane: 1, supported: true, agentKind: "claude", sessionId: "s-1", reset: false, items: [result], hasMore: false, totalItems: 3
+        ))
+        let deltaTools = deltaStream.displayItems.compactMap { item -> [AgentToolRun]? in
+            if case .activity(let group) = item {
+                return group.steps.compactMap { step -> AgentToolRun? in
+                    if case .tool(let run) = step { return run }
+                    return nil
+                }
+            }
+            return nil
+        }.flatMap { $0 }
+        XCTAssertEqual(deltaTools.count, 1)
+        XCTAssertTrue(deltaTools[0].completed)
+        XCTAssertTrue(deltaTools[0].isDiff)
+        XCTAssertEqual(deltaTools[0].detail, "--- a\n+++ a\n-old\n+new")
+        XCTAssertEqual(deltaTools[0].output, "ok")
+    }
+
+    @MainActor
+    func testFailedAcpSendPreservesTextAndAttachmentsAfterSubsequentSend() {
+        let draft = ComposerDraftState()
+        let att = AgentPendingAttachment(
+            id: UUID(),
+            filename: "pic.png",
+            mimeType: "image/png",
+            localURL: URL(fileURLWithPath: "/tmp/pic.png"),
+            byteCount: 12
+        )
+        draft.draftText = "first"
+        draft.attachments = [att]
+        draft.clearDraft()
+        let firstGen = draft.generation
+
+        // Second submission advances generation before the first fails.
+        draft.draftText = "second"
+        draft.clearDraft()
+        XCTAssertNotEqual(draft.generation, firstGen)
+
+        draft.restoreOrRecoverFailedAcpSend(
+            text: "first",
+            attachments: [att],
+            errorMessage: "queue full",
+            expectedGeneration: firstGen
+        )
+        XCTAssertEqual(draft.composerBannerError, "queue full")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries[0].prompt, "first")
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries[0].attachments, [att])
+
+        draft.loadUnconfirmedPromptRecovery(id: draft.unconfirmedPromptRecoveries[0].id)
+        XCTAssertEqual(draft.draftText, "first")
+        XCTAssertEqual(draft.attachments, [att])
+    }
+
+    @MainActor
+    func testAcpPaneOpensInChatIndependentlyOfDefaultViewAndAllowlist() {
+        let store = AgentStreamStore.shared
+        let manager = SessionManager.shared
+        let host = "acp-open-test-\(UUID().uuidString)"
+        let copilotPane = PaneKey(host, 101)
+        let customPane = PaneKey(host, 102)
+        let prevChecker = manager.agentStreamCapabilityChecker
+        manager.agentStreamCapabilityChecker = { $0 == host }
+        defer {
+            manager.agentStreamCapabilityChecker = prevChecker
+            manager.panes.removeValue(forKey: copilotPane)
+            manager.panes.removeValue(forKey: customPane)
+            store.clearHost(host)
+        }
+
+        XCTAssertTrue(TabContentView.shouldAutoActivateChat(
+            hasAcpSession: true,
+            defaultView: .terminal,
+            supportsChat: true,
+            explicitTerminal: false,
+            alreadyChat: false
+        ))
+        XCTAssertFalse(TabContentView.shouldAutoActivateChat(
+            hasAcpSession: true,
+            defaultView: .terminal,
+            supportsChat: true,
+            explicitTerminal: true,
+            alreadyChat: false
+        ))
+        XCTAssertFalse(TabContentView.shouldAutoActivateChat(
+            hasAcpSession: false,
+            defaultView: .terminal,
+            supportsChat: true,
+            explicitTerminal: false,
+            alreadyChat: false
+        ))
+
+        store.recordAcpState(host: host, payload: [
+            "pane": 101,
+            "agent": "copilot",
+            "session_id": "s-cop",
+        ])
+        store.recordAcpState(host: host, payload: [
+            "pane": 102,
+            "agent": "my-custom-acp",
+            "session_id": "s-cust",
+        ])
+        XCTAssertTrue(manager.canOpenChat(for: copilotPane))
+        XCTAssertTrue(manager.supportsAgentChat(for: copilotPane))
+        XCTAssertTrue(manager.canOpenChat(for: customPane))
+        XCTAssertTrue(manager.supportsAgentChat(for: customPane))
     }
 }

@@ -380,8 +380,7 @@ launcher_allow_remote_full_access = false
 # name = "My ACP Agent"
 # program = "my-acp-agent"
 # args = ["--acp"]
-# cli = ""                          # optional native CLI name for wrapper metadata
-# supports_message_cut = false
+# env = { MY_FLAG = "1" }           # optional environment overrides
 
 [programs]
 # Show known programs (Neovim, Node, htop…) with an icon for their kind in pane headers and

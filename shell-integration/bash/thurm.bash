@@ -231,15 +231,9 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     fi
     if command -v thurm >/dev/null 2>&1; then
       # `thurm acp --typed` opens the ACP pane itself and execs the native CLI on
-      # unavailable/unsupported daemon states; only fall back here if `thurm` itself
-      # could not be executed (126/127).
+      # unavailable/unsupported daemon states; return its status unchanged.
       command thurm acp "$cli" --typed="$cli" -- "$@"
-      local _thurm_rc=$?
-      if (( _thurm_rc == 126 || _thurm_rc == 127 )); then
-        command "$cli" "$@"
-        return $?
-      fi
-      return "$_thurm_rc"
+      return $?
     else
       command "$cli" "$@"
     fi

@@ -928,6 +928,20 @@ struct AgentToolRun: Identifiable, Equatable, Sendable {
     var completed: Bool
     var timestampMs: UInt64?
 
+    mutating func mergeToolCall(
+        name: String,
+        summary: String,
+        detail: String?,
+        isDiff: Bool,
+        timestampMs: UInt64?
+    ) {
+        if !name.isEmpty { self.name = name }
+        if !summary.isEmpty { self.summary = summary }
+        if let detail { self.detail = detail }
+        if isDiff { self.isDiff = true }
+        if self.timestampMs == nil { self.timestampMs = timestampMs }
+    }
+
     var id: String { callId.isEmpty ? "tool-\(seq)" : "tool-\(seq)-\(callId)" }
 
     init(
@@ -1014,11 +1028,13 @@ enum AgentTimelineEntry: Identifiable, Equatable, Sendable {
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
                 if !callId.isEmpty, let idx = toolIndexByCallId[callId],
                    case .tool(var existing) = entries[idx] {
-                    if !name.isEmpty { existing.name = name }
-                    if !summary.isEmpty { existing.summary = summary }
-                    if let detail { existing.detail = detail }
-                    if isDiff { existing.isDiff = true }
-                    if existing.timestampMs == nil { existing.timestampMs = item.timestampMs }
+                    existing.mergeToolCall(
+                        name: name,
+                        summary: summary,
+                        detail: detail,
+                        isDiff: isDiff,
+                        timestampMs: item.timestampMs
+                    )
                     entries[idx] = .tool(existing)
                     continue
                 }
@@ -2626,6 +2642,22 @@ final class PaneAgentStream: ObservableObject {
                 entries.append(.thinking(seq: item.seq, text: text))
                 _ = appendActivityStep(.thinking(seq: item.seq, text: text), toolTimestampMs: nil)
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
+                if !callId.isEmpty, let loc = toolLocByCallId[callId],
+                   loc.timelineIdx < entries.count,
+                   case .tool(var existing) = entries[loc.timelineIdx] {
+                    let oldTs = existing.timestampMs
+                    existing.mergeToolCall(
+                        name: name,
+                        summary: summary,
+                        detail: detail,
+                        isDiff: isDiff,
+                        timestampMs: item.timestampMs
+                    )
+                    let addedTs = oldTs == nil ? existing.timestampMs : nil
+                    entries[loc.timelineIdx] = .tool(existing)
+                    updateToolInDisplay(at: loc, run: existing, addedTimestampMs: addedTs)
+                    continue
+                }
                 let run = AgentToolRun(
                     seq: item.seq,
                     callId: callId,

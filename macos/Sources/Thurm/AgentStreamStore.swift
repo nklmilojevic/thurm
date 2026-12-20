@@ -1579,6 +1579,7 @@ final class AgentStreamStore: ObservableObject {
             acpStates[key] = state
             paneStates[key]?.setAcpState(state)
         }
+        SessionManager.shared.acpStateDidChange(for: key)
     }
 
     static let acpSessionMutationTimeout: TimeInterval = 30

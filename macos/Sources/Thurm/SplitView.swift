@@ -374,11 +374,16 @@ final class TabContentView: NSView {
         for id in Array(chatControllers.keys) where !ids.contains(id) {
             teardownChat(for: id, clearExplicit: true)
         }
+        var addedPanes: [PaneKey] = []
         for id in paneIds where views[id] == nil {
             let view = TerminalView(pane: id)
             view.onSurfaceDrawn = { [weak self] in self?.updateBackdrop() }
             views[id] = view
             addSubview(view, positioned: .below, relativeTo: chrome)
+            addedPanes.append(id)
+        }
+        for id in addedPanes {
+            syncAgentChatMode(for: id, info: SessionManager.shared.panes[id])
         }
 
         let allBrowserSpecs = root.browsers + floating.compactMap(\.browserSpec)
@@ -1728,9 +1733,21 @@ final class TabContentView: NSView {
         setChatActive(target, for: pane, userInitiated: true)
     }
 
+    static func shouldAutoActivateChat(
+        hasAcpSession: Bool,
+        defaultView: AgentDefaultView,
+        supportsChat: Bool,
+        explicitTerminal: Bool,
+        alreadyChat: Bool
+    ) -> Bool {
+        guard supportsChat, !explicitTerminal, !alreadyChat else { return false }
+        return hasAcpSession || defaultView == .chat
+    }
+
     func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?, allowAutoActivate: Bool = true) {
         guard views[pane] != nil else { return }
-        if info?.agent == nil {
+        let hasAcp = SessionManager.shared.agentStreamStore.acpState(for: pane) != nil
+        if info?.agent == nil && !hasAcp {
             explicitTerminalPanes.remove(pane)
             if chatPanes.contains(pane), !explicitChatPanes.contains(pane) {
                 setChatActive(false, for: pane, userInitiated: false)
@@ -1741,10 +1758,13 @@ final class TabContentView: NSView {
         }
         explicitChatPanes.remove(pane)
         if allowAutoActivate,
-           SessionManager.shared.config.agentDefaultView == .chat,
-           SessionManager.shared.supportsAgentChat(for: pane),
-           !explicitTerminalPanes.contains(pane),
-           !chatPanes.contains(pane) {
+           Self.shouldAutoActivateChat(
+               hasAcpSession: hasAcp,
+               defaultView: SessionManager.shared.config.agentDefaultView,
+               supportsChat: SessionManager.shared.supportsAgentChat(for: pane),
+               explicitTerminal: explicitTerminalPanes.contains(pane),
+               alreadyChat: chatPanes.contains(pane)
+           ) {
             setChatActive(true, for: pane, userInitiated: false)
         } else {
             refreshHeaders()

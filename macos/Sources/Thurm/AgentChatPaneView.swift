@@ -154,12 +154,9 @@ enum AgentChatAcpPolicy: Sendable {
         originalAttachmentIDs: [UUID],
         currentAttachmentIDs: [UUID]
     ) -> Bool {
-        let unchanged = currentGeneration == expectedGeneration
+        currentGeneration == expectedGeneration
             && currentText == originalText
             && currentAttachmentIDs == originalAttachmentIDs
-        let isEmpty = currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && currentAttachmentIDs.isEmpty
-        return unchanged || isEmpty
     }
 
     static func canOfferRewindAndEdit(isRemote: Bool, acpState: AcpSessionState?) -> Bool {
@@ -375,12 +372,20 @@ struct UnconfirmedPromptRecovery: Identifiable, Equatable, Sendable {
     let prompt: String
     let reason: String
     let allowLoadIntoDraft: Bool
+    let attachments: [AgentPendingAttachment]
 
-    init(id: UUID = UUID(), prompt: String, reason: String, allowLoadIntoDraft: Bool = true) {
+    init(
+        id: UUID = UUID(),
+        prompt: String,
+        reason: String,
+        allowLoadIntoDraft: Bool = true,
+        attachments: [AgentPendingAttachment] = []
+    ) {
         self.id = id
         self.prompt = prompt
         self.reason = reason
         self.allowLoadIntoDraft = allowLoadIntoDraft
+        self.attachments = attachments
     }
 }
 
@@ -434,13 +439,15 @@ final class ComposerDraftState {
     func appendUnconfirmedPromptRecovery(
         prompt: String,
         reason: String,
-        allowLoadIntoDraft: Bool = true
+        allowLoadIntoDraft: Bool = true,
+        attachments: [AgentPendingAttachment] = []
     ) {
         unconfirmedPromptRecoveries.append(
             UnconfirmedPromptRecovery(
                 prompt: prompt,
                 reason: reason,
-                allowLoadIntoDraft: allowLoadIntoDraft
+                allowLoadIntoDraft: allowLoadIntoDraft,
+                attachments: attachments
             )
         )
     }
@@ -455,10 +462,36 @@ final class ComposerDraftState {
         let recovery = unconfirmedPromptRecoveries.remove(at: idx)
         AgentChatDraftRestorePolicy.restore(
             failedText: recovery.prompt,
-            failedAttachments: [],
+            failedAttachments: recovery.attachments,
             intoDraft: &draftText,
             attachments: &attachments
         )
+    }
+
+    /// Restores a failed ACP submission inline when the draft generation still matches, or stores
+    /// its text and attachments in an independent recovery entry if a newer submission advanced it.
+    func restoreOrRecoverFailedAcpSend(
+        text: String,
+        attachments: [AgentPendingAttachment],
+        errorMessage: String,
+        expectedGeneration: UInt64
+    ) {
+        if generation == expectedGeneration {
+            restoreFailedSend(
+                text: text,
+                attachments: attachments,
+                errorMessage: errorMessage,
+                expectedGeneration: expectedGeneration
+            )
+        } else {
+            composerBannerError = errorMessage
+            appendUnconfirmedPromptRecovery(
+                prompt: text,
+                reason: errorMessage,
+                allowLoadIntoDraft: true,
+                attachments: attachments
+            )
+        }
     }
 
     func clearDraft() {
@@ -694,6 +727,35 @@ final class AgentChatPaneViewModel: ObservableObject {
     }
 
     @discardableResult
+    func submitAcpDraft(
+        delivery: AcpPromptDelivery,
+        store: AgentStreamStore = .shared,
+        onScrollToBottom: @MainActor () -> Void = {}
+    ) -> Bool {
+        let text = composerDraft.draftText
+        let attachments = composerDraft.attachments
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+
+        let draftState = composerDraft
+        draftState.composerBannerError = nil
+        draftState.clearDraft()
+        let generation = draftState.generation
+        onScrollToBottom()
+        store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
+            if let err {
+                draftState.restoreOrRecoverFailedAcpSend(
+                    text: text,
+                    attachments: attachments,
+                    errorMessage: err,
+                    expectedGeneration: generation
+                )
+            }
+        }
+        return true
+    }
+
+    @discardableResult
     func submitDraftIfAllowed(
         store: AgentStreamStore = .shared,
         onScrollToBottom: @MainActor () -> Void = {}
@@ -707,21 +769,7 @@ final class AgentChatPaneViewModel: ObservableObject {
         composerDraft.composerBannerError = nil
         if let acp = paneState.acpState {
             let delivery: AcpPromptDelivery = acp.turnActive ? .interrupt : .followUp
-            let draftState = composerDraft
-            draftState.clearDraft()
-            let generation = draftState.generation
-            onScrollToBottom()
-            store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
-                if let err {
-                    draftState.restoreFailedSend(
-                        text: text,
-                        attachments: attachments,
-                        errorMessage: err,
-                        expectedGeneration: generation
-                    )
-                }
-            }
-            return true
+            return submitAcpDraft(delivery: delivery, store: store, onScrollToBottom: onScrollToBottom)
         }
         if paneState.isWorking {
             let queued = store.queuePrompt(pane: pane, text: text, attachments: attachments)
@@ -1356,7 +1404,11 @@ struct AgentChatPaneView: View {
                                 ) {
                                     viewModel.beginEditAndResend(text: text)
                                 } else {
-                                    draftState.composerBannerError = "Rewound session. Kept your current draft — click Resend on the message to load it."
+                                    draftState.appendUnconfirmedPromptRecovery(
+                                        prompt: text,
+                                        reason: "Rewound session while your draft changed. Load or copy the previous prompt here.",
+                                        allowLoadIntoDraft: true
+                                    )
                                 }
                             }
                         }
@@ -2149,21 +2201,7 @@ private struct AgentChatBottomStackView: View {
                     Spacer()
                     if hasFollowUpDraft {
                         Button("Queue Follow-Up") {
-                            let text = draftState.draftText
-                            let attachments = draftState.attachments
-                            draftState.composerBannerError = nil
-                            draftState.clearDraft()
-                            let generation = draftState.generation
-                            store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: .followUp) { err in
-                                if let err {
-                                    draftState.restoreFailedSend(
-                                        text: text,
-                                        attachments: attachments,
-                                        errorMessage: err,
-                                        expectedGeneration: generation
-                                    )
-                                }
-                            }
+                            viewModel.submitAcpDraft(delivery: .followUp, store: store)
                         }
                         .font(.system(size: typography.caption, weight: .medium))
                         .buttonStyle(.plain)

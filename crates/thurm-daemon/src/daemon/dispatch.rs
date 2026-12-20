@@ -2557,16 +2557,20 @@ impl Daemon {
                         last_used: Instant::now(),
                         acp_live: false,
                         acp_history: false,
+                        acp_generation: None,
                     });
-                    let is_acp = cached.acp_live
-                        || cached.acp_history
+                    let live_acp = cached.acp_live
                         || cached.stream.is_acp_mode()
                         || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
                     if client.is_share_or_pending() && is_acp {
                         return Err("ACP transcripts are not available to share guests".into());
                     }
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
-                    cached.last_used = Instant::now();
                     let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
                     if let Some((delta_v1, delta_v2)) = deltas {
                         self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None, is_acp);
@@ -2595,16 +2599,20 @@ impl Daemon {
                         last_used: Instant::now(),
                         acp_live: false,
                         acp_history: false,
+                        acp_generation: None,
                     });
-                    let is_acp = cached.acp_live
-                        || cached.acp_history
+                    let live_acp = cached.acp_live
                         || cached.stream.is_acp_mode()
                         || self.acp.has_session(pane);
+                    if client.is_share_or_pending() && live_acp {
+                        return Err("ACP transcripts are not available to share guests".into());
+                    }
+                    let (deltas, is_acp) =
+                        self.sync_cached_agent_stream(pane, cached, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
                     if client.is_share_or_pending() && is_acp {
                         return Err("ACP transcripts are not available to share guests".into());
                     }
-                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
-                    cached.last_used = Instant::now();
                     let snap = cached
                         .stream
                         .page_v2(pane, before_seq, limit, cwd.as_deref());

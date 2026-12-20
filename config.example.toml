@@ -325,6 +325,20 @@ presets = []
 # allow_shell_operators = false     # opt-in: allow pipes, &&, ;, redirections, subshells
 # allow_destructive = false         # opt-in: allow destructive commands or wrappers
 
+# Host-only ACP (Agent Client Protocol) agent chat settings.
+# Protected: only read from `config.toml`; ignored in `settings.toml` overlays.
+# [agents.acp]
+# auto_intercept = false            # opt-in: wrap agent CLIs in new Thurm shells to open ACP chat
+# keep_tui = []                     # agent ids kept in their native TUI when auto_intercept is true
+#
+# Define custom ACP-speaking agent adapters (ids must be unique and not collide with built-ins):
+# [[agents.acp.custom]]
+# id = "my-acp-agent"
+# name = "My ACP Agent"
+# program = "my-acp-agent"
+# args = ["--acp"]
+# env = { MY_FLAG = "1" }           # optional environment overrides
+
 [programs]
 # Show known programs (Neovim, Node, htop) with an icon for their kind in headers and the sidebar.
 detect = true

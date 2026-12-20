@@ -9,7 +9,8 @@
 //! - Records redacted wire traffic in a bounded [`TrafficRecorder`].
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -44,8 +45,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Time between SIGTERM and SIGKILL during shutdown.
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
-/// Maximum time `Connection::close` waits for I/O threads to exit after reaping.
-const JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Short grace window before signaling the child after an unexpected stdin write failure.
+const IO_FAIL_GRACE: Duration = Duration::from_millis(200);
 
 const JSONRPC: &str = "2.0";
 
@@ -116,7 +117,15 @@ pub enum LineRead {
 }
 
 /// Read a single `\n`-terminated line from `reader`, never buffering more than `max_bytes`.
-pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+///
+/// When `fail_fast` is false, oversized lines are drained through `\n` (or EOF).
+/// When `fail_fast` is true, [`LineRead::TooLong`] is returned immediately once
+/// `max_bytes` is exceeded.
+pub fn read_bounded_line_with_policy<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    fail_fast: bool,
+) -> io::Result<LineRead> {
     let mut buf = Vec::new();
     let mut overflowed = false;
     let mut total = 0usize;
@@ -142,6 +151,10 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Re
             } else {
                 buf.clear();
                 overflowed = true;
+                if fail_fast {
+                    reader.consume(take);
+                    return Ok(LineRead::TooLong(total));
+                }
             }
         }
         reader.consume(take);
@@ -154,6 +167,227 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Re
             } else {
                 LineRead::Line(buf)
             });
+        }
+    }
+}
+
+/// Read a single `\n`-terminated line from `reader`, draining oversized lines through `\n`.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    read_bounded_line_with_policy(reader, max_bytes, false)
+}
+
+fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is valid and `flags` came from `F_GETFD`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_fd_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is valid and `flags` came from `F_GETFL`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Self-pipe used to interrupt blocking `poll()` calls in I/O workers.
+struct WakePipe {
+    read_end: OwnedFd,
+    write_end: OwnedFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element stack array.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` succeeded and transferred ownership of both descriptors to us.
+        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_fd_cloexec(read_end.as_raw_fd())?;
+        set_fd_cloexec(write_end.as_raw_fd())?;
+        set_fd_nonblocking(read_end.as_raw_fd())?;
+        set_fd_nonblocking(write_end.as_raw_fd())?;
+        Ok(Self {
+            read_end,
+            write_end,
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_end.as_raw_fd()
+    }
+
+    fn wake(&self) {
+        let byte = 1u8;
+        // SAFETY: `write_end` is an open nonblocking pipe fd; writing 1 byte is atomic and
+        // ignores EAGAIN/EPIPE if already signaled or closed.
+        unsafe {
+            let _ = libc::write(
+                self.write_end.as_raw_fd(),
+                (&byte as *const u8).cast(),
+                1,
+            );
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read_end` is an open nonblocking pipe fd.
+            let n = unsafe {
+                libc::read(
+                    self.read_end.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn poll_with_wake(fd: RawFd, events: libc::c_short, wake: &WakePipe) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` points to 2 initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if fds[1].revents != 0 {
+            wake.drain();
+        }
+        return Ok(());
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollLine {
+    Eof,
+    Cancelled,
+    Line(Vec<u8>),
+    TooLong(usize),
+}
+
+struct NonBlockingLineReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl<R: Read + AsRawFd> NonBlockingLineReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; 8192],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn read_line(
+        &mut self,
+        wake: &WakePipe,
+        closing: &AtomicBool,
+        io_failed: &AtomicBool,
+        max_bytes: usize,
+        fail_fast: bool,
+    ) -> io::Result<PollLine> {
+        let mut out = Vec::new();
+        let mut overflowed = false;
+        let mut total = 0usize;
+        loop {
+            if closing.load(Ordering::Acquire) {
+                return Ok(PollLine::Cancelled);
+            }
+            if self.pos == self.filled {
+                match self.inner.read(&mut self.buf) {
+                    Ok(0) => {
+                        if total == 0 {
+                            return Ok(PollLine::Eof);
+                        }
+                        return Ok(if overflowed {
+                            PollLine::TooLong(total)
+                        } else {
+                            PollLine::Line(out)
+                        });
+                    }
+                    Ok(n) => {
+                        self.pos = 0;
+                        self.filled = n;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if closing.load(Ordering::Acquire) || io_failed.load(Ordering::Acquire) {
+                            return Ok(PollLine::Cancelled);
+                        }
+                        poll_with_wake(self.inner.as_raw_fd(), libc::POLLIN, wake)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let chunk = &self.buf[self.pos..self.filled];
+            let newline = chunk.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(chunk.len(), |i| i + 1);
+            let content_len = newline.unwrap_or(take);
+            total = total.saturating_add(content_len);
+            if !overflowed {
+                if out.len().saturating_add(content_len) <= max_bytes {
+                    out.extend_from_slice(&chunk[..content_len]);
+                } else {
+                    out.clear();
+                    overflowed = true;
+                    if fail_fast {
+                        self.pos += take;
+                        return Ok(PollLine::TooLong(total));
+                    }
+                }
+            }
+            self.pos += take;
+            if newline.is_some() {
+                if out.last() == Some(&b'\r') {
+                    out.pop();
+                }
+                return Ok(if overflowed {
+                    PollLine::TooLong(total)
+                } else {
+                    PollLine::Line(out)
+                });
+            }
         }
     }
 }
@@ -417,78 +651,22 @@ struct StderrStats {
     truncated: u64,
 }
 
-struct ThreadTracker {
-    remaining: StdMutex<usize>,
-    cv: Condvar,
-}
-
-impl ThreadTracker {
-    fn new() -> Self {
-        Self {
-            remaining: StdMutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn lock_remaining(&self) -> std::sync::MutexGuard<'_, usize> {
-        match self.remaining.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    fn register(self: &Arc<Self>) -> ExitSignal {
-        *self.lock_remaining() += 1;
-        ExitSignal(Arc::clone(self))
-    }
-
-    fn wait_bounded(&self, timeout: Duration) -> bool {
-        let mut rem = self.lock_remaining();
-        if *rem == 0 {
-            return true;
-        }
-        let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return false;
-        };
-        while *rem > 0 {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (guard, _) = match self.cv.wait_timeout(rem, remaining) {
-                Ok(pair) => pair,
-                Err(p) => p.into_inner(),
-            };
-            rem = guard;
-        }
-        true
-    }
-}
-
-struct ExitSignal(Arc<ThreadTracker>);
-
-impl Drop for ExitSignal {
-    fn drop(&mut self) {
-        let mut rem = self.0.lock_remaining();
-        *rem = rem.saturating_sub(1);
-        if *rem == 0 {
-            self.0.cv.notify_all();
-        }
-    }
-}
-
 struct Shared {
     child: StdMutex<ChildOwner>,
     reaped_cv: Condvar,
     stderr_stats: Mutex<StderrStats>,
+    stderr_done: StdMutex<bool>,
+    stderr_done_cv: Condvar,
     transport_error: Mutex<Option<String>>,
     traffic: TrafficRecorder,
     closed: Arc<AtomicBool>,
     closing: AtomicBool,
+    io_failed: AtomicBool,
     writer_stop: AtomicBool,
     write_closed: AtomicBool,
-    threads_alive: Arc<ThreadTracker>,
+    reader_wake: WakePipe,
+    stderr_wake: WakePipe,
+    writer_wake: WakePipe,
 }
 
 impl Shared {
@@ -562,6 +740,7 @@ impl Shared {
 /// Running ACP agent subprocess and line-delimited JSON-RPC connection.
 pub struct Connection {
     out_tx: Mutex<Option<Sender<QueuedFrame>>>,
+    stop_tx: Mutex<Option<Sender<()>>>,
     queued_out_bytes: Arc<AtomicUsize>,
     next_id: AtomicU64,
     shared: Arc<Shared>,
@@ -598,8 +777,22 @@ impl Connection {
             return Err(RpcTransportError::MissingPipes);
         };
 
+        let setup_io = || -> io::Result<(WakePipe, WakePipe, WakePipe)> {
+            set_fd_nonblocking(stdin.as_raw_fd())?;
+            set_fd_nonblocking(stdout.as_raw_fd())?;
+            set_fd_nonblocking(stderr.as_raw_fd())?;
+            Ok((WakePipe::new()?, WakePipe::new()?, WakePipe::new()?))
+        };
+        let (reader_wake, stderr_wake, writer_wake) = match setup_io() {
+            Ok(pipes) => pipes,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RpcTransportError::Thread(err));
+            }
+        };
+
         let closed = Arc::new(AtomicBool::new(false));
-        let threads_alive = Arc::new(ThreadTracker::new());
         let shared = Arc::new(Shared {
             child: StdMutex::new(ChildOwner {
                 child: Some(child),
@@ -609,16 +802,22 @@ impl Connection {
             }),
             reaped_cv: Condvar::new(),
             stderr_stats: Mutex::new(StderrStats::default()),
+            stderr_done: StdMutex::new(false),
+            stderr_done_cv: Condvar::new(),
             transport_error: Mutex::new(None),
             traffic: TrafficRecorder::new(),
             closed: Arc::clone(&closed),
             closing: AtomicBool::new(false),
+            io_failed: AtomicBool::new(false),
             writer_stop: AtomicBool::new(false),
             write_closed: AtomicBool::new(false),
-            threads_alive: Arc::clone(&threads_alive),
+            reader_wake,
+            stderr_wake,
+            writer_wake,
         });
 
         let (out_tx, out_rx) = bounded::<QueuedFrame>(OUTBOUND_QUEUE_CAP);
+        let (stop_tx, stop_rx) = bounded::<()>(1);
         let in_queue = Arc::new(IncomingQueue::new(
             INCOMING_QUEUE_CAP,
             INCOMING_QUEUE_MAX_BYTES,
@@ -627,6 +826,7 @@ impl Connection {
 
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(3);
         let cleanup_on_err = |out_tx: Sender<QueuedFrame>,
+                              stop_tx: Sender<()>,
                               in_queue: &Arc<IncomingQueue>,
                               shared: &Arc<Shared>,
                               handles: Vec<JoinHandle<()>>,
@@ -634,22 +834,26 @@ impl Connection {
             shared.closing.store(true, Ordering::Release);
             shared.writer_stop.store(true, Ordering::Release);
             drop(out_tx);
+            drop(stop_tx);
+            shared.writer_wake.wake();
+            shared.reader_wake.wake();
+            shared.stderr_wake.wake();
             in_queue.abort();
             shared.force_reap();
-            join_threads_bounded(handles, &shared.threads_alive, JOIN_TIMEOUT);
+            join_threads(handles);
             RpcTransportError::Thread(err)
         };
 
         let writer_handle = {
             let s = Arc::clone(&shared);
-            let exit = threads_alive.register();
+            let srx = stop_rx.clone();
             match std::thread::Builder::new()
                 .name("acp-writer".into())
-                .spawn(move || writer_loop(stdin, out_rx, s, exit))
+                .spawn(move || writer_loop(stdin, out_rx, srx, s))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, stop_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -657,14 +861,13 @@ impl Connection {
 
         let stderr_handle = {
             let s = Arc::clone(&shared);
-            let exit = threads_alive.register();
             match std::thread::Builder::new()
                 .name("acp-stderr".into())
-                .spawn(move || stderr_loop(stderr, s, exit))
+                .spawn(move || stderr_loop(stderr, s))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, stop_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -673,14 +876,13 @@ impl Connection {
         let reader_handle = {
             let s = Arc::clone(&shared);
             let q = Arc::clone(&in_queue);
-            let exit = threads_alive.register();
             match std::thread::Builder::new()
                 .name("acp-reader".into())
-                .spawn(move || reader_loop(stdout, q, s, exit))
+                .spawn(move || reader_loop(stdout, q, s))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, stop_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -688,6 +890,7 @@ impl Connection {
 
         Ok(Self {
             out_tx: Mutex::new(Some(out_tx)),
+            stop_tx: Mutex::new(Some(stop_tx)),
             queued_out_bytes: Arc::new(AtomicUsize::new(0)),
             next_id: AtomicU64::new(1),
             shared,
@@ -805,18 +1008,20 @@ impl Connection {
         self.shared.closed.load(Ordering::Acquire)
     }
 
-    /// Close stdin, abort the incoming queue, terminate/reap the child, and join
-    /// I/O threads with a bounded timeout so detached pipe holders cannot hang shutdown.
+    /// Close stdin, abort the incoming queue, terminate/reap the child, and cancel + join
+    /// all I/O workers so descendants keeping pipes open never leak threads or FDs.
     /// Safe to invoke through `&self` (e.g. from `Arc<AcpClient>`) and idempotent.
     pub fn close(&self, grace: Duration) -> Option<ExitStatus> {
         self.shared.closing.store(true, Ordering::Release);
         // Drop out_tx first so any already-enqueued shutdown request (e.g. session/close)
-        // can flush before stdin closes; abort incoming queue immediately so a full buffer
-        // can never deadlock reader_loop.
+        // can flush before stdin closes; abort incoming queue and wake read workers
+        // immediately so a full buffer or descendant pipe holder never blocks shutdown.
         self.out_tx.lock().take();
         if let Some(q) = self.incoming_queue.lock().take() {
             q.abort();
         }
+        self.shared.reader_wake.wake();
+        self.shared.stderr_wake.wake();
         self.shared.closed.store(true, Ordering::Release);
 
         let status = if let Some(st) = self.shared.wait_bounded(grace) {
@@ -824,13 +1029,21 @@ impl Connection {
         } else {
             // Grace expired: stop draining outbound frames so writer_loop closes stdin immediately.
             self.shared.writer_stop.store(true, Ordering::Release);
+            self.stop_tx.lock().take();
+            self.shared.writer_wake.wake();
             self.shared.lock_child().signal_group(libc::SIGTERM);
             self.shared
                 .wait_bounded(KILL_GRACE)
                 .or_else(|| self.shared.force_reap())
         };
+        self.shared.writer_stop.store(true, Ordering::Release);
+        self.stop_tx.lock().take();
+        self.shared.writer_wake.wake();
+        self.shared.reader_wake.wake();
+        self.shared.stderr_wake.wake();
+
         let handles = std::mem::take(&mut *self.threads.lock());
-        join_threads_bounded(handles, &self.shared.threads_alive, JOIN_TIMEOUT);
+        join_threads(handles);
         status
     }
 
@@ -840,16 +1053,9 @@ impl Connection {
     }
 }
 
-fn join_threads_bounded(handles: Vec<JoinHandle<()>>, tracker: &ThreadTracker, timeout: Duration) {
-    if handles.is_empty() {
-        return;
-    }
-    if tracker.wait_bounded(timeout) {
-        for handle in handles {
-            let _ = handle.join();
-        }
-    } else {
-        log::warn!("acp I/O threads still blocked after {timeout:?}; detaching to avoid deadlock");
+fn join_threads(handles: Vec<JoinHandle<()>>) {
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -859,38 +1065,112 @@ impl Drop for Connection {
     }
 }
 
+fn write_all_cancellable(
+    stdin: &mut (impl Write + AsRawFd),
+    mut data: &[u8],
+    wake: &WakePipe,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
+    while !data.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match stdin.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "stdin pipe closed",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                poll_with_wake(stdin.as_raw_fd(), libc::POLLOUT, wake)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 fn writer_loop(
-    mut stdin: impl Write,
+    mut stdin: impl Write + AsRawFd,
     rx: Receiver<QueuedFrame>,
+    stop_rx: Receiver<()>,
     shared: Arc<Shared>,
-    _exit: ExitSignal,
 ) {
-    while let Ok(frame) = rx.recv() {
+    loop {
         if shared.writer_stop.load(Ordering::Acquire) {
             break;
         }
-        if let Err(err) = stdin.write_all(&frame.bytes).and_then(|()| stdin.flush()) {
-            log::debug!("acp writer stopped: {err}");
+        let frame = select_biased! {
+            recv(stop_rx) -> _ => break,
+            recv(rx) -> res => match res {
+                Ok(f) => f,
+                Err(_) => break,
+            },
+        };
+        if shared.writer_stop.load(Ordering::Acquire) {
             break;
+        }
+        match write_all_cancellable(
+            &mut stdin,
+            &frame.bytes,
+            &shared.writer_wake,
+            &shared.writer_stop,
+        ) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                if !shared.closing.load(Ordering::Acquire)
+                    && !shared.writer_stop.load(Ordering::Acquire)
+                {
+                    let msg = format!("[protocol error: stdin write failed: {:?}]", err.kind());
+                    log::debug!("acp writer failed unexpectedly: {:?}", err.kind());
+                    shared
+                        .traffic
+                        .record_note(Direction::Out, frame.bytes.len(), msg.clone());
+                    {
+                        let mut te = shared.transport_error.lock();
+                        if te.is_none() {
+                            *te = Some(msg);
+                        }
+                    }
+                    shared.write_closed.store(true, Ordering::Release);
+                    shared.io_failed.store(true, Ordering::Release);
+                    shared.reader_wake.wake();
+                    shared.stderr_wake.wake();
+                }
+                break;
+            }
         }
     }
     drop(stdin);
     shared.write_closed.store(true, Ordering::Release);
 }
 
-fn stderr_loop(stderr: impl std::io::Read, shared: Arc<Shared>, _exit: ExitSignal) {
-    let mut reader = BufReader::new(stderr);
+fn stderr_loop(stderr: impl Read + AsRawFd, shared: Arc<Shared>) {
+    let mut reader = NonBlockingLineReader::new(stderr);
     let mut lines = 0u64;
     let mut bytes = 0u64;
     let mut truncated = 0u64;
     loop {
-        match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES) {
-            Ok(LineRead::Eof) | Err(_) => break,
-            Ok(LineRead::Line(line)) => {
+        match reader.read_line(
+            &shared.stderr_wake,
+            &shared.closing,
+            &shared.io_failed,
+            MAX_STDERR_LINE_BYTES,
+            false,
+        ) {
+            Ok(PollLine::Eof | PollLine::Cancelled) | Err(_) => break,
+            Ok(PollLine::Line(line)) => {
                 lines = lines.saturating_add(1);
                 bytes = bytes.saturating_add(line.len() as u64);
             }
-            Ok(LineRead::TooLong(n)) => {
+            Ok(PollLine::TooLong(n)) => {
                 lines = lines.saturating_add(1);
                 bytes = bytes.saturating_add(n as u64);
                 truncated = truncated.saturating_add(1);
@@ -903,62 +1183,103 @@ fn stderr_loop(stderr: impl std::io::Read, shared: Arc<Shared>, _exit: ExitSigna
         stats.bytes = stats.bytes.saturating_add(bytes);
         stats.truncated = stats.truncated.saturating_add(truncated);
     }
+    let mut done = match shared.stderr_done.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *done = true;
+    shared.stderr_done_cv.notify_all();
 }
 
-fn reader_loop(
-    stdout: impl std::io::Read,
-    queue: Arc<IncomingQueue>,
-    shared: Arc<Shared>,
-    _exit: ExitSignal,
-) {
-    reader_loop_with_limit(stdout, queue, shared, MAX_LINE_BYTES);
+fn handle_stdout_line(bytes: Vec<u8>, queue: &IncomingQueue, shared: &Shared) -> bool {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        shared
+            .traffic
+            .record_raw_line(Direction::In, &String::from_utf8_lossy(&bytes));
+        return true;
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(val) => {
+            let byte_len = bytes.len();
+            shared
+                .traffic
+                .record_value(Direction::In, byte_len, val.clone());
+            if let Some(msg) = classify_incoming(val)
+                && !queue.push(msg, byte_len)
+            {
+                return false;
+            }
+        }
+        Err(_) => {
+            shared.traffic.record_raw_line(Direction::In, text);
+        }
+    }
+    true
 }
 
-fn reader_loop_with_limit(
-    stdout: impl std::io::Read,
-    queue: Arc<IncomingQueue>,
-    shared: Arc<Shared>,
-    max_line_bytes: usize,
-) {
-    let mut reader = BufReader::new(stdout);
+fn record_oversized_stdout(shared: &Shared, max_line_bytes: usize, n: usize) {
+    let msg = format!(
+        "[protocol error: stdout line exceeded {max_line_bytes} bytes ({n} bytes)]"
+    );
+    log::warn!("acp stdout line exceeded {max_line_bytes} bytes ({n} bytes); closing transport");
+    shared.traffic.record_note(Direction::In, n, msg.clone());
+    *shared.transport_error.lock() = Some(msg);
+}
+
+fn finish_reader(queue: &IncomingQueue, shared: &Shared) {
+    let status = if shared.closing.load(Ordering::Acquire) {
+        shared.lock_child().try_reap()
+    } else if shared.io_failed.load(Ordering::Acquire) {
+        shared.wait_bounded(IO_FAIL_GRACE).or_else(|| {
+            shared.lock_child().signal_group(libc::SIGTERM);
+            shared
+                .wait_bounded(KILL_GRACE)
+                .or_else(|| shared.force_reap())
+        })
+    } else {
+        shared
+            .wait_bounded(SHUTDOWN_GRACE)
+            .or_else(|| shared.force_reap())
+    };
+    if !shared.closing.load(Ordering::Acquire) && status.is_some() {
+        let done = match shared.stderr_done.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !*done {
+            let _ = shared
+                .stderr_done_cv
+                .wait_timeout_while(done, Duration::from_millis(200), |d| !*d);
+        }
+    }
+    let stderr = shared.closed_diagnostics();
+    let _ = queue.finish_closed(Incoming::Closed { status, stderr });
+}
+
+fn reader_loop(stdout: impl Read + AsRawFd, queue: Arc<IncomingQueue>, shared: Arc<Shared>) {
+    let mut reader = NonBlockingLineReader::new(stdout);
     loop {
         if shared.closing.load(Ordering::Acquire) {
             break;
         }
-        match read_bounded_line(&mut reader, max_line_bytes) {
-            Ok(LineRead::Eof) => break,
-            Ok(LineRead::TooLong(n)) => {
-                let msg = format!(
-                    "[protocol error: stdout line exceeded {max_line_bytes} bytes ({n} bytes)]"
-                );
-                log::warn!("acp stdout line exceeded {max_line_bytes} bytes ({n} bytes); closing transport");
-                shared.traffic.record_note(Direction::In, n, msg.clone());
-                *shared.transport_error.lock() = Some(msg);
+        match reader.read_line(
+            &shared.reader_wake,
+            &shared.closing,
+            &shared.io_failed,
+            MAX_LINE_BYTES,
+            true,
+        ) {
+            Ok(PollLine::Eof | PollLine::Cancelled) => break,
+            Ok(PollLine::TooLong(n)) => {
+                record_oversized_stdout(&shared, MAX_LINE_BYTES, n);
                 break;
             }
-            Ok(LineRead::Line(bytes)) => {
-                if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    shared
-                        .traffic
-                        .record_raw_line(Direction::In, &String::from_utf8_lossy(&bytes));
-                    continue;
-                };
-                match serde_json::from_str::<Value>(text) {
-                    Ok(val) => {
-                        let byte_len = bytes.len();
-                        shared.traffic.record_value(Direction::In, byte_len, val.clone());
-                        if let Some(msg) = classify_incoming(val)
-                            && !queue.push(msg, byte_len)
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        shared.traffic.record_raw_line(Direction::In, text);
-                    }
+            Ok(PollLine::Line(bytes)) => {
+                if !handle_stdout_line(bytes, &queue, &shared) {
+                    break;
                 }
             }
             Err(err) => {
@@ -967,16 +1288,39 @@ fn reader_loop_with_limit(
             }
         }
     }
+    finish_reader(&queue, &shared);
+}
 
-    let status = if shared.closing.load(Ordering::Acquire) {
-        shared.lock_child().try_reap()
-    } else {
-        shared
-            .wait_bounded(SHUTDOWN_GRACE)
-            .or_else(|| shared.force_reap())
-    };
-    let stderr = shared.closed_diagnostics();
-    let _ = queue.finish_closed(Incoming::Closed { status, stderr });
+#[cfg(test)]
+fn reader_loop_with_limit(
+    stdout: impl Read,
+    queue: Arc<IncomingQueue>,
+    shared: Arc<Shared>,
+    max_line_bytes: usize,
+) {
+    let mut reader = std::io::BufReader::new(stdout);
+    loop {
+        if shared.closing.load(Ordering::Acquire) {
+            break;
+        }
+        match read_bounded_line_with_policy(&mut reader, max_line_bytes, true) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::TooLong(n)) => {
+                record_oversized_stdout(&shared, max_line_bytes, n);
+                break;
+            }
+            Ok(LineRead::Line(bytes)) => {
+                if !handle_stdout_line(bytes, &queue, &shared) {
+                    break;
+                }
+            }
+            Err(err) => {
+                log::debug!("acp reader error: {err}");
+                break;
+            }
+        }
+    }
+    finish_reader(&queue, &shared);
 }
 
 fn classify_incoming(val: Value) -> Option<Incoming> {
@@ -1002,7 +1346,7 @@ fn classify_incoming(val: Value) -> Option<Incoming> {
         (None, Some(id)) => {
             let id_num = id.as_u64()?;
             let result_field = obj.get("result");
-            let error_field = obj.get("error").filter(|e| !e.is_null());
+            let error_field = obj.get("error");
             match (result_field, error_field) {
                 (Some(_), Some(_)) => Some(Incoming::Response {
                     id: id_num,
@@ -1230,6 +1574,12 @@ mod tests {
         .unwrap();
         assert!(matches!(both, Incoming::Response { id: 6, result: Err(_) }));
 
+        let both_null_err = classify_incoming(serde_json::json!({
+            "jsonrpc": "2.0", "id": 60, "result": {}, "error": null
+        }))
+        .unwrap();
+        assert!(matches!(both_null_err, Incoming::Response { id: 60, result: Err(_) }));
+
         let bad_err = classify_incoming(serde_json::json!({
             "jsonrpc": "2.0", "id": 7, "error": "raw secret error string"
         }))
@@ -1246,5 +1596,114 @@ mod tests {
             "jsonrpc": "1.0", "id": 9, "result": {}
         }))
         .is_none());
+    }
+
+    #[test]
+    fn oversized_stdout_without_newline_fails_fast_while_pipe_open() {
+        struct WriteThenHold {
+            data: Vec<u8>,
+            sent: bool,
+        }
+        impl Read for WriteThenHold {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = buf.len().min(self.data.len());
+                    buf[..n].copy_from_slice(&self.data[..n]);
+                    return Ok(n);
+                }
+                panic!("fail-fast reader must not block waiting for newline/EOF after overflow");
+            }
+        }
+        impl BufRead for WriteThenHold {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if !self.sent {
+                    self.sent = true;
+                    return Ok(&self.data);
+                }
+                panic!("fail-fast reader must not call fill_buf again after overflow");
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let mut reader = WriteThenHold {
+            data: b"{\"result\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}".to_vec(),
+            sent: false,
+        };
+        let res = read_bounded_line_with_policy(&mut reader, 16, true).unwrap();
+        assert!(matches!(res, LineRead::TooLong(n) if n > 16));
+    }
+
+    #[test]
+    fn descendant_holding_stdout_open_does_not_leak_reader_on_close() {
+        let mut cmd = Command::new("/bin/sh");
+        // Spawn a detached sleep inheriting stdout/stderr, then exit leader immediately.
+        cmd.args(["-c", "sleep 30 & exit 0"]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let pgid = conn
+            .shared
+            .lock_child()
+            .child
+            .as_ref()
+            .map(|c| c.id() as libc::pid_t);
+        let q = conn.incoming().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(st) = conn.shared.lock_child().try_reap() {
+                assert!(st.success());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(q);
+        let start = Instant::now();
+        let _ = conn.shutdown(Duration::from_millis(200));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "close hung on descendant pipe holder: {:?}",
+            start.elapsed()
+        );
+        assert!(conn.threads.lock().is_empty());
+        if let Some(pgid) = pgid {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[test]
+    fn broken_stdin_publishes_terminal_closed_while_stdout_stays_open() {
+        let mut cmd = Command::new("/bin/sh");
+        // Close stdin immediately (exec 0<&-) while keeping stdout open.
+        cmd.args(["-c", "exec 0<&-; sleep 5"]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let q = conn.incoming().unwrap();
+        // Give the shell a moment to close stdin.
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = conn.notify("session/prompt", serde_json::json!({ "text": "hello" }));
+        // Even if the first write races with close, send a second notification if needed.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let closed = loop {
+            if let Some(ev) = q.recv_timeout(Duration::from_millis(50))
+                && matches!(ev, Incoming::Closed { .. })
+            {
+                break ev;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected Incoming::Closed after stdin broke"
+            );
+            let _ = conn.notify("ping", serde_json::json!({}));
+        };
+        match closed {
+            Incoming::Closed { stderr, .. } => {
+                assert!(
+                    stderr.iter().any(|l| l.contains("stdin write failed")),
+                    "expected stdin write diagnostic, got {stderr:?}"
+                );
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        let _ = conn.shutdown(Duration::from_millis(100));
     }
 }

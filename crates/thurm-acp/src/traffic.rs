@@ -17,11 +17,55 @@ pub const CAPACITY: usize = 2000;
 /// Maximum serialized JSON length kept per recorded message (including truncation marker).
 pub const MAX_JSON: usize = 64 * 1024;
 
-/// Maximum byte length retained for `TrafficMessage::method`.
-const MAX_METHOD_BYTES: usize = 256;
+/// Allowlisted ACP / JSON-RPC method names retained in diagnostics.
+const KNOWN_METHODS: &[&str] = &[
+    "initialize",
+    "authenticate",
+    "ping",
+    "session/new",
+    "session/load",
+    "session/resume",
+    "session/list",
+    "session/fork",
+    "session/close",
+    "session/prompt",
+    "session/cancel",
+    "session/update",
+    "session/request_permission",
+    "session/set_mode",
+    "session/set_config_option",
+    "session/set_model",
+    "_session/steering",
+    "_session/rewind",
+    "_session/rollback",
+    "_session/compact",
+];
 
-/// Maximum byte length retained for string `TrafficMessage::id`.
-const MAX_ID_BYTES: usize = 256;
+/// Allowlisted `params.update.sessionUpdate` tags retained in diagnostics.
+const KNOWN_SESSION_UPDATES: &[&str] = &[
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "user_message_chunk",
+    "tool_call",
+    "tool_call_update",
+    "plan",
+    "available_commands_update",
+    "current_mode_update",
+    "config_option_update",
+    "subagent_spawned",
+    "subagent_state_update",
+    "session_info_update",
+    "usage_update",
+];
+
+/// Allowlisted `result.stopReason` values retained in diagnostics.
+const KNOWN_STOP_REASONS: &[&str] = &[
+    "end_turn",
+    "max_tokens",
+    "max_turn_requests",
+    "refusal",
+    "cancelled",
+];
 
 /// Placeholder replacing redacted secret values.
 pub const REDACTED: &str = "<redacted>";
@@ -121,24 +165,82 @@ impl TrafficRecorder {
         Self::default()
     }
 
-    /// Record a raw JSON-RPC message value (secrets and free-form payloads are redacted before storage).
-    pub fn record_value(&self, direction: Direction, raw_bytes: usize, mut value: Value) {
-        let method = value
-            .get("method")
-            .and_then(Value::as_str)
-            .map(|m| clip_to(&scrub_freeform_secrets(m), MAX_METHOD_BYTES));
-        let id = match value.get("id") {
+    /// Record a JSON-RPC message using an allowlist of safe protocol metadata.
+    ///
+    /// Free-form strings, arbitrary payload keys, `error.message`, `error.data`,
+    /// unrecognized method names, and non-numeric IDs are omitted rather than
+    /// pattern-scrubbed so echoed credentials can never enter the diagnostics ring.
+    pub fn record_value(&self, direction: Direction, raw_bytes: usize, value: Value) {
+        let obj = value.as_object();
+        let raw_method = obj.and_then(|m| m.get("method")).and_then(Value::as_str);
+        let method = raw_method.and_then(|m| KNOWN_METHODS.iter().copied().find(|k| *k == m).map(str::to_owned));
+        let id = match obj.and_then(|m| m.get("id")) {
             Some(Value::Null) => Some(Value::Null),
             Some(Value::Number(n)) => Some(Value::Number(n.clone())),
-            Some(Value::String(s)) => {
-                Some(Value::String(clip_to(&scrub_freeform_secrets(s), MAX_ID_BYTES)))
-            }
             Some(_) => Some(Value::String(REDACTED.to_owned())),
             None => None,
         };
-        let error = value.get("error").is_some_and(|e| !e.is_null());
-        redact(&mut value);
-        let serialized = serde_json::to_string(&value).unwrap_or_default();
+        let has_result = obj.is_some_and(|m| m.contains_key("result"));
+        let has_error = obj.is_some_and(|m| m.contains_key("error"));
+        let error = obj
+            .and_then(|m| m.get("error"))
+            .is_some_and(|e| !e.is_null());
+        let error_code = obj
+            .and_then(|m| m.get("error"))
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64);
+
+        let kind = match (raw_method.is_some(), obj.and_then(|m| m.get("id")).is_some_and(|v| !v.is_null()), has_result || has_error) {
+            (true, true, _) => "request",
+            (true, false, _) => "notification",
+            (false, _, true) => "response",
+            _ => "message",
+        };
+
+        let mut summary = serde_json::Map::new();
+        summary.insert("direction".into(), Value::String(direction.as_str().into()));
+        summary.insert("kind".into(), Value::String(kind.into()));
+        summary.insert("bytes".into(), Value::from(raw_bytes));
+        if obj.and_then(|m| m.get("jsonrpc")).and_then(Value::as_str) == Some("2.0") {
+            summary.insert("jsonrpc".into(), Value::String("2.0".into()));
+        }
+        if let Some(m) = &method {
+            summary.insert("method".into(), Value::String(m.clone()));
+        } else if raw_method.is_some() {
+            summary.insert("method".into(), Value::String("<unknown>".into()));
+        }
+        if let Some(id_val) = &id {
+            summary.insert("id".into(), id_val.clone());
+        }
+        if has_result {
+            summary.insert("hasResult".into(), Value::Bool(true));
+        }
+        if has_error {
+            summary.insert("hasError".into(), Value::Bool(true));
+        }
+        if let Some(code) = error_code {
+            summary.insert("errorCode".into(), Value::from(code));
+        }
+        if let Some(update) = obj
+            .and_then(|m| m.get("params"))
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("sessionUpdate"))
+            .and_then(Value::as_str)
+            .and_then(|u| KNOWN_SESSION_UPDATES.iter().copied().find(|k| *k == u))
+        {
+            summary.insert("sessionUpdate".into(), Value::String(update.into()));
+        }
+        if let Some(reason) = obj
+            .and_then(|m| m.get("result"))
+            .and_then(|r| r.get("stopReason"))
+            .and_then(Value::as_str)
+            .and_then(|r| KNOWN_STOP_REASONS.iter().copied().find(|k| *k == r))
+        {
+            summary.insert("stopReason".into(), Value::String(reason.into()));
+        }
+
+        let serialized = serde_json::to_string(&Value::Object(summary)).unwrap_or_default();
         let json = clip(&serialized);
         self.push(direction, method, id, error, raw_bytes, json);
     }
@@ -338,7 +440,7 @@ fn scrub_auth_schemes(s: &str) -> Option<String> {
             .find(|scheme| {
                 i + scheme.len() <= bytes.len()
                     && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-                    && s[i..i + scheme.len()].eq_ignore_ascii_case(scheme)
+                    && bytes[i..i + scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
             })
             .copied();
         if let Some(scheme) = matched {
@@ -478,7 +580,8 @@ fn scrub_kv_secrets(s: &str) -> Option<String> {
             && let Some(key) = KEYS
                 .iter()
                 .find(|k| {
-                    i + k.len() < bytes.len() && s[i..i + k.len()].eq_ignore_ascii_case(k)
+                    i + k.len() < bytes.len()
+                        && bytes[i..i + k.len()].eq_ignore_ascii_case(k.as_bytes())
                 })
                 .copied()
         {
@@ -660,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn bounds_diagnostic_metadata_and_redacts_freeform_secrets() {
+    fn allowlist_summary_excludes_freeform_strings_and_error_text() {
         let rec = TrafficRecorder::new();
         let big_method = "m".repeat(10_000);
         let big_id = "i".repeat(10_000);
@@ -678,13 +781,14 @@ mod tests {
                     "note": "auth failed with Bearer abc123456 and https://user:pw@example.com/x",
                     "pem": "-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----",
                     "inline": "password=my-db-pass",
-                    "prefixed": "ghp_1234567890abcdef"
+                    "prefixed": "ghp_1234567890abcdef",
+                    "arbitraryKeySecret": "plain-value"
                 }
             }),
         );
         let entry = rec.since(0).pop().unwrap();
-        assert!(entry.method.as_ref().unwrap().len() <= MAX_METHOD_BYTES);
-        assert!(entry.id.as_ref().unwrap().as_str().unwrap().len() <= MAX_ID_BYTES);
+        assert_eq!(entry.method, None);
+        assert_eq!(entry.id, Some(Value::String(REDACTED.to_owned())));
         for leaked in [
             "sk-1234567890abcdef",
             "topsecret",
@@ -694,6 +798,10 @@ mod tests {
             "MIIE",
             "my-db-pass",
             "ghp_1234567890abcdef",
+            "arbitraryKeySecret",
+            "plain-value",
+            "mmm",
+            "iii",
         ] {
             assert!(
                 !entry.json.contains(leaked),
@@ -702,14 +810,76 @@ mod tests {
             );
         }
 
+        // Echoed quoted credential in error.message must never enter TrafficMessage.
+        rec.record_value(
+            Direction::In,
+            128,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "error": {
+                    "code": -32000,
+                    "message": "bad auth password=\"quoted-super-secret\"",
+                    "data": { "extra": "leak-in-data" }
+                }
+            }),
+        );
+        let err_entry = rec.since(1).pop().unwrap();
+        assert!(err_entry.error);
+        assert_eq!(err_entry.id, Some(json!(42)));
+        assert!(err_entry.json.contains("\"errorCode\":-32000"));
+        assert!(!err_entry.json.contains("quoted-super-secret"));
+        assert!(!err_entry.json.contains("bad auth"));
+        assert!(!err_entry.json.contains("leak-in-data"));
+
+        // Recognized method & sessionUpdate / stopReason survive.
+        rec.record_value(
+            Direction::In,
+            64,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "private" } } }
+            }),
+        );
+        let upd = rec.since(2).pop().unwrap();
+        assert_eq!(upd.method.as_deref(), Some("session/update"));
+        assert!(upd.json.contains("\"sessionUpdate\":\"agent_message_chunk\""));
+        assert!(!upd.json.contains("private"));
+
         // Non-scalar id is redacted instead of cloning arbitrary payloads.
         rec.record_value(
             Direction::In,
             64,
-            json!({ "jsonrpc": "2.0", "id": { "secret": "hidden" }, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": { "secret": "hidden" }, "result": { "stopReason": "end_turn" } }),
         );
-        let last = rec.since(1).pop().unwrap();
+        let last = rec.since(3).pop().unwrap();
         assert_eq!(last.id, Some(Value::String(REDACTED.to_owned())));
+        assert!(last.json.contains("\"stopReason\":\"end_turn\""));
         assert!(!last.json.contains("hidden"));
+    }
+
+    #[test]
+    fn scrubbers_handle_multibyte_utf8_at_probe_boundaries() {
+        // Place multibyte characters so fixed-length ASCII scheme / key probes land mid-codepoint.
+        let mut msg = json!({
+            "a": "b12345é",
+            "b": "b1234é",
+            "c": "p123456éx",
+            "d": "t123éx",
+            "e": "bearer cafe_tok",
+            "f": "password=sécüré",
+            "g": "b\u{00e9}arer",
+            "h": "passw\u{00f6}rd=1"
+        });
+        redact(&mut msg);
+        assert_eq!(msg["a"], "b12345é");
+        assert_eq!(msg["b"], "b1234é");
+        assert_eq!(msg["c"], "p123456éx");
+        assert_eq!(msg["d"], "t123éx");
+        assert_eq!(msg["e"], format!("bearer {REDACTED}"));
+        assert_eq!(msg["f"], format!("password={REDACTED}"));
+        assert_eq!(msg["g"], "b\u{00e9}arer");
+        assert_eq!(msg["h"], "passw\u{00f6}rd=1");
     }
 }

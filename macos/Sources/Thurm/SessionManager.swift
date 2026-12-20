@@ -230,8 +230,11 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func canOpenChat(for pane: PaneKey) -> Bool {
-        guard let info = panes[pane], info.alive else { return false }
         guard agentStreamCapabilityChecker(pane.host) else { return false }
+        if agentStreamStore.acpState(for: pane) != nil {
+            return panes[pane]?.alive ?? true
+        }
+        guard let info = panes[pane], info.alive else { return false }
         if let agent = info.agent {
             return PaneAgentStream.isTranscriptCapable(agentKind: agent.kind)
         }
@@ -239,8 +242,16 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     private func hasChatSource(for pane: PaneKey) -> Bool {
+        if agentStreamStore.acpState(for: pane) != nil {
+            return panes[pane]?.alive ?? true
+        }
         guard let info = panes[pane], info.alive, let agent = info.agent else { return false }
         return PaneAgentStream.isTranscriptCapable(agentKind: agent.kind)
+    }
+
+    func acpStateDidChange(for pane: PaneKey) {
+        guard let t = tab(for: pane) else { return }
+        t.content.syncAgentChatMode(for: pane, info: panes[pane])
     }
 
     private override init() {

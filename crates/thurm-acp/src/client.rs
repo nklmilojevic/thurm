@@ -272,25 +272,25 @@ impl AcpClient {
 
     /// Send `initialize` with client metadata and capabilities.
     ///
-    /// Declares `_meta.jetbrains.air.capabilities.nativeSubagentSessions: true` so
-    /// adapters emit the `subagent_spawned` / `subagent_state_update` format that
-    /// [`SubagentEvent::parse`] decodes.
+    /// Declares `clientCapabilities._meta.jetbrains.air` (version 1 with
+    /// `"nativeSubagentSessions"`) so adapters emit the `subagent_spawned` /
+    /// `subagent_state_update` format that [`SubagentEvent::parse`] decodes.
     pub fn initialize(&self, client_name: &str, client_version: &str) -> Result<u64, RpcTransportError> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": client_name,
-                "version": client_version,
-            },
-            "_meta": {
-                "jetbrains": {
-                    "air": {
-                        "capabilities": {
-                            "nativeSubagentSessions": true
+            "clientCapabilities": {
+                "_meta": {
+                    "jetbrains": {
+                        "air": {
+                            "version": 1,
+                            "capabilities": ["nativeSubagentSessions"]
                         }
                     }
                 }
+            },
+            "clientInfo": {
+                "name": client_name,
+                "version": client_version,
             }
         });
         self.send_request(RequestKind::Initialize, None, "initialize", params)
@@ -1001,11 +1001,20 @@ mod tests {
 
             match method {
                 "initialize" => {
+                    assert!(
+                        params.get("_meta").is_none(),
+                        "top-level _meta should not carry AIR capability"
+                    );
                     assert_eq!(
                         params
-                            .pointer("/_meta/jetbrains/air/capabilities/nativeSubagentSessions")
-                            .and_then(Value::as_bool),
-                        Some(true)
+                            .pointer("/clientCapabilities/_meta/jetbrains/air/version")
+                            .and_then(Value::as_u64),
+                        Some(1)
+                    );
+                    assert_eq!(
+                        params
+                            .pointer("/clientCapabilities/_meta/jetbrains/air/capabilities"),
+                        Some(&json!(["nativeSubagentSessions"]))
                     );
                     send(json!({
                         "jsonrpc": "2.0",
@@ -1084,6 +1093,13 @@ mod tests {
                     let mut reply = String::new();
                     let _ = reader.read_line(&mut reply);
                     let reply_val: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+                    assert_eq!(reply_val.get("id").and_then(Value::as_str), Some("perm-1"));
+                    assert_eq!(
+                        reply_val
+                            .pointer("/result/outcome/outcome")
+                            .and_then(Value::as_str),
+                        Some("selected")
+                    );
                     let picked = reply_val
                         .pointer("/result/outcome/optionId")
                         .and_then(Value::as_str)

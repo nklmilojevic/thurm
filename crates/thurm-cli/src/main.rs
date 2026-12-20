@@ -897,7 +897,10 @@ fn main() -> ExitCode {
     clap_complete::CompleteEnv::with_factory(Cli::command)
         .var("THURM_COMPLETE")
         .complete();
-    let cli = Cli::parse();
+    let cli = match parse_cli_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -905,6 +908,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Parse CLI argv, isolating raw trailing arguments after `plain PROGRAM` before Clap
+/// inspects them so a first native flag containing non-UTF-8 bytes passes through unchanged.
+pub(crate) fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if let Some((prefix, tail)) = acp::split_plain_argv(&raw) {
+        let mut cli = Cli::try_parse_from(prefix)?;
+        if let Cmd::Plain(ref mut plain) = cli.cmd {
+            plain.args = tail;
+        }
+        return Ok(cli);
+    }
+    Cli::try_parse_from(raw)
 }
 
 pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {

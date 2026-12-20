@@ -1677,8 +1677,6 @@ impl Client {
                         self.presence_cap.load(Ordering::Relaxed)
                             && self.share_permits_pane_cached(*pane)
                     }
-                    // Never send permission prompts or verbatim request details to Share guests.
-                    Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. } => false,
                     _ => event_pane_id(ev)
                         .is_some_and(|pane| self.share_permits_pane_cached(pane)),
                 },
@@ -3324,6 +3322,8 @@ pub(super) struct CachedAgentStream {
     pub(super) acp_live: bool,
     /// True when this cached stream contains (or contained) ACP transcript items (excluded from Share).
     pub(super) acp_history: bool,
+    /// Generation of the owning ACP session (prevents late updates/teardown from reopening/closing a newer stream).
+    pub(super) acp_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5266,10 +5266,6 @@ impl Daemon {
         let is_host_book_updated = matches!(event, Event::HostBookUpdated(_));
         let is_share_control_req = matches!(event, Event::ShareControlRequested(_));
         let is_pane_presence = matches!(event, Event::PanePresence { .. });
-        let is_notify_prompt = matches!(
-            event,
-            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
-        );
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let ev_pane = event_pane_id(&event);
         let verifies = is_clipboard && ext::verifies_its_app();
@@ -5313,9 +5309,6 @@ impl Daemon {
                 continue;
             }
             if c.is_share_authenticated() {
-                if is_notify_prompt {
-                    continue;
-                }
                 if let Some(pane) = ev_pane
                     && c.share_permits_pane_cached(pane)
                 {

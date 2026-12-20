@@ -252,6 +252,45 @@ pub fn run_acp(args: AcpArgs, json_out: bool) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn split_plain_argv(raw: &[OsString]) -> Option<(Vec<OsString>, Vec<OsString>)> {
+    let mut i = 1;
+    while i < raw.len() {
+        let bytes = raw[i].as_bytes();
+        if bytes == b"--json" {
+            i += 1;
+        } else if bytes == b"--remote" {
+            if i + 1 >= raw.len() {
+                return None;
+            }
+            i += 2;
+        } else if bytes.starts_with(b"--remote=") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if raw.get(i).map(|s| s.as_bytes()) != Some(b"plain") {
+        return None;
+    }
+    let mut prog_idx = i + 1;
+    let first_after = raw.get(prog_idx)?;
+    if first_after.as_bytes() == b"-h" || first_after.as_bytes() == b"--help" {
+        return None;
+    }
+    if first_after.as_bytes() == b"--" {
+        prog_idx += 1;
+        if prog_idx >= raw.len() {
+            return None;
+        }
+    }
+    let prefix = raw[..=prog_idx].to_vec();
+    let mut tail = raw[prog_idx + 1..].to_vec();
+    if tail.first().map(|s| s.as_bytes()) == Some(b"--") {
+        tail.remove(0);
+    }
+    Some((prefix, tail))
+}
+
 pub fn run_plain(args: PlainArgs) -> R {
     exec_plain(&args.cli, &args.args)
 }
@@ -562,5 +601,56 @@ mod tests {
         assert!(exec_plain(OsStr::new(""), &[]).is_err());
         assert!(exec_plain(OsStr::new("claude\n"), &[]).is_err());
         assert!(exec_plain(OsStr::new("claude\0bad"), &[]).is_err());
+    }
+
+    #[test]
+    fn plain_preserves_first_native_arg_with_non_utf8_option_bytes() {
+        let bad_flag = OsString::from_vec(vec![b'-', b'-', b'f', 0xff, b'o']);
+        let cli = crate::parse_cli_from([
+            OsString::from("thurm"),
+            OsString::from("plain"),
+            OsString::from("claude"),
+            bad_flag.clone(),
+            OsString::from("rest"),
+        ])
+        .unwrap();
+        let crate::Cmd::Plain(plain) = cli.cmd else {
+            panic!("expected Cmd::Plain");
+        };
+        assert_eq!(plain.cli, OsString::from("claude"));
+        assert_eq!(plain.args, vec![bad_flag.clone(), OsString::from("rest")]);
+
+        // Optional `--` separator after the program name is stripped once.
+        let cli_sep = crate::parse_cli_from([
+            OsString::from("thurm"),
+            OsString::from("plain"),
+            OsString::from("claude"),
+            OsString::from("--"),
+            bad_flag.clone(),
+        ])
+        .unwrap();
+        let crate::Cmd::Plain(plain_sep) = cli_sep.cmd else {
+            panic!("expected Cmd::Plain");
+        };
+        assert_eq!(plain_sep.args, vec![bad_flag.clone()]);
+
+        // Pre-program global flags remain parsed.
+        let cli_remote = crate::parse_cli_from([
+            OsString::from("thurm"),
+            OsString::from("--remote"),
+            OsString::from("box"),
+            OsString::from("plain"),
+            OsString::from("claude"),
+            bad_flag.clone(),
+        ])
+        .unwrap();
+        assert_eq!(cli_remote.remote.as_deref(), Some("box"));
+        let crate::Cmd::Plain(plain_remote) = cli_remote.cmd else {
+            panic!("expected Cmd::Plain");
+        };
+        assert_eq!(plain_remote.args, vec![bad_flag]);
+
+        // `thurm plain --help` still delegates to Clap.
+        assert!(crate::parse_cli_from(["thurm", "plain", "--help"]).is_err());
     }
 }
