@@ -3231,6 +3231,7 @@ mod tests {
                     text: "See [docs](https://example.com/docs) for details.".into(),
                 },
                 WidgetNode::Table {
+                    id: None,
                     columns: vec![TableColumn {
                         id: "c1".into(),
                         label: "Key".into(),

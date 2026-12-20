@@ -265,7 +265,6 @@ struct FlowCardOverlayView: View {
                     node: entry.element,
                     depth: 1,
                     chrome: chrome,
-                    maxNodes: PluginWidgetBounds.maxNodesPerPanel,
                     interaction: PluginWidgetInteraction(onOpenURL: onOpenURL)
                 )
             }

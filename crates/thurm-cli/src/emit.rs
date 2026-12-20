@@ -381,6 +381,7 @@ fn build_table_spec(
         title,
         icon,
         nodes: vec![WidgetNode::Table {
+            id: None,
             columns,
             rows: table_rows,
             empty_text: None,
