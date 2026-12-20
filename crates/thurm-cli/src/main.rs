@@ -11,6 +11,7 @@ mod browser;
 mod clip;
 mod cp;
 mod diff;
+mod emit;
 mod events;
 mod ext;
 mod hook_pgrp;
@@ -874,6 +875,8 @@ enum Cmd {
     },
     /// Create, list, revoke, or approve ephemeral pane/workspace share links.
     Share(share::ShareArgs),
+    /// Emit a fire-and-forget rich flow output card (`ESC _ thurm;flow;<json> ESC \`) to stdout.
+    Emit(emit::EmitArgs),
 }
 
 fn main() -> ExitCode {
@@ -1403,6 +1406,7 @@ fn run(cli: Cli) -> R {
                 | Cmd::Set { .. }
                 | Cmd::Reload
                 | Cmd::Migrate(_)
+                | Cmd::Emit(_)
         ) {
             return Err(
                 "--remote works with commands that talk to a daemon's panes \
@@ -1430,6 +1434,7 @@ fn run(cli: Cli) -> R {
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
+        Cmd::Emit(args) => emit::run(args),
         // Through the dial socket, not the daemon's protocol.
         Cmd::Tailscale {
             action: tailscale::TailscaleCmd::Peers,
@@ -3018,7 +3023,8 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Cp { .. }
         | Cmd::Migrate(_)
         | Cmd::Mcp(_)
-        | Cmd::Theme { spec: None } => unreachable!(),
+        | Cmd::Theme { spec: None }
+        | Cmd::Emit(_) => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
 }
