@@ -1030,4 +1030,94 @@ final class PluginWidgetsTests: XCTestCase {
         )
         XCTAssertEqual(exported?.windows.first?.tabs.first?.allPluginBlocks.first?.title, "Updated")
     }
+
+    func testFloatingPluginBlockOmitsLocalHostWhenEncoded() throws {
+        let localExplicit = FloatingPluginBlock(
+            id: "blk-1",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Local",
+            host: localHost,
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let data = try JSONEncoder().encode(localExplicit)
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertNil(obj?["host"])
+
+        let remote = FloatingPluginBlock(
+            id: "blk-2",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Remote",
+            host: "box",
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let rdata = try JSONEncoder().encode(remote)
+        let robj = try JSONSerialization.jsonObject(with: rdata) as? [String: Any]
+        XCTAssertEqual(robj?["host"] as? String, "box")
+    }
+
+    func testRewriteTabRewritesFloatingPaneOrderAndFiltersForeignPanes() {
+        let remotePane = PaneKey("box", 10)
+        let localPane = PaneKey(localHost, 20)
+        let remoteBlock = FloatingPluginBlock(
+            id: "blk-r",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "R",
+            host: "box",
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let tab = TabLayout(
+            root: .pane(remotePane),
+            focused: 10,
+            floating: [
+                FloatingPane(pane: remotePane, frame: [0.1, 0.1, 0.4, 0.4]),
+                FloatingPane(pane: localPane, frame: [0.2, 0.2, 0.4, 0.4]),
+            ],
+            floatingPluginBlocks: [remoteBlock],
+            floatingOrder: [
+                .pane(localPane),
+                .pane(remotePane),
+                .pluginBlock(PluginBlockKey(host: "box", id: "blk-r")),
+            ]
+        )
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertEqual(
+            rewritten?.floatingOrder,
+            [
+                .pane(PaneKey(localHost, 10)),
+                .pluginBlock(PluginBlockKey(host: nil, id: "blk-r")),
+            ]
+        )
+    }
+
+    func testRewriteTabDoesNotTransferFocusOrZoomFromLocalToSameIDRemoteBlock() {
+        let localBlock = PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "L", host: nil)
+        let remoteBlock = PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "R", host: "box")
+        let tab = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(localBlock), second: .pluginBlock(remoteBlock)),
+            focused: 0,
+            focusedPluginBlock: "blk-same",
+            focusedPluginBlockHost: localHost,
+            zoomedPluginBlock: "blk-same",
+            zoomedPluginBlockHost: localHost
+        )
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertEqual(rewritten?.root, .pluginBlock(PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "R", host: nil)))
+        XCTAssertNil(rewritten?.focusedPluginBlock)
+        XCTAssertNil(rewritten?.focusedPluginBlockHost)
+        XCTAssertNil(rewritten?.zoomedPluginBlock)
+        XCTAssertNil(rewritten?.zoomedPluginBlockHost)
+    }
 }

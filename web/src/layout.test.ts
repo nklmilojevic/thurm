@@ -226,6 +226,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
+    siblingSubtree: 'b:["","blk-1"]',
     dir: "right",
     ratio: 0.5,
     wasFirst: true,
@@ -259,6 +260,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
     kind: "split_block",
     siblingBlockId: "blk-1",
     siblingBlocks: [{ id: "blk-1" }],
+    siblingSubtree: 'b:["","blk-1"]',
     dir: "down",
     ratio: 0.3,
     wasFirst: false,
@@ -569,4 +571,31 @@ test("tabsOf retains standalone plugin block tabs", () => {
   const found = tabsOf(layout);
   expect(found.length).toBe(1);
   expect(found[0].title).toBe("Board");
+});
+
+test("reinsertPane matches exact sibling subtree instead of enclosing split with browser", () => {
+  const twoBlocks = split(
+    "down",
+    0.5,
+    { type: "plugin_block", id: "blk-a", plugin: "plugin:demo", kind: "notes" },
+    { type: "plugin_block", id: "blk-b", plugin: "plugin:demo", kind: "notes" },
+  );
+  const inner = split("right", 0.4, pane(20), twoBlocks);
+  const browser: LayoutNode = { type: "browser", id: "br-1", url: "https://example.com" };
+  const outer = split("right", 0.3, browser, inner);
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [{ title: "Mixed", root: outer, focused: 20 }],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+  };
+  const placement = describePanePlacement(layout, 20);
+  const removed = removePane(layout, 20);
+  expect(removed.windows[0].tabs[0].root).toEqual(split("right", 0.3, browser, twoBlocks));
+  const restored = reinsertPane(removed, 20, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual(outer);
 });

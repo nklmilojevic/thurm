@@ -1283,4 +1283,35 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
       expect(listItems).toHaveLength(160);
     });
   });
+
+  test("renderPluginBlock disables buttons and blocks clicks when readOnly", () => {
+    const decoded = decodeBlockInfo({
+      id: "blk-ro",
+      plugin: "plugin:p",
+      kind: "k",
+      title: "RO",
+      init_failed: true,
+      init_error: "boom",
+      nodes: [{ kind: "button", id: "go", label: "Run" }],
+      dock: [],
+      updated_seq: 3,
+    });
+    expect(decoded?.init_failed).toBe(true);
+    expect(decoded?.init_error).toBe("boom");
+    let clicked = 0;
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, decoded!, {
+        readOnly: true,
+        onAction: () => {
+          clicked++;
+        },
+      });
+      const buttons = collectNodesByTag(root, "button");
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0].disabled).toBe(true);
+      buttons[0].onclick?.();
+      expect(clicked).toBe(0);
+    });
+  });
 });

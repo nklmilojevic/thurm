@@ -295,6 +295,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// so `windowWillClose` leaves their `TabContentView`s alive and attached elsewhere.
     private var tabsTransferred = false
     var didTransferTabs: Bool { tabsTransferred }
+    /// Block keys whose UI dismissal was explicitly layout-only (must not trigger `blocks.close`
+    /// when the enclosing window closes).
+    var suppressedCloseBlockKeys: Set<PluginBlockKey> = []
     /// Deferred sidebar match in native-tab mode: applied lazily if this hidden tab is later shown.
     weak var pendingSidebarMatch: TabSplitViewController?
     /// The workspace this window shows (every hosted tab belongs to it).
@@ -833,12 +836,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
     func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true,
-                   pruneBlocks: Bool = true) -> Bool {
+                   pruneBlocks: Bool = true,
+                   excludingBlockKeys: Set<PluginBlockKey> = []) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
         let removedBrowsers = detach ? tab.content.browserIds : []
-        let removedBlocks = (detach && pruneBlocks) ? tab.content.pluginBlockKeys : []
+        let removedBlocks = (detach && pruneBlocks)
+            ? tab.content.pluginBlockKeys.filter { !excludingBlockKeys.contains($0) }
+            : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -1547,8 +1553,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if usesSingleWindowTabs && tabs.count > 1 {
             let lastBlocks = manager.lastPlacementPluginBlocks(in: target)
             if !lastBlocks.isEmpty {
+                let expectedWorkspace = self.workspaceID
                 manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target] ok in
-                    guard let self, let target, ok, !self.isClosed, !target.isClosed else { return }
+                    guard let self, let target, ok, !self.isClosed, !target.isClosed,
+                          self.workspaceID == expectedWorkspace,
+                          target.windowController === self,
+                          self.tabs.contains(where: { $0 === target }) else { return }
                     _ = self.completeTabClose(target, handoffRemove: handoffRemove,
                                               arenaRemoveGroup: arenaRemoveGroup,
                                               blocksAlreadyClosed: true)

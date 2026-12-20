@@ -80,6 +80,8 @@ export type BlockInfo = {
   pane: number | null;
   nodes: WidgetNode[];
   dock: WidgetNode[];
+  init_failed?: boolean;
+  init_error?: string | null;
   updated_seq: number;
 };
 
@@ -866,6 +868,10 @@ export function decodeBlockInfo(raw: unknown): BlockInfo | null {
     pane: asPaneId(raw.pane),
     nodes: decodeNodes(raw.nodes, 1, { count: 0, maxNodes: BLOCK_MAX_NODES }),
     dock: decodeNodes(raw.dock, 1, { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES }),
+    ...(raw.init_failed === true ? { init_failed: true } : {}),
+    ...(typeof raw.init_error === "string"
+      ? { init_error: sanitizeWidgetText(raw.init_error, false, 512) }
+      : {}),
     updated_seq: asNonNegInt(raw.updated_seq, 0),
   };
 }
@@ -1235,6 +1241,7 @@ export type PanelActionHandler = (
 export type RenderPanelOptions = {
   onAction: PanelActionHandler;
   onBlockEvent?: (ev: BlockEventInvoke) => void;
+  readOnly?: boolean;
   busyButtonIds?: ReadonlySet<string>;
   errorMessage?: string | null;
   inputDrafts?: Map<string, string>;
@@ -1395,7 +1402,8 @@ export function renderWidgetNode(
       const btn = mk("button", `widget-btn style-${node.style}`);
       btn.type = "button";
       btn.dataset.buttonId = node.id;
-      btn.disabled = node.disabled || (opts.busyButtonIds?.has(node.id) ?? false);
+      btn.disabled =
+        node.disabled || Boolean(opts.readOnly) || (opts.busyButtonIds?.has(node.id) ?? false);
       const iconEl = mkIcon(node.icon, "widget-btn-icon");
       if (iconEl) btn.append(iconEl);
       btn.append(mk("span", undefined, node.label));
@@ -1670,10 +1678,13 @@ export function renderPluginBlock(
     updated_seq: block.updated_seq,
   };
   const inputDrafts = opts.inputDrafts ?? getContainerInputDrafts(container);
+  const readOnly = opts.readOnly ?? typeof opts.onBlockEvent !== "function";
   const blockOpts: RenderPanelOptions = {
     ...opts,
+    readOnly,
     inputDrafts,
     onAction: (req, node) => {
+      if (readOnly) return;
       if (opts.onBlockEvent) {
         opts.onBlockEvent({ id: block.id, kind: "button", control_id: req.button_id });
       } else {

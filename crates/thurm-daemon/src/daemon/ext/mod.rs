@@ -1290,6 +1290,20 @@ impl Daemon {
                 }
                 Ok(json!({ "ok": true, "seq": info.updated_seq }))
             }
+            method::BLOCKS_INIT_FAILED => {
+                let id = str_param(&p, "id")?;
+                let error = p.get("error").and_then(Value::as_str).map(str::to_owned);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let info = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.mark_init_failed(client.id, id, error)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                Ok(json!({ "ok": true, "seq": info.updated_seq }))
+            }
             method::BLOCKS_LIST => {
                 let list = self.ext.blocks.lock().list_blocks();
                 serde_json::to_value(list).map_err(|e| e.to_string())
@@ -1302,6 +1316,7 @@ impl Daemon {
                     ));
                 }
                 let render: ext::BlockRenderParams = params(p)?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let info = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -2191,18 +2206,28 @@ impl Daemon {
             .map_err(|e| format!("failed to encode plugin blocks: {e}"))?;
         match blocks::write_blocks_file(&self.state_dir, &bytes) {
             Ok(()) => {
-                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::Synced);
                 Ok(())
             }
             Err(blocks::WriteBlocksError::PostRenameSync(e)) => {
-                // Rename succeeded, so the new snapshot IS live on disk.
-                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                // Rename succeeded, so the new snapshot IS live on disk, but keep dir-sync debt
+                // dirty so a retried close attempts durability again.
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::RenamedNeedsSync);
                 Err(format!(
                     "failed to sync plugin blocks directory after rename: {e}"
                 ))
             }
             Err(blocks::WriteBlocksError::PreRename(e)) => {
-                self.ext.blocks.lock().finish_persisted_write(keys, false);
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::FailedBeforeRename);
                 Err(format!("failed to persist plugin blocks: {e}"))
             }
         }

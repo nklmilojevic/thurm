@@ -1299,7 +1299,9 @@ struct FloatingPluginBlock: Codable, Equatable, Sendable {
         try c.encode(kind, forKey: .kind)
         try c.encode(title, forKey: .title)
         try c.encodeIfPresent(icon, forKey: .icon)
-        try c.encodeIfPresent(host, forKey: .host)
+        if let host, host != localHost {
+            try c.encode(host, forKey: .host)
+        }
         try c.encodeIfPresent(pane, forKey: .pane)
         try c.encode(frame, forKey: .frame)
         if zoomed { try c.encode(true, forKey: .zoomed) }

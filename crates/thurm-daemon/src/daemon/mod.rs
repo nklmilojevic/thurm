@@ -1352,8 +1352,11 @@ pub struct Client {
     /// plugin even after the `Instance` record is removed.
     pub is_script: AtomicBool,
     /// Client advertised [`thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT`] and understands `plugin_block`
-    /// layout nodes, floating plugin blocks, and opaque future nodes.
+    /// layout nodes and floating plugin blocks.
     pub plugin_block_layout: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_OPAQUE_LAYOUT_NODES`] and preserves unrecognized
+    /// future layout nodes and `floating_order` references losslessly.
+    pub opaque_layout_nodes: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
@@ -1471,6 +1474,7 @@ impl Client {
             plugin: Mutex::new(None),
             is_script: AtomicBool::new(false),
             plugin_block_layout: AtomicBool::new(false),
+            opaque_layout_nodes: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),

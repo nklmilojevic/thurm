@@ -1521,8 +1521,12 @@ final class SessionManager: NSObject, CoreDelegate {
             let (confirmed, handoffRemove, arenaRemoveGroup) = c.confirmClose(tab: tab)
             guard confirmed else { return }
             let lastBlocks = lastPlacementPluginBlocks(in: tab)
+            let expectedWorkspace = c.workspaceID
             let finishClose: () -> Void = { [weak self, weak c, weak tab] in
-                guard let self, let c, let tab, !c.isClosed, !tab.isClosed else { return }
+                guard let self, let c, let tab, !c.isClosed, !tab.isClosed,
+                      c.workspaceID == expectedWorkspace,
+                      tab.windowController === c,
+                      c.tabs.contains(where: { $0 === tab }) else { return }
                 if let arenaRemoveGroup {
                     for id in tab.content.paneIds { self.sendClosePane(id) }
                     Task { @MainActor in
@@ -1625,7 +1629,9 @@ final class SessionManager: NSObject, CoreDelegate {
         c.isClosed = true
         pruneClosedBrowsers(c.tabs.flatMap(\.content.browserIds))
         if !isTerminating && !isSwitchingWorkspace && !c.didTransferTabs {
-            pruneClosedPluginBlocks(c.tabs.flatMap(\.content.pluginBlockKeys))
+            let candidates = c.tabs.flatMap(\.content.pluginBlockKeys)
+                .filter { !c.suppressedCloseBlockKeys.contains($0) }
+            pruneClosedPluginBlocks(candidates)
         }
         if c.isQuick { QuickTerminal.shared.controllerClosed(c) }
         if !isTerminating && !isSwitchingWorkspace && !c.isQuick && !regularControllers.isEmpty,
@@ -2004,16 +2010,26 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
-    func removePluginBlockFromUI(id: String, host: HostId) {
+    /// Removes an unavailable block's UI placement without sending `blocks.close` so any
+    /// persisted state on the daemon remains intact for future plugin reloads.
+    func dismissUnavailablePluginBlock(id: String, host: HostId) {
+        removePluginBlockFromUI(id: id, host: host, pruneBlocks: false)
+    }
+
+    func removePluginBlockFromUI(id: String, host: HostId, pruneBlocks: Bool = true) {
         let key = PluginBlockKey(host: host, id: id)
+        let excluded: Set<PluginBlockKey> = pruneBlocks ? [] : [key]
         let matchingTabs = liveTabs.filter { $0.content.containsPluginBlock(id, host: host) }
         for t in matchingTabs {
             guard let c = t.windowController else { continue }
             let empty = t.content.removeSurface(.pluginBlock(key), teardownBrowser: false)
             if empty {
                 if c.usesSingleWindowTabs && c.tabs.count > 1 {
-                    _ = c.removeTab(t, detach: true)
+                    _ = c.removeTab(t, detach: true, excludingBlockKeys: excluded)
                 } else {
+                    if !pruneBlocks {
+                        c.suppressedCloseBlockKeys.insert(key)
+                    }
                     guard !showNextWorkspace(closing: c) else { continue }
                     c.closingWithoutConfirmation = true
                     c.window?.close()

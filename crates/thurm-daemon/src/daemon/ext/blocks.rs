@@ -68,6 +68,16 @@ struct PersistedBlocksFile {
 /// Maximum interactions buffered while a `defer_input` block finishes startup `init`.
 pub(super) const BLOCK_MAX_PENDING_INPUTS: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteFinish {
+    /// Snapshot renamed and directory `fsync` succeeded.
+    Synced,
+    /// Snapshot renamed (live on disk) but directory `fsync` failed; retry durability later.
+    RenamedNeedsSync,
+    /// Failed before rename; previous `blocks.json` remains intact.
+    FailedBeforeRename,
+}
+
 #[derive(Debug)]
 pub(super) enum WriteBlocksError {
     /// Failed before `renameat`; the previous `blocks.json` remains intact on disk.
@@ -167,6 +177,11 @@ pub(super) struct BlockRegistry {
     /// Keys included in an in-flight snapshot captured under `blocks_save_lock` whose disk write
     /// has not finished yet. Closing any key here still requests a rewrite after the write ends.
     pending_on_disk: Option<BTreeSet<(String, String)>>,
+    /// Set when `renameat` succeeded (new snapshot is live on disk) but the subsequent directory
+    /// `fsync` failed. Stays true until a later snapshot write completes its directory sync, so
+    /// retrying a close can still re-attempt durability even after the block is gone from memory
+    /// and `on_disk`.
+    dir_sync_dirty: bool,
     /// Rate limit budget for lifecycle mutations (`define`, `undefine`, `open`, `close`, `render`,
     /// `save_state`). Kept separate from interaction traffic so key repeat cannot block closing.
     rate_limits: HashMap<u64, TokenBucket>,
@@ -283,18 +298,32 @@ impl BlockRegistry {
     pub(super) fn finish_persisted_write(
         &mut self,
         keys: BTreeSet<(String, String)>,
-        committed: bool,
+        outcome: WriteFinish,
     ) {
         self.pending_on_disk = None;
-        if committed {
-            self.on_disk = keys;
+        match outcome {
+            WriteFinish::Synced => {
+                self.on_disk = keys;
+                self.dir_sync_dirty = false;
+            }
+            WriteFinish::RenamedNeedsSync => {
+                self.on_disk = keys;
+                self.dir_sync_dirty = true;
+            }
+            WriteFinish::FailedBeforeRename => {}
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dir_sync_dirty(&self) -> bool {
+        self.dir_sync_dirty
     }
 
     #[cfg(test)]
     pub(super) fn mark_persisted_on_disk(&mut self, keys: BTreeSet<(String, String)>) {
         self.pending_on_disk = None;
         self.on_disk = keys;
+        self.dir_sync_dirty = false;
     }
 
     fn key_on_or_pending_disk(&self, key: &PersistedBlockKey) -> bool {
@@ -398,6 +427,8 @@ impl BlockRegistry {
                 dock: Vec::new(),
                 has_rendered: false,
                 initializing: defer_input,
+                init_failed: false,
+                init_error: None,
                 updated_seq: seq,
             };
             let init = BlockInvokeInit {
@@ -550,18 +581,78 @@ impl BlockRegistry {
             if existing.info.plugin != plugin || existing.info.kind != params.kind {
                 return Err(format!("block id {id:?} is already in use"));
             }
-            return Ok(OpenedBlock {
-                info: existing.info.clone(),
-                owner_client_id: existing.owner_client_id,
-                init: BlockInvokeInit {
-                    id: existing.info.id.clone(),
-                    plugin: existing.info.plugin.clone(),
-                    kind: existing.info.kind.clone(),
-                    pane: existing.info.pane,
-                    args: existing.args.clone(),
-                    saved: existing.saved.clone(),
+            if !existing.info.init_failed {
+                return Ok(OpenedBlock {
+                    info: existing.info.clone(),
+                    owner_client_id: existing.owner_client_id,
+                    init: BlockInvokeInit {
+                        id: existing.info.id.clone(),
+                        plugin: existing.info.plugin.clone(),
+                        kind: existing.info.kind.clone(),
+                        pane: existing.info.pane,
+                        args: existing.args.clone(),
+                        saved: existing.saved.clone(),
+                    },
+                    newly_opened: false,
+                    split: params.split,
+                    background: params.background,
+                });
+            }
+            // Previous startup init failed terminally: preserve saved state and retry init.
+            let prev = self.blocks.remove(&id).expect("checked present above");
+            let saved = if persistable {
+                self.persisted
+                    .get(&(plugin.clone(), id.clone()))
+                    .filter(|p| p.kind == params.kind)
+                    .map(|p| p.saved.clone())
+                    .unwrap_or(prev.saved)
+            } else {
+                prev.saved
+            };
+            let args = params.args.unwrap_or(prev.args);
+            let title = params.title.unwrap_or(default_title);
+            let pane = params.pane.or(prev.info.pane);
+            let seq = self.next_seq();
+            let info = BlockInfo {
+                id: id.clone(),
+                plugin: plugin.clone(),
+                kind: params.kind.clone(),
+                title,
+                icon: default_icon,
+                pane,
+                nodes: Vec::new(),
+                dock: Vec::new(),
+                has_rendered: false,
+                initializing: defer_input,
+                init_failed: false,
+                init_error: None,
+                updated_seq: seq,
+            };
+            let init = BlockInvokeInit {
+                id: id.clone(),
+                plugin,
+                kind: params.kind,
+                pane,
+                args: args.clone(),
+                saved: saved.clone(),
+            };
+            self.blocks.insert(
+                id,
+                BlockRecord {
+                    owner_client_id,
+                    persistable,
+                    ready: !defer_input,
+                    pending_inputs: VecDeque::new(),
+                    info: info.clone(),
+                    args,
+                    saved,
                 },
-                newly_opened: false,
+            );
+            return Ok(OpenedBlock {
+                info,
+                owner_client_id,
+                init,
+                newly_opened: true,
                 split: params.split,
                 background: params.background,
             });
@@ -618,6 +709,8 @@ impl BlockRegistry {
             dock: Vec::new(),
             has_rendered: false,
             initializing: defer_input,
+            init_failed: false,
+            init_error: None,
             updated_seq: seq,
         };
         let init = BlockInvokeInit {
@@ -685,19 +778,20 @@ impl BlockRegistry {
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
                 let removed = self.persisted.remove(&key).is_some();
-                removed || self.key_on_or_pending_disk(&key)
+                removed || self.key_on_or_pending_disk(&key) || self.dir_sync_dirty
             } else {
                 let before = self.persisted.len();
                 self.persisted.retain(|(_, pid), _| pid != id);
                 let removed = self.persisted.len() != before;
-                removed || self.id_on_or_pending_disk(id)
+                removed || self.id_on_or_pending_disk(id) || self.dir_sync_dirty
             };
             return Ok((None, persist_needed));
         };
 
         let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
         let removed_persisted = self.persisted.remove(&pkey).is_some();
-        let persist_needed = removed_persisted || self.key_on_or_pending_disk(&pkey);
+        let persist_needed =
+            removed_persisted || self.key_on_or_pending_disk(&pkey) || self.dir_sync_dirty;
         let seq = self.next_seq();
         let closed = ClosedBlock {
             owner_client_id: rec.owner_client_id,
@@ -758,6 +852,9 @@ impl BlockRegistry {
         if rec.owner_client_id != client_id {
             return Err("only the owning plugin may mark this block ready".into());
         }
+        if rec.info.init_failed {
+            return Err("block failed to initialize".into());
+        }
         rec.ready = true;
         rec.info.initializing = false;
         rec.info.updated_seq = seq;
@@ -770,6 +867,47 @@ impl BlockRegistry {
             })
             .collect();
         Ok((rec.info.clone(), rec.owner_client_id, drained))
+    }
+
+    /// Marks a block's startup `init` as terminally failed: drops queued interactions, refuses
+    /// further input, keeps any persisted state intact for retry, and emits an updated snapshot.
+    pub(super) fn mark_init_failed(
+        &mut self,
+        client_id: u64,
+        id: &str,
+        error: Option<String>,
+    ) -> Result<BlockInfo, String> {
+        validate_widget_id(id)?;
+        let sanitized_error = error
+            .map(|s| {
+                let mut truncated = String::new();
+                for ch in s.chars() {
+                    if ch.is_control() && ch != ' ' && ch != '\t' {
+                        truncated.push(' ');
+                    } else if truncated.len() + ch.len_utf8() <= 512 {
+                        truncated.push(ch);
+                    } else {
+                        break;
+                    }
+                }
+                truncated
+            })
+            .filter(|s| !s.is_empty());
+        let seq = self.next_seq();
+        let rec = self
+            .blocks
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown block {id:?}"))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may report initialization failure".into());
+        }
+        rec.ready = false;
+        rec.pending_inputs.clear();
+        rec.info.initializing = false;
+        rec.info.init_failed = true;
+        rec.info.init_error = sanitized_error;
+        rec.info.updated_seq = seq;
+        Ok(rec.info.clone())
     }
 
     /// Saves `params.state` for a live block. Returns `true` when the block is persistable and
@@ -847,6 +985,9 @@ impl BlockRegistry {
             event: params,
             source,
         };
+        if rec.info.init_failed {
+            return Err("block failed to initialize; retry opening it".into());
+        }
         if !rec.ready {
             if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
                 return Err("block is busy initializing; try again shortly".into());
@@ -881,6 +1022,9 @@ impl BlockRegistry {
             modifiers: params.modifiers,
             source,
         };
+        if rec.info.init_failed {
+            return Err("block failed to initialize; retry opening it".into());
+        }
         if !rec.ready {
             if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
                 return Err("block is busy initializing; try again shortly".into());
@@ -2043,14 +2187,14 @@ mod tests {
         assert!(persist_needed);
 
         // Simulate post-rename sync failure: captured snapshot is live on disk.
-        reg.finish_persisted_write(keys, true);
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
         assert!(reg.on_disk.contains(&("plugin:demo".into(), "n-1".into())));
 
         // Write the first snapshot, then rewrite after close, and verify n-1 is absent on reload.
         write_blocks_file(&tmp, &bytes).unwrap();
         let (rewrite_bytes, rewrite_keys) = reg.snapshot_persisted_for_write().unwrap();
         write_blocks_file(&tmp, &rewrite_bytes).unwrap();
-        reg.finish_persisted_write(rewrite_keys, true);
+        reg.finish_persisted_write(rewrite_keys, WriteFinish::Synced);
         let reloaded = BlockRegistry::load_from_dir(&tmp);
         assert!(!reloaded.persisted.contains_key(&("plugin:demo".into(), "n-1".into())));
     }
@@ -2219,5 +2363,163 @@ mod tests {
             &drained[BLOCK_MAX_PENDING_INPUTS - 1],
             PendingBlockDispatch::Key(k) if k.key == format!("k{}", BLOCK_MAX_PENDING_INPUTS - 1)
         ));
+    }
+
+    #[test]
+    fn dir_sync_debt_forces_retry_on_subsequent_absent_close() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "notes".into(),
+                title: "Notes".into(),
+                icon: None,
+                description: None,
+                defer_input: false,
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "notes".into(),
+                id: Some("n-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "n-1".into(),
+                state: serde_json::json!({"ok": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let (_, keys) = reg.snapshot_persisted_for_write().unwrap();
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+
+        // First close removes the block and needs persistence.
+        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+
+        // Simulate post-rename dir fsync failure: renamed snapshot no longer contains n-1,
+        // but dir_sync_dirty must stay true so retrying close asks to sync again.
+        let (_, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert!(empty_keys.is_empty());
+        reg.finish_persisted_write(empty_keys.clone(), WriteFinish::RenamedNeedsSync);
+        assert!(reg.dir_sync_dirty());
+
+        let (closed_retry, persist_retry) =
+            reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(closed_retry.is_none());
+        assert!(persist_retry);
+
+        // Successful sync clears the debt.
+        reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+        let (_, persist_clean) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(!persist_clean);
+    }
+
+    #[test]
+    fn failed_init_transitions_to_terminal_state_and_allows_retry_with_saved_state() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "flaky".into(),
+                title: "Flaky".into(),
+                icon: None,
+                description: None,
+                defer_input: true,
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "flaky".into(),
+                id: Some("f-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "f-1".into(),
+                state: serde_json::json!({"draft": "keep-me"}),
+            },
+            now,
+        )
+        .unwrap();
+
+        let queued = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "f-1".into(),
+                    key: "a".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                now,
+            )
+            .unwrap();
+        assert!(matches!(queued, DispatchOutcome::Queued));
+
+        // Non-owner cannot mark init failed.
+        assert!(reg.mark_init_failed(2, "f-1", Some("spoof".into())).is_err());
+
+        // Owner marks init failed: clears queue, rejects input, preserves saved state.
+        let failed = reg.mark_init_failed(1, "f-1", Some("boom".into())).unwrap();
+        assert!(failed.init_failed);
+        assert!(!failed.initializing);
+        assert_eq!(failed.init_error.as_deref(), Some("boom"));
+        assert!(reg.mark_ready(1, "f-1").is_err());
+        assert!(
+            reg.dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "f-1".into(),
+                    key: "b".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                now + std::time::Duration::from_millis(120),
+            )
+            .is_err()
+        );
+
+        // Retrying open_block re-runs init with preserved saved state.
+        let retried = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "flaky".into(),
+                    id: Some("f-1".into()),
+                    ..Default::default()
+                },
+                now + std::time::Duration::from_millis(240),
+            )
+            .unwrap();
+        assert!(retried.newly_opened);
+        assert!(retried.info.initializing);
+        assert!(!retried.info.init_failed);
+        assert_eq!(retried.init.saved, serde_json::json!({"draft": "keep-me"}));
     }
 }

@@ -19923,4 +19923,198 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn opaque_nodes_are_negotiated_separately_from_plugin_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-opaque-layout-caps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (full, _frx) = make_desktop_app_client(&daemon);
+        full.plugin_block_layout.store(true, Ordering::Relaxed);
+        full.opaque_layout_nodes.store(true, Ordering::Relaxed);
+
+        let (block_only, _brx) = make_desktop_app_client(&daemon);
+        block_only.plugin_block_layout.store(true, Ordering::Relaxed);
+
+        // Malformed layout node without string type is rejected before replacing stored JSON.
+        assert!(
+            daemon
+                .dispatch(
+                    &full,
+                    Request::SetLayout {
+                        json: r#"{"windows":[{"tabs":[{"root":{"id":1},"focused":1}]}]}"#.into(),
+                    }
+                )
+                .is_err()
+        );
+
+        let layout_json = serde_json::json!({
+            "windows": [{
+                "tabs": [{
+                    "title": "Mix",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": 1 },
+                        "second": {
+                            "type": "split",
+                            "dir": "down",
+                            "ratio": 0.5,
+                            "first": {
+                                "type": "plugin_block",
+                                "id": "blk-1",
+                                "plugin": "plugin:demo",
+                                "kind": "notes",
+                                "title": "Notes"
+                            },
+                            "second": {
+                                "type": "future_surface",
+                                "id": "fut-1",
+                                "meta": 42
+                            }
+                        }
+                    },
+                    "focused": 1,
+                    "floating_order": [{ "type": "future_card", "id": "fc-1" }]
+                }]
+            }]
+        })
+        .to_string();
+
+        daemon
+            .dispatch(&full, Request::SetLayout { json: layout_json })
+            .unwrap();
+
+        // Block-only client receives terminal + plugin_block, without unknown nodes or refs.
+        let Response::LayoutVersioned {
+            json: Some(proj),
+            rev,
+        } = daemon
+            .dispatch(&block_only, Request::GetLayoutVersioned)
+            .unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        assert!(proj.contains("plugin_block"));
+        assert!(!proj.contains("future_surface"));
+        assert!(!proj.contains("future_card"));
+
+        // Block-only client cannot overwrite a layout containing opaque unknown nodes.
+        assert!(
+            daemon
+                .dispatch(
+                    &block_only,
+                    Request::SetLayoutIfMatch {
+                        json: proj,
+                        expected_rev: rev,
+                    }
+                )
+                .is_err()
+        );
+
+        // Full client still sees the opaque future node intact.
+        let Response::Layout(Some(full_loaded)) =
+            daemon.dispatch(&full, Request::GetLayout).unwrap()
+        else {
+            panic!("expected full layout");
+        };
+        assert!(full_loaded.contains("future_surface"));
+        assert!(full_loaded.contains("future_card"));
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_block_capable_client_preserves_plugin_block_across_versioned_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-web-block-layout-edit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (web, _wrx) = make_desktop_app_client(&daemon);
+        web.plugin_block_layout.store(true, Ordering::Relaxed);
+
+        let pane = daemon
+            .create_pane(thurm_proto::CreatePane::default(), None)
+            .unwrap();
+        let initial = serde_json::json!({
+            "windows": [{
+                "workspace": 1,
+                "selected_tab": 0,
+                "tabs": [{
+                    "title": "Mixed",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": pane },
+                        "second": {
+                            "type": "plugin_block",
+                            "id": "blk-w",
+                            "plugin": "plugin:demo",
+                            "kind": "board",
+                            "title": "Board"
+                        }
+                    },
+                    "focused": pane
+                }]
+            }]
+        })
+        .to_string();
+
+        daemon
+            .dispatch(&web, Request::SetLayout { json: initial })
+            .unwrap();
+        let Response::LayoutVersioned {
+            json: Some(loaded),
+            rev,
+        } = daemon.dispatch(&web, Request::GetLayoutVersioned).unwrap()
+        else {
+            panic!("expected LayoutVersioned");
+        };
+        let mut parsed: Layout = serde_json::from_str(&loaded).unwrap();
+        assert!(parsed.has_plugin_blocks());
+        if let thurm_proto::LayoutNode::Split { ratio, .. } = &mut parsed.windows[0].tabs[0].root {
+            *ratio = 0.65;
+        }
+        let updated = serde_json::to_string(&parsed).unwrap();
+        let Response::LayoutUpdate { applied, .. } = daemon
+            .dispatch(
+                &web,
+                Request::SetLayoutIfMatch {
+                    json: updated,
+                    expected_rev: rev,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected LayoutUpdate");
+        };
+        assert!(applied);
+        let Response::Layout(Some(after)) = daemon.dispatch(&web, Request::GetLayout).unwrap()
+        else {
+            panic!("expected updated layout");
+        };
+        assert!(after.contains("blk-w"));
+        assert!(after.contains("0.65"));
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

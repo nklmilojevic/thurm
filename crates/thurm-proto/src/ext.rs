@@ -177,6 +177,8 @@ pub mod method {
     pub const BLOCKS_STATE_SAVE: &str = "blocks.state_save";
     /// `{id}`: mark a block instance ready to receive queued and live user interactions.
     pub const BLOCKS_READY: &str = "blocks.ready";
+    /// `{id, error?}`: notify the daemon that a block instance's `init` failed terminally.
+    pub const BLOCKS_INIT_FAILED: &str = "blocks.init_failed";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -1591,6 +1593,12 @@ pub struct BlockInfo {
     /// Whether the block is still running its startup `init` gate before accepting live input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initializing: bool,
+    /// Whether the block's startup `init` failed terminally (queued input dropped, retry allowed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init_failed: bool,
+    /// Optional error message from a failed `init`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_error: Option<String>,
     pub updated_seq: u64,
 }
 

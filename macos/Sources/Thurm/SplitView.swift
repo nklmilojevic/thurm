@@ -524,7 +524,7 @@ final class TabContentView: NSView {
                 SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
             }
             ctrl.onDismissUnavailable = { blockId in
-                SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
+                SessionManager.shared.dismissUnavailablePluginBlock(id: blockId, host: spec.effectiveHost)
             }
             blockControllers[spec.key] = ctrl
             if ctrl.view.superview !== self {

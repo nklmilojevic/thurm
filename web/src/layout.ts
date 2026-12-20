@@ -130,6 +130,8 @@ export type PanePlacement =
       siblingBlockHost?: string;
       /** All plugin block leaves in the sibling subtree so undo wraps the whole subtree. */
       siblingBlocks?: BlockRef[];
+      /** Structural fingerprint of the entire sibling subtree (including browsers/remote panes). */
+      siblingSubtree?: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
@@ -655,10 +657,24 @@ type SplitSiblingMatch =
       siblingBlockId: string;
       siblingBlockHost?: string;
       siblingBlocks: BlockRef[];
+      siblingSubtree: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
     };
+
+function subtreeIdentity(node: LayoutNode): string {
+  switch (node.type) {
+    case "pane":
+      return `p:${JSON.stringify([node.host ?? "", node.id])}`;
+    case "browser":
+      return `r:${JSON.stringify(node.id)}`;
+    case "plugin_block":
+      return `b:${JSON.stringify([normBlockHost(node.host) ?? "", node.id])}`;
+    case "split":
+      return `s:${JSON.stringify([node.dir, subtreeIdentity(node.first), subtreeIdentity(node.second)])}`;
+  }
+}
 
 function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMatch | null {
   if (node.type !== "split") return null;
@@ -675,6 +691,7 @@ function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMat
         siblingBlockId: blockSib.id,
         ...(blockSib.host ? { siblingBlockHost: blockSib.host } : {}),
         siblingBlocks,
+        siblingSubtree: subtreeIdentity(other),
         dir: node.dir,
         ratio: clampRatio(node.ratio),
         wasFirst,
@@ -723,7 +740,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
 
 type SiblingTarget =
   | { kind: "pane"; id: number }
-  | { kind: "block"; id: string; host?: string; blockKeys?: string[] };
+  | { kind: "block"; id: string; host?: string; blockKeys?: string[]; subtree?: string };
 
 function subtreeMatchesBlockSet(node: LayoutNode, expectedKeys: string[]): boolean {
   if (expectedKeys.length === 0) return false;
@@ -735,6 +752,35 @@ function subtreeMatchesBlockSet(node: LayoutNode, expectedKeys: string[]): boole
   return actualSorted.every((k, i) => k === expectedSorted[i]);
 }
 
+function splitSubtreeExact(
+  node: LayoutNode,
+  expectedSubtree: string,
+  restoredId: number,
+  dir: SplitDir,
+  ratio: number,
+  restoredFirst: boolean,
+): { node: LayoutNode; changed: boolean } {
+  if (subtreeIdentity(node) === expectedSubtree) {
+    const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+    return {
+      node: {
+        type: "split",
+        dir,
+        ratio: clampRatio(ratio),
+        first: restoredFirst ? restoredLeaf : node,
+        second: restoredFirst ? node : restoredLeaf,
+      },
+      changed: true,
+    };
+  }
+  if (node.type !== "split") return { node, changed: false };
+  const left = splitSubtreeExact(node.first, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (left.changed) return { node: { ...node, first: left.node }, changed: true };
+  const right = splitSubtreeExact(node.second, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (right.changed) return { node: { ...node, second: right.node }, changed: true };
+  return { node, changed: false };
+}
+
 function splitPaneWithOrder(
   node: LayoutNode,
   sibling: SiblingTarget,
@@ -743,7 +789,10 @@ function splitPaneWithOrder(
   ratio: number,
   restoredFirst: boolean,
 ): { node: LayoutNode; changed: boolean } {
-  if (sibling.kind === "block" && sibling.blockKeys && sibling.blockKeys.length > 1) {
+  if (sibling.kind === "block" && sibling.subtree) {
+    const exact = splitSubtreeExact(node, sibling.subtree, restoredId, dir, ratio, restoredFirst);
+    if (exact.changed) return exact;
+  } else if (sibling.kind === "block" && sibling.blockKeys && sibling.blockKeys.length > 1) {
     if (subtreeMatchesBlockSet(node, sibling.blockKeys)) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {
@@ -815,6 +864,7 @@ export function reinsertPane(layout: RawLayout, paneId: number, placement: PaneP
             ...(placement.siblingBlocks && placement.siblingBlocks.length > 0
               ? { blockKeys: placement.siblingBlocks.map(blockRefKey) }
               : {}),
+            ...(placement.siblingSubtree ? { subtree: placement.siblingSubtree } : {}),
           };
     const next = mapTabs(layout, (tab) => {
       if (inserted) return tab;

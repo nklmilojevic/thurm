@@ -60,13 +60,14 @@ pub fn connect_remote(name: &str) -> Result<Arc<Client>, Box<dyn std::error::Err
     {
         return Err(not_connected(name, Some(s)).into());
     }
-    let client = Client::connect(
+    let client = Client::connect_with(
         ConnectOptions {
             socket,
             spawn_daemon: None,
             client_name: "thurm-cli",
             ui: false,
         },
+        &[thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT],
         |_| {},
         || {},
     );

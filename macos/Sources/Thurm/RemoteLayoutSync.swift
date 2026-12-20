@@ -107,10 +107,39 @@ enum RemoteLayoutTransform {
         let allBrowserIDs = tiledBrowserIDs.union(floatingBrowsers.map(\.id))
         let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
         let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
-        let tiledBlockIDs = Set(root.pluginBlockIDs)
-        let allBlockIDs = tiledBlockIDs.union(floatingPluginBlocks.map(\.id))
-        let focusedPluginBlock = tab.focusedPluginBlock.flatMap { allBlockIDs.contains($0) ? $0 : nil }
-        let zoomedPluginBlock = tab.zoomedPluginBlock.flatMap { tiledBlockIDs.contains($0) ? $0 : nil }
+        let rewrittenBlockHost: HostId? = targetHost == localHost ? nil : targetHost
+        let resolvedFocusedBlock: PluginBlockSpec? = tab.focusedPluginBlock.flatMap { fpb in
+            if let host = tab.focusedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: fpb)
+                return tab.allPluginBlocks.first(where: { $0.key == target })
+            }
+            return tab.allPluginBlocks.first(where: { $0.id == fpb && $0.host == nil })
+                ?? tab.allPluginBlocks.first(where: { $0.id == fpb })
+        }
+        let resolvedZoomedBlock: PluginBlockSpec? = tab.zoomedPluginBlock.flatMap { zpb in
+            if let host = tab.zoomedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: zpb)
+                return tab.root.pluginBlocks.first(where: { $0.key == target })
+            }
+            return tab.root.pluginBlocks.first(where: { $0.id == zpb && $0.host == nil })
+                ?? tab.root.pluginBlocks.first(where: { $0.id == zpb })
+        }
+        let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
+        let allBlockKeys = tiledBlockKeys.union(floatingPluginBlocks.map(\.key))
+        let carriedFocus: PluginBlockKey? = resolvedFocusedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return allBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let carriedZoom: PluginBlockKey? = resolvedZoomedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return tiledBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let focusedPluginBlock = carriedFocus?.id
+        let focusedPluginBlockHost = carriedFocus?.host
+        let zoomedPluginBlock = carriedZoom?.id
+        let zoomedPluginBlockHost = carriedZoom?.host
         let wall: [WallOrigin]? = tab.wall.map { origins in
             origins.compactMap { origin in
                 rewriteTab(origin.tab, onlyHost: expectedHost, to: targetHost, stripHandoff: stripHandoff).map {
@@ -118,23 +147,18 @@ enum RemoteLayoutTransform {
                 }
             }
         }
-        let rewriteHost: (String?) -> String? = { h in
-            guard let h else { return targetHost }
-            return h == expectedHost ? targetHost : h
-        }
         let floatingOrder: [FloatingSurfaceRef]? = tab.floatingOrder?.compactMap { ref in
             switch ref {
             case .pane(let pk):
-                let nh = pk.host == localHost ? targetHost : pk.host
-                return .pane(PaneKey(nh, pk.id))
+                guard pk.host == expectedHost else { return nil }
+                return .pane(PaneKey(targetHost, pk.id))
             case .browser(let id):
                 return .browser(id)
             case .pluginBlock(let bk):
-                return .pluginBlock(PluginBlockKey(host: rewriteHost(bk.host), id: bk.id))
+                guard bk.effectiveHost == expectedHost else { return nil }
+                return .pluginBlock(PluginBlockKey(host: rewrittenBlockHost, id: bk.id))
             }
         }
-        let focusedPluginBlockHost = focusedPluginBlock.map { _ in rewriteHost(tab.focusedPluginBlockHost) } ?? nil
-        let zoomedPluginBlockHost = zoomedPluginBlock.map { _ in rewriteHost(tab.zoomedPluginBlockHost) } ?? nil
         let noFloating = floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty
         return TabLayout(
             title: tab.title,

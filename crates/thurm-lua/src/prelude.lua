@@ -1439,7 +1439,7 @@ end
 
 local block_defs = {}
 local block_instances = {}
-local BLOCK_MAX_PENDING_INTERACTIONS = 64
+local BLOCK_MAX_PENDING_INTERACTIONS = 128
 
 thurm.block = {}
 
@@ -1644,6 +1644,36 @@ local function dispatch_block_interaction(inst, notice_name, payload)
   end
 end
 
+local function drain_block_interactions(inst)
+  if inst.dispatching or inst.initializing or inst.closed or block_instances[inst.id] ~= inst then
+    return
+  end
+  inst.dispatching = true
+  while not inst.closed and block_instances[inst.id] == inst do
+    local q = inst.pending_interactions
+    if not q or inst.pending_head > inst.pending_tail then
+      break
+    end
+    local head = inst.pending_head
+    local item = q[head]
+    q[head] = nil
+    head = head + 1
+    if head > inst.pending_tail then
+      inst.pending_head = 1
+      inst.pending_tail = 0
+    else
+      inst.pending_head = head
+    end
+    dispatch_block_interaction(inst, item.notice_name, item.payload)
+  end
+  inst.dispatching = false
+  if inst.closed or block_instances[inst.id] ~= inst then
+    inst.pending_interactions = nil
+    inst.pending_head = 1
+    inst.pending_tail = 0
+  end
+end
+
 P.set_block_hook(function(notice_name, payload)
   if type(payload) ~= "table" or type(payload.id) ~= "string" then
     return
@@ -1652,6 +1682,10 @@ P.set_block_hook(function(notice_name, payload)
   if notice_name == "block_invoke_init" then
     local def = block_defs[payload.kind]
     if not def then
+      pcall(call, "blocks.init_failed", {
+        id = id,
+        error = "unknown block type " .. tostring(payload.kind),
+      })
       return
     end
     local inst = {
@@ -1661,6 +1695,7 @@ P.set_block_hook(function(notice_name, payload)
       state = {},
       closed = false,
       initializing = true,
+      dispatching = false,
       pending_interactions = {},
       pending_head = 1,
       pending_tail = 0,
@@ -1685,9 +1720,11 @@ P.set_block_hook(function(notice_name, payload)
       local ok, st = pcall(def.init, inst.cx, payload.args, payload.saved)
       if not ok then
         inst.initializing = false
+        inst.dispatching = false
         inst.pending_interactions = nil
         inst.pending_head = 1
         inst.pending_tail = 0
+        pcall(call, "blocks.init_failed", { id = id, error = tostring(st) })
         if block_instances[id] == inst then
           block_instances[id] = nil
         end
@@ -1696,6 +1733,7 @@ P.set_block_hook(function(notice_name, payload)
       end
       if inst.closed then
         inst.initializing = false
+        inst.dispatching = false
         inst.pending_interactions = nil
         inst.pending_head = 1
         inst.pending_tail = 0
@@ -1705,6 +1743,7 @@ P.set_block_hook(function(notice_name, payload)
     end
     if inst.closed then
       inst.initializing = false
+      inst.dispatching = false
       inst.pending_interactions = nil
       inst.pending_head = 1
       inst.pending_tail = 0
@@ -1714,39 +1753,28 @@ P.set_block_hook(function(notice_name, payload)
     if not ok then
       P.log("error", "block render " .. id .. ": " .. tostring(err))
     end
-    while not inst.closed and block_instances[id] == inst do
-      local q = inst.pending_interactions
-      if not q or inst.pending_head > inst.pending_tail then
-        break
-      end
-      local head = inst.pending_head
-      local item = q[head]
-      q[head] = nil
-      head = head + 1
-      if head > inst.pending_tail then
-        inst.pending_head = 1
-        inst.pending_tail = 0
-      else
-        inst.pending_head = head
-      end
-      dispatch_block_interaction(inst, item.notice_name, item.payload)
-    end
-    inst.initializing = false
-    inst.pending_interactions = nil
-    inst.pending_head = 1
-    inst.pending_tail = 0
+    -- Signal ready while inst.initializing is still true so any daemon-buffered startup items
+    -- drained during/right after blocks.ready append to the same FIFO before replay begins.
     if not inst.closed and block_instances[id] == inst then
       pcall(call, "blocks.ready", { id = id })
+    end
+    inst.initializing = false
+    if not inst.closed and block_instances[id] == inst then
+      drain_block_interactions(inst)
+    else
+      inst.pending_interactions = nil
+      inst.pending_head = 1
+      inst.pending_tail = 0
     end
   elseif notice_name == "block_invoke_event" or notice_name == "block_invoke_key" then
     local inst = block_instances[id]
     if not inst or inst.closed then
       return
     end
-    if inst.initializing then
-      local q = inst.pending_interactions
+    local q = inst.pending_interactions
+    if q then
       local count = inst.pending_tail - inst.pending_head + 1
-      if q and count < BLOCK_MAX_PENDING_INTERACTIONS then
+      if count < BLOCK_MAX_PENDING_INTERACTIONS then
         local tail = inst.pending_tail + 1
         inst.pending_tail = tail
         q[tail] = {
@@ -1754,15 +1782,18 @@ P.set_block_hook(function(notice_name, payload)
           payload = payload,
         }
       end
+    end
+    if inst.initializing or inst.dispatching then
       return
     end
-    dispatch_block_interaction(inst, notice_name, payload)
+    drain_block_interactions(inst)
   elseif notice_name == "block_invoke_close" then
     local inst = block_instances[id]
     block_instances[id] = nil
     if inst then
       inst.closed = true
       inst.initializing = false
+      inst.dispatching = false
       inst.pending_interactions = nil
       inst.pending_head = 1
       inst.pending_tail = 0

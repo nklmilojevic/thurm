@@ -904,12 +904,13 @@ fn main() -> ExitCode {
 
 pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
     let daemon = if spawn { find_daemon() } else { None };
-    Client::connect(
+    Client::connect_with(
         ConnectOptions {
             spawn_daemon: daemon.as_deref(),
             client_name: "thurm-cli",
             ..Default::default()
         },
+        &[thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT],
         |_| {},
         || {},
     )
