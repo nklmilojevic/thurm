@@ -70,6 +70,9 @@ pub struct AgentTracker {
     status_instance: Option<u32>,
     /// A session-start hook came since the state was last set: a new session starts anew.
     session_started: bool,
+    /// Monotonic floor for `AgentState::updated_at_ms` across transitions and `None` gaps so
+    /// replaced waiting episodes always emit a strictly greater marker.
+    last_updated_at_ms: Option<u64>,
 }
 
 /// What the on-device model said about the current agent session (`[ai]`).
@@ -1226,7 +1229,21 @@ impl AgentTracker {
             self.status_instance = instance;
             state.updated_at_ms = self.current.as_ref().and_then(|s| s.updated_at_ms);
             if self.current.as_ref() != Some(state) {
-                state.updated_at_ms = now_ms;
+                let prev = self
+                    .last_updated_at_ms
+                    .into_iter()
+                    .chain(state.updated_at_ms)
+                    .max();
+                let next_ms = match (now_ms, prev) {
+                    (Some(ms), Some(prev)) => Some(ms.max(prev.saturating_add(1))),
+                    (Some(ms), None) => Some(ms),
+                    (None, Some(prev)) => Some(prev.saturating_add(1)),
+                    (None, None) => None,
+                };
+                if next_ms.is_some() {
+                    self.last_updated_at_ms = next_ms;
+                }
+                state.updated_at_ms = next_ms;
             }
         }
         self.session_started = false;
@@ -1779,6 +1796,67 @@ mod tests {
         assert!(tracker.refresh().is_none());
         tracker.set(None);
         assert!(tracker.state().is_none());
+    }
+
+    #[test]
+    fn updated_at_ms_is_strictly_monotonic_across_transitions_and_gaps() {
+        let mut tracker = AgentTracker::default();
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let first = tracker.state().unwrap().updated_at_ms.unwrap();
+
+        // Repeated refreshes while unchanged preserve the exact marker.
+        assert!(tracker.refresh().is_none());
+        assert_eq!(tracker.state().unwrap().updated_at_ms, Some(first));
+
+        // Transitioning NeedsInput -> Working -> NeedsInput with identical wording always emits a
+        // strictly greater marker, even within the same millisecond.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "prompt-submit",
+            None,
+            None,
+        );
+        tracker.refresh();
+        let working = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(working > first);
+
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let second = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(second > working);
+
+        // Crossing a None gap also preserves monotonicity.
+        tracker.set(None);
+        assert!(tracker.state().is_none());
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let third = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(third > second);
     }
 
     #[test]

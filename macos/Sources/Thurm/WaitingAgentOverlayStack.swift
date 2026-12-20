@@ -39,6 +39,14 @@ struct WaitingPromptIdentity: Hashable, Sendable {
         if case .permission = kind { return true }
         return false
     }
+
+    var fallbackKind: BringToMiddleState.ActiveEpisode.Kind? {
+        switch kind {
+        case .question: return .question
+        case .oscPermission: return .oscPermission
+        case .permission: return nil
+        }
+    }
 }
 
 /// Snapshot of a waiting agent pane evaluated by `BringToMiddleState`.
@@ -64,6 +72,9 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
     let agentName: String
     let title: String
     let detail: String
+    /// Authoritative daemon waiting-episode marker (`agent.updatedAtMs`) for fallback prompts
+    /// (`.question` / `.oscPermission`), used to confirm unchanged episodes across reconnects.
+    let daemonMarker: UInt64?
 
     var isOSCPermission: Bool {
         if case .oscPermission = promptIdentity.kind { return true }
@@ -81,7 +92,8 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         tabTitle: String?,
         agentName: String,
         title: String,
-        detail: String
+        detail: String,
+        daemonMarker: UInt64? = nil
     ) {
         self.pane = pane
         self.kind = kind
@@ -98,6 +110,7 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         self.agentName = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: Self.maxAgentNameScalars)
         self.title = TerminalURLPolicy.sanitizedDisplayString(title, maxScalars: Self.maxTitleScalars)
         self.detail = TerminalURLPolicy.sanitizedDisplayString(detail, maxScalars: Self.maxDetailScalars)
+        self.daemonMarker = (daemonMarker ?? 0) > 0 ? daemonMarker : nil
     }
 
     func waitAgeLabel(now: Date = Date()) -> String {
@@ -140,7 +153,7 @@ enum PeekWaitingAction: Equatable, Sendable {
 /// urgency stacking, peeking-card promotion, Esc deferral, and `⇧⌘U` peeking.
 struct BringToMiddleState: Equatable, Sendable {
     struct ActiveEpisode: Equatable, Sendable {
-        enum Kind: Equatable, Sendable {
+        enum Kind: Hashable, Sendable {
             case question
             case oscPermission
         }
@@ -149,9 +162,21 @@ struct BringToMiddleState: Equatable, Sendable {
         let number: UInt64
     }
 
+    struct FallbackKey: Hashable, Sendable {
+        let pane: PaneKey
+        let kind: ActiveEpisode.Kind
+    }
+
+    struct SuspendedFallbackDeferral: Equatable, Sendable {
+        let daemonMarker: UInt64
+        let firstSeenAt: Date?
+    }
+
     private(set) var stack: [WaitingAgentCandidate] = []
     private(set) var pending: [WaitingAgentCandidate] = []
     private(set) var deferredIdentities: Set<WaitingPromptIdentity> = []
+    private(set) var fallbackMarkers: [WaitingPromptIdentity: UInt64] = [:]
+    private(set) var suspendedFallbackDeferrals: [FallbackKey: SuspendedFallbackDeferral] = [:]
     private(set) var manuallyPeekedIdentities: Set<WaitingPromptIdentity> = []
     private(set) var pinnedFrontPane: PaneKey?
     private(set) var pinnedFrontIdentity: WaitingPromptIdentity?
@@ -217,7 +242,8 @@ struct BringToMiddleState: Equatable, Sendable {
                 tabTitle: candidate.tabTitle,
                 agentName: candidate.agentName,
                 title: candidate.title,
-                detail: candidate.detail
+                detail: candidate.detail,
+                daemonMarker: candidate.daemonMarker
             )
         }
     }
@@ -225,10 +251,12 @@ struct BringToMiddleState: Equatable, Sendable {
     /// Reconciles the state machine against the latest snapshot of all waiting agent panes.
     /// Hosts in `unavailableHosts` are temporarily disconnected/unreachable: their cards are
     /// hidden from `stack`, `pending`, and manual peek. Numeric permission deferrals (stable
-    /// daemon `promptId`) and `firstSeenAt` entries survive the outage, while fallback
-    /// `.question` and `.oscPermission` episode identities are cleared from `activeEpisodes`,
-    /// `deferredIdentities`, and `firstSeenAt` (keeping `episodeCounters` monotonic so the next
-    /// post-reconnect candidate gets a fresh episode identity instead of inheriting an old deferral).
+    /// daemon `promptId`) and `firstSeenAt` entries survive the outage. Fallback `.question` and
+    /// `.oscPermission` deferrals with a daemon episode marker (`daemonMarker`) are suspended as
+    /// unconfirmed during the outage and restored on reconnect only when the fresh snapshot has
+    /// the same `(pane, kind)` and exact same non-nil `daemonMarker`; fallback deferrals without
+    /// a marker are cleared so ambiguous prompts remain eligible to surface. `activeEpisodes`
+    /// clears during the outage while `episodeCounters` stays monotonic.
     /// Returns the delay (in seconds) before the single coalesced typing-pause timer should fire,
     /// or `nil` if no timer is needed.
     @discardableResult
@@ -241,8 +269,52 @@ struct BringToMiddleState: Equatable, Sendable {
         let availableCandidates = unavailableHosts.isEmpty
             ? rawCandidates
             : rawCandidates.filter { !unavailableHosts.contains($0.pane.host) }
-        for candidate in availableCandidates where firstSeenAt[candidate.promptIdentity] == nil {
-            firstSeenAt[candidate.promptIdentity] = candidate.waitingSince
+
+        // Suspend deferred fallback identities for unavailable hosts when they carry a daemon
+        // marker so unchanged prompts stay deferred across brief disconnects.
+        if !unavailableHosts.isEmpty {
+            for identity in deferredIdentities where unavailableHosts.contains(identity.pane.host) {
+                guard let fallbackKind = identity.fallbackKind,
+                      let marker = fallbackMarkers[identity]
+                else { continue }
+                suspendedFallbackDeferrals[FallbackKey(pane: identity.pane, kind: fallbackKind)] =
+                    SuspendedFallbackDeferral(
+                        daemonMarker: marker,
+                        firstSeenAt: firstSeenAt[identity]
+                    )
+            }
+        }
+
+        // Resolve suspended fallback deferrals for hosts that are back online.
+        let readySuspendedKeys = suspendedFallbackDeferrals.keys.filter {
+            !unavailableHosts.contains($0.pane.host)
+        }
+        for key in readySuspendedKeys {
+            guard let suspended = suspendedFallbackDeferrals.removeValue(forKey: key) else { continue }
+            if let match = availableCandidates.first(where: {
+                $0.pane == key.pane
+                    && $0.promptIdentity.fallbackKind == key.kind
+                    && $0.daemonMarker == suspended.daemonMarker
+            }) {
+                deferredIdentities.insert(match.promptIdentity)
+                fallbackMarkers[match.promptIdentity] = suspended.daemonMarker
+                if let savedSince = suspended.firstSeenAt {
+                    firstSeenAt[match.promptIdentity] = savedSince
+                }
+            }
+        }
+
+        for candidate in availableCandidates {
+            if firstSeenAt[candidate.promptIdentity] == nil {
+                firstSeenAt[candidate.promptIdentity] = candidate.waitingSince
+            }
+            if candidate.promptIdentity.fallbackKind != nil {
+                if let marker = candidate.daemonMarker {
+                    fallbackMarkers[candidate.promptIdentity] = marker
+                } else {
+                    fallbackMarkers.removeValue(forKey: candidate.promptIdentity)
+                }
+            }
         }
         let normalized = applyingFirstSeenAt(availableCandidates)
 
@@ -257,6 +329,10 @@ struct BringToMiddleState: Equatable, Sendable {
         deferredIdentities = deferredIdentities.filter {
             liveIdentities.contains($0)
                 || ($0.hasStableDaemonID && unavailableHosts.contains($0.pane.host))
+        }
+        fallbackMarkers = fallbackMarkers.filter { liveIdentities.contains($0.key) }
+        suspendedFallbackDeferrals = suspendedFallbackDeferrals.filter {
+            unavailableHosts.contains($0.key.pane.host)
         }
         manuallyPeekedIdentities = manuallyPeekedIdentities.filter { backgroundIdentities.contains($0) }
 
@@ -362,6 +438,9 @@ struct BringToMiddleState: Equatable, Sendable {
         guard !stack.isEmpty else { return nil }
         let card = stack.removeFirst()
         deferredIdentities.insert(card.promptIdentity)
+        if card.promptIdentity.fallbackKind != nil, let marker = card.daemonMarker {
+            fallbackMarkers[card.promptIdentity] = marker
+        }
         manuallyPeekedIdentities.remove(card.promptIdentity)
         pending.removeAll { $0.promptIdentity == card.promptIdentity }
         if pinnedFrontIdentity == card.promptIdentity || pinnedFrontPane == card.pane {
@@ -407,6 +486,8 @@ struct BringToMiddleState: Equatable, Sendable {
         removePane(pane)
         activeEpisodes.removeValue(forKey: pane)
         episodeCounters.removeValue(forKey: pane)
+        fallbackMarkers = fallbackMarkers.filter { $0.key.pane != pane }
+        suspendedFallbackDeferrals = suspendedFallbackDeferrals.filter { $0.key.pane != pane }
     }
 
     /// Selects the longest-waiting unresolved agent across all tabs/hosts, including previously
@@ -441,6 +522,9 @@ struct BringToMiddleState: Equatable, Sendable {
         }
         deferredIdentities.remove(target.promptIdentity)
         manuallyPeekedIdentities.insert(target.promptIdentity)
+        if target.promptIdentity.fallbackKind != nil, let marker = target.daemonMarker {
+            fallbackMarkers[target.promptIdentity] = marker
+        }
         switch target.promptIdentity.kind {
         case .question(let episode, _):
             activeEpisodes[target.pane] = ActiveEpisode(kind: .question, number: episode)
@@ -465,7 +549,8 @@ struct BringToMiddleState: Equatable, Sendable {
             tabTitle: target.tabTitle,
             agentName: target.agentName,
             title: target.title,
-            detail: target.detail
+            detail: target.detail,
+            daemonMarker: target.daemonMarker
         )
         nextStack.append(resolved)
         pinnedFrontPane = resolved.pane
@@ -584,6 +669,7 @@ struct BringToMiddleState: Equatable, Sendable {
 
         if agent.status == .needsInput && info.blockedKind == .permission {
             // OSC 7501 blocked=permission without a numeric daemon prompt id.
+            let daemonMarker: UInt64? = (agent.updatedAtMs ?? 0) > 0 ? agent.updatedAtMs : nil
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .permission,
@@ -598,11 +684,13 @@ struct BringToMiddleState: Equatable, Sendable {
                 tabTitle: tabTitle,
                 agentName: safeAgentName,
                 title: safeTitle,
-                detail: safeDetail
+                detail: safeDetail,
+                daemonMarker: daemonMarker
             )
         }
 
         if agent.status == .needsInput || info.blockedKind == .question {
+            let daemonMarker: UInt64? = (agent.updatedAtMs ?? 0) > 0 ? agent.updatedAtMs : nil
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .question,
@@ -617,7 +705,8 @@ struct BringToMiddleState: Equatable, Sendable {
                 tabTitle: tabTitle,
                 agentName: safeAgentName,
                 title: safeTitle,
-                detail: safeDetail
+                detail: safeDetail,
+                daemonMarker: daemonMarker
             )
         }
 
@@ -1140,6 +1229,9 @@ final class BringToMiddleCoordinator {
         }
         for identity in state.deferredIdentities where !isReady(identity.pane.host) {
             unavailable.insert(identity.pane.host)
+        }
+        for key in state.suspendedFallbackDeferrals.keys where !isReady(key.pane.host) {
+            unavailable.insert(key.pane.host)
         }
         for identity in state.firstSeenAt.keys where !isReady(identity.pane.host) {
             unavailable.insert(identity.pane.host)
