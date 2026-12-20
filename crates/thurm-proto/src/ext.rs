@@ -1638,6 +1638,9 @@ pub struct AcpStartResponse {
 pub struct AcpSteerRequest {
     pub pane: u64,
     pub text: String,
+    /// Optional resolved attachment paths/tokens carried through steering or queued follow-ups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     /// `"interrupt"` (default: steer mid-turn if supported, else cancel + run next) or
     /// `"follow_up"` (queue until the active turn finishes).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1736,6 +1739,10 @@ pub struct AcpStateNotice {
     pub queue_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_permission_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission_request: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permission_options: Vec<AcpPermissionOptionInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -3251,40 +3251,62 @@ mod tests {
             c
         };
 
-        // None principal fails closed for ALL mutating ACP methods.
+        // None principal fails closed for ALL mutating ACP methods with authorization errors
+        // (payloads are valid so a bypassed auth check cannot pass by failing deserialization).
+        let acp_cases = [
+            (
+                method::ACP_START,
+                json!({ "agent": "claude", "pane": 1 }),
+                "acp.start is local-only",
+            ),
+            (
+                method::ACP_STEER,
+                json!({ "pane": 1, "text": "hello" }),
+                "acp.steer is not permitted for this client",
+            ),
+            (
+                method::ACP_PERMISSION,
+                json!({ "pane": 1, "prompt_id": 1, "cancelled": true }),
+                "acp.permission is not permitted for this client",
+            ),
+            (
+                method::ACP_REWIND,
+                json!({ "pane": 1, "message_id": "m1" }),
+                "acp.rewind is local-only",
+            ),
+            (
+                method::ACP_FORK,
+                json!({ "pane": 1 }),
+                "acp.fork is local-only",
+            ),
+            (
+                method::ACP_CANCEL,
+                json!({ "pane": 1 }),
+                "acp.cancel is not permitted for this client",
+            ),
+            (
+                method::ACP_CLOSE,
+                json!({ "pane": 1 }),
+                "acp.close is local-only",
+            ),
+        ];
         let none_principal =
             Arc::new(Client::new_with_queue(10, crate::daemon::ClientSendQueue::new()));
-        for m in [
-            method::ACP_START,
-            method::ACP_STEER,
-            method::ACP_PERMISSION,
-            method::ACP_REWIND,
-            method::ACP_FORK,
-            method::ACP_CANCEL,
-            method::ACP_CLOSE,
-        ] {
-            assert!(
-                daemon.ext_call(&none_principal, m, json!({ "pane": 1 })).is_err(),
-                "None principal must be rejected on {m}"
-            );
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&none_principal, m, payload.clone())
+                .expect_err(&format!("None principal must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for None principal");
         }
 
         // Share client fails closed on all mutating ACP methods even with local principal.
         let share = make_local(11);
         share.share_authenticated.store(true, Ordering::Release);
-        for m in [
-            method::ACP_START,
-            method::ACP_STEER,
-            method::ACP_PERMISSION,
-            method::ACP_REWIND,
-            method::ACP_FORK,
-            method::ACP_CANCEL,
-            method::ACP_CLOSE,
-        ] {
-            assert!(
-                daemon.ext_call(&share, m, json!({ "pane": 1 })).is_err(),
-                "Share client must be rejected on {m}"
-            );
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&share, m, payload.clone())
+                .expect_err(&format!("Share client must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for Share client");
         }
 
         // passive_ui fails closed on both manage and control methods.
@@ -3326,9 +3348,13 @@ mod tests {
         assert!(client_can_manage_acp(&local_ok));
         assert!(client_can_control_acp(&local_ok));
 
-        // broadcast_acp_notice delivers to eligible UI/ext clients and excludes Share guests.
-        let ui_client = Arc::new(Client::new_with_queue(20, crate::daemon::ClientSendQueue::new()));
+        // broadcast_acp_notice delivers to eligible UI/ext clients and excludes Share guests
+        // and unverified remote ext clients without trusted UI capability.
+        let ui_client = make_local(20);
         ui_client.ext_ui.store(true, Ordering::Relaxed);
+        let unverified_remote =
+            Arc::new(Client::new_with_queue(23, crate::daemon::ClientSendQueue::new()));
+        unverified_remote.ext_ui.store(true, Ordering::Relaxed);
         let share_client =
             Arc::new(Client::new_with_queue(21, crate::daemon::ClientSendQueue::new()));
         share_client.ext_ui.store(true, Ordering::Relaxed);
@@ -3338,6 +3364,7 @@ mod tests {
         {
             let mut clients = daemon.clients.lock();
             clients.insert(ui_client.id, Arc::clone(&ui_client));
+            clients.insert(unverified_remote.id, Arc::clone(&unverified_remote));
             clients.insert(share_client.id, Arc::clone(&share_client));
             clients.insert(plain_client.id, Arc::clone(&plain_client));
         }
@@ -3352,6 +3379,10 @@ mod tests {
             crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
                 if name == notice::ACP_STATE_CHANGED
         )));
+        assert!(
+            unverified_remote.queue.close().is_empty(),
+            "Unverified remote client without remote_ext_ui/mobile_ext_ui must not receive acp.state_changed"
+        );
         assert!(
             share_client.queue.close().is_empty(),
             "Share guest must never receive acp.state_changed"

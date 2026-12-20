@@ -1,11 +1,16 @@
 //! `thurm acp` and `thurm plain` subcommands.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
 use serde_json::json;
-use thurm_acp::{AcpLaunchSpec, AcpStart, catalog, parse_typed};
+use thurm_acp::{AcpLaunchSpec, AcpStart, parse_typed};
+use thurm_client::ClientError;
+use thurm_proto::UiCommand;
 use thurm_proto::ext::{AcpStartRequest, AcpStartResponse, method};
 
 use crate::ext;
@@ -20,130 +25,225 @@ pub struct AcpArgs {
     /// Resume an existing session by id.
     #[arg(long)]
     pub resume: Option<String>,
-    /// Continue the most recent session.
-    #[arg(short = 'c', long = "continue")]
-    pub continue_last: bool,
-    /// Fork the resumed/continued session instead of modifying it.
-    #[arg(long)]
+    /// Fork the resumed session instead of modifying it.
+    #[arg(long, requires = "resume")]
     pub fork: bool,
-    /// Model id to request.
-    #[arg(long)]
-    pub model: Option<String>,
-    /// Reasoning effort level.
-    #[arg(long)]
-    pub effort: Option<String>,
-    /// Permission / approval mode.
-    #[arg(long)]
-    pub mode: Option<String>,
     /// Initial prompt to send once the session starts.
     #[arg(long)]
     pub prompt: Option<String>,
-    /// Additional workspace directories to grant access to.
-    #[arg(long = "add-dir")]
-    pub add_dirs: Vec<String>,
     /// Working directory for the session.
     #[arg(long)]
-    pub cwd: Option<String>,
+    pub cwd: Option<PathBuf>,
     /// Interpret trailing arguments as typed interactively for CLI (`claude`, `codex`, `copilot`,
     /// `agy`). Falls back to exec'ing the real CLI if flags are unsupported or non-interactive.
     #[arg(long)]
     pub typed: Option<String>,
-    /// Trailing CLI arguments (parsed when `--typed` is supplied).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
+    /// Trailing CLI arguments after `--` (parsed when `--typed` is supplied).
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub args: Vec<OsString>,
 }
 
 /// Run an agent CLI directly with `THURM_PLAIN=1`, bypassing shell ACP wrappers.
 #[derive(Args, Debug, Clone)]
 pub struct PlainArgs {
     /// Program name or path to execute.
-    pub cli: String,
+    pub cli: OsString,
     /// Arguments passed verbatim to the program.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
 }
 
-/// Convert `AcpArgs` into a daemon `AcpStartRequest`, or return `None` when `--typed`
-/// determines the invocation must pass through to the native CLI.
-pub fn resolve_start_request(args: &AcpArgs) -> Option<AcpStartRequest> {
+/// Convert `AcpArgs` into a daemon `AcpStartRequest`.
+///
+/// Returns `Ok(None)` when `--typed` determines the invocation must pass through to the native
+/// CLI (unsupported flags, non-UTF-8 arguments or cwd, pick queries, or options `acp.start`
+/// rejects). Returns `Err(_)` for direct invocations with invalid/non-UTF-8 inputs.
+pub fn resolve_start_request(args: &AcpArgs) -> Result<Option<AcpStartRequest>, String> {
     if let Some(cli) = args.typed.as_deref() {
-        let spec = parse_typed(cli, &args.args)?;
-        return request_from_spec(spec, args);
+        let Some(utf8_args) = os_args_to_utf8(&args.args) else {
+            return Ok(None);
+        };
+        let Some(spec) = parse_typed(cli, &utf8_args) else {
+            return Ok(None);
+        };
+        return Ok(request_from_spec(spec, args, std::env::current_dir));
     }
-    Some(AcpStartRequest {
+    let forward_args = args
+        .args
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("ACP forward argument is not valid UTF-8: {arg:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.fork && args.resume.as_deref().is_none_or(str::is_empty) {
+        return Err("fork requires --resume <session-id>".into());
+    }
+    let cwd = resolve_cwd_from(args.cwd.as_deref(), std::env::current_dir)?;
+    Ok(Some(AcpStartRequest {
         agent: args.agent.clone(),
-        cwd: args.cwd.clone().or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        }),
+        cwd,
         resume: args.resume.clone(),
-        continue_last: args.continue_last,
+        continue_last: false,
         fork: args.fork,
-        model: args.model.clone(),
-        effort: args.effort.clone(),
-        mode: args.mode.clone(),
+        model: None,
+        effort: None,
+        mode: None,
         prompt: args.prompt.clone(),
-        add_dirs: args.add_dirs.clone(),
-        forward_args: args.args.clone(),
+        add_dirs: Vec::new(),
+        forward_args,
         pane: None,
-    })
+    }))
 }
 
-fn request_from_spec(spec: AcpLaunchSpec, args: &AcpArgs) -> Option<AcpStartRequest> {
-    let (resume, continue_last) = match spec.start {
-        AcpStart::New => (args.resume.clone(), args.continue_last),
-        AcpStart::Continue => (None, true),
-        AcpStart::Resume { session_id } => (Some(session_id), false),
-        // A pick query is a fuzzy search term, not a session id; pass through to the CLI picker.
-        AcpStart::Pick { .. } => return None,
+fn os_args_to_utf8(args: &[OsString]) -> Option<Vec<String>> {
+    args.iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect()
+}
+
+fn resolve_cwd_from(
+    raw: Option<&Path>,
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<Option<String>, String> {
+    let path = match raw.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => current_dir()
+            .map_err(|e| format!("failed to determine current directory: {e}"))?
+            .join(p),
+        None => match current_dir() {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        },
     };
+    let s = path
+        .to_str()
+        .ok_or_else(|| format!("working directory path is not valid UTF-8: {path:?}"))?;
+    Ok(Some(s.to_owned()))
+}
+
+fn request_from_spec(
+    spec: AcpLaunchSpec,
+    args: &AcpArgs,
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Option<AcpStartRequest> {
+    let (resume, continue_last) = match spec.start {
+        AcpStart::New => (args.resume.clone(), false),
+        // `acp.start` rejects `continue_last` and pick queries; pass through to the native CLI.
+        AcpStart::Continue | AcpStart::Pick { .. } => return None,
+        AcpStart::Resume { session_id } => (Some(session_id), false),
+    };
+    let fork = spec.fork || args.fork;
+    if fork && resume.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    if spec.model.as_deref().is_some_and(|s| !s.is_empty())
+        || spec.effort.as_deref().is_some_and(|s| !s.is_empty())
+        || spec.mode.as_deref().is_some_and(|s| !s.is_empty())
+        || !spec.add_dirs.is_empty()
+    {
+        return None;
+    }
+    let raw_cwd = spec
+        .cwd
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| args.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()));
+    let cwd = resolve_cwd_from(raw_cwd, current_dir).ok()?;
     Some(AcpStartRequest {
         agent: args.agent.clone(),
-        cwd: spec
-            .cwd
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| args.cwd.clone())
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            }),
+        cwd,
         resume,
         continue_last,
-        fork: spec.fork || args.fork,
-        model: spec.model.or_else(|| args.model.clone()),
-        effort: spec.effort.or_else(|| args.effort.clone()),
-        mode: spec.mode.or_else(|| args.mode.clone()),
+        fork,
+        model: None,
+        effort: None,
+        mode: None,
         prompt: spec.prompt.or_else(|| args.prompt.clone()),
-        add_dirs: if spec.add_dirs.is_empty() {
-            args.add_dirs.clone()
-        } else {
-            spec.add_dirs
-                .into_iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect()
-        },
+        add_dirs: Vec::new(),
         forward_args: spec.forward_args,
         pane: None,
     })
+}
+
+fn should_fallback_on_start_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let Some(client_err) = err.downcast_ref::<ClientError>() else {
+        return false;
+    };
+    match client_err {
+        ClientError::Connect(_) => true,
+        ClientError::Daemon(msg) => is_fallback_daemon_error(msg),
+        ClientError::Disconnected
+        | ClientError::Timeout
+        | ClientError::QueueFull
+        | ClientError::Io(_) => false,
+    }
+}
+
+fn is_fallback_daemon_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unknown method")
+        || lower.contains("unknown acp agent")
+        || lower.contains("is not available on path")
+        || lower.contains("cli not found on path")
+        || lower.contains("requires `npx` or `bunx` on path")
+        || lower.contains("is not supported for acp start")
+        || (lower.contains("acp agent") && lower.contains("not found"))
 }
 
 pub fn run_acp(args: AcpArgs, json_out: bool) -> R {
     if std::env::var_os("THURM_PLAIN").is_some_and(|v| v == "1")
         && let Some(cli) = args.typed.as_deref()
     {
-        return exec_plain(cli, &args.args);
+        return exec_plain(OsStr::new(cli), &args.args);
     }
 
-    let Some(req) = resolve_start_request(&args) else {
-        let cli = args.typed.as_deref().unwrap_or(&args.agent);
-        return exec_plain(cli, &args.args);
+    let req = match resolve_start_request(&args)? {
+        Some(req) => req,
+        None => {
+            let cli = args.typed.as_deref().unwrap_or(&args.agent);
+            return exec_plain(OsStr::new(cli), &args.args);
+        }
     };
 
-    let client = crate::connect(true)?;
-    let val = ext::call(&client, method::ACP_START, json!(req))?;
+    let client = match crate::connect(true) {
+        Ok(client) => client,
+        Err(err) => {
+            if let Some(cli) = args.typed.as_deref() {
+                return exec_plain(OsStr::new(cli), &args.args);
+            }
+            return Err(err.into());
+        }
+    };
+    let val = match ext::call(&client, method::ACP_START, json!(req)) {
+        Ok(val) => val,
+        Err(err) => {
+            if let Some(cli) = args.typed.as_deref()
+                && should_fallback_on_start_error(err.as_ref())
+            {
+                return exec_plain(OsStr::new(cli), &args.args);
+            }
+            return Err(err);
+        }
+    };
     let resp: AcpStartResponse = serde_json::from_value(val)?;
+    let target = crate::current_pane(None).ok();
+    crate::open(
+        &client,
+        UiCommand::NewTab {
+            pane: resp.pane,
+            new_window: false,
+        },
+        UiCommand::Open {
+            pane: resp.pane,
+            split: None,
+            target,
+            new_window: false,
+            percent: None,
+            background: false,
+        },
+    );
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
@@ -156,18 +256,21 @@ pub fn run_plain(args: PlainArgs) -> R {
     exec_plain(&args.cli, &args.args)
 }
 
-fn exec_plain(cli: &str, args: &[String]) -> R {
-    if cli.is_empty() || cli.contains('\0') || cli.chars().any(char::is_control) {
-        return Err(format!("invalid CLI program name: {cli:?}").into());
+fn validate_cli_name(cli: &OsStr) -> Result<(), String> {
+    let bytes = cli.as_bytes();
+    if bytes.is_empty()
+        || bytes.contains(&0)
+        || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || cli.to_str().is_some_and(|s| s.chars().any(char::is_control))
+    {
+        return Err(format!("invalid CLI program name: {cli:?}"));
     }
-    let path_env = std::env::var_os("PATH").unwrap_or_default();
-    let program = if cli.contains('/') {
-        std::path::PathBuf::from(cli)
-    } else {
-        catalog::which(cli, &path_env)
-            .ok_or_else(|| format!("command not found on PATH: {cli:?}"))?
-    };
-    let mut cmd = Command::new(program);
+    Ok(())
+}
+
+fn exec_plain(cli: &OsStr, args: &[OsString]) -> R {
+    validate_cli_name(cli)?;
+    let mut cmd = Command::new(cli);
     cmd.env("THURM_PLAIN", "1");
     cmd.args(args);
     let err = cmd.exec();
@@ -176,38 +279,165 @@ fn exec_plain(cli: &str, args: &[String]) -> R {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::*;
 
     fn base_args(agent: &str, typed: Option<&str>, trailing: &[&str]) -> AcpArgs {
         AcpArgs {
             agent: agent.into(),
             resume: None,
-            continue_last: false,
             fork: false,
-            model: None,
-            effort: None,
-            mode: None,
             prompt: None,
-            add_dirs: vec![],
             cwd: None,
             typed: typed.map(str::to_owned),
-            args: trailing.iter().map(|s| (*s).to_owned()).collect(),
+            args: trailing.iter().map(OsString::from).collect(),
         }
     }
 
     #[test]
-    fn typed_translates_interactive_and_falls_back_on_print() {
-        let ok = base_args("claude", Some("claude"), &["-c", "--model", "opus"]);
-        let req = resolve_start_request(&ok).unwrap();
+    fn typed_translates_supported_and_falls_back_on_unsupported() {
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let ok = base_args(
+            "claude",
+            Some("claude"),
+            &["--resume", uuid, "--fork-session"],
+        );
+        let req = resolve_start_request(&ok).unwrap().unwrap();
         assert_eq!(req.agent, "claude");
-        assert!(req.continue_last);
-        assert_eq!(req.model.as_deref(), Some("opus"));
+        assert_eq!(req.resume.as_deref(), Some(uuid));
+        assert!(req.fork);
+        assert!(!req.continue_last);
 
-        let fallback = base_args("claude", Some("claude"), &["-p", "hello"]);
-        assert!(resolve_start_request(&fallback).is_none());
+        for unsupported in [
+            &["-p", "hello"][..],
+            &["-c"][..],
+            &["--model", "opus"][..],
+            &["--effort", "high"][..],
+            &["--permission-mode", "plan"][..],
+            &["--add-dir", "/tmp"][..],
+            &["--fork-session"][..],
+        ] {
+            let args = base_args("claude", Some("claude"), unsupported);
+            assert!(
+                resolve_start_request(&args).unwrap().is_none(),
+                "expected fallback for {unsupported:?}"
+            );
+        }
 
         let codex_exec = base_args("codex", Some("codex"), &["exec", "ls"]);
-        assert!(resolve_start_request(&codex_exec).is_none());
+        assert!(resolve_start_request(&codex_exec).unwrap().is_none());
+    }
+
+    #[test]
+    fn direct_cli_rejects_unsupported_flags_and_fork_without_resume() {
+        use clap::Parser;
+
+        for argv in [
+            &["thurm", "acp", "claude", "-c"][..],
+            &["thurm", "acp", "claude", "--continue"][..],
+            &["thurm", "acp", "claude", "--model", "opus"][..],
+            &["thurm", "acp", "claude", "--effort", "high"][..],
+            &["thurm", "acp", "claude", "--mode", "plan"][..],
+            &["thurm", "acp", "claude", "--add-dir", "/tmp"][..],
+            &["thurm", "acp", "claude", "--fork"][..],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(argv).is_err(),
+                "expected clap rejection for {argv:?}"
+            );
+        }
+        assert!(
+            crate::Cli::try_parse_from([
+                "thurm",
+                "acp",
+                "claude",
+                "--resume",
+                "12345678-1234-1234-1234-123456789abc",
+                "--fork",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn non_utf8_args_fall_back_for_typed_and_error_for_direct() {
+        let non_utf8 = OsString::from_vec(vec![b'a', 0xff, b'b']);
+        let mut typed = base_args("claude", Some("claude"), &[]);
+        typed.args.push(non_utf8.clone());
+        assert!(resolve_start_request(&typed).unwrap().is_none());
+
+        let mut direct = base_args("claude", None, &[]);
+        direct.args.push(non_utf8);
+        assert!(resolve_start_request(&direct).is_err());
+    }
+
+    #[test]
+    fn non_utf8_cwd_falls_back_for_typed_and_errors_for_direct() {
+        let bad_cwd = PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]));
+        let mut typed = base_args("claude", Some("claude"), &[]);
+        typed.cwd = Some(bad_cwd.clone());
+        assert!(resolve_start_request(&typed).unwrap().is_none());
+
+        let mut direct = base_args("claude", None, &[]);
+        direct.cwd = Some(bad_cwd.clone());
+        assert!(resolve_start_request(&direct).is_err());
+
+        let err = resolve_cwd_from(None, || Ok(bad_cwd.clone())).unwrap_err();
+        assert!(err.contains("UTF-8"));
+    }
+
+    #[test]
+    fn relative_cwd_resolves_against_invoking_shell_dir() {
+        let resolved =
+            resolve_cwd_from(Some(Path::new("sub/dir")), || Ok(PathBuf::from("/work/repo")))
+                .unwrap();
+        assert_eq!(resolved.as_deref(), Some("/work/repo/sub/dir"));
+
+        let abs = resolve_cwd_from(Some(Path::new("/abs/dir")), || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing cwd",
+            ))
+        })
+        .unwrap();
+        assert_eq!(abs.as_deref(), Some("/abs/dir"));
+
+        let spec = AcpLaunchSpec {
+            agent: "claude".into(),
+            cwd: Some(PathBuf::from("child")),
+            ..AcpLaunchSpec::default()
+        };
+        let args = base_args("claude", Some("claude"), &[]);
+        let req = request_from_spec(spec, &args, || Ok(PathBuf::from("/work/repo"))).unwrap();
+        assert_eq!(req.cwd.as_deref(), Some("/work/repo/child"));
+    }
+
+    #[test]
+    fn start_error_fallback_only_matches_unavailable_or_unsupported() {
+        assert!(should_fallback_on_start_error(&ClientError::Connect(
+            "no socket".into()
+        )));
+        for msg in [
+            "unknown method \"acp.start\"",
+            "unknown ACP agent \"agy\"",
+            "ACP agent \"claude\" is not available on PATH",
+            "ACP agent \"claude\" requires `npx` or `bunx` on PATH",
+            "ACP agent \"copilot\" CLI not found on PATH",
+            "ACP agent \"my\" program \"my-acp\" not found",
+            "model override is not supported for ACP start yet",
+        ] {
+            assert!(
+                should_fallback_on_start_error(&ClientError::Daemon(msg.into())),
+                "expected fallback for {msg:?}"
+            );
+        }
+
+        assert!(!should_fallback_on_start_error(&ClientError::Daemon(
+            "acp.start is local-only".into()
+        )));
+        assert!(!should_fallback_on_start_error(&ClientError::Timeout));
+        assert!(!should_fallback_on_start_error(&ClientError::Disconnected));
     }
 
     #[test]
@@ -229,8 +459,8 @@ mod tests {
         };
         assert_eq!(a.agent, "claude");
         assert_eq!(a.typed.as_deref(), Some("claude"));
-        assert_eq!(a.args, vec!["-p", "hi"]);
-        assert!(resolve_start_request(&a).is_none());
+        assert_eq!(a.args, vec![OsString::from("-p"), OsString::from("hi")]);
+        assert!(resolve_start_request(&a).unwrap().is_none());
 
         let help = crate::Cli::try_parse_from([
             "thurm",
@@ -244,8 +474,8 @@ mod tests {
         let crate::Cmd::Acp(help_args) = help.cmd else {
             panic!("expected Cmd::Acp");
         };
-        assert_eq!(help_args.args, vec!["--help"]);
-        assert!(resolve_start_request(&help_args).is_none());
+        assert_eq!(help_args.args, vec![OsString::from("--help")]);
+        assert!(resolve_start_request(&help_args).unwrap().is_none());
 
         let uuid = "12345678-1234-1234-1234-123456789abc";
         let resume = crate::Cli::try_parse_from([
@@ -261,11 +491,9 @@ mod tests {
         let crate::Cmd::Acp(resume_args) = resume.cmd else {
             panic!("expected Cmd::Acp");
         };
-        let resume_req = resolve_start_request(&resume_args).unwrap();
+        let resume_req = resolve_start_request(&resume_args).unwrap().unwrap();
         assert_eq!(resume_req.resume.as_deref(), Some(uuid));
 
-        // Bare `--resume` or non-UUID query (`Pick`) falls back to native CLI instead of
-        // treating a search query as a session id.
         let pick_query = crate::Cli::try_parse_from([
             "thurm",
             "acp",
@@ -279,9 +507,8 @@ mod tests {
         let crate::Cmd::Acp(pick_query_args) = pick_query.cmd else {
             panic!("expected Cmd::Acp");
         };
-        assert!(resolve_start_request(&pick_query_args).is_none());
+        assert!(resolve_start_request(&pick_query_args).unwrap().is_none());
 
-        // Bare `--resume` (Pick) falls back to native CLI instead of treating query as session id.
         let pick = crate::Cli::try_parse_from([
             "thurm",
             "acp",
@@ -294,7 +521,7 @@ mod tests {
         let crate::Cmd::Acp(pick_args) = pick.cmd else {
             panic!("expected Cmd::Acp");
         };
-        assert!(resolve_start_request(&pick_args).is_none());
+        assert!(resolve_start_request(&pick_args).unwrap().is_none());
 
         let codex = crate::Cli::try_parse_from([
             "thurm",
@@ -310,13 +537,30 @@ mod tests {
         };
         assert_eq!(codex_args.agent, "codex");
         assert_eq!(codex_args.typed.as_deref(), Some("codex"));
-        assert_eq!(codex_args.args, vec!["--yolo"]);
+        assert_eq!(codex_args.args, vec![OsString::from("--yolo")]);
+    }
+
+    #[test]
+    fn remote_flag_rejects_acp_and_plain() {
+        use clap::Parser;
+
+        for argv in [
+            &["thurm", "--remote", "box", "acp", "claude"][..],
+            &["thurm", "--remote", "box", "plain", "claude"][..],
+        ] {
+            let cli = crate::Cli::try_parse_from(argv).unwrap();
+            let err = crate::run(cli).unwrap_err();
+            assert!(
+                err.to_string().contains("--remote"),
+                "unexpected error for {argv:?}: {err}"
+            );
+        }
     }
 
     #[test]
     fn plain_rejects_control_chars_and_empty() {
-        assert!(exec_plain("", &[]).is_err());
-        assert!(exec_plain("claude\n", &[]).is_err());
-        assert!(exec_plain("claude\0bad", &[]).is_err());
+        assert!(exec_plain(OsStr::new(""), &[]).is_err());
+        assert!(exec_plain(OsStr::new("claude\n"), &[]).is_err());
+        assert!(exec_plain(OsStr::new("claude\0bad"), &[]).is_err());
     }
 }

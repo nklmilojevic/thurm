@@ -1012,6 +1012,16 @@ enum AgentTimelineEntry: Identifiable, Equatable, Sendable {
             case .thinking(let text):
                 entries.append(.thinking(seq: item.seq, text: text))
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
+                if !callId.isEmpty, let idx = toolIndexByCallId[callId],
+                   case .tool(var existing) = entries[idx] {
+                    if !name.isEmpty { existing.name = name }
+                    if !summary.isEmpty { existing.summary = summary }
+                    if let detail { existing.detail = detail }
+                    if isDiff { existing.isDiff = true }
+                    if existing.timestampMs == nil { existing.timestampMs = item.timestampMs }
+                    entries[idx] = .tool(existing)
+                    continue
+                }
                 let run = AgentToolRun(
                     seq: item.seq,
                     callId: callId,
@@ -3106,6 +3116,8 @@ struct AcpSessionState: Equatable, Sendable {
     let closed: Bool
     let queueCount: Int
     let pendingPermissionId: UInt64?
+    let pendingPermissionTitle: String?
+    let pendingPermissionRequest: String?
     let permissionOptions: [AcpPermissionOption]
     let subagents: [AcpSubagentInfo]
     let rewindableMessageIds: [String]
@@ -3123,6 +3135,8 @@ struct AcpSessionState: Equatable, Sendable {
         closed: Bool = false,
         queueCount: Int = 0,
         pendingPermissionId: UInt64? = nil,
+        pendingPermissionTitle: String? = nil,
+        pendingPermissionRequest: String? = nil,
         permissionOptions: [AcpPermissionOption] = [],
         subagents: [AcpSubagentInfo] = [],
         rewindableMessageIds: [String] = [],
@@ -3139,6 +3153,8 @@ struct AcpSessionState: Equatable, Sendable {
         self.closed = closed
         self.queueCount = queueCount
         self.pendingPermissionId = pendingPermissionId
+        self.pendingPermissionTitle = pendingPermissionTitle
+        self.pendingPermissionRequest = pendingPermissionRequest
         self.permissionOptions = permissionOptions
         self.subagents = subagents
         self.rewindableMessageIds = rewindableMessageIds
@@ -3160,6 +3176,8 @@ struct AcpSessionState: Equatable, Sendable {
         self.closed = json["closed"] as? Bool ?? false
         self.queueCount = Int(jsonClampedUInt32(json["queue_count"]))
         self.pendingPermissionId = jsonOptionalClampedUInt64(json["pending_permission_id"])
+        self.pendingPermissionTitle = (json["pending_permission_title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.pendingPermissionRequest = (json["pending_permission_request"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.permissionOptions = (json["permission_options"] as? [[String: Any]] ?? [])
             .compactMap(AcpPermissionOption.init(json:))
         self.subagents = (json["subagents"] as? [[String: Any]] ?? [])
@@ -3178,7 +3196,7 @@ struct AcpSessionState: Equatable, Sendable {
     }
 
     var canRewind: Bool {
-        (supportsMessageCut || supportsFork) && (!rewindableMessageIds.isEmpty || !rewindMessageIdsBySeq.isEmpty)
+        supportsFork && supportsMessageCut && (!rewindableMessageIds.isEmpty || !rewindMessageIdsBySeq.isEmpty)
     }
 
     var promptGate: AcpPromptGate {

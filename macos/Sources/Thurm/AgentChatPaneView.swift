@@ -145,6 +145,89 @@ enum AgentChatDraftRestorePolicy: Sendable {
     }
 }
 
+enum AgentChatAcpPolicy: Sendable {
+    static func shouldApplyRewoundDraft(
+        expectedGeneration: UInt64,
+        currentGeneration: UInt64,
+        originalText: String,
+        currentText: String,
+        originalAttachmentIDs: [UUID],
+        currentAttachmentIDs: [UUID]
+    ) -> Bool {
+        let unchanged = currentGeneration == expectedGeneration
+            && currentText == originalText
+            && currentAttachmentIDs == originalAttachmentIDs
+        let isEmpty = currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && currentAttachmentIDs.isEmpty
+        return unchanged || isEmpty
+    }
+
+    static func canOfferRewindAndEdit(isRemote: Bool, acpState: AcpSessionState?) -> Bool {
+        !isRemote && (acpState?.canRewind ?? false)
+    }
+
+    static func resolvedPermissionRequest(promptRequest: String?, acpRequest: String?) -> String? {
+        if let promptRequest, !promptRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return promptRequest
+        }
+        if let acpRequest, !acpRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return acpRequest
+        }
+        return nil
+    }
+
+    static func isPermissionOptionEnabled(_ option: AcpPermissionOption, hasRequestDetails: Bool) -> Bool {
+        hasRequestDetails || option.kind.isReject
+    }
+
+    static func composerSendCopy(
+        isAgentAvailable: Bool,
+        isLaunching: Bool,
+        isWorking: Bool,
+        acpState: AcpSessionState?,
+        agentName: String
+    ) -> (title: String, symbol: String, help: String, placeholder: String) {
+        if !isAgentAvailable {
+            return (
+                title: isLaunching ? "Starting…" : "Start",
+                symbol: "play.fill",
+                help: "Launch agent and send prompt (Enter)",
+                placeholder: "Select an agent above and type your first prompt…"
+            )
+        }
+        if let acp = acpState, acp.turnActive {
+            if acp.supportsSteering {
+                return (
+                    title: "Steer",
+                    symbol: "arrow.up",
+                    help: "Steer active agent turn (Enter)",
+                    placeholder: "Steer \(agentName) mid-turn…"
+                )
+            }
+            return (
+                title: "Interrupt & Send",
+                symbol: "arrow.up",
+                help: "Interrupt active turn and send prompt (Enter)",
+                placeholder: "Interrupt \(agentName) and send…"
+            )
+        }
+        if isWorking {
+            return (
+                title: "Queue",
+                symbol: "text.append",
+                help: "Queue follow-up prompt (Enter)",
+                placeholder: "Queue a follow-up for \(agentName)…"
+            )
+        }
+        return (
+            title: "Send",
+            symbol: "arrow.up",
+            help: "Send prompt (Enter)",
+            placeholder: "Message \(agentName)… (@file, /command, $skill)"
+        )
+    }
+}
+
 enum AgentChatAttachmentError: LocalizedError, Equatable, Sendable {
     case unsupportedExtension(String)
     case unreadable(String)
@@ -623,17 +706,19 @@ final class AgentChatPaneViewModel: ObservableObject {
 
         composerDraft.composerBannerError = nil
         if let acp = paneState.acpState {
-            if !attachments.isEmpty {
-                composerDraft.composerBannerError = "Attachments are not supported in ACP steering mode yet."
-                return false
-            }
             let delivery: AcpPromptDelivery = acp.turnActive ? .interrupt : .followUp
             let draftState = composerDraft
             draftState.clearDraft()
+            let generation = draftState.generation
             onScrollToBottom()
-            store.steerAcpPrompt(pane: pane, text: text, delivery: delivery) { err in
+            store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
                 if let err {
-                    draftState.composerBannerError = err
+                    draftState.restoreFailedSend(
+                        text: text,
+                        attachments: attachments,
+                        errorMessage: err,
+                        expectedGeneration: generation
+                    )
                 }
             }
             return true
@@ -1245,18 +1330,33 @@ struct AgentChatPaneView: View {
                     },
                     onForkSession: forkAgentSession,
                     onRewindAndEdit: paneState.acpState.flatMap { acp -> ((UInt64, String) -> Void)? in
-                        guard acp.canRewind else {
+                        guard AgentChatAcpPolicy.canOfferRewindAndEdit(isRemote: pane.isRemote, acpState: acp) else {
                             return nil
                         }
                         return { seq, text in
-                            guard let msgId = paneState.acpState?.rewindMessageId(forUserSeq: seq) else {
+                            guard !pane.isRemote,
+                                  let msgId = paneState.acpState?.rewindMessageId(forUserSeq: seq)
+                            else {
                                 return
                             }
+                            let draftState = viewModel.composerDraft
+                            let expectedGeneration = draftState.generation
+                            let originalText = draftState.draftText
+                            let originalAttachmentIDs = draftState.attachments.map(\.id)
                             store.rewindAcpSession(pane: pane, messageId: msgId) { err in
                                 if let err {
-                                    viewModel.composerDraft.composerBannerError = err
-                                } else {
+                                    draftState.composerBannerError = err
+                                } else if AgentChatAcpPolicy.shouldApplyRewoundDraft(
+                                    expectedGeneration: expectedGeneration,
+                                    currentGeneration: draftState.generation,
+                                    originalText: originalText,
+                                    currentText: draftState.draftText,
+                                    originalAttachmentIDs: originalAttachmentIDs,
+                                    currentAttachmentIDs: draftState.attachments.map(\.id)
+                                ) {
                                     viewModel.beginEditAndResend(text: text)
+                                } else {
+                                    draftState.composerBannerError = "Rewound session. Kept your current draft — click Resend on the message to load it."
                                 }
                             }
                         }
@@ -1805,8 +1905,8 @@ private struct AgentMacTimelineRowView: View {
                     onForkSession: onForkSession,
                     onRewindAndEdit: {
                         guard let onRewindAndEdit,
+                              AgentChatAcpPolicy.canOfferRewindAndEdit(isRemote: pane.isRemote, acpState: paneState.acpState),
                               let acp = paneState.acpState,
-                              acp.canRewind,
                               acp.rewindMessageId(forUserSeq: seq) != nil
                         else { return nil }
                         return { value in onRewindAndEdit(seq, value) }
@@ -1956,20 +2056,36 @@ private struct AgentChatBottomStackView: View {
         VStack(spacing: 8) {
             if let prompt = permissionState.prompt {
                 if let acp = paneState.acpState,
-                   acp.pendingPermissionId == prompt.id,
-                   !acp.permissionOptions.isEmpty
+                   acp.pendingPermissionId == prompt.id
                 {
+                    let resolvedTitle = !prompt.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? prompt.title
+                        : (acp.pendingPermissionTitle ?? "Permission Required")
+                    let resolvedRequest = AgentChatAcpPolicy.resolvedPermissionRequest(
+                        promptRequest: prompt.verbatimRequest,
+                        acpRequest: acp.pendingPermissionRequest
+                    )
                     AgentMacAcpPermissionDock(
-                        title: prompt.title,
-                        request: prompt.verbatimRequest,
+                        title: resolvedTitle,
+                        request: resolvedRequest,
                         options: acp.permissionOptions,
                         chrome: currentChrome,
                         typography: currentTypography,
                         onSelect: { optionId in
-                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: optionId)
+                            draftState.composerBannerError = nil
+                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: optionId) { err in
+                                if let err {
+                                    draftState.composerBannerError = err
+                                }
+                            }
                         },
                         onCancel: {
-                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: nil, cancelled: true)
+                            draftState.composerBannerError = nil
+                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: nil, cancelled: true) { err in
+                                if let err {
+                                    draftState.composerBannerError = err
+                                }
+                            }
                         }
                     )
                 } else {
@@ -2024,22 +2140,28 @@ private struct AgentChatBottomStackView: View {
             )
 
             if let acp = paneState.acpState, acp.turnActive {
+                let hasFollowUpDraft = !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !draftState.attachments.isEmpty
                 HStack(spacing: 8) {
-                    Text(acp.supportsSteering ? "Turn running — send steers mid-turn" : "Turn running")
+                    Text(acp.supportsSteering ? "Turn running — send steers mid-turn" : "Turn running — send interrupts and submits")
                         .font(.system(size: typography.caption))
                         .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
                     Spacer()
-                    if !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if hasFollowUpDraft {
                         Button("Queue Follow-Up") {
-                            if !draftState.attachments.isEmpty {
-                                draftState.composerBannerError = "Attachments are not supported in ACP steering mode yet."
-                                return
-                            }
                             let text = draftState.draftText
+                            let attachments = draftState.attachments
+                            draftState.composerBannerError = nil
                             draftState.clearDraft()
-                            store.steerAcpPrompt(pane: pane, text: text, delivery: .followUp) { err in
+                            let generation = draftState.generation
+                            store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: .followUp) { err in
                                 if let err {
-                                    draftState.composerBannerError = err
+                                    draftState.restoreFailedSend(
+                                        text: text,
+                                        attachments: attachments,
+                                        errorMessage: err,
+                                        expectedGeneration: generation
+                                    )
                                 }
                             }
                         }
@@ -2047,12 +2169,6 @@ private struct AgentChatBottomStackView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(Color(nsColor: currentChrome.accent))
                     }
-                    Button("Stop") {
-                        store.cancelAcpTurn(pane: pane)
-                    }
-                    .font(.system(size: typography.caption, weight: .medium))
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
                 }
                 .padding(.horizontal, 10)
             }
@@ -2121,6 +2237,7 @@ private struct AgentChatBottomStackView: View {
                     isAgentAvailable: paneState.hasAgent,
                     isWorking: paneState.isWorking,
                     isSending: paneState.isSending,
+                    acpState: paneState.acpState,
                     hasQueuedTrayDocked: hasTray,
                     canUseWorktree: canUseWorktree,
                     hasCurrentEpochOptions: hasCurrentEpochOptions,
@@ -2137,9 +2254,16 @@ private struct AgentChatBottomStackView: View {
                     onSend: handleSendOrQueue,
                     onInterrupt: {
                         let generation = draftState.generation
-                        store.interruptAgent(pane: pane) { err in
-                            guard draftState.generation == generation else { return }
-                            if let err { draftState.composerBannerError = err }
+                        if paneState.acpState != nil {
+                            store.cancelAcpTurn(pane: pane) { err in
+                                guard draftState.generation == generation else { return }
+                                if let err { draftState.composerBannerError = err }
+                            }
+                        } else {
+                            store.interruptAgent(pane: pane) { err in
+                                guard draftState.generation == generation else { return }
+                                if let err { draftState.composerBannerError = err }
+                            }
                         }
                     },
                     onQuickSlashCommand: { cmd in
@@ -5069,6 +5193,7 @@ private struct AgentMacComposerView: View {
     let isAgentAvailable: Bool
     let isWorking: Bool
     let isSending: Bool
+    let acpState: AcpSessionState?
     let hasQueuedTrayDocked: Bool
     let canUseWorktree: Bool
     let hasCurrentEpochOptions: Bool
@@ -5164,6 +5289,20 @@ private struct AgentMacComposerView: View {
         )
     }
 
+    private var isTurnRunning: Bool {
+        isWorking || acpState?.turnActive == true
+    }
+
+    private var sendCopy: (title: String, symbol: String, help: String, placeholder: String) {
+        AgentChatAcpPolicy.composerSendCopy(
+            isAgentAvailable: isAgentAvailable,
+            isLaunching: launcherState.isLaunching,
+            isWorking: isWorking,
+            acpState: acpState,
+            agentName: agentName
+        )
+    }
+
     private var placeholderText: String {
         if !isAgentAvailable {
             if let opt = launcherState.selectedOption {
@@ -5171,7 +5310,7 @@ private struct AgentMacComposerView: View {
             }
             return "Select an agent above and type your first prompt…"
         }
-        return isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)… (@file, /command, $skill)"
+        return sendCopy.placeholder
     }
 
     private var cardShape: UnevenRoundedRectangle {
@@ -5294,7 +5433,7 @@ private struct AgentMacComposerView: View {
 
             Spacer(minLength: 4)
 
-            if isWorking {
+            if isTurnRunning {
                 Button(action: onInterrupt) {
                     HStack(spacing: 4) {
                         Image(systemName: "stop.fill")
@@ -5343,22 +5482,15 @@ private struct AgentMacComposerView: View {
     }
 
     private var sendButtonSymbol: String {
-        if !isAgentAvailable { return "play.fill" }
-        return isWorking ? "text.append" : "arrow.up"
+        sendCopy.symbol
     }
 
     private var sendButtonTitle: String {
-        if !isAgentAvailable {
-            return launcherState.isLaunching ? "Starting…" : "Start"
-        }
-        return isWorking ? "Queue" : "Send"
+        sendCopy.title
     }
 
     private var sendButtonHelp: String {
-        if !isAgentAvailable {
-            return "Launch agent and send prompt (Enter)"
-        }
-        return isWorking ? "Queue follow-up prompt (Enter)" : "Send prompt (Enter)"
+        sendCopy.help
     }
 
     @ViewBuilder
@@ -5373,7 +5505,7 @@ private struct AgentMacComposerView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color(nsColor: isWorking ? chrome.accent : chrome.success))
+                        .fill(Color(nsColor: isTurnRunning ? chrome.accent : chrome.success))
                         .frame(width: 6, height: 6)
                     Text(agentName)
                         .font(.system(size: typography.caption, weight: .medium))
@@ -6195,6 +6327,10 @@ private struct AgentMacAcpPermissionDock: View {
     let onSelect: (String) -> Void
     let onCancel: () -> Void
 
+    private var hasRequestDetails: Bool {
+        request.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -6204,24 +6340,44 @@ private struct AgentMacAcpPermissionDock: View {
                 Text(title)
                     .font(.system(size: typography.caption, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if let request, !request.isEmpty {
-                Text(request)
-                    .font(.system(size: typography.caption, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                    .lineLimit(6)
+            if let request, hasRequestDetails {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(request)
+                        .font(.system(size: typography.caption, design: .monospaced))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(maxHeight: 240)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: chrome.surface))
+                )
+            } else {
+                Text("Request details are unavailable — review is not possible, so approval is disabled. Cancel or deny this request.")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(nsColor: chrome.surface))
+                            .fill(Color(nsColor: chrome.warning).opacity(0.12))
                     )
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(options) { opt in
+                        let enabled = AgentChatAcpPolicy.isPermissionOptionEnabled(
+                            opt,
+                            hasRequestDetails: hasRequestDetails
+                        )
                         Button(opt.name) {
+                            guard enabled else { return }
                             onSelect(opt.optionId)
                         }
                         .font(.system(size: typography.caption, weight: .medium))
@@ -6233,6 +6389,9 @@ private struct AgentMacAcpPermissionDock: View {
                         )
                         .foregroundStyle(buttonForeground(for: opt.kind))
                         .buttonStyle(.plain)
+                        .disabled(!enabled)
+                        .opacity(enabled ? 1 : 0.45)
+                        .help(enabled ? opt.name : "Approval disabled until request details are available")
                     }
                     Button("Cancel", action: onCancel)
                         .font(.system(size: typography.caption, weight: .medium))

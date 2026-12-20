@@ -131,6 +131,9 @@ use crate::upgrade;
 use crate::user_exec;
 use crate::worker_pool::{PoolPermit, WorkerPool};
 
+#[cfg(test)]
+pub(crate) use agents::sweep_expired_agent_stream;
+#[cfg(not(test))]
 use agents::sweep_expired_agent_stream;
 #[allow(unused_imports)]
 pub(crate) use panes::interactive_qos;
@@ -1674,6 +1677,8 @@ impl Client {
                         self.presence_cap.load(Ordering::Relaxed)
                             && self.share_permits_pane_cached(*pane)
                     }
+                    // Never send permission prompts or verbatim request details to Share guests.
+                    Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. } => false,
                     _ => event_pane_id(ev)
                         .is_some_and(|pane| self.share_permits_pane_cached(pane)),
                 },
@@ -2434,7 +2439,8 @@ pub(crate) fn deflate_mode_from(
     }
 }
 
-fn is_droppable_event(msg: &ServerMessage) -> bool {
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn is_droppable_event(msg: &ServerMessage) -> bool {
     match msg {
         ServerMessage::Response { .. } => false,
         ServerMessage::Event(ev) => match ev {
@@ -2467,7 +2473,6 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
                     | thurm_proto::ext::notice::SCRIPT_LOG
                     | thurm_proto::ext::notice::ACTIONS_CHANGED
                     | thurm_proto::ext::notice::PLUGINS_CHANGED
-                    | thurm_proto::ext::notice::ACP_STATE_CHANGED
             ),
             Event::Attach { .. }
             | Event::AttachChunk { .. }
@@ -3315,6 +3320,10 @@ pub(super) const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) struct CachedAgentStream {
     pub(super) stream: crate::agent_stream::AgentStream,
     pub(super) last_used: Instant,
+    /// True while a live ACP session owns this pane's stream (prevents TTL eviction).
+    pub(super) acp_live: bool,
+    /// True when this cached stream contains (or contained) ACP transcript items (excluded from Share).
+    pub(super) acp_history: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4944,7 +4953,7 @@ impl Daemon {
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
-        self.acp.close_all();
+        self.acp.shutdown();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
             self.remove_sealed_file(stale);
@@ -5257,6 +5266,10 @@ impl Daemon {
         let is_host_book_updated = matches!(event, Event::HostBookUpdated(_));
         let is_share_control_req = matches!(event, Event::ShareControlRequested(_));
         let is_pane_presence = matches!(event, Event::PanePresence { .. });
+        let is_notify_prompt = matches!(
+            event,
+            Event::NotifyPrompt { .. } | Event::NotifyPromptV2 { .. }
+        );
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let ev_pane = event_pane_id(&event);
         let verifies = is_clipboard && ext::verifies_its_app();
@@ -5300,6 +5313,9 @@ impl Daemon {
                 continue;
             }
             if c.is_share_authenticated() {
+                if is_notify_prompt {
+                    continue;
+                }
                 if let Some(pane) = ev_pane
                     && c.share_permits_pane_cached(pane)
                 {

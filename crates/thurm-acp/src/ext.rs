@@ -287,7 +287,7 @@ pub struct AuthStatus {
     #[serde(default)]
     pub detail: Option<String>,
     #[serde(default)]
-    pub vendor: Option<String>,
+    pub vendor: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -542,5 +542,35 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn auth_status_accepts_vendor_object_or_string() {
+        let obj: AuthStatus = serde_json::from_value(json!({
+            "kind": "account",
+            "label": "Signed in",
+            "vendor": { "provider": "anthropic", "plan": "max" }
+        }))
+        .unwrap();
+        assert_eq!(obj.kind, AuthKind::Account);
+        assert_eq!(
+            obj.vendor,
+            Some(json!({ "provider": "anthropic", "plan": "max" }))
+        );
+
+        let text: AuthStatus = serde_json::from_value(json!({
+            "kind": "api_key",
+            "label": "API key",
+            "vendor": "openai"
+        }))
+        .unwrap();
+        assert_eq!(text.vendor, Some(json!("openai")));
+
+        let absent: AuthStatus = serde_json::from_value(json!({
+            "kind": "none",
+            "label": "Signed out"
+        }))
+        .unwrap();
+        assert_eq!(absent.vendor, None);
     }
 }

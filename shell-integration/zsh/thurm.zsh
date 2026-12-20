@@ -172,22 +172,36 @@ _thurm_acp_dispatch() {
     return $?
   fi
   if command -v thurm >/dev/null 2>&1; then
+    # `thurm acp --typed` opens the ACP pane itself and execs the native CLI on
+    # unavailable/unsupported daemon states; only fall back here if `thurm` itself
+    # could not be executed (126/127).
     command thurm acp "$cli" --typed="$cli" -- "$@"
+    local _thurm_rc=$?
+    if (( _thurm_rc == 126 || _thurm_rc == 127 )); then
+      command "$cli" "$@"
+      return $?
+    fi
+    return "$_thurm_rc"
   else
     command "$cli" "$@"
   fi
 }
 
-if [[ "${THURM_ACP_AUTO-}" == 1 && "${THURM_PLAIN-}" != 1 ]]; then
+# Defer wrapper installation until the first prompt so .zshrc has already set
+# THURM_ACP_AUTO / THURM_PLAIN and defined any user functions.
+_thurm_acp_install() {
+  add-zsh-hook -d precmd _thurm_acp_install
+  [[ "${THURM_ACP_AUTO-}" == 1 && "${THURM_PLAIN-}" != 1 ]] || return 0
+  local _thurm_cli
   for _thurm_cli in claude codex copilot agy; do
     if (( ! $+functions[$_thurm_cli] )); then
       case "$_thurm_cli" in
-        claude) claude() { _thurm_acp_dispatch claude "$@"; } ;;
-        codex) codex() { _thurm_acp_dispatch codex "$@"; } ;;
-        copilot) copilot() { _thurm_acp_dispatch copilot "$@"; } ;;
-        agy) agy() { _thurm_acp_dispatch agy "$@"; } ;;
+        claude) function claude { _thurm_acp_dispatch claude "$@"; } ;;
+        codex) function codex { _thurm_acp_dispatch codex "$@"; } ;;
+        copilot) function copilot { _thurm_acp_dispatch copilot "$@"; } ;;
+        agy) function agy { _thurm_acp_dispatch agy "$@"; } ;;
       esac
     fi
   done
-  builtin unset _thurm_cli
-fi
+}
+add-zsh-hook precmd _thurm_acp_install

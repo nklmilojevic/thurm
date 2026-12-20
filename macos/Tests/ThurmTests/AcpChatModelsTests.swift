@@ -69,6 +69,8 @@ final class AcpChatModelsTests: XCTestCase {
             "stopping": false,
             "queue_count": 2,
             "pending_permission_id": 9,
+            "pending_permission_title": "Run shell command",
+            "pending_permission_request": "rm -rf build/",
             "permission_options": [
                 ["option_id": "allow_once", "name": "Allow once", "kind": "allow_once"],
                 ["option_id": "reject_once", "name": "Reject once", "kind": "reject_once"],
@@ -86,18 +88,46 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertEqual(state?.sessionId, "sess-1")
         XCTAssertEqual(state?.queueCount, 2)
         XCTAssertEqual(state?.pendingPermissionId, 9)
+        XCTAssertEqual(state?.pendingPermissionTitle, "Run shell command")
+        XCTAssertEqual(state?.pendingPermissionRequest, "rm -rf build/")
         XCTAssertEqual(state?.permissionOptions.count, 2)
         XCTAssertEqual(state?.subagents.first?.name, "Helper")
         XCTAssertTrue(state?.canRewind ?? false)
         XCTAssertEqual(state?.latestRewindableMessageId(), "msg-2")
         XCTAssertEqual(state?.promptGate.lane(delivery: .interrupt), .steer)
 
-        // Minimal payload tolerates missing optional keys.
-        let minimal = AcpSessionState(json: ["pane": 7, "agent": "copilot"])
+        // Minimal payload tolerates missing optional keys and normalizes empty strings to nil.
+        let minimal = AcpSessionState(json: [
+            "pane": 7,
+            "agent": "copilot",
+            "pending_permission_title": "",
+            "pending_permission_request": "",
+        ])
         XCTAssertNotNil(minimal)
+        XCTAssertNil(minimal?.pendingPermissionTitle)
+        XCTAssertNil(minimal?.pendingPermissionRequest)
         XCTAssertFalse(minimal?.canRewind ?? true)
         XCTAssertNil(minimal?.latestRewindableMessageId())
         XCTAssertTrue(minimal?.permissionOptions.isEmpty ?? false)
+    }
+
+    func testCanRewindRequiresBothForkAndMessageCutAndTargets() {
+        let targets: [UInt64: String] = [1: "msg-1"]
+        XCTAssertFalse(AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: false, rewindMessageIdsBySeq: targets
+        ).canRewind)
+        XCTAssertFalse(AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: false, supportsMessageCut: true, rewindMessageIdsBySeq: targets
+        ).canRewind)
+        XCTAssertFalse(AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: true
+        ).canRewind)
+        XCTAssertTrue(AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: true, rewindMessageIdsBySeq: targets
+        ).canRewind)
+        XCTAssertTrue(AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: true, rewindableMessageIds: ["msg-1"]
+        ).canRewind)
     }
 
     func testSessionStateRejectsBooleansAndClampsNegativesAndMapsRewindTargets() {
@@ -110,6 +140,7 @@ final class AcpChatModelsTests: XCTestCase {
             "agent": "claude",
             "pending_permission_id": true,
             "supports_fork": true,
+            "supports_message_cut": true,
             "rewind_targets": [
                 ["seq": 4, "message_id": "msg-turn-1"],
                 ["seq": true, "message_id": "bad"],
@@ -122,6 +153,133 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertTrue(neg?.canRewind ?? false)
         XCTAssertEqual(neg?.rewindMessageId(forUserSeq: 4), "msg-turn-1")
         XCTAssertNil(neg?.rewindMessageId(forUserSeq: 99))
+    }
+
+    @MainActor
+    func testAcpRewindTimeoutExceedsDefaultMainThreadTimeout() {
+        XCTAssertGreaterThan(AgentStreamStore.acpSessionMutationTimeout, Core.mainThreadTimeout)
+    }
+
+    func testShouldWithdrawAcpPermissionProtectsNewerPermission() {
+        XCTAssertTrue(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: 10,
+            acpPendingPermissionId: 10,
+            paneInfoPermissionId: 10
+        ))
+        XCTAssertTrue(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: nil,
+            acpPendingPermissionId: 10,
+            paneInfoPermissionId: nil
+        ))
+        XCTAssertFalse(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: 11,
+            acpPendingPermissionId: 10,
+            paneInfoPermissionId: 10
+        ))
+        XCTAssertFalse(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: nil,
+            acpPendingPermissionId: 11,
+            paneInfoPermissionId: nil
+        ))
+        XCTAssertFalse(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: nil,
+            acpPendingPermissionId: nil,
+            paneInfoPermissionId: 11
+        ))
+        XCTAssertFalse(AgentStreamStore.shouldWithdrawAcpPermission(
+            answeredPromptId: 10,
+            pendingPromptId: nil,
+            acpPendingPermissionId: nil,
+            paneInfoPermissionId: nil
+        ))
+    }
+
+    func testAcpComposerCopyAndRewindAndPermissionPolicies() {
+        let steering = AcpSessionState(pane: 1, agent: "claude", supportsSteering: true, turnActive: true)
+        let steerCopy = AgentChatAcpPolicy.composerSendCopy(
+            isAgentAvailable: true,
+            isLaunching: false,
+            isWorking: true,
+            acpState: steering,
+            agentName: "Claude"
+        )
+        XCTAssertEqual(steerCopy.title, "Steer")
+        XCTAssertNotEqual(steerCopy.title, "Queue")
+
+        let interrupting = AcpSessionState(pane: 1, agent: "claude", supportsSteering: false, turnActive: true)
+        let interruptCopy = AgentChatAcpPolicy.composerSendCopy(
+            isAgentAvailable: true,
+            isLaunching: false,
+            isWorking: true,
+            acpState: interrupting,
+            agentName: "Claude"
+        )
+        XCTAssertEqual(interruptCopy.title, "Interrupt & Send")
+        XCTAssertNotEqual(interruptCopy.title, "Queue")
+
+        let nonAcpWorking = AgentChatAcpPolicy.composerSendCopy(
+            isAgentAvailable: true,
+            isLaunching: false,
+            isWorking: true,
+            acpState: nil,
+            agentName: "Claude"
+        )
+        XCTAssertEqual(nonAcpWorking.title, "Queue")
+
+        let rewindable = AcpSessionState(
+            pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: true, rewindMessageIdsBySeq: [1: "m1"]
+        )
+        XCTAssertTrue(AgentChatAcpPolicy.canOfferRewindAndEdit(isRemote: false, acpState: rewindable))
+        XCTAssertFalse(AgentChatAcpPolicy.canOfferRewindAndEdit(isRemote: true, acpState: rewindable))
+
+        // Typing into draft while rewind is in flight must not be overwritten even if generation didn't bump.
+        XCTAssertFalse(AgentChatAcpPolicy.shouldApplyRewoundDraft(
+            expectedGeneration: 3,
+            currentGeneration: 3,
+            originalText: "",
+            currentText: "newer draft",
+            originalAttachmentIDs: [],
+            currentAttachmentIDs: []
+        ))
+        XCTAssertTrue(AgentChatAcpPolicy.shouldApplyRewoundDraft(
+            expectedGeneration: 3,
+            currentGeneration: 3,
+            originalText: "old",
+            currentText: "old",
+            originalAttachmentIDs: [],
+            currentAttachmentIDs: []
+        ))
+        XCTAssertTrue(AgentChatAcpPolicy.shouldApplyRewoundDraft(
+            expectedGeneration: 3,
+            currentGeneration: 4,
+            originalText: "old",
+            currentText: "   ",
+            originalAttachmentIDs: [],
+            currentAttachmentIDs: []
+        ))
+
+        XCTAssertEqual(
+            AgentChatAcpPolicy.resolvedPermissionRequest(promptRequest: "   ", acpRequest: "ls -la"),
+            "ls -la"
+        )
+        XCTAssertNil(
+            AgentChatAcpPolicy.resolvedPermissionRequest(promptRequest: nil, acpRequest: "\n\t")
+        )
+
+        let allowOnce = AcpPermissionOption(optionId: "a1", name: "Allow", kind: .allowOnce)
+        let allowAlways = AcpPermissionOption(optionId: "a2", name: "Always", kind: .allowAlways)
+        let rejectOnce = AcpPermissionOption(optionId: "r1", name: "Deny", kind: .rejectOnce)
+        let other = AcpPermissionOption(optionId: "o1", name: "Other", kind: .other("custom"))
+        XCTAssertFalse(AgentChatAcpPolicy.isPermissionOptionEnabled(allowOnce, hasRequestDetails: false))
+        XCTAssertFalse(AgentChatAcpPolicy.isPermissionOptionEnabled(allowAlways, hasRequestDetails: false))
+        XCTAssertFalse(AgentChatAcpPolicy.isPermissionOptionEnabled(other, hasRequestDetails: false))
+        XCTAssertTrue(AgentChatAcpPolicy.isPermissionOptionEnabled(rejectOnce, hasRequestDetails: false))
+        XCTAssertTrue(AgentChatAcpPolicy.isPermissionOptionEnabled(allowOnce, hasRequestDetails: true))
     }
 
     @MainActor

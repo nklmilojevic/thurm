@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,20 +27,25 @@ use crate::traffic::{Direction, TrafficMessage, TrafficRecorder};
 /// Maximum byte length accepted for a single stdout JSON-RPC line (16 MiB).
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum number of stderr lines retained for exit diagnostics.
-const STDERR_LINES: usize = 40;
-
-/// Maximum byte length retained per stderr line.
+/// Maximum byte length retained per stderr line while draining.
 const MAX_STDERR_LINE_BYTES: usize = 4096;
 
-/// Outbound writer queue bound so a stalled agent cannot cause unbounded memory growth.
+/// Outbound and incoming frame-count queue bounds.
 const OUTBOUND_QUEUE_CAP: usize = 1024;
+const INCOMING_QUEUE_CAP: usize = 1024;
+
+/// Outbound and incoming byte-size queue bounds (32 MiB each).
+const OUTBOUND_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const INCOMING_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Graceful exit window after closing stdin before signaling the child.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Time between SIGTERM and SIGKILL during shutdown.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum time `Connection::close` waits for I/O threads to exit after reaping.
+const JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 const JSONRPC: &str = "2.0";
 
@@ -161,6 +166,7 @@ pub enum RpcTransportError {
     MissingPipes,
     Disconnected,
     QueueFull,
+    InvalidInput(String),
     Serialize(serde_json::Error),
 }
 
@@ -174,6 +180,7 @@ impl std::fmt::Display for RpcTransportError {
             Self::MissingPipes => write!(f, "ACP agent child missing stdio pipes"),
             Self::Disconnected => write!(f, "ACP connection closed"),
             Self::QueueFull => write!(f, "ACP outbound queue full"),
+            Self::InvalidInput(msg) => write!(f, "invalid ACP request: {msg}"),
             Self::Serialize(e) => write!(f, "failed to serialize ACP message: {e}"),
         }
     }
@@ -241,12 +248,247 @@ impl ChildOwner {
     }
 }
 
+struct QueuedFrame {
+    bytes: Vec<u8>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        self.queued_bytes
+            .fetch_sub(self.bytes.len(), Ordering::Release);
+    }
+}
+
+struct IncomingQueueInner {
+    items: VecDeque<(Incoming, usize)>,
+    bytes: usize,
+    closed_event: Option<Incoming>,
+    eof: bool,
+    aborted: bool,
+}
+
+/// Incoming message queue bounded by both frame count and byte size, with a
+/// dedicated slot ensuring the terminal [`Incoming::Closed`] event is delivered
+/// before consumers observe EOF/closed state.
+pub struct IncomingQueue {
+    inner: StdMutex<IncomingQueueInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    count_cap: usize,
+    byte_cap: usize,
+    shared_closed: Arc<AtomicBool>,
+}
+
+impl IncomingQueue {
+    fn new(count_cap: usize, byte_cap: usize, shared_closed: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: StdMutex::new(IncomingQueueInner {
+                items: VecDeque::new(),
+                bytes: 0,
+                closed_event: None,
+                eof: false,
+                aborted: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            count_cap,
+            byte_cap,
+            shared_closed,
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, IncomingQueueInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn push(&self, msg: Incoming, msg_bytes: usize) -> bool {
+        let mut inner = self.lock_inner();
+        while !inner.aborted
+            && !inner.items.is_empty()
+            && (inner.items.len() >= self.count_cap
+                || inner.bytes.saturating_add(msg_bytes) > self.byte_cap)
+        {
+            inner = match self.not_full.wait(inner) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+        if inner.aborted {
+            return false;
+        }
+        inner.bytes = inner.bytes.saturating_add(msg_bytes);
+        inner.items.push_back((msg, msg_bytes));
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn finish_closed(&self, closed: Incoming) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.aborted {
+            self.shared_closed.store(true, Ordering::Release);
+            return false;
+        }
+        inner.eof = true;
+        inner.closed_event = Some(closed);
+        self.not_empty.notify_all();
+        true
+    }
+
+    fn abort(&self) {
+        let mut inner = self.lock_inner();
+        inner.aborted = true;
+        inner.eof = true;
+        inner.closed_event = None;
+        inner.items.clear();
+        inner.bytes = 0;
+        self.shared_closed.store(true, Ordering::Release);
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    fn pop_locked(&self, inner: &mut IncomingQueueInner) -> Option<Incoming> {
+        if let Some((msg, msg_bytes)) = inner.items.pop_front() {
+            inner.bytes = inner.bytes.saturating_sub(msg_bytes);
+            self.not_full.notify_one();
+            return Some(msg);
+        }
+        if let Some(closed) = inner.closed_event.take() {
+            self.shared_closed.store(true, Ordering::Release);
+            return Some(closed);
+        }
+        None
+    }
+
+    pub fn try_recv(&self) -> Option<Incoming> {
+        let mut inner = self.lock_inner();
+        self.pop_locked(&mut inner)
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<Incoming> {
+        let mut inner = self.lock_inner();
+        if let Some(msg) = self.pop_locked(&mut inner) {
+            return Some(msg);
+        }
+        if inner.eof || inner.aborted {
+            return None;
+        }
+        let deadline = Instant::now().checked_add(timeout)?;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return self.pop_locked(&mut inner);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = match self.not_empty.wait_timeout(inner, remaining) {
+                Ok(pair) => pair,
+                Err(p) => p.into_inner(),
+            };
+            inner = guard;
+            if let Some(msg) = self.pop_locked(&mut inner) {
+                return Some(msg);
+            }
+            if inner.eof || inner.aborted {
+                return None;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock_inner().items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.lock_inner().bytes
+    }
+}
+
+#[derive(Default)]
+struct StderrStats {
+    lines: u64,
+    bytes: u64,
+    truncated: u64,
+}
+
+struct ThreadTracker {
+    remaining: StdMutex<usize>,
+    cv: Condvar,
+}
+
+impl ThreadTracker {
+    fn new() -> Self {
+        Self {
+            remaining: StdMutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock_remaining(&self) -> std::sync::MutexGuard<'_, usize> {
+        match self.remaining.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn register(self: &Arc<Self>) -> ExitSignal {
+        *self.lock_remaining() += 1;
+        ExitSignal(Arc::clone(self))
+    }
+
+    fn wait_bounded(&self, timeout: Duration) -> bool {
+        let mut rem = self.lock_remaining();
+        if *rem == 0 {
+            return true;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
+        while *rem > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = match self.cv.wait_timeout(rem, remaining) {
+                Ok(pair) => pair,
+                Err(p) => p.into_inner(),
+            };
+            rem = guard;
+        }
+        true
+    }
+}
+
+struct ExitSignal(Arc<ThreadTracker>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let mut rem = self.0.lock_remaining();
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 struct Shared {
     child: StdMutex<ChildOwner>,
     reaped_cv: Condvar,
-    stderr: Mutex<VecDeque<String>>,
+    stderr_stats: Mutex<StderrStats>,
+    transport_error: Mutex<Option<String>>,
     traffic: TrafficRecorder,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
+    closing: AtomicBool,
+    writer_stop: AtomicBool,
+    write_closed: AtomicBool,
+    threads_alive: Arc<ThreadTracker>,
 }
 
 impl Shared {
@@ -255,6 +497,28 @@ impl Shared {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         }
+    }
+
+    fn closed_diagnostics(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(err) = self.transport_error.lock().clone() {
+            out.push(err);
+        }
+        let stats = self.stderr_stats.lock();
+        if stats.lines > 0 || stats.bytes > 0 {
+            if stats.truncated > 0 {
+                out.push(format!(
+                    "[stderr suppressed: {} lines, {} bytes, {} truncated]",
+                    stats.lines, stats.bytes, stats.truncated
+                ));
+            } else {
+                out.push(format!(
+                    "[stderr suppressed: {} lines, {} bytes]",
+                    stats.lines, stats.bytes
+                ));
+            }
+        }
+        out
     }
 
     /// Wait for the child to exit up to `timeout` without holding `self.child` across sleeps.
@@ -297,11 +561,11 @@ impl Shared {
 
 /// Running ACP agent subprocess and line-delimited JSON-RPC connection.
 pub struct Connection {
-    out_tx: Mutex<Option<Sender<Vec<u8>>>>,
-    stop_tx: Mutex<Option<Sender<()>>>,
+    out_tx: Mutex<Option<Sender<QueuedFrame>>>,
+    queued_out_bytes: Arc<AtomicUsize>,
     next_id: AtomicU64,
     shared: Arc<Shared>,
-    incoming_rx: Mutex<Option<Receiver<Incoming>>>,
+    incoming_queue: Mutex<Option<Arc<IncomingQueue>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -334,6 +598,8 @@ impl Connection {
             return Err(RpcTransportError::MissingPipes);
         };
 
+        let closed = Arc::new(AtomicBool::new(false));
+        let threads_alive = Arc::new(ThreadTracker::new());
         let shared = Arc::new(Shared {
             child: StdMutex::new(ChildOwner {
                 child: Some(child),
@@ -342,41 +608,48 @@ impl Connection {
                 reaped: false,
             }),
             reaped_cv: Condvar::new(),
-            stderr: Mutex::new(VecDeque::with_capacity(STDERR_LINES)),
+            stderr_stats: Mutex::new(StderrStats::default()),
+            transport_error: Mutex::new(None),
             traffic: TrafficRecorder::new(),
-            closed: AtomicBool::new(false),
+            closed: Arc::clone(&closed),
+            closing: AtomicBool::new(false),
+            writer_stop: AtomicBool::new(false),
+            write_closed: AtomicBool::new(false),
+            threads_alive: Arc::clone(&threads_alive),
         });
 
-        let (out_tx, out_rx) = bounded::<Vec<u8>>(OUTBOUND_QUEUE_CAP);
-        let (in_tx, in_rx) = bounded::<Incoming>(OUTBOUND_QUEUE_CAP);
-        let (stop_tx, stop_rx) = bounded::<()>(1);
+        let (out_tx, out_rx) = bounded::<QueuedFrame>(OUTBOUND_QUEUE_CAP);
+        let in_queue = Arc::new(IncomingQueue::new(
+            INCOMING_QUEUE_CAP,
+            INCOMING_QUEUE_MAX_BYTES,
+            closed,
+        ));
 
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(3);
-        let cleanup_on_err = |out_tx: Sender<Vec<u8>>,
-                              stop_tx: Sender<()>,
-                              in_rx: Receiver<Incoming>,
+        let cleanup_on_err = |out_tx: Sender<QueuedFrame>,
+                              in_queue: &Arc<IncomingQueue>,
                               shared: &Arc<Shared>,
                               handles: Vec<JoinHandle<()>>,
                               err: io::Error| {
+            shared.closing.store(true, Ordering::Release);
+            shared.writer_stop.store(true, Ordering::Release);
             drop(out_tx);
-            drop(stop_tx);
-            drop(in_rx);
+            in_queue.abort();
             shared.force_reap();
-            for handle in handles {
-                let _ = handle.join();
-            }
+            join_threads_bounded(handles, &shared.threads_alive, JOIN_TIMEOUT);
             RpcTransportError::Thread(err)
         };
 
         let writer_handle = {
             let s = Arc::clone(&shared);
+            let exit = threads_alive.register();
             match std::thread::Builder::new()
                 .name("acp-writer".into())
-                .spawn(move || writer_loop(stdin, out_rx, s))
+                .spawn(move || writer_loop(stdin, out_rx, s, exit))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -384,13 +657,14 @@ impl Connection {
 
         let stderr_handle = {
             let s = Arc::clone(&shared);
+            let exit = threads_alive.register();
             match std::thread::Builder::new()
                 .name("acp-stderr".into())
-                .spawn(move || stderr_loop(stderr, s))
+                .spawn(move || stderr_loop(stderr, s, exit))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -398,13 +672,15 @@ impl Connection {
 
         let reader_handle = {
             let s = Arc::clone(&shared);
+            let q = Arc::clone(&in_queue);
+            let exit = threads_alive.register();
             match std::thread::Builder::new()
                 .name("acp-reader".into())
-                .spawn(move || reader_loop(stdout, in_tx, stop_rx, s))
+                .spawn(move || reader_loop(stdout, q, s, exit))
             {
                 Ok(h) => h,
                 Err(err) => {
-                    return Err(cleanup_on_err(out_tx, stop_tx, in_rx, &shared, handles, err));
+                    return Err(cleanup_on_err(out_tx, &in_queue, &shared, handles, err));
                 }
             }
         };
@@ -412,18 +688,18 @@ impl Connection {
 
         Ok(Self {
             out_tx: Mutex::new(Some(out_tx)),
-            stop_tx: Mutex::new(Some(stop_tx)),
+            queued_out_bytes: Arc::new(AtomicUsize::new(0)),
             next_id: AtomicU64::new(1),
             shared,
-            incoming_rx: Mutex::new(Some(in_rx)),
+            incoming_queue: Mutex::new(Some(in_queue)),
             threads: Mutex::new(handles),
         })
     }
 
-    /// Cloned receiver for decoded incoming JSON-RPC messages and `Incoming::Closed`.
+    /// Cloned handle for the byte- and count-bounded incoming message queue.
     /// Returns `None` after shutdown/close.
-    pub fn incoming(&self) -> Option<Receiver<Incoming>> {
-        self.incoming_rx.lock().clone()
+    pub fn incoming(&self) -> Option<Arc<IncomingQueue>> {
+        self.incoming_queue.lock().clone()
     }
 
     /// Reserve the next outbound JSON-RPC request id before sending.
@@ -484,17 +760,40 @@ impl Connection {
     }
 
     fn send_value(&self, value: Value) -> Result<(), RpcTransportError> {
+        if self.shared.write_closed.load(Ordering::Acquire) {
+            return Err(RpcTransportError::Disconnected);
+        }
         let guard = self.out_tx.lock();
         let tx = guard.as_ref().ok_or(RpcTransportError::Disconnected)?;
         let mut line = serde_json::to_vec(&value).map_err(RpcTransportError::Serialize)?;
-        self.shared
-            .traffic
-            .record_value(Direction::Out, line.len(), value);
+        let raw_len = line.len();
         line.push(b'\n');
-        tx.try_send(line).map_err(|err| match err {
+        self.try_reserve_out_bytes(line.len())?;
+        let frame = QueuedFrame {
+            bytes: line,
+            queued_bytes: Arc::clone(&self.queued_out_bytes),
+        };
+        tx.try_send(frame).map_err(|err| match err {
             crossbeam_channel::TrySendError::Full(_) => RpcTransportError::QueueFull,
             crossbeam_channel::TrySendError::Disconnected(_) => RpcTransportError::Disconnected,
-        })
+        })?;
+        self.shared
+            .traffic
+            .record_value(Direction::Out, raw_len, value);
+        Ok(())
+    }
+
+    fn try_reserve_out_bytes(&self, len: usize) -> Result<(), RpcTransportError> {
+        if len > OUTBOUND_QUEUE_MAX_BYTES {
+            return Err(RpcTransportError::QueueFull);
+        }
+        self.queued_out_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(len)?;
+                (next <= OUTBOUND_QUEUE_MAX_BYTES).then_some(next)
+            })
+            .map(|_| ())
+            .map_err(|_| RpcTransportError::QueueFull)
     }
 
     /// Return redacted traffic messages recorded after `since_seq`.
@@ -506,28 +805,32 @@ impl Connection {
         self.shared.closed.load(Ordering::Acquire)
     }
 
-    /// Close stdin, signal reader teardown, drop `incoming_rx`, and terminate/reap the child.
+    /// Close stdin, abort the incoming queue, terminate/reap the child, and join
+    /// I/O threads with a bounded timeout so detached pipe holders cannot hang shutdown.
     /// Safe to invoke through `&self` (e.g. from `Arc<AcpClient>`) and idempotent.
     pub fn close(&self, grace: Duration) -> Option<ExitStatus> {
+        self.shared.closing.store(true, Ordering::Release);
+        // Drop out_tx first so any already-enqueued shutdown request (e.g. session/close)
+        // can flush before stdin closes; abort incoming queue immediately so a full buffer
+        // can never deadlock reader_loop.
         self.out_tx.lock().take();
-        // Drop stop_tx and incoming_rx before joining reader_handle so a full incoming buffer
-        // can never deadlock teardown.
-        self.stop_tx.lock().take();
-        self.incoming_rx.lock().take();
+        if let Some(q) = self.incoming_queue.lock().take() {
+            q.abort();
+        }
         self.shared.closed.store(true, Ordering::Release);
 
         let status = if let Some(st) = self.shared.wait_bounded(grace) {
             Some(st)
         } else {
+            // Grace expired: stop draining outbound frames so writer_loop closes stdin immediately.
+            self.shared.writer_stop.store(true, Ordering::Release);
             self.shared.lock_child().signal_group(libc::SIGTERM);
             self.shared
                 .wait_bounded(KILL_GRACE)
                 .or_else(|| self.shared.force_reap())
         };
         let handles = std::mem::take(&mut *self.threads.lock());
-        for handle in handles {
-            let _ = handle.join();
-        }
+        join_threads_bounded(handles, &self.shared.threads_alive, JOIN_TIMEOUT);
         status
     }
 
@@ -537,73 +840,101 @@ impl Connection {
     }
 }
 
+fn join_threads_bounded(handles: Vec<JoinHandle<()>>, tracker: &ThreadTracker, timeout: Duration) {
+    if handles.is_empty() {
+        return;
+    }
+    if tracker.wait_bounded(timeout) {
+        for handle in handles {
+            let _ = handle.join();
+        }
+    } else {
+        log::warn!("acp I/O threads still blocked after {timeout:?}; detaching to avoid deadlock");
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.close(Duration::from_millis(250));
     }
 }
 
-fn writer_loop(mut stdin: impl Write, rx: Receiver<Vec<u8>>, shared: Arc<Shared>) {
-    while let Ok(line) = rx.recv() {
-        if let Err(err) = stdin.write_all(&line).and_then(|()| stdin.flush()) {
+fn writer_loop(
+    mut stdin: impl Write,
+    rx: Receiver<QueuedFrame>,
+    shared: Arc<Shared>,
+    _exit: ExitSignal,
+) {
+    while let Ok(frame) = rx.recv() {
+        if shared.writer_stop.load(Ordering::Acquire) {
+            break;
+        }
+        if let Err(err) = stdin.write_all(&frame.bytes).and_then(|()| stdin.flush()) {
             log::debug!("acp writer stopped: {err}");
             break;
         }
     }
     drop(stdin);
-    shared.closed.store(true, Ordering::Release);
+    shared.write_closed.store(true, Ordering::Release);
 }
 
-fn stderr_loop(stderr: impl std::io::Read, shared: Arc<Shared>) {
+fn stderr_loop(stderr: impl std::io::Read, shared: Arc<Shared>, _exit: ExitSignal) {
     let mut reader = BufReader::new(stderr);
+    let mut lines = 0u64;
+    let mut bytes = 0u64;
+    let mut truncated = 0u64;
     loop {
         match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES) {
             Ok(LineRead::Eof) | Err(_) => break,
-            Ok(LineRead::Line(bytes)) => {
-                let line = String::from_utf8_lossy(&bytes).into_owned();
-                let mut buf = shared.stderr.lock();
-                if buf.len() >= STDERR_LINES {
-                    buf.pop_front();
-                }
-                buf.push_back(line);
+            Ok(LineRead::Line(line)) => {
+                lines = lines.saturating_add(1);
+                bytes = bytes.saturating_add(line.len() as u64);
             }
             Ok(LineRead::TooLong(n)) => {
-                let mut buf = shared.stderr.lock();
-                if buf.len() >= STDERR_LINES {
-                    buf.pop_front();
-                }
-                buf.push_back(format!("[stderr line truncated: {n} bytes]"));
+                lines = lines.saturating_add(1);
+                bytes = bytes.saturating_add(n as u64);
+                truncated = truncated.saturating_add(1);
             }
         }
+    }
+    if lines > 0 || bytes > 0 {
+        let mut stats = shared.stderr_stats.lock();
+        stats.lines = stats.lines.saturating_add(lines);
+        stats.bytes = stats.bytes.saturating_add(bytes);
+        stats.truncated = stats.truncated.saturating_add(truncated);
     }
 }
 
 fn reader_loop(
     stdout: impl std::io::Read,
-    tx: Sender<Incoming>,
-    stop_rx: Receiver<()>,
+    queue: Arc<IncomingQueue>,
     shared: Arc<Shared>,
+    _exit: ExitSignal,
 ) {
-    let send_or_stop = |msg: Incoming| -> bool {
-        crossbeam_channel::select! {
-            send(tx, msg) -> res => res.is_ok(),
-            recv(stop_rx) -> _ => false,
-        }
-    };
+    reader_loop_with_limit(stdout, queue, shared, MAX_LINE_BYTES);
+}
+
+fn reader_loop_with_limit(
+    stdout: impl std::io::Read,
+    queue: Arc<IncomingQueue>,
+    shared: Arc<Shared>,
+    max_line_bytes: usize,
+) {
     let mut reader = BufReader::new(stdout);
     loop {
-        if shared.closed.load(Ordering::Acquire) {
+        if shared.closing.load(Ordering::Acquire) {
             break;
         }
-        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+        match read_bounded_line(&mut reader, max_line_bytes) {
             Ok(LineRead::Eof) => break,
             Ok(LineRead::TooLong(n)) => {
-                log::warn!("acp stdout line exceeded {MAX_LINE_BYTES} bytes ({n} bytes); dropped");
-                shared.traffic.record_note(
-                    Direction::In,
-                    n,
-                    format!("[dropped oversized line: {n} bytes]"),
+                let msg = format!(
+                    "[protocol error: stdout line exceeded {max_line_bytes} bytes ({n} bytes)]"
                 );
+                log::warn!("acp stdout line exceeded {max_line_bytes} bytes ({n} bytes); closing transport");
+                shared.traffic.record_note(Direction::In, n, msg.clone());
+                *shared.transport_error.lock() = Some(msg);
+                break;
             }
             Ok(LineRead::Line(bytes)) => {
                 if bytes.iter().all(|b| b.is_ascii_whitespace()) {
@@ -617,9 +948,10 @@ fn reader_loop(
                 };
                 match serde_json::from_str::<Value>(text) {
                     Ok(val) => {
-                        shared.traffic.record_value(Direction::In, bytes.len(), val.clone());
+                        let byte_len = bytes.len();
+                        shared.traffic.record_value(Direction::In, byte_len, val.clone());
                         if let Some(msg) = classify_incoming(val)
-                            && !send_or_stop(msg)
+                            && !queue.push(msg, byte_len)
                         {
                             break;
                         }
@@ -636,17 +968,26 @@ fn reader_loop(
         }
     }
 
-    shared.closed.store(true, Ordering::Release);
-    let status = shared
-        .wait_bounded(SHUTDOWN_GRACE)
-        .or_else(|| shared.force_reap());
-    let stderr = shared.stderr.lock().iter().cloned().collect();
-    let _ = send_or_stop(Incoming::Closed { status, stderr });
+    let status = if shared.closing.load(Ordering::Acquire) {
+        shared.lock_child().try_reap()
+    } else {
+        shared
+            .wait_bounded(SHUTDOWN_GRACE)
+            .or_else(|| shared.force_reap())
+    };
+    let stderr = shared.closed_diagnostics();
+    let _ = queue.finish_closed(Incoming::Closed { status, stderr });
 }
 
 fn classify_incoming(val: Value) -> Option<Incoming> {
     let obj = val.as_object()?;
-    let method = obj.get("method").and_then(Value::as_str);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC) {
+        return None;
+    }
+    let method = match obj.get("method") {
+        Some(m) => Some(m.as_str()?),
+        None => None,
+    };
     let id = obj.get("id");
     match (method, id) {
         (Some(method), Some(id)) if !id.is_null() => Some(Incoming::Request {
@@ -660,19 +1001,36 @@ fn classify_incoming(val: Value) -> Option<Incoming> {
         }),
         (None, Some(id)) => {
             let id_num = id.as_u64()?;
-            if let Some(err_val) = obj.get("error").filter(|e| !e.is_null()) {
-                let err = serde_json::from_value::<RpcError>(err_val.clone()).unwrap_or_else(|_| {
-                    RpcError::new(RpcError::INTERNAL, err_val.to_string())
-                });
-                Some(Incoming::Response {
+            let result_field = obj.get("result");
+            let error_field = obj.get("error").filter(|e| !e.is_null());
+            match (result_field, error_field) {
+                (Some(_), Some(_)) => Some(Incoming::Response {
                     id: id_num,
-                    result: Err(err),
-                })
-            } else {
-                Some(Incoming::Response {
+                    result: Err(RpcError::new(
+                        RpcError::INTERNAL,
+                        "malformed JSON-RPC response: contains both result and error",
+                    )),
+                }),
+                (None, Some(err_val)) => {
+                    let err = serde_json::from_value::<RpcError>(err_val.clone()).unwrap_or_else(
+                        |_| RpcError::new(RpcError::INTERNAL, "malformed JSON-RPC error object"),
+                    );
+                    Some(Incoming::Response {
+                        id: id_num,
+                        result: Err(err),
+                    })
+                }
+                (Some(res), None) => Some(Incoming::Response {
                     id: id_num,
-                    result: Ok(obj.get("result").cloned().unwrap_or(Value::Null)),
-                })
+                    result: Ok(res.clone()),
+                }),
+                (None, None) => Some(Incoming::Response {
+                    id: id_num,
+                    result: Err(RpcError::new(
+                        RpcError::INTERNAL,
+                        "malformed JSON-RPC response: missing result and error",
+                    )),
+                }),
             }
         }
         (None, None) => None,
@@ -710,14 +1068,22 @@ mod tests {
     #[test]
     fn shutdown_does_not_deadlock_when_incoming_buffer_is_full() {
         let mut cmd = Command::new("/bin/sh");
-        // Emit well over OUTBOUND_QUEUE_CAP (1024) JSON notifications without reading stdin.
+        // Emit well over INCOMING_QUEUE_CAP (1024) JSON notifications without reading stdin.
         cmd.args([
             "-c",
             "i=0; while [ $i -lt 2500 ]; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"i\":%d}}\\n' $i; i=$((i+1)); done; sleep 10",
         ]);
         let mut conn = Connection::spawn(cmd).unwrap();
-        // Wait briefly so the 1024-item incoming buffer fills and blocks reader_loop.
-        std::thread::sleep(Duration::from_millis(250));
+        let queue = conn.incoming().unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while queue.len() < INCOMING_QUEUE_CAP && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            queue.len(),
+            INCOMING_QUEUE_CAP,
+            "expected incoming queue to fill before shutdown"
+        );
         let start = Instant::now();
         let _ = conn.shutdown(Duration::from_millis(200));
         assert!(
@@ -725,6 +1091,104 @@ mod tests {
             "shutdown took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn incoming_queue_bounds_bytes_and_delivers_terminal_closed() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let q = Arc::new(IncomingQueue::new(100, 16, Arc::clone(&closed)));
+        assert!(q.push(
+            Incoming::Notification {
+                method: "a".into(),
+                params: Value::Null,
+            },
+            10,
+        ));
+        assert_eq!(q.queued_bytes(), 10);
+
+        let q2 = Arc::clone(&q);
+        let blocked = std::thread::spawn(move || {
+            // 10 + 10 = 20 > 16 byte cap, so this blocks until the first item is popped.
+            q2.push(
+                Incoming::Notification {
+                    method: "b".into(),
+                    params: Value::Null,
+                },
+                10,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!blocked.is_finished(), "expected byte cap to block push");
+        assert!(q.finish_closed(Incoming::Closed {
+            status: None,
+            stderr: vec![],
+        }));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(matches!(q.try_recv(), Some(Incoming::Notification { method, .. }) if method == "a"));
+        assert!(blocked.join().unwrap());
+        assert!(matches!(q.try_recv(), Some(Incoming::Notification { method, .. }) if method == "b"));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(matches!(q.recv_timeout(Duration::from_millis(100)), Some(Incoming::Closed { .. })));
+        assert!(closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn outbound_queue_enforces_byte_cap() {
+        let mut cmd = Command::new("/bin/sh");
+        // Child sleeps without reading stdin so outbound frames stay queued.
+        cmd.args(["-c", "sleep 5"]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let big = "x".repeat(OUTBOUND_QUEUE_MAX_BYTES + 16);
+        let err = conn
+            .notify("big", serde_json::json!({ "blob": big }))
+            .unwrap_err();
+        assert!(matches!(err, RpcTransportError::QueueFull));
+        assert_eq!(conn.queued_out_bytes.load(Ordering::Acquire), 0);
+        let _ = conn.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn stderr_is_not_retained_or_forwarded_verbatim() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'Bearer super-secret-stderr-token' >&2"]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let q = conn.incoming().unwrap();
+        let closed = q.recv_timeout(Duration::from_secs(5)).unwrap();
+        match closed {
+            Incoming::Closed { stderr, .. } => {
+                assert!(!stderr.is_empty());
+                for line in &stderr {
+                    assert!(!line.contains("super-secret-stderr-token"));
+                    assert!(!line.contains("Bearer"));
+                    assert!(line.contains("stderr suppressed"));
+                }
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        let _ = conn.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn oversized_stdout_line_surfaces_transport_failure() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let mut conn = Connection::spawn(cmd).unwrap();
+        let shared = Arc::clone(&conn.shared);
+        let q = conn.incoming().unwrap();
+        // Run reader_loop_with_limit directly against an oversized frame while the
+        // child stays alive so the real reader cannot overwrite `closed_event`.
+        let fake_stdout = Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"this line is definitely longer than 32 bytes\"}\n".to_vec());
+        reader_loop_with_limit(fake_stdout, Arc::clone(&q), Arc::clone(&shared), 32);
+        match q.try_recv().unwrap() {
+            Incoming::Closed { stderr, .. } => {
+                assert!(
+                    stderr.iter().any(|l| l.contains("exceeded 32 bytes")),
+                    "expected oversized-frame diagnostic, got {stderr:?}"
+                );
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        let _ = conn.shutdown(Duration::from_millis(100));
     }
 
     #[test]
@@ -752,5 +1216,35 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(err, Incoming::Response { id: 4, result: Err(e) } if e.code == -32000));
+
+        // Malformed replies must fail instead of reporting success.
+        let missing = classify_incoming(serde_json::json!({
+            "jsonrpc": "2.0", "id": 5
+        }))
+        .unwrap();
+        assert!(matches!(missing, Incoming::Response { id: 5, result: Err(_) }));
+
+        let both = classify_incoming(serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "result": {}, "error": {"code": -1, "message": "x"}
+        }))
+        .unwrap();
+        assert!(matches!(both, Incoming::Response { id: 6, result: Err(_) }));
+
+        let bad_err = classify_incoming(serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "error": "raw secret error string"
+        }))
+        .unwrap();
+        assert!(
+            matches!(bad_err, Incoming::Response { id: 7, result: Err(e) } if !e.message.contains("raw secret"))
+        );
+
+        assert!(classify_incoming(serde_json::json!({
+            "jsonrpc": "2.0", "id": 8, "method": 123
+        }))
+        .is_none());
+        assert!(classify_incoming(serde_json::json!({
+            "jsonrpc": "1.0", "id": 9, "result": {}
+        }))
+        .is_none());
     }
 }

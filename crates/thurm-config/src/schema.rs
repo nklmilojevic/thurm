@@ -766,6 +766,7 @@ pub struct AgentsConfig {
     #[serde(default)]
     pub launcher_models: std::collections::BTreeMap<String, Vec<String>>,
     /// Optional ACP (Agent Client Protocol) chat backend settings (`[agents.acp]`).
+    /// Host-only protected key (`config.toml` only; ignored in `settings.toml`).
     #[serde(default)]
     pub acp: AcpConfig,
 }
@@ -789,7 +790,11 @@ impl Default for AgentsConfig {
     }
 }
 
+/// Built-in ACP agent IDs (mirrors `thurm_acp::catalog::BUILTINS`).
+pub const BUILTIN_ACP_AGENT_IDS: &[&str] = &["claude", "codex", "copilot", "agy"];
+
 /// Optional ACP (Agent Client Protocol) agent chat settings (`[agents.acp]`).
+/// Host-only protected key (`config.toml` only; ignored in `settings.toml`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AcpConfig {
@@ -799,7 +804,40 @@ pub struct AcpConfig {
     /// Built-in agent CLI names to keep in their native TUI even when `auto_intercept` is true.
     pub keep_tui: Vec<String>,
     /// User-defined custom ACP agents (`[[agents.acp.custom]]`).
+    /// Each entry's `id` must be non-empty, unique, and must not collide with
+    /// [`BUILTIN_ACP_AGENT_IDS`].
     pub custom: Vec<CustomAcpAgent>,
+}
+
+impl AcpConfig {
+    /// Returns warnings for `[[agents.acp.custom]]` entries that cannot be selected or launched
+    /// (empty ID, built-in ID collision, duplicate ID, or empty program).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (idx, agent) in self.custom.iter().enumerate() {
+            let id = agent.id.as_str();
+            if id.trim().is_empty() {
+                warnings.push(format!(
+                    "agents.acp.custom[{idx}]: empty id cannot be selected"
+                ));
+            } else if BUILTIN_ACP_AGENT_IDS.contains(&id) {
+                warnings.push(format!(
+                    "agents.acp.custom[{idx}]: id {id:?} collides with built-in ACP agent and cannot be selected"
+                ));
+            } else if !seen.insert(id) {
+                warnings.push(format!(
+                    "agents.acp.custom[{idx}]: duplicate id {id:?} is shadowed by an earlier custom ACP agent and cannot be selected"
+                ));
+            }
+            if agent.program.trim().is_empty() {
+                warnings.push(format!(
+                    "agents.acp.custom[{idx}] ({id:?}): empty program cannot be launched"
+                ));
+            }
+        }
+        warnings
+    }
 }
 
 /// A custom stdio ACP agent defined in `[agents.acp.custom]`.
@@ -1193,3 +1231,59 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod acp_schema_tests {
+    use super::*;
+
+    #[test]
+    fn custom_acp_agent_warnings_flag_unselectable_ids_and_empty_program() {
+        let valid = AcpConfig {
+            custom: vec![CustomAcpAgent {
+                id: "my-agent".into(),
+                name: "My Agent".into(),
+                program: "my-acp".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(valid.warnings().is_empty());
+
+        let bad = AcpConfig {
+            custom: vec![
+                CustomAcpAgent {
+                    id: "  ".into(),
+                    program: "a".into(),
+                    ..Default::default()
+                },
+                CustomAcpAgent {
+                    id: "claude".into(),
+                    program: "my-claude-acp".into(),
+                    ..Default::default()
+                },
+                CustomAcpAgent {
+                    id: "dup".into(),
+                    program: "first".into(),
+                    ..Default::default()
+                },
+                CustomAcpAgent {
+                    id: "dup".into(),
+                    program: "second".into(),
+                    ..Default::default()
+                },
+                CustomAcpAgent {
+                    id: "no-prog".into(),
+                    program: " ".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let warnings = bad.warnings();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].contains("empty id"));
+        assert!(warnings[1].contains("collides with built-in"));
+        assert!(warnings[2].contains("duplicate id"));
+        assert!(warnings[3].contains("empty program"));
+    }
+}

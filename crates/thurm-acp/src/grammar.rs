@@ -6,7 +6,7 @@
 //! flags so the caller passes the command straight through to the real CLI.
 
 use std::iter::Peekable;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice::Iter;
 
 use serde::{Deserialize, Serialize};
@@ -41,18 +41,66 @@ pub struct AcpLaunchSpec {
     pub forward_args: Vec<String>,
 }
 
+impl AcpLaunchSpec {
+    /// Returns `true` when every option in this spec is supported by the
+    /// daemon ACP launcher without rejecting or silently dropping flags.
+    pub fn is_supported_by_daemon(&self) -> bool {
+        !matches!(self.start, AcpStart::Continue | AcpStart::Pick { .. })
+            && (!self.fork || matches!(self.start, AcpStart::Resume { .. }))
+            && self.model.as_deref().is_none_or(str::is_empty)
+            && self.effort.as_deref().is_none_or(str::is_empty)
+            && self.mode.as_deref().is_none_or(str::is_empty)
+            && self.add_dirs.is_empty()
+            && self.forward_args.is_empty()
+    }
+}
+
 /// Translate `cli` invoked with `args` into an [`AcpLaunchSpec`].
 ///
 /// Returns `None` whenever the arguments ask for non-interactive behavior,
 /// a subcommand, or a flag this grammar does not safely map.
 pub fn parse_typed(cli: &str, args: &[String]) -> Option<AcpLaunchSpec> {
-    match cli {
+    parse_typed_in(cli, args, None)
+}
+
+/// Translate `cli` invoked with `args` relative to `base_cwd`, resolving any
+/// relative `cwd` or `add_dirs` entries on the client before crossing to the daemon.
+pub fn parse_typed_in(
+    cli: &str,
+    args: &[String],
+    base_cwd: Option<&Path>,
+) -> Option<AcpLaunchSpec> {
+    let mut spec = match cli {
         "claude" => parse_with::<Claude>(cli, args),
         "codex" => parse_with::<Codex>(cli, args),
         "copilot" => parse_with::<Copilot>(cli, args),
         "agy" => parse_with::<Agy>(cli, args),
         _ => None,
+    }?;
+    if let Some(base) = base_cwd {
+        if let Some(cwd) = &mut spec.cwd
+            && cwd.is_relative()
+        {
+            *cwd = base.join(&*cwd);
+        }
+        for dir in &mut spec.add_dirs {
+            if dir.is_relative() {
+                *dir = base.join(&*dir);
+            }
+        }
     }
+    Some(spec)
+}
+
+/// Like [`parse_typed_in`], but returns `None` when the spec uses launch options
+/// the daemon cannot honor yet so callers fall back to the native CLI.
+pub fn parse_typed_for_daemon(
+    cli: &str,
+    args: &[String],
+    base_cwd: Option<&Path>,
+) -> Option<AcpLaunchSpec> {
+    let spec = parse_typed_in(cli, args, base_cwd)?;
+    spec.is_supported_by_daemon().then_some(spec)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,20 +256,23 @@ fn parse_flag(style: Style, flags: &'static [Flag], arg: &str, rest: &mut Args<'
         (Takes::Nothing, None) => Vec::new(),
         (Takes::Nothing, Some(v)) if style == Style::Go => {
             if !parse_go_bool(v)? {
+                if matches!(f.does, Does::Forward) {
+                    return Some(Read::Flag(f, vec!["false".to_owned()]));
+                }
                 return Some(Read::Off);
             }
             Vec::new()
         }
         (Takes::Nothing, Some(_)) => return None,
         (_, Some(v)) => vec![v.to_owned()],
-        (Takes::One, None) => vec![rest.next()?.clone()],
+        (Takes::One, None) => vec![rest.next_if(|n| *n != "--")?.clone()],
         (Takes::Maybe, None) => rest
             .next_if(|n| !n.is_empty() && !n.starts_with('-'))
             .cloned()
             .into_iter()
             .collect(),
         (Takes::Many, None) => {
-            let mut vs = vec![rest.next()?.clone()];
+            let mut vs = vec![rest.next_if(|n| *n != "--")?.clone()];
             while let Some(v) = rest.next_if(|n| !(n.len() > 1 && n.starts_with('-'))) {
                 vs.push(v.clone());
             }
@@ -331,6 +382,7 @@ impl Grammar for Codex {
     const STYLE: Style = Style::Gnu;
     const BYPASS_MODE: &'static str = "full-access";
     const SUBCOMMANDS: &'static [&'static str] = &[
+        "agents",
         "exec",
         "e",
         "review",
@@ -338,24 +390,34 @@ impl Grammar for Codex {
         "logout",
         "mcp",
         "mcp-server",
+        "plugin",
         "app-server",
+        "remote-control",
+        "app",
         "completion",
+        "update",
+        "doctor",
         "sandbox",
         "debug",
         "apply",
         "cloud",
+        "queue",
+        "archive",
+        "delete",
+        "migrate-rollouts",
+        "migrate-nfs-db",
+        "unarchive",
+        "exec-server",
         "features",
         "help",
         "resume",
         "fork",
     ];
     const FLAGS: &'static [Flag] = &[
-        flag(&["--continue", "-c"], Takes::Nothing, Does::Continue),
         flag(&["--resume"], Takes::Maybe, Does::Resume),
         flag(&["--model", "-m"], Takes::One, Does::Model),
         flag(&["--effort"], Takes::One, Does::Effort),
         flag(&["--ask-for-approval", "-a"], Takes::One, Does::Mode),
-        flag(&["--sandbox", "-s"], Takes::One, Does::Forward),
         flag(
             &["--dangerously-bypass-approvals-and-sandbox", "--yolo"],
             Takes::Nothing,
@@ -379,7 +441,7 @@ impl Grammar for Copilot {
         flag(&["--model"], Takes::One, Does::Model),
         flag(&["--effort"], Takes::One, Does::Effort),
         flag(&["--mode"], Takes::One, Does::Mode),
-        flag(&["--prompt", "-i"], Takes::One, Does::Prompt),
+        flag(&["--interactive", "-i"], Takes::One, Does::Prompt),
         flag(&["--yolo", "--allow-all-tools"], Takes::Nothing, Does::Bypass),
         flag(&["--add-dir"], Takes::Many, Does::AddDir),
         flag(&["--cd", "-C"], Takes::One, Does::Cwd),
@@ -465,23 +527,56 @@ mod tests {
         assert!(parse_typed("claude", &s(&["--unknown-flag"])).is_none());
         assert!(parse_typed("claude", &s(&["-c", "--resume"])).is_none());
         assert!(parse_typed("claude", &s(&["--fork-session"])).is_none());
+        assert!(parse_typed("claude", &s(&["--model", "--", "hi"])).is_none());
+        assert!(parse_typed("claude", &s(&["--add-dir", "--", "hi"])).is_none());
+        let sep = parse_typed("claude", &s(&["--add-dir", "dir1", "--", "hi"])).unwrap();
+        assert_eq!(sep.add_dirs, vec![PathBuf::from("dir1")]);
+        assert_eq!(sep.prompt.as_deref(), Some("hi"));
     }
 
     #[test]
     fn codex_interactive_flags_and_fallbacks() {
         let spec = parse_typed(
             "codex",
-            &s(&["-c", "-m", "o3", "-C", "/tmp/repo", "--yolo", "run tests"]),
+            &s(&["-m", "o3", "-C", "/tmp/repo", "--yolo", "run tests"]),
         )
         .unwrap();
-        assert_eq!(spec.start, AcpStart::Continue);
+        assert_eq!(spec.start, AcpStart::New);
         assert_eq!(spec.model.as_deref(), Some("o3"));
         assert_eq!(spec.cwd, Some(PathBuf::from("/tmp/repo")));
         assert_eq!(spec.mode.as_deref(), Some("full-access"));
         assert_eq!(spec.prompt.as_deref(), Some("run tests"));
 
-        assert!(parse_typed("codex", &s(&["exec", "hi"])).is_none());
-        assert!(parse_typed("codex", &s(&["review"])).is_none());
+        // `-c` in Codex is `--config`, not `--continue`.
+        assert!(parse_typed("codex", &s(&["-c", "model=o3"])).is_none());
+        assert!(parse_typed("codex", &s(&["--config", "model=o3"])).is_none());
+        // Explicit sandbox policies must fall through to native `codex`.
+        assert!(parse_typed("codex", &s(&["--sandbox", "read-only"])).is_none());
+        assert!(parse_typed("codex", &s(&["-s", "workspace-write"])).is_none());
+        assert!(parse_typed("codex", &s(&["--sandbox", "read-only", "--yolo"])).is_none());
+
+        for sub in [
+            "exec",
+            "review",
+            "doctor",
+            "update",
+            "plugin",
+            "agents",
+            "archive",
+            "delete",
+            "unarchive",
+            "queue",
+            "app",
+            "remote-control",
+            "exec-server",
+            "migrate-rollouts",
+            "migrate-nfs-db",
+        ] {
+            assert!(
+                parse_typed("codex", &s(&[sub])).is_none(),
+                "expected codex subcommand {sub:?} to pass through"
+            );
+        }
         assert!(parse_typed("codex", &s(&["--json"])).is_none());
     }
 
@@ -497,6 +592,9 @@ mod tests {
         assert_eq!(cp.add_dirs, vec![PathBuf::from("src")]);
         assert!(parse_typed("copilot", &s(&["login"])).is_none());
         assert!(parse_typed("copilot", &s(&["-p", "x"])).is_none());
+        assert!(parse_typed("copilot", &s(&["--prompt", "x"])).is_none());
+        let cp_i = parse_typed("copilot", &s(&["-i", "explain"])).unwrap();
+        assert_eq!(cp_i.prompt.as_deref(), Some("explain"));
 
         let agy = parse_typed(
             "agy",
@@ -508,10 +606,43 @@ mod tests {
         assert_eq!(agy.forward_args, vec!["--sandbox"]);
 
         let agy_off = parse_typed("agy", &s(&["-sandbox=false"])).unwrap();
-        assert!(agy_off.forward_args.is_empty());
+        assert_eq!(agy_off.forward_args, vec!["--sandbox=false"]);
 
         assert!(parse_typed("agy", &s(&["acp"])).is_none());
         assert!(parse_typed("agy", &s(&["-bogus"])).is_none());
         assert!(parse_typed("unknown", &s(&[])).is_none());
+    }
+
+    #[test]
+    fn resolves_relative_cwd_and_filters_daemon_unsupported_options() {
+        let base = Path::new("/Users/dev/project");
+        let spec = parse_typed_in(
+            "codex",
+            &s(&["-C", "../other", "--add-dir", "shared"]),
+            Some(base),
+        )
+        .unwrap();
+        assert_eq!(spec.cwd, Some(PathBuf::from("/Users/dev/project/../other")));
+        assert_eq!(spec.add_dirs, vec![PathBuf::from("/Users/dev/project/shared")]);
+
+        assert!(parse_typed_for_daemon("claude", &s(&["-c"]), Some(base)).is_none());
+        assert!(parse_typed_for_daemon("claude", &s(&["--model", "opus"]), Some(base)).is_none());
+        assert!(parse_typed_for_daemon("claude", &s(&["--effort", "high"]), Some(base)).is_none());
+        assert!(
+            parse_typed_for_daemon("claude", &s(&["--permission-mode", "plan"]), Some(base))
+                .is_none()
+        );
+        assert!(parse_typed_for_daemon("claude", &s(&["--add-dir", "src"]), Some(base)).is_none());
+        assert!(parse_typed_for_daemon("agy", &s(&["-sandbox=false"]), Some(base)).is_none());
+
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let supported = parse_typed_for_daemon(
+            "claude",
+            &s(&["--resume", uuid, "--fork-session", "--", "continue here"]),
+            Some(base),
+        )
+        .unwrap();
+        assert_eq!(supported.prompt.as_deref(), Some("continue here"));
+        assert!(supported.fork);
     }
 }

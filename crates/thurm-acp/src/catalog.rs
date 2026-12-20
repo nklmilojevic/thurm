@@ -1,5 +1,6 @@
 //! Built-in and custom ACP agent catalog and safe `PATH` resolution.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -166,7 +167,16 @@ pub fn detect(path_env: &OsStr, custom: &[CustomAgent]) -> Vec<AgentInfo> {
         })
         .collect();
 
+    let mut seen: HashSet<String> = BUILTINS.iter().map(|b| b.id.to_owned()).collect();
     for c in custom {
+        if c.id.trim().is_empty() {
+            log::warn!("ignoring custom ACP agent with empty id");
+            continue;
+        }
+        if !seen.insert(c.id.clone()) {
+            log::warn!("ignoring custom ACP agent with duplicate id {:?}", c.id);
+            continue;
+        }
         let cli_path = resolve_program(&c.program, path_env);
         let available = cli_path.is_some();
         out.push(AgentInfo {
@@ -204,7 +214,8 @@ pub fn build_command(
         Launch::Native { args } => {
             let cli = agent
                 .cli_path
-                .clone()
+                .as_deref()
+                .map(absolutize_path)
                 .ok_or_else(|| format!("ACP agent {:?} CLI not found on PATH", agent.id))?;
             let mut c = Command::new(cli);
             c.args(args);
@@ -232,7 +243,7 @@ pub fn build_command(
             c.arg(format!("{package}@{version}"));
             c.args(extra_args);
             if let Some(cli) = &agent.cli_path {
-                c.env(cli_env, cli);
+                c.env(cli_env, absolutize_path(cli));
             }
             c
         }
@@ -258,13 +269,20 @@ pub fn build_command(
     Ok(cmd)
 }
 
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn resolve_program(program: &str, path_env: &OsStr) -> Option<PathBuf> {
     if program.is_empty() || program.contains('\0') {
         return None;
     }
     if program.contains('/') {
         let p = PathBuf::from(program);
-        return is_executable(&p).then_some(p);
+        return is_executable(&p).then(|| absolutize_path(&p));
     }
     which(program, path_env)
 }
@@ -280,7 +298,7 @@ pub fn which(program: &str, path_env: &OsStr) -> Option<PathBuf> {
         }
         let candidate = dir.join(program);
         if is_executable(&candidate) {
-            return Some(candidate);
+            return Some(absolutize_path(&candidate));
         }
     }
     None
@@ -351,5 +369,96 @@ mod tests {
         assert!(which("/bin/sh", &path).is_none());
         assert!(which("../sh", &path).is_none());
         assert!(which("", &path).is_none());
+    }
+
+    #[test]
+    fn detect_rejects_colliding_and_empty_custom_ids() {
+        let tmp = std::env::temp_dir().join(format!("thurm-acp-cat-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        make_exec(&tmp, "my-acp");
+
+        let path = OsString::from(tmp.as_os_str());
+        let custom = vec![
+            CustomAgent {
+                id: "claude".into(),
+                name: "Shadow Claude".into(),
+                program: "my-acp".into(),
+                args: vec![],
+                env: vec![],
+            },
+            CustomAgent {
+                id: "  ".into(),
+                name: "Empty".into(),
+                program: "my-acp".into(),
+                args: vec![],
+                env: vec![],
+            },
+            CustomAgent {
+                id: "custom-a".into(),
+                name: "First".into(),
+                program: "my-acp".into(),
+                args: vec![],
+                env: vec![],
+            },
+            CustomAgent {
+                id: "custom-a".into(),
+                name: "Second".into(),
+                program: "my-acp".into(),
+                args: vec![],
+                env: vec![],
+            },
+        ];
+        let agents = detect(&path, &custom);
+        assert_eq!(agents.len(), BUILTINS.len() + 1);
+        let claude = agents.iter().find(|a| a.id == "claude").unwrap();
+        assert_eq!(claude.source, Source::BuiltIn);
+        assert_eq!(claude.name, "Claude Code");
+
+        let custom_a = agents.iter().find(|a| a.id == "custom-a").unwrap();
+        assert_eq!(custom_a.name, "First");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_command_resolves_relative_executables_before_changing_cwd() {
+        let tmp = std::env::temp_dir().join(format!("thurm-acp-cat-rel-{}", std::process::id()));
+        let ws = tmp.join("workspace");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&ws).unwrap();
+        let exec_path = make_exec(&tmp, "rel-agent");
+
+        // Construct a relative path from the process cwd to `exec_path`.
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd.components().count().saturating_sub(1);
+        let mut rel = PathBuf::new();
+        for _ in 0..depth {
+            rel.push("..");
+        }
+        rel.push(exec_path.strip_prefix("/").unwrap());
+        assert!(rel.is_relative());
+
+        let agent = AgentInfo {
+            id: "rel".into(),
+            name: "Rel".into(),
+            cli: None,
+            cli_path: Some(rel.clone()),
+            launch: Launch::Native { args: vec![] },
+            source: Source::Custom,
+            available: true,
+            supports_message_cut: false,
+        };
+        let cmd = build_command(&agent, OsStr::new(""), Some(&ws), &[], &[]).unwrap();
+        let prog = PathBuf::from(cmd.get_program());
+        assert!(prog.is_absolute(), "expected absolute program, got {prog:?}");
+        assert_eq!(cmd.get_current_dir(), Some(ws.as_path()));
+        assert_eq!(fs::canonicalize(&prog).unwrap(), fs::canonicalize(&exec_path).unwrap());
+
+        let resolved = resolve_program(rel.to_str().unwrap(), OsStr::new("")).unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(fs::canonicalize(&resolved).unwrap(), fs::canonicalize(&exec_path).unwrap());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

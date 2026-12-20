@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -227,10 +227,15 @@ pub enum RequestKind {
     Other,
 }
 
+struct PendingRequest {
+    kind: RequestKind,
+    session_id: Option<String>,
+}
+
 /// ACP protocol client wrapping a stdio JSON-RPC [`Connection`].
 pub struct AcpClient {
     conn: Connection,
-    pending: Mutex<HashMap<u64, RequestKind>>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
     capabilities: Mutex<AgentCapabilities>,
 }
 
@@ -266,6 +271,10 @@ impl AcpClient {
     }
 
     /// Send `initialize` with client metadata and capabilities.
+    ///
+    /// Declares `_meta.jetbrains.air.capabilities.nativeSubagentSessions: true` so
+    /// adapters emit the `subagent_spawned` / `subagent_state_update` format that
+    /// [`SubagentEvent::parse`] decodes.
     pub fn initialize(&self, client_name: &str, client_version: &str) -> Result<u64, RpcTransportError> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -273,9 +282,18 @@ impl AcpClient {
             "clientInfo": {
                 "name": client_name,
                 "version": client_version,
+            },
+            "_meta": {
+                "jetbrains": {
+                    "air": {
+                        "capabilities": {
+                            "nativeSubagentSessions": true
+                        }
+                    }
+                }
             }
         });
-        self.send_request(RequestKind::Initialize, "initialize", params)
+        self.send_request(RequestKind::Initialize, None, "initialize", params)
     }
 
     /// Send `session/new`.
@@ -284,7 +302,7 @@ impl AcpClient {
             "cwd": cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
-        self.send_request(RequestKind::SessionNew, "session/new", params)
+        self.send_request(RequestKind::SessionNew, None, "session/new", params)
     }
 
     /// Send `session/load`.
@@ -294,12 +312,22 @@ impl AcpClient {
         cwd: &Path,
         mcp_servers: Vec<Value>,
     ) -> Result<u64, RpcTransportError> {
+        if session_id.trim().is_empty() {
+            return Err(RpcTransportError::InvalidInput(
+                "session id must not be empty".into(),
+            ));
+        }
         let params = json!({
             "sessionId": session_id,
             "cwd": cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
-        self.send_request(RequestKind::SessionLoad, "session/load", params)
+        self.send_request(
+            RequestKind::SessionLoad,
+            Some(session_id.to_owned()),
+            "session/load",
+            params,
+        )
     }
 
     /// Send `session/resume`.
@@ -309,12 +337,22 @@ impl AcpClient {
         cwd: &Path,
         mcp_servers: Vec<Value>,
     ) -> Result<u64, RpcTransportError> {
+        if session_id.trim().is_empty() {
+            return Err(RpcTransportError::InvalidInput(
+                "session id must not be empty".into(),
+            ));
+        }
         let params = json!({
             "sessionId": session_id,
             "cwd": cwd.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
-        self.send_request(RequestKind::SessionResume, "session/resume", params)
+        self.send_request(
+            RequestKind::SessionResume,
+            Some(session_id.to_owned()),
+            "session/resume",
+            params,
+        )
     }
 
     /// Reserve an outbound JSON-RPC request id before sending so callers can register
@@ -348,12 +386,18 @@ impl AcpClient {
         params.insert("cwd".into(), json!(cwd.to_string_lossy()));
         params.insert("mcpServers".into(), json!([]));
         if let Some((msg_id, fp, occ)) = message_cut {
+            if msg_id.trim().is_empty() {
+                return Err(RpcTransportError::InvalidInput(
+                    "message cut id must not be empty".into(),
+                ));
+            }
             let meta = ext::fork_meta(msg_id, fp, occ);
             params.insert("_meta".into(), Value::Object(meta));
         }
         self.send_request_with_id(
             id,
             RequestKind::SessionFork,
+            None,
             "session/fork",
             Value::Object(params),
         )
@@ -365,14 +409,14 @@ impl AcpClient {
             "sessionId": session_id,
             "prompt": [{ "type": "text", "text": text }],
         });
-        self.send_request(RequestKind::SessionPrompt, "session/prompt", params)
+        self.send_request(RequestKind::SessionPrompt, None, "session/prompt", params)
     }
 
     /// Send `_session/steering` with `idleBehavior: "promptRequired"`.
     pub fn session_steer(&self, session_id: &str, text: &str) -> Result<u64, RpcTransportError> {
         let req = SteerRequest::text(session_id, text);
         let params = serde_json::to_value(req).map_err(RpcTransportError::Serialize)?;
-        self.send_request(RequestKind::SessionSteer, ext::STEERING, params)
+        self.send_request(RequestKind::SessionSteer, None, ext::STEERING, params)
     }
 
     /// Send `session/cancel` notification.
@@ -385,6 +429,7 @@ impl AcpClient {
     pub fn session_close(&self, session_id: &str) -> Result<u64, RpcTransportError> {
         self.send_request(
             RequestKind::SessionClose,
+            Some(session_id.to_owned()),
             "session/close",
             json!({ "sessionId": session_id }),
         )
@@ -399,18 +444,29 @@ impl AcpClient {
         self.conn.respond(rpc_id, Ok(outcome.to_result_value()))
     }
 
-    /// Block for up to `timeout` waiting for the next decoded [`AcpEvent`].
+    /// Block for up to `timeout` waiting for the next decoded [`AcpEvent`],
+    /// skipping ignored frames until an event arrives or the deadline expires.
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<AcpEvent> {
         let rx = self.conn.incoming()?;
-        let incoming = rx.recv_timeout(timeout).ok()?;
-        self.decode_incoming(incoming)
+        let deadline = Instant::now().checked_add(timeout)?;
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let incoming = rx.recv_timeout(remaining)?;
+            if let Some(event) = self.decode_incoming(incoming) {
+                return Some(event);
+            }
+        }
     }
 
-    /// Non-blocking poll for the next decoded [`AcpEvent`].
+    /// Non-blocking poll for the next decoded [`AcpEvent`], skipping ignored frames.
     pub fn try_recv_event(&self) -> Option<AcpEvent> {
         let rx = self.conn.incoming()?;
-        let incoming = rx.try_recv().ok()?;
-        self.decode_incoming(incoming)
+        loop {
+            let incoming = rx.try_recv()?;
+            if let Some(event) = self.decode_incoming(incoming) {
+                return Some(event);
+            }
+        }
     }
 
     /// Gracefully shut down the agent process through `&self` (closes stdin, waits, signals if needed).
@@ -426,11 +482,12 @@ impl AcpClient {
     fn send_request(
         &self,
         kind: RequestKind,
+        session_id: Option<String>,
         method: &str,
         params: Value,
     ) -> Result<u64, RpcTransportError> {
         let id = self.reserve_request_id();
-        self.send_request_with_id(id, kind, method, params)?;
+        self.send_request_with_id(id, kind, session_id, method, params)?;
         Ok(id)
     }
 
@@ -438,10 +495,13 @@ impl AcpClient {
         &self,
         id: u64,
         kind: RequestKind,
+        session_id: Option<String>,
         method: &str,
         params: Value,
     ) -> Result<(), RpcTransportError> {
-        self.pending.lock().insert(id, kind);
+        self.pending
+            .lock()
+            .insert(id, PendingRequest { kind, session_id });
         if let Err(err) = self.conn.request_with_id(id, method, params) {
             self.pending.lock().remove(&id);
             return Err(err);
@@ -496,24 +556,75 @@ impl AcpClient {
                 _ => None,
             },
             Incoming::Response { id, result } => {
-                let kind = self.pending.lock().remove(&id).unwrap_or(RequestKind::Other);
+                let pending = self.pending.lock().remove(&id).unwrap_or(PendingRequest {
+                    kind: RequestKind::Other,
+                    session_id: None,
+                });
+                let kind = pending.kind;
+                let requested_session_id = pending.session_id;
                 match (kind, result) {
                     (RequestKind::Initialize, Ok(val)) => {
+                        if val.get("protocolVersion").and_then(Value::as_u64)
+                            != Some(u64::from(PROTOCOL_VERSION))
+                        {
+                            let message = match val.get("protocolVersion") {
+                                Some(v) => format!(
+                                    "unsupported ACP protocolVersion {v} (client supports {PROTOCOL_VERSION})"
+                                ),
+                                None => format!(
+                                    "missing ACP protocolVersion in initialize response (client supports {PROTOCOL_VERSION})"
+                                ),
+                            };
+                            return Some(AcpEvent::ErrorResponse {
+                                id,
+                                kind: RequestKind::Initialize,
+                                error: RpcError::new(RpcError::INVALID_PARAMS, message),
+                            });
+                        }
                         let capabilities = AgentCapabilities::from_init_result(&val);
                         *self.capabilities.lock() = capabilities.clone();
                         Some(AcpEvent::Initialized { id, capabilities })
                     }
-                    (
-                        RequestKind::SessionNew
-                        | RequestKind::SessionLoad
-                        | RequestKind::SessionResume,
-                        Ok(val),
-                    ) => {
+                    (RequestKind::SessionNew, Ok(val)) => {
+                        let Some(session_id) = val
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                        else {
+                            return Some(AcpEvent::ErrorResponse {
+                                id,
+                                kind,
+                                error: RpcError::new(
+                                    RpcError::INTERNAL,
+                                    "session/new response missing sessionId",
+                                ),
+                            });
+                        };
+                        Some(AcpEvent::SessionCreated {
+                            id,
+                            session_id,
+                            result: val,
+                        })
+                    }
+                    (RequestKind::SessionLoad | RequestKind::SessionResume, Ok(val)) => {
                         let session_id = val
                             .get("sessionId")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or(requested_session_id)
+                            .unwrap_or_default();
+                        if session_id.is_empty() {
+                            return Some(AcpEvent::ErrorResponse {
+                                id,
+                                kind,
+                                error: RpcError::new(
+                                    RpcError::INTERNAL,
+                                    "session load/resume response missing sessionId",
+                                ),
+                            });
+                        }
                         Some(AcpEvent::SessionCreated {
                             id,
                             session_id,
@@ -521,11 +632,21 @@ impl AcpClient {
                         })
                     }
                     (RequestKind::SessionFork, Ok(val)) => {
-                        let session_id = val
+                        let Some(session_id) = val
                             .get("sessionId")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                        else {
+                            return Some(AcpEvent::ErrorResponse {
+                                id,
+                                kind,
+                                error: RpcError::new(
+                                    RpcError::INTERNAL,
+                                    "session/fork response missing sessionId",
+                                ),
+                            });
+                        };
                         Some(AcpEvent::SessionForked {
                             id,
                             session_id,
@@ -696,10 +817,14 @@ mod tests {
                     saw_perm = true;
                 }
                 AcpEvent::PromptCompleted {
-                    stop_reason, quota, ..
+                    stop_reason,
+                    quota,
+                    raw,
+                    ..
                 } => {
                     assert_eq!(stop_reason.as_deref(), Some("end_turn"));
                     assert_eq!(quota.unwrap().total, 120);
+                    assert_eq!(raw["selectedPermission"].as_str(), Some("allow_always"));
                     completed = true;
                     break;
                 }
@@ -749,10 +874,99 @@ mod tests {
             other => panic!("unexpected fork event: {other:?}"),
         }
 
-        // Traffic recorder captured messages without leaking secrets.
-        assert!(client.traffic_since(0).len() >= 6);
+        // Reject empty rewind target instead of sending an uncut fork.
+        assert!(matches!(
+            client.session_fork(&session_id, &cwd, Some(("   ", None, None))),
+            Err(RpcTransportError::InvalidInput(_))
+        ));
+
+        // Load/resume preserve requested session ID when agent omits it.
+        client.session_load("sess-loaded-7", &cwd, vec![]).unwrap();
+        match client.recv_event_timeout(Duration::from_secs(5)).unwrap() {
+            AcpEvent::SessionCreated { session_id, .. } => {
+                assert_eq!(session_id, "sess-loaded-7");
+            }
+            other => panic!("unexpected load event: {other:?}"),
+        }
+        client
+            .session_resume("sess-resumed-8", &cwd, vec![])
+            .unwrap();
+        match client.recv_event_timeout(Duration::from_secs(5)).unwrap() {
+            AcpEvent::SessionCreated { session_id, .. } => {
+                assert_eq!(session_id, "sess-resumed-8");
+            }
+            other => panic!("unexpected resume event: {other:?}"),
+        }
+
+        // Traffic recorder captured messages without leaking prompts, steers, or tool input.
+        let traffic = client.traffic_since(0);
+        assert!(traffic.len() >= 6);
+        for msg in &traffic {
+            for secret in ["run check", "inject this", "idle_steer", "cargo test"] {
+                assert!(
+                    !msg.json.contains(secret),
+                    "traffic cache leaked {secret:?}: {}",
+                    msg.json
+                );
+            }
+        }
 
         let _ = client.session_close(&session_id);
+        let _ = client.shutdown();
+    }
+
+    #[test]
+    fn rejects_unsupported_and_missing_protocol_version() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "read line; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2}}\\n'; read line; printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\\n'",
+        ]);
+        let mut client = AcpClient::spawn(cmd).unwrap();
+        client.initialize("t", "0").unwrap();
+        assert!(matches!(
+            client.recv_event_timeout(Duration::from_secs(5)).unwrap(),
+            AcpEvent::ErrorResponse {
+                kind: RequestKind::Initialize,
+                ..
+            }
+        ));
+        assert!(!client.capabilities().supports_steering);
+        client.initialize("t", "0").unwrap();
+        assert!(matches!(
+            client.recv_event_timeout(Duration::from_secs(5)).unwrap(),
+            AcpEvent::ErrorResponse {
+                kind: RequestKind::Initialize,
+                ..
+            }
+        ));
+        let _ = client.shutdown();
+    }
+
+    #[test]
+    fn skips_ignored_frames_when_draining_events() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '{\"jsonrpc\":\"2.0\",\"method\":\"vendor/unknown\",\"params\":{}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"vendor/unknown2\",\"params\":{}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\\n'; sleep 1",
+        ]);
+        let mut client = AcpClient::spawn(cmd).unwrap();
+        match client.recv_event_timeout(Duration::from_secs(5)).unwrap() {
+            AcpEvent::SessionUpdate { session_id, .. } => assert_eq!(session_id, "s1"),
+            other => panic!("expected SessionUpdate s1, got {other:?}"),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let second = loop {
+            if let Some(ev) = client.try_recv_event() {
+                break ev;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for s2");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        match second {
+            AcpEvent::SessionUpdate { session_id, .. } => assert_eq!(session_id, "s2"),
+            other => panic!("expected SessionUpdate s2, got {other:?}"),
+        }
         let _ = client.shutdown();
     }
 
@@ -786,24 +1000,43 @@ mod tests {
             let params = msg.get("params").unwrap_or(&Value::Null);
 
             match method {
-                "initialize" => send(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": 1,
-                        "agentCapabilities": {
-                            "loadSession": true,
-                            "sessionCapabilities": { "fork": {}, "resume": {}, "close": {} }
-                        },
-                        "_meta": { "steering": { "supported": true } }
-                    }
-                })),
+                "initialize" => {
+                    assert_eq!(
+                        params
+                            .pointer("/_meta/jetbrains/air/capabilities/nativeSubagentSessions")
+                            .and_then(Value::as_bool),
+                        Some(true)
+                    );
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "sessionCapabilities": { "fork": {}, "resume": {}, "close": {} }
+                            },
+                            "_meta": { "steering": { "supported": true } }
+                        }
+                    }));
+                }
                 "session/new" => send(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": { "sessionId": "sess-1" }
                 })),
+                "session/load" | "session/resume" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                })),
                 "session/prompt" => {
+                    // Emit an ignored notification before real updates so recv_event_timeout must skip it.
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "vendor/ignored",
+                        "params": {}
+                    }));
                     send(json!({
                         "jsonrpc": "2.0",
                         "method": "session/update",

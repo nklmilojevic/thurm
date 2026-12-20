@@ -1581,10 +1581,27 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    static let acpSessionMutationTimeout: TimeInterval = 30
+
+    nonisolated static func shouldWithdrawAcpPermission(
+        answeredPromptId: UInt64,
+        pendingPromptId: UInt64?,
+        acpPendingPermissionId: UInt64?,
+        paneInfoPermissionId: UInt64?
+    ) -> Bool {
+        if let pendingPromptId, pendingPromptId != answeredPromptId { return false }
+        if let acpPendingPermissionId, acpPendingPermissionId != answeredPromptId { return false }
+        if let paneInfoPermissionId, paneInfoPermissionId != answeredPromptId { return false }
+        return pendingPromptId == answeredPromptId
+            || acpPendingPermissionId == answeredPromptId
+            || paneInfoPermissionId == answeredPromptId
+    }
+
     private func sendAcpExt(
         pane: PaneKey,
         method: String,
         params: [String: Any],
+        timeout: TimeInterval = Core.mainThreadTimeout,
         completion: (@MainActor @Sendable (String?) -> Void)?
     ) {
         guard let data = try? JSONSerialization.data(withJSONObject: params),
@@ -1593,7 +1610,7 @@ final class AgentStreamStore: ObservableObject {
             completion?("failed to encode ACP request")
             return
         }
-        requestAsync(["Ext": ["method": method, "params": paramsText]], pane.host, Core.mainThreadTimeout) { resp in
+        requestAsync(["Ext": ["method": method, "params": paramsText]], pane.host, timeout) { resp in
             if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                 completion?(err)
                 return
@@ -1624,7 +1641,14 @@ final class AgentStreamStore: ObservableObject {
         }
         sendAcpExt(pane: pane, method: "acp.permission", params: params) { [weak self] err in
             if err == nil {
-                Notifications.shared.withdrawPermission(pane: pane)
+                if let self, Self.shouldWithdrawAcpPermission(
+                    answeredPromptId: promptId,
+                    pendingPromptId: self.pendingPrompts[pane]?.promptId,
+                    acpPendingPermissionId: self.acpStates[pane]?.pendingPermissionId,
+                    paneInfoPermissionId: self.lastKnownPaneInfo[pane]?.agent?.permission
+                ) {
+                    Notifications.shared.withdrawPermission(pane: pane)
+                }
                 if self?.pendingPrompts[pane]?.promptId == promptId {
                     self?.pendingPrompts.removeValue(forKey: pane)
                 }
@@ -1636,15 +1660,59 @@ final class AgentStreamStore: ObservableObject {
     func steerAcpPrompt(
         pane: PaneKey,
         text: String,
+        attachments: [AgentPendingAttachment] = [],
         delivery: AcpPromptDelivery = .interrupt,
         completion: (@MainActor @Sendable (String?) -> Void)? = nil
     ) {
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
-        let params: [String: Any] = [
+        guard !attachments.isEmpty else {
+            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery, completion: completion)
+            return
+        }
+        let epoch = connectionEpoch(pane.host)
+        guard isConnected(pane.host) else {
+            completion?("\(pane.host) is not connected")
+            return
+        }
+        materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
+            guard let self else {
+                completion?("Cancelled")
+                return
+            }
+            guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
+                completion?("\(pane.host) disconnected")
+                return
+            }
+            switch resolvedResult {
+            case .failure(let err):
+                completion?(err.message)
+            case .success(let paths):
+                self.sendAcpSteerRequest(
+                    pane: pane,
+                    text: text,
+                    attachmentPaths: paths,
+                    delivery: delivery,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    private func sendAcpSteerRequest(
+        pane: PaneKey,
+        text: String,
+        attachmentPaths: [String],
+        delivery: AcpPromptDelivery,
+        completion: (@MainActor @Sendable (String?) -> Void)?
+    ) {
+        var params: [String: Any] = [
             "pane": pane.number,
             "text": text,
             "delivery": delivery.rawValue,
         ]
+        if !attachmentPaths.isEmpty {
+            params["attachments"] = attachmentPaths
+        }
         sendAcpExt(pane: pane, method: "acp.steer", params: params, completion: completion)
     }
 
@@ -1661,7 +1729,13 @@ final class AgentStreamStore: ObservableObject {
         if let fingerprint, !fingerprint.isEmpty {
             params["fingerprint"] = fingerprint
         }
-        sendAcpExt(pane: pane, method: "acp.rewind", params: params, completion: completion)
+        sendAcpExt(
+            pane: pane,
+            method: "acp.rewind",
+            params: params,
+            timeout: Self.acpSessionMutationTimeout,
+            completion: completion
+        )
     }
 
     func forkAcpSession(
@@ -1673,7 +1747,13 @@ final class AgentStreamStore: ObservableObject {
         if let messageId, !messageId.isEmpty {
             params["message_id"] = messageId
         }
-        sendAcpExt(pane: pane, method: "acp.fork", params: params, completion: completion)
+        sendAcpExt(
+            pane: pane,
+            method: "acp.fork",
+            params: params,
+            timeout: Self.acpSessionMutationTimeout,
+            completion: completion
+        )
     }
 
     func cancelAcpTurn(

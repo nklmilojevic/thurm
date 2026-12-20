@@ -1365,7 +1365,7 @@ fn same_tab(
     }
 }
 
-fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
+pub(crate) fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
     if let Some(p) = p {
         return Ok(p);
     }
@@ -1387,7 +1387,6 @@ fn run(cli: Cli) -> R {
     let json = cli.json;
     let remote = cli.remote.clone();
     if remote.is_some() {
-        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
         if matches!(
             cli.cmd,
             Cmd::PaneId
@@ -1408,6 +1407,8 @@ fn run(cli: Cli) -> R {
                 | Cmd::Set { .. }
                 | Cmd::Reload
                 | Cmd::Migrate(_)
+                | Cmd::Acp(_)
+                | Cmd::Plain(_)
         ) {
             return Err(
                 "--remote works with commands that talk to a daemon's panes \
@@ -1432,6 +1433,7 @@ fn run(cli: Cli) -> R {
                 "iroh commands manage this machine's local daemon and config; drop --remote".into(),
             );
         }
+        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
@@ -3078,7 +3080,7 @@ fn show(c: &Client, cmd: UiCommand) {
 
 /// Shows a new pane with `cmd` (an `Open` with options), or with `plain` when the app or the
 /// daemon predates it.
-fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
+pub(crate) fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
     match ui(c, cmd) {
         Ok(()) => {}
         // No app came up: `plain` would not be shown either.

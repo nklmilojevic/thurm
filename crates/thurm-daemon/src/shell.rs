@@ -626,18 +626,19 @@ fn build_pane_env(l: &PaneLaunch<'_>) -> Vec<(String, String)> {
         env.push((k.clone(), v.clone()));
     }
     env.extend(l.extra_env.iter().cloned());
-    // Host-controlled ACP shell-interception settings always override `[terminal.env]` and
-    // client `extra_env` so remote/untrusted env cannot enable or suppress interception.
+    // Host-controlled ACP shell-interception settings always override the daemon's inherited
+    // environment, `[terminal.env]`, and client `extra_env` so stale or untrusted env values
+    // cannot enable or suppress interception.
     env.retain(|(k, _)| k != "THURM_ACP_AUTO" && k != "THURM_ACP_KEEP_TUI");
-    if cfg.agents.acp.auto_intercept {
-        env.push(("THURM_ACP_AUTO".into(), "1".into()));
-    }
-    if !cfg.agents.acp.keep_tui.is_empty() {
-        env.push((
-            "THURM_ACP_KEEP_TUI".into(),
-            cfg.agents.acp.keep_tui.join(","),
-        ));
-    }
+    env.push((
+        "THURM_ACP_AUTO".into(),
+        if cfg.agents.acp.auto_intercept {
+            "1".into()
+        } else {
+            String::new()
+        },
+    ));
+    env.push(("THURM_ACP_KEEP_TUI".into(), cfg.agents.acp.keep_tui.join(",")));
     // OSC 7577 token is set after `[terminal.env]` and client `extra_env` so config/clients
     // can never override or share a pane's per-terminal secret token.
     env.retain(|(k, _)| k != ENV_OSC7577_TOKEN);
@@ -1187,6 +1188,73 @@ mod tests {
         let restored = launch(Some((Path::new("/bin/thurmd"), "ab".repeat(16).as_str())));
         assert_eq!(values(&restored, "THURM_RESUME_EXEC"), ["/bin/thurmd"]);
         assert_eq!(values(&restored, "THURM_RESUME_TICKET"), ["ab".repeat(16)]);
+    }
+
+    #[test]
+    fn acp_shell_env_overrides_inherited_and_client_values() {
+        let sock = PathBuf::from("/tmp/s.sock");
+        let mut cfg = Config::default();
+        cfg.terminal.env.insert("THURM_ACP_AUTO".into(), "1".into());
+        cfg.terminal
+            .env
+            .insert("THURM_ACP_KEEP_TUI".into(), "codex".into());
+
+        let values = |env: &[(String, String)], key: &str| {
+            env.iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let disabled = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![
+                    ("THURM_ACP_AUTO".into(), "1".into()),
+                    ("THURM_ACP_KEEP_TUI".into(), "claude".into()),
+                ],
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        )
+        .env;
+        assert_eq!(values(&disabled, "THURM_ACP_AUTO"), [""]);
+        assert_eq!(values(&disabled, "THURM_ACP_KEEP_TUI"), [""]);
+
+        cfg.agents.acp.auto_intercept = true;
+        cfg.agents.acp.keep_tui = vec!["codex".into(), "agy".into()];
+        let enabled = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![
+                    ("THURM_ACP_AUTO".into(), "0".into()),
+                    ("THURM_ACP_KEEP_TUI".into(), "".into()),
+                ],
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        )
+        .env;
+        assert_eq!(values(&enabled, "THURM_ACP_AUTO"), ["1"]);
+        assert_eq!(values(&enabled, "THURM_ACP_KEEP_TUI"), ["codex,agy"]);
     }
 
     #[test]
