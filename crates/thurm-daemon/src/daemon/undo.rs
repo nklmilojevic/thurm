@@ -318,6 +318,7 @@ impl Daemon {
         let unwatch_token = pane.watch_lifecycle.retire();
         st.pty.hangup();
         drop(st);
+        self.acp.close_pane(id);
         self.transcript_watcher.unwatch(id, &unwatch_token);
         self.remove_sealed_file(stale_seal);
         self.remove_persistent_sealed_file(stale_persist);

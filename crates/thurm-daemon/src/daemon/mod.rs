@@ -2467,6 +2467,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
                     | thurm_proto::ext::notice::SCRIPT_LOG
                     | thurm_proto::ext::notice::ACTIONS_CHANGED
                     | thurm_proto::ext::notice::PLUGINS_CHANGED
+                    | thurm_proto::ext::notice::ACP_STATE_CHANGED
             ),
             Event::Attach { .. }
             | Event::AttachChunk { .. }
@@ -4297,6 +4298,8 @@ pub struct Daemon {
     pub(super) clipboard_pool: WorkerPool,
     pub(super) hook_pool: WorkerPool,
     pub(super) agent_stream_pool: WorkerPool,
+    /// Live ACP (Agent Client Protocol) sessions keyed by pane id.
+    pub(crate) acp: Arc<crate::acp::AcpManager>,
     /// OS-native filesystem watcher (`kqueue` / `inotify`) for active subscribed transcripts.
     pub(super) transcript_watcher: Arc<crate::transcript_watch::TranscriptWatcher>,
     /// Single lazily-spawned trailing timer for suppressed 40 ms PTY-output wakes.
@@ -4825,6 +4828,7 @@ impl Daemon {
             ),
             hook_pool: WorkerPool::new("hook", 16, 48),
             agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
+            acp: Arc::new(crate::acp::AcpManager::new()),
             transcript_watcher,
             pty_wake_scheduler,
             started_at: Instant::now(),

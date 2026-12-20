@@ -155,6 +155,22 @@ pub mod method {
     pub const UI_WIDGETS_LIST: &str = "ui.widgets.list";
     /// [`super::PanelActionInvoke`]: invoke a button inside a registered plugin inspector panel.
     pub const UI_PANEL_ACTION: &str = "ui.panel.action";
+    /// List detected and configured ACP agents (`[AcpAgentInfo]`). Read-only.
+    pub const ACP_AGENTS: &str = "acp.agents";
+    /// [`super::AcpStartRequest`]: start a live ACP agent session pane (local-only).
+    pub const ACP_START: &str = "acp.start";
+    /// [`super::AcpSteerRequest`]: submit, steer mid-turn, interrupt, or queue a follow-up prompt.
+    pub const ACP_STEER: &str = "acp.steer";
+    /// [`super::AcpPermissionRequest`]: answer a structured ACP permission prompt by `option_id`.
+    pub const ACP_PERMISSION: &str = "acp.permission";
+    /// [`super::AcpRewindRequest`]: rewind an ACP session to a prior message cut (local-only).
+    pub const ACP_REWIND: &str = "acp.rewind";
+    /// [`super::AcpForkRequest`]: fork an ACP session, optionally at a message cut (local-only).
+    pub const ACP_FORK: &str = "acp.fork";
+    /// `{pane}`: cancel the currently running ACP turn.
+    pub const ACP_CANCEL: &str = "acp.cancel";
+    /// `{pane}`: close and terminate an ACP session (local-only).
+    pub const ACP_CLOSE: &str = "acp.close";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -181,6 +197,8 @@ pub mod notice {
     pub const UI_WIDGETS_CHANGED: &str = "ui.widgets_changed";
     /// [`super::PanelActionNotice`]: an inspector panel button without a named action was clicked.
     pub const UI_PANEL_ACTION: &str = "ui.panel.action";
+    /// [`super::AcpStateNotice`]: ACP session capabilities, permissions, queue, or subagents changed.
+    pub const ACP_STATE_CHANGED: &str = "acp.state_changed";
 }
 
 /// Events of the daemon's own that [`method::EVENTS_SUBSCRIBE`] takes. Each payload has
@@ -1549,6 +1567,165 @@ pub fn validate_panel_action_invoke(invoke: &PanelActionInvoke) -> Result<(), St
     validate_widget_id(&invoke.panel_id)?;
     validate_widget_id(&invoke.button_id)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// ACP (Agent Client Protocol) extension payloads (JSON only; postcard wire format unchanged)
+// ---------------------------------------------------------------------------------------------
+
+/// One ACP agent entry returned by [`method::ACP_AGENTS`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpAgentInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
+    pub source: String,
+    pub available: bool,
+    pub supports_message_cut: bool,
+}
+
+/// Request payload for [`method::ACP_START`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpStartRequest {
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    pub continue_last: bool,
+    pub fork: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub add_dirs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forward_args: Vec<String>,
+    /// Optional existing pane id to bind to; when omitted, the daemon creates a new pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<u64>,
+}
+
+/// Response payload for [`method::ACP_START`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpStartResponse {
+    pub pane: u64,
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub supports_steering: bool,
+    pub supports_fork: bool,
+    pub supports_message_cut: bool,
+}
+
+/// Request payload for [`method::ACP_STEER`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpSteerRequest {
+    pub pane: u64,
+    pub text: String,
+    /// `"interrupt"` (default: steer mid-turn if supported, else cancel + run next) or
+    /// `"follow_up"` (queue until the active turn finishes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+}
+
+/// Response payload for [`method::ACP_STEER`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpSteerResponse {
+    pub lane: String,
+    pub queue_count: usize,
+}
+
+/// One selectable permission option advertised by an ACP session.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpPermissionOptionInfo {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Request payload for [`method::ACP_PERMISSION`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpPermissionRequest {
+    pub pane: u64,
+    pub prompt_id: u64,
+    /// Selected option id; omitted or empty cancels the permission prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Request payload for [`method::ACP_REWIND`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpRewindRequest {
+    pub pane: u64,
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u32>,
+}
+
+/// Request payload for [`method::ACP_FORK`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpForkRequest {
+    pub pane: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u32>,
+}
+
+/// Summary of an ACP subagent attached to a session.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpSubagentInfo {
+    pub id: String,
+    pub name: String,
+    pub task: String,
+    /// `"running"`, `"completed"`, `"failed"`, `"cancelled"`, or `"disconnected"`.
+    pub state: String,
+}
+
+/// Live ACP session state notice broadcast via [`notice::ACP_STATE_CHANGED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpStateNotice {
+    pub pane: u64,
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub supports_steering: bool,
+    pub supports_fork: bool,
+    pub supports_message_cut: bool,
+    pub turn_active: bool,
+    pub stopping: bool,
+    pub queue_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_permission_id: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub permission_options: Vec<AcpPermissionOptionInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<AcpSubagentInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rewindable_message_ids: Vec<String>,
 }
 
 #[cfg(test)]

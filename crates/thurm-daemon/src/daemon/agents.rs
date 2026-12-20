@@ -1093,6 +1093,110 @@ impl Daemon {
         }]
     }
 
+    /// Reset `pane`'s `AgentStream` into live ACP mode and broadcast reset deltas.
+    pub(crate) fn reset_acp_stream(
+        &self,
+        pane_id: PaneId,
+        agent_kind: &str,
+        session_id: Option<&str>,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let mut guard = pane.agent_stream.lock();
+        let cached = guard.get_or_insert_with(|| CachedAgentStream {
+            stream: crate::agent_stream::AgentStream::new(),
+            last_used: Instant::now(),
+        });
+        let (v1, v2) =
+            cached
+                .stream
+                .reset_acp(pane_id, agent_kind.to_owned(), session_id.map(str::to_owned));
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(&pane, v1, v2, None);
+    }
+
+    /// Append a normalized ACP item to `pane`'s `AgentStream` and broadcast incremental deltas.
+    pub(crate) fn push_acp_stream_item(
+        &self,
+        pane_id: PaneId,
+        kind: thurm_proto::AgentItemKind,
+        timestamp_ms: Option<u64>,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let mut guard = pane.agent_stream.lock();
+        let cached = guard.get_or_insert_with(|| CachedAgentStream {
+            stream: crate::agent_stream::AgentStream::new(),
+            last_used: Instant::now(),
+        });
+        let (v1, v2) = cached.stream.push_acp_item(pane_id, kind, timestamp_ms);
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(&pane, v1, v2, None);
+    }
+
+    /// Update `pane`'s `AgentState` from a live ACP session and broadcast `PaneInfo`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_acp_pane_agent(
+        &self,
+        pane_id: PaneId,
+        kind: &str,
+        name: &str,
+        status: thurm_proto::AgentStatus,
+        session_id: Option<&str>,
+        permission: Option<u64>,
+        now_ms: u64,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let mut st = pane.state.lock();
+        let prev = st.info.agent.as_ref();
+        let turns = prev.map_or(0, |a| a.turns)
+            + u32::from(
+                matches!(status, thurm_proto::AgentStatus::Done)
+                    && !matches!(prev.map(|a| a.status), Some(thurm_proto::AgentStatus::Done)),
+            );
+        st.info.agent = Some(thurm_proto::AgentState {
+            updated_at_ms: Some(now_ms),
+            status_since_ms: Some(now_ms),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            status,
+            session_id: session_id
+                .map(str::to_owned)
+                .or_else(|| prev.and_then(|a| a.session_id.clone())),
+            message: None,
+            turn_ms: None,
+            turns,
+            hooked: true,
+            topic: prev.and_then(|a| a.topic.clone()),
+            permission,
+        });
+        self.broadcast_pane_info(&mut st, false);
+    }
+
+    /// Broadcast an `Event::Ext` notice to all connected, non-disconnected clients.
+    pub(crate) fn broadcast_acp_notice(&self, state: &thurm_proto::ext::AcpStateNotice) {
+        let Ok(payload) = serde_json::to_string(state) else {
+            return;
+        };
+        let clients: Vec<_> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| !c.gone.load(Ordering::Relaxed))
+            .cloned()
+            .collect();
+        for c in clients {
+            c.send(ServerMessage::Event(Event::Ext {
+                name: thurm_proto::ext::notice::ACP_STATE_CHANGED.to_owned(),
+                payload: payload.clone(),
+            }));
+        }
+    }
+
     /// Broadcast an incremental `AgentStreamDelta` to subscribed clients while the caller still
     /// holds `pane.agent_stream` (strictly preserving `pane.agent_stream` -> `pane.state` ->
     /// `self.clients` lock order and preventing delta reordering).

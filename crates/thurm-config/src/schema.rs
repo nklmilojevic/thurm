@@ -765,6 +765,9 @@ pub struct AgentsConfig {
     /// uses the built-in suggestions for that provider.
     #[serde(default)]
     pub launcher_models: std::collections::BTreeMap<String, Vec<String>>,
+    /// Optional ACP (Agent Client Protocol) chat backend settings (`[agents.acp]`).
+    #[serde(default)]
+    pub acp: AcpConfig,
 }
 
 impl Default for AgentsConfig {
@@ -781,8 +784,33 @@ impl Default for AgentsConfig {
             launcher_allow_full_access: false,
             launcher_allow_remote_full_access: false,
             launcher_models: std::collections::BTreeMap::new(),
+            acp: AcpConfig::default(),
         }
     }
+}
+
+/// Optional ACP (Agent Client Protocol) agent chat settings (`[agents.acp]`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AcpConfig {
+    /// Opt-in shell interception: when true, interactive `claude`/`codex`/`copilot`/`agy`
+    /// invocations in Thurm shells with shell integration enabled route through ACP chat.
+    pub auto_intercept: bool,
+    /// Built-in agent CLI names to keep in their native TUI even when `auto_intercept` is true.
+    pub keep_tui: Vec<String>,
+    /// User-defined custom ACP agents (`[[agents.acp.custom]]`).
+    pub custom: Vec<CustomAcpAgent>,
+}
+
+/// A custom stdio ACP agent defined in `[agents.acp.custom]`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomAcpAgent {
+    pub id: String,
+    pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Programs other than agents shown with their own icon and name.

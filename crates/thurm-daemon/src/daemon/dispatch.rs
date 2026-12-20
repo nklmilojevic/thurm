@@ -1888,6 +1888,7 @@ impl Daemon {
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
                 if kill_panes {
+                    self.acp.close_all();
                     self.hangup_all_panes();
                 }
                 // `handle` sets `shutdown` after queuing this reply.

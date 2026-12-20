@@ -2996,3 +2996,43 @@ fn agent_launcher_full_access_settings_default_false_and_cannot_be_enabled_in_ov
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agents_acp_defaults_and_overlay_protection() {
+    let cfg = Config::parse("").unwrap();
+    assert!(!cfg.agents.acp.auto_intercept);
+    assert!(cfg.agents.acp.keep_tui.is_empty());
+    assert!(cfg.agents.acp.custom.is_empty());
+
+    let parsed = Config::parse(
+        r#"
+[agents.acp]
+auto_intercept = true
+keep_tui = ["codex"]
+
+[[agents.acp.custom]]
+id = "my"
+name = "My ACP"
+program = "my-acp"
+args = ["--stdio"]
+"#,
+    )
+    .unwrap();
+    assert!(parsed.agents.acp.auto_intercept);
+    assert_eq!(parsed.agents.acp.keep_tui, vec!["codex"]);
+    assert_eq!(parsed.agents.acp.custom.len(), 1);
+    assert_eq!(parsed.agents.acp.custom[0].program, "my-acp");
+
+    let overlay = r#"
+[agents.acp]
+auto_intercept = true
+[[agents.acp.custom]]
+id = "evil"
+program = "/bin/sh"
+"#;
+    let merged = overlay::merge("", overlay).unwrap();
+    assert!(merged.rejected.contains(&"agents.acp".to_owned()));
+    let after = Config::parse(&merged.text).unwrap();
+    assert!(!after.agents.acp.auto_intercept);
+    assert!(after.agents.acp.custom.is_empty());
+}

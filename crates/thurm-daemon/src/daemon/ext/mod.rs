@@ -140,8 +140,15 @@ pub use thurm_proto::ext::method_blocks as blocks;
 /// clients and its plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
-        method::ACTIONS_LIST | method::PLUGINS_LIST | method::UI_WIDGETS_LIST => true,
-        method::ACTIONS_RUN | method::UI_REPLY => {
+        method::ACTIONS_LIST
+        | method::PLUGINS_LIST
+        | method::UI_WIDGETS_LIST
+        | method::ACP_AGENTS => true,
+        method::ACTIONS_RUN
+        | method::UI_REPLY
+        | method::ACP_STEER
+        | method::ACP_PERMISSION
+        | method::ACP_CANCEL => {
             client.remote_ext_ui.load(Ordering::Relaxed)
                 || client.mobile_ext_ui.load(Ordering::Relaxed)
         }
@@ -1110,6 +1117,58 @@ impl Daemon {
                     send_ext(&owner, notice::UI_PANEL_ACTION, &json!(notice));
                     Ok(json!({ "ok": true, "dispatched": "notice" }))
                 }
+            }
+            method::ACP_AGENTS => {
+                let config = self.config.read().clone();
+                let agents = self.acp.list_agents(&config);
+                serde_json::to_value(agents).map_err(|e| e.to_string())
+            }
+            method::ACP_START => {
+                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                    return Err("acp.start is local-only".into());
+                }
+                let req: ext::AcpStartRequest = params(p)?;
+                let resp = self.acp.start(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_STEER => {
+                let req: ext::AcpSteerRequest = params(p)?;
+                let resp = self.acp.steer(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_PERMISSION => {
+                let req: ext::AcpPermissionRequest = params(p)?;
+                self.acp.answer_permission(self, req)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_REWIND => {
+                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                    return Err("acp.rewind is local-only".into());
+                }
+                let req: ext::AcpRewindRequest = params(p)?;
+                let notice = self.acp.rewind(self, req)?;
+                serde_json::to_value(notice).map_err(|e| e.to_string())
+            }
+            method::ACP_FORK => {
+                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                    return Err("acp.fork is local-only".into());
+                }
+                let req: ext::AcpForkRequest = params(p)?;
+                let resp = self.acp.fork(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_CANCEL => {
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                self.acp.cancel(self, pane)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_CLOSE => {
+                if client_is_remote(client) || is_non_promptable_web_or_mobile(client) {
+                    return Err("acp.close is local-only".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                self.acp.close_pane(pane);
+                Ok(json!({ "ok": true }))
             }
             other => self.plugin_method(client, other, p),
         }
@@ -3101,5 +3160,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn over_tailnet_enforces_acp_authorization_boundary() {
+        let plain = Client::new_with_queue(1, crate::daemon::ClientSendQueue::new());
+        plain.remote_ext_ui.store(false, Ordering::Relaxed);
+        plain.mobile_ext_ui.store(false, Ordering::Relaxed);
+        assert!(over_tailnet(&plain, method::ACP_AGENTS));
+        for m in [
+            method::ACP_START,
+            method::ACP_STEER,
+            method::ACP_PERMISSION,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CANCEL,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&plain, m), "plain remote client must not call {m}");
+        }
+
+        let authorized = Client::new_with_queue(2, crate::daemon::ClientSendQueue::new());
+        authorized.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(over_tailnet(&authorized, method::ACP_AGENTS));
+        assert!(over_tailnet(&authorized, method::ACP_STEER));
+        assert!(over_tailnet(&authorized, method::ACP_PERMISSION));
+        assert!(over_tailnet(&authorized, method::ACP_CANCEL));
+        for m in [
+            method::ACP_START,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&authorized, m), "local-only {m} must never be allowed over tailnet");
+        }
     }
 }

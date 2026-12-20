@@ -564,6 +564,8 @@ pub struct AgentStream {
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
+    /// True when the stream is driven directly by a live ACP session rather than tailing a JSONL file.
+    acp_mode: bool,
     pub(crate) media_store: AgentMediaStore,
 }
 
@@ -585,6 +587,7 @@ impl Default for AgentStream {
             tool_names_order: VecDeque::new(),
             agy_pending_calls: VecDeque::new(),
             codex_saw_response_assistant: false,
+            acp_mode: false,
             media_store: AgentMediaStore::default(),
         }
     }
@@ -667,6 +670,9 @@ impl AgentStream {
         source: Option<TranscriptSource>,
         cwd: Option<&str>,
     ) -> Option<(AgentStreamDelta, AgentStreamV2Delta)> {
+        if self.acp_mode {
+            return None;
+        }
         let changed = match (&self.source, &source) {
             (Some(a), Some(b)) => a.path != b.path || a.agent_kind != b.agent_kind,
             (None, None) => false,
@@ -844,12 +850,100 @@ impl AgentStream {
         }
     }
 
+    /// Reset this stream into live ACP mode and emit reset deltas for v1/v2 subscribers.
+    pub fn reset_acp(
+        &mut self,
+        pane: PaneId,
+        agent_kind: String,
+        session_id: Option<String>,
+    ) -> (AgentStreamDelta, AgentStreamV2Delta) {
+        self.reset(Some(TranscriptSource {
+            agent_kind: agent_kind.clone(),
+            session_id: session_id.clone(),
+            path: PathBuf::new(),
+        }));
+        self.acp_mode = true;
+        let v1 = AgentStreamDelta {
+            pane,
+            supported: true,
+            agent_kind: Some(agent_kind.clone()),
+            session_id: session_id.clone(),
+            reset: true,
+            items: Vec::new(),
+            has_more: false,
+            total_items: 0,
+        };
+        let v2 = AgentStreamV2Delta {
+            pane,
+            supported: true,
+            agent_kind: Some(agent_kind),
+            session_id,
+            reset: true,
+            items: Vec::new(),
+            has_more: false,
+            total_items: 0,
+        };
+        (v1, v2)
+    }
+
+    /// Append a normalized item from a live ACP session and return incremental v1/v2 deltas.
+    pub fn push_acp_item(
+        &mut self,
+        pane: PaneId,
+        kind: AgentItemKind,
+        timestamp_ms: Option<u64>,
+    ) -> (AgentStreamDelta, AgentStreamV2Delta) {
+        self.acp_mode = true;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let item = AgentItemV2 {
+            seq: self.next_seq,
+            timestamp_ms,
+            kind,
+            attachments: Vec::new(),
+        };
+        let stored = StoredAgentItem {
+            item: item.clone(),
+            v1_text: None,
+        };
+        if self.items.len() >= self.max_stored_items {
+            self.items.pop_front();
+        }
+        self.items.push_back(stored.clone());
+        let has_more = self.items.front().is_some_and(|i| i.item.seq > 1);
+        let agent_kind = self.source.as_ref().map(|s| s.agent_kind.clone());
+        let session_id = self.source.as_ref().and_then(|s| s.session_id.clone());
+        let v1 = AgentStreamDelta {
+            pane,
+            supported: true,
+            agent_kind: agent_kind.clone(),
+            session_id: session_id.clone(),
+            reset: false,
+            items: vec![stored.into_v1()],
+            has_more,
+            total_items: self.next_seq,
+        };
+        let v2 = AgentStreamV2Delta {
+            pane,
+            supported: true,
+            agent_kind,
+            session_id,
+            reset: false,
+            items: vec![item],
+            has_more,
+            total_items: self.next_seq,
+        };
+        (v1, v2)
+    }
+
     fn page_stored(
         &mut self,
         before_seq: Option<u64>,
         limit: Option<u32>,
         cwd: Option<&str>,
     ) -> (Vec<StoredAgentItem>, bool) {
+        if self.acp_mode {
+            return self.slice_stored(before_seq, limit);
+        }
         let Some(bs) = before_seq else {
             return self.slice_stored(None, limit);
         };
@@ -967,6 +1061,7 @@ impl AgentStream {
         self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
+        self.acp_mode = false;
         self.media_store.clear();
     }
 
