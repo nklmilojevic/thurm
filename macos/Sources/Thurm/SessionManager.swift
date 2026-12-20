@@ -2174,7 +2174,9 @@ final class SessionManager: NSObject, CoreDelegate {
                     if Extensions.shared.finishPendingTabClose(
                         key: outcome.key,
                         succeeded: finalSucceeded,
-                        superseded: finalSuperseded
+                        superseded: finalSuperseded,
+                        sinceConnection: outcome.connection,
+                        sinceReopenGeneration: outcome.reopenGeneration
                     ) {
                         deferredSucceededKeys.append(outcome.key)
                     }

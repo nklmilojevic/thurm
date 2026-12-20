@@ -72,9 +72,13 @@ final class Extensions {
         var lastKeyErrorByBlock: [String: (message: String, uptime: TimeInterval)] = [:]
     }
 
+    private struct DeferredTabClose {
+        let connection: Int
+        let reopenGeneration: UInt64
+    }
     private var hosts: [HostId: HostState] = [:]
     private var pendingTabCloseCounts: [PluginBlockKey: Int] = [:]
-    private var deferredClosedDuringTabClose: Set<PluginBlockKey> = []
+    private var deferredClosedDuringTabClose: [PluginBlockKey: DeferredTabClose] = [:]
     /// Observes nonmodal block key delivery errors (tests).
     var onBlockKeyError: ((_ host: HostId, _ id: String, _ message: String) -> Void)?
     /// The host whose pane currently holds focus; drives which host's actions/bindings populate
@@ -625,7 +629,7 @@ final class Extensions {
         let wasClosed = hosts[host]?.blocksClosedWithoutSeq.contains(info.id) == true
             || (hosts[host]?.blocksEventSeq[info.id] != nil && blocksByHost[host]?[info.id] == nil)
         let key = PluginBlockKey(host: host, id: info.id)
-        let hadDeferredClose = deferredClosedDuringTabClose.remove(key) != nil
+        let hadDeferredClose = deferredClosedDuringTabClose.removeValue(forKey: key) != nil
         if wasClosed || hadDeferredClose {
             hosts[host, default: HostState()].blocksReopenGeneration[info.id, default: 0] &+= 1
         }
@@ -814,10 +818,19 @@ final class Extensions {
 
     /// Finishes one pending tab-close RPC for `key`. Returns `true` if a permanent `block_closed`
     /// notice arrived while the close was pending and still needs UI removal after the caller
-    /// decides whether to complete the tab close. On failure after a deferred notice, marks
-    /// mounted placements unavailable so the user can retry or remove them explicitly.
+    /// decides whether to complete the tab close. A permanent close for a replacement block
+    /// (newer reopen generation or connection than when the close started) is still flushed even
+    /// if the original RPC was superseded or failed, as long as no live instance remains. On
+    /// failure after a deferred notice for the original block, marks mounted placements unavailable
+    /// so the user can retry or remove them explicitly.
     @discardableResult
-    func finishPendingTabClose(key: PluginBlockKey, succeeded: Bool, superseded: Bool = false) -> Bool {
+    func finishPendingTabClose(
+        key: PluginBlockKey,
+        succeeded: Bool,
+        superseded: Bool = false,
+        sinceConnection: Int? = nil,
+        sinceReopenGeneration: UInt64? = nil
+    ) -> Bool {
         if let count = pendingTabCloseCounts[key] {
             if count <= 1 {
                 pendingTabCloseCounts.removeValue(forKey: key)
@@ -827,8 +840,20 @@ final class Extensions {
         }
         let stillPending = pendingTabCloseCounts[key, default: 0] > 0
         guard !stillPending else { return false }
-        let hadDeferredClose = deferredClosedDuringTabClose.remove(key) != nil
-        guard hadDeferredClose, !superseded else { return false }
+        guard let deferred = deferredClosedDuringTabClose.removeValue(forKey: key) else {
+            return false
+        }
+        let isReplacementClose: Bool
+        if let sinceReopenGeneration {
+            let connectionChanged = sinceConnection.map { deferred.connection != $0 } ?? false
+            isReplacementClose = deferred.reopenGeneration > sinceReopenGeneration || connectionChanged
+        } else {
+            isReplacementClose = false
+        }
+        if isReplacementClose {
+            return blocksByHost[key.effectiveHost]?[key.id] == nil
+        }
+        guard !superseded else { return false }
         if !succeeded {
             markBlockUnavailable(id: key.id, host: key.effectiveHost)
             return false
@@ -1293,7 +1318,10 @@ final class Extensions {
                 } else {
                     let key = PluginBlockKey(host: host, id: id)
                     if pendingTabCloseCounts[key, default: 0] > 0 {
-                        deferredClosedDuringTabClose.insert(key)
+                        deferredClosedDuringTabClose[key] = DeferredTabClose(
+                            connection: hostConnection(host),
+                            reopenGeneration: hosts[host]?.blocksReopenGeneration[id] ?? 0
+                        )
                     } else {
                         notifyBlockClosed(id: id, host: host)
                     }

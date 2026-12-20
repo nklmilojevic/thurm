@@ -1669,4 +1669,134 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertFalse(c.content.containsPluginBlock(specB.id, host: host), "sibling block B's deferred close must be flushed")
         XCTAssertNil(ext.pluginBlock(id: specB.id, host: host), "sibling block B must remain removed from cache")
     }
+
+    func testReplacementClosedAfterSupersededReplyIsFlushedWhenSiblingCompletes() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let host = "superseded-replacement-close-host"
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: host)
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletions: [String: (Any?, String?) -> Void] = [:]
+        ext.performExtCall = { method, params, _, _, completion in
+            if method == "blocks.close", let dict = params as? [String: Any], let id = dict["id"] as? String, let completion {
+                closeCompletions[id] = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let specA = PluginBlockSpec(id: "blk-a", plugin: "plugin:demo", kind: "notes", title: "Original A", host: host)
+        let specB = PluginBlockSpec(id: "blk-b", plugin: "plugin:demo", kind: "notes", title: "Original B", host: host)
+        let specC = PluginBlockSpec(id: "blk-c", plugin: "plugin:demo", kind: "notes", title: "Survivor C", host: host)
+        let keyA = PluginBlockKey(host: host, id: specA.id)
+        let keyB = PluginBlockKey(host: host, id: specB.id)
+        let ws = manager.makeWorkspace(name: "superseded-replacement-close-ws")
+        let layout = TabLayout(
+            root: .split(
+                dir: .right,
+                ratio: 0.5,
+                first: .pluginBlock(specA),
+                second: .split(dir: .down, ratio: 0.5, first: .pluginBlock(specB), second: .pluginBlock(specC))
+            ),
+            focused: 0,
+            focusedPluginBlock: specA.id,
+            focusedPluginBlockHost: host
+        )
+        let c = manager.makeController(tabs: [TabItem(layout: layout)], frame: nil)
+        c.workspaceID = ws.id
+
+        for (spec, seq) in [(specA, 2), (specB, 3), (specC, 4)] {
+            ext.handle([
+                "name": "block_updated",
+                "payload": JSON.encode([
+                    "id": spec.id,
+                    "plugin": spec.plugin,
+                    "kind": spec.kind,
+                    "title": spec.title,
+                    "has_rendered": true,
+                    "updated_seq": seq,
+                ]),
+            ], host: host)
+        }
+
+        // 1. Start closePluginBlocksForTabClose for blocks A and B in one tab.
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([keyA, keyB]) { ok in
+            closeResult = ok
+        }
+        let closeA = try XCTUnwrap(closeCompletions[specA.id])
+        let closeB = try XCTUnwrap(closeCompletions[specB.id])
+
+        // 2. Deliver A's permanent close notice and same-ID reopen notice before A's reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 6]),
+        ], host: host)
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": specA.id,
+                "plugin": specA.plugin,
+                "kind": specA.kind,
+                "title": "Reopened A",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: host)
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+
+        // 3. Deliver A's old close success reply (.superseded).
+        closeA(["ok": true], nil)
+        XCTAssertNil(closeResult, "tab close must wait for sibling block B")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host))
+
+        // 4. Deliver a permanent block_closed notice for A's replacement while B is still pending.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 8]),
+        ], host: host)
+        XCTAssertNil(ext.pluginBlock(id: specA.id, host: host))
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host), "close remains deferred until sibling B finishes")
+
+        // 5. Deliver B's permanent close notice and success reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specB.id, "seq": 10]),
+        ], host: host)
+        closeB(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "superseded original RPC must not report full tab close success")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertFalse(c.isClosed, "stale superseded close must not tear down the whole tab")
+        XCTAssertFalse(c.content.containsPluginBlock(specA.id, host: host), "A's closed replacement placement must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specA.id, host: host), "A's closed replacement must remain removed from cache")
+        XCTAssertFalse(c.content.containsPluginBlock(specB.id, host: host), "sibling block B's deferred close must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specB.id, host: host), "sibling block B must remain removed from cache")
+        XCTAssertTrue(c.content.containsPluginBlock(specC.id, host: host), "unrelated sibling block C must stay mounted")
+    }
 }
