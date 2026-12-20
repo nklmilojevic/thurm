@@ -1410,7 +1410,7 @@ impl Terminal {
         }
     }
 
-    #[cfg(feature = "flow-cards")]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "flow-cards"))]
     fn max_live_flow_card_abs_row(&self) -> Option<usize> {
         self.flow_cards
             .iter()
