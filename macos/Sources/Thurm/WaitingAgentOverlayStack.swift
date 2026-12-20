@@ -72,9 +72,12 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
     let agentName: String
     let title: String
     let detail: String
-    /// Authoritative daemon waiting-episode marker (`agent.updatedAtMs`) for fallback prompts
+    /// Authoritative daemon waiting-episode marker (`agent.statusSinceMs`) for fallback prompts
     /// (`.question` / `.oscPermission`), used to confirm unchanged episodes across reconnects.
     let daemonMarker: UInt64?
+    /// Leading OSC 7501 program record identifier (`info.leadProgram?.id`) when present, so a
+    /// different blocking record cannot inherit a prior deferral across reconnects.
+    let oscRecordId: String?
 
     var isOSCPermission: Bool {
         if case .oscPermission = promptIdentity.kind { return true }
@@ -93,7 +96,8 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         agentName: String,
         title: String,
         detail: String,
-        daemonMarker: UInt64? = nil
+        daemonMarker: UInt64? = nil,
+        oscRecordId: String? = nil
     ) {
         self.pane = pane
         self.kind = kind
@@ -111,6 +115,7 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         self.title = TerminalURLPolicy.sanitizedDisplayString(title, maxScalars: Self.maxTitleScalars)
         self.detail = TerminalURLPolicy.sanitizedDisplayString(detail, maxScalars: Self.maxDetailScalars)
         self.daemonMarker = (daemonMarker ?? 0) > 0 ? daemonMarker : nil
+        self.oscRecordId = oscRecordId
     }
 
     func waitAgeLabel(now: Date = Date()) -> String {
@@ -167,15 +172,23 @@ struct BringToMiddleState: Equatable, Sendable {
         let kind: ActiveEpisode.Kind
     }
 
+    struct FallbackSnapshot: Equatable, Sendable {
+        let daemonMarker: UInt64
+        let oscRecordId: String?
+        let detail: String
+    }
+
     struct SuspendedFallbackDeferral: Equatable, Sendable {
         let daemonMarker: UInt64
+        let oscRecordId: String?
+        let detail: String
         let firstSeenAt: Date?
     }
 
     private(set) var stack: [WaitingAgentCandidate] = []
     private(set) var pending: [WaitingAgentCandidate] = []
     private(set) var deferredIdentities: Set<WaitingPromptIdentity> = []
-    private(set) var fallbackMarkers: [WaitingPromptIdentity: UInt64] = [:]
+    private(set) var fallbackMarkers: [WaitingPromptIdentity: FallbackSnapshot] = [:]
     private(set) var suspendedFallbackDeferrals: [FallbackKey: SuspendedFallbackDeferral] = [:]
     private(set) var manuallyPeekedIdentities: Set<WaitingPromptIdentity> = []
     private(set) var pinnedFrontPane: PaneKey?
@@ -243,7 +256,8 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: candidate.agentName,
                 title: candidate.title,
                 detail: candidate.detail,
-                daemonMarker: candidate.daemonMarker
+                daemonMarker: candidate.daemonMarker,
+                oscRecordId: candidate.oscRecordId
             )
         }
     }
@@ -275,11 +289,13 @@ struct BringToMiddleState: Equatable, Sendable {
         if !unavailableHosts.isEmpty {
             for identity in deferredIdentities where unavailableHosts.contains(identity.pane.host) {
                 guard let fallbackKind = identity.fallbackKind,
-                      let marker = fallbackMarkers[identity]
+                      let snapshot = fallbackMarkers[identity]
                 else { continue }
                 suspendedFallbackDeferrals[FallbackKey(pane: identity.pane, kind: fallbackKind)] =
                     SuspendedFallbackDeferral(
-                        daemonMarker: marker,
+                        daemonMarker: snapshot.daemonMarker,
+                        oscRecordId: snapshot.oscRecordId,
+                        detail: snapshot.detail,
                         firstSeenAt: firstSeenAt[identity]
                     )
             }
@@ -295,9 +311,15 @@ struct BringToMiddleState: Equatable, Sendable {
                 $0.pane == key.pane
                     && $0.promptIdentity.fallbackKind == key.kind
                     && $0.daemonMarker == suspended.daemonMarker
+                    && $0.oscRecordId == suspended.oscRecordId
+                    && $0.detail == suspended.detail
             }) {
                 deferredIdentities.insert(match.promptIdentity)
-                fallbackMarkers[match.promptIdentity] = suspended.daemonMarker
+                fallbackMarkers[match.promptIdentity] = FallbackSnapshot(
+                    daemonMarker: suspended.daemonMarker,
+                    oscRecordId: suspended.oscRecordId,
+                    detail: suspended.detail
+                )
                 if let savedSince = suspended.firstSeenAt {
                     firstSeenAt[match.promptIdentity] = savedSince
                 }
@@ -310,7 +332,11 @@ struct BringToMiddleState: Equatable, Sendable {
             }
             if candidate.promptIdentity.fallbackKind != nil {
                 if let marker = candidate.daemonMarker {
-                    fallbackMarkers[candidate.promptIdentity] = marker
+                    fallbackMarkers[candidate.promptIdentity] = FallbackSnapshot(
+                        daemonMarker: marker,
+                        oscRecordId: candidate.oscRecordId,
+                        detail: candidate.detail
+                    )
                 } else {
                     fallbackMarkers.removeValue(forKey: candidate.promptIdentity)
                 }
@@ -439,7 +465,11 @@ struct BringToMiddleState: Equatable, Sendable {
         let card = stack.removeFirst()
         deferredIdentities.insert(card.promptIdentity)
         if card.promptIdentity.fallbackKind != nil, let marker = card.daemonMarker {
-            fallbackMarkers[card.promptIdentity] = marker
+            fallbackMarkers[card.promptIdentity] = FallbackSnapshot(
+                daemonMarker: marker,
+                oscRecordId: card.oscRecordId,
+                detail: card.detail
+            )
         }
         manuallyPeekedIdentities.remove(card.promptIdentity)
         pending.removeAll { $0.promptIdentity == card.promptIdentity }
@@ -523,7 +553,11 @@ struct BringToMiddleState: Equatable, Sendable {
         deferredIdentities.remove(target.promptIdentity)
         manuallyPeekedIdentities.insert(target.promptIdentity)
         if target.promptIdentity.fallbackKind != nil, let marker = target.daemonMarker {
-            fallbackMarkers[target.promptIdentity] = marker
+            fallbackMarkers[target.promptIdentity] = FallbackSnapshot(
+                daemonMarker: marker,
+                oscRecordId: target.oscRecordId,
+                detail: target.detail
+            )
         }
         switch target.promptIdentity.kind {
         case .question(let episode, _):
@@ -550,7 +584,8 @@ struct BringToMiddleState: Equatable, Sendable {
             agentName: target.agentName,
             title: target.title,
             detail: target.detail,
-            daemonMarker: target.daemonMarker
+            daemonMarker: target.daemonMarker,
+            oscRecordId: target.oscRecordId
         )
         nextStack.append(resolved)
         pinnedFrontPane = resolved.pane
@@ -624,6 +659,9 @@ struct BringToMiddleState: Equatable, Sendable {
             if let matchingCachedPrompt {
                 return matchingCachedPrompt.receivedAt
             }
+            if let ms = agent.statusSinceMs, ms > 0 {
+                return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+            }
             if let ms = agent.updatedAtMs, ms > 0 {
                 return Date(timeIntervalSince1970: Double(ms) / 1000.0)
             }
@@ -669,7 +707,7 @@ struct BringToMiddleState: Equatable, Sendable {
 
         if agent.status == .needsInput && info.blockedKind == .permission {
             // OSC 7501 blocked=permission without a numeric daemon prompt id.
-            let daemonMarker: UInt64? = (agent.updatedAtMs ?? 0) > 0 ? agent.updatedAtMs : nil
+            let daemonMarker: UInt64? = (agent.statusSinceMs ?? 0) > 0 ? agent.statusSinceMs : nil
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .permission,
@@ -685,12 +723,13 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: safeAgentName,
                 title: safeTitle,
                 detail: safeDetail,
-                daemonMarker: daemonMarker
+                daemonMarker: daemonMarker,
+                oscRecordId: info.leadProgram?.id
             )
         }
 
         if agent.status == .needsInput || info.blockedKind == .question {
-            let daemonMarker: UInt64? = (agent.updatedAtMs ?? 0) > 0 ? agent.updatedAtMs : nil
+            let daemonMarker: UInt64? = (agent.statusSinceMs ?? 0) > 0 ? agent.statusSinceMs : nil
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .question,
@@ -706,7 +745,8 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: safeAgentName,
                 title: safeTitle,
                 detail: safeDetail,
-                daemonMarker: daemonMarker
+                daemonMarker: daemonMarker,
+                oscRecordId: info.leadProgram?.id
             )
         }
 

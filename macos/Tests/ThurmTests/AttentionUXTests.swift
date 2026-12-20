@@ -19,7 +19,10 @@ final class AttentionUXTests: XCTestCase {
         status: String = "NeedsInput",
         permission: UInt64? = nil,
         message: String? = nil,
+        topic: String? = nil,
+        turnMs: UInt64? = nil,
         blockedKind: String? = nil,
+        programId: String = "",
         updatedAtMs: UInt64? = nil,
         statusSinceMs: UInt64? = nil
     ) throws -> PaneInfo {
@@ -31,12 +34,12 @@ final class AttentionUXTests: XCTestCase {
             "title": "pane-\(id)",
         ]
         if let blockedKind {
-            json["programs"] = [
-                [
-                    "state": "blocked",
-                    "kind": blockedKind,
-                ],
+            var prog: [String: Any] = [
+                "state": "blocked",
+                "kind": blockedKind,
             ]
+            if !programId.isEmpty { prog["id"] = programId }
+            json["programs"] = [prog]
         }
         if let agentKind {
             var agent: [String: Any] = [
@@ -48,11 +51,15 @@ final class AttentionUXTests: XCTestCase {
             ]
             if let permission { agent["permission"] = NSNumber(value: permission) }
             if let message { agent["message"] = message }
-            if let statusSinceMs { agent["status_since_ms"] = NSNumber(value: statusSinceMs) }
+            if let topic { agent["topic"] = topic }
+            if let turnMs { agent["turn_ms"] = NSNumber(value: turnMs) }
             json["agent"] = agent
         }
-        if let updatedAtMs {
-            return try XCTUnwrap(PaneInfo(json: ["info": json, "updated_at_ms": NSNumber(value: updatedAtMs)], host: host))
+        if updatedAtMs != nil || statusSinceMs != nil {
+            var wrapper: [String: Any] = ["info": json]
+            if let updatedAtMs { wrapper["updated_at_ms"] = NSNumber(value: updatedAtMs) }
+            if let statusSinceMs { wrapper["status_since_ms"] = NSNumber(value: statusSinceMs) }
+            return try XCTUnwrap(PaneInfo(json: wrapper, host: host))
         }
         return try XCTUnwrap(PaneInfo(json: json, host: host))
     }
@@ -1871,7 +1878,8 @@ final class AttentionUXTests: XCTestCase {
         var connected = Set<HostId>([remoteHost])
         let qInfo = try makePaneInfo(
             host: remoteHost, id: 11, status: "NeedsInput", permission: nil,
-            message: "Still there?", blockedKind: "question", updatedAtMs: 31_001_000
+            message: "Still there?", blockedKind: "question",
+            updatedAtMs: 31_001_000, statusSinceMs: 31_001_000
         )
         var activeInfos: [PaneInfo] = [qInfo]
 
@@ -1934,7 +1942,8 @@ final class AttentionUXTests: XCTestCase {
         var connected = Set<HostId>([remoteHost])
         let oscInfo = try makePaneInfo(
             host: remoteHost, id: 12, status: "NeedsInput", permission: nil,
-            message: "Approve shell command?", blockedKind: "permission", updatedAtMs: 32_002_000
+            message: "Approve shell command?", blockedKind: "permission",
+            programId: "hook-1", updatedAtMs: 32_002_000, statusSinceMs: 32_002_000
         )
 
         let coord = makeReconnectCoordinator(
@@ -1984,11 +1993,13 @@ final class AttentionUXTests: XCTestCase {
         var connected = Set<HostId>([remoteHost])
         let qOld = try makePaneInfo(
             host: remoteHost, id: 13, status: "NeedsInput", permission: nil,
-            message: "Still there?", blockedKind: "question", updatedAtMs: 33_001_000
+            message: "Still there?", blockedKind: "question",
+            updatedAtMs: 33_001_000, statusSinceMs: 33_001_000
         )
         let qReplaced = try makePaneInfo(
             host: remoteHost, id: 13, status: "NeedsInput", permission: nil,
-            message: "Still there?", blockedKind: "question", updatedAtMs: 33_001_001
+            message: "Still there?", blockedKind: "question",
+            updatedAtMs: 33_001_001, statusSinceMs: 33_001_001
         )
         var activeInfos: [PaneInfo] = [qOld]
 
@@ -2037,11 +2048,13 @@ final class AttentionUXTests: XCTestCase {
         var connected = Set<HostId>([remoteHost])
         let oscOld = try makePaneInfo(
             host: remoteHost, id: 14, status: "NeedsInput", permission: nil,
-            message: "Approve shell command?", blockedKind: "permission", updatedAtMs: 34_002_000
+            message: "Approve shell command?", blockedKind: "permission",
+            programId: "hook-1", updatedAtMs: 34_002_000, statusSinceMs: 34_002_000
         )
         let oscReplaced = try makePaneInfo(
             host: remoteHost, id: 14, status: "NeedsInput", permission: nil,
-            message: "Approve shell command?", blockedKind: "permission", updatedAtMs: 34_002_001
+            message: "Approve shell command?", blockedKind: "permission",
+            programId: "hook-1", updatedAtMs: 34_002_001, statusSinceMs: 34_002_001
         )
         var activeInfos: [PaneInfo] = [oscOld]
 
@@ -2129,6 +2142,132 @@ final class AttentionUXTests: XCTestCase {
         connected.insert(remoteHost)
         coord.refresh(now: t0.addingTimeInterval(15))
         XCTAssertEqual(coord.state.stack.map(\.promptIdentity), [osc2Identity, q2Identity])
+    }
+
+    func testDeferredQuestionStaysDeferredWhenOnlyMetadataChangesOffline() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(936)),
+            focused: PaneKey.local(936),
+            zoomed: nil,
+            title: "Reconnect Metadata Only",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-q-metadata"
+        let qPane = PaneKey(remoteHost, 17)
+        let t0 = Date(timeIntervalSince1970: 36_000)
+        var connected = Set<HostId>([remoteHost])
+        let qBefore = try makePaneInfo(
+            host: remoteHost, id: 17, status: "NeedsInput", permission: nil,
+            message: "Which approach?", topic: "Old topic", turnMs: 1_200,
+            blockedKind: "question", updatedAtMs: 36_001_000, statusSinceMs: 36_001_000
+        )
+        let qAfterMetadata = try makePaneInfo(
+            host: remoteHost, id: 17, status: "NeedsInput", permission: nil,
+            message: "Which approach?", topic: "Renamed topic", turnMs: 4_500,
+            blockedKind: "question", updatedAtMs: 36_009_999, statusSinceMs: 36_001_000
+        )
+        var activeInfos: [PaneInfo] = [qBefore]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        let q1Identity = WaitingPromptIdentity(pane: qPane, kind: .question(episode: 1, detail: "Which approach?"))
+        let q2Identity = WaitingPromptIdentity(pane: qPane, kind: .question(episode: 2, detail: "Which approach?"))
+
+        coord.refresh(now: t0)
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, q1Identity)
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Only topic, turnMs, and updatedAtMs changed; statusSinceMs and detail match -> stay deferred.
+        activeInfos = [qAfterMetadata]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(15))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
+        XCTAssertTrue(coord.state.deferredIdentities.contains(q2Identity))
+        XCTAssertEqual(coord.state.firstSeenAt[q2Identity], Date(timeIntervalSince1970: 36_001))
+
+        // Confirm PaneStatus decoding preserves statusSinceMs while older payloads stay nil.
+        XCTAssertTrue(PaneInfo.singleVariantNames.contains("PaneStatus"))
+        XCTAssertTrue(PaneInfo.listVariantNames.contains("PanesWithStatus"))
+        XCTAssertEqual(qAfterMetadata.agent?.statusSinceMs, 36_001_000)
+        let legacyInfo = try makePaneInfo(
+            host: remoteHost, id: 18, status: "NeedsInput", permission: nil,
+            message: "Old daemon?", blockedKind: "question", updatedAtMs: 36_001_000
+        )
+        XCTAssertNil(legacyInfo.agent?.statusSinceMs)
+    }
+
+    func testDeferredOSCPermissionSurfacesWhenLeadRecordChangesOffline() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(937)),
+            focused: PaneKey.local(937),
+            zoomed: nil,
+            title: "Reconnect OSC Lead Record Change",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-osc-record-change"
+        let oscPane = PaneKey(remoteHost, 19)
+        let t0 = Date(timeIntervalSince1970: 37_000)
+        var connected = Set<HostId>([remoteHost])
+        let oscFirst = try makePaneInfo(
+            host: remoteHost, id: 19, status: "NeedsInput", permission: nil,
+            message: "Approve shell command?", topic: "Deploy",
+            blockedKind: "permission", programId: "hook-alpha",
+            updatedAtMs: 37_002_000, statusSinceMs: 37_002_000
+        )
+        let oscDifferentRecord = try makePaneInfo(
+            host: remoteHost, id: 19, status: "NeedsInput", permission: nil,
+            message: "Approve shell command?", topic: "Deploy",
+            blockedKind: "permission", programId: "hook-beta",
+            updatedAtMs: 37_002_000, statusSinceMs: 37_002_000
+        )
+        var activeInfos: [PaneInfo] = [oscFirst]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        let osc1Identity = WaitingPromptIdentity(pane: oscPane, kind: .oscPermission(episode: 1, detail: "Approve shell command?"))
+        let osc2Identity = WaitingPromptIdentity(pane: oscPane, kind: .oscPermission(episode: 2, detail: "Approve shell command?"))
+        let fallbackKey = BringToMiddleState.FallbackKey(pane: oscPane, kind: .oscPermission)
+
+        coord.refresh(now: t0)
+        XCTAssertEqual(coord.state.frontCard?.promptIdentity, osc1Identity)
+        coord.deferFront(restoreFocus: false)
+
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.oscRecordId, "hook-alpha")
+
+        // Identical text, metadata, and statusSinceMs, but a different leadProgram.id -> MUST surface.
+        activeInfos = [oscDifferentRecord]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(15))
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
+        XCTAssertEqual(coord.state.stack.map(\.promptIdentity), [osc2Identity])
+        XCTAssertFalse(coord.state.deferredIdentities.contains(osc2Identity))
     }
 
     func testRemoteWaitingCardsHiddenWhileReconciliationPending() throws {

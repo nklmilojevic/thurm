@@ -73,6 +73,9 @@ pub struct AgentTracker {
     /// Monotonic floor for `AgentState::updated_at_ms` across transitions and `None` gaps so
     /// replaced waiting episodes always emit a strictly greater marker.
     last_updated_at_ms: Option<u64>,
+    /// Monotonic floor for `AgentState::status_since_ms` across non-`same_run` transitions and
+    /// `None` gaps so replaced waiting episodes always emit a strictly greater marker.
+    last_status_since_ms: Option<u64>,
 }
 
 /// What the on-device model said about the current agent session (`[ai]`).
@@ -1224,8 +1227,24 @@ impl AgentTracker {
             };
             state.status_since_ms = match &self.current {
                 Some(current) if same_run(current) => current.status_since_ms,
-                _ => now_ms,
+                _ => {
+                    let prev = self
+                        .last_status_since_ms
+                        .into_iter()
+                        .chain(self.current.as_ref().and_then(|s| s.status_since_ms))
+                        .max();
+                    match (now_ms, prev) {
+                        (Some(ms), Some(prev)) => Some(ms.max(prev.saturating_add(1))),
+                        (Some(ms), None) => Some(ms),
+                        (None, Some(prev)) => Some(prev.saturating_add(1)),
+                        (None, None) => None,
+                    }
+                }
             };
+            if let Some(ms) = state.status_since_ms {
+                self.last_status_since_ms =
+                    Some(self.last_status_since_ms.map_or(ms, |prev| prev.max(ms)));
+            }
             self.status_instance = instance;
             state.updated_at_ms = self.current.as_ref().and_then(|s| s.updated_at_ms);
             if self.current.as_ref() != Some(state) {
@@ -1927,6 +1946,93 @@ mod tests {
         let next = tracker.state().unwrap();
         assert_ne!(next.permission, first);
         assert!(next.status_since_ms.unwrap() > 1);
+    }
+
+    #[test]
+    fn status_since_ms_survives_metadata_and_advances_across_transitions_and_gaps() {
+        let mut tracker = AgentTracker::default();
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let initial = tracker.state().unwrap();
+        assert_eq!(initial.status, AgentStatus::NeedsInput);
+        let initial_since = initial.status_since_ms.unwrap();
+        let initial_updated = initial.updated_at_ms.unwrap();
+
+        // Topic change bumps updated_at_ms but leaves status_since_ms identical.
+        tracker.set_ai_topic(Some("Investigate bug".into()));
+        assert!(tracker.refresh().is_some());
+        let after_topic = tracker.state().unwrap();
+        assert_eq!(after_topic.status_since_ms, Some(initial_since));
+        let topic_updated = after_topic.updated_at_ms.unwrap();
+        assert!(topic_updated > initial_updated);
+
+        // First-arriving session_id mid-wait also leaves status_since_ms identical.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let after_session = tracker.state().unwrap();
+        assert_eq!(after_session.status_since_ms, Some(initial_since));
+        assert!(after_session.updated_at_ms.unwrap() > topic_updated);
+
+        // NeedsInput -> Working -> NeedsInput strictly advances even within the same millisecond.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "prompt-submit",
+            Some("sess-1".into()),
+            None,
+        );
+        tracker.refresh();
+        let working = tracker.state().unwrap();
+        assert_eq!(working.status, AgentStatus::Working);
+        let working_since = working.status_since_ms.unwrap();
+        assert!(working_since > initial_since);
+
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let second_wait = tracker.state().unwrap();
+        assert_eq!(second_wait.status, AgentStatus::NeedsInput);
+        let second_since = second_wait.status_since_ms.unwrap();
+        assert!(second_since > working_since);
+
+        // NeedsInput -> None -> NeedsInput strictly advances across the None gap.
+        tracker.set(None);
+        assert!(tracker.state().is_none());
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let third_wait = tracker.state().unwrap();
+        assert_eq!(third_wait.status, AgentStatus::NeedsInput);
+        assert!(third_wait.status_since_ms.unwrap() > second_since);
     }
 
     #[test]

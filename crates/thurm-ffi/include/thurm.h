@@ -53,6 +53,7 @@ typedef void (*thurm_frame_cb)(void *ctx, thurm_pane_id pane);
  * `thurm_connect_socket_with_flags`, and `thurm_direct_connect_host_with_flags`. Combine with
  * bitwise OR; pass 0 for the default capability set. */
 #define THURM_CONNECT_FLAG_PANE_UID ((uint64_t)1u << 0)
+#define THURM_CONNECT_FLAG_AGENT_STATUS_SINCE ((uint64_t)1u << 1)
 
 /* Connect to the daemon, spawning `daemon_path` (the thurmd executable, e.g. inside the app
  * bundle) if no daemon is running. `daemon_path` may be NULL to never spawn.
