@@ -21541,4 +21541,239 @@ mod ai_and_replay_tests {
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn drain_attach_bytes(rx: &ClientReceiver) -> Vec<Vec<u8>> {
+        let mut attaches = Vec::new();
+        let mut chunked: Vec<u8> = Vec::new();
+        let mut saw_chunk = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerMessage::Event(Event::Attach { state, .. }) => attaches.push(state),
+                ServerMessage::Event(Event::AttachChunk {
+                    data, seq, total, ..
+                }) => {
+                    saw_chunk = true;
+                    chunked.extend_from_slice(&data);
+                    if seq + 1 == total {
+                        attaches.push(std::mem::take(&mut chunked));
+                        saw_chunk = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saw_chunk {
+            attaches.push(chunked);
+        }
+        attaches
+    }
+
+    #[test]
+    fn attach_redaction_waits_for_share_transition_lock_before_selecting_snapshot() {
+        use base64::Engine;
+        let dir = test_dir("attach-redaction-lock");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+
+        let secret = "LOCK_GUARD_SECRET_88";
+        let cmd = format!("curl --header Bearer:{secret}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+        let stream = format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07ok\r\n");
+        daemon.parse_output(&pane, stream.as_bytes(), None);
+
+        let (client, rx) = daemon.add_client();
+        let pending = pane
+            .state
+            .lock()
+            .prepare_attach(&pane, vec![(client.clone(), false)])
+            .expect("pending attach");
+
+        // Hold share_transition_lock while the commit worker finishes serialization and enters
+        // the per-client guard. Transition the client to share before releasing the lock so the
+        // worker must observe the authenticated share role and never send the owner snapshot.
+        let (serialized_tx, serialized_rx) = std::sync::mpsc::channel();
+        let guard = client.share_transition_lock.lock();
+        let worker = std::thread::spawn(move || {
+            pending.commit_with_hook(|attempt| {
+                if attempt == 0 {
+                    let _ = serialized_tx.send(());
+                }
+            });
+        });
+        serialized_rx.recv().expect("attempt 0 serialized");
+        // Publish share auth while holding share_transition_lock (matching authenticate_share).
+        client.sanitize_for_share();
+        *client.share_scope.lock() = Some(thurm_proto::ShareScope::Pane(pane_id));
+        client.share_allowed_panes.lock().insert(pane_id);
+        client.share_authenticated.store(true, Ordering::Release);
+        client.share_pending.store(false, Ordering::Release);
+        // No attach event may have been enqueued while the guard was held.
+        assert!(drain_attach_bytes(&rx).is_empty());
+        drop(guard);
+        worker.join().expect("commit worker");
+
+        let attaches = drain_attach_bytes(&rx);
+        assert_eq!(attaches.len(), 1, "exactly one redacted attach emitted");
+        let s = String::from_utf8_lossy(&attaches[0]);
+        assert!(!s.is_empty(), "attach must not be empty");
+        assert!(!s.contains(&encoded), "guest must not receive encoded label");
+        assert!(!s.contains(secret), "guest must not receive raw secret");
+        assert!(s.contains("block_active="), "guest retains active block metadata");
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_redaction_retries_when_owner_reclassifies_to_guest_during_serialization() {
+        use base64::Engine;
+        let dir = test_dir("attach-reclassify-retry");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+
+        let secret = "RECLASSIFY_SECRET_19";
+        let cmd = format!("curl --token {secret}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+        let stream = format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07initial\r\n");
+        daemon.parse_output(&pane, stream.as_bytes(), None);
+
+        let (client, rx) = daemon.add_client();
+        let pending = pane
+            .state
+            .lock()
+            .prepare_attach(&pane, vec![(client.clone(), false)])
+            .expect("pending attach");
+
+        let mut attempts = 0usize;
+        pending.commit_with_hook(|attempt| {
+            attempts += 1;
+            if attempt == 0 {
+                // Simulate output arriving during off-lock serialization, followed by the client
+                // authenticating as a share guest before commit acquires pane.state.
+                daemon.parse_output(&pane, b"buffered-mid-attach\r\n", None);
+                let _g = client.share_transition_lock.lock();
+                client.sanitize_for_share();
+                *client.share_scope.lock() = Some(thurm_proto::ShareScope::Pane(pane_id));
+                client.share_allowed_panes.lock().insert(pane_id);
+                client.share_authenticated.store(true, Ordering::Release);
+                client.share_pending.store(false, Ordering::Release);
+            }
+        });
+
+        assert_eq!(attempts, 2, "owner-to-guest transition triggers fresh share retry");
+        let attaches = drain_attach_bytes(&rx);
+        assert_eq!(attaches.len(), 1, "single redacted attach delivered on retry");
+        let s = String::from_utf8_lossy(&attaches[0]);
+        assert!(!s.is_empty(), "attach must not be empty");
+        assert!(!s.contains(&encoded), "guest must not receive encoded label");
+        assert!(!s.contains(secret), "guest must not receive raw secret");
+        assert!(s.contains("block_active="), "guest retains active block metadata");
+        assert!(
+            s.contains("buffered-mid-attach"),
+            "retry snapshot preserves output that arrived during attempt 0"
+        );
+        assert!(matches!(
+            pane.state.lock().subscribers.get(&client.id).map(|s| &s.state),
+            Some(SubState::Active)
+        ));
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_redaction_mixed_batch_reclassifying_owner_still_attaches_later_guest() {
+        use base64::Engine;
+        let dir = test_dir("attach-mixed-reclassify");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+
+        let secret = "MIXED_RECLASSIFY_SECRET_55";
+        let cmd = format!("curl --token {secret}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+        let stream = format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07ok\r\n");
+        daemon.parse_output(&pane, stream.as_bytes(), None);
+
+        let (first, first_rx) = daemon.add_client();
+        let (guest2, guest2_rx) = daemon.add_client();
+        guest2.share_authenticated.store(true, Ordering::Release);
+        guest2.share_pending.store(false, Ordering::Release);
+        *guest2.share_scope.lock() = Some(thurm_proto::ShareScope::Pane(pane_id));
+        guest2.share_allowed_panes.lock().insert(pane_id);
+
+        let pending = pane
+            .state
+            .lock()
+            .prepare_attach(&pane, vec![(first.clone(), false), (guest2.clone(), false)])
+            .expect("pending attach");
+
+        pending.commit_with_hook(|attempt| {
+            if attempt == 0 {
+                let _g = first.share_transition_lock.lock();
+                first.sanitize_for_share();
+                *first.share_scope.lock() = Some(thurm_proto::ShareScope::Pane(pane_id));
+                first.share_allowed_panes.lock().insert(pane_id);
+                first.share_authenticated.store(true, Ordering::Release);
+                first.share_pending.store(false, Ordering::Release);
+            }
+        });
+
+        for (label, rx) in [("reclassified-first", &first_rx), ("later-guest", &guest2_rx)] {
+            let attaches = drain_attach_bytes(rx);
+            assert_eq!(attaches.len(), 1, "{label} receives one attach");
+            let s = String::from_utf8_lossy(&attaches[0]);
+            assert!(!s.is_empty(), "{label} attach must not be empty");
+            assert!(!s.contains(&encoded), "{label} must not receive encoded label");
+            assert!(!s.contains(secret), "{label} must not receive raw secret");
+            assert!(
+                s.contains("block_active="),
+                "{label} retains active block metadata"
+            );
+        }
+
+        daemon.hangup_all_panes();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -70,17 +70,165 @@ fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
     false
 }
 
-/// Returns true when `rg` was invoked with explicit `--heading` and filenames are known to be
-/// emitted (explicit `-H`/`--with-filename`, or default behavior with 0 or 2+ path arguments —
-/// never assumed for a single explicit input, where ripgrep omits filenames for a file).
-fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
-    if cmd.program != "rg" {
+enum HeadingMode<'a> {
+    /// Headings with filenames are NOT known to be emitted (no `--heading`, or `-I` explicit).
+    Disabled,
+    /// Filenames are guaranteed to be emitted (explicit `-H`, or 0 / 2+ explicit paths with no
+    /// unknown flag ambiguity).
+    Always,
+    /// A single explicit input path was given without `-H`; ripgrep emits headings only when that
+    /// path is a directory, in which case heading lines are rooted under `<dir>/`.
+    SinglePath(&'a str),
+    /// `--heading` was explicit without `-H`, and an unrecognized flag made the positional count
+    /// ambiguous. Do not force digit-dash lines as headings.
+    Ambiguous,
+}
+
+fn is_under_single_path(candidate: &str, single_path: &str) -> bool {
+    if single_path.is_empty() {
         return false;
+    }
+    if single_path == "." {
+        return candidate.contains('/');
+    }
+    let trimmed = single_path.trim_end_matches('/');
+    let prefix = if trimmed.is_empty() { "/" } else { trimmed };
+    if prefix == "/" {
+        candidate.starts_with('/') && candidate.len() > 1
+    } else {
+        candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    }
+}
+
+fn is_known_rg_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--auto-hybrid-regex"
+            | "--binary"
+            | "--block-buffered"
+            | "--byte-offset"
+            | "--case-sensitive"
+            | "--column"
+            | "--count"
+            | "--count-matches"
+            | "--crlf"
+            | "--debug"
+            | "--files"
+            | "--files-with-matches"
+            | "--files-without-match"
+            | "--fixed-strings"
+            | "--follow"
+            | "--glob-case-insensitive"
+            | "--help"
+            | "--hidden"
+            | "--ignore"
+            | "--ignore-case"
+            | "--ignore-dot"
+            | "--ignore-exclude"
+            | "--ignore-file-case-insensitive"
+            | "--ignore-files"
+            | "--ignore-global"
+            | "--ignore-messages"
+            | "--ignore-parent"
+            | "--ignore-vcs"
+            | "--include-zero"
+            | "--invert-match"
+            | "--json"
+            | "--line-buffered"
+            | "--line-number"
+            | "--line-regexp"
+            | "--max-columns-preview"
+            | "--messages"
+            | "--mmap"
+            | "--multiline"
+            | "--multiline-dotall"
+            | "--no-auto-hybrid-regex"
+            | "--no-binary"
+            | "--no-block-buffered"
+            | "--no-byte-offset"
+            | "--no-column"
+            | "--no-config"
+            | "--no-context-separator"
+            | "--no-crlf"
+            | "--no-encoding"
+            | "--no-fixed-strings"
+            | "--no-follow"
+            | "--no-glob-case-insensitive"
+            | "--no-hidden"
+            | "--no-ignore"
+            | "--no-ignore-dot"
+            | "--no-ignore-exclude"
+            | "--no-ignore-file-case-insensitive"
+            | "--no-ignore-files"
+            | "--no-ignore-global"
+            | "--no-ignore-messages"
+            | "--no-ignore-parent"
+            | "--no-ignore-vcs"
+            | "--no-include-zero"
+            | "--no-invert-match"
+            | "--no-json"
+            | "--no-line-buffered"
+            | "--no-line-number"
+            | "--no-max-columns-preview"
+            | "--no-messages"
+            | "--no-mmap"
+            | "--no-multiline"
+            | "--no-multiline-dotall"
+            | "--no-one-file-system"
+            | "--no-pcre2"
+            | "--no-pcre2-unicode"
+            | "--no-pre"
+            | "--no-require-git"
+            | "--no-search-zip"
+            | "--no-sort-files"
+            | "--no-stats"
+            | "--no-text"
+            | "--no-trim"
+            | "--no-unicode"
+            | "--null"
+            | "--null-data"
+            | "--one-file-system"
+            | "--only-matching"
+            | "--passthrough"
+            | "--passthru"
+            | "--pcre2"
+            | "--pcre2-unicode"
+            | "--pcre2-version"
+            | "--pretty"
+            | "--print0"
+            | "--quiet"
+            | "--require-git"
+            | "--search-zip"
+            | "--smart-case"
+            | "--sort-files"
+            | "--stats"
+            | "--stop-on-nonmatch"
+            | "--text"
+            | "--trace"
+            | "--trim"
+            | "--type-list"
+            | "--unicode"
+            | "--unrestricted"
+            | "--version"
+            | "--vimgrep"
+            | "--word-regexp"
+    )
+}
+
+/// Inspects `rg` arguments to determine whether heading lines with filenames are emitted.
+fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
+    if cmd.program != "rg" {
+        return HeadingMode::Disabled;
     }
     let mut heading = false;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
+    let mut ambiguous_args = false;
     let mut positionals = 0usize;
+    let mut first_pos: Option<&str> = None;
+    let mut second_pos: Option<&str> = None;
     let mut skip_value = false;
     let mut after_dashdash = false;
     for arg in &cmd.args {
@@ -89,6 +237,11 @@ fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
             continue;
         }
         if after_dashdash {
+            match positionals {
+                0 => first_pos = Some(arg.as_str()),
+                1 => second_pos = Some(arg.as_str()),
+                _ => {}
+            }
             positionals += 1;
             continue;
         }
@@ -108,13 +261,16 @@ fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
             s if s.starts_with("--regexp=") || s.starts_with("--file=") => {
                 has_explicit_pattern = true;
             }
-            "-g" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
-            | "--glob" | "--iglob" | "--type" | "--type-not"
-            | "--max-count" | "--after-context" | "--before-context" | "--context"
-            | "--max-columns" | "--threads" | "--replace" | "--color" | "--colors"
-            | "--encoding" | "--max-depth" | "--max-filesize" | "--sort" | "--sortr"
-            | "--context-separator" | "--field-context-separator" | "--field-match-separator"
-            | "--path-separator" => skip_value = true,
+            "-g" | "-G" | "-t" | "-T" | "-m" | "-A" | "-B" | "-C" | "-M" | "-j" | "-r"
+            | "-d" | "-E" | "--glob" | "--glob-not" | "--iglob" | "--ignore-file" | "--type"
+            | "--type-not" | "--type-add" | "--type-clear" | "--max-count" | "--max-bytes"
+            | "--after-context" | "--before-context" | "--context" | "--max-columns"
+            | "--threads" | "--replace" | "--color" | "--colors" | "--encoding"
+            | "--max-depth" | "--maxdepth" | "--max-filesize" | "--sort" | "--sortr"
+            | "--context-separator" | "--field-context-separator"
+            | "--field-match-separator" | "--path-separator" | "--pre" | "--pre-glob"
+            | "--engine" | "--dfa-size-limit" | "--regex-size-limit" | "--hostname-bin"
+            | "--hyperlink-format" | "--generate" | "--in" | "--in0" => skip_value = true,
             s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                 // Grouped short flags (e.g. `-nI`, `-nH`, `-nB1`, `-nB 1`, `-efoo`).
                 // Flags taking a value consume the rest of this arg, or the next arg if empty.
@@ -131,32 +287,62 @@ fn explicit_heading_with_filenames(cmd: &NormalizedCommand) -> bool {
                             }
                             break;
                         }
-                        'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r' => {
+                        'g' | 'G' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'M' | 'j' | 'r'
+                        | 'd' | 'E' => {
                             if !has_inline_rest {
                                 skip_value = true;
                             }
                             break;
                         }
-                        _ => {}
+                        '0' | 'a' | 'b' | 'c' | 'F' | 'h' | 'i' | 'L' | 'l' | 'n' | 'N'
+                        | 'o' | 'p' | 'P' | 'q' | 's' | 'S' | 'u' | 'U' | 'v' | 'V' | 'w'
+                        | 'x' | 'z' | '.' => {}
+                        _ => {
+                            ambiguous_args = true;
+                            break;
+                        }
                     }
                 }
             }
-            s if s.starts_with("--") => {}
-            _ => positionals += 1,
+            s if s.starts_with("--") => {
+                if !s.contains('=') && !is_known_rg_bool_long_flag(s) {
+                    ambiguous_args = true;
+                }
+            }
+            _ => {
+                match positionals {
+                    0 => first_pos = Some(arg.as_str()),
+                    1 => second_pos = Some(arg.as_str()),
+                    _ => {}
+                }
+                positionals += 1;
+            }
         }
     }
     if !heading {
-        return false;
+        return HeadingMode::Disabled;
     }
     match with_filename {
-        Some(explicit) => explicit,
+        Some(true) => HeadingMode::Always,
+        Some(false) => HeadingMode::Disabled,
         None => {
-            let path_count = if has_explicit_pattern {
-                positionals
+            if ambiguous_args {
+                return HeadingMode::Ambiguous;
+            }
+            let (path_count, single_path) = if has_explicit_pattern {
+                (positionals, (positionals == 1).then_some(first_pos).flatten())
             } else {
-                positionals.saturating_sub(1)
+                let count = positionals.saturating_sub(1);
+                (count, (count == 1).then_some(second_pos).flatten())
             };
-            path_count != 1
+            if path_count == 1 {
+                match single_path {
+                    Some(path) => HeadingMode::SinglePath(path),
+                    None => HeadingMode::Ambiguous,
+                }
+            } else {
+                HeadingMode::Always
+            }
         }
     }
 }
@@ -170,7 +356,7 @@ pub fn parse(
         return None;
     }
 
-    let explicit_heading = explicit_heading_with_filenames(cmd);
+    let heading_mode = inspect_rg_heading(cmd);
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
@@ -186,10 +372,17 @@ pub fn parse(
         if t == "--" {
             continue;
         }
+        let heading_allowed = match heading_mode {
+            HeadingMode::Always => true,
+            HeadingMode::SinglePath(single) => {
+                !is_heading_context_line(t) || is_under_single_path(t, single)
+            }
+            HeadingMode::Disabled | HeadingMode::Ambiguous => !is_heading_context_line(t),
+        };
         if expect_heading
             && parse_match_line(t).is_none()
             && parse_heading_match_line(t).is_none()
-            && (explicit_heading || !is_heading_context_line(t))
+            && heading_allowed
             && heading_group_has_match(lines, idx + 1)
         {
             current_file = Some(t.to_owned());

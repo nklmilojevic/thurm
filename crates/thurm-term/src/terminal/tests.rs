@@ -6281,6 +6281,49 @@ fn share_attach_snapshot_redacts_active_command_label() {
     assert!(share_blk.command.is_empty(), "share has no command label");
 }
 
+#[cfg(feature = "flow-cards")]
+#[test]
+fn share_attach_snapshot_with_flow_card_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "FLOW_CARD_SECRET_771";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+    let card_json =
+        br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
+
+    let mut src = term(80, 12);
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    src.advance(&stream);
+    assert_eq!(src.flow_cards().len(), 1, "source pane retains flow card");
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(owner_str.contains("thurm;flow"), "owner retains flow card frame");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+    assert!(share_str.contains("thurm;flow"), "share retains flow card frame");
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    assert_eq!(share_dst.flow_cards().len(), 1, "replayed share preserves flow card");
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
 #[test]
 fn attach_mid_command_after_output_start_evicted_retains_surviving_output() {
     let mut src = Terminal::new(

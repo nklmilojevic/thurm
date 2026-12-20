@@ -801,56 +801,35 @@ impl AttachSnapshot {
     /// Like [`AttachSnapshot::serialize_with_max_bytes`], optionally omitting the active block's
     /// OSC `633;E` command label (used for read-only share guest snapshots).
     pub fn serialize_with_options(
-        self,
+        &self,
         max_bytes: usize,
         include_active_command_label: bool,
     ) -> Vec<u8> {
-        let (bytes, _) = self.serialize_impl(max_bytes, include_active_command_label);
-        bytes
+        self.serialize_impl(max_bytes, include_active_command_label)
     }
 
-    /// Serializes snapshots for owner and/or share targets in a single pass.
+    /// Serializes snapshots for owner and/or share targets directly from this snapshot.
     ///
-    /// When both `need_owner` and `need_share` are requested, the base stream is built once with
-    /// the owner command label and the share copy removes only that exact encoded label range.
+    /// Each requested variant is serialized independently so flow-card and anchor splicing can
+    /// never shift byte offsets used to omit the active command label.
     pub fn serialize_for_targets(
-        self,
+        &self,
         max_bytes: usize,
         need_owner: bool,
         need_share: bool,
     ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        match (need_owner, need_share) {
-            (false, false) => (None, None),
-            (true, false) => (Some(self.serialize_with_options(max_bytes, true)), None),
-            (false, true) => (None, Some(self.serialize_with_options(max_bytes, false))),
-            (true, true) => {
-                let (owner, cmd_tail) = self.serialize_impl(max_bytes, true);
-                let mut share = owner.clone();
-                if let Some((cmd_len, tail_len)) = cmd_tail
-                    && owner.len() >= cmd_len + tail_len
-                {
-                    let end = share.len() - tail_len;
-                    let start = end - cmd_len;
-                    share.drain(start..end);
-                }
-                (Some(owner), Some(share))
-            }
-        }
+        let owner = need_owner.then(|| self.serialize_with_options(max_bytes, true));
+        let share = need_share.then(|| self.serialize_with_options(max_bytes, false));
+        (owner, share)
     }
 
-    /// Returns `(serialized_bytes, Some((encoded_cmd_len, trailing_bytes_after_cmd)))` when an
-    /// active command label was emitted.
-    fn serialize_impl(
-        self,
-        max_bytes: usize,
-        include_active_command_label: bool,
-    ) -> (Vec<u8>, Option<(usize, usize)>) {
+    fn serialize_impl(&self, max_bytes: usize, include_active_command_label: bool) -> Vec<u8> {
         let mut out = String::new();
         let mut sgr = SgrState::default();
         #[cfg(feature = "flow-cards")]
-        let flow_cards = self.flow_cards;
+        let flow_cards = &self.flow_cards;
         #[cfg(not(feature = "flow-cards"))]
-        let flow_cards: Vec<()> = Vec::new();
+        let flow_cards: &[()] = &[];
         #[cfg(feature = "flow-cards")]
         let mut insert_offsets: Vec<(usize, usize)> = Vec::new();
         #[cfg(feature = "flow-cards")]
@@ -859,18 +838,18 @@ impl AttachSnapshot {
         {
             let mut card_idx = 0usize;
             let mut prev_wrapped = false;
-            for (i, AttachRow { row, marks }) in self.primary_rows.into_iter().enumerate() {
+            for (i, AttachRow { row, marks }) in self.primary_rows.iter().enumerate() {
                 let wrapped = row.wrapped;
-                let exported = exported_cells(&row);
+                let exported = exported_cells(row);
                 // After a soft wrap, a blank continuation row emits no printable cell to trigger
                 // the deferred wrap; advance explicitly so row-end anchors stay aligned.
                 if prev_wrapped && exported == 0 {
                     out.push_str("\r\n");
                 }
                 let emits_wrap = wrapped && exported > 0;
-                let mut text = format_styled_row(&row, &mut sgr);
-                for (col, kind) in marks.into_iter().rev() {
-                    let at = byte_offset_of_column(&text, col, self.clustered);
+                let mut text = format_styled_row(row, &mut sgr);
+                for (col, kind) in marks.iter().rev() {
+                    let at = byte_offset_of_column(&text, *col, self.clustered);
                     text.insert_str(
                         at,
                         &format!("\x1b]133;{kind};{}\x07", crate::osc::REPLAY_MARK),
@@ -895,7 +874,7 @@ impl AttachSnapshot {
         {
             let _ = flow_cards;
             format_attach_rows_into(
-                self.primary_rows,
+                &self.primary_rows,
                 self.clustered,
                 false,
                 &mut sgr,
@@ -926,11 +905,7 @@ impl AttachSnapshot {
             ));
         }
         let rm = crate::osc::REPLAY_MARK;
-        let mut active_cmd_range: Option<std::ops::Range<usize>> = None;
-        let emit_active_block = |out: &mut String,
-                                 active: &AttachActiveBlock,
-                                 total_rows: usize,
-                                 cmd_range: &mut Option<std::ops::Range<usize>>| {
+        let emit_active_block = |out: &mut String, active: &AttachActiveBlock, total_rows: usize| {
             let phase_num = match active.phase {
                 BlockPhase::Prompt => 0u8,
                 BlockPhase::Running => 1u8,
@@ -953,7 +928,7 @@ impl AttachSnapshot {
                 String::new()
             };
             out.push_str(&format!(
-                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{};{};",
+                "\x1b]133;P;{rm};block_active={};{};{};{};{};{};{};{};{};{};{};{cmd_s}\x07",
                 active.id,
                 phase_num,
                 opt_usize(active.prompt_row),
@@ -966,14 +941,8 @@ impl AttachSnapshot {
                 u8::from(active.used_alt_screen),
                 pre_hash_s,
             ));
-            if !cmd_s.is_empty() {
-                let start = out.len();
-                out.push_str(&cmd_s);
-                *cmd_range = Some(start..out.len());
-            }
-            out.push('\x07');
         };
-        if let Some(prompt) = self.prompt {
+        if let Some(prompt) = &self.prompt {
             let redraw = if prompt.redraws {
                 ";redraw=1"
             } else {
@@ -994,7 +963,7 @@ impl AttachSnapshot {
                     }
                 }
                 Some(active) => {
-                    emit_active_block(&mut out, active, self.total_rows, &mut active_cmd_range);
+                    emit_active_block(&mut out, active, self.total_rows);
                     out.push_str(&format!(
                         "\x1b[{};1H\x1b]133;A{redraw};{rm}\x07",
                         prompt.start_row + 1
@@ -1020,13 +989,13 @@ impl AttachSnapshot {
                 }
             }
         } else if let Some(active) = &self.active_block {
-            emit_active_block(&mut out, active, self.total_rows, &mut active_cmd_range);
+            emit_active_block(&mut out, active, self.total_rows);
         }
         out.push_str(&format!(
             "\x1b]133;P;{rm};block_sync={}\x07",
             self.next_block_id.max(1),
         ));
-        if let Some(alt_rows) = self.alt_rows {
+        if let Some(alt_rows) = &self.alt_rows {
             out.push_str(&format!(
                 "\x1b[{};{}H",
                 self.primary_cursor.line + 1,
@@ -1128,7 +1097,7 @@ impl AttachSnapshot {
             out.push_str(&format!("\x1b[={kitty};1u"));
         }
         out.push_str(&format!("\x1b[{} q", self.cursor_style_code));
-        for (i, c) in self.palette_overrides {
+        for (i, c) in &self.palette_overrides {
             out.push_str(&format!(
                 "\x1b]4;{i};rgb:{:02x}/{:02x}/{:02x}\x07",
                 (c >> 16) & 0xff,
@@ -1136,7 +1105,7 @@ impl AttachSnapshot {
                 c & 0xff
             ));
         }
-        for (osc, c) in self.color_overrides {
+        for (osc, c) in &self.color_overrides {
             out.push_str(&format!(
                 "\x1b]{osc};rgb:{:02x}/{:02x}/{:02x}\x07",
                 (c >> 16) & 0xff,
@@ -1144,21 +1113,20 @@ impl AttachSnapshot {
                 c & 0xff
             ));
         }
-        if let Some(title) = self.title {
+        if let Some(title) = &self.title {
             out.push_str(&format!(
                 "\x1b]2;{}\x07",
                 title.replace(['\x07', '\x1b'], "")
             ));
         }
-        let cmd_tail = active_cmd_range.map(|r| (r.end - r.start, out.len() - r.end));
         #[cfg(feature = "flow-cards")]
         {
             if insert_offsets.is_empty() {
-                return (out.into_bytes(), cmd_tail);
+                return out.into_bytes();
             }
             let base = out.into_bytes();
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(flow_cards.len());
-            for card in &flow_cards {
+            for card in flow_cards {
                 let mut f = encode_flow_meta_apc_frame(card.row, card.ord);
                 f.extend_from_slice(&encode_flow_apc_frame(&card.canonical_json));
                 frames.push(f);
@@ -1181,7 +1149,7 @@ impl AttachSnapshot {
                 }
             }
             if added == 0 {
-                return (base, cmd_tail);
+                return base;
             }
             let mut result = Vec::with_capacity(base.len() + added + anchor_frame.len());
             let mut cursor = 0usize;
@@ -1203,19 +1171,19 @@ impl AttachSnapshot {
             if cursor < base.len() {
                 result.extend_from_slice(&base[cursor..]);
             }
-            (result, cmd_tail)
+            result
         }
         #[cfg(not(feature = "flow-cards"))]
         {
             let _ = max_bytes;
-            (out.into_bytes(), cmd_tail)
+            out.into_bytes()
         }
     }
 }
 
 #[cfg(not(feature = "flow-cards"))]
 fn format_attach_rows_into(
-    rows: Vec<AttachRow>,
+    rows: &[AttachRow],
     clustered: bool,
     trailing_newline_when_unwrapped: bool,
     sgr: &mut SgrState,
@@ -1223,16 +1191,16 @@ fn format_attach_rows_into(
 ) {
     let count = rows.len();
     let mut prev_wrapped = false;
-    for (i, AttachRow { row, marks }) in rows.into_iter().enumerate() {
+    for (i, AttachRow { row, marks }) in rows.iter().enumerate() {
         let wrapped = row.wrapped;
-        let exported = exported_cells(&row);
+        let exported = exported_cells(row);
         if prev_wrapped && exported == 0 {
             out.push_str("\r\n");
         }
         let emits_wrap = wrapped && exported > 0;
-        let mut text = format_styled_row(&row, sgr);
-        for (col, kind) in marks.into_iter().rev() {
-            let at = byte_offset_of_column(&text, col, clustered);
+        let mut text = format_styled_row(row, sgr);
+        for (col, kind) in marks.iter().rev() {
+            let at = byte_offset_of_column(&text, *col, clustered);
             text.insert_str(
                 at,
                 &format!("\x1b]133;{kind};{}\x07", crate::osc::REPLAY_MARK),
@@ -1360,7 +1328,7 @@ impl ScrollbackSnapshot {
             &mut body,
         );
         #[cfg(not(feature = "flow-cards"))]
-        format_attach_rows_into(self.rows, self.clustered, true, &mut sgr, &mut body);
+        format_attach_rows_into(&self.rows, self.clustered, true, &mut sgr, &mut body);
         if self.ended_non_output {
             body.push_str(&format!("\x1b]133;C;{}\x07", crate::osc::REPLAY_MARK));
         }

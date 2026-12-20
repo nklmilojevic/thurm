@@ -1129,5 +1129,62 @@ mod tests {
         )
         .unwrap();
         assert!(rg_no_heading.is_none());
+
+        // Ripgrep options that take separate value arguments must not count those values as paths.
+        for cmd in [
+            "rg --heading -n -t rust needle file.txt",
+            "rg --heading -n -d 2 needle file.txt",
+            "rg --heading -n -E utf-8 needle file.txt",
+            "rg --heading -n --glob '*.rs' needle file.txt",
+            "rg --heading -n --ignore-file .rgignore needle file.txt",
+            "rg --heading -n --unknown-future-flag val needle file.txt",
+        ] {
+            let res = apply_builtin_lens(cmd, b"9-context\n10:needle\n", Some(0), &[]).unwrap();
+            assert!(res.is_none(), "expected None for `{cmd}`");
+        }
+
+        // Single directory argument without `-H` still preserves directory-qualified headings,
+        // including digit-dash directory names like `2026-src/lib.rs`.
+        let rg_single_dir = apply_builtin_lens(
+            "rg --heading -n needle 2026-src",
+            b"2026-src/lib.rs\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_single_dir.nodes[1] else { panic!() };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
+            ("2026-src/lib.rs", "10")
+        );
+
+        let rg_single_dir_trailing_slash = apply_builtin_lens(
+            "rg --heading -n -B 1 needle 2026-src/",
+            b"2026-src/lib.rs\n9-context line\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let WidgetNode::Table { rows, .. } = &rg_single_dir_trailing_slash.nodes[1] else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
+            ("2026-src/lib.rs", "10")
+        );
+
+        // Unqualified digit-dash context under a single digit-dash input path is still rejected.
+        let rg_single_digit_file = apply_builtin_lens(
+            "rg --heading -n -B 1 needle 2026-src",
+            b"9-context\n10:needle\n",
+            Some(0),
+            &[],
+        )
+        .unwrap();
+        assert!(rg_single_digit_file.is_none());
     }
 }
