@@ -4941,7 +4941,7 @@ async function main() {
   });
   panesEl.addEventListener("pointerdown", (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill, .split-divider")) return;
+    if (target?.closest("#find-bar, #flow-card-drawer, .chat-pane, .pane-chat-pill, .split-divider")) return;
     input.focus();
   });
   if (irohBootstrap.kind === "invalid") {

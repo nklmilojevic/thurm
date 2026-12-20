@@ -427,10 +427,11 @@ describe("flow overlay helpers", () => {
     }
   });
 
-  test("keeps flow-card-bar and flow-card-drawer out of #panes layout flow on desktop and mobile", () => {
+  test("keeps flow-card-bar and flow-card-drawer clear of workspace controls and #panes flow", () => {
     const webDir = join(import.meta.dir, "..");
     const html = readFileSync(join(webDir, "index.html"), "utf8");
     const css = readFileSync(join(webDir, "src", "style.css"), "utf8");
+    const mainTs = readFileSync(join(webDir, "src", "main.ts"), "utf8");
 
     // #flow-card-bar lives inside #sidebar (outside #workspace-col / #panes).
     const sidebarStart = html.indexOf('<aside id="sidebar">');
@@ -438,18 +439,39 @@ describe("flow overlay helpers", () => {
     const sidebarHtml = html.slice(sidebarStart, sidebarEnd);
     expect(sidebarHtml).toContain('id="flow-card-bar"');
 
+    // Workspace controls stay outside #panes above the drawer; #flow-card-drawer sits inside #panes.
     const workspaceStart = html.indexOf('<div id="workspace-col">');
     const panesStart = html.indexOf('<main id="panes"', workspaceStart);
+    const panesEnd = html.indexOf("</main>", panesStart);
     const beforePanesHtml = html.slice(workspaceStart, panesStart);
+    const panesHtml = html.slice(panesStart, panesEnd);
     expect(beforePanesHtml).not.toContain('id="flow-card-bar"');
-    expect(beforePanesHtml).toContain('id="flow-card-drawer"');
+    expect(beforePanesHtml).not.toContain('id="flow-card-drawer"');
+    expect(beforePanesHtml).toContain('id="share-banner"');
+    expect(beforePanesHtml).toContain('id="cockpit-bar"');
+    expect(panesHtml).toContain('id="flow-card-drawer"');
 
-    // #workspace-col is positioned so absolute #flow-card-drawer never changes #panes size.
+    // #panes is positioned so absolute #flow-card-drawer stays inside #panes below workspace controls
+    // and never changes #panes size; #workspace-col needs no positioning context for it.
     const workspaceCss = css.match(/#workspace-col\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(workspaceCss).toContain("position: relative;");
+    expect(workspaceCss).not.toContain("position: relative;");
+    const panesCss = css.match(/#panes\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(panesCss).toContain("position: relative;");
     const drawerCss = css.match(/#flow-card-drawer\s*\{[^}]*\}/)?.[0] ?? "";
     expect(drawerCss).toContain("position: absolute;");
     expect(drawerCss).not.toContain("flex: none;");
+
+    // Drawer stacks above pane overlays (.chat-autocomplete z-index: 12) and strictly below #find-bar.
+    const drawerZ = Number(drawerCss.match(/z-index:\s*(\d+)/)?.[1]);
+    const findBarCss = css.match(/#find-bar\s*\{[^}]*\}/)?.[0] ?? "";
+    const findBarZ = Number(findBarCss.match(/z-index:\s*(\d+)/)?.[1]);
+    const autocompleteCss = css.match(/\.chat-autocomplete\s*\{[^}]*\}/)?.[0] ?? "";
+    const autocompleteZ = Number(autocompleteCss.match(/z-index:\s*(\d+)/)?.[1]);
+    expect(drawerZ).toBeGreaterThan(autocompleteZ);
+    expect(drawerZ).toBeLessThan(findBarZ);
+
+    // Clicking inside #flow-card-drawer must not trigger #panes' pointerdown terminal refocus.
+    expect(mainTs).toMatch(/closest\([^)]*#flow-card-drawer/);
 
     // Mobile stacks #sidebar vertically, so #flow-card-bar switches to position: fixed there.
     const mobileIdx = css.indexOf("@media (max-width: 700px)");
