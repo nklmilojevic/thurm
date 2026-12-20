@@ -42,6 +42,26 @@ struct InlinePermissionDock: View {
 
     nonisolated static let collapseButtonAccessibilityLabel = "Collapse permission dock"
     nonisolated static let dismissErrorButtonAccessibilityLabel = "Dismiss error"
+    nonisolated static let denyEditorActionTitles = ["Send Denial", "Cancel"]
+
+    nonisolated static func actionTitles(
+        supportsPermissionActions: Bool,
+        supportsInterrupt: Bool,
+        denyReasonOpen: Bool
+    ) -> [String] {
+        var titles = ["Allow Once"]
+        if supportsPermissionActions {
+            titles.append("Allow for Session")
+        }
+        titles.append("Deny")
+        if supportsPermissionActions {
+            titles.append(denyReasonOpen ? "Hide Reason" : "Deny with Reason…")
+        }
+        if supportsInterrupt {
+            titles.append("Interrupt")
+        }
+        return titles
+    }
 
     nonisolated static func expandButtonAccessibilityLabel(agentName: String) -> String {
         "Expand permission prompt for \(agentName)"
@@ -280,66 +300,42 @@ struct InlinePermissionDock: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             // Header
-            HStack(spacing: 7) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(warningColor)
-                    .accessibilityHidden(true)
-
-                Text("Permission needed")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(warningColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(warningColor.opacity(0.14))
-                    )
-
-                Text(headerTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(color(chrome.contentPrimary))
-                    .lineLimit(1)
-
-                if !prompt.hasVerbatimRequest {
-                    HStack(spacing: 3) {
-                        Image(systemName: "eye.slash")
-                            .font(.system(size: 9.5, weight: .semibold))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) {
+                    permissionHeaderIdentity(for: prompt, headerTitle: headerTitle)
+                    Spacer(minLength: 4)
+                    permissionCollapseButton(for: prompt)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(warningColor)
                             .accessibilityHidden(true)
-                        Text("Unverified")
-                            .font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundStyle(color(chrome.contentSecondary))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(color(chrome.control))
-                    )
-                    .help("Exact tool command unavailable — Allow is disabled until details arrive.")
-                }
 
-                Spacer(minLength: 4)
+                        Text("Permission needed")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(warningColor)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(warningColor.opacity(0.14))
+                            )
 
-                Button {
-                    dockState.adopt(prompt.identity)
-                    if dockState.denyReasonOpen {
-                        dockState.denyReasonOpen = false
-                        denyReasonFocused = false
-                        onFocusRequested?(false)
+                        Spacer(minLength: 2)
+                        permissionCollapseButton(for: prompt)
                     }
-                    dockState.isCollapsed = true
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(color(chrome.contentSecondary))
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                        .accessibilityHidden(true)
+                    Text(headerTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !prompt.hasVerbatimRequest {
+                        unverifiedBadge
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Self.collapseButtonAccessibilityLabel)
-                .help("Collapse permission dock")
             }
 
             // Inline error banner
@@ -451,6 +447,75 @@ struct InlinePermissionDock: View {
         }
     }
 
+    @ViewBuilder
+    private func permissionHeaderIdentity(for prompt: PermissionPrompt, headerTitle: String) -> some View {
+        Image(systemName: "exclamationmark.shield.fill")
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(warningColor)
+            .accessibilityHidden(true)
+
+        Text("Permission needed")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(warningColor)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(warningColor.opacity(0.14))
+            )
+
+        Text(headerTitle)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(color(chrome.contentPrimary))
+            .lineLimit(1)
+
+        if !prompt.hasVerbatimRequest {
+            unverifiedBadge
+        }
+    }
+
+    private var unverifiedBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: 9.5, weight: .semibold))
+                .accessibilityHidden(true)
+            Text("Unverified")
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(color(chrome.contentSecondary))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(color(chrome.control))
+        )
+        .help("Exact tool command unavailable — Allow is disabled until details arrive.")
+    }
+
+    private func permissionCollapseButton(for prompt: PermissionPrompt) -> some View {
+        Button {
+            dockState.adopt(prompt.identity)
+            if dockState.denyReasonOpen {
+                dockState.denyReasonOpen = false
+                denyReasonFocused = false
+                onFocusRequested?(false)
+            }
+            dockState.isCollapsed = true
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(color(chrome.contentSecondary))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+                .accessibilityHidden(true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Self.collapseButtonAccessibilityLabel)
+        .help("Collapse permission dock")
+    }
+
     private func denyReasonRow(for prompt: PermissionPrompt, state: DockState) -> some View {
         let draftBinding = Binding<String>(
             get: {
@@ -465,24 +530,24 @@ struct InlinePermissionDock: View {
         let byteCount = state.denyReasonDraft.utf8.count
         let fieldShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                TextField("Tell the agent why or what to do instead…", text: draftBinding)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(color(chrome.contentPrimary))
-                    .focused($denyReasonFocused)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(fieldShape.fill(color(chrome.canvas)))
-                    .overlay { fieldShape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5) }
-                    .onSubmit {
-                        submitDenyWithReason(for: prompt)
-                    }
-                    .onExitCommand {
-                        cancelDenyWithReason(for: prompt)
-                    }
+        return AdaptiveDenyReasonLayout(spacing: 6) {
+            TextField("Tell the agent why or what to do instead…", text: draftBinding)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(color(chrome.contentPrimary))
+                .focused($denyReasonFocused)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(fieldShape.fill(color(chrome.canvas)))
+                .overlay { fieldShape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5) }
+                .onSubmit {
+                    submitDenyWithReason(for: prompt)
+                }
+                .onExitCommand {
+                    cancelDenyWithReason(for: prompt)
+                }
 
+            InlineWrappingRowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                 if byteCount > 3500 {
                     Text("\(byteCount)/\(PermissionAction.maxDenialReasonBytes)")
                         .font(.system(size: 10.5, design: .monospaced))
@@ -515,75 +580,96 @@ struct InlinePermissionDock: View {
         let canAllow = Self.canAllow(prompt) && !isSubmitting
         let canAllowSession = Self.canAllowForSession(prompt, supportsPermissionActions: supportsPermissionActions) && !isSubmitting
 
-        return HStack(spacing: 7) {
-            Button("Allow Once") {
-                onAction(.allowOnce)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(accentColor)
-            .controlSize(.small)
-            .disabled(!canAllow)
-            .help(
-                Self.hasUnsafeApprovalScalars(prompt)
-                    ? "Contains escaped control characters — inspect in terminal before approving"
-                    : (prompt.hasVerbatimRequest ? "Allow this request once" : "Requires exact tool command from daemon")
-            )
-
-            if supportsPermissionActions {
-                Button("Allow for Session") {
-                    onAction(.allowForSession)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) {
+                actionButtons(for: prompt, state: state, canAllow: canAllow, canAllowSession: canAllowSession)
+                Spacer(minLength: 4)
+                if supportsInterrupt {
+                    interruptActionButton
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!canAllowSession)
-                .help(
-                    Self.hasUnsafeApprovalScalars(prompt)
-                        ? "Contains escaped control characters — inspect in terminal before approving"
-                        : (prompt.hasVerbatimRequest ? "Allow similar requests for this session" : "Requires exact tool command from daemon")
-                )
             }
 
-            Button("Deny") {
-                onAction(.deny)
+            InlineWrappingRowLayout(horizontalSpacing: 7, verticalSpacing: 6) {
+                actionButtons(for: prompt, state: state, canAllow: canAllow, canAllowSession: canAllowSession)
+                if supportsInterrupt {
+                    interruptActionButton
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionButtons(
+        for prompt: PermissionPrompt,
+        state: DockState,
+        canAllow: Bool,
+        canAllowSession: Bool
+    ) -> some View {
+        Button("Allow Once") {
+            onAction(.allowOnce)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(accentColor)
+        .controlSize(.small)
+        .disabled(!canAllow)
+        .help(
+            Self.hasUnsafeApprovalScalars(prompt)
+                ? "Contains escaped control characters — inspect in terminal before approving"
+                : (prompt.hasVerbatimRequest ? "Allow this request once" : "Requires exact tool command from daemon")
+        )
+
+        if supportsPermissionActions {
+            Button("Allow for Session") {
+                onAction(.allowForSession)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isSubmitting)
+            .disabled(!canAllowSession)
+            .help(
+                Self.hasUnsafeApprovalScalars(prompt)
+                    ? "Contains escaped control characters — inspect in terminal before approving"
+                    : (prompt.hasVerbatimRequest ? "Allow similar requests for this session" : "Requires exact tool command from daemon")
+            )
+        }
 
-            if supportsPermissionActions {
-                Button(state.denyReasonOpen ? "Hide Reason" : "Deny with Reason…") {
-                    dockState.adopt(prompt.identity)
-                    dockState.denyReasonOpen.toggle()
-                    dockState.validationError = nil
-                    let open = dockState.denyReasonOpen
-                    denyReasonFocused = open
-                    onFocusRequested?(open)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(color(chrome.contentSecondary))
-                .disabled(isSubmitting)
+        Button("Deny") {
+            onAction(.deny)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(isSubmitting)
+
+        if supportsPermissionActions {
+            Button(state.denyReasonOpen ? "Hide Reason" : "Deny with Reason…") {
+                dockState.adopt(prompt.identity)
+                dockState.denyReasonOpen.toggle()
+                dockState.validationError = nil
+                let open = dockState.denyReasonOpen
+                denyReasonFocused = open
+                onFocusRequested?(open)
             }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(color(chrome.contentSecondary))
+            .disabled(isSubmitting)
+        }
+    }
 
-            Spacer(minLength: 4)
-
-            if supportsInterrupt {
-                Button {
-                    onInterrupt()
-                } label: {
-                    if isInterrupting {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Text("Interrupt")
-                    }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(dangerColor)
-                .disabled(isSubmitting || isInterrupting)
+    private var interruptActionButton: some View {
+        Button {
+            onInterrupt()
+        } label: {
+            if isInterrupting {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Text("Interrupt")
             }
         }
+        .buttonStyle(.plain)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(dangerColor)
+        .disabled(isSubmitting || isInterrupting)
     }
 
     // MARK: Working Agent Interrupt Pill
@@ -693,5 +779,137 @@ struct InlinePermissionDock: View {
         dockState.validationError = nil
         denyReasonFocused = false
         onFocusRequested?(false)
+    }
+}
+
+/// Wraps action controls across multiple rows when narrow widths cannot fit them on one line.
+private struct InlineWrappingRowLayout: SwiftUI.Layout {
+    var horizontalSpacing: CGFloat = 7
+    var verticalSpacing: CGFloat = 6
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> (rows: [[(index: Int, size: CGSize)]], totalHeight: CGFloat, maxRowWidth: CGFloat) {
+        let limit = maxWidth.isFinite ? max(0, maxWidth) : CGFloat.greatestFiniteMagnitude
+        var rows: [[(index: Int, size: CGSize)]] = []
+        var current: [(index: Int, size: CGSize)] = []
+        var currentWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for idx in subviews.indices {
+            let natural = subviews[idx].sizeThatFits(.unspecified)
+            let itemSize: CGSize
+            if natural.width > limit && limit.isFinite && limit > 0 {
+                itemSize = subviews[idx].sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            } else {
+                itemSize = natural
+            }
+            let needed = current.isEmpty ? itemSize.width : currentWidth + horizontalSpacing + itemSize.width
+            if !current.isEmpty && needed > limit {
+                rows.append(current)
+                totalHeight += rowHeight + verticalSpacing
+                maxRowWidth = max(maxRowWidth, currentWidth)
+                current = [(idx, itemSize)]
+                currentWidth = itemSize.width
+                rowHeight = itemSize.height
+            } else {
+                current.append((idx, itemSize))
+                currentWidth = needed
+                rowHeight = max(rowHeight, itemSize.height)
+            }
+        }
+        if !current.isEmpty {
+            rows.append(current)
+            totalHeight += rowHeight
+            maxRowWidth = max(maxRowWidth, currentWidth)
+        }
+        return (rows, totalHeight, maxRowWidth)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        let layout = computeRows(maxWidth: width, subviews: subviews)
+        let resolvedWidth = width.isFinite ? min(width, max(layout.maxRowWidth, 0)) : layout.maxRowWidth
+        return CGSize(width: resolvedWidth, height: layout.totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let layout = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in layout.rows {
+            var x = bounds.minX
+            let rowHeight = row.map(\.size.height).max() ?? 0
+            for item in row {
+                let yOffset = (rowHeight - item.size.height) / 2
+                subviews[item.index].place(
+                    at: CGPoint(x: x, y: y + yOffset),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += rowHeight + verticalSpacing
+        }
+    }
+}
+
+/// Keeps the denial TextField as a single view instance (preserving `@FocusState` on resize),
+/// placing the action buttons alongside it when wide and stacking them below when narrow.
+private struct AdaptiveDenyReasonLayout: SwiftUI.Layout {
+    var spacing: CGFloat = 6
+    private static let minInlineFieldWidth: CGFloat = 140
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let width = proposal.width ?? .infinity
+        let buttonsIdeal = subviews[1].sizeThatFits(.unspecified)
+        let fieldIdeal = subviews[0].sizeThatFits(.unspecified)
+        if width.isFinite && width >= Self.minInlineFieldWidth + spacing + buttonsIdeal.width {
+            let fieldWidth = max(0, width - spacing - buttonsIdeal.width)
+            let fieldSize = subviews[0].sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil))
+            return CGSize(width: width, height: max(fieldSize.height, buttonsIdeal.height))
+        }
+        if !width.isFinite {
+            return CGSize(
+                width: fieldIdeal.width + spacing + buttonsIdeal.width,
+                height: max(fieldIdeal.height, buttonsIdeal.height)
+            )
+        }
+        let fieldSize = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        let buttonsSize = subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return CGSize(width: width, height: fieldSize.height + spacing + buttonsSize.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let buttonsIdeal = subviews[1].sizeThatFits(.unspecified)
+        if bounds.width >= Self.minInlineFieldWidth + spacing + buttonsIdeal.width {
+            let fieldWidth = max(0, bounds.width - spacing - buttonsIdeal.width)
+            let fieldSize = subviews[0].sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil))
+            let rowHeight = max(fieldSize.height, buttonsIdeal.height)
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + (rowHeight - fieldSize.height) / 2),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: fieldWidth, height: fieldSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX + fieldWidth + spacing, y: bounds.minY + (rowHeight - buttonsIdeal.height) / 2),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: buttonsIdeal.width, height: buttonsIdeal.height)
+            )
+        } else {
+            let fieldSize = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            let buttonsSize = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: fieldSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + fieldSize.height + spacing),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: buttonsSize.height)
+            )
+        }
     }
 }

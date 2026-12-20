@@ -217,25 +217,37 @@ struct BringToMiddleState: Equatable, Sendable {
     }
 
     /// Reconciles the state machine against the latest snapshot of all waiting agent panes.
+    /// Hosts in `unavailableHosts` are temporarily disconnected/unreachable: their cards are
+    /// hidden from `stack`, `pending`, and manual peek, while their `deferredIdentities`,
+    /// `firstSeenAt`, and `activeEpisodes` are retained until the host reconnects with a fresh
+    /// snapshot confirming whether each prompt is still live, replaced, or resolved.
     /// Returns the delay (in seconds) before the single coalesced typing-pause timer should fire,
     /// or `nil` if no timer is needed.
     @discardableResult
     mutating func reconcile(
         candidates rawCandidates: [WaitingAgentCandidate],
+        unavailableHosts: Set<HostId> = [],
         now: Date,
         config: BringToMiddleConfig
     ) -> TimeInterval? {
-        for candidate in rawCandidates where firstSeenAt[candidate.promptIdentity] == nil {
+        let availableCandidates = unavailableHosts.isEmpty
+            ? rawCandidates
+            : rawCandidates.filter { !unavailableHosts.contains($0.pane.host) }
+        for candidate in availableCandidates where firstSeenAt[candidate.promptIdentity] == nil {
             firstSeenAt[candidate.promptIdentity] = candidate.waitingSince
         }
-        let normalized = applyingFirstSeenAt(rawCandidates)
+        let normalized = applyingFirstSeenAt(availableCandidates)
 
-        syncEpisodes(with: normalized)
+        syncEpisodes(with: normalized, unavailableHosts: unavailableHosts)
 
         let liveIdentities = Set(normalized.map(\.promptIdentity))
         let backgroundIdentities = Set(normalized.filter(\.isBackground).map(\.promptIdentity))
-        firstSeenAt = firstSeenAt.filter { liveIdentities.contains($0.key) }
-        deferredIdentities = deferredIdentities.filter { liveIdentities.contains($0) }
+        firstSeenAt = firstSeenAt.filter {
+            liveIdentities.contains($0.key) || unavailableHosts.contains($0.key.pane.host)
+        }
+        deferredIdentities = deferredIdentities.filter {
+            liveIdentities.contains($0) || unavailableHosts.contains($0.pane.host)
+        }
         manuallyPeekedIdentities = manuallyPeekedIdentities.filter { backgroundIdentities.contains($0) }
 
         guard config.enabled else {
@@ -289,7 +301,10 @@ struct BringToMiddleState: Equatable, Sendable {
         return nextFlushDelay(now: now, config: config)
     }
 
-    private mutating func syncEpisodes(with candidates: [WaitingAgentCandidate]) {
+    private mutating func syncEpisodes(
+        with candidates: [WaitingAgentCandidate],
+        unavailableHosts: Set<HostId>
+    ) {
         var liveEpisodePanes = Set<PaneKey>()
         for candidate in candidates {
             switch candidate.promptIdentity.kind {
@@ -305,7 +320,9 @@ struct BringToMiddleState: Equatable, Sendable {
                 break
             }
         }
-        activeEpisodes = activeEpisodes.filter { liveEpisodePanes.contains($0.key) }
+        activeEpisodes = activeEpisodes.filter {
+            liveEpisodePanes.contains($0.key) || unavailableHosts.contains($0.key.host)
+        }
     }
 
     /// Moves pending cards into `stack` if the typing pause has elapsed.
@@ -858,8 +875,13 @@ final class BringToMiddleCoordinator {
             return
         }
         let cfg = currentConfig
-        let candidates = gatherCandidates(now: now)
-        let delay = state.reconcile(candidates: candidates, now: now, config: cfg)
+        let snapshot = gatherSnapshot(now: now)
+        let delay = state.reconcile(
+            candidates: snapshot.candidates,
+            unavailableHosts: snapshot.unavailableHosts,
+            now: now,
+            config: cfg
+        )
         if let delay {
             scheduleFlush(after: delay)
         } else {
@@ -909,7 +931,7 @@ final class BringToMiddleCoordinator {
 
     func peekNextWaiting(from host: TerminalWindowController? = nil) {
         let now = Date()
-        let candidates = gatherCandidates(now: now)
+        let candidates = gatherSnapshot(now: now).candidates
         let action = state.peekNextWaiting(from: candidates, now: now)
         switch action {
         case .none:
@@ -1058,21 +1080,48 @@ final class BringToMiddleCoordinator {
         return out
     }
 
-    private func gatherCandidates(now: Date) -> [WaitingAgentCandidate] {
+    private func gatherSnapshot(now: Date) -> (candidates: [WaitingAgentCandidate], unavailableHosts: Set<HostId>) {
+        var unavailable = Set<HostId>()
+        let candidates: [WaitingAgentCandidate]
         if let candidateProvider {
-            return candidateProvider(now)
+            let raw = candidateProvider(now)
+            for candidate in raw where !isHostConnected(candidate.pane.host) {
+                unavailable.insert(candidate.pane.host)
+            }
+            candidates = raw.filter { isHostConnected($0.pane.host) }
+        } else {
+            let controller = activeController
+            let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
+            let entries = SessionManager.shared.agentPanes(first: controller)
+            for entry in entries where !isHostConnected(entry.pane.host) {
+                unavailable.insert(entry.pane.host)
+            }
+            candidates = Self.filterAndBuildCandidates(
+                agentEntries: entries,
+                panes: SessionManager.shared.panes,
+                prompts: PendingPermissionStore.shared.prompts,
+                visiblePanes: visiblePanes,
+                isHostConnected: isHostConnected,
+                state: state,
+                now: now
+            )
         }
-        let controller = activeController
-        let visiblePanes: Set<PaneKey> = controller.map { Set($0.selectedTab.content.visiblePaneIds) } ?? []
-        return Self.filterAndBuildCandidates(
-            agentEntries: SessionManager.shared.agentPanes(first: controller),
-            panes: SessionManager.shared.panes,
-            prompts: PendingPermissionStore.shared.prompts,
-            visiblePanes: visiblePanes,
-            isHostConnected: isHostConnected,
-            state: state,
-            now: now
-        )
+        for identity in state.deferredIdentities where !isHostConnected(identity.pane.host) {
+            unavailable.insert(identity.pane.host)
+        }
+        for identity in state.firstSeenAt.keys where !isHostConnected(identity.pane.host) {
+            unavailable.insert(identity.pane.host)
+        }
+        for pane in state.activeEpisodes.keys where !isHostConnected(pane.host) {
+            unavailable.insert(pane.host)
+        }
+        for card in state.stack where !isHostConnected(card.pane.host) {
+            unavailable.insert(card.pane.host)
+        }
+        for card in state.pending where !isHostConnected(card.pane.host) {
+            unavailable.insert(card.pane.host)
+        }
+        return (candidates, unavailable)
     }
 
     func scheduleFlush(after delay: TimeInterval) {
@@ -1088,8 +1137,13 @@ final class BringToMiddleCoordinator {
                 }
                 let now = Date()
                 let cfg = self.currentConfig
-                let candidates = self.gatherCandidates(now: now)
-                if let remaining = self.state.reconcile(candidates: candidates, now: now, config: cfg) {
+                let snapshot = self.gatherSnapshot(now: now)
+                if let remaining = self.state.reconcile(
+                    candidates: snapshot.candidates,
+                    unavailableHosts: snapshot.unavailableHosts,
+                    now: now,
+                    config: cfg
+                ) {
                     self.scheduleFlush(after: remaining)
                 }
                 self.syncUI(now: now, restoreFocusIfEmptied: true)
@@ -1176,14 +1230,14 @@ final class BringToMiddleCoordinator {
 
 @MainActor
 final class WaitingAgentOverlayHostView: NSView {
-    private let hostingView: DockIntrinsicTrackingHostingView<WaitingAgentOverlayStackView>
+    private let hostingController: OverlayHostingController
     let coordinator: BringToMiddleCoordinator
     private let backdropClickView = BackdropDeferView()
-    var hostingFrameForTesting: NSRect { hostingView.frame }
+    var hostingFrameForTesting: NSRect { hostingController.view.frame }
 
     init(coordinator: BringToMiddleCoordinator) {
         self.coordinator = coordinator
-        self.hostingView = DockIntrinsicTrackingHostingView(
+        self.hostingController = OverlayHostingController(
             rootView: WaitingAgentOverlayStackView(
                 model: coordinator.model,
                 onPromote: { coordinator.promote(pane: $0) },
@@ -1198,12 +1252,12 @@ final class WaitingAgentOverlayHostView: NSView {
         backdropClickView.onClick = { [weak coordinator] in
             coordinator?.deferFront(restoreFocus: true)
         }
-        hostingView.sizingOptions = [.intrinsicContentSize]
-        hostingView.onIntrinsicSizeChanged = { [weak self] in
+        hostingController.sizingOptions = [.preferredContentSize]
+        hostingController.onSizeChanged = { [weak self] in
             self?.needsLayout = true
         }
         addSubview(backdropClickView)
-        addSubview(hostingView)
+        addSubview(hostingController.view)
     }
 
     required init?(coder: NSCoder) {
@@ -1216,26 +1270,40 @@ final class WaitingAgentOverlayHostView: NSView {
     override func layout() {
         super.layout()
         backdropClickView.frame = bounds
-        let horizontalMargin: CGFloat = bounds.width < 320 ? 8 : 24
+        let horizontalMargin: CGFloat = bounds.width < 180 ? 4 : (bounds.width < 320 ? 8 : 24)
         let verticalMargin: CGFloat = bounds.height < 260 ? 8 : 24
         let availableWidth = max(0, bounds.width - horizontalMargin * 2)
         let availableHeight = max(0, bounds.height - verticalMargin * 2)
         let maxWidth = min(560, availableWidth)
         let minCardWidth = min(280, maxWidth)
-        hostingView.frame = NSRect(x: 0, y: 0, width: maxWidth, height: availableHeight)
-        hostingView.layoutSubtreeIfNeeded()
-        let fit = hostingView.fittingSize
+        let fit = hostingController.sizeThatFits(in: CGSize(width: maxWidth, height: availableHeight))
         let width = min(maxWidth, max(minCardWidth, ceil(fit.width)))
         let height = min(availableHeight, max(0, ceil(fit.height)))
         let x = max(0, min(bounds.width - width, floor((bounds.width - width) / 2)))
         let preferredY = max(verticalMargin, (bounds.height - height) * 0.34)
         let y = max(0, min(bounds.height - height, floor(preferredY)))
-        hostingView.frame = NSRect(x: x, y: y, width: width, height: height)
+        let targetFrame = NSRect(x: x, y: y, width: width, height: height)
+        if hostingController.view.frame != targetFrame {
+            hostingController.view.frame = targetFrame
+        }
+        hostingController.view.layoutSubtreeIfNeeded()
     }
 
     func refreshLayout() {
         needsLayout = true
         layoutSubtreeIfNeeded()
+    }
+
+    private final class OverlayHostingController: NSHostingController<WaitingAgentOverlayStackView> {
+        var onSizeChanged: (() -> Void)?
+
+        override var preferredContentSize: NSSize {
+            didSet {
+                if preferredContentSize != oldValue {
+                    onSizeChanged?()
+                }
+            }
+        }
     }
 
     /// Transparent click-catcher behind the card stack: clicking outside defers the front card
@@ -1277,8 +1345,63 @@ struct WaitingAgentOverlayStackView: View {
         model.chrome.danger.map(color) ?? .red
     }
 
-    static func oscFallbackActionTitles(supportsInterrupt: Bool) -> [String] {
-        supportsInterrupt ? ["Go to tab", "Interrupt"] : ["Go to tab"]
+    struct CardPresentation: Equatable, Sendable {
+        enum Mode: Equatable, Sendable {
+            case numericPermission
+            case oscPermissionFallback
+            case question
+        }
+
+        let mode: Mode
+        let bodyText: String
+        let actionTitles: [String]
+        let denialEditorActionTitles: [String]
+    }
+
+    static func cardPresentation(
+        for card: WaitingAgentCandidate,
+        prompt: PermissionPrompt?,
+        supportsPermissionActions: Bool,
+        supportsInterrupt: Bool,
+        denyReasonOpen: Bool = false,
+        isInterrupting: Bool = false
+    ) -> CardPresentation {
+        let bodyText = card.detail.isEmpty ? card.title : card.detail
+        if card.kind == .permission {
+            if prompt != nil {
+                return CardPresentation(
+                    mode: .numericPermission,
+                    bodyText: bodyText,
+                    actionTitles: InlinePermissionDock.actionTitles(
+                        supportsPermissionActions: supportsPermissionActions,
+                        supportsInterrupt: supportsInterrupt,
+                        denyReasonOpen: denyReasonOpen
+                    ),
+                    denialEditorActionTitles: supportsPermissionActions
+                        ? InlinePermissionDock.denyEditorActionTitles
+                        : []
+                )
+            }
+            return CardPresentation(
+                mode: .oscPermissionFallback,
+                bodyText: bodyText,
+                actionTitles: oscFallbackActionTitles(
+                    supportsInterrupt: supportsInterrupt,
+                    isInterrupting: isInterrupting
+                ),
+                denialEditorActionTitles: []
+            )
+        }
+        return CardPresentation(
+            mode: .question,
+            bodyText: bodyText,
+            actionTitles: questionActionTitles(),
+            denialEditorActionTitles: []
+        )
+    }
+
+    static func oscFallbackActionTitles(supportsInterrupt: Bool, isInterrupting: Bool = false) -> [String] {
+        supportsInterrupt ? ["Go to tab", isInterrupting ? "Interrupting…" : "Interrupt"] : ["Go to tab"]
     }
 
     static func questionActionTitles() -> [String] {
@@ -1525,9 +1648,16 @@ struct WaitingAgentOverlayStackView: View {
         isInterrupting: Bool,
         errorMessage: String?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let presentation = Self.cardPresentation(
+            for: card,
+            prompt: nil,
+            supportsPermissionActions: false,
+            supportsInterrupt: supportsInterrupt,
+            isInterrupting: isInterrupting
+        )
+        return VStack(alignment: .leading, spacing: 9) {
             ScrollView(.vertical) {
-                Text(card.detail.isEmpty ? card.title : card.detail)
+                Text(presentation.bodyText)
                     .font(.system(size: 12.5))
                     .foregroundStyle(color(model.chrome.contentPrimary))
                     .fixedSize(horizontal: false, vertical: true)
@@ -1553,23 +1683,42 @@ struct WaitingAgentOverlayStackView: View {
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(dangerColor.opacity(0.14)))
             }
 
-            HStack(spacing: 8) {
-                Button("Go to tab") {
-                    onJump()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                if supportsInterrupt {
-                    Button(isInterrupting ? "Interrupting…" : "Interrupt") {
-                        permissionStore.interruptAgent(pane: card.pane)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Button("Go to tab") {
+                        onJump()
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isInterrupting)
-                }
 
-                Spacer(minLength: 0)
+                    if supportsInterrupt {
+                        Button(isInterrupting ? "Interrupting…" : "Interrupt") {
+                            permissionStore.interruptAgent(pane: card.pane)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isInterrupting)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Button("Go to tab") {
+                        onJump()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    if supportsInterrupt {
+                        Button(isInterrupting ? "Interrupting…" : "Interrupt") {
+                            permissionStore.interruptAgent(pane: card.pane)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isInterrupting)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(2)
@@ -1578,9 +1727,15 @@ struct WaitingAgentOverlayStackView: View {
     private func questionBody(for card: WaitingAgentCandidate) -> some View {
         // `Request::AgentPrompt` rejects `.needsInput` states (PromptTracker::reserve).
         // Navigate directly to the waiting pane until a guarded question-reply RPC exists.
-        VStack(alignment: .leading, spacing: 9) {
+        let presentation = Self.cardPresentation(
+            for: card,
+            prompt: nil,
+            supportsPermissionActions: false,
+            supportsInterrupt: false
+        )
+        return VStack(alignment: .leading, spacing: 9) {
             ScrollView(.vertical) {
-                Text(card.detail.isEmpty ? card.title : card.detail)
+                Text(presentation.bodyText)
                     .font(.system(size: 12.5))
                     .foregroundStyle(color(model.chrome.contentPrimary))
                     .fixedSize(horizontal: false, vertical: true)
@@ -1589,19 +1744,34 @@ struct WaitingAgentOverlayStackView: View {
             .frame(maxHeight: 140)
             .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 8) {
-                Button("Go to tab") {
-                    onJump()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Button("Go to tab") {
+                        onJump()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Text("Open this tab to answer the agent's question.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(color(model.chrome.contentSecondary))
+                        .lineLimit(2)
+
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                VStack(alignment: .leading, spacing: 6) {
+                    Button("Go to tab") {
+                        onJump()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
 
-                Text("Open this tab to answer the agent's question.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(color(model.chrome.contentSecondary))
-                    .lineLimit(2)
-
-                Spacer(minLength: 0)
+                    Text("Open this tab to answer the agent's question.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(color(model.chrome.contentSecondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

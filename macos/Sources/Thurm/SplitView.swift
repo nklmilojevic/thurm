@@ -66,6 +66,8 @@ final class TabContentView: NSView {
     var floatingHidden = false
     /// The cards on screen: none while hidden, and never the minimized ones.
     var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
+    /// Tracks stable wait-start timestamps for this tab's urgency-sorted minimized floating pane chips.
+    private(set) var parkedWaitTracker = ParkedPaneWaitTracker()
     let minimizedBar = MinimizedCardsBar()
     /// The chips of minimized cards dragged out of the row, by surface.
     var placedSurfaceChips: [SurfaceKey: MinimizedCardChip] = [:]
@@ -839,7 +841,7 @@ final class TabContentView: NSView {
         // Chips show while the cards are hidden too: they take no room, and are the way back.
         let unsortedChips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
         let prompts = PendingPermissionStore.shared.prompts
-        let waitStarts = SessionManager.shared.parkedWaitTracker.resolve(
+        let waitStarts = parkedWaitTracker.resolve(
             for: unsortedChips,
             panes: SessionManager.shared.panes,
             prompts: prompts

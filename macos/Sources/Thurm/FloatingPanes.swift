@@ -414,15 +414,15 @@ struct ParkedPaneWaitTracker: Sendable {
             let cached = Self.matchingCachedPrompt(info: info, cachedPrompt: prompts[key])
             let urgency = ParkedPaneUrgency.classify(info: info, cachedPrompt: cached)
             let permId = info?.agent?.permission ?? cached?.id
-            if let cached {
-                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: cached.receivedAt)
-                result[key] = cached.receivedAt
-                continue
-            }
             if let existing = episodes[key],
                existing.urgency == urgency,
                existing.permissionId == permId {
                 result[key] = existing.startedAt
+                continue
+            }
+            if let cached {
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: cached.receivedAt)
+                result[key] = cached.receivedAt
                 continue
             }
             if let ms = info?.agent?.updatedAtMs, ms > 0 {
@@ -470,11 +470,11 @@ enum ParkedPaneSorter {
                 if urgencyA != urgencyB {
                     return urgencyA > urgencyB
                 }
-                let tsA: Date? = cachedA?.receivedAt
-                    ?? keyA.flatMap { waitStarts[$0] }
+                let tsA: Date? = keyA.flatMap { waitStarts[$0] }
+                    ?? cachedA?.receivedAt
                     ?? infoA?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
-                let tsB: Date? = cachedB?.receivedAt
-                    ?? keyB.flatMap { waitStarts[$0] }
+                let tsB: Date? = keyB.flatMap { waitStarts[$0] }
+                    ?? cachedB?.receivedAt
                     ?? infoB?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
                 switch (tsA, tsB) {
                 case let (ta?, tb?) where ta != tb:

@@ -192,7 +192,9 @@ enum TerminalURLPolicy {
                 continue
             }
             let isUnsafe: Bool
-            if v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v) {
+            if v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v)
+                || scalar.properties.isDefaultIgnorableCodePoint
+            {
                 isUnsafe = true
             } else {
                 switch scalar.properties.generalCategory {
