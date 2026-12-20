@@ -2474,8 +2474,8 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
                     let text = update.pointer("/content/text").and_then(Value::as_str);
                     if let Some(text) = text {
                         append_staged_user_chunk(&mut st, text);
-                        if st.staged_user_buf.is_empty() {
-                            st.staged_user_message_id = StagedUserMessageId::None;
+                        if !text.is_empty() && st.staged_user_buf.is_empty() {
+                            st.staged_user_message_id = StagedUserMessageId::Unusable;
                         }
                     }
                 } else if let Some(msg_id) = msg_id {
@@ -5629,6 +5629,95 @@ for line in sys.stdin:
             assert!(matches!(
                 &st.staged_replay[1].kind,
                 AgentItemKind::User { text } if text == "second turn"
+            ));
+            assert_eq!(st.staged_replay[1].rewind_message_id.as_deref(), Some(valid_id));
+        }
+
+        sess.stop();
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_replay_preserves_boundary_after_empty_oversized_id_chunk() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-id-empty-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let sess = Arc::new(AcpSession::new(
+            pane_id,
+            Arc::downgrade(&pane),
+            1,
+            "claude".into(),
+            "Claude".into(),
+            base.clone(),
+            true,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        sess.state.lock().staging_load_history = true;
+
+        let too_long = "z".repeat(MAX_REWIND_MESSAGE_ID_BYTES + 1);
+        let valid_id = "valid-turn-2";
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": too_long,
+                "content": { "text": "" }
+            }),
+        );
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "text": "turn 1" }
+            }),
+        );
+        handle_session_update(
+            &daemon,
+            &sess,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": valid_id,
+                "content": { "text": "turn 2" }
+            }),
+        );
+        {
+            let mut st = sess.state.lock();
+            flush_staged_buffers(&mut st);
+            assert_eq!(st.staged_replay.len(), 2);
+            assert!(matches!(
+                &st.staged_replay[0].kind,
+                AgentItemKind::User { text } if text == "turn 1"
+            ));
+            assert_eq!(st.staged_replay[0].rewind_message_id, None);
+            assert!(matches!(
+                &st.staged_replay[1].kind,
+                AgentItemKind::User { text } if text == "turn 2"
             ));
             assert_eq!(st.staged_replay[1].rewind_message_id.as_deref(), Some(valid_id));
         }
