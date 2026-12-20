@@ -1353,6 +1353,16 @@ pub struct Client {
     pub share_allowed_panes: Mutex<HashSet<PaneId>>,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
+    /// Immutable marker set at creation for one-shot script clients (`run_script`).
+    /// Never cleared during teardown, so in-flight host calls cannot be reclassified as a named
+    /// plugin even after the `Instance` record is removed.
+    pub is_script: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT`] and understands `plugin_block`
+    /// layout nodes and floating plugin blocks.
+    pub plugin_block_layout: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_OPAQUE_LAYOUT_NODES`] and preserves unrecognized
+    /// future layout nodes and `floating_order` references losslessly.
+    pub opaque_layout_nodes: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
@@ -1469,6 +1479,9 @@ impl Client {
             share_expires_at_ms: Mutex::new(None),
             share_allowed_panes: Mutex::new(HashSet::new()),
             plugin: Mutex::new(None),
+            is_script: AtomicBool::new(false),
+            plugin_block_layout: AtomicBool::new(false),
+            opaque_layout_nodes: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),
@@ -4930,7 +4943,7 @@ impl Daemon {
             stopped_at: std::sync::OnceLock::new(),
             last_activity: Mutex::new(Instant::now()),
             focus: Mutex::new(focus::FocusLog::default()),
-            ext: ext::Ext::default(),
+            ext: ext::Ext::new(&state_dir),
             plugins: plugins::Plugins::default(),
             save_queued: AtomicBool::new(false),
             state_notify: StateNotify::default(),

@@ -50,6 +50,11 @@ enum RemoteLayoutTransform {
             var next = spec
             next.host = targetHost == localHost ? nil : targetHost
             return .browser(next)
+        case .pluginBlock(let spec):
+            guard spec.effectiveHost == expectedHost else { return nil }
+            var next = spec
+            next.host = targetHost == localHost ? nil : targetHost
+            return .pluginBlock(next)
         case .split(let dir, let ratio, let first, let second):
             let a = rewriteNode(first, onlyHost: expectedHost, to: targetHost)
             let b = rewriteNode(second, onlyHost: expectedHost, to: targetHost)
@@ -80,9 +85,16 @@ enum RemoteLayoutTransform {
             next.host = targetHost == localHost ? nil : targetHost
             return next
         }
+        var floatingPluginBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).compactMap { card in
+            guard card.effectiveHost == expectedHost else { return nil }
+            var next = card
+            next.host = targetHost == localHost ? nil : targetHost
+            return next
+        }
         guard let root = rewriteNode(tab.root, onlyHost: expectedHost, to: targetHost)
             ?? floating.popLast().map({ .pane($0.pane) })
             ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
         else { return nil }
 
         let tiledIDs = root.panes.map(\.id)
@@ -95,6 +107,37 @@ enum RemoteLayoutTransform {
         let allBrowserIDs = tiledBrowserIDs.union(floatingBrowsers.map(\.id))
         let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
         let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
+        let rewrittenBlockHost: HostId? = targetHost == localHost ? nil : targetHost
+        let resolveBlock: (String, HostId?, [PluginBlockSpec]) -> PluginBlockSpec? = { id, host, specs in
+            if let host {
+                let target = PluginBlockKey(host: host, id: id)
+                return specs.first(where: { $0.key == target })
+            }
+            // Nil host denotes a local block; never export it to a same-ID remote block.
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })
+        }
+        let resolvedFocusedBlock: PluginBlockSpec? = tab.focusedPluginBlock.flatMap { fpb in
+            resolveBlock(fpb, tab.focusedPluginBlockHost, tab.allPluginBlocks)
+        }
+        let resolvedZoomedBlock: PluginBlockSpec? = tab.zoomedPluginBlock.flatMap { zpb in
+            resolveBlock(zpb, tab.zoomedPluginBlockHost, tab.root.pluginBlocks)
+        }
+        let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
+        let allBlockKeys = tiledBlockKeys.union(floatingPluginBlocks.map(\.key))
+        let carriedFocus: PluginBlockKey? = resolvedFocusedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return allBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let carriedZoom: PluginBlockKey? = resolvedZoomedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return tiledBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let focusedPluginBlock = carriedFocus?.id
+        let focusedPluginBlockHost = carriedFocus?.host
+        let zoomedPluginBlock = carriedZoom?.id
+        let zoomedPluginBlockHost = carriedZoom?.host
         let wall: [WallOrigin]? = tab.wall.map { origins in
             origins.compactMap { origin in
                 rewriteTab(origin.tab, onlyHost: expectedHost, to: targetHost, stripHandoff: stripHandoff).map {
@@ -102,7 +145,19 @@ enum RemoteLayoutTransform {
                 }
             }
         }
-        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty
+        let floatingOrder: [FloatingSurfaceRef]? = tab.floatingOrder?.compactMap { ref in
+            switch ref {
+            case .pane(let pk):
+                guard pk.host == expectedHost else { return nil }
+                return .pane(PaneKey(targetHost, pk.id))
+            case .browser(let id):
+                return .browser(id)
+            case .pluginBlock(let bk):
+                guard bk.effectiveHost == expectedHost else { return nil }
+                return .pluginBlock(PluginBlockKey(host: rewrittenBlockHost, id: bk.id))
+            }
+        }
+        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty
         return TabLayout(
             title: tab.title,
             root: root,
@@ -112,9 +167,15 @@ enum RemoteLayoutTransform {
             wall: wall?.isEmpty == true ? nil : wall,
             floating: floating.isEmpty ? nil : floating,
             floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
+            floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
+            floatingOrder: floatingOrder?.isEmpty == true ? nil : floatingOrder,
             floatingHidden: noFloating ? nil : tab.floatingHidden,
             focusedBrowser: focusedBrowser,
             zoomedBrowser: zoomedBrowser,
+            focusedPluginBlock: focusedPluginBlock,
+            focusedPluginBlockHost: focusedPluginBlockHost,
+            zoomedPluginBlock: zoomedPluginBlock,
+            zoomedPluginBlockHost: zoomedPluginBlockHost,
             pinned: tab.pinned,
             muted: tab.muted,
             unread: tab.unread
@@ -249,6 +310,7 @@ enum RemoteLayoutTransform {
                     !$0.surfaces.isEmpty
                         && $0.panes.allSatisfy(\.isRemote)
                         && $0.allBrowsers.allSatisfy { $0.host != nil && $0.host != localHost }
+                        && $0.allPluginBlocks.allSatisfy { $0.host != nil && $0.host != localHost }
                 })
             if isThirdPartyRemoteWindow {
                 outWindows.append(bw)

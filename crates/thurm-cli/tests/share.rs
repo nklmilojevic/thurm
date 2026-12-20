@@ -241,6 +241,12 @@ fn simple_tab(pane: PaneId) -> TabLayout {
         floating_browsers: Vec::new(),
         focused_browser: None,
         zoomed_browser: None,
+        floating_plugin_blocks: Vec::new(),
+        focused_plugin_block: None,
+        zoomed_plugin_block: None,
+        floating_order: Vec::new(),
+        focused_plugin_block_host: None,
+        zoomed_plugin_block_host: None,
     }
 }
 
@@ -380,6 +386,12 @@ fn share_workspace_resolves_unique_name_and_fails_closed_on_ambiguous_remote_or_
                     floating_browsers: Vec::new(),
                     focused_browser: None,
                     zoomed_browser: None,
+                    floating_plugin_blocks: Vec::new(),
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
+                    floating_order: Vec::new(),
+                    focused_plugin_block_host: None,
+                    zoomed_plugin_block_host: None,
                 }],
                 ..Default::default()
             },

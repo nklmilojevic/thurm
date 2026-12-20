@@ -25,17 +25,18 @@ struct SplitDivider: Equatable {
     let container: CGRect
 }
 
-/// Binary split tree of terminal panes and browser preview surfaces, mirroring `LayoutNode`.
+/// Binary split tree of terminal panes, browser preview surfaces, and plugin blocks, mirroring `LayoutNode`.
 indirect enum SplitNode {
     case leaf(PaneKey)
     case browser(BrowserSurfaceSpec)
+    case pluginBlock(PluginBlockSpec)
     case split(axis: SplitAxis, ratio: CGFloat, first: SplitNode, second: SplitNode)
 
     var panes: [PaneKey] {
         switch self {
         case .leaf(let id):
             return [id]
-        case .browser:
+        case .browser, .pluginBlock:
             return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
@@ -44,12 +45,23 @@ indirect enum SplitNode {
 
     var browsers: [BrowserSurfaceSpec] {
         switch self {
-        case .leaf:
+        case .leaf, .pluginBlock:
             return []
         case .browser(let spec):
             return [spec]
         case .split(_, _, let first, let second):
             return first.browsers + second.browsers
+        }
+    }
+
+    var pluginBlocks: [PluginBlockSpec] {
+        switch self {
+        case .leaf, .browser:
+            return []
+        case .pluginBlock(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.pluginBlocks + second.pluginBlocks
         }
     }
 
@@ -59,6 +71,8 @@ indirect enum SplitNode {
             return [.pane(id)]
         case .browser(let spec):
             return [.browser(spec.id)]
+        case .pluginBlock(let spec):
+            return [.pluginBlock(spec.key)]
         case .split(_, _, let first, let second):
             return first.surfaces + second.surfaces
         }
@@ -72,12 +86,25 @@ indirect enum SplitNode {
         containsSurface(.browser(id))
     }
 
+    func containsPluginBlock(_ key: PluginBlockKey) -> Bool {
+        containsSurface(.pluginBlock(key))
+    }
+
+    func containsPluginBlock(_ id: String, host: HostId? = nil) -> Bool {
+        if let host {
+            return containsSurface(.pluginBlock(PluginBlockKey(host: host, id: id)))
+        }
+        return pluginBlocks.contains { $0.id == id }
+    }
+
     func containsSurface(_ target: SurfaceKey) -> Bool {
         switch self {
         case .leaf(let leaf):
             return .pane(leaf) == target
         case .browser(let spec):
             return .browser(spec.id) == target
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec.key) == target
         case .split(_, _, let first, let second):
             return first.containsSurface(target) || second.containsSurface(target)
         }
@@ -85,7 +112,7 @@ indirect enum SplitNode {
 
     func updatingBrowser(_ spec: BrowserSurfaceSpec) -> SplitNode {
         switch self {
-        case .leaf:
+        case .leaf, .pluginBlock:
             return self
         case .browser(let existing):
             return existing.id == spec.id ? .browser(spec) : self
@@ -104,7 +131,9 @@ indirect enum SplitNode {
             return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
         case .browser(let spec) where .browser(spec.id) == target:
             return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
-        case .leaf, .browser:
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
+            return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
+        case .leaf, .browser, .pluginBlock:
             return self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio,
@@ -145,7 +174,9 @@ indirect enum SplitNode {
             return self
         case .browser(let spec) where .browser(spec.id) == target:
             return self
-        case .leaf, .browser:
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
+            return self
+        case .leaf, .browser, .pluginBlock:
             return nil
         case .split(_, _, let first, let second):
             return first.leafNode(for: target) ?? second.leafNode(for: target)
@@ -183,6 +214,10 @@ indirect enum SplitNode {
             if .browser(spec.id) == a { return nodeB }
             if .browser(spec.id) == b { return nodeA }
             return self
+        case .pluginBlock(let spec):
+            if .pluginBlock(spec.key) == a { return nodeB }
+            if .pluginBlock(spec.key) == b { return nodeA }
+            return self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio,
                           first: first.replacingSurfaces(a, with: nodeB, b, with: nodeA),
@@ -197,7 +232,7 @@ indirect enum SplitNode {
             if id == a { return .leaf(b) }
             if id == b { return .leaf(a) }
             return self
-        case .browser:
+        case .browser, .pluginBlock:
             return self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio, first: first.swapping(a, b), second: second.swapping(a, b))
@@ -211,6 +246,8 @@ indirect enum SplitNode {
             return .pane(leaf) == target ? nil : self
         case .browser(let spec):
             return .browser(spec.id) == target ? nil : self
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec.key) == target ? nil : self
         case .split(let axis, let ratio, let first, let second):
             let a = first.removingSurface(target)
             let b = second.removingSurface(target)
@@ -228,6 +265,7 @@ indirect enum SplitNode {
         switch self {
         case .leaf(let id): return .pane(id)
         case .browser(let spec): return .browser(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
         case .split: return nil
         }
     }
@@ -265,6 +303,8 @@ indirect enum SplitNode {
             return [(.pane(id), rect)]
         case .browser(let spec):
             return [(.browser(spec.id), rect)]
+        case .pluginBlock(let spec):
+            return [(.pluginBlock(spec.key), rect)]
         case .split(let axis, let ratio, let first, let second):
             let (a, b, _) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
             return first.surfaceFrames(in: a, gap: gap) + second.surfaceFrames(in: b, gap: gap)
@@ -325,7 +365,7 @@ indirect enum SplitNode {
     /// Number of surfaces along `axis` (for equalizing).
     func weight(along axis: SplitAxis) -> Int {
         switch self {
-        case .leaf, .browser:
+        case .leaf, .browser, .pluginBlock:
             return 1
         case .split(let a, _, let first, let second):
             if a == axis {
@@ -459,6 +499,8 @@ indirect enum SplitNode {
             self = .leaf(id)
         case .browser(let spec):
             self = .browser(spec)
+        case .pluginBlock(let spec):
+            self = .pluginBlock(spec)
         case .split(let dir, let ratio, let first, let second):
             let axis: SplitAxis = (dir == .right || dir == .left) ? .horizontal : .vertical
             // `left`/`up` put `second` before `first`; the tree stores panes in screen order
@@ -479,6 +521,8 @@ indirect enum SplitNode {
             return .pane(id)
         case .browser(let spec):
             return .browser(spec)
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec)
         case .split(let axis, let ratio, let first, let second):
             return .split(dir: axis == .horizontal ? .right : .down, ratio: Double(ratio),
                           first: first.layoutNode, second: second.layoutNode)

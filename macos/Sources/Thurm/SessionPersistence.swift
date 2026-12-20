@@ -133,12 +133,8 @@ extension SessionManager {
         var created: [TerminalWindowController] = []
         withWorkspaceSwitchBatch {
             for tab in w.tabs {
-                let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
-                                       title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
-                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
+                let c = makeController(tabs: [TabItem(layout: tab)], frame: frame)
                 c.workspaceID = ws?.id ?? 0
-                c.adopt(tab)
                 if let prev = created.last {
                     attachAsTab(c, to: prev)
                 } else {
@@ -656,20 +652,8 @@ extension SessionManager {
                     reconciled.append(controller)
                     previous = controller
                 } else {
-                    let created = makeController(
-                        root: SplitNode(layout: newTab.root),
-                        focused: newTab.focusedKey,
-                        zoomed: newTab.zoomedKey,
-                        title: newTab.title,
-                        frame: nil,
-                        floating: newTab.floating,
-                        floatingBrowsers: newTab.floatingBrowsers,
-                        floatingHidden: newTab.floatingHidden,
-                        focusedBrowser: newTab.focusedBrowser,
-                        zoomedBrowser: newTab.zoomedBrowser
-                    )
+                    let created = makeController(tabs: [TabItem(layout: newTab)], frame: nil)
                     created.workspaceID = wsID
-                    created.adopt(newTab)
                     attachAsTab(created, to: previous)
                     created.updateTitle()
                     reconciled.append(created)
@@ -1286,6 +1270,35 @@ extension SessionManager {
                     ))
                 }
             }
+        }
+        let blockHost: HostId = {
+            guard let tab = currentController?.selectedTab else { return localHost }
+            switch tab.content.focusedSurface {
+            case .pane(let key):
+                return key.host
+            case .browser(let id):
+                return tab.content.browserControllers[id]?.host
+                    ?? tab.content.root.browsers.first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.content.floating.compactMap(\.browserSpec).first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.host
+            case .pluginBlock(let key):
+                return key.effectiveHost
+            }
+        }()
+        for blockType in Extensions.shared.pluginBlockTypes(for: blockHost) {
+            items.append(CommandPalette.Item(
+                title: "New \(blockType.title) block",
+                detail: blockType.plugin,
+                searchText: "\(blockType.id) \(blockType.description ?? "") block plugin",
+                action: {
+                    Extensions.shared.openBlock(
+                        host: blockHost,
+                        plugin: blockType.plugin,
+                        kind: blockType.id,
+                        title: blockType.title
+                    )
+                }
+            ))
         }
         CommandPalette.shared.show(items: items, over: currentController?.window,
                                    footer: "\u{21A9} run \u{00B7} \u{2318}, open setting")

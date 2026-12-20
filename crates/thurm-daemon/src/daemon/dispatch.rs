@@ -2,6 +2,52 @@
 
 use super::*;
 
+pub(super) fn project_layout_json_for_client(
+    raw: &str,
+    plugin_blocks: bool,
+    opaque_nodes: bool,
+) -> Option<String> {
+    if plugin_blocks && opaque_nodes {
+        return Some(raw.to_owned());
+    }
+    let layout: Layout = serde_json::from_str(raw).ok()?;
+    match (plugin_blocks, opaque_nodes) {
+        (true, true) => Some(raw.to_owned()),
+        (false, false) => {
+            if !layout.has_non_legacy_surfaces() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_legacy_plugin_blocks()).ok()
+        }
+        (false, true) => {
+            if !layout.has_plugin_blocks() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_plugin_blocks()).ok()
+        }
+        (true, false) => {
+            if !layout.has_unknown_nodes() {
+                return Some(raw.to_owned());
+            }
+            serde_json::to_string(&layout.project_without_unknown_nodes()).ok()
+        }
+    }
+}
+
+fn write_blocked_by_caps(
+    existing: &Layout,
+    plugin_blocks: bool,
+    opaque_nodes: bool,
+) -> Option<&'static str> {
+    if !plugin_blocks && existing.has_plugin_blocks() {
+        Some("update Thurm to modify a layout containing plugin blocks")
+    } else if !opaque_nodes && existing.has_unknown_nodes() {
+        Some("update Thurm to modify a layout containing newer surface types")
+    } else {
+        None
+    }
+}
+
 pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
     let mut parts = key.split('.').map(str::trim);
     parts.next() == Some("agents")
@@ -624,6 +670,8 @@ impl Daemon {
                                 thurm_proto::CAP_BROWSER,
                                 thurm_proto::CAP_EXT_OPEN_APP,
                                 thurm_proto::CAP_EXACT_GIT_ROOT,
+                                thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+                                thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                             ])
                             .map(str::to_owned)
                             .collect(),
@@ -715,6 +763,12 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_BROWSER) && !client.mobile.load(Ordering::Relaxed) {
                     client.browser.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT) {
+                    client.plugin_block_layout.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_OPAQUE_LAYOUT_NODES) {
+                    client.opaque_layout_nodes.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_HOST_BOOK_SYNC) {
                     client.host_book_sync.store(true, Ordering::Relaxed);
@@ -886,6 +940,8 @@ impl Daemon {
                             thurm_proto::CAP_BROWSER,
                             thurm_proto::CAP_EXT_OPEN_APP,
                             thurm_proto::CAP_EXACT_GIT_ROOT,
+                            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+                            thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                         ])
                         .map(str::to_owned)
                         .collect(),
@@ -1402,8 +1458,20 @@ impl Daemon {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
+                let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                 let old_raw = {
                     let mut store = self.layout.lock();
+                    if let Some(reason) = store
+                        .json
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Layout>(r).ok())
+                        .and_then(|existing| {
+                            write_blocked_by_caps(&existing, plugin_blocks, opaque_nodes)
+                        })
+                    {
+                        return Err(reason.into());
+                    }
                     let prev = store.json.clone();
                     store.json = Some(json.clone());
                     store.rev = store.rev.saturating_add(1);
@@ -1418,7 +1486,13 @@ impl Daemon {
                 if client.is_share_authenticated() {
                     Ok(Response::Layout(self.filtered_layout_for_share(client)))
                 } else {
-                    Ok(Response::Layout(self.sanitized_layout(&[])))
+                    let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                    let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
+                    let raw = self.sanitized_layout(&[]);
+                    let json = raw.and_then(|r| {
+                        project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
+                    });
+                    Ok(Response::Layout(json))
                 }
             }
             Request::GetLayoutVersioned => {
@@ -1426,7 +1500,12 @@ impl Daemon {
                     let (json, rev) = self.filtered_layout_versioned_for_share(client);
                     Ok(Response::LayoutVersioned { json, rev })
                 } else {
-                    let (json, rev) = self.sanitized_layout_versioned(&[]);
+                    let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                    let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
+                    let (raw, rev) = self.sanitized_layout_versioned(&[]);
+                    let json = raw.and_then(|r| {
+                        project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
+                    });
                     Ok(Response::LayoutVersioned { json, rev })
                 }
             }
@@ -1434,19 +1513,33 @@ impl Daemon {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
+                let plugin_blocks = client.plugin_block_layout.load(Ordering::Relaxed);
+                let opaque_nodes = client.opaque_layout_nodes.load(Ordering::Relaxed);
                 enum Outcome {
                     Applied { rev: u64, old_raw: Option<String> },
                     Conflict { rev: u64, raw: Option<String> },
+                    Blocked(&'static str),
                 }
                 let outcome = {
                     let mut store = self.layout.lock();
                     if store.rev == expected_rev {
-                        let old_raw = store.json.clone();
-                        store.json = Some(json.clone());
-                        store.rev = store.rev.saturating_add(1);
-                        Outcome::Applied {
-                            rev: store.rev,
-                            old_raw,
+                        if let Some(reason) = store
+                            .json
+                            .as_deref()
+                            .and_then(|r| serde_json::from_str::<Layout>(r).ok())
+                            .and_then(|existing| {
+                                write_blocked_by_caps(&existing, plugin_blocks, opaque_nodes)
+                            })
+                        {
+                            Outcome::Blocked(reason)
+                        } else {
+                            let old_raw = store.json.clone();
+                            store.json = Some(json.clone());
+                            store.rev = store.rev.saturating_add(1);
+                            Outcome::Applied {
+                                rev: store.rev,
+                                old_raw,
+                            }
                         }
                     } else {
                         Outcome::Conflict {
@@ -1456,6 +1549,7 @@ impl Daemon {
                     }
                 };
                 match outcome {
+                    Outcome::Blocked(reason) => Err(reason.into()),
                     Outcome::Applied { rev, old_raw } => {
                         self.on_layout_committed(old_raw, &json);
                         self.broadcast_except(Event::LayoutChanged, false, client.id);
@@ -1467,7 +1561,11 @@ impl Daemon {
                         })
                     }
                     Outcome::Conflict { rev, raw } => {
-                        let json = raw.and_then(|r| self.sanitize_layout_raw(&r, &[]));
+                        let json = raw
+                            .and_then(|r| self.sanitize_layout_raw(&r, &[]))
+                            .and_then(|r| {
+                                project_layout_json_for_client(&r, plugin_blocks, opaque_nodes)
+                            });
                         Ok(Response::LayoutUpdate {
                             applied: false,
                             rev,

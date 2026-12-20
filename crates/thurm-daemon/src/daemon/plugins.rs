@@ -1062,6 +1062,7 @@ impl Daemon {
     ) -> (u64, Arc<Client>) {
         let (client, rx) = self.add_client();
         client.ext.store(true, Ordering::Relaxed);
+        client.is_script.store(plugin.is_none(), Ordering::Relaxed);
         *client.plugin.lock() = Some(name.to_owned());
         *client.name.lock() = format!("plugin:{name}");
         let instance = self.plugins.next.fetch_add(1, Ordering::Relaxed) + 1;

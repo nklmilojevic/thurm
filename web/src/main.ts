@@ -68,11 +68,13 @@ import {
 } from "./iroh-transport";
 import {
   type PanePlacement,
+  type PlacedPluginBlock,
   type RawLayout,
   type Rect,
   type SplitDir,
   type Tab,
   addTab,
+  canonicalBlockHost,
   describePanePlacement,
   dividerRatioFromPointer,
   dividersOf,
@@ -143,11 +145,14 @@ import {
 import {
   WidgetClientStore,
   buildPanelActionRequest,
+  decodeBlockInfo,
   decodeWidgetsSnapshot,
   panelSelectionKey,
   reconcilePluginInspectorTabs,
   renderBadgePill,
+  renderPluginBlock,
   renderPluginPanel,
+  type BlockInfo,
   type PanelActionInvoke,
   type PanelInfo,
 } from "./widgets";
@@ -405,6 +410,12 @@ let todoFilter = "";
 const todoStore = new TodoClientStore();
 const widgetStore = new WidgetClientStore();
 let widgetFetchGen = 0;
+let pluginBlocksFetchGen = 0;
+let pluginBlockNoticeGen = 0;
+const pluginBlocksById = new Map<string, BlockInfo>();
+const pluginBlockClosedSeq = new Map<string, number>();
+const pluginBlockLastNoticeGen = new Map<string, number>();
+const pluginBlockSlots = new Map<string, { el: HTMLDivElement; renderedKey: string }>();
 let widgetRefreshInFlight = false;
 let widgetRefreshPending = false;
 const widgetBusyButtons = new Set<string>();
@@ -1032,6 +1043,7 @@ async function hello(h: Hello) {
   }
   if (!shareState.is_share && caps.includes("ext")) {
     void loadWidgets();
+    void loadPluginBlocks();
   } else {
     widgetStore.clear();
     syncWidgetUI();
@@ -1055,6 +1067,48 @@ async function hello(h: Hello) {
     } else if (inspectorTab === "plugin") {
       renderPluginInspectorPanel();
     }
+  }
+}
+
+async function loadPluginBlocks() {
+  if (!compatible || !conn.open) return;
+  const epoch = connEpoch;
+  const gen = ++pluginBlocksFetchGen;
+  const fetchStartedAtNoticeGen = pluginBlockNoticeGen;
+  try {
+    const res = (await conn.request({ Ext: { method: "blocks.list", params: "{}" } })) as {
+      Text?: string;
+    };
+    if (connEpoch !== epoch || gen !== pluginBlocksFetchGen) return;
+    const rawText = res?.Text;
+    if (typeof rawText === "string") {
+      const parsed = JSON.parse(rawText);
+      if (Array.isArray(parsed)) {
+        const snapshotIds = new Set<string>();
+        for (const item of parsed) {
+          const decoded = decodeBlockInfo(item);
+          if (!decoded || !decoded.id) continue;
+          snapshotIds.add(decoded.id);
+          const closedSeq = pluginBlockClosedSeq.get(decoded.id);
+          if (closedSeq !== undefined && closedSeq >= decoded.updated_seq) continue;
+          const prev = pluginBlocksById.get(decoded.id);
+          if (!prev || decoded.updated_seq >= prev.updated_seq) {
+            pluginBlocksById.set(decoded.id, decoded);
+          }
+        }
+        for (const id of [...pluginBlocksById.keys()]) {
+          if (
+            !snapshotIds.has(id) &&
+            (pluginBlockLastNoticeGen.get(id) ?? 0) <= fetchStartedAtNoticeGen
+          ) {
+            pluginBlocksById.delete(id);
+          }
+        }
+        showTab();
+      }
+    }
+  } catch {
+    // Host may not support plugin blocks or disconnected.
   }
 }
 
@@ -3264,19 +3318,108 @@ function showTab() {
   const inspectorChanged = loadActiveTabInspector(tab, incomingPane);
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
+  const pluginBlocks: PlacedPluginBlock[] = [];
   const box = panesEl.getBoundingClientRect();
   if (tab && zoomed !== null) {
     rects.set(zoomed, { x: 0, y: 0, w: box.width, h: box.height });
   } else if (tab) {
-    place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote);
+    place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote, pluginBlocks);
   }
-  panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
+  panesEl.querySelectorAll(".remote:not(.plugin-block-slot), .split-divider").forEach((e) => e.remove());
   for (const r of remote) {
     const el = document.createElement("div");
     el.className = "pane remote";
     Object.assign(el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     el.textContent = "A pane on another host: open it from that host's page.";
     panesEl.append(el);
+  }
+  const nextBlockSlotKeys = new Set<string>();
+  for (const pb of pluginBlocks) {
+    const blockHost = canonicalBlockHost(pb.node.host);
+    const slotKey = `${blockHost ?? ""}\0${pb.node.id}`;
+    nextBlockSlotKeys.add(slotKey);
+    let slot = pluginBlockSlots.get(slotKey);
+    if (!slot) {
+      const el = document.createElement("div");
+      el.className = "pane plugin-block-slot";
+      el.dataset.blockId = pb.node.id;
+      slot = { el, renderedKey: "" };
+      pluginBlockSlots.set(slotKey, slot);
+      panesEl.append(el);
+    }
+    const { el } = slot;
+    Object.assign(el.style, {
+      left: `${pb.rect.x}px`,
+      top: `${pb.rect.y}px`,
+      width: `${pb.rect.w}px`,
+      height: `${pb.rect.h}px`,
+    });
+    const title = pb.node.title || "Plugin block";
+    const live = blockHost ? undefined : pluginBlocksById.get(pb.node.id);
+    // Tailscale web sessions are currently rejected by the daemon for blocks.event; fail closed.
+    const canInteract = false;
+    const renderedKey = blockHost
+      ? `remote:${blockHost}:${title}`
+      : live
+        ? `live:${live.updated_seq}:${canInteract ? "rw" : "ro"}:${live.init_failed ? "err" : "ok"}`
+        : pluginBlockClosedSeq.has(pb.node.id)
+          ? `disconnected:${title}`
+          : `waiting:${title}`;
+    if (slot.renderedKey !== renderedKey) {
+      const active = document.activeElement;
+      let focusSelector: string | null = null;
+      let selStart: number | null = null;
+      let selEnd: number | null = null;
+      if (active instanceof HTMLElement && el.contains(active)) {
+        if (active.dataset.inputId) {
+          focusSelector = `[data-input-id="${CSS.escape(active.dataset.inputId)}"]`;
+          if (active instanceof HTMLInputElement) {
+            selStart = active.selectionStart;
+            selEnd = active.selectionEnd;
+          }
+        } else if (active.dataset.buttonId) {
+          focusSelector = `[data-button-id="${CSS.escape(active.dataset.buttonId)}"]`;
+        }
+      }
+      if (blockHost) {
+        el.classList.add("remote");
+        el.classList.remove("plugin-block-live");
+        el.textContent = `${title} (${blockHost})`;
+      } else if (live) {
+        el.classList.remove("remote");
+        el.classList.add("plugin-block-live");
+        renderPluginBlock(el, live, {
+          readOnly: !canInteract,
+          onAction: () => {},
+        });
+      } else {
+        el.classList.add("remote");
+        el.classList.remove("plugin-block-live");
+        el.textContent = pluginBlockClosedSeq.has(pb.node.id)
+          ? `${title} (disconnected)`
+          : title;
+      }
+      if (focusSelector) {
+        const nextFocus = el.querySelector<HTMLElement>(focusSelector);
+        if (nextFocus) {
+          nextFocus.focus();
+          if (nextFocus instanceof HTMLInputElement && selStart !== null && selEnd !== null) {
+            try {
+              nextFocus.setSelectionRange(selStart, selEnd);
+            } catch {
+              // Ignore selection restore failures on non-selectable inputs.
+            }
+          }
+        }
+      }
+      slot.renderedKey = renderedKey;
+    }
+  }
+  for (const [key, slot] of pluginBlockSlots) {
+    if (!nextBlockSlotKeys.has(key)) {
+      slot.el.remove();
+      pluginBlockSlots.delete(key);
+    }
   }
   if (tab && zoomed === null && !shareState.is_share && shareState.can_edit_layout && compatible) {
     const dividers = dividersOf(tab.root, { x: 0, y: 0, w: box.width, h: box.height });
@@ -3995,6 +4138,45 @@ function event(ev: Record<string, any> | string) {
   } else if (ev.Ext && typeof ev.Ext === "object") {
     if (ev.Ext.name === "ui.widgets_changed") {
       void loadWidgets();
+    } else if (ev.Ext.name === "block_updated") {
+      try {
+        const raw = typeof ev.Ext.payload === "string" ? JSON.parse(ev.Ext.payload) : ev.Ext.payload;
+        const decoded = decodeBlockInfo(raw);
+        if (decoded && decoded.id) {
+          const closedSeq = pluginBlockClosedSeq.get(decoded.id);
+          if (closedSeq !== undefined && closedSeq >= decoded.updated_seq) return;
+          const prev = pluginBlocksById.get(decoded.id);
+          if (!prev || decoded.updated_seq >= prev.updated_seq) {
+            pluginBlocksById.set(decoded.id, decoded);
+            pluginBlockLastNoticeGen.set(decoded.id, ++pluginBlockNoticeGen);
+            showTab();
+          }
+        }
+      } catch {
+        // Ignore malformed notice payloads.
+      }
+    } else if (ev.Ext.name === "block_closed") {
+      try {
+        const raw = typeof ev.Ext.payload === "string" ? JSON.parse(ev.Ext.payload) : ev.Ext.payload;
+        if (raw && typeof raw.id === "string") {
+          const prev = pluginBlocksById.get(raw.id);
+          const closeSeq = typeof raw.seq === "number" ? raw.seq : undefined;
+          if (prev && closeSeq !== undefined && closeSeq < prev.updated_seq) return;
+          if (closeSeq !== undefined) {
+            const prevClosed = pluginBlockClosedSeq.get(raw.id);
+            if (prevClosed === undefined || closeSeq > prevClosed) {
+              pluginBlockClosedSeq.set(raw.id, closeSeq);
+            }
+          }
+          // Evict live content for both permanent closes and plugin reloads (`reloading: true`)
+          // without deleting the saved LayoutNode; a newer block_updated restores live content.
+          pluginBlocksById.delete(raw.id);
+          pluginBlockLastNoticeGen.set(raw.id, ++pluginBlockNoticeGen);
+          showTab();
+        }
+      } catch {
+        // Ignore malformed notice payloads.
+      }
     }
   }
 }
@@ -4394,7 +4576,7 @@ async function main() {
         entry.host.remove();
         chatControllers.delete(pane);
       }
-      panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
+      panesEl.querySelectorAll(".remote, .plugin-block-slot, .split-divider").forEach((e) => e.remove());
       mediaBlobCache.revokeAll();
       connEpoch++;
       promptHydrations.clearAll();
@@ -4452,6 +4634,12 @@ async function main() {
       todoStore.clear();
       widgetStore.clear();
       widgetFetchGen++;
+      pluginBlocksFetchGen++;
+      pluginBlockNoticeGen = 0;
+      pluginBlocksById.clear();
+      pluginBlockClosedSeq.clear();
+      pluginBlockLastNoticeGen.clear();
+      pluginBlockSlots.clear();
       widgetRefreshInFlight = false;
       widgetRefreshPending = false;
       activePluginPanelKey = null;

@@ -16,6 +16,8 @@ final class TabContentView: NSView {
     }
     private(set) var views: [PaneKey: TerminalView] = [:]
     private(set) var browserControllers: [String: BrowserPaneController] = [:]
+    private(set) var blockControllers: [PluginBlockKey: PluginBlockPaneController] = [:]
+    private nonisolated(unsafe) var blockClickMonitor: Any?
     private var headers: [SurfaceKey: PaneHeader] = [:]
     private(set) var chatPanes: Set<PaneKey> = []
     private(set) var explicitTerminalPanes: Set<PaneKey> = []
@@ -254,27 +256,74 @@ final class TabContentView: NSView {
     }
 
     init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-         floatingBrowsers: [FloatingBrowser] = [], floatingHidden: Bool = false,
-         focusedBrowser: String? = nil, zoomedBrowser: String? = nil) {
+         floatingBrowsers: [FloatingBrowser] = [], floatingPluginBlocks: [FloatingPluginBlock] = [],
+         floatingOrder: [FloatingSurfaceRef]? = nil,
+         floatingHidden: Bool = false, focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+         focusedPluginBlock: String? = nil, focusedPluginBlockHost: String? = nil,
+         zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil) {
         self.root = root
         let tiledSurfaces = root.surfaces
         var seen = Set(tiledSurfaces)
         let paneCards = floating.filter { seen.insert(.pane($0.pane)).inserted }.map(FloatingCard.init)
         let browserCards = floatingBrowsers.filter { seen.insert(.browser($0.id)).inserted }.map(FloatingCard.init)
-        self.floating = paneCards + browserCards
-        self.floatingHidden = floatingHidden && !self.floating.isEmpty
-        // Hidden and minimized cards don't take the focus.
-        if self.floatingHidden { seen = Set(tiledSurfaces) }
-        for card in self.floating where card.minimized { seen.remove(card.surfaceKey) }
-        if let fb = focusedBrowser, seen.contains(.browser(fb)) {
-            self.focusedSurface = .browser(fb)
-        } else if seen.contains(.pane(focused)) {
-            self.focusedSurface = .pane(focused)
+        let blockCards = floatingPluginBlocks.filter { seen.insert(.pluginBlock($0.key)).inserted }.map(FloatingCard.init)
+        let defaultCards = paneCards + browserCards + blockCards
+        var initialCards: [FloatingCard]
+        if let floatingOrder, !floatingOrder.isEmpty {
+            let byKey = Dictionary(defaultCards.map { ($0.surfaceKey, $0) }, uniquingKeysWith: { first, _ in first })
+            var ordered: [FloatingCard] = []
+            var placed = Set<SurfaceKey>()
+            for ref in floatingOrder {
+                let key = ref.surfaceKey
+                if let card = byKey[key], placed.insert(key).inserted {
+                    ordered.append(card)
+                }
+            }
+            for card in defaultCards where placed.insert(card.surfaceKey).inserted {
+                ordered.append(card)
+            }
+            initialCards = ordered
         } else {
-            self.focusedSurface = tiledSurfaces.first ?? .pane(focused)
+            initialCards = defaultCards
         }
-        self.lastTiledSurfaceFocus = tiledSurfaces.contains(self.focusedSurface) ? self.focusedSurface : tiledSurfaces.first
-        if let zb = zoomedBrowser, root.containsBrowser(zb) {
+        let initialFloatingHidden = floatingHidden && !initialCards.isEmpty
+        // Hidden and minimized cards don't take the focus.
+        if initialFloatingHidden { seen = Set(tiledSurfaces) }
+        for card in initialCards where card.minimized { seen.remove(card.surfaceKey) }
+        let resolveBlockKey: (String, String?, [PluginBlockSpec]) -> PluginBlockKey? = { id, host, specs in
+            if let host {
+                let target = PluginBlockKey(host: host, id: id)
+                return specs.first(where: { $0.key == target })?.key
+            }
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })?.key
+                ?? specs.first(where: { $0.id == id })?.key
+        }
+        let initialFocus: SurfaceKey
+        if let fpb = focusedPluginBlock,
+           let key = resolveBlockKey(fpb, focusedPluginBlockHost, initialCards.compactMap(\.pluginBlockSpec) + root.pluginBlocks),
+           seen.contains(.pluginBlock(key)) {
+            initialFocus = .pluginBlock(key)
+        } else if let fb = focusedBrowser, seen.contains(.browser(fb)) {
+            initialFocus = .browser(fb)
+        } else if seen.contains(.pane(focused)) {
+            initialFocus = .pane(focused)
+        } else {
+            initialFocus = tiledSurfaces.first ?? .pane(focused)
+        }
+        if !initialFloatingHidden,
+           let i = initialCards.firstIndex(where: { $0.surfaceKey == initialFocus }),
+           i != initialCards.count - 1 {
+            initialCards.append(initialCards.remove(at: i))
+        }
+        self.floating = initialCards
+        self.floatingHidden = initialFloatingHidden
+        self.focusedSurface = initialFocus
+        self.lastTiledSurfaceFocus = tiledSurfaces.contains(initialFocus) ? initialFocus : tiledSurfaces.first
+        if let zpb = zoomedPluginBlock,
+           let key = resolveBlockKey(zpb, zoomedPluginBlockHost, root.pluginBlocks),
+           root.containsSurface(.pluginBlock(key)) {
+            self.zoomedSurface = .pluginBlock(key)
+        } else if let zb = zoomedBrowser, root.containsBrowser(zb) {
             self.zoomedSurface = .browser(zb)
         } else if let z = zoomed, root.contains(z) {
             self.zoomedSurface = .pane(z)
@@ -299,12 +348,51 @@ final class TabContentView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    deinit {
+        if let blockClickMonitor {
+            NSEvent.removeMonitor(blockClickMonitor)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBlockClickMonitor()
+    }
+
+    private func updateBlockClickMonitor() {
+        let needed = window != nil && !blockControllers.isEmpty
+        if needed, blockClickMonitor == nil {
+            blockClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleBlockMouseDown(event)
+                }
+                return event
+            }
+        } else if !needed, let monitor = blockClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            blockClickMonitor = nil
+        }
+    }
+
+    private func handleBlockMouseDown(_ event: NSEvent) {
+        guard let window, event.window === window, !blockControllers.isEmpty else { return }
+        let inSuper = superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        guard let hit = hitTest(inSuper) else { return }
+        for (key, ctrl) in blockControllers where !ctrl.view.isHidden && hit.isDescendant(of: ctrl.view) {
+            if focusedSurface != .pluginBlock(key) {
+                setFocusedSurface(.pluginBlock(key))
+            }
+            break
+        }
+    }
+
     override var isFlipped: Bool { true }
 
     /// The tab's panes: those of the splits, then the floating ones.
     var paneIds: [PaneKey] { root.panes + floating.compactMap(\.target.paneKey) }
     /// The tab's browser surface IDs: those of the splits, then the floating ones.
     var browserIds: [String] { root.browsers.map(\.id) + floating.compactMap(\.browserSpec?.id) }
+    var pluginBlockKeys: [PluginBlockKey] { root.pluginBlocks.map(\.key) + floating.compactMap(\.pluginBlockSpec?.key) }
     /// All surfaces in this tab: splits, then floating cards.
     var surfaceIds: [SurfaceKey] { root.surfaces + floating.map(\.surfaceKey) }
 
@@ -318,7 +406,7 @@ final class TabContentView: NSView {
             SessionManager.shared.invalidateLiveTabIndex()
         }
     }
-    var isEmpty: Bool { views.isEmpty && browserControllers.isEmpty }
+    var isEmpty: Bool { views.isEmpty && browserControllers.isEmpty && blockControllers.isEmpty }
     var focusedView: TerminalView? {
         if case .pane(let key) = focusedSurface { return views[key] }
         return nil
@@ -337,6 +425,14 @@ final class TabContentView: NSView {
     func containsSurface(_ surface: SurfaceKey) -> Bool { root.containsSurface(surface) || isFloatingSurface(surface) }
     func contains(_ pane: PaneKey) -> Bool { containsSurface(.pane(pane)) }
     func containsBrowser(_ id: String) -> Bool { containsSurface(.browser(id)) }
+    func containsPluginBlock(_ id: String, host: HostId? = nil) -> Bool {
+        if let host {
+            let key = PluginBlockKey(host: host, id: id)
+            return containsSurface(.pluginBlock(key))
+        }
+        return root.pluginBlocks.contains { $0.id == id }
+            || floating.compactMap(\.pluginBlockSpec).contains { $0.id == id }
+    }
     /// Whether `surface` can float: a surface of the splits, which keep another.
     func canFloatSurface(_ surface: SurfaceKey) -> Bool { root.containsSurface(surface) && root.surfaces.count > 1 }
     func canFloat(_ pane: PaneKey) -> Bool { canFloatSurface(.pane(pane)) }
@@ -410,6 +506,41 @@ final class TabContentView: NSView {
             }
         }
 
+        let allBlockSpecs = root.pluginBlocks + floating.compactMap(\.pluginBlockSpec)
+        let activeBlockKeys = Set(allBlockSpecs.map(\.key))
+        for (key, ctrl) in blockControllers where !activeBlockKeys.contains(key) {
+            blockControllers.removeValue(forKey: key)
+            let surface = SurfaceKey.pluginBlock(key)
+            let header = headers.removeValue(forKey: surface)
+            if keepingClosed {
+                leaving[surface] = (ctrl.view, header, .zero)
+            } else {
+                ctrl.view.removeFromSuperview()
+                header?.removeFromSuperview()
+            }
+        }
+        for spec in allBlockSpecs where blockControllers[spec.key] == nil {
+            let initial = Extensions.shared.pluginBlock(id: spec.id, host: spec.effectiveHost)
+            let unavailable = initial == nil && Extensions.shared.hasLoadedBlocks(host: spec.effectiveHost)
+            let ctrl = PluginBlockPaneController(
+                spec: spec,
+                initialInfo: initial,
+                initiallyUnavailable: unavailable
+            )
+            ctrl.onClose = { blockId in
+                SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
+            }
+            ctrl.onDismissUnavailable = { blockId in
+                SessionManager.shared.dismissUnavailablePluginBlock(id: blockId, host: spec.effectiveHost)
+            }
+            blockControllers[spec.key] = ctrl
+            if ctrl.view.superview !== self {
+                ctrl.view.removeFromSuperview()
+                addSubview(ctrl.view, positioned: .below, relativeTo: chrome)
+            }
+        }
+        updateBlockClickMonitor()
+
         for (id, parts) in cardParts where !isFloatingSurface(id) && !(keepingClosed && leaving[id] != nil) {
             parts.back.removeFromSuperview()
             parts.rim.removeFromSuperview()
@@ -430,6 +561,7 @@ final class TabContentView: NSView {
         switch surface {
         case .pane(let key): return views[key]
         case .browser(let id): return browserControllers[id]?.view
+        case .pluginBlock(let key): return blockControllers[key]?.view
         }
     }
 
@@ -442,7 +574,8 @@ final class TabContentView: NSView {
         for (i, view) in subviews.enumerated() { rank[ObjectIdentifier(view)] = 100_000 + i }
         set(backdrop, 0)
         let browserViewSet = Set(browserControllers.values.map { ObjectIdentifier($0.view) })
-        for (i, view) in subviews.enumerated() where view is TerminalView || browserViewSet.contains(ObjectIdentifier(view)) {
+        let blockViewSet = Set(blockControllers.values.map { ObjectIdentifier($0.view) })
+        for (i, view) in subviews.enumerated() where view is TerminalView || browserViewSet.contains(ObjectIdentifier(view)) || blockViewSet.contains(ObjectIdentifier(view)) {
             set(view, 100 + i)
         }
         for (i, view) in subviews.enumerated() where view is AgentChatHostView {
@@ -460,8 +593,12 @@ final class TabContentView: NSView {
             switch ($0, $1) {
             case (.pane(let a), .pane(let b)): return a.id < b.id
             case (.browser(let a), .browser(let b)): return a < b
-            case (.pane, .browser): return true
-            case (.browser, .pane): return false
+            case (.pluginBlock(let a), .pluginBlock(let b)):
+                return (a.effectiveHost, a.id) < (b.effectiveHost, b.id)
+            case (.pane, _): return true
+            case (_, .pane): return false
+            case (.browser, .pluginBlock): return true
+            case (.pluginBlock, .browser): return false
             }
         }
         let cards = floating.map(\.surfaceKey) + sortedLeaving
@@ -676,6 +813,14 @@ final class TabContentView: NSView {
             }
             headers[surface]?.isHidden = !isVisible
         }
+        for (key, ctrl) in blockControllers {
+            let surface = SurfaceKey.pluginBlock(key)
+            let isVisible = visible.contains(surface)
+            if ctrl.view.isHidden != !isVisible {
+                ctrl.view.isHidden = !isVisible
+            }
+            headers[surface]?.isHidden = !isVisible
+        }
         for (id, parts) in cardParts {
             parts.back.isHidden = !visible.contains(id)
             parts.rim.isHidden = !visible.contains(id)
@@ -694,7 +839,7 @@ final class TabContentView: NSView {
             let cornerRadius: CGFloat = cardParts[id] == nil ? 0 : Self.cardRadius - 1
             view.alphaValue = opacity
             view.layer?.cornerRadius = cornerRadius
-            if id.isBrowser {
+            if id.isBrowser || id.isPluginBlock {
                 view.layer?.masksToBounds = cornerRadius > 0
             }
             if let parts = cardParts[id] {
@@ -1251,7 +1396,7 @@ final class TabContentView: NSView {
             switch id {
             case .pane(let pk):
                 return (views[pk] ?? (leaving[id]?.view as? TerminalView))?.surfaceColorDrawn ?? bg
-            case .browser:
+            case .browser, .pluginBlock:
                 return cfg.chrome.surface.withAlphaComponent(1)
             }
         }
@@ -1378,6 +1523,10 @@ final class TabContentView: NSView {
                 ?? floating.compactMap(\.browserSpec).first { $0.id == id }
                 ?? BrowserManager.shared.specs[id]
             return spec.map { .browser($0) }
+        case .pluginBlock(let key):
+            let spec = root.pluginBlocks.first { $0.key == key }
+                ?? floating.compactMap(\.pluginBlockSpec).first { $0.key == key }
+            return spec.map { .pluginBlock($0) }
         }
     }
 
@@ -1406,8 +1555,56 @@ final class TabContentView: NSView {
     /// while preserving existing `TerminalView`s and `BrowserPaneController`s.
     func applyLayout(_ tab: TabLayout) {
         let newRoot = SplitNode(layout: tab.root)
-        let newFloating = (tab.floating ?? []).map(FloatingCard.init)
-            + (tab.floatingBrowsers ?? []).map(FloatingCard.init)
+        let incomingPaneCards = (tab.floating ?? []).map(FloatingCard.init)
+        let incomingBrowserCards = (tab.floatingBrowsers ?? []).map(FloatingCard.init)
+        let incomingBlockCards = (tab.floatingPluginBlocks ?? []).map(FloatingCard.init)
+        let incomingCards = incomingPaneCards + incomingBrowserCards + incomingBlockCards
+        let incomingByKey = Dictionary(incomingCards.map { ($0.surfaceKey, $0) }, uniquingKeysWith: { first, _ in first })
+        var newFloating: [FloatingCard] = []
+        var seenIncoming = Set<SurfaceKey>()
+        if let order = tab.floatingOrder, !order.isEmpty {
+            for ref in order {
+                let key = ref.surfaceKey
+                if let updated = incomingByKey[key], seenIncoming.insert(key).inserted {
+                    newFloating.append(updated)
+                }
+            }
+            for card in incomingCards where seenIncoming.insert(card.surfaceKey).inserted {
+                newFloating.append(card)
+            }
+        } else {
+            // Preserve the incoming order within each card type; use the existing stack only to
+            // interleave across types when no cross-type `floatingOrder` was supplied.
+            var paneQueue = incomingPaneCards
+            var browserQueue = incomingBrowserCards
+            var blockQueue = incomingBlockCards
+            var pi = 0, bi = 0, ki = 0
+            for existing in floating {
+                switch existing.target {
+                case .pane:
+                    while pi < paneQueue.count && !seenIncoming.insert(paneQueue[pi].surfaceKey).inserted { pi += 1 }
+                    if pi < paneQueue.count {
+                        newFloating.append(paneQueue[pi]); pi += 1
+                    }
+                case .browser:
+                    while bi < browserQueue.count && !seenIncoming.insert(browserQueue[bi].surfaceKey).inserted { bi += 1 }
+                    if bi < browserQueue.count {
+                        newFloating.append(browserQueue[bi]); bi += 1
+                    }
+                case .pluginBlock:
+                    while ki < blockQueue.count && !seenIncoming.insert(blockQueue[ki].surfaceKey).inserted { ki += 1 }
+                    if ki < blockQueue.count {
+                        newFloating.append(blockQueue[ki]); ki += 1
+                    }
+                }
+            }
+            for card in incomingCards where seenIncoming.insert(card.surfaceKey).inserted {
+                newFloating.append(card)
+            }
+            paneQueue.removeAll()
+            browserQueue.removeAll()
+            blockQueue.removeAll()
+        }
         let newFloatingHidden = (tab.floatingHidden ?? false) && !newFloating.isEmpty
         let newZoomed = tab.zoomedSurface.flatMap { newRoot.containsSurface($0) ? $0 : nil }
         let rootChanged = root.layoutNode != newRoot.layoutNode
@@ -1450,6 +1647,7 @@ final class TabContentView: NSView {
                 switch nodeB {
                 case .leaf(let pk): floating[ia].target = .pane(pk)
                 case .browser(let spec): floating[ia].target = .browser(spec)
+                case .pluginBlock(let spec): floating[ia].target = .pluginBlock(spec)
                 case .split: break
                 }
             } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
@@ -1457,6 +1655,7 @@ final class TabContentView: NSView {
                 switch nodeA {
                 case .leaf(let pk): floating[ib].target = .pane(pk)
                 case .browser(let spec): floating[ib].target = .browser(spec)
+                case .pluginBlock(let spec): floating[ib].target = .pluginBlock(spec)
                 case .split: break
                 }
             }
@@ -1531,6 +1730,7 @@ final class TabContentView: NSView {
             switch card.target {
             case .pane(let pk): return .leaf(pk)
             case .browser(let spec): return .browser(spec)
+            case .pluginBlock(let spec): return .pluginBlock(spec)
             }
         } : nil
         guard var newRoot = root.removingSurface(surface) ?? promoted else {
@@ -1547,6 +1747,10 @@ final class TabContentView: NSView {
                 }
                 if teardownBrowser {
                     BrowserManager.shared.closeSurface(id: bid)
+                }
+            case .pluginBlock(let key):
+                if let ctrl = blockControllers.removeValue(forKey: key) {
+                    ctrl.view.removeFromSuperview()
                 }
             }
             headers.removeValue(forKey: surface)?.removeFromSuperview()
@@ -1697,6 +1901,8 @@ final class TabContentView: NSView {
             return views[pane]
         case .browser(let id):
             return browserControllers[id]?.webView
+        case .pluginBlock(let key):
+            return blockControllers[key]?.view
         }
     }
 
@@ -2063,6 +2269,11 @@ final class TabContentView: NSView {
             ctrl.view.removeFromSuperview()
         }
         browserControllers.removeAll()
+        for ctrl in blockControllers.values {
+            ctrl.view.removeFromSuperview()
+        }
+        blockControllers.removeAll()
+        updateBlockClickMonitor()
         for cardView in pinnedOutputViews.values {
             cardView.removeFromSuperview()
         }
@@ -2244,6 +2455,7 @@ final class TabContentView: NSView {
             }
         }
         browserControllers.values.forEach { $0.applyTheme() }
+        blockControllers.values.forEach { $0.applyTheme() }
         chatDrawerDividers.values.forEach { $0.applyTheme() }
         layoutPanes()
         refreshHeaders()
@@ -2263,25 +2475,37 @@ final class TabContentView: NSView {
         let resolvedUnread = unread ?? (tab != nil ? tab?.unread : controller?.unread)
         let floatingPanes = floating.compactMap(\.savedPane)
         let floatingBrowsers = floating.compactMap(\.savedBrowser)
+        let floatingPluginBlocks = floating.compactMap(\.savedPluginBlock)
+        let floatingOrder = floating.map(\.floatingSurfaceRef)
+        let focusedBlockKey = focusedSurface.pluginBlockKey
+        let zoomedBlockKey = zoomedSurface?.pluginBlockKey
         return TabLayout(title: title, root: root.layoutNode, focused: focusedPane.id, zoomed: zoomedPane?.id,
                          handoff: resolvedHandoff,
                          wall: resolvedWall,
                          floating: floatingPanes.isEmpty ? nil : floatingPanes,
                          floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
+                         floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
+                         floatingOrder: floatingOrder.isEmpty ? nil : floatingOrder,
                          floatingHidden: floatingHidden ? true : nil,
                          focusedBrowser: focusedSurface.browserID,
                          zoomedBrowser: zoomedSurface?.browserID,
+                         focusedPluginBlock: focusedBlockKey?.id,
+                         focusedPluginBlockHost: focusedBlockKey?.host,
+                         zoomedPluginBlock: zoomedBlockKey?.id,
+                         zoomedPluginBlockHost: zoomedBlockKey?.host,
                          pinned: resolvedPinned == true ? true : nil,
                          muted: resolvedMuted == true ? true : nil,
                          unread: resolvedUnread == true ? true : nil)
     }
 
-    /// The host of this tab's panes (or browser surfaces when browser-only).
+    /// The host of this tab's panes (or browser / plugin block surfaces when panelless).
     var host: HostId {
         root.panes.first?.host
             ?? floating.compactMap(\.target.paneKey).first?.host
             ?? root.browsers.first?.effectiveHost
             ?? floating.compactMap(\.browserSpec).first?.effectiveHost
+            ?? root.pluginBlocks.first?.effectiveHost
+            ?? floating.compactMap(\.pluginBlockSpec).first?.effectiveHost
             ?? localHost
     }
 }

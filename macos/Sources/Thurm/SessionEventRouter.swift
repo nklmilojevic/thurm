@@ -279,6 +279,9 @@ extension SessionManager {
                 case .browser(var spec):
                     if daemon != localHost && spec.host == nil { spec.host = daemon }
                     return .browser(spec)
+                case .pluginBlock(var spec):
+                    if daemon != localHost && spec.host == nil { spec.host = daemon }
+                    return .pluginBlock(spec)
                 case .split(let dir, let ratio, let first, let second):
                     return .split(dir: dir, ratio: ratio, first: onHost(first), second: onHost(second))
                 }
@@ -286,6 +289,13 @@ extension SessionManager {
             tab.root = onHost(tab.root)
             if daemon != localHost, let floatingBrowsers = tab.floatingBrowsers {
                 tab.floatingBrowsers = floatingBrowsers.map { card in
+                    var next = card
+                    if next.host == nil { next.host = daemon }
+                    return next
+                }
+            }
+            if daemon != localHost, let floatingPluginBlocks = tab.floatingPluginBlocks {
+                tab.floatingPluginBlocks = floatingPluginBlocks.map { card in
                     var next = card
                     if next.host == nil { next.host = daemon }
                     return next

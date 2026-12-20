@@ -166,20 +166,37 @@ final class TabItem {
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?,
                      floating: [FloatingPane] = [], floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
+                     floatingOrder: [FloatingSurfaceRef]? = nil,
                      floatingHidden: Bool = false, focusedBrowser: String? = nil,
-                     zoomedBrowser: String? = nil, title: String? = nil) {
+                     zoomedBrowser: String? = nil, focusedPluginBlock: String? = nil,
+                     focusedPluginBlockHost: String? = nil,
+                     zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil,
+                     title: String? = nil) {
         let view = TabContentView(root: root, focused: focused, zoomed: zoomed,
                                   floating: floating, floatingBrowsers: floatingBrowsers,
+                                  floatingPluginBlocks: floatingPluginBlocks,
+                                  floatingOrder: floatingOrder,
                                   floatingHidden: floatingHidden, focusedBrowser: focusedBrowser,
-                                  zoomedBrowser: zoomedBrowser)
+                                  zoomedBrowser: zoomedBrowser,
+                                  focusedPluginBlock: focusedPluginBlock,
+                                  focusedPluginBlockHost: focusedPluginBlockHost,
+                                  zoomedPluginBlock: zoomedPluginBlock,
+                                  zoomedPluginBlockHost: zoomedPluginBlockHost)
         self.init(content: view, title: title)
     }
 
     convenience init(layout tab: TabLayout) {
         self.init(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                   floating: tab.floating ?? [], floatingBrowsers: tab.floatingBrowsers ?? [],
+                  floatingPluginBlocks: tab.floatingPluginBlocks ?? [],
+                  floatingOrder: tab.floatingOrder,
                   floatingHidden: tab.floatingHidden ?? false, focusedBrowser: tab.focusedBrowser,
-                  zoomedBrowser: tab.zoomedBrowser, title: tab.title)
+                  zoomedBrowser: tab.zoomedBrowser, focusedPluginBlock: tab.focusedPluginBlock,
+                  focusedPluginBlockHost: tab.focusedPluginBlockHost,
+                  zoomedPluginBlock: tab.zoomedPluginBlock,
+                  zoomedPluginBlockHost: tab.zoomedPluginBlockHost,
+                  title: tab.title)
         adopt(tab)
     }
 
@@ -206,7 +223,7 @@ final class TabItem {
     func displayTitle(panes: [PaneKey: PaneInfo] = SessionManager.shared.panes) -> String {
         let base: String = {
             if let titleOverride { return titleOverride }
-            if content.focusedSurface.isBrowser {
+            if content.focusedSurface.isBrowser || content.focusedSurface.isPluginBlock {
                 return MinimizedCardChip.title(for: content.focusedSurface)
             }
             return panes[focusedPane]?.displayTitle ?? "Thurm"
@@ -277,6 +294,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Set when this window's tabs were transferred to another window (e.g. native -> sidebar)
     /// so `windowWillClose` leaves their `TabContentView`s alive and attached elsewhere.
     private var tabsTransferred = false
+    var didTransferTabs: Bool { tabsTransferred }
+    /// Block keys whose UI dismissal was explicitly layout-only (must not trigger `blocks.close`
+    /// when the enclosing window closes).
+    var suppressedCloseBlockKeys: Set<PluginBlockKey> = []
     /// Deferred sidebar match in native-tab mode: applied lazily if this hidden tab is later shown.
     weak var pendingSidebarMatch: TabSplitViewController?
     /// The workspace this window shows (every hosted tab belongs to it).
@@ -387,7 +408,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                         if controller.content.focusedSurface != .browser(id) {
                             controller.content.setFocusedSurface(.browser(id))
                         }
-                        break
+                        return
+                    }
+                }
+                for (key, blockCtrl) in controller.content.blockControllers {
+                    if responderView.isDescendant(of: blockCtrl.view) {
+                        if controller.content.focusedSurface != .pluginBlock(key) {
+                            controller.content.setFocusedSurface(.pluginBlock(key))
+                        }
+                        return
                     }
                 }
             }
@@ -411,12 +440,25 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-                     floatingBrowsers: [FloatingBrowser] = [], floatingHidden: Bool = false,
+                     floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
+                     floatingOrder: [FloatingSurfaceRef]? = nil,
+                     floatingHidden: Bool = false,
                      focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+                     focusedPluginBlock: String? = nil, focusedPluginBlockHost: String? = nil,
+                     zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil,
                      title: String?, contentSize: NSSize, quick: Bool = false) {
         let tab = TabItem(root: root, focused: focused, zoomed: zoomed, floating: floating,
-                          floatingBrowsers: floatingBrowsers, floatingHidden: floatingHidden,
-                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser, title: title)
+                          floatingBrowsers: floatingBrowsers,
+                          floatingPluginBlocks: floatingPluginBlocks,
+                          floatingOrder: floatingOrder,
+                          floatingHidden: floatingHidden,
+                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser,
+                          focusedPluginBlock: focusedPluginBlock,
+                          focusedPluginBlockHost: focusedPluginBlockHost,
+                          zoomedPluginBlock: zoomedPluginBlock,
+                          zoomedPluginBlockHost: zoomedPluginBlockHost,
+                          title: title)
         self.init(tabs: [tab], selectedIndex: 0, contentSize: contentSize, quick: quick)
     }
 
@@ -840,11 +882,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Removes `tab` from this window. Returns `true` without mutating when `tab` is the sole
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
-    func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true) -> Bool {
+    func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true,
+                   pruneBlocks: Bool = true,
+                   excludingBlockKeys: Set<PluginBlockKey> = []) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
         let removedBrowsers = detach ? tab.content.browserIds : []
+        let removedBlocks = (detach && pruneBlocks)
+            ? tab.content.pluginBlockKeys.filter { !excludingBlockKeys.contains($0) }
+            : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -853,6 +900,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tab.isClosed = true
             tab.content.detachAll()
             SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
+            if pruneBlocks {
+                SessionManager.shared.pruneClosedPluginBlocks(removedBlocks)
+            }
         }
         if index < selectedTabIndex {
             selectedTabIndex -= 1
@@ -1436,10 +1486,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 if !addedPanes.isEmpty {
                     let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
                     guard confirmed else { return }
-                    let shouldCloseWindow = self.completeTabClose(
+                    let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
                         target,
                         handoffRemove: handoffRemove,
-                        arenaRemoveGroup: arenaRemoveGroup
+                        arenaRemoveGroup: arenaRemoveGroup,
+                        closeWindowIfNeeded: sheetWindow ?? self.window
                     )
                     if shouldCloseWindow, let win = sheetWindow ?? self.window {
                         self.closingWithoutConfirmation = true
@@ -1448,7 +1499,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                     Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
                     return
                 }
-                let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: nil,
+                    arenaRemoveGroup: nil,
+                    closeWindowIfNeeded: sheetWindow ?? self.window
+                )
                 if shouldCloseWindow, let win = sheetWindow ?? self.window {
                     self.closingWithoutConfirmation = true
                     win.close()
@@ -1511,7 +1567,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return (true, askedHandoff && handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
     }
 
-    private func completeTabClose(_ target: TabItem, handoffRemove: String?, arenaRemoveGroup: String?) -> Bool {
+    private func completeTabClose(_ target: TabItem, handoffRemove: String?, arenaRemoveGroup: String?,
+                                  blocksAlreadyClosed: Bool = false) -> Bool {
         let manager = SessionManager.shared
         if let arenaRemoveGroup {
             for id in target.content.paneIds { manager.sendClosePane(id) }
@@ -1529,11 +1586,78 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // In single-window sidebar mode, closing one of several tabs switches to a neighbor tab
         // in place without closing the window.
         if usesSingleWindowTabs && tabs.count > 1 {
-            _ = removeTab(target, detach: true)
+            _ = removeTab(target, detach: true, pruneBlocks: !blocksAlreadyClosed)
             return false
         }
-        // The window shows another workspace now, and this tab is gone with it.
-        return !manager.showNextWorkspace(closing: self)
+        // Capture closing tab's blocks before switching workspaces: in sidebar mode tabs are
+        // replaced without calling `removeTab`, and in native mode `withWorkspaceSwitchBatch`
+        // suppresses `controllerDidClose` cleanup.
+        let closingBlocks = blocksAlreadyClosed ? [] : target.content.pluginBlockKeys
+        if manager.showNextWorkspace(closing: self) {
+            if !closingBlocks.isEmpty {
+                manager.pruneClosedPluginBlocks(closingBlocks)
+            }
+            return false
+        }
+        return true
+    }
+
+    /// Awaits daemon close acknowledgments for any last-placement plugin blocks in `target`
+    /// before completing the tab or window close, keeping placements reachable on failure.
+    private func closeTabAwaitingBlocksIfNeeded(
+        _ target: TabItem,
+        handoffRemove: String?,
+        arenaRemoveGroup: String?,
+        closeWindowIfNeeded: NSWindow?,
+        alreadyClosedBlocks: Set<PluginBlockKey> = []
+    ) -> Bool {
+        let manager = SessionManager.shared
+        let lastBlocks = manager.lastPlacementPluginBlocks(in: target).filter { !alreadyClosedBlocks.contains($0) }
+        guard !lastBlocks.isEmpty else {
+            return completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: !alreadyClosedBlocks.isEmpty
+            )
+        }
+        let expectedWorkspace = self.workspaceID
+        let confirmedPaneIds = Set(target.content.paneIds)
+        let closedAfterThisBatch = alreadyClosedBlocks.union(lastBlocks)
+        manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target, weak closeWindowIfNeeded] ok in
+            guard let self, let target, ok, !self.isClosed, !target.isClosed,
+                  self.workspaceID == expectedWorkspace,
+                  target.windowController === self,
+                  self.tabs.contains(where: { $0 === target }) else { return }
+            let addedPanes = Set(target.content.paneIds).subtracting(confirmedPaneIds)
+            if !addedPanes.isEmpty {
+                let (reconfirmed, newHandoffRemove, newArenaRemoveGroup) = self.confirmClose(tab: target)
+                guard reconfirmed else { return }
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: newHandoffRemove,
+                    arenaRemoveGroup: newArenaRemoveGroup,
+                    closeWindowIfNeeded: closeWindowIfNeeded,
+                    alreadyClosedBlocks: closedAfterThisBatch
+                )
+                if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+                return
+            }
+            let shouldCloseWindow = self.completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: true
+            )
+            if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                self.closingWithoutConfirmation = true
+                win.close()
+            }
+        }
+        return false
     }
 
     // MARK: NSWindowDelegate
@@ -1545,7 +1669,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let target = selectedTab
         let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
         guard confirmed else { return false }
-        return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+        return closeTabAwaitingBlocksIfNeeded(
+            target,
+            handoffRemove: handoffRemove,
+            arenaRemoveGroup: arenaRemoveGroup,
+            closeWindowIfNeeded: sender
+        )
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -1653,13 +1782,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             SessionManager.shared.userClosePane(pane)
         case .browser(let id):
             SessionManager.shared.userCloseBrowser(id)
+        case .pluginBlock(let key):
+            SessionManager.shared.userClosePluginBlock(id: key.id, host: key.effectiveHost)
         }
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        if case .browser(let id) = content.focusedSurface {
+        switch content.focusedSurface {
+        case .browser(let id):
             PasteboardCache.shared.writeString(id)
-        } else {
+        case .pluginBlock(let key):
+            PasteboardCache.shared.writeString(key.id)
+        case .pane:
             PasteboardCache.shared.writeString(focusedPane.copyText)
         }
     }

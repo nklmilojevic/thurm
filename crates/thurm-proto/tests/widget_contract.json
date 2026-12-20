@@ -265,6 +265,98 @@
     "rate_burst": 32,
     "rate_per_sec": 10
   },
+  "extended_bounds": {
+    "max_table_columns": 16,
+    "max_table_rows": 128,
+    "max_code_bytes": 16384,
+    "max_diff_bytes": 32768,
+    "max_tabs": 16,
+    "max_stats": 16,
+    "max_input_bytes": 1024,
+    "max_lang_bytes": 32,
+    "block_max_types_per_plugin": 16,
+    "block_max_open_per_plugin": 32,
+    "block_max_open_total": 64,
+    "block_max_render_json_bytes": 131072,
+    "block_max_saved_state_bytes": 262144,
+    "block_max_args_bytes": 16384,
+    "block_max_nodes": 512,
+    "block_max_dock_nodes": 64
+  },
+  "extended_nodes": [
+    {
+      "kind": "tabs",
+      "id": "view-tabs",
+      "active": "overview",
+      "tabs": [
+        { "id": "overview", "label": "Overview", "icon": "waveform.path.ecg" },
+        { "id": "diff", "label": "Changes", "badge": "3" }
+      ]
+    },
+    {
+      "kind": "stats",
+      "items": [
+        { "label": "Open PRs", "value": "4", "delta": "+1", "tone": "accent", "icon": "git-pull-request" },
+        { "label": "Passing", "value": "98%", "tone": "success" }
+      ]
+    },
+    {
+      "kind": "badge",
+      "text": "CI green",
+      "tone": "success",
+      "icon": "checkmark.circle"
+    },
+    {
+      "kind": "input",
+      "id": "filter-input",
+      "value": "status:open",
+      "placeholder": "Filter issues...",
+      "submit_label": "Apply"
+    },
+    {
+      "kind": "table",
+      "id": "items-table",
+      "selectable": true,
+      "selected_row": "row-1",
+      "empty_text": "No rows",
+      "columns": [
+        { "id": "name", "label": "Name", "align": "left", "width_weight": 2.0 },
+        { "id": "status", "label": "Status", "align": "center" },
+        { "id": "count", "label": "Count", "align": "right" }
+      ],
+      "rows": [
+        { "id": "row-1", "cells": ["api", "healthy", "12"], "tone": "success" },
+        { "id": "row-2", "cells": ["worker", "degraded", "3"], "tone": "warning" }
+      ]
+    },
+    {
+      "kind": "code",
+      "lang": "rust",
+      "start_line": 10,
+      "text": "fn main() {\n\tprintln!(\"hi\");\n}"
+    },
+    {
+      "kind": "diff",
+      "path": "src/main.rs",
+      "text": "@@ -1,2 +1,2 @@\n-let x = 1;\n+let x = 2;"
+    }
+  ],
+  "block_sample": {
+    "id": "blk-1",
+    "plugin": "plugin:dashboard",
+    "kind": "overview",
+    "title": "Dashboard",
+    "icon": "chart.bar",
+    "pane": 4,
+    "updated_seq": 7,
+    "nodes": [
+      { "kind": "badge", "text": "live", "tone": "success" },
+      { "kind": "input", "id": "q", "value": "", "placeholder": "Search..." }
+    ],
+    "dock": [
+      { "kind": "button", "id": "refresh", "label": "Refresh", "style": "secondary" }
+    ]
+  },
   "invalid_badges": [
     {
       "case": "empty_id",

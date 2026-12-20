@@ -655,17 +655,36 @@ final class PaneHeader: NSView {
         let floats = content?.isFloatingSurface(surface) ?? false
 
         guard case .pane(let pane) = surface else {
-            let id = surface.browserID ?? ""
-            let ctrl = BrowserManager.shared.controllers[id]
-            let spec = BrowserManager.shared.specs[id]
-            let text = MinimizedCardChip.title(for: surface)
-            let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
+            let text: String
+            let summary: String?
             iconKind = nil
-            if icon.image == nil || icon.image?.name() != "globe" {
-                icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            switch surface {
+            case .pluginBlock(let key):
+                let spec = content?.blockControllers[key]?.spec
+                let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost)
+                let symbol = PluginWidgetIcons.resolveSFSymbol(block?.icon ?? spec?.icon)
+                if icon.image == nil || icon.image?.name() != symbol {
+                    icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Plugin Block")
+                }
+                let rawTitle = (block?.title).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (spec?.title).flatMap { $0.isEmpty ? nil : $0 }
+                text = rawTitle ?? "Plugin Block"
+                let pluginName = block?.plugin ?? spec?.plugin ?? ""
+                summary = (pluginName.isEmpty || pluginName == text) ? nil : pluginName
+            case .browser(let id):
+                let ctrl = BrowserManager.shared.controllers[id]
+                let spec = BrowserManager.shared.specs[id]
+                text = MinimizedCardChip.title(for: surface)
+                let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
+                if icon.image == nil || icon.image?.name() != "globe" {
+                    icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+                }
+                summary = (logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
+            case .pane:
+                text = ""
+                summary = nil
             }
             if title.stringValue != text { title.stringValue = text }
-            let summary: String? = (logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
             if statusLabel.stringValue != (summary ?? "") { statusLabel.stringValue = summary ?? "" }
             let hideStatus = summary == nil
             if statusLabel.isHidden != hideStatus { statusLabel.isHidden = hideStatus }

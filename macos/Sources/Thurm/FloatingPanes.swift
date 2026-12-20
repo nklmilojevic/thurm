@@ -7,11 +7,13 @@ struct FloatingCard: Equatable, Sendable {
     enum Target: Equatable, Sendable {
         case pane(PaneKey)
         case browser(BrowserSurfaceSpec)
+        case pluginBlock(PluginBlockSpec)
 
         var surfaceKey: SurfaceKey {
             switch self {
             case .pane(let key): return .pane(key)
             case .browser(let spec): return .browser(spec.id)
+            case .pluginBlock(let spec): return .pluginBlock(spec.key)
             }
         }
 
@@ -22,6 +24,11 @@ struct FloatingCard: Equatable, Sendable {
 
         var browserSpec: BrowserSurfaceSpec? {
             if case .browser(let spec) = self { return spec }
+            return nil
+        }
+
+        var pluginBlockSpec: PluginBlockSpec? {
+            if case .pluginBlock(let spec) = self { return spec }
             return nil
         }
     }
@@ -38,7 +45,15 @@ struct FloatingCard: Equatable, Sendable {
     var chip: CGPoint?
 
     var surfaceKey: SurfaceKey { target.surfaceKey }
+    var floatingSurfaceRef: FloatingSurfaceRef {
+        switch target {
+        case .pane(let pk): return .pane(pk)
+        case .browser(let spec): return .browser(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
+        }
+    }
     var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
+    var pluginBlockSpec: PluginBlockSpec? { target.pluginBlockSpec }
 
     var pane: PaneKey? { target.paneKey }
 
@@ -55,6 +70,16 @@ struct FloatingCard: Equatable, Sendable {
     init(browser: BrowserSurfaceSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
          chip: CGPoint? = nil) {
         self.target = .browser(browser)
+        self.frame = frame
+        self.zoomed = zoomed
+        self.cells = nil
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(pluginBlock: PluginBlockSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
+         chip: CGPoint? = nil) {
+        self.target = .pluginBlock(pluginBlock)
         self.frame = frame
         self.zoomed = zoomed
         self.cells = nil
@@ -84,6 +109,16 @@ struct FloatingCard: Equatable, Sendable {
                   chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
     }
 
+    init(_ saved: FloatingPluginBlock) {
+        let f = saved.frame.count == 4 ? saved.frame.map { CGFloat($0) } : {
+            let d = FloatingGeometry.defaultFraction(index: 0)
+            return [d.minX, d.minY, d.width, d.height]
+        }()
+        self.init(pluginBlock: saved.spec, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), zoomed: saved.zoomed,
+                  minimized: saved.minimized,
+                  chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
+    }
+
     var saved: FloatingPane? { savedPane }
 
     var savedPane: FloatingPane? {
@@ -99,6 +134,23 @@ struct FloatingCard: Equatable, Sendable {
             id: spec.id,
             url: spec.url,
             title: spec.title,
+            host: spec.host,
+            pane: spec.pane,
+            frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+            zoomed: zoomed,
+            minimized: minimized,
+            chip: chip.map { [Double($0.x), Double($0.y)] }
+        )
+    }
+
+    var savedPluginBlock: FloatingPluginBlock? {
+        guard case .pluginBlock(let spec) = target else { return nil }
+        return FloatingPluginBlock(
+            id: spec.id,
+            plugin: spec.plugin,
+            kind: spec.kind,
+            title: spec.title,
+            icon: spec.icon,
             host: spec.host,
             pane: spec.pane,
             frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
@@ -876,7 +928,40 @@ final class MinimizedCardChip: NSView {
             let host = ctrl?.host ?? spec?.effectiveHost ?? localHost
             let base = rawTitle ?? URL(string: rawURL)?.host ?? rawURL
             return host == localHost ? base : "\(host) · \(base)"
+        case .pluginBlock(let key):
+            if let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost) {
+                return block.title
+            }
+            if let spec = savedPluginBlockSpec(for: key), !spec.title.isEmpty {
+                return spec.title
+            }
+            return "Plugin Block"
         }
+    }
+
+    private static func savedPluginBlockSpec(for key: PluginBlockKey) -> PluginBlockSpec? {
+        for tab in SessionManager.shared.liveTabs {
+            if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                .first(where: { $0.key == key }) {
+                return spec
+            }
+        }
+        for ws in SessionManager.shared.workspaces {
+            if let cached = ws.cachedTabs {
+                for tab in cached {
+                    if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                        .first(where: { $0.key == key }) {
+                        return spec
+                    }
+                }
+            }
+            for tab in ws.hiddenTabs {
+                if let spec = tab.allPluginBlocks.first(where: { $0.key == key }) {
+                    return spec
+                }
+            }
+        }
+        return nil
     }
 
     func refresh() {
@@ -929,6 +1014,20 @@ final class MinimizedCardChip: NSView {
             iconKind = nil
             if icon.image == nil {
                 icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            }
+            status = nil
+            urgency = .idle
+            dot.isHidden = true
+            layer?.borderColor = (hovering ? chrome.strokeStrong : chrome.stroke).cgColor
+        case .pluginBlock(let key):
+            iconKind = nil
+            let rawIcon = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost)?.icon
+                ?? Self.savedPluginBlockSpec(for: key)?.icon
+            let symbol = PluginWidgetIcons.resolveSFSymbol(rawIcon, defaultFallback: PluginWidgetIcons.fallbackSymbol)
+            if icon.image == nil || icon.identifier?.rawValue != symbol {
+                let img = PluginWidgetIcons.nsImage(for: rawIcon, pointSize: 13)
+                icon.image = img
+                icon.identifier = NSUserInterfaceItemIdentifier(symbol)
             }
             status = nil
             urgency = .idle

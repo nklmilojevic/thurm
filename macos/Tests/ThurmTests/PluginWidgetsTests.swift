@@ -853,4 +853,950 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].borderWidthForTesting, 0.5, accuracy: 0.01)
         XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].cornerRadiusForTesting, 7.5, accuracy: 0.01)
     }
+
+    func testExtendedWidgetNodesAndBlockContractParity() throws {
+        let root = try loadWidgetContract()
+
+        let extendedData = try JSONSerialization.data(withJSONObject: try XCTUnwrap(root["extended_nodes"]))
+        let nodes = try JSONDecoder().decode([PluginWidgetNode].self, from: extendedData)
+        XCTAssertEqual(nodes.count, 7)
+
+        if case .tabs(let id, let tabs, let active) = nodes[0] {
+            XCTAssertEqual(id, "view-tabs")
+            XCTAssertEqual(tabs.count, 2)
+            XCTAssertEqual(active, "overview")
+        } else {
+            XCTFail("expected tabs node")
+        }
+        if case .stats(let items) = nodes[1] {
+            XCTAssertEqual(items.count, 2)
+            XCTAssertEqual(items[0].delta, "+1")
+        } else {
+            XCTFail("expected stats node")
+        }
+        if case .badge(let text, let tone, let icon) = nodes[2] {
+            XCTAssertEqual(text, "CI green")
+            XCTAssertEqual(tone, .success)
+            XCTAssertEqual(icon, "checkmark.circle")
+        } else {
+            XCTFail("expected badge node")
+        }
+        if case .input(let id, let value, let placeholder, let submitLabel) = nodes[3] {
+            XCTAssertEqual(id, "filter-input")
+            XCTAssertEqual(value, "status:open")
+            XCTAssertEqual(placeholder, "Filter issues...")
+            XCTAssertEqual(submitLabel, "Apply")
+        } else {
+            XCTFail("expected input node")
+        }
+        if case .table(let id, let cols, let rows, let emptyText, let selectable, let selectedRow) = nodes[4] {
+            XCTAssertEqual(id, "items-table")
+            XCTAssertEqual(cols.count, 3)
+            XCTAssertEqual(cols[2].align, .right)
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertEqual(emptyText, "No rows")
+            XCTAssertTrue(selectable)
+            XCTAssertEqual(selectedRow, "row-1")
+        } else {
+            XCTFail("expected table node")
+        }
+        if case .code(let text, let lang, let startLine) = nodes[5] {
+            XCTAssertEqual(lang, "rust")
+            XCTAssertEqual(startLine, 10)
+            XCTAssertTrue(text.contains("println!"))
+        } else {
+            XCTFail("expected code node")
+        }
+        if case .diff(let text, let path) = nodes[6] {
+            XCTAssertEqual(path, "src/main.rs")
+            XCTAssertTrue(text.contains("+let x = 2;"))
+        } else {
+            XCTFail("expected diff node")
+        }
+
+        let blockData = try JSONSerialization.data(withJSONObject: root["block_sample"]!)
+        let block = try JSONDecoder().decode(PluginBlockInfo.self, from: blockData)
+        XCTAssertEqual(block.id, "blk-1")
+        XCTAssertEqual(block.plugin, "plugin:dashboard")
+        XCTAssertEqual(block.nodes.count, 2)
+        XCTAssertEqual(block.dock.count, 1)
+
+        // Extended bounds parity.
+        let eb = root["extended_bounds"] as! [String: Int]
+        XCTAssertEqual(eb["max_table_columns"], PluginWidgetBounds.maxTableColumns)
+        XCTAssertEqual(eb["max_table_rows"], PluginWidgetBounds.maxTableRows)
+        XCTAssertEqual(eb["max_code_bytes"], PluginWidgetBounds.maxCodeBytes)
+        XCTAssertEqual(eb["max_diff_bytes"], PluginWidgetBounds.maxDiffBytes)
+        XCTAssertEqual(eb["max_tabs"], PluginWidgetBounds.maxTabs)
+        XCTAssertEqual(eb["max_stats"], PluginWidgetBounds.maxStats)
+        XCTAssertEqual(eb["max_input_bytes"], PluginWidgetBounds.maxInputBytes)
+        XCTAssertEqual(eb["block_max_nodes"], PluginWidgetBounds.blockMaxNodes)
+        XCTAssertEqual(eb["block_max_dock_nodes"], PluginWidgetBounds.blockMaxDockNodes)
+
+        // SplitNode + LayoutNode pluginBlock roundtrip.
+        let spec = block.toSpec(host: localHost)
+        let key = spec.key
+        let tree = SplitNode.leaf(.local(1)).insertingSurface(.pluginBlock(spec), at: .pane(.local(1)), direction: .right)
+        XCTAssertEqual(tree.pluginBlocks, [spec])
+        XCTAssertTrue(tree.containsPluginBlock(key))
+        XCTAssertTrue(tree.containsPluginBlock("blk-1", host: localHost))
+        XCTAssertFalse(tree.containsPluginBlock("blk-1", host: "other-host"))
+        let encoded = try JSONEncoder().encode(tree.layoutNode)
+        let decoded = try JSONDecoder().decode(LayoutNode.self, from: encoded)
+        var canonicalSpec = spec
+        canonicalSpec.host = nil
+        XCTAssertEqual(decoded.pluginBlocks, [canonicalSpec])
+        let restored = SplitNode(layout: decoded)
+        XCTAssertEqual(restored.pluginBlocks, [canonicalSpec])
+        XCTAssertTrue(restored.containsPluginBlock(key))
+        let removed = restored.removingSurface(.pluginBlock(key))
+        XCTAssertEqual(removed?.panes, [.local(1)])
+        XCTAssertEqual(removed?.pluginBlocks, [])
+
+        // Host-scoped SurfaceKey distinguishes identical block IDs on different hosts.
+        let localKey = PluginBlockKey(host: nil, id: "blk-1")
+        let explicitLocalKey = PluginBlockKey(host: localHost, id: "blk-1")
+        let remoteKey = PluginBlockKey(host: "remote-box", id: "blk-1")
+        XCTAssertEqual(localKey, explicitLocalKey)
+        XCTAssertNotEqual(localKey, remoteKey)
+        XCTAssertEqual(SurfaceKey.pluginBlock(localKey).pluginBlockID, "blk-1")
+        XCTAssertEqual(SurfaceKey.pluginBlock(remoteKey).pluginBlockKey, remoteKey)
+    }
+
+    func testFloatingPluginBlockSanitizationMatchesDaemonBounds() {
+        let valid = FloatingPluginBlock(
+            id: "blk-valid",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Valid",
+            frame: [0.0, 0.25, 1.0, 0.5],
+            chip: [0.0, 0.9]
+        )
+        let offEdge = FloatingPluginBlock(
+            id: "blk-edge",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Edge",
+            frame: [-0.05, 1.05, 0.4, 0.3],
+            chip: [-0.1, 0.9]
+        )
+        let badChip = FloatingPluginBlock(
+            id: "blk-chip",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Bad Chip",
+            frame: [0.1, 0.1, 0.4, 0.3],
+            chip: [.nan, 0.5]
+        )
+        let emptyWidth = FloatingPluginBlock(
+            id: "blk-zero",
+            plugin: "plugin:dash",
+            kind: "panel",
+            title: "Zero",
+            frame: [0.1, 0.1, 0.0, 0.3]
+        )
+        let tab = TabLayout(
+            root: .pane(.local(1)),
+            focused: 1,
+            floatingPluginBlocks: [valid, offEdge, badChip, emptyWidth]
+        )
+        let sanitized = tab.sanitizingBrowsers()
+        XCTAssertEqual(sanitized?.floatingPluginBlocks?.map(\.id), ["blk-valid"])
+    }
+
+    func testRemoteLayoutExportIncludesLocalOnlyPluginBlockWindow() {
+        let localBlockTab = TabLayout(
+            root: .pluginBlock(PluginBlockSpec(id: "blk-local", plugin: "plugin:p", kind: "k", title: "Local")),
+            focused: 0,
+            focusedPluginBlock: "blk-local"
+        )
+        let base = Layout(
+            windows: [WindowLayout(frame: nil, tabs: [localBlockTab], selectedTab: 0, fullscreen: false, workspace: 1)],
+            workspaces: [WorkspaceLayout(id: 1, name: "Work", lastActive: 1, tabs: [], selectedTab: 0, host: nil)]
+        )
+        let updatedTab = TabLayout(
+            root: .pluginBlock(PluginBlockSpec(id: "blk-local", plugin: "plugin:p", kind: "k", title: "Updated", host: "box")),
+            focused: 0,
+            focusedPluginBlock: "blk-local"
+        )
+        let exported = RemoteLayoutTransform.exportLayout(
+            host: "box",
+            snapshots: [RemoteLayoutTransform.ExportWorkspaceSnapshot(
+                remoteID: 1,
+                name: "Work",
+                lastActive: Date(timeIntervalSince1970: 1),
+                tabs: [updatedTab],
+                selectedTab: 0
+            )],
+            base: base
+        )
+        XCTAssertEqual(exported?.windows.first?.tabs.first?.allPluginBlocks.first?.title, "Updated")
+    }
+
+    func testFloatingPluginBlockOmitsLocalHostWhenEncoded() throws {
+        let localExplicit = FloatingPluginBlock(
+            id: "blk-1",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Local",
+            host: localHost,
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let data = try JSONEncoder().encode(localExplicit)
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertNil(obj?["host"])
+
+        let remote = FloatingPluginBlock(
+            id: "blk-2",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Remote",
+            host: "box",
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let rdata = try JSONEncoder().encode(remote)
+        let robj = try JSONSerialization.jsonObject(with: rdata) as? [String: Any]
+        XCTAssertEqual(robj?["host"] as? String, "box")
+    }
+
+    func testRewriteTabRewritesFloatingPaneOrderAndFiltersForeignPanes() {
+        let remotePane = PaneKey("box", 10)
+        let localPane = PaneKey(localHost, 20)
+        let remoteBlock = FloatingPluginBlock(
+            id: "blk-r",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "R",
+            host: "box",
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let tab = TabLayout(
+            root: .pane(remotePane),
+            focused: 10,
+            floating: [
+                FloatingPane(pane: remotePane, frame: [0.1, 0.1, 0.4, 0.4]),
+                FloatingPane(pane: localPane, frame: [0.2, 0.2, 0.4, 0.4]),
+            ],
+            floatingPluginBlocks: [remoteBlock],
+            floatingOrder: [
+                .pane(localPane),
+                .pane(remotePane),
+                .pluginBlock(PluginBlockKey(host: "box", id: "blk-r")),
+            ]
+        )
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertEqual(
+            rewritten?.floatingOrder,
+            [
+                .pane(PaneKey(localHost, 10)),
+                .pluginBlock(PluginBlockKey(host: nil, id: "blk-r")),
+            ]
+        )
+    }
+
+    func testRewriteTabDoesNotTransferFocusOrZoomFromLocalToSameIDRemoteBlock() {
+        let localBlock = PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "L", host: nil)
+        let remoteBlock = PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "R", host: "box")
+        let tab = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(localBlock), second: .pluginBlock(remoteBlock)),
+            focused: 0,
+            focusedPluginBlock: "blk-same",
+            focusedPluginBlockHost: localHost,
+            zoomedPluginBlock: "blk-same",
+            zoomedPluginBlockHost: localHost
+        )
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertEqual(rewritten?.root, .pluginBlock(PluginBlockSpec(id: "blk-same", plugin: "plugin:p", kind: "k", title: "R", host: nil)))
+        XCTAssertNil(rewritten?.focusedPluginBlock)
+        XCTAssertNil(rewritten?.focusedPluginBlockHost)
+        XCTAssertNil(rewritten?.zoomedPluginBlock)
+        XCTAssertNil(rewritten?.zoomedPluginBlockHost)
+    }
+
+    func testTiledPluginBlockOmitsLocalHostAndResolvesExplicitLocalBeforeRemote() throws {
+        let explicitLocal = PluginBlockSpec(
+            id: "blk-dup",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Local",
+            host: localHost
+        )
+        let remote = PluginBlockSpec(
+            id: "blk-dup",
+            plugin: "plugin:p",
+            kind: "k",
+            title: "Remote",
+            host: "box"
+        )
+        let encoded = try JSONEncoder().encode(LayoutNode.pluginBlock(explicitLocal))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(object["host"])
+
+        // Remote appears first in the tree; nil-host focus/zoom must still pick explicit local.
+        let tab = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(remote), second: .pluginBlock(explicitLocal)),
+            focused: 0,
+            focusedPluginBlock: "blk-dup",
+            focusedPluginBlockHost: nil,
+            zoomedPluginBlock: "blk-dup",
+            zoomedPluginBlockHost: nil
+        )
+        XCTAssertEqual(tab.focusedSurface, .pluginBlock(PluginBlockKey(host: nil, id: "blk-dup")))
+        XCTAssertEqual(tab.zoomedSurface, .pluginBlock(PluginBlockKey(host: nil, id: "blk-dup")))
+
+        let rewritten = RemoteLayoutTransform.rewriteTab(
+            tab,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertNil(rewritten?.focusedPluginBlock)
+        XCTAssertNil(rewritten?.zoomedPluginBlock)
+
+        // Even when only a remote block with the same ID exists, a nil-host selector stays local.
+        let remoteOnly = TabLayout(
+            root: .pluginBlock(remote),
+            focused: 0,
+            focusedPluginBlock: "blk-dup",
+            focusedPluginBlockHost: nil,
+            zoomedPluginBlock: "blk-dup",
+            zoomedPluginBlockHost: nil
+        )
+        let rewrittenRemoteOnly = RemoteLayoutTransform.rewriteTab(
+            remoteOnly,
+            onlyHost: "box",
+            to: localHost,
+            stripHandoff: false
+        )
+        XCTAssertNil(rewrittenRemoteOnly?.focusedPluginBlock)
+        XCTAssertNil(rewrittenRemoteOnly?.zoomedPluginBlock)
+    }
+
+    func testSendBlockKeyCoalescesErrorsNonModallyAndIgnoresStaleConnection() {
+        let ext = Extensions()
+        var alertsShown = 0
+        var seenErrors: [(HostId, String, String)] = []
+        var pending: [((Any?, String?) -> Void)?] = []
+        ext.presentAlert = { _, _, done in
+            alertsShown += 1
+            done(.alertFirstButtonReturn)
+        }
+        ext.onBlockKeyError = { host, id, message in
+            seenErrors.append((host, id, message))
+        }
+        ext.performExtCall = { method, _, _, _, completion in
+            XCTAssertEqual(method, "blocks.key")
+            pending.append(completion)
+        }
+
+        // Send a burst of keys that all fail with busy/rate-limit/disconnected errors.
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "a")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "b")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "c")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "d")
+
+        pending[0]?(nil, "block is busy; in-flight queue full")
+        pending[1]?(nil, "block is busy; retry later")
+        pending[2]?(nil, "rate limit exceeded")
+        // Simulate reconnect before the last reply from the previous connection lands.
+        ext.disconnected(host: "box")
+        pending[3]?(nil, "disconnected from daemon")
+
+        XCTAssertEqual(alertsShown, 0, "rejected block keystrokes must never present modal alerts")
+        XCTAssertEqual(seenErrors.count, 3, "stale connection reply must be ignored")
+        XCTAssertEqual(seenErrors[0].2, "Block is busy; some keystrokes were not sent.")
+        XCTAssertEqual(seenErrors[1].2, "Block is busy; some keystrokes were not sent.")
+        XCTAssertEqual(seenErrors[2].2, "Sending keys too fast; some keystrokes were dropped.")
+
+        let ctrl = PluginBlockPaneController(
+            spec: PluginBlockSpec(id: "blk-1", plugin: "plugin:demo", kind: "notes", title: "Notes", host: "box")
+        )
+        ctrl.showKeyError("block is busy; in-flight queue full")
+        XCTAssertEqual(ctrl.displayedKeyError, "Block is busy; some keystrokes were not sent.")
+        ctrl.showKeyError("rate limit exceeded")
+        XCTAssertEqual(ctrl.displayedKeyError, "Sending keys too fast; some keystrokes were dropped.")
+        ctrl.showKeyError("not connected to daemon")
+        XCTAssertEqual(ctrl.displayedKeyError, "Block disconnected; keystrokes could not be sent.")
+        ctrl.clearKeyError()
+        XCTAssertNil(ctrl.displayedKeyError)
+    }
+
+    func testPruneClosedPluginBlocksDoesNotRemountAfterPermanentBlockClosedNotice() {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "prune-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let info = PluginBlockInfo(
+            id: "blk-prune",
+            plugin: "plugin:demo",
+            kind: "notes",
+            title: "Prune Me",
+            hasRendered: true,
+            updatedSeq: 5
+        )
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": info.id,
+                "plugin": info.plugin,
+                "kind": info.kind,
+                "title": info.title,
+                "has_rendered": true,
+                "updated_seq": info.updatedSeq,
+            ]),
+        ], host: "prune-host")
+        XCTAssertNotNil(ext.pluginBlock(id: "blk-prune", host: "prune-host"))
+
+        let key = PluginBlockKey(host: "prune-host", id: "blk-prune")
+        manager.pruneClosedPluginBlocks([key])
+        XCTAssertNotNil(closeCompletion)
+
+        // Daemon broadcasts permanent block_closed before replying with persistence failure.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": "blk-prune",
+                "seq": 9,
+            ]),
+        ], host: "prune-host")
+        XCTAssertNil(ext.pluginBlock(id: "blk-prune", host: "prune-host"))
+
+        closeCompletion?(nil, "failed to persist blocks.json")
+
+        let mounted = manager.liveTabs.contains { $0.content.containsPluginBlock("blk-prune", host: "prune-host") }
+        XCTAssertFalse(mounted, "must not resurrect pre-close block data after permanent block_closed notice")
+    }
+
+    func testBlockOnlyTabStaysOpenUnavailableWhenBlockClosedArrivesBeforeError() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "sole-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let spec = PluginBlockSpec(id: "blk-sole", plugin: "plugin:demo", kind: "notes", title: "Sole", host: "sole-host")
+        let ws = manager.makeWorkspace(name: "sole-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "sole-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let window = try XCTUnwrap(c.window)
+
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": spec.title,
+                "has_rendered": true,
+                "updated_seq": 2,
+            ]),
+        ], host: "sole-host")
+
+        XCTAssertFalse(c.windowShouldClose(window))
+        XCTAssertNotNil(closeCompletion)
+
+        // Permanent block_closed arrives before the persistence error RPC reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "seq": 6,
+            ]),
+        ], host: "sole-host")
+        XCTAssertFalse(c.isClosed, "block-only tab must stay open while close RPC is pending")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "sole-host"))
+
+        closeCompletion?(nil, "failed to persist blocks.json")
+
+        XCTAssertFalse(c.isClosed, "block-only tab must remain open when close RPC fails after block_closed")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "sole-host"))
+        let ctrl = try XCTUnwrap(c.content.blockControllers[PluginBlockKey(host: "sole-host", id: spec.id)])
+        XCTAssertTrue(ctrl.isUnavailable, "retained placement must be marked unavailable after failed persistence")
+    }
+
+    func testAsyncBlockTabCloseRechecksNewlyAddedBusyTerminalPane() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let savedAskBusy = manager.askBusyCloseHandlerForTesting
+        let savedPanes = manager.panes
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "race-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+            manager.askBusyCloseHandlerForTesting = savedAskBusy
+            manager.panes = savedPanes
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = true
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+        var askedBusyIds: [[PaneKey]] = []
+        manager.askBusyCloseHandlerForTesting = { busy in
+            askedBusyIds.append(busy.map { PaneKey(localHost, $0.id) })
+            return false // User cancels close when re-prompted for the newly added busy pane.
+        }
+
+        let spec = PluginBlockSpec(id: "blk-race", plugin: "plugin:demo", kind: "notes", title: "Race", host: "race-host")
+        let ws = manager.makeWorkspace(name: "race-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "race-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let window = try XCTUnwrap(c.window)
+
+        XCTAssertFalse(c.windowShouldClose(window))
+        XCTAssertNotNil(closeCompletion)
+        XCTAssertTrue(askedBusyIds.isEmpty)
+
+        // Add a busy terminal pane to the same tab while blocks.close is in flight.
+        let busyPane = PaneKey(localHost, 999)
+        manager.panes[busyPane] = PaneInfo(json: ["id": busyPane.id, "alive": true, "at_prompt": false, "foreground": ["name": "vim"]])
+        c.content.splitSurface(
+            target: .pluginBlock(PluginBlockKey(host: "race-host", id: spec.id)),
+            newNode: .leaf(busyPane),
+            direction: .right
+        )
+        XCTAssertTrue(c.content.paneIds.contains(busyPane))
+
+        closeCompletion?(nil, nil)
+
+        XCTAssertEqual(askedBusyIds, [[busyPane]], "must re-confirm newly added busy terminal pane before closing tab")
+        XCTAssertFalse(c.isClosed, "cancelling re-confirmation must keep window open")
+        XCTAssertTrue(c.content.paneIds.contains(busyPane), "newly added terminal pane must survive cancelled close")
+    }
+
+    func testReopenedBlockDuringPendingTabCloseSurvivesOldCloseSuccess() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "reopen-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let spec = PluginBlockSpec(id: "blk-reopen", plugin: "plugin:demo", kind: "notes", title: "Original", host: "reopen-host")
+        let ws = manager.makeWorkspace(name: "reopen-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "reopen-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let key = PluginBlockKey(host: "reopen-host", id: spec.id)
+
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": "Original",
+                "has_rendered": true,
+                "updated_seq": 2,
+            ]),
+        ], host: "reopen-host")
+
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([key]) { ok in
+            closeResult = ok
+        }
+        XCTAssertNotNil(closeCompletion)
+
+        // Permanent block_closed arrives while the tab close RPC is still pending (deferred).
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "seq": 6,
+            ]),
+        ], host: "reopen-host")
+        XCTAssertNil(ext.pluginBlock(id: spec.id, host: "reopen-host"))
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "reopen-host"))
+
+        // Plugin reopens the same explicit block ID with a newer sequence before the old close replies.
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": "Reopened",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: "reopen-host")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.title, "Reopened")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.updatedSeq, 7)
+
+        // The old blocks.close RPC now replies with success.
+        closeCompletion?(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "superseded tab close must not complete tab teardown")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.updatedSeq, 7, "replacement snapshot must stay cached")
+        XCTAssertEqual(ext.pluginBlock(id: spec.id, host: "reopen-host")?.title, "Reopened")
+        XCTAssertFalse(c.isClosed, "closing tab must stay open for the reopened block")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "reopen-host"))
+        let ctrl = try XCTUnwrap(c.content.blockControllers[key])
+        XCTAssertEqual(ctrl.spec.title, "Reopened")
+        XCTAssertFalse(ctrl.isUnavailable, "reopened block placement must remain live")
+    }
+
+    func testMultiBlockTabCloseKeepsTabOpenWhenFirstBlockReopensBeforeSecondCompletes() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let host = "multi-reopen-host"
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: host)
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletions: [String: (Any?, String?) -> Void] = [:]
+        ext.performExtCall = { method, params, _, _, completion in
+            if method == "blocks.close", let dict = params as? [String: Any], let id = dict["id"] as? String, let completion {
+                closeCompletions[id] = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let specA = PluginBlockSpec(id: "blk-a", plugin: "plugin:demo", kind: "notes", title: "Original A", host: host)
+        let specB = PluginBlockSpec(id: "blk-b", plugin: "plugin:demo", kind: "notes", title: "Original B", host: host)
+        let keyA = PluginBlockKey(host: host, id: specA.id)
+        let keyB = PluginBlockKey(host: host, id: specB.id)
+        let ws = manager.makeWorkspace(name: "multi-reopen-ws")
+        let layout = TabLayout(
+            root: .split(dir: .right, ratio: 0.5, first: .pluginBlock(specA), second: .pluginBlock(specB)),
+            focused: 0,
+            focusedPluginBlock: specA.id,
+            focusedPluginBlockHost: host
+        )
+        let c = manager.makeController(tabs: [TabItem(layout: layout)], frame: nil)
+        c.workspaceID = ws.id
+
+        for (spec, seq) in [(specA, 2), (specB, 3)] {
+            ext.handle([
+                "name": "block_updated",
+                "payload": JSON.encode([
+                    "id": spec.id,
+                    "plugin": spec.plugin,
+                    "kind": spec.kind,
+                    "title": spec.title,
+                    "has_rendered": true,
+                    "updated_seq": seq,
+                ]),
+            ], host: host)
+        }
+
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([keyA, keyB]) { ok in
+            closeResult = ok
+        }
+        let closeA = try XCTUnwrap(closeCompletions[specA.id])
+        let closeB = try XCTUnwrap(closeCompletions[specB.id])
+
+        // 1. A's close notice and successful reply arrive while B is still pending.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 6]),
+        ], host: host)
+        closeA(["ok": true], nil)
+        XCTAssertNil(closeResult, "tab close must wait for sibling block B")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host))
+        XCTAssertTrue(c.content.containsPluginBlock(specB.id, host: host))
+
+        // 2. A reopens with the same explicit ID while B's close is still pending.
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": specA.id,
+                "plugin": specA.plugin,
+                "kind": specA.kind,
+                "title": "Reopened A",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: host)
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.updatedSeq, 7)
+
+        // 3. B's close notice and successful reply complete the batch.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specB.id, "seq": 10]),
+        ], host: host)
+        closeB(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "multi-block tab close must stay open when A reopened")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertFalse(c.isClosed, "closing tab must stay open for reopened block A")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host), "reopened block A must stay mounted")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.updatedSeq, 7, "reopened block A snapshot must stay cached")
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+        let ctrlA = try XCTUnwrap(c.content.blockControllers[keyA])
+        XCTAssertEqual(ctrlA.spec.title, "Reopened A")
+        XCTAssertFalse(ctrlA.isUnavailable, "reopened block A must remain live")
+        XCTAssertFalse(c.content.containsPluginBlock(specB.id, host: host), "sibling block B's deferred close must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specB.id, host: host), "sibling block B must remain removed from cache")
+    }
+
+    func testReplacementClosedAfterSupersededReplyIsFlushedWhenSiblingCompletes() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let host = "superseded-replacement-close-host"
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: host)
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        var alertsPresented = 0
+        ext.presentAlert = { _, _, done in
+            alertsPresented += 1
+            done(.alertFirstButtonReturn)
+        }
+        var closeCompletions: [String: (Any?, String?) -> Void] = [:]
+        ext.performExtCall = { method, params, _, _, completion in
+            if method == "blocks.close", let dict = params as? [String: Any], let id = dict["id"] as? String, let completion {
+                closeCompletions[id] = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let specA = PluginBlockSpec(id: "blk-a", plugin: "plugin:demo", kind: "notes", title: "Original A", host: host)
+        let specB = PluginBlockSpec(id: "blk-b", plugin: "plugin:demo", kind: "notes", title: "Original B", host: host)
+        let specC = PluginBlockSpec(id: "blk-c", plugin: "plugin:demo", kind: "notes", title: "Survivor C", host: host)
+        let keyA = PluginBlockKey(host: host, id: specA.id)
+        let keyB = PluginBlockKey(host: host, id: specB.id)
+        let ws = manager.makeWorkspace(name: "superseded-replacement-close-ws")
+        let layout = TabLayout(
+            root: .split(
+                dir: .right,
+                ratio: 0.5,
+                first: .pluginBlock(specA),
+                second: .split(dir: .down, ratio: 0.5, first: .pluginBlock(specB), second: .pluginBlock(specC))
+            ),
+            focused: 0,
+            focusedPluginBlock: specA.id,
+            focusedPluginBlockHost: host
+        )
+        let c = manager.makeController(tabs: [TabItem(layout: layout)], frame: nil)
+        c.workspaceID = ws.id
+
+        for (spec, seq) in [(specA, 2), (specB, 3), (specC, 4)] {
+            ext.handle([
+                "name": "block_updated",
+                "payload": JSON.encode([
+                    "id": spec.id,
+                    "plugin": spec.plugin,
+                    "kind": spec.kind,
+                    "title": spec.title,
+                    "has_rendered": true,
+                    "updated_seq": seq,
+                ]),
+            ], host: host)
+        }
+
+        // 1. Start closePluginBlocksForTabClose for blocks A and B in one tab.
+        var closeResult: Bool?
+        manager.closePluginBlocksForTabClose([keyA, keyB]) { ok in
+            closeResult = ok
+        }
+        let closeA = try XCTUnwrap(closeCompletions[specA.id])
+        let closeB = try XCTUnwrap(closeCompletions[specB.id])
+
+        // 2. Deliver A's permanent close notice and same-ID reopen notice before A's reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 6]),
+        ], host: host)
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": specA.id,
+                "plugin": specA.plugin,
+                "kind": specA.kind,
+                "title": "Reopened A",
+                "has_rendered": true,
+                "updated_seq": 7,
+                "open": true,
+            ]),
+        ], host: host)
+        XCTAssertEqual(ext.pluginBlock(id: specA.id, host: host)?.title, "Reopened A")
+
+        // 3. Deliver A's old close success reply (.superseded).
+        closeA(["ok": true], nil)
+        XCTAssertNil(closeResult, "tab close must wait for sibling block B")
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host))
+
+        // 4. Deliver a permanent block_closed notice for A's replacement while B is still pending.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specA.id, "seq": 8]),
+        ], host: host)
+        XCTAssertNil(ext.pluginBlock(id: specA.id, host: host))
+        XCTAssertTrue(c.content.containsPluginBlock(specA.id, host: host), "close remains deferred until sibling B finishes")
+
+        // 5. Deliver B's permanent close notice and success reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode(["id": specB.id, "seq": 10]),
+        ], host: host)
+        closeB(["ok": true], nil)
+
+        XCTAssertEqual(closeResult, false, "superseded original RPC must not report full tab close success")
+        XCTAssertEqual(alertsPresented, 0, "superseded tab close must not present an error alert")
+        XCTAssertFalse(c.isClosed, "stale superseded close must not tear down the whole tab")
+        XCTAssertFalse(c.content.containsPluginBlock(specA.id, host: host), "A's closed replacement placement must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specA.id, host: host), "A's closed replacement must remain removed from cache")
+        XCTAssertFalse(c.content.containsPluginBlock(specB.id, host: host), "sibling block B's deferred close must be flushed")
+        XCTAssertNil(ext.pluginBlock(id: specB.id, host: host), "sibling block B must remain removed from cache")
+        XCTAssertTrue(c.content.containsPluginBlock(specC.id, host: host), "unrelated sibling block C must stay mounted")
+    }
 }

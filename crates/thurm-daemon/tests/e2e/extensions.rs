@@ -4283,3 +4283,91 @@ fn loopback_web_client_with_widget_actions_is_isolated_from_host_desktop() {
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
 }
+
+#[test]
+fn plugin_blocks_tailnet_auth_and_lifecycle() {
+    use thurm_proto::tailnet::write_ingress;
+    let env = Env::new("blocks-tailnet");
+    let _d = env.start();
+    let (plugin, plugin_rx) = app_client(&env);
+    let (ui, ui_rx) = app_client(&env);
+    let tailnet = {
+        let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+        let mut s = stream.try_clone().unwrap();
+        write_ingress(
+            &mut s,
+            &Principal {
+                kind: PrincipalKind::Tailscale,
+                display: "alice@example.com".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Client::from_stream(stream, "tailnet-remote", false, &[CAP_EXT], |_| {}, || {}).unwrap()
+    };
+
+    // Tailnet read-only allowed.
+    assert!(call(&tailnet, method::BLOCKS_TYPES, json!({})).is_ok());
+    assert!(call(&tailnet, method::BLOCKS_LIST, json!({})).is_ok());
+
+    // All block mutations denied over tailnet (fail closed).
+    for (m, p) in [
+        (method::BLOCKS_DEFINE, json!({ "id": "b", "title": "B" })),
+        (method::BLOCKS_UNDEFINE, json!({ "id": "b" })),
+        (method::BLOCKS_OPEN, json!({ "kind": "b" })),
+        (method::BLOCKS_CLOSE, json!({ "id": "blk-1" })),
+        (method::BLOCKS_RENDER, json!({ "id": "blk-1", "nodes": [] })),
+        (method::BLOCKS_EVENT, json!({ "id": "blk-1", "kind": "button", "control_id": "x" })),
+        (method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "Enter" })),
+        (method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": {} })),
+    ] {
+        let err = call(&tailnet, m, p).unwrap_err();
+        assert!(err.contains("tailnet") || err.contains("machine"), "{m}: {err}");
+    }
+
+    // Local plugin defines a block type, UI opens it, plugin renders, event/key/save/close work.
+    call(&plugin, method::BLOCKS_DEFINE, json!({ "id": "overview", "title": "Overview" })).unwrap();
+    let _ = next(&ui_rx, notice::BLOCK_TYPES_CHANGED);
+
+    let opened = call(&ui, method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })).unwrap();
+    assert_eq!(opened["id"], "blk-1");
+    let init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
+    assert_eq!(init["id"], "blk-1");
+    let opened_upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(opened_upd["title"], "Overview");
+
+    call(
+        &plugin,
+        method::BLOCKS_RENDER,
+        json!({
+            "id": "blk-1",
+            "title": "Live Overview",
+            "nodes": [{ "kind": "badge", "text": "ok", "tone": "success" }],
+        }),
+    )
+    .unwrap();
+    let upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(upd["title"], "Live Overview");
+    assert_eq!(
+        upd["nodes"],
+        json!([{ "kind": "badge", "text": "ok", "tone": "success" }])
+    );
+
+    // Non-owner cannot render or save state.
+    assert!(call(&ui, method::BLOCKS_RENDER, json!({ "id": "blk-1", "nodes": [] })).is_err());
+    assert!(call(&ui, method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": {} })).is_err());
+
+    call(&ui, method::BLOCKS_EVENT, json!({ "id": "blk-1", "kind": "button", "control_id": "go" })).unwrap();
+    let ev = next(&plugin_rx, notice::BLOCK_INVOKE_EVENT);
+    assert_eq!(ev["event"]["control_id"], "go");
+
+    call(&ui, method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "j" })).unwrap();
+    let k = next(&plugin_rx, notice::BLOCK_INVOKE_KEY);
+    assert_eq!(k["key"], "j");
+
+    call(&plugin, method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": { "n": 42 } })).unwrap();
+    call(&ui, method::BLOCKS_CLOSE, json!({ "id": "blk-1" })).unwrap();
+    let _ = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
+    let _ = next(&ui_rx, notice::BLOCK_CLOSED);
+    assert_eq!(call(&ui, method::BLOCKS_LIST, json!({})).unwrap().as_array().unwrap().len(), 0);
+}

@@ -3741,3 +3741,990 @@ fn workspace_pulse_example_plugin_exercises_widgets_todos_agent_git_and_undo() {
         && p["request"] == json!({ "ClosePaneUndoable": { "pane": 44, "undoable_for_secs": 15 } })));
     assert!(calls.iter().any(|(m, p)| m == "request" && p["request"] == json!("UndoClose")));
 }
+
+#[test]
+fn plugin_block_lifecycle_define_init_event_key_save_unmount() {
+    struct BlockHost {
+        events: Sender<(String, Value)>,
+    }
+    impl Host for BlockHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params));
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+    let (tx, rx) = unbounded();
+    let host = Arc::new(BlockHost { events: tx });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let next_for = |rx: &Receiver<(String, Value)>, want: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (m, p) = rx.recv_timeout(left).unwrap_or_else(|e| panic!("waiting for {want}: {e}"));
+            if m == want {
+                return p;
+            }
+            assert_ne!(m, "report", "unexpected lua error: {p}");
+        }
+    };
+    let src = r#"
+        local unmounted = false
+        thurm.block.define("board", {
+            title = "Board",
+            icon = "chart.bar",
+            init = function(cx, args, saved)
+                return {
+                    count = (saved and saved.count) or 0,
+                    tab = "overview",
+                    project = args and args.project or "none",
+                }
+            end,
+            view = function(state, cx)
+                return {
+                    title = "Board: " .. state.project,
+                    nodes = {
+                        { kind = "badge", text = "count=" .. tostring(state.count), tone = "success" },
+                        { kind = "tabs", id = "t", active = state.tab, tabs = { { id = "overview", label = "Overview" } } },
+                    },
+                    dock = {
+                        { kind = "button", id = "inc", label = "+1", style = "primary" },
+                    },
+                }
+            end,
+            event = function(state, ev, cx)
+                if ev.kind == "button" and ev.control_id == "inc" then
+                    state.count = state.count + 1
+                    cx:save()
+                elseif ev.kind == "tab" and ev.tab_id then
+                    state.tab = ev.tab_id
+                end
+            end,
+            key = function(state, key, cx, mods)
+                if key == "Enter" then
+                    state.count = state.count + 10
+                    cx:save()
+                end
+            end,
+            save = function(state)
+                return { count = state.count }
+            end,
+            unmount = function(state, cx)
+                unmounted = true
+                thurm.call("ui.toast", { text = "unmounted:" .. tostring(state.count) })
+            end,
+        })
+    "#;
+    let done = rt.load(spec(91, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    let def = next_for(&rx, "blocks.define");
+    assert_eq!(def["id"], "board");
+    assert_eq!(def["title"], "Board");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_INIT,
+        json!({
+            "id": "blk-1",
+            "plugin": "plugin:test",
+            "kind": "board",
+            "args": { "project": "thurm" },
+            "saved": { "count": 2 },
+        }),
+    );
+    let r1 = next_for(&rx, "blocks.render");
+    assert_eq!(r1["title"], "Board: thurm");
+    assert_eq!(r1["nodes"][0]["text"], "count=2");
+    assert_eq!(r1["dock"].as_array().unwrap().len(), 1);
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-1",
+            "kind": "board",
+            "event": { "id": "blk-1", "kind": "button", "control_id": "inc" },
+            "source": "Thurm.app",
+        }),
+    );
+    let saved1 = next_for(&rx, "blocks.state_save");
+    assert_eq!(saved1["state"]["count"], 3);
+    let r2 = next_for(&rx, "blocks.render");
+    assert_eq!(r2["nodes"][0]["text"], "count=3");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_KEY,
+        json!({
+            "id": "blk-1",
+            "kind": "board",
+            "key": "Enter",
+            "modifiers": ["shift"],
+            "source": "Thurm.app",
+        }),
+    );
+    let saved2 = next_for(&rx, "blocks.state_save");
+    assert_eq!(saved2["state"]["count"], 13);
+    let r3 = next_for(&rx, "blocks.render");
+    assert_eq!(r3["nodes"][0]["text"], "count=13");
+
+    rt.notice(
+        91,
+        notice::BLOCK_INVOKE_CLOSE,
+        json!({ "id": "blk-1", "kind": "board" }),
+    );
+    let toast = next_for(&rx, "ui.toast");
+    assert_eq!(toast["text"], "unmounted:13");
+}
+
+#[test]
+fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
+    struct GuardHost {
+        events: Sender<(String, Value)>,
+        fail_define: std::sync::atomic::AtomicBool,
+        gate_enter: Sender<()>,
+        gate_release: Receiver<()>,
+    }
+    impl Host for GuardHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            if method == "exec" && params.get("cmd") == Some(&json!("gate-init")) {
+                let _ = self.gate_enter.send(());
+                self.gate_release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "gate timeout".to_owned())?;
+                return Ok(json!({ "ok": true }));
+            }
+            if method == "blocks.define" && self.fail_define.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("define rejected".into());
+            }
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+    let (tx, rx) = unbounded();
+    let (gate_enter_tx, gate_enter_rx) = unbounded();
+    let (gate_release_tx, gate_release_rx) = unbounded();
+    let host = Arc::new(GuardHost {
+        events: tx,
+        fail_define: std::sync::atomic::AtomicBool::new(false),
+        gate_enter: gate_enter_tx,
+        gate_release: gate_release_rx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("reent", {
+            title = "Reentrant",
+            init = function(cx, args, saved)
+                if args and args.slow then
+                    thurm.call("exec", { cmd = "gate-init" })
+                    thurm.call("ui.toast", { text = "init-resumed" })
+                end
+                return { n = 1, cx = cx }
+            end,
+            view = function(state, cx)
+                -- Re-entrant render and save must be ignored without stack overflow.
+                cx:render()
+                cx:save()
+                return {
+                    nodes = { { kind = "text", text = "n=" .. tostring(state.n) } },
+                }
+            end,
+            event = function(state, ev, cx)
+                if ev and ev.control_id == "try-bad-redef" then
+                    local ok = pcall(function()
+                        thurm.block.define("reent", {
+                            title = "Broken",
+                            view = function() return { nodes = { { kind = "text", text = "broken" } } } end,
+                        })
+                    end)
+                    assert(not ok, "redefine should have failed")
+                    thurm.call("ui.toast", { text = "redef-failed" })
+                end
+            end,
+            save = function(state)
+                -- Re-entrant save must be ignored without stack overflow.
+                if state.cx then state.cx:save() end
+                return { n = state.n }
+            end,
+            unmount = function(state, cx)
+                thurm.call("ui.toast", { text = "closed-during-init" })
+            end,
+        })
+    "#;
+    let done = rt.load(spec(92, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    // Normal init triggers exactly one render and one save (no infinite recursion).
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-r", "plugin": "plugin:test", "kind": "reent", "args": {} }),
+    );
+    let mut renders = 0;
+    let mut saves = 0;
+    let mut saw_ready = false;
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ready_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected normal init completion");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-r" {
+            renders += 1;
+        } else if m == "blocks.state_save" && p["id"] == "blk-r" {
+            saves += 1;
+        } else if m == "blocks.ready" && p["id"] == "blk-r" {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready, "expected blocks.ready after normal init");
+    assert_eq!(renders, 1, "re-entrant cx:render inside view must be guarded");
+    assert_eq!(saves, 1, "re-entrant cx:save must run at most once without recursing");
+
+    // Async init gated on exec: send close while init is parked, wait for unmount, then release
+    // init and wait for init-resumed + a queue barrier before asserting blk-slow never rendered.
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-slow", "plugin": "plugin:test", "kind": "reent", "args": { "slow": true } }),
+    );
+    gate_enter_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("init did not reach gated exec");
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_CLOSE,
+        json!({ "id": "blk-slow", "kind": "reent" }),
+    );
+    let mut slow_unmounted = false;
+    let mut slow_rendered = false;
+    let unmount_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < unmount_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected closed-during-init unmount");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+        if m == "ui.toast" && p["text"] == "closed-during-init" {
+            slow_unmounted = true;
+            break;
+        }
+    }
+    assert!(slow_unmounted, "close during yielding init must invoke unmount");
+    gate_release_tx.send(()).unwrap();
+    let mut saw_resumed = false;
+    let resume_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < resume_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected init-resumed marker");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+        if m == "ui.toast" && p["text"] == "init-resumed" {
+            saw_resumed = true;
+            break;
+        }
+    }
+    assert!(saw_resumed, "init did not resume after gate release");
+    // Queue barrier: send a synchronous call via redefine failure probe below and drain first.
+    let barrier = rt.load(spec(93, r#"thurm.call("ui.toast", { text = "barrier" })"#, false));
+    assert!(barrier.recv().unwrap().is_ok());
+    while let Ok((m, p)) = rx.try_recv() {
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+    }
+    assert!(!slow_rendered, "closed block must not render after init resumes");
+
+    // Rejected blocks.define in the SAME VM must not clobber the original definition.
+    host.fail_define.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-r",
+            "kind": "reent",
+            "event": { "id": "blk-r", "kind": "button", "control_id": "try-bad-redef" },
+            "source": "test",
+        }),
+    );
+    let mut saw_redef_failed = false;
+    let redef_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < redef_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected redef-failed signal");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "ui.toast" && p["text"] == "redef-failed" {
+            saw_redef_failed = true;
+            break;
+        }
+    }
+    assert!(saw_redef_failed, "failed redefine did not execute in original VM");
+
+    rt.notice(
+        92,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-after-fail", "plugin": "plugin:test", "kind": "reent", "args": {} }),
+    );
+    let mut after_text = None;
+    let after_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < after_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected blk-after-fail render");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-after-fail" {
+            after_text = p["nodes"][0]["text"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    assert_eq!(after_text.as_deref(), Some("n=1"), "original block def must stay intact");
+}
+
+#[test]
+fn plugin_block_preserves_nulls_queues_interactions_coalesces_and_validates() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct BlockHost {
+        events: Sender<(String, Value)>,
+        save_count: AtomicUsize,
+        release_save: (Mutex<bool>, std::sync::Condvar),
+    }
+    impl Host for BlockHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            if method == "blocks.state_save" && params["id"] == "blk-coal" {
+                let n = self.save_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    let mut go = self.release_save.0.lock().unwrap();
+                    while !*go {
+                        go = self
+                            .release_save
+                            .1
+                            .wait_timeout(go, Duration::from_secs(2))
+                            .unwrap()
+                            .0;
+                    }
+                }
+            }
+            Ok(json!({ "ok": true }))
+        }
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.events.send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+
+    let (tx, rx) = unbounded();
+    let host = Arc::new(BlockHost {
+        events: tx,
+        save_count: AtomicUsize::new(0),
+        release_save: (Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("full", {
+            title = "Full",
+            init = function(cx, args, saved)
+                -- Explicit JSON null fields in saved must survive as thurm.json.null.
+                local cursor_is_null = (saved and saved.cursor == thurm.json.null) == true
+                local nested_is_null = (saved and saved.nested and saved.nested.filter == thurm.json.null) == true
+                assert(cursor_is_null, "expected saved.cursor == thurm.json.null")
+                assert(nested_is_null, "expected saved.nested.filter == thurm.json.null")
+                if args and args.slow then
+                    thurm.call("ui.toast", { text = "full-init-entered" })
+                    thurm.sleep(0.15)
+                end
+                return { log = { "init" }, v = 1 }
+            end,
+            view = function(state, cx)
+                if state.slow_view_once then
+                    state.slow_view_once = false
+                    thurm.call("ui.toast", { text = "coal-view-entered" })
+                    thurm.sleep(0.15)
+                end
+                if state.bad_button then
+                    return {
+                        nodes = { { kind = "button", id = "b", label = "B", on_click = function() end } },
+                    }
+                end
+                if state.bad_table then
+                    return {
+                        nodes = { { kind = "table", selectable = true, columns = {}, rows = {} } },
+                    }
+                end
+                if state.bad_cols then
+                    return {
+                        nodes = { { kind = "table", id = "t", columns = { extra = 1 }, rows = {} } },
+                    }
+                end
+                if state.bad_tabs then
+                    return {
+                        nodes = { { kind = "tabs", id = "ts", tabs = { extra = 1 } } },
+                    }
+                end
+                if state.bad_stats then
+                    return {
+                        nodes = { { kind = "stats", items = { extra = 1 } } },
+                    }
+                end
+                return {
+                    nodes = {
+                        { kind = "text", text = table.concat(state.log, ",") .. "|v=" .. tostring(state.v) },
+                        {
+                            kind = "table",
+                            id = "tbl-main",
+                            selectable = true,
+                            columns = { { id = "c1", label = "Col" } },
+                            rows = { { id = "r1", cells = { "val" } } },
+                        },
+                    },
+                }
+            end,
+            event = function(state, ev, cx)
+                if ev.control_id == "slow-view" then
+                    state.slow_view_once = true
+                    return
+                end
+                if ev.control_id == "bump2" then
+                    state.v = 2
+                    cx:render()
+                    cx:save()
+                    return
+                end
+                if ev.control_id == "bump3" then
+                    state.v = 3
+                    cx:save()
+                    return
+                end
+                if ev.control_id == "save-nil" then
+                    state.save_nil = true
+                    cx:save()
+                    return
+                end
+                state.log[#state.log + 1] = "ev:" .. tostring(ev.control_id)
+                if ev.control_id == "bad_button" then state.bad_button = true end
+                if ev.control_id == "bad_table" then state.bad_table = true end
+                if ev.control_id == "bad_cols" then state.bad_cols = true end
+                if ev.control_id == "bad_tabs" then state.bad_tabs = true end
+                if ev.control_id == "bad_stats" then state.bad_stats = true end
+            end,
+            key = function(state, key, cx, mods)
+                state.log[#state.log + 1] = "key:" .. key
+            end,
+            save = function(state)
+                if state.save_nil then return nil end
+                return { v = state.v }
+            end,
+        })
+    "#;
+    let done = rt.load(spec(94, src, false));
+    assert!(done.recv().unwrap().is_ok());
+
+    // 1) Explicit nulls in saved survive, and interactions arriving during yielding init are
+    // queued and flushed in order after initial render.
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_INIT,
+        json!({
+            "id": "blk-q",
+            "plugin": "plugin:test",
+            "kind": "full",
+            "args": { "slow": true },
+            "saved": { "cursor": null, "nested": { "filter": null } },
+        }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("init-entered");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "ui.toast" && p["text"] == "full-init-entered" {
+            break;
+        }
+    }
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-q",
+            "kind": "full",
+            "event": { "id": "blk-q", "kind": "button", "control_id": "first" },
+            "source": "test",
+        }),
+    );
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-q", "kind": "full", "key": "j", "source": "test" }),
+    );
+    let mut texts = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && texts.len() < 3 {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("render");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-q" {
+            assert_eq!(p["nodes"][1]["id"], "tbl-main");
+            texts.push(p["nodes"][0]["text"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(texts, vec!["init|v=1", "init,ev:first|v=1", "init,ev:first,key:j|v=1"]);
+
+    // 2) Concurrent render and save from other coroutines while in flight must coalesce
+    // and run again with the newer state (v=3).
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_INIT,
+        json!({
+            "id": "blk-coal",
+            "plugin": "plugin:test",
+            "kind": "full",
+            "args": {},
+            "saved": { "cursor": null, "nested": { "filter": null } },
+        }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("init render");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-coal" {
+            break;
+        }
+    }
+    // Start a yielding view() call.
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-coal",
+            "kind": "full",
+            "event": { "id": "blk-coal", "kind": "button", "control_id": "slow-view" },
+            "source": "test",
+        }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("coal-view-entered");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "ui.toast" && p["text"] == "coal-view-entered" {
+            break;
+        }
+    }
+    // While view() is yielded, trigger bump2 (sets render_pending and starts async state_save v=2).
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-coal",
+            "kind": "full",
+            "event": { "id": "blk-coal", "kind": "button", "control_id": "bump2" },
+            "source": "test",
+        }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("save v=2");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.state_save" && p["id"] == "blk-coal" {
+            assert_eq!(p["state"]["v"], 2);
+            break;
+        }
+    }
+    // While state_save(v=2) is blocked on the worker thread, trigger bump3 (sets save_pending).
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-coal",
+            "kind": "full",
+            "event": { "id": "blk-coal", "kind": "button", "control_id": "bump3" },
+            "source": "test",
+        }),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        *host.release_save.0.lock().unwrap() = true;
+        host.release_save.1.notify_all();
+    }
+    let mut saw_v3_render = false;
+    let mut saw_v3_save = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !(saw_v3_render && saw_v3_save) {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("coalesced v=3");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-coal"
+            && p["nodes"][0]["text"].as_str().unwrap().contains("v=3")
+        {
+            saw_v3_render = true;
+        }
+        if m == "blocks.state_save" && p["id"] == "blk-coal" && p["state"]["v"] == 3 {
+            saw_v3_save = true;
+        }
+    }
+    assert!(saw_v3_render, "concurrent cx:render must coalesce and re-render with v=3");
+    assert!(saw_v3_save, "concurrent cx:save must coalesce and save v=3");
+
+    // 3) Saving nil sends explicit "state": null.
+    rt.notice(
+        94,
+        notice::BLOCK_INVOKE_EVENT,
+        json!({
+            "id": "blk-q",
+            "kind": "full",
+            "event": { "id": "blk-q", "kind": "button", "control_id": "save-nil" },
+            "source": "test",
+        }),
+    );
+    let mut saw_explicit_null_save = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_explicit_null_save {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("save-nil");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.state_save" && p["id"] == "blk-q" {
+            let obj = p.as_object().unwrap();
+            assert!(obj.contains_key("state") && obj["state"].is_null());
+            saw_explicit_null_save = true;
+        }
+    }
+    assert!(saw_explicit_null_save);
+
+    // 4) Block button on_click, selectable table without id, and non-array hash tables are rejected.
+    for (ctrl, expect) in [
+        ("bad_button", "on_click"),
+        ("bad_table", "id"),
+        ("bad_cols", "table.columns"),
+        ("bad_tabs", "tabs.tabs"),
+        ("bad_stats", "stats.items"),
+    ] {
+        let bid = format!("blk-{ctrl}");
+        rt.notice(
+            94,
+            notice::BLOCK_INVOKE_INIT,
+            json!({
+                "id": bid,
+                "plugin": "plugin:test",
+                "kind": "full",
+                "args": {},
+                "saved": { "cursor": null, "nested": { "filter": null } },
+            }),
+        );
+        loop {
+            let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("init render");
+            if m == "blocks.render" && p["id"] == bid {
+                break;
+            }
+        }
+        rt.notice(
+            94,
+            notice::BLOCK_INVOKE_EVENT,
+            json!({
+                "id": bid,
+                "kind": "full",
+                "event": { "id": bid, "kind": "button", "control_id": ctrl },
+                "source": "test",
+            }),
+        );
+        let mut saw_err = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_err {
+            let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("log error");
+            if m == "log" && p["level"] == "error" {
+                let msg = p["message"].as_str().unwrap_or_default();
+                assert!(msg.contains(expect), "{ctrl}: expected {expect:?} in {msg:?}");
+                saw_err = true;
+            }
+        }
+        assert!(saw_err, "{ctrl}: expected validation error");
+    }
+}
+
+#[test]
+fn plugin_block_failed_init_reports_blocks_init_failed_and_yield_queue_stays_fifo() {
+    struct GateHost {
+        tx: std::sync::mpsc::Sender<(String, Value)>,
+        entered_a: (std::sync::Mutex<bool>, std::sync::Condvar),
+        release_a: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+    impl Host for GateHost {
+        fn call(&self, _plugin: u64, method: &str, params: Value) -> Result<Value, String> {
+            let _ = self.tx.send((method.to_owned(), params.clone()));
+            if method == "ui.toast" && params["text"] == "enter-a" {
+                *self.entered_a.0.lock().unwrap() = true;
+                self.entered_a.1.notify_all();
+                let mut g = self.release_a.0.lock().unwrap();
+                while !*g {
+                    let (ng, res) = self
+                        .release_a
+                        .1
+                        .wait_timeout(g, Duration::from_secs(2))
+                        .unwrap();
+                    assert!(!res.timed_out(), "timed out waiting for release_a");
+                    g = ng;
+                }
+            }
+            if method == "blocks.define" {
+                return Ok(json!({ "ok": true }));
+            }
+            if method == "blocks.render" {
+                return Ok(json!({ "seq": 1 }));
+            }
+            if method == "blocks.ready" {
+                return Ok(json!({ "ok": true, "seq": 2 }));
+            }
+            if method == "blocks.init_failed" {
+                return Ok(json!({ "ok": true, "seq": 3 }));
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.tx.send(("report".to_owned(), json!(error)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = Arc::new(GateHost {
+        tx,
+        entered_a: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        release_a: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("bad", {
+            title = "Bad",
+            init = function() error("kaboom") end,
+            view = function() return { nodes = {} } end,
+        })
+        thurm.block.define("fifo", {
+            title = "FIFO",
+            init = function() return { seq = "" } end,
+            key = function(state, key, cx)
+                if key == "A" then
+                    thurm.call("ui.toast", { text = "enter-a" })
+                end
+                state.seq = state.seq .. key
+            end,
+            view = function(state)
+                return { nodes = { { kind = "text", text = state.seq } } }
+            end,
+        })
+    "#;
+    rt.load(spec(95, src, false)).recv().unwrap().unwrap();
+
+    // 1) Throwing init notifies blocks.init_failed before discarding the instance.
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-bad", "plugin": "plugin:test", "kind": "bad", "args": {} }),
+    );
+    let mut saw_failed = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_failed {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("init_failed");
+        if m == "blocks.init_failed" && p["id"] == "blk-bad" {
+            assert!(p["error"].as_str().unwrap_or_default().contains("kaboom"));
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed, "expected blocks.init_failed notice");
+
+    // 2) Yielding first handler keeps B and new key C strictly behind A -> "ABC".
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-fifo", "plugin": "plugin:test", "kind": "fifo", "args": {} }),
+    );
+    loop {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("fifo ready");
+        if m == "blocks.ready" && p["id"] == "blk-fifo" {
+            break;
+        }
+    }
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "A", "source": "test" }),
+    );
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "B", "source": "test" }),
+    );
+    {
+        let mut g = host.entered_a.0.lock().unwrap();
+        while !*g {
+            let (ng, res) = host
+                .entered_a
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for handler A");
+            g = ng;
+        }
+    }
+    // Send C while A is suspended.
+    rt.notice(
+        95,
+        notice::BLOCK_INVOKE_KEY,
+        json!({ "id": "blk-fifo", "kind": "fifo", "key": "C", "source": "test" }),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        *host.release_a.0.lock().unwrap() = true;
+        host.release_a.1.notify_all();
+    }
+    let mut saw_abc = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_abc {
+        let (m, p) = rx.recv_timeout(Duration::from_secs(2)).expect("fifo render");
+        if m == "blocks.render" && p["id"] == "blk-fifo" {
+            let text = p["nodes"][0]["text"].as_str().unwrap_or_default();
+            assert!(
+                text.is_empty() || text == "A" || text == "AB" || text == "ABC",
+                "out-of-order key replay observed: {text:?}"
+            );
+            if text == "ABC" {
+                saw_abc = true;
+            }
+        }
+    }
+    assert!(saw_abc, "expected final state ABC");
+}
+
+#[test]
+fn closed_block_late_init_failure_does_not_poison_replacement() {
+    struct InitGateHost {
+        tx: std::sync::mpsc::Sender<(String, serde_json::Value)>,
+        entered_first: (std::sync::Mutex<u32>, std::sync::Condvar),
+        release_first: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl Host for InitGateHost {
+        fn call(&self, _instance: u64, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+            let _ = self.tx.send((method.to_owned(), params));
+            if method == "ui.confirm" {
+                let mut count = self.entered_first.0.lock().unwrap();
+                *count += 1;
+                let this_call = *count;
+                self.entered_first.1.notify_all();
+                drop(count);
+                if this_call == 1 {
+                    let mut rel = self.release_first.0.lock().unwrap();
+                    while !*rel {
+                        let (ng, res) = self
+                            .release_first
+                            .1
+                            .wait_timeout(rel, Duration::from_secs(2))
+                            .unwrap();
+                        assert!(!res.timed_out(), "timed out waiting for release_first");
+                        rel = ng;
+                    }
+                    return Err("late first init boom".into());
+                }
+            }
+            if method == "blocks.render" {
+                return Ok(json!({ "seq": 1 }));
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self.tx.send(("report".to_owned(), json!(error)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = Arc::new(InitGateHost {
+        tx,
+        entered_first: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        release_first: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let src = r#"
+        thurm.block.define("racy", {
+            title = "Racy",
+            init = function()
+                local _, err = thurm.call("ui.confirm", { title = "wait" })
+                if err then error(err) end
+                return { ok = true }
+            end,
+            view = function(state)
+                return { nodes = { { kind = "text", text = state.ok and "ready" or "pending" } } }
+            end,
+        })
+    "#;
+    rt.load(spec(96, src, false)).recv().unwrap().unwrap();
+
+    // Start first opening (generation 1) and wait until its init suspends.
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 1 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 1 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for first init");
+            g = ng;
+        }
+    }
+
+    // Close and reopen the same explicit ID with generation 2.
+    rt.notice(96, notice::BLOCK_INVOKE_CLOSE, json!({ "id": "blk-race" }));
+    rt.notice(
+        96,
+        notice::BLOCK_INVOKE_INIT,
+        json!({ "id": "blk-race", "kind": "racy", "generation": 2 }),
+    );
+    {
+        let mut g = host.entered_first.0.lock().unwrap();
+        while *g < 2 {
+            let (ng, res) = host
+                .entered_first
+                .1
+                .wait_timeout(g, Duration::from_secs(2))
+                .unwrap();
+            assert!(!res.timed_out(), "timed out waiting for replacement init");
+            g = ng;
+        }
+    }
+
+    // Release first init so it throws; it must NOT send blocks.init_failed.
+    {
+        *host.release_first.0.lock().unwrap() = true;
+        host.release_first.1.notify_all();
+    }
+
+    let mut saw_ready_gen2 = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((m, p)) => {
+                assert_ne!(
+                    m, "blocks.init_failed",
+                    "stale closed init must not report blocks.init_failed: {p}"
+                );
+                if m == "blocks.ready" && p["id"] == "blk-race" && p["generation"] == 2 {
+                    saw_ready_gen2 = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if saw_ready_gen2 => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_ready_gen2, "expected replacement blocks.ready with generation 2");
+}

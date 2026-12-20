@@ -218,6 +218,7 @@ struct Shared {
     actions: HashMap<String, Function>,
     handlers: HashMap<String, Vec<Function>>,
     panel_action_hook: Option<Function>,
+    block_hook: Option<Function>,
     /// Coroutines the runtime runs: only these may wait.
     managed: HashSet<usize>,
     /// The action depth of each running action coroutine, and the invocation it carries out.
@@ -547,6 +548,15 @@ impl Engine {
             "set_panel_action_hook",
             lua.create_function(move |_, f: Function| {
                 sh.borrow_mut().panel_action_hook = Some(f);
+                Ok(())
+            })?,
+        )?;
+
+        let sh = shared.clone();
+        p.set(
+            "set_block_hook",
+            lua.create_function(move |_, f: Function| {
+                sh.borrow_mut().block_hook = Some(f);
                 Ok(())
             })?,
         )?;
@@ -920,6 +930,33 @@ impl Engine {
                     Err(e) => self.host.report(instance, &describe(&e)),
                 }
             }
+            notice::BLOCK_INVOKE_INIT
+            | notice::BLOCK_INVOKE_EVENT
+            | notice::BLOCK_INVOKE_KEY
+            | notice::BLOCK_INVOKE_CLOSE => {
+                let hook = plugin.shared.borrow().block_hook.clone();
+                let Some(f) = hook else {
+                    return;
+                };
+                let args = plugin
+                    .lua
+                    .create_string(name)
+                    .and_then(|kind_str| {
+                        let ev = if name == notice::BLOCK_INVOKE_INIT {
+                            to_lua_block_init(&plugin.lua, &payload)?
+                        } else {
+                            to_lua(&plugin.lua, &payload)?
+                        };
+                        Ok(MultiValue::from_vec(vec![
+                            mlua::Value::String(kind_str),
+                            ev,
+                        ]))
+                    });
+                match args {
+                    Ok(args) => self.start(instance, f, args, TaskKind::Handler, None),
+                    Err(e) => self.host.report(instance, &describe(&e)),
+                }
+            }
             _ => {}
         }
     }
@@ -1071,6 +1108,46 @@ fn to_lua(lua: &Lua, v: &Value) -> mlua::Result<mlua::Value> {
         }
         other => lua.to_value(other)?,
     })
+}
+
+/// Like [`to_lua`], but keeps explicit JSON `null` object fields as `thurm.json.null` so
+/// restored state can distinguish an explicit null from an absent key.
+fn to_lua_preserve_nulls(lua: &Lua, v: &Value) -> mlua::Result<mlua::Value> {
+    Ok(match v {
+        Value::Null => lua.null(),
+        Value::Object(map) => {
+            let t = lua.create_table_with_capacity(0, map.len())?;
+            for (k, v) in map {
+                t.raw_set(k.as_str(), to_lua_preserve_nulls(lua, v)?)?;
+            }
+            mlua::Value::Table(t)
+        }
+        Value::Array(items) => {
+            let t = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, v) in items.iter().enumerate() {
+                t.raw_set(i + 1, to_lua_preserve_nulls(lua, v)?)?;
+            }
+            t.set_metatable(Some(lua.array_metatable()))?;
+            mlua::Value::Table(t)
+        }
+        other => lua.to_value(other)?,
+    })
+}
+
+/// Converts a `block_invoke_init` payload with [`to_lua`], preserving explicit JSON `null`
+/// fields inside non-null `args` and `saved` values.
+fn to_lua_block_init(lua: &Lua, payload: &Value) -> mlua::Result<mlua::Value> {
+    let ev = to_lua(lua, payload)?;
+    if let (mlua::Value::Table(t), Some(map)) = (&ev, payload.as_object()) {
+        for field in ["args", "saved"] {
+            if let Some(v) = map.get(field)
+                && !v.is_null()
+            {
+                t.raw_set(field, to_lua_preserve_nulls(lua, v)?)?;
+            }
+        }
+    }
+    Ok(ev)
 }
 
 fn from_lua<T: serde::de::DeserializeOwned>(lua: &Lua, v: mlua::Value) -> mlua::Result<T> {

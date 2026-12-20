@@ -930,12 +930,16 @@ where
 
 pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
     let daemon = if spawn { find_daemon() } else { None };
-    Client::connect(
+    Client::connect_with(
         ConnectOptions {
             spawn_daemon: daemon.as_deref(),
             client_name: "thurm-cli",
             ..Default::default()
         },
+        &[
+            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+            thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
+        ],
         |_| {},
         || {},
     )
@@ -3658,6 +3662,12 @@ mod tests {
             floating_browsers: Vec::new(),
             focused_browser: None,
             zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         let layout = thurm_proto::Layout {
             windows: vec![thurm_proto::WindowLayout {

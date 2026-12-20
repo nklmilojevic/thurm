@@ -1241,6 +1241,7 @@ pub unsafe extern "C" fn thurm_connect_with_flags(
         thurm_proto::CAP_EXT_FORWARDS,
         thurm_proto::CAP_BROWSER,
         thurm_proto::CAP_EXT_OPEN_APP,
+        thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     ];
     #[cfg(not(feature = "desktop"))]
     let caps: &[&str] = &[thurm_proto::CAP_EXT_UI, thurm_proto::CAP_EXT_FORWARDS];
@@ -1345,6 +1346,7 @@ fn remote_capabilities() -> &'static [&'static str] {
             thurm_proto::CAP_REMOTE_EXT_UI,
             thurm_proto::CAP_BROWSER,
             thurm_proto::CAP_EXT_OPEN_APP,
+            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
         ]
     }
     #[cfg(not(feature = "desktop"))]

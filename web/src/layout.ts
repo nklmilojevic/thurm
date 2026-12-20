@@ -6,6 +6,16 @@ export type SplitDir = "right" | "down" | "left" | "up";
 export type LayoutNode =
   | { type: "pane"; id: number; host?: string }
   | { type: "browser"; id: string; url: string; title?: string; host?: string; pane?: number }
+  | {
+      type: "plugin_block";
+      id: string;
+      plugin: string;
+      kind: string;
+      title?: string;
+      icon?: string;
+      host?: string;
+      pane?: number;
+    }
   | { type: "split"; dir: SplitDir; ratio: number; first: LayoutNode; second: LayoutNode };
 
 export type Tab = {
@@ -35,6 +45,18 @@ export type RawFloatingPane = {
   [k: string]: unknown;
 };
 
+export type RawFloatingPluginBlock = {
+  id: string;
+  plugin: string;
+  kind: string;
+  title?: string;
+  icon?: string;
+  host?: string;
+  pane?: number;
+  frame: [number, number, number, number];
+  [k: string]: unknown;
+};
+
 export type RawTabLayout = {
   title?: string | null;
   root: LayoutNode;
@@ -50,6 +72,9 @@ export type RawTabLayout = {
   floating_browsers?: unknown[];
   focused_browser?: string | null;
   zoomed_browser?: string | null;
+  floating_plugin_blocks?: RawFloatingPluginBlock[];
+  focused_plugin_block?: string | null;
+  zoomed_plugin_block?: string | null;
   [k: string]: unknown;
 };
 
@@ -79,10 +104,34 @@ export type RawLayout = {
   [k: string]: unknown;
 };
 
+export type PlacedPluginBlock = {
+  node: Extract<LayoutNode, { type: "plugin_block" }>;
+  rect: Rect;
+};
+
+export type BlockRef = {
+  id: string;
+  host?: string;
+};
+
 export type PanePlacement =
   | {
       kind: "split";
       siblingId: number;
+      dir: SplitDir;
+      ratio: number;
+      wasFirst: boolean;
+      workspaceId?: number;
+      title?: string | null;
+    }
+  | {
+      kind: "split_block";
+      siblingBlockId: string;
+      siblingBlockHost?: string;
+      /** All plugin block leaves in the sibling subtree so undo wraps the whole subtree. */
+      siblingBlocks?: BlockRef[];
+      /** Structural fingerprint of the entire sibling subtree (including browsers/remote panes). */
+      siblingSubtree?: string;
       dir: SplitDir;
       ratio: number;
       wasFirst: boolean;
@@ -126,31 +175,77 @@ export function tabsOf(layout: any): Tab[] {
   for (const w of layout.windows ?? []) for (const t of w.tabs ?? []) add(names.get(w.workspace) ?? "Window", t);
   for (const w of layout.workspaces ?? []) for (const t of w.tabs ?? []) add(w.name || "Workspace", t);
   if (layout.quick) add("Quick Terminal", layout.quick);
-  return out.filter((t) => leaves(t.root).length > 0);
+  return out.filter((t) => leaves(t.root).length > 0 || pluginBlockRefs(t.root).length > 0);
+}
+
+export function canonicalBlockHost(host?: string | null): string | undefined {
+  return !host || host === "local" ? undefined : host;
+}
+
+function blockRefKey(ref: BlockRef): string {
+  return `${canonicalBlockHost(ref.host) ?? ""}\0${ref.id}`;
+}
+
+export function pluginBlockRefs(n: LayoutNode): BlockRef[] {
+  if (n.type === "plugin_block") {
+    const host = canonicalBlockHost(n.host);
+    return host ? [{ id: n.id, host }] : [{ id: n.id }];
+  }
+  if (n.type === "pane" || n.type === "browser") return [];
+  return [...pluginBlockRefs(n.first), ...pluginBlockRefs(n.second)];
 }
 
 /** This daemon's panes in a split tree (a remote host's are someone else's). */
 export function leaves(n: LayoutNode): number[] {
   if (n.type === "pane") return n.host ? [] : [n.id];
-  if (n.type === "browser") return [];
+  if (n.type === "browser" || n.type === "plugin_block") return [];
   return [...leaves(n.first), ...leaves(n.second)];
 }
 
 export function containsLocalPane(n: LayoutNode, paneId: number): boolean {
   if (n.type === "pane") return !n.host && n.id === paneId;
-  if (n.type === "browser") return false;
+  if (n.type === "browser" || n.type === "plugin_block") return false;
   return containsLocalPane(n.first, paneId) || containsLocalPane(n.second, paneId);
 }
 
+export function containsPluginBlock(n: LayoutNode, blockId: string, host?: string | null): boolean {
+  const wantHost = canonicalBlockHost(host);
+  if (n.type === "plugin_block") return n.id === blockId && canonicalBlockHost(n.host) === wantHost;
+  if (n.type === "pane" || n.type === "browser") return false;
+  return containsPluginBlock(n.first, blockId, wantHost) || containsPluginBlock(n.second, blockId, wantHost);
+}
+
+function firstPluginBlock(n: LayoutNode): BlockRef | undefined {
+  if (n.type === "plugin_block") {
+    const host = canonicalBlockHost(n.host);
+    return host ? { id: n.id, host } : { id: n.id };
+  }
+  if (n.type === "pane" || n.type === "browser") return undefined;
+  return firstPluginBlock(n.first) ?? firstPluginBlock(n.second);
+}
+
 /**
- * Where each pane of a split tree goes in `r`; a remote host's panes go to `remote`. As in the
- * Mac app (SplitView's `init(layout:)`): `ratio` is `first`'s share, and `left`/`up` put
- * `second` on the left/top, `first` on the right/bottom.
+ * Where each pane of a split tree goes in `r`; a remote host's panes go to `remote`. When
+ * `pluginBlocks` is supplied, `plugin_block` leaves are reported there instead of `remote` so
+ * callers can mount plugin block views rather than remote-pane placeholders. As in the Mac app
+ * (SplitView's `init(layout:)`): `ratio` is `first`'s share, and `left`/`up` put `second` on the
+ * left/top, `first` on the right/bottom.
  */
-export function place(n: LayoutNode, r: Rect, out: Map<number, Rect>, remote: Rect[]) {
+export function place(
+  n: LayoutNode,
+  r: Rect,
+  out: Map<number, Rect>,
+  remote: Rect[],
+  pluginBlocks?: PlacedPluginBlock[],
+) {
   if (n.type === "pane") {
     if (n.host) remote.push(r);
     else out.set(n.id, r);
+    return;
+  }
+  if (n.type === "plugin_block") {
+    if (pluginBlocks) pluginBlocks.push({ node: n, rect: r });
+    else remote.push(r);
     return;
   }
   if (n.type === "browser") {
@@ -171,8 +266,8 @@ export function place(n: LayoutNode, r: Rect, out: Map<number, Rect>, remote: Re
         { ...r, h: Math.round(r.h * share) },
         { ...r, y: r.y + Math.round(r.h * share), h: r.h - Math.round(r.h * share) },
       ];
-  place(before, a, out, remote);
-  place(after, b, out, remote);
+  place(before, a, out, remote, pluginBlocks);
+  place(after, b, out, remote, pluginBlocks);
 }
 
 /** Computes interactive divider descriptors matching `place` geometry. */
@@ -278,7 +373,7 @@ function splitNode(
     }
     return { node, changed: false };
   }
-  if (node.type === "browser") return { node, changed: false };
+  if (node.type === "browser" || node.type === "plugin_block") return { node, changed: false };
   const left = splitNode(node.first, targetPane, newPane, dir, ratio);
   if (left.changed) {
     return { node: { ...node, first: left.node }, changed: true };
@@ -294,7 +389,7 @@ function removeNode(node: LayoutNode, targetPane: number): LayoutNode | null {
   if (node.type === "pane") {
     return !node.host && node.id === targetPane ? null : node;
   }
-  if (node.type === "browser") return node;
+  if (node.type === "browser" || node.type === "plugin_block") return node;
   const first = removeNode(node.first, targetPane);
   const second = removeNode(node.second, targetPane);
   if (first && second) return { ...node, first, second };
@@ -371,6 +466,8 @@ export function splitPane(
     tab.root = res.node;
     tab.focused = newPane;
     tab.zoomed = null;
+    if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+    if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
     return tab;
   });
 }
@@ -392,6 +489,18 @@ export function removePane(layout: RawLayout, targetPane: number): RawLayout {
       } else if (tab.floating_browsers && tab.floating_browsers.length > 0) {
         const b = tab.floating_browsers.pop() as { id: string; url: string; title?: string; host?: string; pane?: number };
         tab.root = { type: "browser", id: b.id, url: b.url, title: b.title, host: b.host, pane: b.pane };
+      } else if (tab.floating_plugin_blocks && tab.floating_plugin_blocks.length > 0) {
+        const pb = tab.floating_plugin_blocks.pop()!;
+        tab.root = {
+          type: "plugin_block",
+          id: pb.id,
+          plugin: pb.plugin,
+          kind: pb.kind,
+          ...(pb.title !== undefined ? { title: pb.title } : {}),
+          ...(pb.icon !== undefined ? { icon: pb.icon } : {}),
+          ...(pb.host !== undefined ? { host: pb.host } : {}),
+          ...(pb.pane !== undefined ? { pane: pb.pane } : {}),
+        };
       } else {
         return null;
       }
@@ -406,7 +515,11 @@ export function removePane(layout: RawLayout, targetPane: number): RawLayout {
     if (tab.zoomed === targetPane || (typeof tab.zoomed === "number" && (!tiled.includes(tab.zoomed) || tiled.length <= 1))) {
       tab.zoomed = null;
     }
-    if (tab.floating && tab.floating.length === 0 && (!tab.floating_browsers || tab.floating_browsers.length === 0)) {
+    if (
+      (!tab.floating || tab.floating.length === 0) &&
+      (!tab.floating_browsers || tab.floating_browsers.length === 0) &&
+      (!tab.floating_plugin_blocks || tab.floating_plugin_blocks.length === 0)
+    ) {
       tab.floating_hidden = false;
     }
     return tab;
@@ -512,6 +625,8 @@ export function zoomPane(layout: RawLayout, paneId: number | null, tabPane?: num
     } else {
       tab.zoomed = paneId;
       tab.focused = paneId;
+      if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+      if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
     }
     return tab;
   });
@@ -535,18 +650,72 @@ export function resizeDivider(
   });
 }
 
-function findSplitSibling(
-  node: LayoutNode,
-  targetPane: number,
-): { siblingId: number; dir: SplitDir; ratio: number; wasFirst: boolean } | null {
+type SplitSiblingMatch =
+  | { kind: "split"; siblingId: number; dir: SplitDir; ratio: number; wasFirst: boolean }
+  | {
+      kind: "split_block";
+      siblingBlockId: string;
+      siblingBlockHost?: string;
+      siblingBlocks: BlockRef[];
+      siblingSubtree: string;
+      dir: SplitDir;
+      ratio: number;
+      wasFirst: boolean;
+    };
+
+type SubtreeIdentityNode =
+  | ["p", string, number]
+  | ["r", string]
+  | ["b", string, string]
+  | ["s", SplitDir, SubtreeIdentityNode, SubtreeIdentityNode];
+
+function subtreeIdentityValue(node: LayoutNode): SubtreeIdentityNode {
+  switch (node.type) {
+    case "pane":
+      return ["p", node.host ?? "", node.id];
+    case "browser":
+      return ["r", node.id];
+    case "plugin_block":
+      return ["b", canonicalBlockHost(node.host) ?? "", node.id];
+    case "split":
+      return ["s", node.dir, subtreeIdentityValue(node.first), subtreeIdentityValue(node.second)];
+  }
+}
+
+function subtreeIdentity(node: LayoutNode): string {
+  return JSON.stringify(subtreeIdentityValue(node));
+}
+
+function findSplitSibling(node: LayoutNode, targetPane: number): SplitSiblingMatch | null {
   if (node.type !== "split") return null;
+  const pick = (other: LayoutNode, wasFirst: boolean): SplitSiblingMatch | null => {
+    const sib = leaves(other)[0];
+    if (sib !== undefined) {
+      return { kind: "split", siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst };
+    }
+    const blockSib = firstPluginBlock(other);
+    if (blockSib !== undefined) {
+      const siblingBlocks = pluginBlockRefs(other);
+      return {
+        kind: "split_block",
+        siblingBlockId: blockSib.id,
+        ...(blockSib.host ? { siblingBlockHost: blockSib.host } : {}),
+        siblingBlocks,
+        siblingSubtree: subtreeIdentity(other),
+        dir: node.dir,
+        ratio: clampRatio(node.ratio),
+        wasFirst,
+      };
+    }
+    return null;
+  };
   if (node.first.type === "pane" && !node.first.host && node.first.id === targetPane) {
-    const sib = leaves(node.second)[0];
-    if (sib !== undefined) return { siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst: true };
+    const match = pick(node.second, true);
+    if (match) return match;
   }
   if (node.second.type === "pane" && !node.second.host && node.second.id === targetPane) {
-    const sib = leaves(node.first)[0];
-    if (sib !== undefined) return { siblingId: sib, dir: node.dir, ratio: clampRatio(node.ratio), wasFirst: false };
+    const match = pick(node.first, false);
+    if (match) return match;
   }
   return findSplitSibling(node.first, targetPane) ?? findSplitSibling(node.second, targetPane);
 }
@@ -559,7 +728,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
       if (!containsLocalPane(tab.root, paneId)) continue;
       const sib = findSplitSibling(tab.root, paneId);
       if (sib) {
-        return { kind: "split", ...sib, workspaceId: w.workspace, title: tab.title ?? null };
+        return { ...sib, workspaceId: w.workspace, title: tab.title ?? null };
       }
       return { kind: "tab", workspaceId: w.workspace, tabIndex: i, title: tab.title ?? null };
     }
@@ -571,7 +740,7 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
       if (!containsLocalPane(tab.root, paneId)) continue;
       const sib = findSplitSibling(tab.root, paneId);
       if (sib) {
-        return { kind: "split", ...sib, workspaceId: ws.id, title: tab.title ?? null };
+        return { ...sib, workspaceId: ws.id, title: tab.title ?? null };
       }
       return { kind: "tab", workspaceId: ws.id, tabIndex: i, title: tab.title ?? null };
     }
@@ -579,16 +748,97 @@ export function describePanePlacement(layout: RawLayout | null, paneId: number):
   return null;
 }
 
-function splitPaneWithOrder(
+type SiblingTarget =
+  | { kind: "pane"; id: number }
+  | { kind: "block"; id: string; host?: string; blockKeys?: string[]; subtree?: string };
+
+function subtreeMatchesBlockSet(node: LayoutNode, expectedKeys: string[]): boolean {
+  if (expectedKeys.length === 0) return false;
+  if (leaves(node).length > 0) return false;
+  const actual = pluginBlockRefs(node).map(blockRefKey);
+  if (actual.length !== expectedKeys.length) return false;
+  const actualSorted = [...actual].sort();
+  const expectedSorted = [...expectedKeys].sort();
+  return actualSorted.every((k, i) => k === expectedSorted[i]);
+}
+
+function splitSubtreeExact(
   node: LayoutNode,
-  siblingId: number,
+  expectedSubtree: string,
   restoredId: number,
   dir: SplitDir,
   ratio: number,
   restoredFirst: boolean,
 ): { node: LayoutNode; changed: boolean } {
+  if (subtreeIdentity(node) === expectedSubtree) {
+    const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+    return {
+      node: {
+        type: "split",
+        dir,
+        ratio: clampRatio(ratio),
+        first: restoredFirst ? restoredLeaf : node,
+        second: restoredFirst ? node : restoredLeaf,
+      },
+      changed: true,
+    };
+  }
+  if (node.type !== "split") return { node, changed: false };
+  const left = splitSubtreeExact(node.first, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (left.changed) return { node: { ...node, first: left.node }, changed: true };
+  const right = splitSubtreeExact(node.second, expectedSubtree, restoredId, dir, ratio, restoredFirst);
+  if (right.changed) return { node: { ...node, second: right.node }, changed: true };
+  return { node, changed: false };
+}
+
+function splitPaneWithOrder(
+  node: LayoutNode,
+  sibling: SiblingTarget,
+  restoredId: number,
+  dir: SplitDir,
+  ratio: number,
+  restoredFirst: boolean,
+): { node: LayoutNode; changed: boolean } {
+  if (sibling.kind === "block" && sibling.subtree) {
+    const exact = splitSubtreeExact(node, sibling.subtree, restoredId, dir, ratio, restoredFirst);
+    if (exact.changed) return exact;
+  } else if (sibling.kind === "block" && sibling.blockKeys && sibling.blockKeys.length > 1) {
+    if (subtreeMatchesBlockSet(node, sibling.blockKeys)) {
+      const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+      return {
+        node: {
+          type: "split",
+          dir,
+          ratio: clampRatio(ratio),
+          first: restoredFirst ? restoredLeaf : node,
+          second: restoredFirst ? node : restoredLeaf,
+        },
+        changed: true,
+      };
+    }
+  }
   if (node.type === "pane") {
-    if (!node.host && node.id === siblingId) {
+    if (sibling.kind === "pane" && !node.host && node.id === sibling.id) {
+      const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
+      return {
+        node: {
+          type: "split",
+          dir,
+          ratio: clampRatio(ratio),
+          first: restoredFirst ? restoredLeaf : node,
+          second: restoredFirst ? node : restoredLeaf,
+        },
+        changed: true,
+      };
+    }
+    return { node, changed: false };
+  }
+  if (node.type === "plugin_block") {
+    if (
+      sibling.kind === "block" &&
+      node.id === sibling.id &&
+      canonicalBlockHost(node.host) === canonicalBlockHost(sibling.host)
+    ) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {
         node: {
@@ -604,21 +854,38 @@ function splitPaneWithOrder(
     return { node, changed: false };
   }
   if (node.type === "browser") return { node, changed: false };
-  const left = splitPaneWithOrder(node.first, siblingId, restoredId, dir, ratio, restoredFirst);
+  const left = splitPaneWithOrder(node.first, sibling, restoredId, dir, ratio, restoredFirst);
   if (left.changed) return { node: { ...node, first: left.node }, changed: true };
-  const right = splitPaneWithOrder(node.second, siblingId, restoredId, dir, ratio, restoredFirst);
+  const right = splitPaneWithOrder(node.second, sibling, restoredId, dir, ratio, restoredFirst);
   if (right.changed) return { node: { ...node, second: right.node }, changed: true };
   return { node, changed: false };
 }
 
 export function reinsertPane(layout: RawLayout, paneId: number, placement: PanePlacement | null): RawLayout {
-  if (placement?.kind === "split") {
+  if (placement?.kind === "split" || placement?.kind === "split_block") {
     let inserted = false;
+    const target: SiblingTarget =
+      placement.kind === "split"
+        ? { kind: "pane", id: placement.siblingId }
+        : {
+            kind: "block",
+            id: placement.siblingBlockId,
+            ...(placement.siblingBlockHost ? { host: placement.siblingBlockHost } : {}),
+            ...(placement.siblingBlocks && placement.siblingBlocks.length > 0
+              ? { blockKeys: placement.siblingBlocks.map(blockRefKey) }
+              : {}),
+            ...(placement.siblingSubtree ? { subtree: placement.siblingSubtree } : {}),
+          };
     const next = mapTabs(layout, (tab) => {
-      if (inserted || !containsLocalPane(tab.root, placement.siblingId)) return tab;
+      if (inserted) return tab;
+      const matches =
+        target.kind === "pane"
+          ? containsLocalPane(tab.root, target.id)
+          : containsPluginBlock(tab.root, target.id, target.host);
+      if (!matches) return tab;
       const res = splitPaneWithOrder(
         tab.root,
-        placement.siblingId,
+        target,
         paneId,
         placement.dir,
         placement.ratio,
@@ -629,6 +896,8 @@ export function reinsertPane(layout: RawLayout, paneId: number, placement: PaneP
         tab.root = res.node;
         tab.focused = paneId;
         tab.zoomed = null;
+        if (tab.focused_plugin_block !== undefined) tab.focused_plugin_block = null;
+        if (tab.zoomed_plugin_block !== undefined) tab.zoomed_plugin_block = null;
       }
       return tab;
     });

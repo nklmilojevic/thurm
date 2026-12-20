@@ -672,9 +672,29 @@ struct PaneInfo: Sendable {
 
 // MARK: - Layout (mirrors crates/thurm-proto/src/layout.rs)
 
+struct PluginBlockKey: Hashable, Equatable, Codable, Sendable {
+    var host: HostId?
+    var id: String
+
+    init(host: HostId? = nil, id: String) {
+        self.host = (host == localHost) ? nil : host
+        self.id = id
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHost = try c.decodeIfPresent(HostId.self, forKey: .host)
+        self.host = (rawHost == localHost) ? nil : rawHost
+        self.id = try c.decode(String.self, forKey: .id)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+}
+
 enum SurfaceKey: Hashable, Equatable, Sendable {
     case pane(PaneKey)
     case browser(String)
+    case pluginBlock(PluginBlockKey)
 
     var paneKey: PaneKey? {
         if case .pane(let key) = self { return key }
@@ -686,8 +706,40 @@ enum SurfaceKey: Hashable, Equatable, Sendable {
         return nil
     }
 
+    var pluginBlockKey: PluginBlockKey? {
+        if case .pluginBlock(let key) = self { return key }
+        return nil
+    }
+
+    var pluginBlockID: String? { pluginBlockKey?.id }
+
     var isBrowser: Bool { browserID != nil }
+    var isPluginBlock: Bool { pluginBlockKey != nil }
     var isPane: Bool { paneKey != nil }
+}
+
+/// Pure Foundation specification for a full-pane Lua plugin block surface (shared with `thurm-ios`).
+struct PluginBlockSpec: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String?
+    var host: HostId?
+    var pane: UInt64?
+
+    init(id: String, plugin: String, kind: String, title: String, icon: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
 }
 
 /// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
@@ -941,10 +993,13 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
     case pane(PaneKey)
     /// A native `WKWebView` browser preview surface.
     case browser(BrowserSurfaceSpec)
+    /// A full-pane declarative Lua plugin block surface.
+    case pluginBlock(PluginBlockSpec)
     case split(dir: SplitDirName, ratio: Double, first: LayoutNode, second: LayoutNode)
 
     private enum CodingKeys: String, CodingKey {
         case type, id, host, dir, ratio, first, second, url, title, pane
+        case plugin, kind, icon
     }
 
     init(from decoder: Decoder) throws {
@@ -961,6 +1016,15 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             let host = try c.decodeIfPresent(String.self, forKey: .host)
             let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
             self = .browser(BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane))
+        case "plugin_block":
+            let id = try c.decode(String.self, forKey: .id)
+            let plugin = try c.decode(String.self, forKey: .plugin)
+            let kind = try c.decode(String.self, forKey: .kind)
+            let title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+            let icon = try c.decodeIfPresent(String.self, forKey: .icon)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+            self = .pluginBlock(PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane))
         case "split":
             let dir = try c.decode(SplitDirName.self, forKey: .dir)
             let ratio = try c.decodeIfPresent(Double.self, forKey: .ratio) ?? 0.5
@@ -987,6 +1051,17 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encodeIfPresent(spec.title, forKey: .title)
             try c.encodeIfPresent(spec.host, forKey: .host)
             try c.encodeIfPresent(spec.pane, forKey: .pane)
+        case .pluginBlock(let spec):
+            try c.encode("plugin_block", forKey: .type)
+            try c.encode(spec.id, forKey: .id)
+            try c.encode(spec.plugin, forKey: .plugin)
+            try c.encode(spec.kind, forKey: .kind)
+            try c.encode(spec.title, forKey: .title)
+            try c.encodeIfPresent(spec.icon, forKey: .icon)
+            if let host = spec.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
+            try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
             try c.encode(dir, forKey: .dir)
@@ -1000,7 +1075,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         switch self {
         case .pane(let key):
             return [key]
-        case .browser:
+        case .browser, .pluginBlock:
             return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
@@ -1009,7 +1084,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     var browsers: [BrowserSurfaceSpec] {
         switch self {
-        case .pane:
+        case .pane, .pluginBlock:
             return []
         case .browser(let spec):
             return [spec]
@@ -1018,8 +1093,23 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         }
     }
 
+    var pluginBlocks: [PluginBlockSpec] {
+        switch self {
+        case .pane, .browser:
+            return []
+        case .pluginBlock(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.pluginBlocks + second.pluginBlocks
+        }
+    }
+
     var browserIDs: [String] {
         browsers.map(\.id)
+    }
+
+    var pluginBlockIDs: [String] {
+        pluginBlocks.map(\.id)
     }
 
     var surfaces: [SurfaceKey] {
@@ -1028,21 +1118,29 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             return [.pane(key)]
         case .browser(let spec):
             return [.browser(spec.id)]
+        case .pluginBlock(let spec):
+            return [.pluginBlock(spec.key)]
         case .split(_, _, let first, let second):
             return first.surfaces + second.surfaces
         }
     }
 
-    /// Drops panes (or browsers) for which the predicate is false, collapsing splits. Nil when nothing is left.
-    func retaining(retainingBrowsers keepBrowser: (String) -> Bool = { _ in true }, _ keep: (PaneKey) -> Bool) -> LayoutNode? {
+    /// Drops panes, browsers, or plugin blocks for which the predicate is false, collapsing splits. Nil when nothing is left.
+    func retaining(
+        retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+        retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+        _ keep: (PaneKey) -> Bool
+    ) -> LayoutNode? {
         switch self {
         case .pane(let key):
             return keep(key) ? self : nil
         case .browser(let spec):
             return keepBrowser(spec.id) ? self : nil
+        case .pluginBlock(let spec):
+            return keepPluginBlock(spec) ? self : nil
         case .split(let dir, let ratio, let first, let second):
-            let a = first.retaining(retainingBrowsers: keepBrowser, keep)
-            let b = second.retaining(retainingBrowsers: keepBrowser, keep)
+            let a = first.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
+            let b = second.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
             if let a = a, let b = b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
             return a ?? b
         }
@@ -1050,7 +1148,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     func sanitizingBrowsers() -> LayoutNode? {
         switch self {
-        case .pane:
+        case .pane, .pluginBlock:
             return self
         case .browser(var spec):
             guard BrowserURLValidator.isValidBrowserID(spec.id),
@@ -1140,6 +1238,156 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
     var effectiveHost: HostId { host ?? localHost }
 }
 
+/// `thurm_proto::FloatingPluginBlock`: a full-pane plugin block surface floating above `root`.
+struct FloatingPluginBlock: Codable, Equatable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String? = nil
+    var host: HostId? = nil
+    var pane: UInt64? = nil
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    var frame: [Double]
+    var zoomed = false
+    var minimized = false
+    var chip: [Double]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, plugin, kind, title, icon, host, pane, frame, zoomed, minimized, chip
+    }
+
+    init(
+        id: String,
+        plugin: String,
+        kind: String,
+        title: String,
+        icon: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        frame: [Double],
+        zoomed: Bool = false,
+        minimized: Bool = false,
+        chip: [Double]? = nil
+    ) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+        self.frame = frame
+        self.zoomed = zoomed
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        plugin = try c.decode(String.self, forKey: .plugin)
+        kind = try c.decode(String.self, forKey: .kind)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        frame = try c.decode([Double].self, forKey: .frame)
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        chip = try c.decodeIfPresent([Double].self, forKey: .chip).flatMap { $0.count == 2 ? $0 : nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(plugin, forKey: .plugin)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(icon, forKey: .icon)
+        if let host, host != localHost {
+            try c.encode(host, forKey: .host)
+        }
+        try c.encodeIfPresent(pane, forKey: .pane)
+        try c.encode(frame, forKey: .frame)
+        if zoomed { try c.encode(true, forKey: .zoomed) }
+        if minimized { try c.encode(true, forKey: .minimized) }
+        if let chip { try c.encode(chip, forKey: .chip) }
+    }
+
+    var spec: PluginBlockSpec {
+        PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
+}
+
+/// Identifies a floating card in `TabLayout.floatingOrder` (back to front).
+/// Matches Rust `thurm_proto::layout::FloatingSurfaceRef`.
+enum FloatingSurfaceRef: Codable, Equatable, Hashable, Sendable {
+    case pane(PaneKey)
+    case browser(String)
+    case pluginBlock(PluginBlockKey)
+
+    private enum CodingKeys: String, CodingKey {
+        case type, id, host
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "pane":
+            let id = try c.decode(UInt64.self, forKey: .id)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            self = .pane(PaneKey(host ?? localHost, id))
+        case "browser":
+            let id = try c.decode(String.self, forKey: .id)
+            self = .browser(id)
+        case "plugin_block":
+            let id = try c.decode(String.self, forKey: .id)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            self = .pluginBlock(PluginBlockKey(host: host, id: id))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: c,
+                debugDescription: "unknown floating surface ref type: \(type)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pane(let key):
+            try c.encode("pane", forKey: .type)
+            try c.encode(key.id, forKey: .id)
+            if key.host != localHost {
+                try c.encode(key.host, forKey: .host)
+            }
+        case .browser(let id):
+            try c.encode("browser", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .pluginBlock(let key):
+            try c.encode("plugin_block", forKey: .type)
+            try c.encode(key.id, forKey: .id)
+            if let host = key.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
+        }
+    }
+
+    var surfaceKey: SurfaceKey {
+        switch self {
+        case .pane(let k): return .pane(k)
+        case .browser(let id): return .browser(id)
+        case .pluginBlock(let k): return .pluginBlock(k)
+        }
+    }
+}
+
 struct TabLayout: Codable, Equatable, Sendable {
     var title: String?
     var root: LayoutNode
@@ -1156,12 +1404,24 @@ struct TabLayout: Codable, Equatable, Sendable {
     var floating: [FloatingPane]? = nil
     /// Browser surfaces floating above `root`, back to front.
     var floatingBrowsers: [FloatingBrowser]? = nil
+    /// Plugin block surfaces floating above `root`, back to front.
+    var floatingPluginBlocks: [FloatingPluginBlock]? = nil
+    /// Optional back-to-front stacking order across floating panes, browsers, and plugin blocks.
+    var floatingOrder: [FloatingSurfaceRef]? = nil
     /// The floating panes are hidden (their programs keep running); nil when shown.
     var floatingHidden: Bool? = nil
     /// When set, names the focused browser surface in this tab (takes precedence over `focused`).
     var focusedBrowser: String? = nil
     /// Browser surface of `root` shown zoomed within the tab.
     var zoomedBrowser: String? = nil
+    /// When set, names the focused plugin block surface in this tab.
+    var focusedPluginBlock: String? = nil
+    /// Optional host qualifier for `focusedPluginBlock` (`nil` = local or legacy layout).
+    var focusedPluginBlockHost: String? = nil
+    /// Plugin block surface of `root` shown zoomed within the tab.
+    var zoomedPluginBlock: String? = nil
+    /// Optional host qualifier for `zoomedPluginBlock` (`nil` = local or legacy layout).
+    var zoomedPluginBlockHost: String? = nil
     var pinned: Bool? = nil
     var muted: Bool? = nil
     var unread: Bool? = nil
@@ -1169,9 +1429,15 @@ struct TabLayout: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case title, root, focused, zoomed, handoff, wall, floating, pinned, muted, unread
         case floatingBrowsers = "floating_browsers"
+        case floatingPluginBlocks = "floating_plugin_blocks"
+        case floatingOrder = "floating_order"
         case floatingHidden = "floating_hidden"
         case focusedBrowser = "focused_browser"
         case zoomedBrowser = "zoomed_browser"
+        case focusedPluginBlock = "focused_plugin_block"
+        case focusedPluginBlockHost = "focused_plugin_block_host"
+        case zoomedPluginBlock = "zoomed_plugin_block"
+        case zoomedPluginBlockHost = "zoomed_plugin_block_host"
     }
 
     /// The tab's panes: those of `root`, then the floating ones.
@@ -1189,9 +1455,22 @@ struct TabLayout: Codable, Equatable, Sendable {
         allBrowsers.map(\.id)
     }
 
-    /// All surfaces in this tab (tiled + floating panes + floating browsers).
+    /// All plugin block surfaces in this tab (`root`, then `floatingPluginBlocks`).
+    var allPluginBlocks: [PluginBlockSpec] {
+        root.pluginBlocks + (floatingPluginBlocks ?? []).map(\.spec)
+    }
+
+    /// All plugin block surface IDs in this tab.
+    var pluginBlockIDs: [String] {
+        allPluginBlocks.map(\.id)
+    }
+
+    /// All surfaces in this tab (tiled + floating panes + floating browsers + floating plugin blocks).
     var surfaces: [SurfaceKey] {
-        root.surfaces + (floating ?? []).map { .pane($0.pane) } + (floatingBrowsers ?? []).map { .browser($0.id) }
+        root.surfaces
+            + (floating ?? []).map { .pane($0.pane) }
+            + (floatingBrowsers ?? []).map { .browser($0.id) }
+            + (floatingPluginBlocks ?? []).map { .pluginBlock($0.key) }
     }
 
     /// The panes that `focused` and `zoomed` name.
@@ -1205,6 +1484,19 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var focusedSurface: SurfaceKey {
+        if let fpb = focusedPluginBlock {
+            let match: PluginBlockSpec?
+            if let host = focusedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: fpb)
+                match = allPluginBlocks.first(where: { $0.key == target })
+            } else {
+                match = allPluginBlocks.first(where: { $0.id == fpb && $0.effectiveHost == localHost })
+                    ?? allPluginBlocks.first(where: { $0.id == fpb })
+            }
+            if let spec = match {
+                return .pluginBlock(spec.key)
+            }
+        }
         if let fb = focusedBrowser, browserIDs.contains(fb) {
             return .browser(fb)
         }
@@ -1212,6 +1504,19 @@ struct TabLayout: Codable, Equatable, Sendable {
     }
 
     var zoomedSurface: SurfaceKey? {
+        if let zpb = zoomedPluginBlock {
+            let match: PluginBlockSpec?
+            if let host = zoomedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: zpb)
+                match = root.pluginBlocks.first(where: { $0.key == target })
+            } else {
+                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.effectiveHost == localHost })
+                    ?? root.pluginBlocks.first(where: { $0.id == zpb })
+            }
+            if let spec = match {
+                return .pluginBlock(spec.key)
+            }
+        }
         if let zb = zoomedBrowser, root.browserIDs.contains(zb) {
             return .browser(zb)
         }
@@ -1224,18 +1529,27 @@ struct TabLayout: Codable, Equatable, Sendable {
             guard BrowserURLValidator.isValidBrowserID(fb.id),
                   let normalized = BrowserURLValidator.validate(fb.url),
                   fb.frame.count == 4,
-                  fb.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }),
-                  fb.frame[2] > 0, fb.frame[3] > 0 else {
+                  fb.frame.allSatisfy(\.isFinite),
+                  fb.frame[2] > 0, fb.frame[3] > 0,
+                  (fb.chip.map { $0.count == 2 && $0.allSatisfy(\.isFinite) } ?? true) else {
                 return nil
             }
             var copy = fb
             copy.url = normalized
             return copy
         }
+        var validFloatingBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).filter { fp in
+            !fp.id.isEmpty && !fp.plugin.isEmpty && !fp.kind.isEmpty
+                && fp.frame.count == 4
+                && fp.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) })
+                && fp.frame[2] > 0 && fp.frame[3] > 0
+                && (fp.chip.map { $0.count == 2 && $0.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }) } ?? true)
+        }
         var floatingPanes = tab.floating ?? []
         let sanitizedRoot = tab.root.sanitizingBrowsers()
             ?? floatingPanes.popLast().map { .pane($0.pane) }
             ?? validFloatingBrowsers.popLast().map { .browser($0.spec) }
+            ?? validFloatingBlocks.popLast().map { .pluginBlock($0.spec) }
         guard let root = sanitizedRoot else { return nil }
 
         let tiledPanes = root.panes.map(\.id)
@@ -1248,10 +1562,47 @@ struct TabLayout: Codable, Equatable, Sendable {
         if let fb = tab.focusedBrowser, !allBIDs.contains(fb) { tab.focusedBrowser = nil }
         if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
 
+        let allBlockKeys = Set(root.pluginBlocks.map(\.key) + validFloatingBlocks.map(\.key))
+        let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
+        if let fpb = tab.focusedPluginBlock {
+            if let host = tab.focusedPluginBlockHost {
+                if !allBlockKeys.contains(PluginBlockKey(host: host, id: fpb)) {
+                    tab.focusedPluginBlock = nil
+                    tab.focusedPluginBlockHost = nil
+                }
+            } else if !allBlockKeys.contains(where: { $0.id == fpb }) {
+                tab.focusedPluginBlock = nil
+            }
+        } else {
+            tab.focusedPluginBlockHost = nil
+        }
+        if let zpb = tab.zoomedPluginBlock {
+            if let host = tab.zoomedPluginBlockHost {
+                if !tiledBlockKeys.contains(PluginBlockKey(host: host, id: zpb)) {
+                    tab.zoomedPluginBlock = nil
+                    tab.zoomedPluginBlockHost = nil
+                }
+            } else if !tiledBlockKeys.contains(where: { $0.id == zpb }) {
+                tab.zoomedPluginBlock = nil
+            }
+        } else {
+            tab.zoomedPluginBlockHost = nil
+        }
+
+        let survivingFloatingKeys = Set(
+            floatingPanes.map { SurfaceKey.pane($0.pane) }
+                + validFloatingBrowsers.map { SurfaceKey.browser($0.id) }
+                + validFloatingBlocks.map { SurfaceKey.pluginBlock($0.key) }
+        )
+        let filteredOrder = tab.floatingOrder?.filter { survivingFloatingKeys.contains($0.surfaceKey) }
+        tab.floatingOrder = (filteredOrder?.isEmpty == false) ? filteredOrder : nil
         tab.root = root
         tab.floating = floatingPanes.isEmpty ? nil : floatingPanes
         tab.floatingBrowsers = validFloatingBrowsers.isEmpty ? nil : validFloatingBrowsers
-        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty { tab.floatingHidden = nil }
+        tab.floatingPluginBlocks = validFloatingBlocks.isEmpty ? nil : validFloatingBlocks
+        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty && validFloatingBlocks.isEmpty {
+            tab.floatingHidden = nil
+        }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
                 o.tab.sanitizingBrowsers().map { WallOrigin(index: o.index, after: o.after, tab: $0) }
@@ -1460,16 +1811,22 @@ struct WorkspaceLayout: Codable, Equatable, Sendable {
 }
 
 /// Same semantics as `retain_tabs` on the Rust side.
-func retainTabs(_ tabs: [TabLayout], retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
-                _ keep: (PaneKey) -> Bool) -> [TabLayout] {
+func retainTabs(
+    _ tabs: [TabLayout],
+    retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+    retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+    _ keep: (PaneKey) -> Bool
+) -> [TabLayout] {
     tabs.compactMap { tab in
         var tab = tab
         var floating = (tab.floating ?? []).filter { keep($0.pane) }
         var floatingBrowsers = (tab.floatingBrowsers ?? []).filter { keepBrowser($0.id) }
-        // The splits gone, the frontmost floating pane (or floating browser) takes their place.
-        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, keep)
+        var floatingPluginBlocks = (tab.floatingPluginBlocks ?? []).filter { keepPluginBlock($0.spec) }
+        // The splits gone, the frontmost floating pane (or floating browser / plugin block) takes their place.
+        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
             ?? floating.popLast().map({ .pane($0.pane) })
             ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
         else { return nil }
         let ids = root.panes.map(\.id)
         if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }) {
@@ -1479,13 +1836,17 @@ func retainTabs(_ tabs: [TabLayout], retainingBrowsers keepBrowser: (String) -> 
         let browserIDs = Set(root.browserIDs + floatingBrowsers.map(\.id))
         if let fb = tab.focusedBrowser, !browserIDs.contains(fb) { tab.focusedBrowser = nil }
         if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
+        let blockIDs = Set(root.pluginBlockIDs + floatingPluginBlocks.map(\.id))
+        if let fpb = tab.focusedPluginBlock, !blockIDs.contains(fpb) { tab.focusedPluginBlock = nil }
+        if let zpb = tab.zoomedPluginBlock, !root.pluginBlockIDs.contains(zpb) { tab.zoomedPluginBlock = nil }
         tab.root = root
         tab.floating = floating.isEmpty ? nil : floating
         tab.floatingBrowsers = floatingBrowsers.isEmpty ? nil : floatingBrowsers
-        if floating.isEmpty && floatingBrowsers.isEmpty { tab.floatingHidden = nil }
+        tab.floatingPluginBlocks = floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks
+        if floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty { tab.floatingHidden = nil }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
-                retainTabs([o.tab], retainingBrowsers: keepBrowser, keep).first.map {
+                retainTabs([o.tab], retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep).first.map {
                     WallOrigin(index: o.index, after: o.after, tab: $0)
                 }
             }
