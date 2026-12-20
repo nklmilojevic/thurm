@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
 use thurm_client::{Client, ConnectOptions};
-use thurm_proto::layout::{Layout, LayoutNode, TabLayout, WallOrigin, WindowLayout, Workspace};
+use thurm_proto::layout::{
+    FloatingPluginBlock, Layout, LayoutNode, TabLayout, WallOrigin, WindowLayout, Workspace,
+};
 use thurm_proto::tailnet::{IngressPreamble, write_ingress, write_ingress_with_share};
 use thurm_proto::*;
 
@@ -911,9 +913,22 @@ fn workspace_scope_filtering_and_dynamic_layout_drift() {
                 dir: SplitDir::Down,
                 ratio: 0.5,
                 first: Box::new(LayoutNode::local(p_w1_b)),
-                second: Box::new(LayoutNode::Pane {
-                    id: 777,
-                    host: Some("remote-box".into()),
+                second: Box::new(LayoutNode::Split {
+                    dir: SplitDir::Right,
+                    ratio: 0.5,
+                    first: Box::new(LayoutNode::Pane {
+                        id: 777,
+                        host: Some("remote-box".into()),
+                    }),
+                    second: Box::new(LayoutNode::PluginBlock {
+                        id: "blk-tiled".into(),
+                        plugin: "secret-plugin".into(),
+                        kind: "panel".into(),
+                        title: "Secret Block".into(),
+                        icon: None,
+                        host: None,
+                        pane: Some(p_w1_a),
+                    }),
                 }),
             }),
         },
@@ -941,9 +956,21 @@ fn workspace_scope_filtering_and_dynamic_layout_drift() {
         floating_browsers: vec![],
         focused_browser: None,
         zoomed_browser: None,
-        floating_plugin_blocks: Vec::new(),
-        focused_plugin_block: None,
-        zoomed_plugin_block: None,
+        floating_plugin_blocks: vec![FloatingPluginBlock {
+            id: "blk-secret".into(),
+            plugin: "secret-plugin".into(),
+            kind: "card".into(),
+            title: "Secret Floating Block".into(),
+            icon: None,
+            host: None,
+            pane: Some(p_w1_a),
+            frame: [0.2, 0.2, 0.4, 0.4],
+            zoomed: false,
+            minimized: false,
+            chip: None,
+        }],
+        focused_plugin_block: Some("blk-secret".into()),
+        zoomed_plugin_block: Some("blk-tiled".into()),
     };
 
     let layout = Layout {
@@ -1041,9 +1068,15 @@ fn workspace_scope_filtering_and_dynamic_layout_drift() {
     let t = &filtered.windows[0].tabs[0];
     assert!(t.handoff.is_none());
     assert!(t.floating.is_empty());
+    assert!(t.floating_plugin_blocks.is_empty());
+    assert!(t.focused_plugin_block.is_none());
+    assert!(t.zoomed_plugin_block.is_none());
     assert!(t.wall.is_none());
     assert!(!filtered_json.contains("remote-box"));
     assert!(!filtered_json.contains("SecretWS"));
+    assert!(!filtered_json.contains("blk-tiled"));
+    assert!(!filtered_json.contains("blk-secret"));
+    assert!(!filtered_json.contains("secret-plugin"));
 
     // Subscribe to both panes and set presence on p_w1_b.
     assert!(guest.send_req(Request::Subscribe { pane: p_w1_a }).0.is_ok());

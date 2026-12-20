@@ -5,6 +5,7 @@ import {
   type Rect,
   type SplitDir,
   addTab,
+  containsLocalPane,
   describePanePlacement,
   dividerRatioFromPointer,
   dividersOf,
@@ -21,6 +22,13 @@ import {
 
 const pane = (id: number, host?: string): LayoutNode => ({ type: "pane", id, ...(host ? { host } : {}) });
 const browser = (id: string, url = "http://localhost:5173"): LayoutNode => ({ type: "browser", id, url });
+const pluginBlock = (id: string, plugin = "demo", kind = "panel", title = "Demo"): LayoutNode => ({
+  type: "plugin_block",
+  id,
+  plugin,
+  kind,
+  title,
+});
 const split = (dir: SplitDir, ratio: number, first: LayoutNode, second: LayoutNode): LayoutNode => ({
   type: "split",
   dir,
@@ -108,6 +116,107 @@ test("browser leaves are ignored by leaves/tabsOf and placed as remote placehold
   });
   expect(tabs.length).toBe(1);
   expect(tabs[0].focused).toBe(2);
+});
+
+test("plugin_block leaves and floating_plugin_blocks are handled without recursing into missing children", () => {
+  const pb = pluginBlock("blk-1", "my-plugin", "dashboard", "Metrics");
+  expect(leaves(pb)).toEqual([]);
+  expect(containsLocalPane(pb, 1)).toBe(false);
+  expect(leaves(split("right", 0.5, pane(1), pb))).toEqual([1]);
+  expect(containsLocalPane(split("right", 0.5, pane(1), pb), 1)).toBe(true);
+
+  const { out, remote } = layout(split("right", 0.4, pane(1), pb));
+  expect(out.get(1)).toEqual({ x: 0, y: 0, w: 400, h: 600 });
+  expect(remote).toEqual([{ x: 400, y: 0, w: 600, h: 600 }]);
+
+  const tabs = tabsOf({
+    windows: [
+      {
+        workspace: 1,
+        tabs: [
+          { root: pb, focused: 0 },
+          { root: split("right", 0.5, pane(2), pb), focused: 2 },
+        ],
+      },
+    ],
+  });
+  expect(tabs.length).toBe(1);
+  expect(tabs[0].focused).toBe(2);
+
+  // Split, remove, and reinsert preserve plugin_block siblings cleanly.
+  const base: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            root: split("right", 0.5, pane(1), pb),
+            focused: 1,
+            floating_hidden: true,
+            floating_plugin_blocks: [
+              { id: "blk-float", plugin: "my-plugin", kind: "card", title: "Card", frame: [0.1, 0.1, 0.4, 0.4] },
+            ],
+            focused_plugin_block: "blk-1",
+            zoomed_plugin_block: "blk-1",
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+
+  const withSplit = splitPane(base, 1, 2, "down", 0.5);
+  expect(leaves(withSplit.windows[0].tabs[0].root)).toEqual([1, 2]);
+  const placement = describePanePlacement(withSplit, 2);
+  const afterRemove2 = removePane(withSplit, 2);
+  expect(afterRemove2.windows[0].tabs[0].root).toEqual(split("right", 0.5, pane(1), pb));
+  expect(afterRemove2.windows[0].tabs[0].floating_hidden).toBe(true);
+  const reinserted = reinsertPane(afterRemove2, 2, placement);
+  expect(leaves(reinserted.windows[0].tabs[0].root)).toEqual([1, 2]);
+
+  // Removing the last local pane preserves the tiled plugin_block leaf.
+  const onlyTiledBlock = removePane(afterRemove2, 1);
+  expect(onlyTiledBlock.windows[0].tabs.length).toBe(1);
+  expect(onlyTiledBlock.windows[0].tabs[0].root).toEqual(pb);
+  expect(onlyTiledBlock.windows[0].tabs[0].floating_hidden).toBe(true);
+
+  // When root becomes empty, a floating plugin block is promoted and floating_hidden clears.
+  const floatOnly: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            root: pane(1),
+            focused: 1,
+            floating_hidden: true,
+            floating_plugin_blocks: [
+              { id: "blk-float", plugin: "my-plugin", kind: "card", title: "Card", icon: "cpu", host: "devbox", pane: 1, frame: [0.1, 0.1, 0.4, 0.4] },
+            ],
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const promoted = removePane(floatOnly, 1);
+  expect(promoted.windows[0].tabs.length).toBe(1);
+  expect(promoted.windows[0].tabs[0].root).toEqual({
+    type: "plugin_block",
+    id: "blk-float",
+    plugin: "my-plugin",
+    kind: "card",
+    title: "Card",
+    icon: "cpu",
+    host: "devbox",
+    pane: 1,
+  });
+  expect(promoted.windows[0].tabs[0].floating_plugin_blocks).toEqual([]);
+  expect(promoted.windows[0].tabs[0].floating_hidden).toBe(false);
 });
 
 function sampleRichLayout(): RawLayout {

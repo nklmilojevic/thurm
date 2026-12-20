@@ -634,6 +634,9 @@ fn filter_workspace_tabs(tabs: Vec<TabLayout>, allowed: &HashSet<PaneId>) -> Vec
             t.floating_browsers.clear();
             t.focused_browser = None;
             t.zoomed_browser = None;
+            t.floating_plugin_blocks.clear();
+            t.focused_plugin_block = None;
+            t.zoomed_plugin_block = None;
             t.floating
                 .retain(|f| f.host.is_none() && allowed.contains(&f.id));
             let root = match strip_non_local_panes(t.root, allowed) {

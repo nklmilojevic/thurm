@@ -289,6 +289,13 @@ extension SessionManager {
                     return next
                 }
             }
+            if daemon != localHost, let floatingPluginBlocks = tab.floatingPluginBlocks {
+                tab.floatingPluginBlocks = floatingPluginBlocks.map { card in
+                    var next = card
+                    if next.host == nil { next.host = daemon }
+                    return next
+                }
+            }
             guard let sanitized = tab.sanitizingBrowsers() else {
                 failure = "invalid browser layout"
                 return
