@@ -1108,7 +1108,8 @@ impl Daemon {
         self.reset_acp_stream_for_pane(&pane, generation, agent_kind, session_id);
     }
 
-    /// Reset a specific `Arc<Pane>`'s `AgentStream` into live ACP mode (works during undo quarantine).
+    /// Reset a specific `Arc<Pane>`'s `AgentStream` into live ACP mode (startup installation).
+    /// Works during undo quarantine.
     pub(crate) fn reset_acp_stream_for_pane(
         &self,
         pane: &Arc<Pane>,
@@ -1133,6 +1134,32 @@ impl Daemon {
                 .reset_acp(pane.id, agent_kind.to_owned(), session_id.map(str::to_owned));
         cached.last_used = Instant::now();
         self.broadcast_agent_stream_delta(pane, v1, v2, None, true);
+    }
+
+    /// Reset a live ACP stream in place for a rewind belonging to `generation`.
+    /// Returns `false` if the pane no longer has a live ACP stream owned by `generation`
+    /// (for example, because the session was closed or replaced while the rewind was in flight).
+    pub(crate) fn rewind_acp_stream_for_pane(
+        &self,
+        pane: &Arc<Pane>,
+        generation: u64,
+        agent_kind: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        let mut guard = pane.agent_stream.lock();
+        let Some(cached) = guard.as_mut() else {
+            return false;
+        };
+        if !cached.acp_live || cached.acp_generation != Some(generation) {
+            return false;
+        }
+        let (v1, v2) =
+            cached
+                .stream
+                .reset_acp(pane.id, agent_kind.to_owned(), session_id.map(str::to_owned));
+        cached.last_used = Instant::now();
+        self.broadcast_agent_stream_delta(pane, v1, v2, None, true);
+        true
     }
 
     /// Append a normalized ACP item to `pane`'s `AgentStream` and broadcast incremental deltas.
@@ -1299,13 +1326,25 @@ impl Daemon {
         }
     }
 
+    /// Affirmative recipient check for ACP permission prompt details: verified local peers or
+    /// trusted remote/mobile UI clients only, never pending/authenticated Share guests or
+    /// uninitialized/plain remote connections.
+    pub(crate) fn client_receives_acp_permission_details(c: &Client) -> bool {
+        if c.gone.load(Ordering::Relaxed) || c.is_share_or_pending() {
+            return false;
+        }
+        c.is_verified_local_peer()
+            || c.remote_ext_ui.load(Ordering::Relaxed)
+            || c.mobile_ext_ui.load(Ordering::Relaxed)
+    }
+
     fn replay_pending_acp_permission(
         client: &Client,
         state: &thurm_proto::ext::AcpStateNotice,
     ) {
         if let Some(perm_id) = state.pending_permission_id
             && client.pending_prompt.load(Ordering::Relaxed)
-            && !client.is_share_or_pending()
+            && Self::client_receives_acp_permission_details(client)
         {
             let body = state
                 .pending_permission_title
@@ -1322,7 +1361,8 @@ impl Daemon {
         }
     }
 
-    /// Broadcast an ACP permission prompt strictly to non-Share, non-pending clients.
+    /// Broadcast an ACP permission prompt strictly to verified local peers or trusted
+    /// remote/mobile UI clients (never Share, pending Share, uninitialized, or plain remote clients).
     pub(crate) fn broadcast_acp_permission_prompt(
         &self,
         pane: PaneId,
@@ -1331,14 +1371,11 @@ impl Daemon {
         permission: u64,
         request: Option<String>,
     ) {
-        let clients: Vec<_> = self
-            .clients
-            .lock()
-            .values()
-            .filter(|c| !c.is_share_or_pending())
-            .cloned()
-            .collect();
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         for c in clients {
+            if !Self::client_receives_acp_permission_details(&c) {
+                continue;
+            }
             c.send(ServerMessage::Event(Event::NotifyPrompt {
                 pane,
                 title: title.clone(),

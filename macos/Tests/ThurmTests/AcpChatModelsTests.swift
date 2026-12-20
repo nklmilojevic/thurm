@@ -415,17 +415,20 @@ final class AcpChatModelsTests: XCTestCase {
         draft.attachments = [att]
         draft.clearDraft()
         let firstGen = draft.generation
+        let firstClearGen = draft.clearGeneration
 
-        // Second submission advances generation before the first fails.
+        // Second submission advances generation before the first fails, without bumping clearGeneration.
         draft.draftText = "second"
         draft.clearDraft()
         XCTAssertNotEqual(draft.generation, firstGen)
+        XCTAssertEqual(draft.clearGeneration, firstClearGen)
 
         draft.restoreOrRecoverFailedAcpSend(
             text: "first",
             attachments: [att],
             errorMessage: "queue full",
-            expectedGeneration: firstGen
+            expectedGeneration: firstGen,
+            expectedClearGeneration: firstClearGen
         )
         XCTAssertEqual(draft.composerBannerError, "queue full")
         XCTAssertEqual(draft.unconfirmedPromptRecoveries.count, 1)
@@ -435,6 +438,39 @@ final class AcpChatModelsTests: XCTestCase {
         draft.loadUnconfirmedPromptRecovery(id: draft.unconfirmedPromptRecoveries[0].id)
         XCTAssertEqual(draft.draftText, "first")
         XCTAssertEqual(draft.attachments, [att])
+    }
+
+    @MainActor
+    func testFailedAcpSendSkippedAfterFullIdentityClear() {
+        let draft = ComposerDraftState()
+        let att = AgentPendingAttachment(
+            id: UUID(),
+            filename: "secret.txt",
+            mimeType: "text/plain",
+            localURL: URL(fileURLWithPath: "/tmp/secret.txt"),
+            byteCount: 8
+        )
+        draft.draftText = "old session prompt"
+        draft.attachments = [att]
+        draft.clearDraft()
+        let firstGen = draft.generation
+        let firstClearGen = draft.clearGeneration
+
+        // Pane switched to a replacement session: full clear bumps clearGeneration.
+        draft.clear()
+        XCTAssertNotEqual(draft.clearGeneration, firstClearGen)
+
+        draft.restoreOrRecoverFailedAcpSend(
+            text: "old session prompt",
+            attachments: [att],
+            errorMessage: "failed",
+            expectedGeneration: firstGen,
+            expectedClearGeneration: firstClearGen
+        )
+        XCTAssertEqual(draft.draftText, "")
+        XCTAssertTrue(draft.attachments.isEmpty)
+        XCTAssertNil(draft.composerBannerError)
+        XCTAssertTrue(draft.unconfirmedPromptRecoveries.isEmpty)
     }
 
     @MainActor

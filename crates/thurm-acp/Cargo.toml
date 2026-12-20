@@ -14,3 +14,4 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+thurm-config.workspace = true

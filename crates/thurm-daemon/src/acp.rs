@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use thurm_acp::{
     AcpClient, AcpEvent, AgentCapabilities, CustomAgent, Delivery, Lane, PendingSteer,
-    PermissionOption, PermissionOutcome, PromptGate, QueuedPrompt, RequestKind, SteerOutcome,
-    SubagentEvent, SubagentState, catalog, enqueue_prompt,
+    PermissionOption, PermissionOutcome, PromptGate, QueuedPrompt, RequestKind, RpcTransportError,
+    SteerOutcome, SubagentEvent, SubagentState, catalog, enqueue_prompt,
 };
 use thurm_config::Config;
 use thurm_proto::ext::{
@@ -669,11 +669,13 @@ impl AcpManager {
                 text,
             } => {
                 if let Err(err) = session.client.session_steer(&sid, &text) {
+                    let can_requeue = matches!(err, RpcTransportError::QueueFull);
                     let (requeued, queue_count, notice) = {
                         let mut st = session.state.lock();
                         st.steering_in_flight = false;
                         let mut requeued = false;
                         if let Some(p) = st.pending_steer.take()
+                            && can_requeue
                             && st.queue.len() < MAX_QUEUE_LEN
                         {
                             p.requeue(&mut st.queue);
@@ -927,6 +929,7 @@ impl AcpManager {
             ForkWaiter {
                 tx,
                 rewind_message_id: Some(req.message_id.clone()),
+                state: ForkWaiterState::Pending,
             },
         );
         if let Err(e) = session.client.session_fork_with_id(
@@ -941,13 +944,9 @@ impl AcpManager {
 
         // Branch switch, stream reset, and notice broadcast happen on the event thread before
         // it consumes the next event, so new-branch updates cannot race ahead of the reset.
-        match rx.recv_timeout(INIT_TIMEOUT) {
-            Ok(Ok(_)) => Ok(session.snapshot_notice()),
-            Ok(Err(err)) => Err(format!("ACP rewind failed: {err}")),
-            Err(_) => {
-                session.state.lock().pending_forks.remove(&req_id);
-                Err("ACP rewind timed out waiting for agent response".into())
-            }
+        match wait_for_rewind_result(&session, req_id, &rx, INIT_TIMEOUT) {
+            Ok(_) => Ok(session.snapshot_notice()),
+            Err(err) => Err(err),
         }
     }
 
@@ -984,6 +983,7 @@ impl AcpManager {
             ForkWaiter {
                 tx,
                 rewind_message_id: None,
+                state: ForkWaiterState::Pending,
             },
         );
         if let Err(e) = session
@@ -1200,9 +1200,22 @@ impl StartMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForkWaiterState {
+    Pending,
+    Claimed,
+}
+
 struct ForkWaiter {
     tx: crossbeam_channel::Sender<Result<String, String>>,
     rewind_message_id: Option<String>,
+    state: ForkWaiterState,
+}
+
+struct StagedReplayItem {
+    kind: AgentItemKind,
+    rewind_message_id: Option<String>,
+    bytes: usize,
 }
 
 struct ActivePermission {
@@ -1275,8 +1288,10 @@ impl AcpSession {
                 thinking_buf: String::new(),
                 staging_load_history: false,
                 staged_user_buf: String::new(),
-                staged_replay: Vec::new(),
+                staged_user_message_id: None,
+                staged_replay: VecDeque::new(),
                 staged_replay_bytes: 0,
+                staged_replay_truncated: false,
             }),
         }
     }
@@ -1356,8 +1371,10 @@ struct AcpSessionState {
     thinking_buf: String,
     staging_load_history: bool,
     staged_user_buf: String,
-    staged_replay: Vec<AgentItemKind>,
+    staged_user_message_id: Option<String>,
+    staged_replay: VecDeque<StagedReplayItem>,
     staged_replay_bytes: usize,
+    staged_replay_truncated: bool,
 }
 
 impl AcpSessionState {
@@ -1386,22 +1403,37 @@ impl AcpSessionState {
         self.tool_meta.insert(call_id.to_owned(), (name, title));
     }
 
+    fn record_rewind_target(&mut self, seq: u64, id: String) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.rewind_targets.iter_mut().find(|t| t.seq == seq) {
+            existing.message_id = id.clone();
+        } else {
+            if self.rewind_targets.len() >= MAX_REWIND_IDS {
+                self.rewind_targets.remove(0);
+            }
+            self.rewind_targets.push(AcpRewindTarget {
+                seq,
+                message_id: id.clone(),
+            });
+        }
+        if self.rewindable_message_ids.last().map(String::as_str) == Some(id.as_str()) {
+            return;
+        }
+        if self.rewindable_message_ids.len() >= MAX_REWIND_IDS {
+            self.rewindable_message_ids.remove(0);
+        }
+        self.rewindable_message_ids.push(id);
+    }
+
     fn record_rewindable_id(&mut self, id: String) {
         if id.is_empty() {
             return;
         }
         if let Some(seq) = self.last_user_seq {
-            if let Some(existing) = self.rewind_targets.iter_mut().find(|t| t.seq == seq) {
-                existing.message_id = id.clone();
-            } else {
-                if self.rewind_targets.len() >= MAX_REWIND_IDS {
-                    self.rewind_targets.remove(0);
-                }
-                self.rewind_targets.push(AcpRewindTarget {
-                    seq,
-                    message_id: id.clone(),
-                });
-            }
+            self.record_rewind_target(seq, id);
+            return;
         }
         if self.rewindable_message_ids.last().map(String::as_str) == Some(id.as_str()) {
             return;
@@ -1495,14 +1527,20 @@ fn run_session_loop(
         let prompt = initial_prompt
             .take()
             .filter(|s| !s.trim().is_empty());
-        let staged_replay = {
+        let (staged_replay, staged_truncated) = {
             let mut st = session.state.lock();
             let mut replay = Vec::new();
+            let mut truncated = false;
             if st.staging_load_history {
                 flush_staged_buffers(&mut st);
                 st.staging_load_history = false;
-                replay = std::mem::take(&mut st.staged_replay);
+                replay = st.staged_replay.drain(..).collect();
                 st.staged_replay_bytes = 0;
+                st.staged_user_message_id = None;
+                truncated = std::mem::take(&mut st.staged_replay_truncated);
+                st.rewind_targets.clear();
+                st.rewindable_message_ids.clear();
+                st.last_user_seq = None;
             }
             st.session_id = Some(session_id.clone());
             // Claim the initial turn BEFORE signaling readiness so no competing steer/rewind
@@ -1512,7 +1550,7 @@ fn run_session_loop(
                 st.turn_epoch = st.turn_epoch.wrapping_add(1);
                 st.stopping = false;
             }
-            replay
+            (replay, truncated)
         };
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(Ok(Some(session_id.clone())));
@@ -1524,7 +1562,7 @@ fn run_session_loop(
         }
         // Publish staged `session/load` history after `reset_pane_stream` ran on commit and
         // strictly before sending the initial prompt.
-        emit_items(daemon, session, staged_replay);
+        emit_staged_replay(daemon, session, staged_replay, staged_truncated);
         if let Some(prompt) = prompt {
             if let Some(seq) = push_stream_item(
                 daemon,
@@ -1597,87 +1635,39 @@ fn run_session_loop(
                 }
             }
             AcpEvent::SessionForked { id, session_id, .. } => {
-                let waiter = session.state.lock().pending_forks.remove(&id);
-                if let Some(waiter) = waiter {
-                    if let Some(rewind_msg_id) = waiter.rewind_message_id {
-                        let effective_sid = {
-                            let st = session.state.lock();
-                            if session_id.trim().is_empty() {
-                                st.session_id.clone().unwrap_or_default()
-                            } else {
-                                session_id
-                            }
-                        };
-                        let (drained_perms, notice) = {
-                            let _status_guard = session.status_lock.lock();
-                            let mut st = session.state.lock();
-                            st.session_id = Some(effective_sid.clone());
-                            st.turn_active = false;
-                            st.turn_epoch = st.turn_epoch.wrapping_add(1);
-                            st.stopping = false;
-                            st.steering_in_flight = false;
-                            st.pending_steer = None;
-                            st.queue.clear();
-                            st.assistant_buf.clear();
-                            st.thinking_buf.clear();
-                            st.staged_user_buf.clear();
-                            st.staged_replay.clear();
-                            st.staged_replay_bytes = 0;
-                            st.staging_load_history = false;
-                            st.rewindable_message_ids.clear();
-                            st.rewind_targets.clear();
-                            st.last_user_seq = None;
-                            st.tool_meta.clear();
-                            st.tool_meta_order.clear();
-                            st.in_flight_permission_id = None;
-                            let drained_perms: Vec<Value> = st
-                                .pending_permissions
-                                .drain(..)
-                                .map(|p| p.rpc_id)
-                                .collect();
-                            (drained_perms, st.to_notice(session.pane))
-                        };
-                        for rpc_id in drained_perms {
-                            let _ = session
-                                .client
-                                .answer_permission(rpc_id, PermissionOutcome::Cancelled);
-                        }
-                        // Switch branch and reset stream BEFORE replying to the caller or
-                        // consuming any subsequent events from the agent.
-                        reset_pane_stream(&daemon, &session, Some(&effective_sid));
-                        update_pane_agent(
-                            &daemon,
-                            &session,
-                            AgentStatus::Idle,
-                            Some(&effective_sid),
-                            None,
-                        );
-                        push_stream_item(
-                            &daemon,
-                            &session,
-                            AgentItemKind::Notice {
-                                text: format!("Rewound to message {rewind_msg_id}"),
-                                is_error: false,
-                            },
-                            Some(now_ms()),
-                        );
-                        broadcast_acp_notice(&daemon, &notice);
-                        let _ = waiter.tx.send(Ok(effective_sid));
-                    } else {
-                        let _ = waiter.tx.send(Ok(session_id));
-                    }
-                } else if ready_tx.is_some() {
-                    let effective_sid = resolve_started_session_id(session_id, &start_mode);
-                    if !complete_startup(
-                        &session,
-                        &daemon,
+                match claim_fork_waiter(&session, id, session_id.clone()) {
+                    ClaimedFork::Rewind {
+                        tx,
+                        rewind_message_id,
                         effective_sid,
-                        &mut ready_tx,
-                        &mut go_rx,
-                        &mut initial_prompt,
-                    ) {
-                        finalized = true;
-                        break;
+                    } => {
+                        apply_rewind_event(
+                            &daemon,
+                            &session,
+                            id,
+                            effective_sid,
+                            rewind_message_id,
+                            tx,
+                        );
+                    }
+                    ClaimedFork::Ordinary { tx } => {
+                        let _ = tx.send(Ok(session_id));
+                    }
+                    ClaimedFork::None => {
+                        if ready_tx.is_some() {
+                            let effective_sid = resolve_started_session_id(session_id, &start_mode);
+                            if !complete_startup(
+                                &session,
+                                &daemon,
+                                effective_sid,
+                                &mut ready_tx,
+                                &mut go_rx,
+                                &mut initial_prompt,
+                            ) {
+                                finalized = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2135,21 +2125,117 @@ fn approx_item_bytes(item: &AgentItemKind) -> usize {
     }
 }
 
-fn push_staged_item(st: &mut AcpSessionState, item: AgentItemKind) {
+fn evict_oldest_staged_item(st: &mut AcpSessionState) -> bool {
+    let Some(oldest) = st.staged_replay.pop_front() else {
+        return false;
+    };
+    st.staged_replay_bytes = st.staged_replay_bytes.saturating_sub(oldest.bytes);
+    st.staged_replay_truncated = true;
+    true
+}
+
+fn push_staged_item_with_limits(
+    st: &mut AcpSessionState,
+    item: AgentItemKind,
+    rewind_message_id: Option<String>,
+    max_items: usize,
+    max_bytes: usize,
+) {
     let bytes = approx_item_bytes(&item);
-    if st.staged_replay.len() >= MAX_STAGED_REPLAY_ITEMS
-        || st.staged_replay_bytes.saturating_add(bytes) > MAX_STAGED_REPLAY_BYTES
-    {
+    if max_items == 0 || max_bytes == 0 {
+        st.staged_replay_truncated = true;
         return;
     }
+    if bytes > max_bytes {
+        st.staged_replay.clear();
+        st.staged_replay_bytes = 0;
+        st.staged_replay_truncated = true;
+        return;
+    }
+    let reserved = st.staged_user_buf.len();
+    while st.staged_replay.len() >= max_items
+        || st
+            .staged_replay_bytes
+            .saturating_add(reserved)
+            .saturating_add(bytes)
+            > max_bytes
+    {
+        if !evict_oldest_staged_item(st) {
+            st.staged_replay_truncated = true;
+            return;
+        }
+    }
     st.staged_replay_bytes = st.staged_replay_bytes.saturating_add(bytes);
-    st.staged_replay.push(item);
+    st.staged_replay.push_back(StagedReplayItem {
+        kind: item,
+        rewind_message_id,
+        bytes,
+    });
+}
+
+fn push_staged_item(
+    st: &mut AcpSessionState,
+    item: AgentItemKind,
+    rewind_message_id: Option<String>,
+) {
+    push_staged_item_with_limits(
+        st,
+        item,
+        rewind_message_id,
+        MAX_STAGED_REPLAY_ITEMS,
+        MAX_STAGED_REPLAY_BYTES,
+    );
+}
+
+fn append_staged_user_chunk_with_limit(st: &mut AcpSessionState, text: &str, max_bytes: usize) {
+    if text.is_empty() {
+        return;
+    }
+    if max_bytes == 0 {
+        st.staged_replay_truncated = true;
+        return;
+    }
+    let mut allowed = max_bytes.saturating_sub(
+        st.staged_replay_bytes
+            .saturating_add(st.staged_user_buf.len()),
+    );
+    while allowed < text.len() && !st.staged_replay.is_empty() {
+        evict_oldest_staged_item(st);
+        allowed = max_bytes.saturating_sub(
+            st.staged_replay_bytes
+                .saturating_add(st.staged_user_buf.len()),
+        );
+    }
+    if allowed == 0 {
+        st.staged_replay_truncated = true;
+        return;
+    }
+    let copy_len = if text.len() <= allowed {
+        text.len()
+    } else {
+        st.staged_replay_truncated = true;
+        let mut end = allowed;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
+    if copy_len > 0 {
+        st.staged_user_buf.push_str(&text[..copy_len]);
+    }
+}
+
+fn append_staged_user_chunk(st: &mut AcpSessionState, text: &str) {
+    append_staged_user_chunk_with_limit(st, text, MAX_STAGED_REPLAY_BYTES);
 }
 
 fn flush_staged_user(st: &mut AcpSessionState) {
     if !st.staged_user_buf.is_empty() {
         let text = std::mem::take(&mut st.staged_user_buf);
-        push_staged_item(st, AgentItemKind::User { text });
+        let msg_id = st.staged_user_message_id.take();
+        push_staged_item(st, AgentItemKind::User { text }, msg_id);
+    } else {
+        st.staged_user_message_id = None;
     }
 }
 
@@ -2158,7 +2244,7 @@ fn flush_staged_buffers(st: &mut AcpSessionState) {
     let mut flushed = Vec::new();
     take_buffered_items(st, &mut flushed);
     for item in flushed {
-        push_staged_item(st, item);
+        push_staged_item(st, item, None);
     }
 }
 
@@ -2212,21 +2298,35 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
                 }
             }
             "user_message_chunk" => {
-                if staging {
-                    take_buffered_items(&mut st, &mut items);
-                    if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
-                        st.staged_user_buf.push_str(text);
-                    }
-                }
-                if let Some(msg_id) = update
+                let msg_id = update
                     .get("messageId")
                     .or_else(|| update.pointer("/_meta/messageId"))
                     .and_then(Value::as_str)
-                {
-                    st.record_rewindable_id(msg_id.to_owned());
-                    if !staging {
-                        emitted_notice = Some(st.to_notice(session.pane));
+                    .filter(|s| !s.is_empty());
+                if staging {
+                    take_buffered_items(&mut st, &mut items);
+                    // Flush prior staged items before appending new user turn chunks so
+                    // replay order and per-turn message IDs remain aligned.
+                    for item in items.drain(..) {
+                        push_staged_item(&mut st, item, None);
                     }
+                    if let Some(new_id) = msg_id
+                        && st
+                            .staged_user_message_id
+                            .as_deref()
+                            .is_some_and(|prev| prev != new_id)
+                    {
+                        flush_staged_user(&mut st);
+                    }
+                    if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
+                        append_staged_user_chunk(&mut st, text);
+                    }
+                    if let Some(new_id) = msg_id {
+                        st.staged_user_message_id = Some(new_id.to_owned());
+                    }
+                } else if let Some(msg_id) = msg_id {
+                    st.record_rewindable_id(msg_id.to_owned());
+                    emitted_notice = Some(st.to_notice(session.pane));
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -2284,7 +2384,7 @@ fn handle_session_update(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, update
         }
         if staging {
             for item in items {
-                push_staged_item(&mut st, item);
+                push_staged_item(&mut st, item, None);
             }
             Vec::new()
         } else {
@@ -2321,6 +2421,58 @@ fn emit_items(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, items: Vec<AgentI
     let ts = Some(now_ms());
     for kind in items {
         push_stream_item(daemon, session, kind, ts);
+    }
+}
+
+fn emit_staged_replay(
+    daemon: &Arc<Daemon>,
+    session: &Arc<AcpSession>,
+    items: Vec<StagedReplayItem>,
+    truncated: bool,
+) {
+    if items.is_empty() && !truncated {
+        return;
+    }
+    let ts = Some(now_ms());
+    if truncated {
+        push_stream_item(
+            daemon,
+            session,
+            AgentItemKind::Notice {
+                text: "Earlier conversation history was truncated to fit the replay limit.".into(),
+                is_error: false,
+            },
+            ts,
+        );
+    }
+    let mut last_user_seq = None;
+    let mut emitted_targets: Vec<(u64, String)> = Vec::new();
+    for item in items {
+        let is_user = matches!(item.kind, AgentItemKind::User { .. });
+        let seq = push_stream_item(daemon, session, item.kind, ts);
+        if is_user && let Some(seq) = seq {
+            last_user_seq = Some(seq);
+            if let Some(msg_id) = item.rewind_message_id {
+                emitted_targets.push((seq, msg_id));
+            }
+        }
+    }
+    let notice = {
+        let mut st = session.state.lock();
+        if last_user_seq.is_some() {
+            st.last_user_seq = last_user_seq;
+        }
+        if !emitted_targets.is_empty() {
+            for (seq, msg_id) in emitted_targets {
+                st.record_rewind_target(seq, msg_id);
+            }
+            Some(st.to_notice(session.pane))
+        } else {
+            None
+        }
+    };
+    if let Some(notice) = notice {
+        broadcast_acp_notice(daemon, &notice);
     }
 }
 
@@ -2505,6 +2657,170 @@ pub(crate) fn translate_tool_update_with_fallback(
     out
 }
 
+enum ClaimedFork {
+    Rewind {
+        tx: crossbeam_channel::Sender<Result<String, String>>,
+        rewind_message_id: String,
+        effective_sid: String,
+    },
+    Ordinary {
+        tx: crossbeam_channel::Sender<Result<String, String>>,
+    },
+    None,
+}
+
+fn claim_fork_waiter(session: &AcpSession, id: u64, session_id: String) -> ClaimedFork {
+    let mut st = session.state.lock();
+    let Some(waiter) = st.pending_forks.get_mut(&id) else {
+        return ClaimedFork::None;
+    };
+    if waiter.state != ForkWaiterState::Pending {
+        return ClaimedFork::None;
+    }
+    if let Some(rewind_message_id) = waiter.rewind_message_id.take() {
+        waiter.state = ForkWaiterState::Claimed;
+        let tx = waiter.tx.clone();
+        let effective_sid = if session_id.trim().is_empty() {
+            st.session_id.clone().unwrap_or_default()
+        } else {
+            session_id
+        };
+        ClaimedFork::Rewind {
+            tx,
+            rewind_message_id,
+            effective_sid,
+        }
+    } else {
+        let Some(waiter) = st.pending_forks.remove(&id) else {
+            return ClaimedFork::None;
+        };
+        ClaimedFork::Ordinary { tx: waiter.tx }
+    }
+}
+
+fn wait_for_rewind_result(
+    session: &AcpSession,
+    req_id: u64,
+    rx: &crossbeam_channel::Receiver<Result<String, String>>,
+    timeout: Duration,
+) -> Result<String, String> {
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(sid)) => Ok(sid),
+        Ok(Err(err)) => Err(format!("ACP rewind failed: {err}")),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+            session.state.lock().pending_forks.remove(&req_id);
+            Err("ACP rewind failed: session closed".into())
+        }
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+            let claimed = {
+                let mut st = session.state.lock();
+                match st.pending_forks.get(&req_id).map(|w| w.state) {
+                    Some(ForkWaiterState::Claimed) | None => true,
+                    Some(ForkWaiterState::Pending) => {
+                        st.pending_forks.remove(&req_id);
+                        false
+                    }
+                }
+            };
+            if claimed {
+                // Once claimed by the event thread, wait for its actual outcome instead of
+                // reporting a timeout/cancellation after the rewind is already running.
+                match rx.recv() {
+                    Ok(Ok(sid)) => Ok(sid),
+                    Ok(Err(err)) => Err(format!("ACP rewind failed: {err}")),
+                    Err(_) => Err("ACP rewind failed: session closed".into()),
+                }
+            } else {
+                Err("ACP rewind timed out waiting for agent response".into())
+            }
+        }
+    }
+}
+
+fn apply_rewind_event(
+    daemon: &Arc<Daemon>,
+    session: &Arc<AcpSession>,
+    req_id: u64,
+    effective_sid: String,
+    rewind_msg_id: String,
+    tx: crossbeam_channel::Sender<Result<String, String>>,
+) {
+    if session.stopped.load(Ordering::Acquire) {
+        session.state.lock().pending_forks.remove(&req_id);
+        let _ = tx.send(Err("ACP session closed while rewinding".into()));
+        return;
+    }
+    // Atomically verify ownership and reset the live stream BEFORE mutating branch state
+    // or emitting any pane status/notices so a replaced or closed session cannot clobber
+    // the pane.
+    if !rewind_pane_stream(daemon, session, Some(&effective_sid)) {
+        session.state.lock().pending_forks.remove(&req_id);
+        let _ = tx.send(Err("ACP session no longer owns this pane".into()));
+        return;
+    }
+    let (drained_perms, notice) = {
+        let _status_guard = session.status_lock.lock();
+        let mut st = session.state.lock();
+        if session.stopped.load(Ordering::Acquire) || st.pending_forks.remove(&req_id).is_none() {
+            return;
+        }
+        st.session_id = Some(effective_sid.clone());
+        st.turn_active = false;
+        st.turn_epoch = st.turn_epoch.wrapping_add(1);
+        st.stopping = false;
+        st.steering_in_flight = false;
+        st.pending_steer = None;
+        st.queue.clear();
+        st.assistant_buf.clear();
+        st.thinking_buf.clear();
+        st.staged_user_buf.clear();
+        st.staged_user_message_id = None;
+        st.staged_replay.clear();
+        st.staged_replay_bytes = 0;
+        st.staged_replay_truncated = false;
+        st.staging_load_history = false;
+        st.rewindable_message_ids.clear();
+        st.rewind_targets.clear();
+        st.last_user_seq = None;
+        st.tool_meta.clear();
+        st.tool_meta_order.clear();
+        st.in_flight_permission_id = None;
+        let drained_perms: Vec<Value> = st
+            .pending_permissions
+            .drain(..)
+            .map(|p| p.rpc_id)
+            .collect();
+        (drained_perms, st.to_notice(session.pane))
+    };
+    for rpc_id in drained_perms {
+        let _ = session
+            .client
+            .answer_permission(rpc_id, PermissionOutcome::Cancelled);
+    }
+    if session.stopped.load(Ordering::Acquire) {
+        let _ = tx.send(Err("ACP session closed while rewinding".into()));
+        return;
+    }
+    update_pane_agent(
+        daemon,
+        session,
+        AgentStatus::Idle,
+        Some(&effective_sid),
+        None,
+    );
+    push_stream_item(
+        daemon,
+        session,
+        AgentItemKind::Notice {
+            text: format!("Rewound to message {rewind_msg_id}"),
+            is_error: false,
+        },
+        Some(now_ms()),
+    );
+    broadcast_acp_notice(daemon, &notice);
+    let _ = tx.send(Ok(effective_sid));
+}
+
 fn reset_pane_stream(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, session_id: Option<&str>) {
     if let Some(pane) = session.resolve_pane(daemon) {
         daemon.reset_acp_stream_for_pane(
@@ -2514,6 +2830,17 @@ fn reset_pane_stream(daemon: &Arc<Daemon>, session: &Arc<AcpSession>, session_id
             session_id,
         );
     }
+}
+
+fn rewind_pane_stream(
+    daemon: &Arc<Daemon>,
+    session: &Arc<AcpSession>,
+    session_id: Option<&str>,
+) -> bool {
+    let Some(pane) = session.resolve_pane(daemon) else {
+        return false;
+    };
+    daemon.rewind_acp_stream_for_pane(&pane, session.stream_gen, &session.agent_id, session_id)
 }
 
 fn push_stream_item(
@@ -2646,8 +2973,10 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: false,
             staged_user_buf: String::new(),
-            staged_replay: Vec::new(),
+            staged_user_message_id: None,
+            staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
+            staged_replay_truncated: false,
         };
         st.record_rewindable_id("m1".into());
         st.record_rewindable_id("m1".into()); // dedupes consecutive
@@ -3280,8 +3609,10 @@ pub(crate) mod tests {
             thinking_buf: String::new(),
             staging_load_history: false,
             staged_user_buf: String::new(),
-            staged_replay: Vec::new(),
+            staged_user_message_id: None,
+            staged_replay: VecDeque::new(),
             staged_replay_bytes: 0,
+            staged_replay_truncated: false,
         };
         let reserved = usize::from(st.pending_steer.is_some());
         assert!(st.queue.len() + reserved >= MAX_QUEUE_LEN);
@@ -4050,9 +4381,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn failed_steer_write_requeues_and_returns_queue_lane() {
+    fn disconnected_steer_rejects_without_requeue() {
         let base = std::env::temp_dir().join(format!(
-            "thurm-acp-steer-requeue-{}-{}",
+            "thurm-acp-steer-disconnected-{}-{}",
             std::process::id(),
             now_ms()
         ));
@@ -4095,23 +4426,561 @@ pub(crate) mod tests {
             st.supports_steering = true;
             st.turn_active = true;
         }
-        daemon.acp.state.lock().sessions.insert(pane_id, Arc::clone(&sess));
-        let resp = daemon
+        daemon
+            .acp
+            .state
+            .lock()
+            .sessions
+            .insert(pane_id, Arc::clone(&sess));
+        let err = daemon
             .acp
             .steer(
                 &daemon,
                 AcpSteerRequest {
                     pane: pane_id,
-                    text: "keep me queued".into(),
+                    text: "recover me".into(),
                     delivery: Some("interrupt".into()),
                     attachments: Vec::new(),
                 },
             )
+            .expect_err("disconnected steer must return Err so caller can recover draft");
+        assert!(err.contains("closed") || err.contains("failed"), "got: {err}");
+        let st = sess.state.lock();
+        assert!(!st.steering_in_flight);
+        assert!(st.pending_steer.is_none());
+        assert!(st.queue.is_empty());
+        drop(st);
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn acp_permission_prompt_requires_verified_recipient() {
+        use thurm_proto::{Event, Principal, PrincipalKind, ServerMessage};
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-perm-auth-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
             .unwrap();
-        assert_eq!(resp.lane, "queue");
-        assert_eq!(resp.queue_count, 1);
-        assert_eq!(sess.state.lock().queue.len(), 1);
-        assert_eq!(sess.state.lock().queue[0].text, "keep me queued");
+
+        let (local_peer, local_rx) = daemon.add_client();
+        *local_peer.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        local_peer.pending_prompt.store(true, Ordering::Relaxed);
+
+        let (trusted_remote, trusted_remote_rx) = daemon.add_client();
+        trusted_remote.remote_ext_ui.store(true, Ordering::Relaxed);
+        trusted_remote.pending_prompt.store(true, Ordering::Relaxed);
+
+        let (trusted_mobile, trusted_mobile_rx) = daemon.add_client();
+        trusted_mobile.mobile_ext_ui.store(true, Ordering::Relaxed);
+        trusted_mobile.pending_prompt.store(true, Ordering::Relaxed);
+
+        let (plain_remote, plain_remote_rx) = daemon.add_client();
+        *plain_remote.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Tailscale,
+            ..Default::default()
+        });
+        plain_remote.pending_prompt.store(true, Ordering::Relaxed);
+        plain_remote.ui.store(true, Ordering::Relaxed);
+        plain_remote.ext_ui.store(true, Ordering::Relaxed);
+
+        let (uninit, uninit_rx) = daemon.add_client();
+        uninit.pending_prompt.store(true, Ordering::Relaxed);
+        uninit.ui.store(true, Ordering::Relaxed);
+        uninit.ext_ui.store(true, Ordering::Relaxed);
+
+        let (pending_share, pending_share_rx) = daemon.add_client();
+        pending_share.share_pending.store(true, Ordering::Release);
+        pending_share.remote_ext_ui.store(true, Ordering::Relaxed);
+        pending_share.pending_prompt.store(true, Ordering::Relaxed);
+
+        daemon.broadcast_acp_permission_prompt(
+            pane_id,
+            "Claude".into(),
+            "Run command".into(),
+            42,
+            Some("cat ~/.ssh/id_rsa".into()),
+        );
+
+        for (label, rx) in [
+            ("local_peer", &local_rx),
+            ("trusted_remote", &trusted_remote_rx),
+            ("trusted_mobile", &trusted_mobile_rx),
+        ] {
+            match rx.try_recv() {
+                Ok(ServerMessage::Event(Event::NotifyPrompt {
+                    permission: Some(42),
+                    request: Some(req),
+                    ..
+                })) => assert_eq!(req, "cat ~/.ssh/id_rsa", "{label}"),
+                other => panic!("{label} expected NotifyPrompt with request, got {other:?}"),
+            }
+        }
+        assert!(
+            plain_remote_rx.try_recv().is_err(),
+            "plain remote client with Hello flags must receive no ACP permission details"
+        );
+        assert!(
+            uninit_rx.try_recv().is_err(),
+            "client with uninitialized ingress identity must receive no ACP permission details"
+        );
+        assert!(
+            pending_share_rx.try_recv().is_err(),
+            "pending Share client must receive no ACP permission details"
+        );
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_load_replay_maps_two_user_rows_to_distinct_rewind_ids() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-replay-rewind-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let client = Arc::new(AcpClient::spawn(cmd).unwrap());
+        let sess = Arc::new(AcpSession::new(
+            pane_id,
+            Arc::downgrade(&pane),
+            1,
+            "claude".into(),
+            "Claude".into(),
+            base.clone(),
+            true,
+            client,
+        ));
+        sess.state.lock().staging_load_history = true;
+
+        handle_session_update(
+            &daemon,
+            &sess,
+            &serde_json::json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "u-1",
+                "content": { "text": "first question" }
+            }),
+        );
+        handle_session_update(
+            &daemon,
+            &sess,
+            &serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "text": "first answer\n\n" }
+            }),
+        );
+        handle_session_update(
+            &daemon,
+            &sess,
+            &serde_json::json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "u-2",
+                "content": { "text": "second question" }
+            }),
+        );
+
+        let (replay, truncated) = {
+            let mut st = sess.state.lock();
+            flush_staged_buffers(&mut st);
+            st.staging_load_history = false;
+            (
+                st.staged_replay.drain(..).collect::<Vec<_>>(),
+                std::mem::take(&mut st.staged_replay_truncated),
+            )
+        };
+        daemon.reset_acp_stream_for_pane(&pane, sess.stream_gen, "claude", Some("s-load"));
+        emit_staged_replay(&daemon, &sess, replay, truncated);
+
+        let st = sess.state.lock();
+        assert_eq!(st.rewind_targets.len(), 2);
+        assert_eq!(st.rewind_targets[0].message_id, "u-1");
+        assert_eq!(st.rewind_targets[1].message_id, "u-2");
+        assert_ne!(st.rewind_targets[0].seq, st.rewind_targets[1].seq);
+        assert_eq!(
+            st.rewindable_message_ids,
+            vec!["u-1".to_owned(), "u-2".to_owned()]
+        );
+        drop(st);
+
+        sess.stop();
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_replay_fifo_evicts_oldest_and_marks_truncated() {
+        let mut st = AcpSessionState {
+            agent_id: "claude".into(),
+            session_id: Some("s-1".into()),
+            supports_steering: false,
+            supports_fork: false,
+            supports_message_cut: false,
+            turn_active: false,
+            turn_epoch: 0,
+            stopping: false,
+            rewinding: false,
+            steering_in_flight: false,
+            pending_steer: None,
+            queue: Vec::new(),
+            pending_permissions: VecDeque::new(),
+            in_flight_permission_id: None,
+            pending_forks: HashMap::new(),
+            subagents: HashMap::new(),
+            rewindable_message_ids: Vec::new(),
+            rewind_targets: Vec::new(),
+            last_user_seq: None,
+            tool_meta: HashMap::new(),
+            tool_meta_order: VecDeque::new(),
+            assistant_buf: String::new(),
+            thinking_buf: String::new(),
+            staging_load_history: true,
+            staged_user_buf: String::new(),
+            staged_user_message_id: None,
+            staged_replay: VecDeque::new(),
+            staged_replay_bytes: 0,
+            staged_replay_truncated: false,
+        };
+        // Cross item limit (max 2 items).
+        push_staged_item_with_limits(
+            &mut st,
+            AgentItemKind::User {
+                text: "one".into(),
+            },
+            Some("m1".into()),
+            2,
+            100,
+        );
+        push_staged_item_with_limits(
+            &mut st,
+            AgentItemKind::User {
+                text: "two".into(),
+            },
+            Some("m2".into()),
+            2,
+            100,
+        );
+        push_staged_item_with_limits(
+            &mut st,
+            AgentItemKind::User {
+                text: "three".into(),
+            },
+            Some("m3".into()),
+            2,
+            100,
+        );
+        assert!(st.staged_replay_truncated);
+        assert_eq!(st.staged_replay.len(), 2);
+        assert_eq!(st.staged_replay_bytes, 8);
+        assert!(matches!(
+            &st.staged_replay[1].kind,
+            AgentItemKind::User { text } if text == "three"
+        ));
+
+        // Cross byte limit (max 10 bytes).
+        st.staged_replay.clear();
+        st.staged_replay_bytes = 0;
+        st.staged_replay_truncated = false;
+        push_staged_item_with_limits(
+            &mut st,
+            AgentItemKind::User {
+                text: "123456".into(),
+            },
+            None,
+            10,
+            10,
+        );
+        push_staged_item_with_limits(
+            &mut st,
+            AgentItemKind::User {
+                text: "abcdef".into(),
+            },
+            None,
+            10,
+            10,
+        );
+        assert!(st.staged_replay_truncated);
+        assert_eq!(st.staged_replay.len(), 1);
+        assert_eq!(st.staged_replay_bytes, 6);
+        assert!(matches!(
+            &st.staged_replay[0].kind,
+            AgentItemKind::User { text } if text == "abcdef"
+        ));
+    }
+
+    #[test]
+    fn staged_user_chunks_enforce_byte_limit_at_utf8_boundaries() {
+        let mut st = AcpSessionState {
+            agent_id: "claude".into(),
+            session_id: Some("s-1".into()),
+            supports_steering: false,
+            supports_fork: false,
+            supports_message_cut: false,
+            turn_active: false,
+            turn_epoch: 0,
+            stopping: false,
+            rewinding: false,
+            steering_in_flight: false,
+            pending_steer: None,
+            queue: Vec::new(),
+            pending_permissions: VecDeque::new(),
+            in_flight_permission_id: None,
+            pending_forks: HashMap::new(),
+            subagents: HashMap::new(),
+            rewindable_message_ids: Vec::new(),
+            rewind_targets: Vec::new(),
+            last_user_seq: None,
+            tool_meta: HashMap::new(),
+            tool_meta_order: VecDeque::new(),
+            assistant_buf: String::new(),
+            thinking_buf: String::new(),
+            staging_load_history: true,
+            staged_user_buf: String::new(),
+            staged_user_message_id: None,
+            staged_replay: VecDeque::new(),
+            staged_replay_bytes: 0,
+            staged_replay_truncated: false,
+        };
+        // Multiple consecutive user chunks with multibyte chars and no assistant/tool boundary.
+        append_staged_user_chunk_with_limit(&mut st, "ééé", 7); // 6 bytes
+        assert_eq!(st.staged_user_buf.len(), 6);
+        assert!(!st.staged_replay_truncated);
+        append_staged_user_chunk_with_limit(&mut st, "é", 7); // 2 bytes -> 0 fit on UTF-8 boundary
+        assert_eq!(st.staged_user_buf, "ééé");
+        assert!(st.staged_replay_truncated);
+        append_staged_user_chunk_with_limit(&mut st, "xyz", 7); // only 1 byte remains
+        assert_eq!(st.staged_user_buf, "éééx");
+        assert_eq!(st.staged_user_buf.len(), 7);
+    }
+
+    #[test]
+    fn claimed_rewind_waits_for_outcome_past_timeout_deadline() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-rewind-claim-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let client = Arc::new(AcpClient::spawn(cmd).unwrap());
+        let sess = Arc::new(AcpSession::new(
+            pane_id,
+            Arc::downgrade(&pane),
+            1,
+            "claude".into(),
+            "Claude".into(),
+            base.clone(),
+            true,
+            client,
+        ));
+        sess.state.lock().session_id = Some("s-old".into());
+
+        // Pending (unclaimed) rewind times out and removes its waiter.
+        let (tx_pending, rx_pending) = crossbeam_channel::bounded(1);
+        sess.state.lock().pending_forks.insert(
+            1,
+            ForkWaiter {
+                tx: tx_pending,
+                rewind_message_id: Some("m-1".into()),
+                state: ForkWaiterState::Pending,
+            },
+        );
+        let err = wait_for_rewind_result(&sess, 1, &rx_pending, Duration::from_millis(20))
+            .expect_err("unclaimed rewind should time out");
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(!sess.state.lock().pending_forks.contains_key(&1));
+
+        // Claimed rewind waits past the deadline and returns the claimed outcome.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sess.state.lock().pending_forks.insert(
+            2,
+            ForkWaiter {
+                tx,
+                rewind_message_id: Some("m-2".into()),
+                state: ForkWaiterState::Pending,
+            },
+        );
+        let ClaimedFork::Rewind { tx: claimed_tx, .. } =
+            claim_fork_waiter(&sess, 2, "s-new".into())
+        else {
+            panic!("expected ClaimedFork::Rewind");
+        };
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = claimed_tx.send(Ok("s-new".into()));
+        });
+        let res = wait_for_rewind_result(&sess, 2, &rx, Duration::from_millis(15)).unwrap();
+        assert_eq!(res, "s-new");
+        finisher.join().unwrap();
+
+        sess.stop();
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewind_reset_rejected_after_session_replacement_or_close() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-rewind-gen-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(pane_id).unwrap();
+        let mut cmd1 = std::process::Command::new("/bin/sh");
+        cmd1.args(["-c", "sleep 5"]);
+        let sess1 = Arc::new(AcpSession::new(
+            pane_id,
+            Arc::downgrade(&pane),
+            1,
+            "claude".into(),
+            "Claude".into(),
+            base.clone(),
+            true,
+            Arc::new(AcpClient::spawn(cmd1).unwrap()),
+        ));
+        sess1.state.lock().session_id = Some("s-1".into());
+        daemon.reset_acp_stream_for_pane(&pane, 1, "claude", Some("s-1"));
+
+        // Claim rewind on session 1.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sess1.state.lock().pending_forks.insert(
+            7,
+            ForkWaiter {
+                tx,
+                rewind_message_id: Some("m-7".into()),
+                state: ForkWaiterState::Pending,
+            },
+        );
+        let ClaimedFork::Rewind {
+            tx: claimed_tx,
+            rewind_message_id,
+            effective_sid,
+        } = claim_fork_waiter(&sess1, 7, "s-1-rewound".into())
+        else {
+            panic!("expected ClaimedFork::Rewind");
+        };
+
+        // Replace pane stream with generation 2 before session 1 calls apply_rewind_event.
+        daemon.mark_acp_stream_closed(&pane, 1);
+        assert!(
+            !daemon.rewind_acp_stream_for_pane(&pane, 1, "claude", Some("s-1-rewound")),
+            "closed generation must not reopen stream on rewind"
+        );
+        daemon.reset_acp_stream_for_pane(&pane, 2, "claude", Some("s-2"));
+        let seq2 = daemon
+            .push_acp_stream_item_for_pane(
+                &pane,
+                2,
+                AgentItemKind::User {
+                    text: "gen 2 message".into(),
+                },
+                Some(now_ms()),
+            )
+            .expect("gen 2 must own stream");
+
+        apply_rewind_event(&daemon, &sess1, 7, effective_sid, rewind_message_id, claimed_tx);
+        let err = rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect_err("stale session rewind must fail");
+        assert!(err.contains("no longer owns"), "got: {err}");
+
+        // Generation 2 remains live and keeps its item.
+        let seq2_after = daemon.push_acp_stream_item_for_pane(
+            &pane,
+            2,
+            AgentItemKind::Assistant {
+                text: "still live".into(),
+            },
+            Some(now_ms()),
+        );
+        assert!(seq2_after.is_some());
+        assert!(seq2_after.unwrap() > seq2);
+        let snap = pane.agent_stream.lock().as_ref().unwrap().acp_generation;
+        assert_eq!(snap, Some(2));
+
+        sess1.stop();
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -202,6 +202,51 @@ fn set_fd_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element stack array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and transferred ownership of both descriptors to us.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_end, write_end))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    // Hold the shared `SPAWN_LOCK` across `pipe()` and both `FD_CLOEXEC` updates so a
+    // concurrent `Pty::spawn_strict_direct_exec` child cannot inherit either descriptor.
+    let _spawning = thurm_config::SPAWN_LOCK.lock();
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element stack array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` succeeded and transferred ownership of both descriptors to us.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_fd_cloexec(read_end.as_raw_fd())?;
+    set_fd_cloexec(write_end.as_raw_fd())?;
+    set_fd_nonblocking(read_end.as_raw_fd())?;
+    set_fd_nonblocking(write_end.as_raw_fd())?;
+    Ok((read_end, write_end))
+}
+
 /// Self-pipe used to interrupt blocking `poll()` calls in I/O workers.
 struct WakePipe {
     read_end: OwnedFd,
@@ -210,18 +255,7 @@ struct WakePipe {
 
 impl WakePipe {
     fn new() -> io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid 2-element stack array.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe` succeeded and transferred ownership of both descriptors to us.
-        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_fd_cloexec(read_end.as_raw_fd())?;
-        set_fd_cloexec(write_end.as_raw_fd())?;
-        set_fd_nonblocking(read_end.as_raw_fd())?;
-        set_fd_nonblocking(write_end.as_raw_fd())?;
+        let (read_end, write_end) = make_wake_pipe()?;
         Ok(Self {
             read_end,
             write_end,
@@ -1705,5 +1739,20 @@ mod tests {
             other => panic!("expected Closed, got {other:?}"),
         }
         let _ = conn.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn wake_pipe_sets_cloexec_and_nonblocking() {
+        let wp = WakePipe::new().unwrap();
+        for fd in [wp.read_end.as_raw_fd(), wp.write_end.as_raw_fd()] {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fd_flags >= 0);
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "expected FD_CLOEXEC");
+            let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(fl_flags >= 0);
+            assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "expected O_NONBLOCK");
+        }
+        wp.wake();
+        wp.drain();
     }
 }

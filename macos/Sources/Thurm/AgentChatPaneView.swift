@@ -470,12 +470,17 @@ final class ComposerDraftState {
 
     /// Restores a failed ACP submission inline when the draft generation still matches, or stores
     /// its text and attachments in an independent recovery entry if a newer submission advanced it.
+    /// Skips recovery altogether when `clearGeneration` changed (e.g. a full session/identity clear).
     func restoreOrRecoverFailedAcpSend(
         text: String,
         attachments: [AgentPendingAttachment],
         errorMessage: String,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        expectedClearGeneration: UInt64? = nil
     ) {
+        if let expectedClearGeneration, clearGeneration != expectedClearGeneration {
+            return
+        }
         if generation == expectedGeneration {
             restoreFailedSend(
                 text: text,
@@ -741,14 +746,17 @@ final class AgentChatPaneViewModel: ObservableObject {
         draftState.composerBannerError = nil
         draftState.clearDraft()
         let generation = draftState.generation
+        let clearGeneration = draftState.clearGeneration
         onScrollToBottom()
         store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
+            guard draftState.clearGeneration == clearGeneration else { return }
             if let err {
                 draftState.restoreOrRecoverFailedAcpSend(
                     text: text,
                     attachments: attachments,
                     errorMessage: err,
-                    expectedGeneration: generation
+                    expectedGeneration: generation,
+                    expectedClearGeneration: clearGeneration
                 )
             }
         }
