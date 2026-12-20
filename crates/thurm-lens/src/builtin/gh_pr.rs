@@ -205,6 +205,7 @@ pub fn parse(
     let total = rows.len();
     rows.truncate(WIDGET_MAX_TABLE_ROWS);
     let mut nodes = vec![WidgetNode::Table {
+        id: None,
         columns: vec![
             TableColumn {
                 id: "number".into(),

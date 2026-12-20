@@ -97,6 +97,7 @@ pub fn parse(
         .collect();
 
     let mut nodes = vec![WidgetNode::Table {
+        id: None,
         columns: vec![
             TableColumn {
                 id: "name".into(),

@@ -105,6 +105,7 @@ pub fn parse(
         .collect();
 
     let mut nodes = vec![WidgetNode::Table {
+        id: None,
         columns,
         rows,
         empty_text: Some("No entries".into()),

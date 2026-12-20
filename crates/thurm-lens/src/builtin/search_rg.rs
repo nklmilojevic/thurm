@@ -118,6 +118,7 @@ pub fn parse(
             ],
         },
         WidgetNode::Table {
+            id: None,
             columns: vec![
                 TableColumn {
                     id: "file".into(),

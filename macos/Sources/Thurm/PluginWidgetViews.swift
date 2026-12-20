@@ -542,7 +542,6 @@ struct CommandLensPopoverView: View {
                             node: entry.element,
                             depth: 1,
                             chrome: chrome,
-                            maxNodes: PluginWidgetBounds.blockMaxNodes,
                             interaction: PluginWidgetInteraction(onOpenURL: onOpenURL)
                         )
                     }

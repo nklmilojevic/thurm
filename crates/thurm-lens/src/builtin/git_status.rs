@@ -238,6 +238,7 @@ pub fn parse(
         .collect();
 
     nodes.push(WidgetNode::Table {
+        id: None,
         columns: vec![
             TableColumn {
                 id: "status".into(),
