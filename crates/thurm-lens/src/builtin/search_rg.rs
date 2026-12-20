@@ -71,6 +71,8 @@ fn heading_group_has_match(lines: &[LensLine], start_idx: usize) -> bool {
 }
 
 enum HeadingMode<'a> {
+    /// Explicit `--no-heading` or `--vimgrep` forces flat output (skip heading probe entirely).
+    Flat,
     /// Headings with filenames are NOT known to be emitted (no `--heading`, or `-I` explicit).
     Disabled,
     /// Filenames are guaranteed to be emitted (explicit `-H`, or 0 / 2+ explicit paths with no
@@ -238,7 +240,8 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
     if cmd.program != "rg" {
         return HeadingMode::Disabled;
     }
-    let mut heading = false;
+    let mut heading: Option<bool> = None;
+    let mut vimgrep = false;
     let mut with_filename: Option<bool> = None;
     let mut has_explicit_pattern = false;
     let mut has_leading_context = false;
@@ -275,8 +278,9 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             continue;
         }
         match arg.as_str() {
-            "--heading" => heading = true,
-            "--no-heading" => heading = false,
+            "--heading" => heading = Some(true),
+            "--no-heading" => heading = Some(false),
+            "--vimgrep" => vimgrep = true,
             "-H" | "--with-filename" => with_filename = Some(true),
             "-I" | "--no-filename" => with_filename = Some(false),
             "--passthru" | "--passthrough" => has_leading_context = true,
@@ -369,7 +373,10 @@ fn inspect_rg_heading(cmd: &NormalizedCommand) -> HeadingMode<'_> {
             }
         }
     }
-    if !heading {
+    if vimgrep || heading == Some(false) {
+        return HeadingMode::Flat;
+    }
+    if heading != Some(true) {
         return HeadingMode::Disabled;
     }
     match with_filename {
@@ -410,6 +417,7 @@ pub fn parse(
     }
 
     let heading_mode = inspect_rg_heading(cmd);
+    let is_flat = matches!(heading_mode, HeadingMode::Flat);
     let mut matches = Vec::new();
     let mut files = BTreeSet::new();
     let mut current_file: Option<String> = None;
@@ -432,9 +440,10 @@ pub fn parse(
                 path,
                 has_leading_context,
             } => !has_leading_context && is_under_single_path(t, path),
-            HeadingMode::Disabled | HeadingMode::Ambiguous => false,
+            HeadingMode::Flat | HeadingMode::Disabled | HeadingMode::Ambiguous => false,
         };
-        if expect_heading
+        if !is_flat
+            && expect_heading
             && parse_match_line(t).is_none()
             && parse_heading_match_line(t).is_none()
             && heading_group_has_match(lines, idx + 1)

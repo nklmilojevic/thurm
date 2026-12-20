@@ -1281,5 +1281,26 @@ mod tests {
         )
         .unwrap();
         assert!(rg_single_dir_colon_match.is_none());
+
+        // Explicit `--no-heading` (and `--vimgrep`, even with `--heading`) skips the heading probe
+        // so flat context lines in numeric filenames do not abort the Native view.
+        for cmd in [
+            "rg --no-heading -H -n -B 1 needle 42",
+            "rg --heading --no-heading -H -n -B 1 needle 42",
+            "rg --vimgrep --heading -n -B 1 needle 42",
+        ] {
+            let res = apply_builtin_lens(cmd, b"42-1-before\n42:2:needle\n", Some(0), &[])
+                .unwrap()
+                .unwrap();
+            let WidgetNode::Table { rows, .. } = &res.nodes[1] else {
+                panic!("expected Table for `{cmd}`")
+            };
+            assert_eq!(rows.len(), 1, "expected 1 row for `{cmd}`");
+            assert_eq!(
+                (rows[0].cells[0].as_str(), rows[0].cells[1].as_str()),
+                ("42", "2"),
+                "unexpected row for `{cmd}`"
+            );
+        }
     }
 }
