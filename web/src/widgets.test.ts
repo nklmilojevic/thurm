@@ -22,12 +22,16 @@ import {
   WIDGET_RATE_BURST,
   WIDGET_RATE_PER_SEC,
   WidgetClientStore,
+  buildBlockEventRequest,
+  buildBlockKeyRequest,
   buildPanelActionRequest,
+  decodeBlockInfo,
   decodeWidgetsChangedNotice,
   decodeWidgetsSnapshot,
   panelSelectionKey,
   reconcilePluginInspectorTabs,
   renderBadgePill,
+  renderPluginBlock,
   renderPluginPanel,
   renderSafeMarkdown,
   renderWidgetNode,
@@ -806,6 +810,80 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
         "inspector-tab-diff",
         "inspector-tab-plugin-0",
         "inspector-close",
+      ]);
+    });
+  });
+
+  test("decodes and renders extended widget nodes and plugin blocks safely", () => {
+    const ext = contract as unknown as {
+      extended_nodes: unknown[];
+      block_sample: unknown;
+    };
+    const block = decodeBlockInfo(ext.block_sample);
+    expect(block).not.toBeNull();
+    expect(block!.id).toBe("blk-1");
+    expect(block!.dock).toHaveLength(1);
+
+    const req = buildBlockEventRequest({
+      id: "blk-1",
+      kind: "tab",
+      control_id: "view-tabs",
+      tab_id: "diff",
+    });
+    expect(req.Ext.method).toBe("blocks.event");
+    expect(JSON.parse(req.Ext.params)).toEqual({
+      id: "blk-1",
+      kind: "tab",
+      control_id: "view-tabs",
+      tab_id: "diff",
+    });
+    const kreq = buildBlockKeyRequest("blk-1", "Enter", ["shift"]);
+    expect(kreq.Ext.method).toBe("blocks.key");
+    expect(JSON.parse(kreq.Ext.params)).toEqual({
+      id: "blk-1",
+      key: "Enter",
+      modifiers: ["shift"],
+    });
+
+    const decodedExt = decodeBlockInfo({
+      id: "blk-ext",
+      plugin: "plugin:dashboard",
+      kind: "overview",
+      title: "Extended",
+      nodes: ext.extended_nodes,
+      dock: [{ kind: "button", id: "ok", label: "OK" }],
+    });
+    expect(decodedExt).not.toBeNull();
+    expect(decodedExt!.nodes.map((n) => n.kind)).toEqual([
+      "tabs",
+      "stats",
+      "badge",
+      "input",
+      "table",
+      "code",
+      "diff",
+    ]);
+
+    const events: unknown[] = [];
+    withMockDocument(() => {
+      const root = document.createElement("div") as unknown as MockNode;
+      renderPluginBlock(root as unknown as HTMLElement, decodedExt!, {
+        onAction: () => {},
+        onBlockEvent: (ev) => events.push(ev),
+      });
+      const text = collectText(root);
+      expect(text).toContain("Overview");
+      expect(text).toContain("Open PRs");
+      expect(text).toContain("CI green");
+      expect(text).toContain("healthy");
+      expect(text).toContain("println!");
+      expect(text).toContain("+let x = 2;");
+
+      const tabs = collectNodesByTag(root, "button").filter((b) => b.attributes.role === "tab");
+      expect(tabs).toHaveLength(2);
+      tabs[1].onclick?.();
+      expect(events).toEqual([
+        { id: "blk-ext", kind: "tab", control_id: "view-tabs", tab_id: "diff" },
       ]);
     });
   });

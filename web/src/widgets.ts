@@ -21,6 +21,16 @@ export const WIDGET_MAX_PANELS_TOTAL = 64;
 export const WIDGET_MAX_NODES_PER_PANEL = 128;
 export const WIDGET_MAX_DEPTH = 6;
 export const WIDGET_MAX_LIST_ITEMS = 64;
+export const WIDGET_MAX_TABLE_COLUMNS = 16;
+export const WIDGET_MAX_TABLE_ROWS = 128;
+export const WIDGET_MAX_CODE_BYTES = 16_384;
+export const WIDGET_MAX_DIFF_BYTES = 32_768;
+export const WIDGET_MAX_TABS = 16;
+export const WIDGET_MAX_STATS = 16;
+export const WIDGET_MAX_INPUT_BYTES = 1024;
+export const WIDGET_MAX_LANG_BYTES = 32;
+export const BLOCK_MAX_NODES = 512;
+export const BLOCK_MAX_DOCK_NODES = 64;
 export const WIDGET_RATE_BURST = 32;
 export const WIDGET_RATE_PER_SEC = 10;
 
@@ -29,6 +39,57 @@ export type BadgeTarget = "both" | "sidebar" | "header";
 export type TextStyle = "body" | "caption" | "mono";
 export type ProgressStyle = "ring" | "bar";
 export type ButtonStyle = "secondary" | "primary" | "destructive";
+export type TableAlign = "left" | "center" | "right";
+export type BlockEventKind = "button" | "input" | "tab" | "table_select" | "list_select" | "custom";
+
+export type TableColumn = {
+  id: string;
+  label: string;
+  align: TableAlign;
+  width_weight: number | null;
+};
+
+export type TableRow = {
+  id: string | null;
+  cells: string[];
+  tone: BadgeTone;
+};
+
+export type TabItem = {
+  id: string;
+  label: string;
+  icon: string | null;
+  badge: string | null;
+};
+
+export type StatItem = {
+  label: string;
+  value: string;
+  delta: string | null;
+  tone: BadgeTone;
+  icon: string | null;
+};
+
+export type BlockInfo = {
+  id: string;
+  plugin: string;
+  kind: string;
+  title: string;
+  icon: string | null;
+  pane: number | null;
+  nodes: WidgetNode[];
+  dock: WidgetNode[];
+  updated_seq: number;
+};
+
+export type BlockEventInvoke = {
+  id: string;
+  kind: BlockEventKind;
+  control_id?: string | null;
+  value?: string | null;
+  row_id?: string | null;
+  tab_id?: string | null;
+};
 
 export type BadgeInfo = {
   plugin: string;
@@ -104,6 +165,48 @@ export type WidgetNode =
       disabled: boolean;
       action: string | null;
       args: unknown;
+    }
+  | {
+      kind: "table";
+      columns: TableColumn[];
+      rows: TableRow[];
+      empty_text: string | null;
+      selectable: boolean;
+      selected_row: string | null;
+    }
+  | {
+      kind: "tabs";
+      id: string;
+      tabs: TabItem[];
+      active: string | null;
+    }
+  | {
+      kind: "code";
+      text: string;
+      lang: string | null;
+      start_line: number | null;
+    }
+  | {
+      kind: "diff";
+      text: string;
+      path: string | null;
+    }
+  | {
+      kind: "stats";
+      items: StatItem[];
+    }
+  | {
+      kind: "badge";
+      text: string;
+      tone: BadgeTone;
+      icon: string | null;
+    }
+  | {
+      kind: "input";
+      id: string;
+      value: string;
+      placeholder: string | null;
+      submit_label: string | null;
     }
   | {
       kind: "unknown";
@@ -378,10 +481,11 @@ function decodeListItem(raw: unknown): ListItem | null {
 function decodeWidgetNode(
   raw: unknown,
   depth: number,
-  state: { count: number },
+  state: { count: number; maxNodes?: number },
 ): WidgetNode | null {
+  const maxNodes = state.maxNodes ?? WIDGET_MAX_NODES_PER_PANEL;
   if (depth > WIDGET_MAX_DEPTH) return null;
-  if (state.count >= WIDGET_MAX_NODES_PER_PANEL) return null;
+  if (state.count >= maxNodes) return null;
   state.count += 1;
 
   if (!isPlainRecord(raw) || typeof raw.kind !== "string") {
@@ -508,6 +612,165 @@ function decodeWidgetNode(
         args: raw.args ?? null,
       };
     }
+    case "table": {
+      const columns: TableColumn[] = [];
+      if (Array.isArray(raw.columns)) {
+        for (const col of raw.columns) {
+          if (columns.length >= WIDGET_MAX_TABLE_COLUMNS) break;
+          if (!isPlainRecord(col)) continue;
+          const id = parseWidgetId(col.id);
+          if (!id) continue;
+          const align: TableAlign =
+            col.align === "center" || col.align === "right" ? col.align : "left";
+          const ww =
+            typeof col.width_weight === "number" &&
+            Number.isFinite(col.width_weight) &&
+            col.width_weight > 0
+              ? col.width_weight
+              : null;
+          columns.push({
+            id,
+            label: sanitizeWidgetText(col.label, false, WIDGET_MAX_TITLE_BYTES),
+            align,
+            width_weight: ww,
+          });
+        }
+      }
+      const rows: TableRow[] = [];
+      if (Array.isArray(raw.rows)) {
+        for (const row of raw.rows) {
+          if (rows.length >= WIDGET_MAX_TABLE_ROWS) break;
+          if (state.count >= maxNodes) break;
+          if (!isPlainRecord(row)) continue;
+          state.count += 1;
+          const cells = Array.isArray(row.cells)
+            ? row.cells
+                .slice(0, columns.length || WIDGET_MAX_TABLE_COLUMNS)
+                .map((cell) => sanitizeWidgetText(cell, false, WIDGET_MAX_SHORT_TEXT_BYTES))
+            : [];
+          rows.push({
+            id: row.id === undefined || row.id === null ? null : parseWidgetId(row.id),
+            cells,
+            tone: normalizeBadgeTone(row.tone),
+          });
+        }
+      }
+      return {
+        kind: "table",
+        columns,
+        rows,
+        empty_text:
+          typeof raw.empty_text === "string"
+            ? sanitizeWidgetText(raw.empty_text, false, WIDGET_MAX_SHORT_TEXT_BYTES)
+            : null,
+        selectable: raw.selectable === true,
+        selected_row:
+          raw.selected_row === undefined || raw.selected_row === null
+            ? null
+            : parseWidgetId(raw.selected_row),
+      };
+    }
+    case "tabs": {
+      const id = parseWidgetId(raw.id);
+      if (!id) return { kind: "unknown" };
+      const tabs: TabItem[] = [];
+      if (Array.isArray(raw.tabs)) {
+        for (const tab of raw.tabs) {
+          if (tabs.length >= WIDGET_MAX_TABS) break;
+          if (state.count >= maxNodes) break;
+          if (!isPlainRecord(tab)) continue;
+          const tid = parseWidgetId(tab.id);
+          if (!tid) continue;
+          state.count += 1;
+          tabs.push({
+            id: tid,
+            label: sanitizeWidgetText(tab.label, false, WIDGET_MAX_TITLE_BYTES),
+            icon: parseWidgetIcon(tab.icon),
+            badge:
+              typeof tab.badge === "string"
+                ? sanitizeWidgetText(tab.badge, false, WIDGET_MAX_TITLE_BYTES)
+                : null,
+          });
+        }
+      }
+      return {
+        kind: "tabs",
+        id,
+        tabs,
+        active:
+          raw.active === undefined || raw.active === null ? null : parseWidgetId(raw.active),
+      };
+    }
+    case "code": {
+      const startLine =
+        typeof raw.start_line === "number" && Number.isFinite(raw.start_line) && raw.start_line >= 0
+          ? Math.trunc(raw.start_line)
+          : null;
+      return {
+        kind: "code",
+        text: sanitizeWidgetText(raw.text, true, WIDGET_MAX_CODE_BYTES),
+        lang:
+          typeof raw.lang === "string"
+            ? sanitizeWidgetText(raw.lang, false, WIDGET_MAX_LANG_BYTES)
+            : null,
+        start_line: startLine,
+      };
+    }
+    case "diff":
+      return {
+        kind: "diff",
+        text: sanitizeWidgetText(raw.text, true, WIDGET_MAX_DIFF_BYTES),
+        path:
+          typeof raw.path === "string"
+            ? sanitizeWidgetText(raw.path, false, WIDGET_MAX_SHORT_TEXT_BYTES)
+            : null,
+      };
+    case "stats": {
+      const items: StatItem[] = [];
+      if (Array.isArray(raw.items)) {
+        for (const item of raw.items) {
+          if (items.length >= WIDGET_MAX_STATS) break;
+          if (state.count >= maxNodes) break;
+          if (!isPlainRecord(item)) continue;
+          state.count += 1;
+          items.push({
+            label: sanitizeWidgetText(item.label, false, WIDGET_MAX_TITLE_BYTES),
+            value: sanitizeWidgetText(item.value, false, WIDGET_MAX_TITLE_BYTES),
+            delta:
+              typeof item.delta === "string"
+                ? sanitizeWidgetText(item.delta, false, WIDGET_MAX_TITLE_BYTES)
+                : null,
+            tone: normalizeBadgeTone(item.tone),
+            icon: parseWidgetIcon(item.icon),
+          });
+        }
+      }
+      return { kind: "stats", items };
+    }
+    case "badge":
+      return {
+        kind: "badge",
+        text: sanitizeWidgetText(raw.text, false, WIDGET_MAX_TITLE_BYTES),
+        tone: normalizeBadgeTone(raw.tone),
+        icon: parseWidgetIcon(raw.icon),
+      };
+    case "input": {
+      const id = parseWidgetId(raw.id);
+      if (!id) return { kind: "unknown" };
+      return {
+        kind: "input",
+        id,
+        value: sanitizeWidgetText(raw.value, false, WIDGET_MAX_INPUT_BYTES),
+        placeholder:
+          typeof raw.placeholder === "string"
+            ? sanitizeWidgetText(raw.placeholder, false, WIDGET_MAX_SHORT_TEXT_BYTES)
+            : null,
+        submit_label:
+          typeof raw.submit_label === "string"
+            ? sanitizeWidgetText(raw.submit_label, false, WIDGET_MAX_TITLE_BYTES)
+            : null,
+      };
+    }
     default:
       return { kind: "unknown" };
   }
@@ -617,6 +880,73 @@ export function buildPanelActionRequest(invoke: PanelActionInvoke): {
     Ext: {
       method: "ui.panel.action",
       params: JSON.stringify(payload),
+    },
+  };
+}
+
+export function decodeBlockInfo(raw: unknown): BlockInfo | null {
+  if (!isPlainRecord(raw)) return null;
+  const id = parseWidgetId(raw.id);
+  const plugin = sanitizeWidgetText(raw.plugin, false, 128);
+  const kind = parseWidgetId(raw.kind);
+  if (!id || !plugin || !kind) return null;
+  const nodes: WidgetNode[] = [];
+  const state = { count: 0, maxNodes: BLOCK_MAX_NODES };
+  if (Array.isArray(raw.nodes)) {
+    for (const n of raw.nodes) {
+      const decoded = decodeWidgetNode(n, 1, state);
+      if (decoded) nodes.push(decoded);
+    }
+  }
+  const dock: WidgetNode[] = [];
+  const dockState = { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES };
+  if (Array.isArray(raw.dock)) {
+    for (const n of raw.dock) {
+      const decoded = decodeWidgetNode(n, 1, dockState);
+      if (decoded) dock.push(decoded);
+    }
+  }
+  return {
+    id,
+    plugin,
+    kind,
+    title: sanitizeWidgetText(raw.title, false, WIDGET_MAX_TITLE_BYTES) || kind,
+    icon: parseWidgetIcon(raw.icon),
+    pane: asPaneId(raw.pane),
+    nodes,
+    dock,
+    updated_seq: asNonNegInt(raw.updated_seq, 0),
+  };
+}
+
+export function buildBlockEventRequest(invoke: BlockEventInvoke): {
+  Ext: { method: "blocks.event"; params: string };
+} {
+  const payload: Record<string, unknown> = {
+    id: invoke.id,
+    kind: invoke.kind,
+  };
+  if (invoke.control_id) payload.control_id = invoke.control_id;
+  if (invoke.value !== undefined && invoke.value !== null) payload.value = invoke.value;
+  if (invoke.row_id) payload.row_id = invoke.row_id;
+  if (invoke.tab_id) payload.tab_id = invoke.tab_id;
+  return {
+    Ext: {
+      method: "blocks.event",
+      params: JSON.stringify(payload),
+    },
+  };
+}
+
+export function buildBlockKeyRequest(
+  id: string,
+  key: string,
+  modifiers: string[] = [],
+): { Ext: { method: "blocks.key"; params: string } } {
+  return {
+    Ext: {
+      method: "blocks.key",
+      params: JSON.stringify({ id, key, modifiers }),
     },
   };
 }
@@ -965,6 +1295,7 @@ export type PanelActionHandler = (
 
 export type RenderPanelOptions = {
   onAction: PanelActionHandler;
+  onBlockEvent?: (ev: BlockEventInvoke) => void;
   busyButtonIds?: ReadonlySet<string>;
   errorMessage?: string | null;
 };
@@ -974,9 +1305,10 @@ export function renderWidgetNode(
   panel: PanelInfo,
   opts: RenderPanelOptions,
   depth = 1,
-  state: { count: number } = { count: 0 },
+  state: { count: number; maxNodes?: number } = { count: 0 },
 ): HTMLElement | null {
-  if (depth > WIDGET_MAX_DEPTH || state.count >= WIDGET_MAX_NODES_PER_PANEL) {
+  const maxNodes = state.maxNodes ?? WIDGET_MAX_NODES_PER_PANEL;
+  if (depth > WIDGET_MAX_DEPTH || state.count >= maxNodes) {
     return null;
   }
   state.count += 1;
@@ -1212,7 +1544,247 @@ export function renderWidgetNode(
       };
       return btn;
     }
+
+    case "table": {
+      const wrap = document.createElement("div");
+      wrap.className = "widget-table-wrap";
+      const table = document.createElement("table");
+      table.className = "widget-table";
+      const thead = document.createElement("thead");
+      const hrow = document.createElement("tr");
+      for (const col of node.columns.slice(0, WIDGET_MAX_TABLE_COLUMNS)) {
+        const th = document.createElement("th");
+        th.className = `align-${col.align}`;
+        th.textContent = col.label;
+        hrow.append(th);
+      }
+      thead.append(hrow);
+      table.append(thead);
+
+      const tbody = document.createElement("tbody");
+      if (node.rows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = Math.max(1, node.columns.length);
+        td.className = "widget-table-empty";
+        td.textContent = node.empty_text ?? "No rows.";
+        tr.append(td);
+        tbody.append(tr);
+      } else {
+        for (const row of node.rows.slice(0, WIDGET_MAX_TABLE_ROWS)) {
+          if (state.count >= maxNodes) break;
+          state.count += 1;
+          const tr = document.createElement("tr");
+          tr.className = `tone-${row.tone}${row.id && row.id === node.selected_row ? " selected" : ""}`;
+          if (row.id) tr.dataset.rowId = row.id;
+          for (let i = 0; i < node.columns.length; i++) {
+            const td = document.createElement("td");
+            td.className = `align-${node.columns[i].align}`;
+            td.textContent = row.cells[i] ?? "";
+            tr.append(td);
+          }
+          if (node.selectable && row.id) {
+            const rid = row.id;
+            tr.onclick = () => {
+              opts.onBlockEvent?.({ id: panel.id, kind: "table_select", row_id: rid });
+            };
+          }
+          tbody.append(tr);
+        }
+      }
+      table.append(tbody);
+      wrap.append(table);
+      return wrap;
+    }
+
+    case "tabs": {
+      const bar = document.createElement("div");
+      bar.className = "widget-tabs";
+      bar.setAttribute("role", "tablist");
+      bar.dataset.tabsId = node.id;
+      for (const tab of node.tabs.slice(0, WIDGET_MAX_TABS)) {
+        if (state.count >= maxNodes) break;
+        state.count += 1;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const active = tab.id === node.active;
+        btn.className = `widget-tab${active ? " active" : ""}`;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", String(active));
+        btn.dataset.tabId = tab.id;
+        const glyph = widgetIconGlyph(tab.icon);
+        if (glyph) {
+          const iconEl = document.createElement("span");
+          iconEl.className = "widget-tab-icon";
+          iconEl.setAttribute("aria-hidden", "true");
+          iconEl.textContent = glyph;
+          btn.append(iconEl);
+        }
+        const lbl = document.createElement("span");
+        lbl.textContent = tab.label;
+        btn.append(lbl);
+        if (tab.badge) {
+          const badge = document.createElement("span");
+          badge.className = "widget-tab-badge";
+          badge.textContent = tab.badge;
+          btn.append(badge);
+        }
+        btn.onclick = () => {
+          opts.onBlockEvent?.({ id: panel.id, kind: "tab", control_id: node.id, tab_id: tab.id });
+        };
+        bar.append(btn);
+      }
+      return bar;
+    }
+
+    case "code": {
+      const box = document.createElement("div");
+      box.className = "widget-code";
+      if (node.lang) {
+        const hdr = document.createElement("div");
+        hdr.className = "widget-code-lang";
+        hdr.textContent = node.lang;
+        box.append(hdr);
+      }
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      if (node.lang) code.className = `lang-${node.lang}`;
+      code.textContent = node.text;
+      pre.append(code);
+      box.append(pre);
+      return box;
+    }
+
+    case "diff": {
+      const box = document.createElement("div");
+      box.className = "widget-diff";
+      if (node.path) {
+        const hdr = document.createElement("div");
+        hdr.className = "widget-diff-path";
+        hdr.textContent = node.path;
+        box.append(hdr);
+      }
+      const lines = node.text.split("\n");
+      for (const line of lines) {
+        const el = document.createElement("div");
+        let cls = "widget-diff-line";
+        if (line.startsWith("@@")) cls += " hunk";
+        else if (line.startsWith("+") && !line.startsWith("+++")) cls += " add";
+        else if (line.startsWith("-") && !line.startsWith("---")) cls += " del";
+        el.className = cls;
+        el.textContent = line || " ";
+        box.append(el);
+      }
+      return box;
+    }
+
+    case "stats": {
+      const grid = document.createElement("div");
+      grid.className = "widget-stats";
+      for (const item of node.items.slice(0, WIDGET_MAX_STATS)) {
+        if (state.count >= maxNodes) break;
+        state.count += 1;
+        const card = document.createElement("div");
+        card.className = `widget-stat-card tone-${item.tone}`;
+        const label = document.createElement("div");
+        label.className = "widget-stat-label";
+        label.textContent = item.label;
+        const valRow = document.createElement("div");
+        valRow.className = "widget-stat-value-row";
+        const val = document.createElement("span");
+        val.className = "widget-stat-value";
+        val.textContent = item.value;
+        valRow.append(val);
+        if (item.delta) {
+          const delta = document.createElement("span");
+          delta.className = `widget-stat-delta tone-${item.tone}`;
+          delta.textContent = item.delta;
+          valRow.append(delta);
+        }
+        card.append(label, valRow);
+        grid.append(card);
+      }
+      return grid;
+    }
+
+    case "badge": {
+      const pill = document.createElement("span");
+      pill.className = `widget-badge-pill tone-${node.tone}`;
+      const glyph = widgetIconGlyph(node.icon);
+      if (glyph) {
+        const iconEl = document.createElement("span");
+        iconEl.className = "widget-badge-icon";
+        iconEl.setAttribute("aria-hidden", "true");
+        iconEl.textContent = glyph;
+        pill.append(iconEl);
+      }
+      const txt = document.createElement("span");
+      txt.textContent = node.text;
+      pill.append(txt);
+      return pill;
+    }
+
+    case "input": {
+      const form = document.createElement("form");
+      form.className = "widget-input-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "widget-input";
+      input.dataset.inputId = node.id;
+      input.value = node.value;
+      if (node.placeholder) input.placeholder = node.placeholder;
+      form.append(input);
+      if (node.submit_label) {
+        const submit = document.createElement("button");
+        submit.type = "submit";
+        submit.className = "widget-btn style-primary";
+        submit.textContent = node.submit_label;
+        form.append(submit);
+      }
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const clean = sanitizeWidgetText(input.value, false, WIDGET_MAX_INPUT_BYTES);
+        opts.onBlockEvent?.({ id: panel.id, kind: "input", control_id: node.id, value: clean });
+      };
+      return form;
+    }
   }
+}
+
+export function renderPluginBlock(
+  container: HTMLElement,
+  block: BlockInfo,
+  opts: RenderPanelOptions,
+): void {
+  const pseudoPanel: PanelInfo = {
+    plugin: block.plugin,
+    id: block.id,
+    pane: block.pane,
+    title: block.title,
+    icon: block.icon,
+    order: 0,
+    nodes: block.nodes,
+    updated_seq: block.updated_seq,
+  };
+  const body = document.createElement("div");
+  body.className = "widget-block-body";
+  const bodyState = { count: 0, maxNodes: BLOCK_MAX_NODES };
+  for (const node of block.nodes) {
+    const el = renderWidgetNode(node, pseudoPanel, opts, 1, bodyState);
+    if (el) body.append(el);
+  }
+  const parts: HTMLElement[] = [body];
+  if (block.dock.length > 0) {
+    const dock = document.createElement("div");
+    dock.className = "widget-block-dock";
+    const dockState = { count: 0, maxNodes: BLOCK_MAX_DOCK_NODES };
+    for (const node of block.dock) {
+      const el = renderWidgetNode(node, pseudoPanel, opts, 1, dockState);
+      if (el) dock.append(el);
+    }
+    parts.push(dock);
+  }
+  container.replaceChildren(...parts);
 }
 
 export function renderPluginPanel(
