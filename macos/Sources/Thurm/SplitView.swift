@@ -478,6 +478,9 @@ final class TabContentView: NSView {
             set(overlay, 49_000)
         }
         set(dockIndicator, 50_000)
+        if let waitingOverlay = controller?.waitingAgentOverlayIfLoaded, waitingOverlay.superview === self {
+            set(waitingOverlay, 55_000)
+        }
         withUnsafeMutablePointer(to: &rank) { ranks in
             sortSubviews({ a, b, context in
                 let ranks = context!.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
@@ -790,6 +793,7 @@ final class TabContentView: NSView {
         updateBackdrop()
         if controller?.selectedTab.content === self {
             controller?.layoutCursorOverlay()
+            controller?.layoutWaitingAgentOverlay()
         }
     }
 
@@ -797,7 +801,13 @@ final class TabContentView: NSView {
         var bottom = full.maxY - 10
         layoutPlacedChips(in: full)
         // Chips show while the cards are hidden too: they take no room, and are the way back.
-        let chips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let unsortedChips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let chips = ParkedPaneSorter.sort(
+            unsortedChips,
+            enabled: SessionManager.shared.config.parkedUrgencySort,
+            panes: SessionManager.shared.panes,
+            prompts: PendingPermissionStore.shared.prompts
+        )
         minimizedBar.surfaces = chips
         minimizedBar.isHidden = chips.isEmpty
         if !chips.isEmpty {
