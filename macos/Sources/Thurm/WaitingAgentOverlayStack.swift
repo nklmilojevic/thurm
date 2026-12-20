@@ -22,6 +22,61 @@ enum WaitingAgentKind: Int, Comparable, Sendable {
     }
 }
 
+/// Untruncated source text fields used to confirm fallback prompt identity
+/// independently of the sanitized, 2,000-scalar truncated display `detail`.
+struct FallbackPromptText: Equatable, Hashable, Sendable {
+    let detail: String
+    let agentMessage: String?
+    let oscTitle: String?
+    let oscMessage: String?
+
+    init(
+        detail: String,
+        agentMessage: String? = nil,
+        oscTitle: String? = nil,
+        oscMessage: String? = nil
+    ) {
+        self.detail = detail
+        self.agentMessage = agentMessage
+        self.oscTitle = oscTitle
+        self.oscMessage = oscMessage
+    }
+
+    /// Returns `self` when raw source text carries data not already captured by
+    /// the sanitized display `detail`, otherwise `nil`.
+    func identityOverflow(comparedToDisplay displayDetail: String) -> FallbackPromptText? {
+        if detail != displayDetail { return self }
+        if let agentMessage, agentMessage != displayDetail { return self }
+        if oscTitle != nil || oscMessage != nil { return self }
+        return nil
+    }
+}
+
+/// Daemon timestamp marker with explicit provenance for fallback prompt reconciliation.
+/// Prefer `statusSince` (stable across metadata updates); fall back to `updatedAt` on older
+/// daemons that do not report `status_since_ms`.
+enum FallbackDaemonMarker: Equatable, Hashable, Sendable {
+    case statusSince(UInt64)
+    case updatedAt(UInt64)
+
+    init?(statusSinceMs: UInt64?, updatedAtMs: UInt64?) {
+        if let ms = statusSinceMs, ms > 0 {
+            self = .statusSince(ms)
+        } else if let ms = updatedAtMs, ms > 0 {
+            self = .updatedAt(ms)
+        } else {
+            return nil
+        }
+    }
+
+    var sanitized: FallbackDaemonMarker? {
+        switch self {
+        case .statusSince(let ms): return ms > 0 ? self : nil
+        case .updatedAt(let ms): return ms > 0 ? self : nil
+        }
+    }
+}
+
 /// Stable identity for one waiting prompt so deferring suppresses only the same prompt,
 /// and a new prompt on the same pane surfaces again.
 struct WaitingPromptIdentity: Hashable, Sendable {
@@ -33,6 +88,15 @@ struct WaitingPromptIdentity: Hashable, Sendable {
 
     let pane: PaneKey
     let kind: Kind
+    /// Untruncated source text when a fallback prompt differs from its sanitized display `detail`
+    /// (for example after the 2,000-scalar display cap or when OSC title/message fields are set).
+    let comparisonText: FallbackPromptText?
+
+    init(pane: PaneKey, kind: Kind, comparisonText: FallbackPromptText? = nil) {
+        self.pane = pane
+        self.kind = kind
+        self.comparisonText = comparisonText
+    }
 
     /// Only numeric daemon permission prompts have a stable ID across disconnects/reconciliations.
     var hasStableDaemonID: Bool {
@@ -72,9 +136,11 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
     let agentName: String
     let title: String
     let detail: String
-    /// Authoritative daemon waiting-episode marker (`agent.statusSinceMs`) for fallback prompts
-    /// (`.question` / `.oscPermission`), used to confirm unchanged episodes across reconnects.
-    let daemonMarker: UInt64?
+    /// Untruncated source text used to compare fallback prompts across updates and reconnects.
+    let comparisonPrompt: FallbackPromptText
+    /// Daemon waiting-episode marker with explicit provenance (`statusSince` preferred, falling
+    /// back to `updatedAt` on older daemons) for fallback prompts (`.question` / `.oscPermission`).
+    let daemonMarker: FallbackDaemonMarker?
     /// Leading OSC 7501 program record identifier (`info.leadProgram?.id`) when present, so a
     /// different blocking record cannot inherit a prior deferral across reconnects.
     let oscRecordId: String?
@@ -96,7 +162,8 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         agentName: String,
         title: String,
         detail: String,
-        daemonMarker: UInt64? = nil,
+        comparisonPrompt: FallbackPromptText? = nil,
+        daemonMarker: FallbackDaemonMarker? = nil,
         oscRecordId: String? = nil
     ) {
         self.pane = pane
@@ -114,7 +181,8 @@ struct WaitingAgentCandidate: Equatable, Identifiable, Sendable {
         self.agentName = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: Self.maxAgentNameScalars)
         self.title = TerminalURLPolicy.sanitizedDisplayString(title, maxScalars: Self.maxTitleScalars)
         self.detail = TerminalURLPolicy.sanitizedDisplayString(detail, maxScalars: Self.maxDetailScalars)
-        self.daemonMarker = (daemonMarker ?? 0) > 0 ? daemonMarker : nil
+        self.comparisonPrompt = comparisonPrompt ?? FallbackPromptText(detail: detail)
+        self.daemonMarker = daemonMarker?.sanitized
         self.oscRecordId = oscRecordId
     }
 
@@ -173,15 +241,15 @@ struct BringToMiddleState: Equatable, Sendable {
     }
 
     struct FallbackSnapshot: Equatable, Sendable {
-        let daemonMarker: UInt64
+        let daemonMarker: FallbackDaemonMarker
         let oscRecordId: String?
-        let detail: String
+        let comparisonPrompt: FallbackPromptText
     }
 
     struct SuspendedFallbackDeferral: Equatable, Sendable {
-        let daemonMarker: UInt64
+        let daemonMarker: FallbackDaemonMarker
         let oscRecordId: String?
-        let detail: String
+        let comparisonPrompt: FallbackPromptText
         let firstSeenAt: Date?
     }
 
@@ -256,6 +324,7 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: candidate.agentName,
                 title: candidate.title,
                 detail: candidate.detail,
+                comparisonPrompt: candidate.comparisonPrompt,
                 daemonMarker: candidate.daemonMarker,
                 oscRecordId: candidate.oscRecordId
             )
@@ -268,7 +337,8 @@ struct BringToMiddleState: Equatable, Sendable {
     /// daemon `promptId`) and `firstSeenAt` entries survive the outage. Fallback `.question` and
     /// `.oscPermission` deferrals with a daemon episode marker (`daemonMarker`) are suspended as
     /// unconfirmed during the outage and restored on reconnect only when the fresh snapshot has
-    /// the same `(pane, kind)` and exact same non-nil `daemonMarker`; fallback deferrals without
+    /// the same `(pane, kind)`, exact same non-nil `daemonMarker` (including provenance),
+    /// `oscRecordId`, and untruncated `comparisonPrompt`; fallback deferrals without
     /// a marker are cleared so ambiguous prompts remain eligible to surface. `activeEpisodes`
     /// clears during the outage while `episodeCounters` stays monotonic.
     /// Returns the delay (in seconds) before the single coalesced typing-pause timer should fire,
@@ -295,7 +365,7 @@ struct BringToMiddleState: Equatable, Sendable {
                     SuspendedFallbackDeferral(
                         daemonMarker: snapshot.daemonMarker,
                         oscRecordId: snapshot.oscRecordId,
-                        detail: snapshot.detail,
+                        comparisonPrompt: snapshot.comparisonPrompt,
                         firstSeenAt: firstSeenAt[identity]
                     )
             }
@@ -312,13 +382,13 @@ struct BringToMiddleState: Equatable, Sendable {
                     && $0.promptIdentity.fallbackKind == key.kind
                     && $0.daemonMarker == suspended.daemonMarker
                     && $0.oscRecordId == suspended.oscRecordId
-                    && $0.detail == suspended.detail
+                    && $0.comparisonPrompt == suspended.comparisonPrompt
             }) {
                 deferredIdentities.insert(match.promptIdentity)
                 fallbackMarkers[match.promptIdentity] = FallbackSnapshot(
                     daemonMarker: suspended.daemonMarker,
                     oscRecordId: suspended.oscRecordId,
-                    detail: suspended.detail
+                    comparisonPrompt: suspended.comparisonPrompt
                 )
                 if let savedSince = suspended.firstSeenAt {
                     firstSeenAt[match.promptIdentity] = savedSince
@@ -335,7 +405,7 @@ struct BringToMiddleState: Equatable, Sendable {
                     fallbackMarkers[candidate.promptIdentity] = FallbackSnapshot(
                         daemonMarker: marker,
                         oscRecordId: candidate.oscRecordId,
-                        detail: candidate.detail
+                        comparisonPrompt: candidate.comparisonPrompt
                     )
                 } else {
                     fallbackMarkers.removeValue(forKey: candidate.promptIdentity)
@@ -468,7 +538,7 @@ struct BringToMiddleState: Equatable, Sendable {
             fallbackMarkers[card.promptIdentity] = FallbackSnapshot(
                 daemonMarker: marker,
                 oscRecordId: card.oscRecordId,
-                detail: card.detail
+                comparisonPrompt: card.comparisonPrompt
             )
         }
         manuallyPeekedIdentities.remove(card.promptIdentity)
@@ -556,7 +626,7 @@ struct BringToMiddleState: Equatable, Sendable {
             fallbackMarkers[target.promptIdentity] = FallbackSnapshot(
                 daemonMarker: marker,
                 oscRecordId: target.oscRecordId,
-                detail: target.detail
+                comparisonPrompt: target.comparisonPrompt
             )
         }
         switch target.promptIdentity.kind {
@@ -584,6 +654,7 @@ struct BringToMiddleState: Equatable, Sendable {
             agentName: target.agentName,
             title: target.title,
             detail: target.detail,
+            comparisonPrompt: target.comparisonPrompt,
             daemonMarker: target.daemonMarker,
             oscRecordId: target.oscRecordId
         )
@@ -636,9 +707,16 @@ struct BringToMiddleState: Equatable, Sendable {
         episode: UInt64 = 1
     ) -> WaitingAgentCandidate? {
         guard info.alive, let agent = info.agent else { return nil }
+        let rawDetail = agent.statusDetail(blockedKind: info.blockedKind)
         let safeDetail = TerminalURLPolicy.sanitizedDisplayString(
-            agent.statusDetail(blockedKind: info.blockedKind),
+            rawDetail,
             maxScalars: WaitingAgentCandidate.maxDetailScalars
+        )
+        let comparisonPrompt = FallbackPromptText(
+            detail: rawDetail,
+            agentMessage: agent.message,
+            oscTitle: info.leadProgram?.title,
+            oscMessage: info.leadProgram?.message
         )
         let safeTitle = TerminalURLPolicy.sanitizedDisplayString(
             agent.title(paneTitle: info.title, cwd: info.cwd),
@@ -707,13 +785,17 @@ struct BringToMiddleState: Equatable, Sendable {
 
         if agent.status == .needsInput && info.blockedKind == .permission {
             // OSC 7501 blocked=permission without a numeric daemon prompt id.
-            let daemonMarker: UInt64? = (agent.statusSinceMs ?? 0) > 0 ? agent.statusSinceMs : nil
+            let daemonMarker = FallbackDaemonMarker(
+                statusSinceMs: agent.statusSinceMs,
+                updatedAtMs: agent.updatedAtMs
+            )
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .permission,
                 promptIdentity: WaitingPromptIdentity(
                     pane: info.key,
-                    kind: .oscPermission(episode: episode, detail: safeDetail)
+                    kind: .oscPermission(episode: episode, detail: safeDetail),
+                    comparisonText: comparisonPrompt.identityOverflow(comparedToDisplay: safeDetail)
                 ),
                 waitingSince: sinceDate,
                 isBackground: isBackground,
@@ -723,19 +805,24 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: safeAgentName,
                 title: safeTitle,
                 detail: safeDetail,
+                comparisonPrompt: comparisonPrompt,
                 daemonMarker: daemonMarker,
                 oscRecordId: info.leadProgram?.id
             )
         }
 
         if agent.status == .needsInput || info.blockedKind == .question {
-            let daemonMarker: UInt64? = (agent.statusSinceMs ?? 0) > 0 ? agent.statusSinceMs : nil
+            let daemonMarker = FallbackDaemonMarker(
+                statusSinceMs: agent.statusSinceMs,
+                updatedAtMs: agent.updatedAtMs
+            )
             return WaitingAgentCandidate(
                 pane: info.key,
                 kind: .question,
                 promptIdentity: WaitingPromptIdentity(
                     pane: info.key,
-                    kind: .question(episode: episode, detail: safeDetail)
+                    kind: .question(episode: episode, detail: safeDetail),
+                    comparisonText: comparisonPrompt.identityOverflow(comparedToDisplay: safeDetail)
                 ),
                 waitingSince: sinceDate,
                 isBackground: isBackground,
@@ -745,6 +832,7 @@ struct BringToMiddleState: Equatable, Sendable {
                 agentName: safeAgentName,
                 title: safeTitle,
                 detail: safeDetail,
+                comparisonPrompt: comparisonPrompt,
                 daemonMarker: daemonMarker,
                 oscRecordId: info.leadProgram?.id
             )

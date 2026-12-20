@@ -23,6 +23,8 @@ final class AttentionUXTests: XCTestCase {
         turnMs: UInt64? = nil,
         blockedKind: String? = nil,
         programId: String = "",
+        programTitle: String? = nil,
+        programMessage: String? = nil,
         updatedAtMs: UInt64? = nil,
         statusSinceMs: UInt64? = nil
     ) throws -> PaneInfo {
@@ -39,6 +41,8 @@ final class AttentionUXTests: XCTestCase {
                 "kind": blockedKind,
             ]
             if !programId.isEmpty { prog["id"] = programId }
+            if let programTitle { prog["title"] = programTitle }
+            if let programMessage { prog["message"] = programMessage }
             json["programs"] = [prog]
         }
         if let agentKind {
@@ -1906,14 +1910,14 @@ final class AttentionUXTests: XCTestCase {
         coord.refresh(now: t0.addingTimeInterval(5))
         XCTAssertTrue(coord.state.stack.isEmpty)
         XCTAssertFalse(coord.state.deferredIdentities.contains(q1Identity))
-        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, 31_001_000)
+        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, .statusSince(31_001_000))
         XCTAssertNil(coord.state.activeEpisodes[qPane])
         XCTAssertEqual(coord.state.episodeCounters[qPane], 1)
 
         // Second refresh while still disconnected retains the suspended deferral.
         activeInfos = []
         coord.refresh(now: t0.addingTimeInterval(8))
-        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, 31_001_000)
+        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, .statusSince(31_001_000))
 
         // Reconnect with the exact same daemon marker restores the deferral without re-showing.
         activeInfos = [qInfo]
@@ -1966,7 +1970,7 @@ final class AttentionUXTests: XCTestCase {
         connected.remove(remoteHost)
         coord.refresh(now: t0.addingTimeInterval(5))
         XCTAssertTrue(coord.state.stack.isEmpty)
-        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, 32_002_000)
+        XCTAssertEqual(coord.state.suspendedFallbackDeferrals[fallbackKey]?.daemonMarker, .statusSince(32_002_000))
         XCTAssertNil(coord.state.activeEpisodes[oscPane])
 
         connected.insert(remoteHost)
@@ -2268,6 +2272,269 @@ final class AttentionUXTests: XCTestCase {
         XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
         XCTAssertEqual(coord.state.stack.map(\.promptIdentity), [osc2Identity])
         XCTAssertFalse(coord.state.deferredIdentities.contains(osc2Identity))
+    }
+
+    func testLongFallbackQuestionDifferingAfterDisplayCapSurfacesLiveAndAfterReconnect() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(938)),
+            focused: PaneKey.local(938),
+            zoomed: nil,
+            title: "Reconnect Long Prompt",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-q-long-tail"
+        let qPane = PaneKey(remoteHost, 20)
+        let t0 = Date(timeIntervalSince1970: 38_000)
+        var connected = Set<HostId>([remoteHost])
+        let sharedPrefix = String(repeating: "x", count: WaitingAgentCandidate.maxDetailScalars)
+        let msgA = sharedPrefix + "-tail-A"
+        let msgB = sharedPrefix + "-tail-B"
+        let qA = try makePaneInfo(
+            host: remoteHost, id: 20, status: "NeedsInput", permission: nil,
+            message: msgA, blockedKind: "question",
+            updatedAtMs: 38_001_000, statusSinceMs: 38_001_000
+        )
+        let qB = try makePaneInfo(
+            host: remoteHost, id: 20, status: "NeedsInput", permission: nil,
+            message: msgB, blockedKind: "question",
+            updatedAtMs: 38_001_000, statusSinceMs: 38_001_000
+        )
+        var activeInfos: [PaneInfo] = [qA]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        coord.refresh(now: t0)
+        let firstCard = try XCTUnwrap(coord.state.frontCard)
+        // Display detail stays truncated to maxDetailScalars + ellipsis.
+        XCTAssertEqual(firstCard.detail, sharedPrefix + "\u{2026}")
+        XCTAssertEqual(firstCard.comparisonPrompt.agentMessage, msgA)
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Same first 2,000 display scalars, different tail while connected -> must surface.
+        activeInfos = [qB]
+        coord.refresh(now: t0.addingTimeInterval(2))
+        XCTAssertEqual(coord.state.stack.count, 1)
+        XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.agentMessage, msgB)
+
+        // Defer B, disconnect, reconnect with unchanged B -> stays deferred.
+        coord.deferFront(restoreFocus: false)
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertEqual(
+            coord.state.suspendedFallbackDeferrals[BringToMiddleState.FallbackKey(pane: qPane, kind: .question)]?.comparisonPrompt.agentMessage,
+            msgB
+        )
+
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(10))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
+
+        // Disconnect, reconnect with A (same statusSinceMs & same first 2,000 scalars) -> must surface.
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(15))
+        activeInfos = [qA]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(20))
+        XCTAssertEqual(coord.state.stack.count, 1)
+        XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.agentMessage, msgA)
+        XCTAssertEqual(coord.state.frontCard?.detail, sharedPrefix + "\u{2026}")
+    }
+
+    func testDeferredOSCPermissionSurfacesWhenLeadProgramTitleOrMessageChangesOffline() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(939)),
+            focused: PaneKey.local(939),
+            zoomed: nil,
+            title: "Reconnect OSC Title Change",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-osc-title-change"
+        let t0 = Date(timeIntervalSince1970: 39_000)
+        var connected = Set<HostId>([remoteHost])
+        let oscFirst = try makePaneInfo(
+            host: remoteHost, id: 21, status: "NeedsInput", permission: nil,
+            message: "Approve command?", blockedKind: "permission",
+            programId: "hook-1", programTitle: "Run build", programMessage: "step 1",
+            updatedAtMs: 39_001_000, statusSinceMs: 39_001_000
+        )
+        let oscChangedTitle = try makePaneInfo(
+            host: remoteHost, id: 21, status: "NeedsInput", permission: nil,
+            message: "Approve command?", blockedKind: "permission",
+            programId: "hook-1", programTitle: "Delete files", programMessage: "step 1",
+            updatedAtMs: 39_001_000, statusSinceMs: 39_001_000
+        )
+        var activeInfos: [PaneInfo] = [oscFirst]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        coord.refresh(now: t0)
+        XCTAssertEqual(coord.state.stack.count, 1)
+        coord.deferFront(restoreFocus: false)
+
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        activeInfos = [oscChangedTitle]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(10))
+        XCTAssertEqual(coord.state.stack.count, 1)
+        XCTAssertEqual(coord.state.frontCard?.comparisonPrompt.oscTitle, "Delete files")
+    }
+
+    func testLegacyDaemonUpdatedAtMarkerPreservesUnchangedAndReopensChanged() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(940)),
+            focused: PaneKey.local(940),
+            zoomed: nil,
+            title: "Reconnect Legacy Daemon",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-legacy-daemon"
+        let qPane = PaneKey(remoteHost, 22)
+        let oscPane = PaneKey(remoteHost, 23)
+        let t0 = Date(timeIntervalSince1970: 40_000)
+        var connected = Set<HostId>([remoteHost])
+        let qLegacy = try makePaneInfo(
+            host: remoteHost, id: 22, status: "NeedsInput", permission: nil,
+            message: "Legacy question?", blockedKind: "question",
+            updatedAtMs: 40_001_000, statusSinceMs: nil
+        )
+        let oscLegacy = try makePaneInfo(
+            host: remoteHost, id: 23, status: "NeedsInput", permission: nil,
+            message: "Legacy permission?", blockedKind: "permission",
+            programId: "legacy-hook", updatedAtMs: 40_002_000, statusSinceMs: nil
+        )
+        var activeInfos: [PaneInfo] = [qLegacy, oscLegacy]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        coord.refresh(now: t0)
+        XCTAssertEqual(coord.state.stack.count, 2)
+        coord.deferFront(restoreFocus: false)
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        // Disconnect suspends both using explicit .updatedAt provenance.
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertEqual(
+            coord.state.suspendedFallbackDeferrals[BringToMiddleState.FallbackKey(pane: qPane, kind: .question)]?.daemonMarker,
+            .updatedAt(40_001_000)
+        )
+        XCTAssertEqual(
+            coord.state.suspendedFallbackDeferrals[BringToMiddleState.FallbackKey(pane: oscPane, kind: .oscPermission)]?.daemonMarker,
+            .updatedAt(40_002_000)
+        )
+
+        // Unchanged legacy timestamps keep both deferred across reconnect.
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(10))
+        XCTAssertTrue(coord.state.stack.isEmpty)
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
+
+        // Increased updatedAtMs with identical wording reopens both cards.
+        let qLegacyNewer = try makePaneInfo(
+            host: remoteHost, id: 22, status: "NeedsInput", permission: nil,
+            message: "Legacy question?", blockedKind: "question",
+            updatedAtMs: 40_001_001, statusSinceMs: nil
+        )
+        let oscLegacyNewer = try makePaneInfo(
+            host: remoteHost, id: 23, status: "NeedsInput", permission: nil,
+            message: "Legacy permission?", blockedKind: "permission",
+            programId: "legacy-hook", updatedAtMs: 40_002_001, statusSinceMs: nil
+        )
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(15))
+        activeInfos = [qLegacyNewer, oscLegacyNewer]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(20))
+        XCTAssertEqual(Set(coord.state.stack.map(\.pane)), Set([qPane, oscPane]))
+    }
+
+    func testFallbackDaemonMarkerProvenanceMismatchDoesNotRestoreDeferral() throws {
+        let winCtrl = TerminalWindowController(
+            root: .leaf(PaneKey.local(941)),
+            focused: PaneKey.local(941),
+            zoomed: nil,
+            title: "Reconnect Marker Provenance",
+            contentSize: NSSize(width: 500, height: 320)
+        )
+        defer { winCtrl.window?.close() }
+
+        let remoteHost = "remote-marker-provenance"
+        let qPane = PaneKey(remoteHost, 24)
+        let t0 = Date(timeIntervalSince1970: 41_000)
+        var connected = Set<HostId>([remoteHost])
+        let qUpdatedAt = try makePaneInfo(
+            host: remoteHost, id: 24, status: "NeedsInput", permission: nil,
+            message: "Same timestamp?", blockedKind: "question",
+            updatedAtMs: 1_000, statusSinceMs: nil
+        )
+        let qStatusSince = try makePaneInfo(
+            host: remoteHost, id: 24, status: "NeedsInput", permission: nil,
+            message: "Same timestamp?", blockedKind: "question",
+            updatedAtMs: 1_000, statusSinceMs: 1_000
+        )
+        var activeInfos: [PaneInfo] = [qUpdatedAt]
+
+        let coord = makeReconnectCoordinator(
+            host: remoteHost,
+            controller: winCtrl,
+            connected: { connected },
+            infos: { activeInfos },
+            prompts: { [:] }
+        )
+        defer { coord.cancelFlushTimer() }
+
+        coord.refresh(now: t0)
+        coord.deferFront(restoreFocus: false)
+        XCTAssertTrue(coord.state.stack.isEmpty)
+
+        connected.remove(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertEqual(
+            coord.state.suspendedFallbackDeferrals[BringToMiddleState.FallbackKey(pane: qPane, kind: .question)]?.daemonMarker,
+            .updatedAt(1_000)
+        )
+
+        // Daemon upgraded to report statusSinceMs with the same numeric value -> must NOT match .updatedAt(1_000).
+        activeInfos = [qStatusSince]
+        connected.insert(remoteHost)
+        coord.refresh(now: t0.addingTimeInterval(10))
+        XCTAssertEqual(coord.state.stack.map(\.pane), [qPane])
+        XCTAssertEqual(coord.state.frontCard?.daemonMarker, .statusSince(1_000))
+        XCTAssertTrue(coord.state.suspendedFallbackDeferrals.isEmpty)
     }
 
     func testRemoteWaitingCardsHiddenWhileReconciliationPending() throws {
