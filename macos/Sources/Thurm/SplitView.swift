@@ -255,23 +255,50 @@ final class TabContentView: NSView {
 
     init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
          floatingBrowsers: [FloatingBrowser] = [], floatingPluginBlocks: [FloatingPluginBlock] = [],
+         floatingOrder: [FloatingSurfaceRef]? = nil,
          floatingHidden: Bool = false, focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
-         focusedPluginBlock: String? = nil, zoomedPluginBlock: String? = nil) {
+         focusedPluginBlock: String? = nil, focusedPluginBlockHost: String? = nil,
+         zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil) {
         self.root = root
         let tiledSurfaces = root.surfaces
         var seen = Set(tiledSurfaces)
         let paneCards = floating.filter { seen.insert(.pane($0.pane)).inserted }.map(FloatingCard.init)
         let browserCards = floatingBrowsers.filter { seen.insert(.browser($0.id)).inserted }.map(FloatingCard.init)
         let blockCards = floatingPluginBlocks.filter { seen.insert(.pluginBlock($0.key)).inserted }.map(FloatingCard.init)
-        var initialCards = paneCards + browserCards + blockCards
+        let defaultCards = paneCards + browserCards + blockCards
+        var initialCards: [FloatingCard]
+        if let floatingOrder, !floatingOrder.isEmpty {
+            let byKey = Dictionary(defaultCards.map { ($0.surfaceKey, $0) }, uniquingKeysWith: { first, _ in first })
+            var ordered: [FloatingCard] = []
+            var placed = Set<SurfaceKey>()
+            for ref in floatingOrder {
+                let key = ref.surfaceKey
+                if let card = byKey[key], placed.insert(key).inserted {
+                    ordered.append(card)
+                }
+            }
+            for card in defaultCards where placed.insert(card.surfaceKey).inserted {
+                ordered.append(card)
+            }
+            initialCards = ordered
+        } else {
+            initialCards = defaultCards
+        }
         let initialFloatingHidden = floatingHidden && !initialCards.isEmpty
         // Hidden and minimized cards don't take the focus.
         if initialFloatingHidden { seen = Set(tiledSurfaces) }
         for card in initialCards where card.minimized { seen.remove(card.surfaceKey) }
+        let resolveBlockKey: (String, String?, [PluginBlockSpec]) -> PluginBlockKey? = { id, host, specs in
+            if let host {
+                let target = PluginBlockKey(host: host, id: id)
+                return specs.first(where: { $0.key == target })?.key
+            }
+            return specs.first(where: { $0.id == id && $0.host == nil })?.key
+                ?? specs.first(where: { $0.id == id })?.key
+        }
         let initialFocus: SurfaceKey
         if let fpb = focusedPluginBlock,
-           let key = initialCards.compactMap(\.pluginBlockSpec).first(where: { $0.id == fpb })?.key
-               ?? root.pluginBlocks.first(where: { $0.id == fpb })?.key,
+           let key = resolveBlockKey(fpb, focusedPluginBlockHost, initialCards.compactMap(\.pluginBlockSpec) + root.pluginBlocks),
            seen.contains(.pluginBlock(key)) {
             initialFocus = .pluginBlock(key)
         } else if let fb = focusedBrowser, seen.contains(.browser(fb)) {
@@ -291,7 +318,7 @@ final class TabContentView: NSView {
         self.focusedSurface = initialFocus
         self.lastTiledSurfaceFocus = tiledSurfaces.contains(initialFocus) ? initialFocus : tiledSurfaces.first
         if let zpb = zoomedPluginBlock,
-           let key = root.pluginBlocks.first(where: { $0.id == zpb })?.key,
+           let key = resolveBlockKey(zpb, zoomedPluginBlockHost, root.pluginBlocks),
            root.containsSurface(.pluginBlock(key)) {
             self.zoomedSurface = .pluginBlock(key)
         } else if let zb = zoomedBrowser, root.containsBrowser(zb) {
@@ -487,8 +514,16 @@ final class TabContentView: NSView {
         }
         for spec in allBlockSpecs where blockControllers[spec.key] == nil {
             let initial = Extensions.shared.pluginBlock(id: spec.id, host: spec.effectiveHost)
-            let ctrl = PluginBlockPaneController(spec: spec, initialInfo: initial)
+            let unavailable = initial == nil && Extensions.shared.hasLoadedBlocks(host: spec.effectiveHost)
+            let ctrl = PluginBlockPaneController(
+                spec: spec,
+                initialInfo: initial,
+                initiallyUnavailable: unavailable
+            )
             ctrl.onClose = { blockId in
+                SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
+            }
+            ctrl.onDismissUnavailable = { blockId in
                 SessionManager.shared.removePluginBlockFromUI(id: blockId, host: spec.effectiveHost)
             }
             blockControllers[spec.key] = ctrl
@@ -1460,19 +1495,55 @@ final class TabContentView: NSView {
     /// while preserving existing `TerminalView`s and `BrowserPaneController`s.
     func applyLayout(_ tab: TabLayout) {
         let newRoot = SplitNode(layout: tab.root)
-        let incomingCards = (tab.floating ?? []).map(FloatingCard.init)
-            + (tab.floatingBrowsers ?? []).map(FloatingCard.init)
-            + (tab.floatingPluginBlocks ?? []).map(FloatingCard.init)
+        let incomingPaneCards = (tab.floating ?? []).map(FloatingCard.init)
+        let incomingBrowserCards = (tab.floatingBrowsers ?? []).map(FloatingCard.init)
+        let incomingBlockCards = (tab.floatingPluginBlocks ?? []).map(FloatingCard.init)
+        let incomingCards = incomingPaneCards + incomingBrowserCards + incomingBlockCards
         let incomingByKey = Dictionary(incomingCards.map { ($0.surfaceKey, $0) }, uniquingKeysWith: { first, _ in first })
         var newFloating: [FloatingCard] = []
         var seenIncoming = Set<SurfaceKey>()
-        for existing in floating {
-            guard let updated = incomingByKey[existing.surfaceKey] else { continue }
-            newFloating.append(updated)
-            seenIncoming.insert(existing.surfaceKey)
-        }
-        for card in incomingCards where seenIncoming.insert(card.surfaceKey).inserted {
-            newFloating.append(card)
+        if let order = tab.floatingOrder, !order.isEmpty {
+            for ref in order {
+                let key = ref.surfaceKey
+                if let updated = incomingByKey[key], seenIncoming.insert(key).inserted {
+                    newFloating.append(updated)
+                }
+            }
+            for card in incomingCards where seenIncoming.insert(card.surfaceKey).inserted {
+                newFloating.append(card)
+            }
+        } else {
+            // Preserve the incoming order within each card type; use the existing stack only to
+            // interleave across types when no cross-type `floatingOrder` was supplied.
+            var paneQueue = incomingPaneCards
+            var browserQueue = incomingBrowserCards
+            var blockQueue = incomingBlockCards
+            var pi = 0, bi = 0, ki = 0
+            for existing in floating {
+                switch existing.target {
+                case .pane:
+                    while pi < paneQueue.count && !seenIncoming.insert(paneQueue[pi].surfaceKey).inserted { pi += 1 }
+                    if pi < paneQueue.count {
+                        newFloating.append(paneQueue[pi]); pi += 1
+                    }
+                case .browser:
+                    while bi < browserQueue.count && !seenIncoming.insert(browserQueue[bi].surfaceKey).inserted { bi += 1 }
+                    if bi < browserQueue.count {
+                        newFloating.append(browserQueue[bi]); bi += 1
+                    }
+                case .pluginBlock:
+                    while ki < blockQueue.count && !seenIncoming.insert(blockQueue[ki].surfaceKey).inserted { ki += 1 }
+                    if ki < blockQueue.count {
+                        newFloating.append(blockQueue[ki]); ki += 1
+                    }
+                }
+            }
+            for card in incomingCards where seenIncoming.insert(card.surfaceKey).inserted {
+                newFloating.append(card)
+            }
+            paneQueue.removeAll()
+            browserQueue.removeAll()
+            blockQueue.removeAll()
         }
         let newFloatingHidden = (tab.floatingHidden ?? false) && !newFloating.isEmpty
         let newZoomed = tab.zoomedSurface.flatMap { newRoot.containsSurface($0) ? $0 : nil }
@@ -2330,17 +2401,23 @@ final class TabContentView: NSView {
         let floatingPanes = floating.compactMap(\.savedPane)
         let floatingBrowsers = floating.compactMap(\.savedBrowser)
         let floatingPluginBlocks = floating.compactMap(\.savedPluginBlock)
+        let floatingOrder = floating.map(\.floatingSurfaceRef)
+        let focusedBlockKey = focusedSurface.pluginBlockKey
+        let zoomedBlockKey = zoomedSurface?.pluginBlockKey
         return TabLayout(title: title, root: root.layoutNode, focused: focusedPane.id, zoomed: zoomedPane?.id,
                          handoff: resolvedHandoff,
                          wall: resolvedWall,
                          floating: floatingPanes.isEmpty ? nil : floatingPanes,
                          floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
                          floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
+                         floatingOrder: floatingOrder.isEmpty ? nil : floatingOrder,
                          floatingHidden: floatingHidden ? true : nil,
                          focusedBrowser: focusedSurface.browserID,
                          zoomedBrowser: zoomedSurface?.browserID,
-                         focusedPluginBlock: focusedSurface.pluginBlockID,
-                         zoomedPluginBlock: zoomedSurface?.pluginBlockID,
+                         focusedPluginBlock: focusedBlockKey?.id,
+                         focusedPluginBlockHost: focusedBlockKey?.host,
+                         zoomedPluginBlock: zoomedBlockKey?.id,
+                         zoomedPluginBlockHost: zoomedBlockKey?.host,
                          pinned: resolvedPinned == true ? true : nil,
                          muted: resolvedMuted == true ? true : nil,
                          unread: resolvedUnread == true ? true : nil)

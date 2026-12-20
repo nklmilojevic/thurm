@@ -133,12 +133,8 @@ extension SessionManager {
         var created: [TerminalWindowController] = []
         withWorkspaceSwitchBatch {
             for tab in w.tabs {
-                let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
-                                       title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
-                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
+                let c = makeController(tabs: [TabItem(layout: tab)], frame: frame)
                 c.workspaceID = ws?.id ?? 0
-                c.adopt(tab)
                 if let prev = created.last {
                     attachAsTab(c, to: prev)
                 } else {
@@ -655,20 +651,8 @@ extension SessionManager {
                     reconciled.append(controller)
                     previous = controller
                 } else {
-                    let created = makeController(
-                        root: SplitNode(layout: newTab.root),
-                        focused: newTab.focusedKey,
-                        zoomed: newTab.zoomedKey,
-                        title: newTab.title,
-                        frame: nil,
-                        floating: newTab.floating,
-                        floatingBrowsers: newTab.floatingBrowsers,
-                        floatingHidden: newTab.floatingHidden,
-                        focusedBrowser: newTab.focusedBrowser,
-                        zoomedBrowser: newTab.zoomedBrowser
-                    )
+                    let created = makeController(tabs: [TabItem(layout: newTab)], frame: nil)
                     created.workspaceID = wsID
-                    created.adopt(newTab)
                     attachAsTab(created, to: previous)
                     created.updateTitle()
                     reconciled.append(created)

@@ -71,11 +71,14 @@ pub struct Ext {
     registry: Mutex<Registry>,
     widgets: Mutex<widgets::WidgetRegistry>,
     blocks: Mutex<blocks::BlockRegistry>,
+    /// Held across registry mutation and notice enqueueing for block lifecycle changes so close
+    /// and reopen notices for a reused ID stay strictly ordered. Never held during disk I/O.
+    blocks_lifecycle_lock: Mutex<()>,
+    blocks_save_lock: Mutex<()>,
     lenses: Mutex<lenses::LensRegistry>,
     /// Serializes lens cache mutations with `LENS_UPDATED` / `LENS_CLEARED` broadcasts so a
     /// stale update can never follow a pane close or clear. Acquired BEFORE `lenses`.
     lenses_notice_lock: Mutex<()>,
-    blocks_save_lock: Mutex<()>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
     pending: Mutex<HashMap<u64, Pending>>,
@@ -324,7 +327,7 @@ impl Daemon {
     /// get collision-free ephemeral instance scopes that never persist or restore from
     /// `blocks.json`.
     fn block_plugin_scope(&self, client: &Client) -> (String, bool) {
-        if self.plugins.is_script_client(client.id) {
+        if client.is_script.load(Ordering::Relaxed) {
             return (format!("script#{}", client.id), false);
         }
         if let Some(p) = client.plugin.lock().as_ref() {
@@ -334,7 +337,7 @@ impl Daemon {
     }
 
     fn block_close_caller_plugin(&self, client: &Client) -> Option<String> {
-        if self.plugins.is_script_client(client.id) {
+        if client.is_script.load(Ordering::Relaxed) {
             return Some(format!("script#{}", client.id));
         }
         client.plugin.lock().as_ref().map(|p| format!("plugin:{p}"))
@@ -1159,6 +1162,7 @@ impl Daemon {
             method::BLOCKS_DEFINE => {
                 let def: ext::BlockTypeDef = params(p)?;
                 let (plugin, persistable) = self.block_plugin_scope(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let (types_notice, restored) = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -1184,6 +1188,7 @@ impl Daemon {
             method::BLOCKS_UNDEFINE => {
                 let id = str_param(&p, "id")?;
                 let (plugin, _) = self.block_plugin_scope(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let removed = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -1210,6 +1215,7 @@ impl Daemon {
             }
             method::BLOCKS_OPEN => {
                 let open: ext::BlockOpenParams = params(p)?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
                 let opened = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
@@ -1239,32 +1245,56 @@ impl Daemon {
                 let close: ext::BlockCloseParams = params(p)?;
                 let caller_plugin = self.block_close_caller_plugin(client);
                 let (closed, persist_needed) = {
+                    let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                    let (closed, persist_needed) = {
+                        let mut blocks = self.ext.blocks.lock();
+                        if client.gone.load(Ordering::SeqCst) {
+                            return Err("this client was disconnected".into());
+                        }
+                        blocks.close_block(
+                            client.id,
+                            caller_plugin.as_deref(),
+                            &close.id,
+                            std::time::Instant::now(),
+                        )?
+                    };
+                    if let Some(ref c) = closed {
+                        self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c.notice));
+                        if let Some(owner) = self.live_client(c.owner_client_id) {
+                            send_ext(&owner, notice::BLOCK_INVOKE_CLOSE, &json!(c.invoke));
+                        }
+                    }
+                    (closed, persist_needed)
+                };
+                if persist_needed {
+                    self.persist_blocks()?;
+                }
+                Ok(json!({ "closed": closed.is_some() }))
+            }
+            method::BLOCKS_READY => {
+                let id = str_param(&p, "id")?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let (info, owner_client_id, drained) = {
                     let mut blocks = self.ext.blocks.lock();
                     if client.gone.load(Ordering::SeqCst) {
                         return Err("this client was disconnected".into());
                     }
-                    blocks.close_block(
-                        client.id,
-                        caller_plugin.as_deref(),
-                        &close.id,
-                        std::time::Instant::now(),
-                    )?
+                    blocks.mark_ready(client.id, id)?
                 };
-                if let Some(closed) = closed {
-                    self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(closed.notice));
-                    if let Some(owner) = self.live_client(closed.owner_client_id) {
-                        send_ext(&owner, notice::BLOCK_INVOKE_CLOSE, &json!(closed.invoke));
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                if let Some(owner) = self.live_client(owner_client_id) {
+                    for item in drained {
+                        match item {
+                            blocks::PendingBlockDispatch::Event(ev) => {
+                                send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(ev));
+                            }
+                            blocks::PendingBlockDispatch::Key(k) => {
+                                send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(k));
+                            }
+                        }
                     }
-                    if persist_needed {
-                        self.persist_blocks()?;
-                    }
-                    Ok(json!({ "closed": true }))
-                } else {
-                    if persist_needed {
-                        self.persist_blocks()?;
-                    }
-                    Ok(json!({ "closed": false }))
                 }
+                Ok(json!({ "ok": true, "seq": info.updated_seq }))
             }
             method::BLOCKS_LIST => {
                 let list = self.ext.blocks.lock().list_blocks();
@@ -1291,32 +1321,44 @@ impl Daemon {
             method::BLOCKS_EVENT => {
                 let ev: ext::BlockEventParams = params(p)?;
                 let source = self.ext_source(client);
-                let dispatched = self.ext.blocks.lock().dispatch_event(
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let outcome = self.ext.blocks.lock().dispatch_event(
                     client.id,
                     ev,
                     source,
                     std::time::Instant::now(),
                 )?;
-                let owner = self
-                    .live_client(dispatched.owner_client_id)
-                    .ok_or("block owner disconnected")?;
-                send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(dispatched.invoke));
-                Ok(json!({ "ok": true }))
+                match outcome {
+                    blocks::DispatchOutcome::SendNow(dispatched) => {
+                        let owner = self
+                            .live_client(dispatched.owner_client_id)
+                            .ok_or("block owner disconnected")?;
+                        send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(dispatched.invoke));
+                        Ok(json!({ "ok": true }))
+                    }
+                    blocks::DispatchOutcome::Queued => Ok(json!({ "ok": true, "queued": true })),
+                }
             }
             method::BLOCKS_KEY => {
                 let key: ext::BlockKeyParams = params(p)?;
                 let source = self.ext_source(client);
-                let dispatched = self.ext.blocks.lock().dispatch_key(
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let outcome = self.ext.blocks.lock().dispatch_key(
                     client.id,
                     key,
                     source,
                     std::time::Instant::now(),
                 )?;
-                let owner = self
-                    .live_client(dispatched.owner_client_id)
-                    .ok_or("block owner disconnected")?;
-                send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(dispatched.invoke));
-                Ok(json!({ "ok": true }))
+                match outcome {
+                    blocks::DispatchOutcome::SendNow(dispatched) => {
+                        let owner = self
+                            .live_client(dispatched.owner_client_id)
+                            .ok_or("block owner disconnected")?;
+                        send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(dispatched.invoke));
+                        Ok(json!({ "ok": true }))
+                    }
+                    blocks::DispatchOutcome::Queued => Ok(json!({ "ok": true, "queued": true })),
+                }
             }
             method::BLOCKS_STATE_SAVE => {
                 if widgets::json_exceeds_bytes(&p, ext::BLOCK_MAX_SAVED_STATE_BYTES + 256) {
@@ -2205,17 +2247,28 @@ impl Daemon {
         if let Some(notice) = removed_widgets {
             self.broadcast_widgets_changed(&notice);
         }
-        let gone_blocks = self.ext.blocks.lock().client_gone(client);
+        let gone_blocks = {
+            let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+            let gone_blocks = self.ext.blocks.lock().client_gone(client);
+            for d in &gone_blocks.disconnected {
+                let mut payload = json!(d);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("reloading".into(), json!(true));
+                }
+                self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &payload);
+            }
+            for c in &gone_blocks.closed {
+                self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c));
+            }
+            if let Some(ref tc) = gone_blocks.types_changed {
+                self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(tc));
+            }
+            gone_blocks
+        };
         if gone_blocks.persist_needed
             && let Err(e) = self.persist_blocks()
         {
             log::warn!("{e}");
-        }
-        for c in gone_blocks.closed {
-            self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c));
-        }
-        if let Some(tc) = gone_blocks.types_changed {
-            self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(tc));
         }
         self.ext.lenses.lock().client_gone(client);
     }
@@ -2231,18 +2284,31 @@ impl Daemon {
     fn persist_blocks(&self) -> Result<(), String> {
         // Lock order: blocks_save_lock -> blocks (brief snapshot only, released before disk I/O).
         // Serializing the snapshot after acquiring blocks_save_lock prevents stale-snapshot overwrites
-        // and keeps `on_disk` consistent with what was actually written.
+        // and publishes `pending_on_disk` before releasing the registry lock for I/O.
         let _guard = self.ext.blocks_save_lock.lock();
         let (bytes, keys) = self
             .ext
             .blocks
             .lock()
-            .snapshot_persisted()
+            .snapshot_persisted_for_write()
             .map_err(|e| format!("failed to encode plugin blocks: {e}"))?;
-        blocks::write_blocks_file(&self.state_dir, &bytes)
-            .map_err(|e| format!("failed to persist plugin blocks: {e}"))?;
-        self.ext.blocks.lock().mark_persisted_on_disk(keys);
-        Ok(())
+        match blocks::write_blocks_file(&self.state_dir, &bytes) {
+            Ok(()) => {
+                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                Ok(())
+            }
+            Err(blocks::WriteBlocksError::PostRenameSync(e)) => {
+                // Rename succeeded, so the new snapshot IS live on disk.
+                self.ext.blocks.lock().finish_persisted_write(keys, true);
+                Err(format!(
+                    "failed to sync plugin blocks directory after rename: {e}"
+                ))
+            }
+            Err(blocks::WriteBlocksError::PreRename(e)) => {
+                self.ext.blocks.lock().finish_persisted_write(keys, false);
+                Err(format!("failed to persist plugin blocks: {e}"))
+            }
+        }
     }
 
     fn broadcast_blocks_notice(&self, name: &str, payload: &Value) {

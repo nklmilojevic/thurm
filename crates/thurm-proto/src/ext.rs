@@ -175,6 +175,8 @@ pub mod method {
     pub const BLOCKS_KEY: &str = "blocks.key";
     /// [`super::BlockStateSaveParams`]: persist bounded JSON state for a live plugin block.
     pub const BLOCKS_STATE_SAVE: &str = "blocks.state_save";
+    /// `{id}`: mark a block instance ready to receive queued and live user interactions.
+    pub const BLOCKS_READY: &str = "blocks.ready";
     /// [`super::LensDef`]: register or update a declarative command lens owned by the caller.
     pub const LENSES_DEFINE: &str = "lenses.define";
     /// `{id}`: unregister a command lens owned by the caller.
@@ -1486,6 +1488,9 @@ pub struct BlockTypeDef {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// When true, the daemon buffers interactions until the owner signals [`method::BLOCKS_READY`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_input: bool,
 }
 
 /// Registered full-pane plugin block type returned by [`method::BLOCKS_TYPES`].
@@ -1609,6 +1614,12 @@ pub struct BlockInfo {
     pub nodes: Vec<WidgetNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dock: Vec<WidgetNode>,
+    /// Whether the block has completed at least one successful render (even if empty).
+    #[serde(default)]
+    pub has_rendered: bool,
+    /// Whether the block is still running its startup `init` gate before accepting live input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initializing: bool,
     pub updated_seq: u64,
 }
 

@@ -97,7 +97,7 @@ pub fn frames(root: &LayoutNode) -> Vec<(PaneId, NormRect)> {
             LayoutNode::Pane { .. }
             | LayoutNode::Browser { .. }
             | LayoutNode::PluginBlock { .. }
-            | LayoutNode::Unknown => {}
+            | LayoutNode::Unknown(_) => {}
             LayoutNode::Split {
                 dir,
                 ratio,
@@ -290,7 +290,7 @@ mod tests {
                 LayoutNode::Pane { .. }
                 | LayoutNode::Browser { .. }
                 | LayoutNode::PluginBlock { .. }
-                | LayoutNode::Unknown => node.clone(),
+                | LayoutNode::Unknown(_) => node.clone(),
                 LayoutNode::Split {
                     dir,
                     ratio,

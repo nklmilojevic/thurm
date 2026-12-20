@@ -6,7 +6,7 @@
 //! - Never perform disk I/O while holding `Ext::blocks`.
 //! - Never acquire `Daemon::clients` or `Daemon::panes` while holding `Ext::blocks`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -65,15 +65,53 @@ struct PersistedBlocksFile {
     blocks: Vec<PersistedBlock>,
 }
 
+/// Maximum interactions buffered while a `defer_input` block finishes startup `init`.
+pub(super) const BLOCK_MAX_PENDING_INPUTS: usize = 64;
+
+#[derive(Debug)]
+pub(super) enum WriteBlocksError {
+    /// Failed before `renameat`; the previous `blocks.json` remains intact on disk.
+    PreRename(io::Error),
+    /// `renameat` succeeded (new snapshot is live), but `fsync(dir_fd)` failed.
+    PostRenameSync(io::Error),
+}
+
+impl std::fmt::Display for WriteBlocksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreRename(e) => write!(f, "{e}"),
+            Self::PostRenameSync(e) => write!(f, "directory sync after rename failed: {e}"),
+        }
+    }
+}
+
+enum PendingBlockInput {
+    Event(BlockInvokeEvent),
+    Key(BlockInvokeKey),
+}
+
+pub(super) enum PendingBlockDispatch {
+    Event(BlockInvokeEvent),
+    Key(BlockInvokeKey),
+}
+
+pub(super) enum DispatchOutcome<T> {
+    SendNow(T),
+    Queued,
+}
+
 struct BlockTypeRecord {
     owner_client_id: u64,
     persistable: bool,
+    defer_input: bool,
     info: BlockTypeInfo,
 }
 
 struct BlockRecord {
     owner_client_id: u64,
     persistable: bool,
+    ready: bool,
+    pending_inputs: VecDeque<PendingBlockInput>,
     info: BlockInfo,
     args: Value,
     saved: Value,
@@ -108,6 +146,9 @@ pub(super) struct DispatchedBlockKey {
 pub(super) struct ClientGoneBlocks {
     pub(super) types_changed: Option<BlockTypesChangedNotice>,
     pub(super) closed: Vec<BlockClosedNotice>,
+    /// Retained persisted blocks whose owning plugin stopped; UI marks disconnected without
+    /// deleting layout placement or saved state.
+    pub(super) disconnected: Vec<BlockClosedNotice>,
     pub(super) persist_needed: bool,
 }
 
@@ -120,10 +161,17 @@ pub(super) struct BlockRegistry {
     /// Keyed by `(plugin, id)` so one plugin can never overwrite another plugin's persisted state.
     persisted: BTreeMap<(String, String), PersistedBlock>,
     /// Keys last confirmed written to `blocks.json` on disk (loaded at startup or after a
-    /// successful `write_blocks_file`). Ensures closing a block that hit disk always rewrites
-    /// the snapshot, including after a prior failed persist.
+    /// successful `write_blocks_file` rename). Ensures closing a block that hit disk always
+    /// rewrites the snapshot, including after a prior failed persist.
     on_disk: BTreeSet<(String, String)>,
+    /// Keys included in an in-flight snapshot captured under `blocks_save_lock` whose disk write
+    /// has not finished yet. Closing any key here still requests a rewrite after the write ends.
+    pending_on_disk: Option<BTreeSet<(String, String)>>,
+    /// Rate limit budget for lifecycle mutations (`define`, `undefine`, `open`, `close`, `render`,
+    /// `save_state`). Kept separate from interaction traffic so key repeat cannot block closing.
     rate_limits: HashMap<u64, TokenBucket>,
+    /// Separate per-client rate limit budget for `dispatch_key` and `dispatch_event`.
+    interaction_rate_limits: HashMap<u64, TokenBucket>,
     seq: u64,
 }
 
@@ -161,6 +209,16 @@ impl BlockRegistry {
         bucket
             .take(now)
             .map_err(|_| "block update rate limit exceeded".into())
+    }
+
+    fn take_interaction_rate_token(&mut self, client_id: u64, now: Instant) -> Result<(), String> {
+        let bucket = self
+            .interaction_rate_limits
+            .entry(client_id)
+            .or_insert_with(|| TokenBucket::new(now));
+        bucket
+            .take(now)
+            .map_err(|_| "block interaction rate limit exceeded".into())
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -214,8 +272,45 @@ impl BlockRegistry {
         Ok((bytes, keys))
     }
 
+    pub(super) fn snapshot_persisted_for_write(
+        &mut self,
+    ) -> Result<(Vec<u8>, BTreeSet<PersistedBlockKey>), String> {
+        let (bytes, keys) = self.snapshot_persisted()?;
+        self.pending_on_disk = Some(keys.clone());
+        Ok((bytes, keys))
+    }
+
+    pub(super) fn finish_persisted_write(
+        &mut self,
+        keys: BTreeSet<(String, String)>,
+        committed: bool,
+    ) {
+        self.pending_on_disk = None;
+        if committed {
+            self.on_disk = keys;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn mark_persisted_on_disk(&mut self, keys: BTreeSet<(String, String)>) {
+        self.pending_on_disk = None;
         self.on_disk = keys;
+    }
+
+    fn key_on_or_pending_disk(&self, key: &PersistedBlockKey) -> bool {
+        self.on_disk.contains(key)
+            || self
+                .pending_on_disk
+                .as_ref()
+                .is_some_and(|pending| pending.contains(key))
+    }
+
+    fn id_on_or_pending_disk(&self, id: &str) -> bool {
+        self.on_disk.iter().any(|(_, pid)| pid == id)
+            || self
+                .pending_on_disk
+                .as_ref()
+                .is_some_and(|pending| pending.iter().any(|(_, pid)| pid == id))
     }
 
     #[cfg(test)]
@@ -242,6 +337,7 @@ impl BlockRegistry {
                 ));
             }
         }
+        let defer_input = def.defer_input;
         let info = BlockTypeInfo {
             plugin: plugin.clone(),
             id: def.id.clone(),
@@ -254,6 +350,7 @@ impl BlockRegistry {
             BlockTypeRecord {
                 owner_client_id: client_id,
                 persistable,
+                defer_input,
                 info,
             },
         );
@@ -299,6 +396,8 @@ impl BlockRegistry {
                 pane: p.pane,
                 nodes: Vec::new(),
                 dock: Vec::new(),
+                has_rendered: false,
+                initializing: defer_input,
                 updated_seq: seq,
             };
             let init = BlockInvokeInit {
@@ -314,6 +413,8 @@ impl BlockRegistry {
                 BlockRecord {
                     owner_client_id: client_id,
                     persistable: true,
+                    ready: !defer_input,
+                    pending_inputs: VecDeque::new(),
                     info: binfo.clone(),
                     args: p.args,
                     saved: p.saved,
@@ -428,6 +529,7 @@ impl BlockRegistry {
 
         let owner_client_id = type_rec.owner_client_id;
         let persistable = type_rec.persistable;
+        let defer_input = type_rec.defer_input;
         let plugin = type_rec.info.plugin.clone();
         let default_title = type_rec.info.title.clone();
         let default_icon = type_rec.info.icon.clone();
@@ -514,6 +616,8 @@ impl BlockRegistry {
             pane: params.pane,
             nodes: Vec::new(),
             dock: Vec::new(),
+            has_rendered: false,
+            initializing: defer_input,
             updated_seq: seq,
         };
         let init = BlockInvokeInit {
@@ -529,6 +633,8 @@ impl BlockRegistry {
             BlockRecord {
                 owner_client_id,
                 persistable,
+                ready: !defer_input,
+                pending_inputs: VecDeque::new(),
                 info: info.clone(),
                 args,
                 saved,
@@ -579,19 +685,19 @@ impl BlockRegistry {
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
                 let removed = self.persisted.remove(&key).is_some();
-                removed || self.on_disk.contains(&key)
+                removed || self.key_on_or_pending_disk(&key)
             } else {
                 let before = self.persisted.len();
                 self.persisted.retain(|(_, pid), _| pid != id);
                 let removed = self.persisted.len() != before;
-                removed || self.on_disk.iter().any(|(_, pid)| pid == id)
+                removed || self.id_on_or_pending_disk(id)
             };
             return Ok((None, persist_needed));
         };
 
         let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
         let removed_persisted = self.persisted.remove(&pkey).is_some();
-        let persist_needed = removed_persisted || self.on_disk.contains(&pkey);
+        let persist_needed = removed_persisted || self.key_on_or_pending_disk(&pkey);
         let seq = self.next_seq();
         let closed = ClosedBlock {
             owner_client_id: rec.owner_client_id,
@@ -633,8 +739,37 @@ impl BlockRegistry {
         }
         rec.info.nodes = params.nodes;
         rec.info.dock = params.dock;
+        rec.info.has_rendered = true;
         rec.info.updated_seq = seq;
         Ok(rec.info.clone())
+    }
+
+    pub(super) fn mark_ready(
+        &mut self,
+        client_id: u64,
+        id: &str,
+    ) -> Result<(BlockInfo, u64, Vec<PendingBlockDispatch>), String> {
+        validate_widget_id(id)?;
+        let seq = self.next_seq();
+        let rec = self
+            .blocks
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown block {id:?}"))?;
+        if rec.owner_client_id != client_id {
+            return Err("only the owning plugin may mark this block ready".into());
+        }
+        rec.ready = true;
+        rec.info.initializing = false;
+        rec.info.updated_seq = seq;
+        let drained = rec
+            .pending_inputs
+            .drain(..)
+            .map(|item| match item {
+                PendingBlockInput::Event(ev) => PendingBlockDispatch::Event(ev),
+                PendingBlockInput::Key(k) => PendingBlockDispatch::Key(k),
+            })
+            .collect();
+        Ok((rec.info.clone(), rec.owner_client_id, drained))
     }
 
     /// Saves `params.state` for a live block. Returns `true` when the block is persistable and
@@ -699,22 +834,31 @@ impl BlockRegistry {
         params: BlockEventParams,
         source: String,
         now: Instant,
-    ) -> Result<DispatchedBlockEvent, String> {
+    ) -> Result<DispatchOutcome<DispatchedBlockEvent>, String> {
         validate_block_event_params(&params)?;
-        self.take_rate_token(caller_client_id, now)?;
+        self.take_interaction_rate_token(caller_client_id, now)?;
         let rec = self
             .blocks
-            .get(&params.id)
+            .get_mut(&params.id)
             .ok_or_else(|| format!("unknown block {:?}", params.id))?;
-        Ok(DispatchedBlockEvent {
+        let invoke = BlockInvokeEvent {
+            id: rec.info.id.clone(),
+            kind: rec.info.kind.clone(),
+            event: params,
+            source,
+        };
+        if !rec.ready {
+            if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
+                return Err("block is busy initializing; try again shortly".into());
+            }
+            rec.pending_inputs
+                .push_back(PendingBlockInput::Event(invoke));
+            return Ok(DispatchOutcome::Queued);
+        }
+        Ok(DispatchOutcome::SendNow(DispatchedBlockEvent {
             owner_client_id: rec.owner_client_id,
-            invoke: BlockInvokeEvent {
-                id: rec.info.id.clone(),
-                kind: rec.info.kind.clone(),
-                event: params,
-                source,
-            },
-        })
+            invoke,
+        }))
     }
 
     pub(super) fn dispatch_key(
@@ -723,27 +867,37 @@ impl BlockRegistry {
         params: BlockKeyParams,
         source: String,
         now: Instant,
-    ) -> Result<DispatchedBlockKey, String> {
+    ) -> Result<DispatchOutcome<DispatchedBlockKey>, String> {
         validate_block_key_params(&params)?;
-        self.take_rate_token(caller_client_id, now)?;
+        self.take_interaction_rate_token(caller_client_id, now)?;
         let rec = self
             .blocks
-            .get(&params.id)
+            .get_mut(&params.id)
             .ok_or_else(|| format!("unknown block {:?}", params.id))?;
-        Ok(DispatchedBlockKey {
+        let invoke = BlockInvokeKey {
+            id: rec.info.id.clone(),
+            kind: rec.info.kind.clone(),
+            key: params.key,
+            modifiers: params.modifiers,
+            source,
+        };
+        if !rec.ready {
+            if rec.pending_inputs.len() >= BLOCK_MAX_PENDING_INPUTS {
+                return Err("block is busy initializing; try again shortly".into());
+            }
+            rec.pending_inputs
+                .push_back(PendingBlockInput::Key(invoke));
+            return Ok(DispatchOutcome::Queued);
+        }
+        Ok(DispatchOutcome::SendNow(DispatchedBlockKey {
             owner_client_id: rec.owner_client_id,
-            invoke: BlockInvokeKey {
-                id: rec.info.id.clone(),
-                kind: rec.info.kind.clone(),
-                key: params.key,
-                modifiers: params.modifiers,
-                source,
-            },
-        })
+            invoke,
+        }))
     }
 
     pub(super) fn client_gone(&mut self, client_id: u64) -> ClientGoneBlocks {
         self.rate_limits.remove(&client_id);
+        self.interaction_rate_limits.remove(&client_id);
         let mut removed_plugin: Option<String> = None;
         let before_types = self.types.len();
         self.types.retain(|(cid, _), rec| {
@@ -772,11 +926,12 @@ impl BlockRegistry {
             .map(|(bid, _)| bid.clone())
             .collect();
         let mut closed = Vec::new();
+        let mut disconnected = Vec::new();
         let mut persist_needed = false;
         for bid in to_remove {
             if let Some(rec) = self.blocks.remove(&bid) {
                 let pkey = (rec.info.plugin.clone(), rec.info.id.clone());
-                let is_on_disk = self.on_disk.contains(&pkey);
+                let is_on_disk = self.key_on_or_pending_disk(&pkey);
                 let has_persisted = self.persisted.contains_key(&pkey);
                 let should_persist =
                     rec.persistable && (!rec.saved.is_null() || has_persisted || is_on_disk);
@@ -797,6 +952,12 @@ impl BlockRegistry {
                         },
                     );
                     persist_needed = true;
+                    disconnected.push(BlockClosedNotice {
+                        id: rec.info.id,
+                        plugin: rec.info.plugin,
+                        kind: rec.info.kind,
+                        seq: self.next_seq(),
+                    });
                 } else {
                     if is_on_disk {
                         persist_needed = true;
@@ -814,6 +975,7 @@ impl BlockRegistry {
         ClientGoneBlocks {
             types_changed,
             closed,
+            disconnected,
             persist_needed,
         }
     }
@@ -977,15 +1139,15 @@ fn ensure_private_state_dir(dir: &Path) -> io::Result<()> {
 /// Atomically writes `bytes` to `<state_dir>/blocks.json` using `openat` (`O_CREAT | O_EXCL |
 /// O_NOFOLLOW | O_CLOEXEC`, mode `0o600`), `fsync`, `renameat`, `unlinkat` on error, and
 /// `fsync(dir_fd)`.
-pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> Result<(), WriteBlocksError> {
     if (bytes.len() as u64) > MAX_BLOCKS_FILE_BYTES {
-        return Err(io::Error::new(
+        return Err(WriteBlocksError::PreRename(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("blocks snapshot exceeds maximum of {MAX_BLOCKS_FILE_BYTES} bytes"),
-        ));
+        )));
     }
-    ensure_private_state_dir(state_dir)?;
-    let dir_fd = open_dir_nofollow(state_dir)?;
+    ensure_private_state_dir(state_dir).map_err(WriteBlocksError::PreRename)?;
+    let dir_fd = open_dir_nofollow(state_dir).map_err(WriteBlocksError::PreRename)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1003,7 +1165,7 @@ pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(WriteBlocksError::PreRename(io::Error::last_os_error()));
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -1012,7 +1174,7 @@ pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()
         unsafe {
             libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
-        return Err(e);
+        return Err(WriteBlocksError::PreRename(e));
     }
     if unsafe {
         libc::renameat(
@@ -1027,10 +1189,10 @@ pub(super) fn write_blocks_file(state_dir: &Path, bytes: &[u8]) -> io::Result<()
         unsafe {
             libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
-        return Err(err);
+        return Err(WriteBlocksError::PreRename(err));
     }
     if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(WriteBlocksError::PostRenameSync(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -1068,7 +1230,8 @@ mod tests {
                     title: "Board".into(),
                     icon: Some("chart.bar".into()),
                     description: Some("Kanban board".into()),
-                },
+                    ..Default::default()
+},
                 true,
                 now,
             )
@@ -1155,7 +1318,7 @@ mod tests {
         assert_eq!(rendered.title, "Board: Thurm");
         assert_eq!(rendered.nodes.len(), 1);
 
-        let ev = reg
+        let DispatchOutcome::SendNow(ev) = reg
             .dispatch_event(
                 55,
                 BlockEventParams {
@@ -1168,11 +1331,14 @@ mod tests {
                 "Thurm.app".into(),
                 now,
             )
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected immediate event dispatch");
+        };
         assert_eq!(ev.owner_client_id, 10);
         assert_eq!(ev.invoke.event.tab_id.as_deref(), Some("list"));
 
-        let key = reg
+        let DispatchOutcome::SendNow(key) = reg
             .dispatch_key(
                 55,
                 BlockKeyParams {
@@ -1183,7 +1349,10 @@ mod tests {
                 "Thurm.app".into(),
                 now,
             )
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected immediate key dispatch");
+        };
         assert_eq!(key.owner_client_id, 10);
 
         assert!(
@@ -1825,5 +1994,230 @@ mod tests {
         assert!(!gone.persist_needed);
         assert_eq!(gone.closed.len(), 1);
         assert_eq!(gone.closed[0].id, "eph-1");
+    }
+
+    #[test]
+    fn closing_unsaved_block_during_in_flight_snapshot_requests_rewrite() {
+        let tmp = fresh_tmp("inflight-snapshot");
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "note".into(),
+                title: "Note".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "note".into(),
+                id: Some("n-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "n-1".into(),
+                state: serde_json::json!({"v": 1}),
+            },
+            now,
+        )
+        .unwrap();
+
+        // Capture snapshot (publishes pending_on_disk) without yet finishing disk write.
+        let (bytes, keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert!(keys.contains(&("plugin:demo".into(), "n-1".into())));
+
+        // Close before finish_persisted_write: must still request rewrite!
+        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+
+        // Simulate post-rename sync failure: captured snapshot is live on disk.
+        reg.finish_persisted_write(keys, true);
+        assert!(reg.on_disk.contains(&("plugin:demo".into(), "n-1".into())));
+
+        // Write the first snapshot, then rewrite after close, and verify n-1 is absent on reload.
+        write_blocks_file(&tmp, &bytes).unwrap();
+        let (rewrite_bytes, rewrite_keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &rewrite_bytes).unwrap();
+        reg.finish_persisted_write(rewrite_keys, true);
+        let reloaded = BlockRegistry::load_from_dir(&tmp);
+        assert!(!reloaded.persisted.contains_key(&("plugin:demo".into(), "n-1".into())));
+    }
+
+    #[test]
+    fn interaction_budget_does_not_block_close_and_disconnected_stays_distinct() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "pad".into(),
+                title: "Pad".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "pad".into(),
+                id: Some("p-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        // Exhaust UI client 2's interaction budget.
+        let mut saw_limit = false;
+        for _ in 0..50 {
+            if reg
+                .dispatch_key(
+                    2,
+                    BlockKeyParams {
+                        id: "p-1".into(),
+                        key: "a".into(),
+                        modifiers: Vec::new(),
+                    },
+                    "app".into(),
+                    now,
+                )
+                .is_err()
+            {
+                saw_limit = true;
+                break;
+            }
+        }
+        assert!(saw_limit);
+        // Same UI client can still close the block immediately.
+        let (closed, _) = reg.close_block(2, None, "p-1", now).unwrap();
+        assert!(closed.is_some());
+
+        // Re-open, save, disconnect owner -> returned in `disconnected`, not `closed`.
+        reg.open_block(
+            1,
+            BlockOpenParams {
+                kind: "pad".into(),
+                id: Some("p-2".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "p-2".into(),
+                state: serde_json::json!({"ok": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let gone = reg.client_gone(1);
+        assert!(gone.closed.is_empty());
+        assert_eq!(gone.disconnected.len(), 1);
+        assert_eq!(gone.disconnected[0].id, "p-2");
+    }
+
+    #[test]
+    fn defer_input_queues_bounds_and_drains_on_ready_and_tracks_empty_render() {
+        let now = Instant::now();
+        let mut reg = BlockRegistry::default();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "slow".into(),
+                title: "Slow".into(),
+                defer_input: true,
+                ..Default::default()
+            },
+            false,
+            now,
+        )
+        .unwrap();
+        let opened = reg
+            .open_block(
+                1,
+                BlockOpenParams {
+                    kind: "slow".into(),
+                    id: Some("s-1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(opened.info.initializing);
+        assert!(!opened.info.has_rendered);
+
+        // Queue up to capacity using advancing timestamps so rate limiter allows all 65.
+        let mut t = now;
+        for i in 0..BLOCK_MAX_PENDING_INPUTS {
+            t += std::time::Duration::from_millis(120);
+            let out = reg
+                .dispatch_key(
+                    2,
+                    BlockKeyParams {
+                        id: "s-1".into(),
+                        key: format!("k{i}"),
+                        modifiers: Vec::new(),
+                    },
+                    "app".into(),
+                    t,
+                )
+                .unwrap();
+            assert!(matches!(out, DispatchOutcome::Queued));
+        }
+        t += std::time::Duration::from_millis(120);
+        let overflow = reg.dispatch_key(
+            2,
+            BlockKeyParams {
+                id: "s-1".into(),
+                key: "overflow".into(),
+                modifiers: Vec::new(),
+            },
+            "app".into(),
+            t,
+        );
+        assert!(overflow.is_err());
+
+        // Empty render sets has_rendered = true.
+        let rendered = reg
+            .render_block(
+                1,
+                BlockRenderParams {
+                    id: "s-1".into(),
+                    nodes: Vec::new(),
+                    dock: Vec::new(),
+                    ..Default::default()
+                },
+                t,
+            )
+            .unwrap();
+        assert!(rendered.has_rendered);
+
+        // Marking ready clears initializing and drains queued inputs in FIFO order.
+        let (ready_info, owner, drained) = reg.mark_ready(1, "s-1").unwrap();
+        assert!(!ready_info.initializing);
+        assert_eq!(owner, 1);
+        assert_eq!(drained.len(), BLOCK_MAX_PENDING_INPUTS);
+        assert!(matches!(&drained[0], PendingBlockDispatch::Key(k) if k.key == "k0"));
+        assert!(matches!(
+            &drained[BLOCK_MAX_PENDING_INPUTS - 1],
+            PendingBlockDispatch::Key(k) if k.key == format!("k{}", BLOCK_MAX_PENDING_INPUTS - 1)
+        ));
     }
 }

@@ -1133,10 +1133,14 @@ struct PluginBlockInfo: Identifiable, Hashable, Codable, Sendable {
     let pane: UInt64?
     let nodes: [PluginWidgetNode]
     let dock: [PluginWidgetNode]
+    let hasRendered: Bool
+    let initializing: Bool
     let updatedSeq: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case id, plugin, kind, title, icon, pane, nodes, dock
+        case hasRendered = "has_rendered"
+        case initializing
         case updatedSeq = "updated_seq"
     }
 
@@ -1149,6 +1153,8 @@ struct PluginBlockInfo: Identifiable, Hashable, Codable, Sendable {
         pane: UInt64? = nil,
         nodes: [PluginWidgetNode] = [],
         dock: [PluginWidgetNode] = [],
+        hasRendered: Bool = false,
+        initializing: Bool = false,
         updatedSeq: UInt64 = 0
     ) {
         self.id = PluginWidgetSanitizer.sanitizeText(id, maxBytes: PluginWidgetBounds.maxIdBytes)
@@ -1160,6 +1166,8 @@ struct PluginBlockInfo: Identifiable, Hashable, Codable, Sendable {
         self.pane = pane
         self.nodes = PluginWidgetNode.clampNodes(nodes, maxNodes: PluginWidgetBounds.blockMaxNodes)
         self.dock = PluginWidgetNode.clampNodes(dock, maxNodes: PluginWidgetBounds.blockMaxDockNodes)
+        self.hasRendered = hasRendered
+        self.initializing = initializing
         self.updatedSeq = updatedSeq
     }
 
@@ -1174,6 +1182,8 @@ struct PluginBlockInfo: Identifiable, Hashable, Codable, Sendable {
             pane: c.decodeOptionalPaneId(forKey: .pane),
             nodes: (try? c.decodeIfPresent([PluginWidgetNode].self, forKey: .nodes)) ?? [],
             dock: (try? c.decodeIfPresent([PluginWidgetNode].self, forKey: .dock)) ?? [],
+            hasRendered: (try? c.decodeIfPresent(Bool.self, forKey: .hasRendered)) ?? false,
+            initializing: (try? c.decodeIfPresent(Bool.self, forKey: .initializing)) ?? false,
             updatedSeq: c.decodeClampedUInt64(forKey: .updatedSeq)
         )
     }

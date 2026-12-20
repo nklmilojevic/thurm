@@ -607,7 +607,7 @@ fn strip_non_local_panes(node: LayoutNode, allowed: &HashSet<PaneId>) -> Option<
         LayoutNode::Pane { .. }
         | LayoutNode::Browser { .. }
         | LayoutNode::PluginBlock { .. }
-        | LayoutNode::Unknown => None,
+        | LayoutNode::Unknown(_) => None,
         LayoutNode::Split {
             dir,
             ratio,
@@ -636,8 +636,12 @@ fn filter_workspace_tab(mut t: TabLayout, allowed: &HashSet<PaneId>) -> Option<T
     t.focused_browser = None;
     t.zoomed_browser = None;
     t.floating_plugin_blocks.clear();
+    t.floating_order
+        .retain(|r| matches!(r, thurm_proto::layout::FloatingSurfaceRef::Pane { host: None, id } if allowed.contains(id)));
     t.focused_plugin_block = None;
+    t.focused_plugin_block_host = None;
     t.zoomed_plugin_block = None;
+    t.zoomed_plugin_block_host = None;
     t.floating
         .retain(|f| f.host.is_none() && allowed.contains(&f.id));
     let root = match strip_non_local_panes(t.root, allowed) {
@@ -1476,6 +1480,9 @@ impl Daemon {
                             floating_plugin_blocks: Vec::new(),
                             focused_plugin_block: None,
                             zoomed_plugin_block: None,
+                            floating_order: Vec::new(),
+                            focused_plugin_block_host: None,
+                            zoomed_plugin_block_host: None,
                         }],
                         selected_tab: 0,
                         fullscreen: false,
@@ -2036,6 +2043,9 @@ mod tests {
             floating_plugin_blocks: Vec::new(),
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         let plugin_tab = make_tab(
             LayoutNode::PluginBlock {

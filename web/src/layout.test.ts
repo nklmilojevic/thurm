@@ -158,8 +158,8 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
       },
     ],
   });
-  expect(tabs.length).toBe(1);
-  expect(tabs[0].focused).toBe(2);
+  expect(tabs.length).toBe(2);
+  expect(tabs[1].focused).toBe(2);
 
   // Split, remove, and reinsert preserve plugin_block siblings cleanly.
   const base: RawLayout = {
@@ -225,6 +225,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
   expect(blockSiblingPlacement).toEqual({
     kind: "split_block",
     siblingBlockId: "blk-1",
+    siblingBlocks: [{ id: "blk-1" }],
     dir: "right",
     ratio: 0.5,
     wasFirst: true,
@@ -257,6 +258,7 @@ test("plugin_block leaves and floating_plugin_blocks are handled without recursi
   expect(revPlacement).toEqual({
     kind: "split_block",
     siblingBlockId: "blk-1",
+    siblingBlocks: [{ id: "blk-1" }],
     dir: "down",
     ratio: 0.3,
     wasFirst: false,
@@ -456,4 +458,115 @@ test("addTab, zoomPane, removePane, and describePanePlacement + reinsertPane pre
   const fallbackReinserted = reinsertPane(allRemoved, 2, placement);
   expect(fallbackReinserted.windows[0].tabs.length).toBe(2);
   expect(fallbackReinserted.windows[0].tabs[1].focused).toBe(2);
+});
+
+test("reinsertPane matches plugin block sibling by host and ID", () => {
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            title: "Remote",
+            root: {
+              type: "plugin_block",
+              id: "blk-1",
+              plugin: "plugin:demo",
+              kind: "notes",
+              host: "other-host",
+            },
+            focused: 0,
+          },
+          {
+            title: "Local",
+            root: split(
+              "right",
+              0.35,
+              pane(10),
+              {
+                type: "plugin_block",
+                id: "blk-1",
+                plugin: "plugin:demo",
+                kind: "notes",
+              },
+            ),
+            focused: 10,
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+  };
+  const placement = describePanePlacement(layout, 10);
+  expect(placement?.kind).toBe("split_block");
+  const removed = removePane(layout, 10);
+  const restored = reinsertPane(removed, 10, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual({
+    type: "plugin_block",
+    id: "blk-1",
+    plugin: "plugin:demo",
+    kind: "notes",
+    host: "other-host",
+  });
+  expect(restored.windows[0].tabs[1].root).toEqual(
+    split("right", 0.35, pane(10), {
+      type: "plugin_block",
+      id: "blk-1",
+      plugin: "plugin:demo",
+      kind: "notes",
+    }),
+  );
+});
+
+test("reinsertPane wraps whole sibling subtree of plugin blocks", () => {
+  const twoBlocks = split(
+    "down",
+    0.5,
+    { type: "plugin_block", id: "blk-a", plugin: "plugin:demo", kind: "notes" },
+    { type: "plugin_block", id: "blk-b", plugin: "plugin:demo", kind: "notes" },
+  );
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            title: "Mixed",
+            root: split("right", 0.4, pane(20), twoBlocks),
+            focused: 20,
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+  };
+  const placement = describePanePlacement(layout, 20);
+  const removed = removePane(layout, 20);
+  expect(removed.windows[0].tabs[0].root).toEqual(twoBlocks);
+  const restored = reinsertPane(removed, 20, placement);
+  expect(restored.windows[0].tabs[0].root).toEqual(split("right", 0.4, pane(20), twoBlocks));
+});
+
+test("tabsOf retains standalone plugin block tabs", () => {
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            title: "Board",
+            root: { type: "plugin_block", id: "blk-only", plugin: "plugin:demo", kind: "board" },
+            focused: 0,
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+  };
+  const found = tabsOf(layout);
+  expect(found.length).toBe(1);
+  expect(found[0].title).toBe("Board");
 });

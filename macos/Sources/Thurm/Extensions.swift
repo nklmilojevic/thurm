@@ -63,6 +63,7 @@ final class Extensions {
         var blockTypesRefreshNeeded = false
         var blocksFetchInFlight = false
         var blocksRefreshNeeded = false
+        var blocksSnapshotLoaded = false
         var blocksEventSeq: [String: UInt64] = [:]
         var blocksUpdatedDuringFetch: Set<String> = []
         var blocksClosedDuringFetch: Set<String> = []
@@ -495,6 +496,7 @@ final class Extensions {
         state.blockTypesRefreshNeeded = false
         state.blocksFetchInFlight = false
         state.blocksRefreshNeeded = false
+        state.blocksSnapshotLoaded = false
         state.blocksEventSeq = [:]
         state.blocksUpdatedDuringFetch = []
         state.blocksClosedDuringFetch = []
@@ -750,6 +752,8 @@ final class Extensions {
                         map[id] = live
                     }
                 }
+                state.blocksSnapshotLoaded = true
+                self.hosts[host] = state
                 self.blocksByHost[host] = map
                 for info in toNotify {
                     self.notifyBlockUpdated(info, host: host)
@@ -760,7 +764,7 @@ final class Extensions {
                     for tab in allTabs {
                         for ctrl in tab.content.blockControllers.values
                         where ctrl.spec.effectiveHost == host && map[ctrl.blockID] == nil {
-                            ctrl.setDisconnected(true)
+                            ctrl.setUnavailable(true)
                         }
                     }
                 }
@@ -855,8 +859,12 @@ final class Extensions {
         guard let wc = SessionManager.shared.liveControllers.first(where: { $0.window?.isKeyWindow == true })
             ?? SessionManager.shared.liveControllers.first
         else {
+            // Only reuse an empty parked workspace; never overwrite a hidden workspace's saved tabs.
             let ws = SessionManager.shared.workspacesByRecency.first(where: {
-                $0.host == spec.effectiveHost && !SessionManager.shared.isShown($0)
+                $0.host == spec.effectiveHost
+                    && !SessionManager.shared.isShown($0)
+                    && $0.hiddenTabs.isEmpty
+                    && ($0.cachedTabs?.isEmpty ?? true)
             }) ?? SessionManager.shared.makeWorkspace(host: spec.effectiveHost)
             let c = SessionManager.shared.makeController(
                 root: .pluginBlock(spec),
@@ -864,7 +872,8 @@ final class Extensions {
                 zoomed: nil,
                 title: spec.title,
                 frame: nil,
-                focusedPluginBlock: spec.id
+                focusedPluginBlock: spec.id,
+                focusedPluginBlockHost: spec.host
             )
             c.workspaceID = ws.id
             ws.lastActive = Date()
@@ -886,7 +895,8 @@ final class Extensions {
             }
         } else if wc.usesSingleWindowTabs {
             let item = TabItem(root: .pluginBlock(spec), focused: .local(0), zoomed: nil,
-                               focusedPluginBlock: spec.id, title: spec.title)
+                               focusedPluginBlock: spec.id, focusedPluginBlockHost: spec.host,
+                               title: spec.title)
             wc.insertTab(item, at: wc.selectedTabIndex + 1, select: !background)
             if !background {
                 item.content.focusSurface(.pluginBlock(key))
@@ -898,7 +908,8 @@ final class Extensions {
                 zoomed: nil,
                 title: spec.title,
                 frame: nil,
-                focusedPluginBlock: spec.id
+                focusedPluginBlock: spec.id,
+                focusedPluginBlockHost: spec.host
             )
             if background {
                 let selected = wc.window?.tabGroup?.selectedWindow ?? wc.window
@@ -914,11 +925,15 @@ final class Extensions {
         SessionManager.shared.scheduleLayoutSave()
     }
 
+    func hasLoadedBlocks(host: HostId = localHost) -> Bool {
+        hosts[host]?.blocksSnapshotLoaded == true
+    }
+
     func closeBlock(host: HostId = localHost, id: String, completion: ((String?) -> Void)? = nil) {
         let asked = hostConnection(host)
         call("blocks.close", ["id": id], host: host) { [weak self] _, error in
             guard let self, self.hostConnection(host) == asked else {
-                completion?(error)
+                completion?("Connection changed before the close completed.")
                 return
             }
             if let error {
@@ -1286,13 +1301,20 @@ final class Extensions {
         case "block_closed":
             if let id = jsonString(payload["id"]) {
                 let reloading = payload["reloading"] as? Bool == true
+                let closeSeq = jsonUInt64(payload["seq"])
+                if !reloading,
+                   let closeSeq,
+                   let existing = blocksByHost[host]?[id],
+                   existing.updatedSeq > closeSeq {
+                    break
+                }
                 if hosts[host]?.blocksFetchInFlight == true {
                     hosts[host, default: HostState()].blocksClosedDuringFetch.insert(id)
                     hosts[host, default: HostState()].blocksUpdatedDuringFetch.remove(id)
                 }
-                if !reloading, let seq = jsonUInt64(payload["seq"]) {
+                if !reloading, let closeSeq {
                     let prev = hosts[host, default: HostState()].blocksEventSeq[id] ?? 0
-                    hosts[host, default: HostState()].blocksEventSeq[id] = max(prev, seq)
+                    hosts[host, default: HostState()].blocksEventSeq[id] = max(prev, closeSeq)
                 }
                 blocksByHost[host]?.removeValue(forKey: id)
                 if reloading {

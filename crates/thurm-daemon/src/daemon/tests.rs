@@ -9044,6 +9044,9 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
         floating_plugin_blocks: Vec::new(),
         focused_plugin_block: None,
         zoomed_plugin_block: None,
+        floating_order: Vec::new(),
+        focused_plugin_block_host: None,
+        zoomed_plugin_block_host: None,
     })
     .unwrap();
     let Response::LayoutResult(res) = daemon
@@ -9255,6 +9258,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_plugin_blocks: Vec::new(),
                 focused_plugin_block: None,
                 zoomed_plugin_block: None,
+                floating_order: Vec::new(),
+                focused_plugin_block_host: None,
+                zoomed_plugin_block_host: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -9320,6 +9326,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_plugin_blocks: Vec::new(),
                 focused_plugin_block: None,
                 zoomed_plugin_block: None,
+                floating_order: Vec::new(),
+                focused_plugin_block_host: None,
+                zoomed_plugin_block_host: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -9384,6 +9393,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating_plugin_blocks: Vec::new(),
                 focused_plugin_block: None,
                 zoomed_plugin_block: None,
+                floating_order: Vec::new(),
+                focused_plugin_block_host: None,
+                zoomed_plugin_block_host: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -19843,6 +19855,8 @@ mod ai_and_replay_tests {
             Arc::new(AtomicBool::new(false)),
         );
         let (caller, _rx) = make_desktop_app_client(&daemon);
+        caller.plugin_block_layout.store(true, Ordering::Relaxed);
+        let (legacy, _lrx) = make_desktop_app_client(&daemon);
         let layout_json = serde_json::json!({
             "windows": [{
                 "tabs": [{
@@ -19891,6 +19905,24 @@ mod ai_and_replay_tests {
         assert_eq!(tab.floating_plugin_blocks.len(), 1);
         assert_eq!(tab.floating_plugin_blocks[0].id, "blk-float");
         assert_eq!(tab.floating_plugin_blocks[0].frame, [0.1, 0.1, 0.4, 0.4]);
+
+        // Legacy client without CAP_PLUGIN_BLOCK_LAYOUT gets a stripped projection and cannot overwrite.
+        let Response::Layout(Some(legacy_loaded)) =
+            daemon.dispatch(&legacy, Request::GetLayout).unwrap()
+        else {
+            panic!("expected projected layout JSON");
+        };
+        assert!(!legacy_loaded.contains("plugin_block"));
+        assert!(
+            daemon
+                .dispatch(
+                    &legacy,
+                    Request::SetLayout {
+                        json: r#"{"windows":[]}"#.into(),
+                    }
+                )
+                .is_err()
+        );
 
         daemon.hangup_all_panes();
         let _ = std::fs::remove_dir_all(&dir);

@@ -118,6 +118,23 @@ enum RemoteLayoutTransform {
                 }
             }
         }
+        let rewriteHost: (String?) -> String? = { h in
+            guard let h else { return targetHost }
+            return h == expectedHost ? targetHost : h
+        }
+        let floatingOrder: [FloatingSurfaceRef]? = tab.floatingOrder?.compactMap { ref in
+            switch ref {
+            case .pane(let pk):
+                let nh = pk.host == localHost ? targetHost : pk.host
+                return .pane(PaneKey(nh, pk.id))
+            case .browser(let id):
+                return .browser(id)
+            case .pluginBlock(let bk):
+                return .pluginBlock(PluginBlockKey(host: rewriteHost(bk.host), id: bk.id))
+            }
+        }
+        let focusedPluginBlockHost = focusedPluginBlock.map { _ in rewriteHost(tab.focusedPluginBlockHost) } ?? nil
+        let zoomedPluginBlockHost = zoomedPluginBlock.map { _ in rewriteHost(tab.zoomedPluginBlockHost) } ?? nil
         let noFloating = floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty
         return TabLayout(
             title: tab.title,
@@ -129,11 +146,14 @@ enum RemoteLayoutTransform {
             floating: floating.isEmpty ? nil : floating,
             floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
             floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
+            floatingOrder: floatingOrder?.isEmpty == true ? nil : floatingOrder,
             floatingHidden: noFloating ? nil : tab.floatingHidden,
             focusedBrowser: focusedBrowser,
             zoomedBrowser: zoomedBrowser,
             focusedPluginBlock: focusedPluginBlock,
+            focusedPluginBlockHost: focusedPluginBlockHost,
             zoomedPluginBlock: zoomedPluginBlock,
+            zoomedPluginBlockHost: zoomedPluginBlockHost,
             pinned: tab.pinned,
             muted: tab.muted,
             unread: tab.unread

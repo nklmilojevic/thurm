@@ -1931,52 +1931,63 @@ private struct PluginInputWidgetView: View {
         self._draft = State(initialValue: Self.clamped(initialValue))
     }
 
+    private var byteCount: Int {
+        draft.utf8.count
+    }
+
+    private var exceedsByteLimit: Bool {
+        byteCount > PluginWidgetBounds.maxInputBytes
+    }
+
     private func submit(using handler: (String, String) -> Void) {
+        guard !exceedsByteLimit else { return }
         let clean = Self.clamped(draft)
-        if clean != draft {
-            draft = clean
-            return
-        }
         handler(controlId, clean)
     }
 
     var body: some View {
         let cleanPlaceholder = PluginWidgetSanitizer.sanitizeText(placeholder ?? "", maxBytes: PluginWidgetBounds.maxShortTextBytes)
         if let onSubmit {
-            HStack(spacing: 6) {
-                TextField(cleanPlaceholder, text: $draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.canvas)))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.75)
-                    }
-                    .onChange(of: initialValue) { _, newValue in
-                        draft = Self.clamped(newValue)
-                    }
-                    .onChange(of: draft) { _, newValue in
-                        let sanitized = Self.clamped(newValue)
-                        if sanitized != newValue {
-                            draft = sanitized
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    TextField(cleanPlaceholder, text: $draft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.canvas)))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    Color(nsColor: exceedsByteLimit ? chrome.danger : chrome.strokeStrong),
+                                    lineWidth: 0.75
+                                )
                         }
+                        .onChange(of: initialValue) { _, newValue in
+                            draft = Self.clamped(newValue)
+                        }
+                        .onSubmit {
+                            submit(using: onSubmit)
+                        }
+                    if let submitLabel, !submitLabel.isEmpty {
+                        Button(PluginWidgetSanitizer.sanitizeText(submitLabel, maxBytes: PluginWidgetBounds.maxTitleBytes)) {
+                            submit(using: onSubmit)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(exceedsByteLimit)
+                        .opacity(exceedsByteLimit ? 0.45 : 1.0)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.isDark ? chrome.canvas : .white))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.accent)))
                     }
-                    .onSubmit {
-                        submit(using: onSubmit)
-                    }
-                if let submitLabel, !submitLabel.isEmpty {
-                    Button(PluginWidgetSanitizer.sanitizeText(submitLabel, maxBytes: PluginWidgetBounds.maxTitleBytes)) {
-                        submit(using: onSubmit)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: chrome.isDark ? chrome.canvas : .white))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: chrome.accent)))
+                }
+                if exceedsByteLimit {
+                    Text("Exceeds \(PluginWidgetBounds.maxInputBytes)-byte limit (\(byteCount) bytes).")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(nsColor: chrome.danger))
                 }
             }
         } else {

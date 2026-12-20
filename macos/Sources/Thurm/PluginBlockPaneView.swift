@@ -99,13 +99,16 @@ final class PluginBlockPaneController: NSViewController {
     private var hostingView: NSHostingView<PluginBlockSwiftUIView>?
     private var hadInitialInfo: Bool
     var onClose: ((String) -> Void)?
+    var onDismissUnavailable: ((String) -> Void)?
     var onFocus: (() -> Void)?
 
-    init(spec: PluginBlockSpec, initialInfo: PluginBlockInfo? = nil) {
+    init(spec: PluginBlockSpec, initialInfo: PluginBlockInfo? = nil, initiallyUnavailable: Bool = false) {
         self.blockID = spec.id
         self.spec = spec
         self.hadInitialInfo = initialInfo != nil
-        let hasContent = initialInfo.map { !$0.nodes.isEmpty || !$0.dock.isEmpty } ?? false
+        let initialRendered = initialInfo.map {
+            $0.hasRendered || !$0.nodes.isEmpty || !$0.dock.isEmpty
+        } ?? false
         self.model = PluginBlockViewModel(
             block: initialInfo ?? PluginBlockInfo(
                 id: spec.id,
@@ -116,7 +119,8 @@ final class PluginBlockPaneController: NSViewController {
                 pane: spec.pane
             ),
             chrome: SessionManager.shared.config.chrome,
-            hasRendered: hasContent
+            hasRendered: initialRendered,
+            isUnavailable: initiallyUnavailable
         )
         super.init(nibName: nil, bundle: nil)
     }
@@ -155,7 +159,7 @@ final class PluginBlockPaneController: NSViewController {
         model.closeError = nil
         let host = spec.effectiveHost
         let id = blockID
-        Extensions.shared.call("blocks.close", ["id": id], host: host) { [weak self] _, error in
+        Extensions.shared.closeBlock(host: host, id: id) { [weak self] error in
             guard let self else { return }
             self.model.isClosing = false
             if let error {
@@ -189,6 +193,10 @@ final class PluginBlockPaneController: NSViewController {
             },
             onDismissCloseError: { [weak self] in
                 self?.model.closeError = nil
+            },
+            onDismissUnavailable: { [weak self] in
+                guard let self else { return }
+                self.onDismissUnavailable?(self.blockID)
             },
             onFocus: { [weak self] in
                 self?.claimFocus()
@@ -225,7 +233,8 @@ final class PluginBlockPaneController: NSViewController {
         spec.icon = block.icon
         model.block = block
         model.isDisconnected = false
-        if !block.nodes.isEmpty || !block.dock.isEmpty || (hadInitialInfo && block.updatedSeq > previousSeq) {
+        model.isUnavailable = false
+        if block.hasRendered || !block.nodes.isEmpty || !block.dock.isEmpty || (hadInitialInfo && block.updatedSeq > previousSeq) {
             model.hasRendered = true
         }
         hadInitialInfo = true
@@ -240,6 +249,16 @@ final class PluginBlockPaneController: NSViewController {
 
     func setDisconnected(_ disconnected: Bool) {
         model.isDisconnected = disconnected
+        if disconnected {
+            model.isUnavailable = false
+        }
+    }
+
+    func setUnavailable(_ unavailable: Bool) {
+        model.isUnavailable = unavailable
+        if unavailable {
+            model.isDisconnected = false
+        }
     }
 
     func applyTheme() {
@@ -253,14 +272,16 @@ final class PluginBlockViewModel {
     var block: PluginBlockInfo
     var chrome: ChromePalette
     var isDisconnected = false
+    var isUnavailable = false
     var isClosing = false
     var closeError: String?
     var hasRendered: Bool
 
-    init(block: PluginBlockInfo, chrome: ChromePalette, hasRendered: Bool = false) {
+    init(block: PluginBlockInfo, chrome: ChromePalette, hasRendered: Bool = false, isUnavailable: Bool = false) {
         self.block = block
         self.chrome = chrome
         self.hasRendered = hasRendered
+        self.isUnavailable = isUnavailable
     }
 }
 
@@ -269,6 +290,7 @@ private struct PluginBlockSwiftUIView: View {
     let model: PluginBlockViewModel
     let onClose: () -> Void
     let onDismissCloseError: () -> Void
+    let onDismissUnavailable: () -> Void
     let onFocus: () -> Void
     let onEvent: (
         _ kind: PluginBlockEventKind,
@@ -325,13 +347,31 @@ private struct PluginBlockSwiftUIView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                     .lineLimit(1)
-                if model.isDisconnected {
+                if model.isUnavailable {
+                    Text("Unavailable")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(nsColor: chrome.warning.withAlphaComponent(chrome.isDark ? 0.16 : 0.12))))
+                    Button("Remove") {
+                        onDismissUnavailable()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .help("Remove stale placement from this layout")
+                } else if model.isDisconnected {
                     Text("Disconnected")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color(nsColor: chrome.warning))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color(nsColor: chrome.warning.withAlphaComponent(chrome.isDark ? 0.16 : 0.12))))
+                } else if block.initializing && !model.hasRendered {
+                    Text("Initializing…")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 }
                 Spacer()
                 Button(action: onClose) {

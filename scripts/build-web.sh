@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build -p thurm-web --target wasm32-unknown-unknown --release --locked
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build -p thurm-web --target wasm32-unknown-unknown --release --locked
 wasm-bindgen --target web --out-dir web/pkg --out-name thurm_web \
     target/wasm32-unknown-unknown/release/thurm_web.wasm
 wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \

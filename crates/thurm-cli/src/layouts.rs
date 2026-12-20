@@ -103,6 +103,9 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     floating_plugin_blocks: Vec::new(),
                     focused_plugin_block: None,
                     zoomed_plugin_block: None,
+                    floating_order: Vec::new(),
+                    focused_plugin_block_host: None,
+                    zoomed_plugin_block_host: None,
                 };
                 // Once sent, only a confirmed pre-commit failure permits cleanup.
                 rollback = false;
@@ -174,7 +177,7 @@ fn export_node(
         LayoutNode::PluginBlock { .. } => {
             return Err("layout export does not support plugin block surfaces".into());
         }
-        LayoutNode::Unknown => {
+        LayoutNode::Unknown(_) => {
             return Err("layout export does not support unknown surfaces".into());
         }
         LayoutNode::Split {
@@ -265,7 +268,11 @@ mod tests {
         };
         let err = export_node(&block, &infos).unwrap_err();
         assert!(err.contains("plugin block"), "{err}");
-        let err = export_node(&LayoutNode::Unknown, &infos).unwrap_err();
+        let err = export_node(
+            &LayoutNode::Unknown(serde_json::json!({ "type": "future" })),
+            &infos,
+        )
+        .unwrap_err();
         assert!(err.contains("unknown"), "{err}");
     }
 
@@ -301,6 +308,9 @@ mod tests {
             }],
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         let notes = floating_export_notes(&tab);
         assert_eq!(notes.len(), 1);

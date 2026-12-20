@@ -3885,10 +3885,19 @@ fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
     struct GuardHost {
         events: Sender<(String, Value)>,
         fail_define: std::sync::atomic::AtomicBool,
+        gate_enter: Sender<()>,
+        gate_release: Receiver<()>,
     }
     impl Host for GuardHost {
         fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
-            let _ = self.events.send((method.to_owned(), params));
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            if method == "exec" && params.get("cmd") == Some(&json!("gate-init")) {
+                let _ = self.gate_enter.send(());
+                self.gate_release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "gate timeout".to_owned())?;
+                return Ok(json!({ "ok": true }));
+            }
             if method == "blocks.define" && self.fail_define.load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err("define rejected".into());
@@ -3900,9 +3909,13 @@ fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
         }
     }
     let (tx, rx) = unbounded();
+    let (gate_enter_tx, gate_enter_rx) = unbounded();
+    let (gate_release_tx, gate_release_rx) = unbounded();
     let host = Arc::new(GuardHost {
         events: tx,
         fail_define: std::sync::atomic::AtomicBool::new(false),
+        gate_enter: gate_enter_tx,
+        gate_release: gate_release_rx,
     });
     let rt = Runtime::start(host.clone()).unwrap();
     let src = r#"
@@ -3910,8 +3923,8 @@ fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
             title = "Reentrant",
             init = function(cx, args, saved)
                 if args and args.slow then
-                    thurm.call("ui.toast", { text = "init-entered" })
-                    thurm.sleep(0.2)
+                    thurm.call("exec", { cmd = "gate-init" })
+                    thurm.call("ui.toast", { text = "init-resumed" })
                 end
                 return { n = 1, cx = cx }
             end,
@@ -3956,39 +3969,36 @@ fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
     );
     let mut renders = 0;
     let mut saves = 0;
-    let deadline = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < deadline {
-        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(50)) {
-            assert_ne!(m, "report", "unexpected lua error: {p}");
-            if m == "blocks.render" && p["id"] == "blk-r" {
-                renders += 1;
-            } else if m == "blocks.state_save" && p["id"] == "blk-r" {
-                saves += 1;
-            }
+    let mut saw_ready = false;
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ready_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected normal init completion");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-r" {
+            renders += 1;
+        } else if m == "blocks.state_save" && p["id"] == "blk-r" {
+            saves += 1;
+        } else if m == "blocks.ready" && p["id"] == "blk-r" {
+            saw_ready = true;
+            break;
         }
     }
+    assert!(saw_ready, "expected blocks.ready after normal init");
     assert_eq!(renders, 1, "re-entrant cx:render inside view must be guarded");
     assert_eq!(saves, 1, "re-entrant cx:save must run at most once without recursing");
 
-    // Async init + close arriving after init actually yields must run unmount and skip rendering.
+    // Async init gated on exec: send close while init is parked, wait for unmount, then release
+    // init and wait for init-resumed + a queue barrier before asserting blk-slow never rendered.
     rt.notice(
         92,
         notice::BLOCK_INVOKE_INIT,
         json!({ "id": "blk-slow", "plugin": "plugin:test", "kind": "reent", "args": { "slow": true } }),
     );
-    let mut entered = false;
-    let enter_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < enter_deadline {
-        let (m, p) = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("expected init-entered signal");
-        assert_ne!(m, "report", "unexpected lua error: {p}");
-        if m == "ui.toast" && p["text"] == "init-entered" {
-            entered = true;
-            break;
-        }
-    }
-    assert!(entered, "init did not reach yield point");
+    gate_enter_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("init did not reach gated exec");
     rt.notice(
         92,
         notice::BLOCK_INVOKE_CLOSE,
@@ -3996,19 +4006,47 @@ fn plugin_block_reentrant_guards_async_close_and_define_rollback() {
     );
     let mut slow_unmounted = false;
     let mut slow_rendered = false;
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(50)) {
-            assert_ne!(m, "report", "unexpected lua error: {p}");
-            if m == "ui.toast" && p["text"] == "closed-during-init" {
-                slow_unmounted = true;
-            }
-            if m == "blocks.render" && p["id"] == "blk-slow" {
-                slow_rendered = true;
-            }
+    let unmount_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < unmount_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected closed-during-init unmount");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+        if m == "ui.toast" && p["text"] == "closed-during-init" {
+            slow_unmounted = true;
+            break;
         }
     }
     assert!(slow_unmounted, "close during yielding init must invoke unmount");
+    gate_release_tx.send(()).unwrap();
+    let mut saw_resumed = false;
+    let resume_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < resume_deadline {
+        let (m, p) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected init-resumed marker");
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+        if m == "ui.toast" && p["text"] == "init-resumed" {
+            saw_resumed = true;
+            break;
+        }
+    }
+    assert!(saw_resumed, "init did not resume after gate release");
+    // Queue barrier: send a synchronous call via redefine failure probe below and drain first.
+    let barrier = rt.load(spec(93, r#"thurm.call("ui.toast", { text = "barrier" })"#, false));
+    assert!(barrier.recv().unwrap().is_ok());
+    while let Ok((m, p)) = rx.try_recv() {
+        assert_ne!(m, "report", "unexpected lua error: {p}");
+        if m == "blocks.render" && p["id"] == "blk-slow" {
+            slow_rendered = true;
+        }
+    }
     assert!(!slow_rendered, "closed block must not render after init resumes");
 
     // Rejected blocks.define in the SAME VM must not clobber the original definition.

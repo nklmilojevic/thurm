@@ -42,6 +42,9 @@ fn apply(
             floating_plugin_blocks: Vec::new(),
             focused_plugin_block: None,
             zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         tx.send(client.request(Request::ApplyLayout {
             json: serde_json::to_string(&tab).unwrap(),
