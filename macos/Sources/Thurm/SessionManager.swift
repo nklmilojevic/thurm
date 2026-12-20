@@ -1530,31 +1530,43 @@ final class SessionManager: NSObject, CoreDelegate {
             guard confirmed else { return }
             let lastBlocks = lastPlacementPluginBlocks(in: tab)
             let expectedWorkspace = c.workspaceID
-            let finishClose: () -> Void = { [weak self, weak c, weak tab] in
+            let confirmedPaneIds = Set(tab.content.paneIds)
+            let finishClose: (_ handoff: String?, _ arena: String?) -> Void = { [weak self, weak c, weak tab] handoff, arena in
                 guard let self, let c, let tab, !c.isClosed, !tab.isClosed,
                       c.workspaceID == expectedWorkspace,
                       tab.windowController === c,
                       c.tabs.contains(where: { $0 === tab }) else { return }
-                if let arenaRemoveGroup {
+                if let arena {
                     for id in tab.content.paneIds { self.sendClosePane(id) }
                     Task { @MainActor in
-                        await self.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+                        await self.cleanupCleanArenaCandidates(group: arena)
                     }
                 } else {
-                    self.closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
-                    if let handoffRemove {
-                        DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
+                    self.closeTabPanes(tab, in: c, handoffRemove: handoff)
+                    if let handoff {
+                        DispatchQueue.main.async { self.removeHandoffWorktree(handoff) }
                     }
                 }
                 _ = c.removeTab(tab, detach: true, pruneBlocks: false)
             }
             if !lastBlocks.isEmpty {
-                closePluginBlocksForTabClose(lastBlocks) { ok in
-                    if ok { finishClose() }
+                closePluginBlocksForTabClose(lastBlocks) { [weak c, weak tab] ok in
+                    guard ok, let c, let tab, !c.isClosed, !tab.isClosed,
+                          c.workspaceID == expectedWorkspace,
+                          tab.windowController === c,
+                          c.tabs.contains(where: { $0 === tab }) else { return }
+                    let addedPanes = Set(tab.content.paneIds).subtracting(confirmedPaneIds)
+                    if !addedPanes.isEmpty {
+                        let (reconfirmed, newHandoff, newArena) = c.confirmClose(tab: tab)
+                        guard reconfirmed else { return }
+                        finishClose(newHandoff, newArena)
+                        return
+                    }
+                    finishClose(handoffRemove, arenaRemoveGroup)
                 }
                 return
             }
-            finishClose()
+            finishClose(handoffRemove, arenaRemoveGroup)
             return
         }
         c.window?.performClose(nil)
@@ -2085,20 +2097,30 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func closePluginBlocksForTabClose(_ keys: [PluginBlockKey], completion: @escaping (Bool) -> Void) {
-        guard !keys.isEmpty else {
+        let uniqueKeys = Array(Set(keys))
+        guard !uniqueKeys.isEmpty else {
             completion(true)
             return
         }
-        var remaining = keys.count
+        Extensions.shared.beginPendingTabClose(uniqueKeys)
+        var remaining = uniqueKeys.count
         var allSucceeded = true
-        for key in keys {
+        var deferredSucceededKeys: [PluginBlockKey] = []
+        for key in uniqueKeys {
             Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { error in
-                if error != nil {
+                let succeeded = error == nil
+                if !succeeded {
                     allSucceeded = false
+                }
+                if Extensions.shared.finishPendingTabClose(key: key, succeeded: succeeded) {
+                    deferredSucceededKeys.append(key)
                 }
                 remaining -= 1
                 if remaining == 0 {
                     completion(allSucceeded)
+                    if !deferredSucceededKeys.isEmpty {
+                        Extensions.shared.flushDeferredBlockCloses(deferredSucceededKeys)
+                    }
                 }
             }
         }
@@ -2111,7 +2133,9 @@ final class SessionManager: NSObject, CoreDelegate {
         let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
         let kept = live.union(cached).union(hidden)
         for key in Set(candidates) where !kept.contains(key) {
+            let askedConnection = Extensions.shared.connectionGeneration(host: key.effectiveHost)
             let fallbackInfo = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id]
+            let fallbackSeq = fallbackInfo?.updatedSeq
             Extensions.shared.closeBlock(host: key.effectiveHost, id: key.id) { [weak self] error in
                 guard error != nil, let self, !self.isTerminating else { return }
                 let stillLive = Set(self.liveTabs.flatMap(\.content.pluginBlockKeys))
@@ -2119,7 +2143,17 @@ final class SessionManager: NSObject, CoreDelegate {
                 let stillHidden = Set(self.workspaces.flatMap(\.hiddenTabs).flatMap { $0.allPluginBlocks.map(\.key) })
                 guard !stillLive.union(stillCached).union(stillHidden).contains(key) else { return }
                 // Keep the last placement reachable if daemon close failed after window/tab teardown.
-                if let info = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id] ?? fallbackInfo {
+                // Do not resurrect pre-close fallback info if a permanent block_closed notice on the
+                // same connection has already invalidated it.
+                let liveInfo = Extensions.shared.blocksByHost[key.effectiveHost]?[key.id]
+                let fallbackValid = fallbackInfo != nil
+                    && !Extensions.shared.isBlockInvalidatedByClose(
+                        host: key.effectiveHost,
+                        id: key.id,
+                        connection: askedConnection,
+                        seq: fallbackSeq
+                    )
+                if let info = liveInfo ?? (fallbackValid ? fallbackInfo : nil) {
                     Extensions.shared.mountPluginBlock(info, host: key.effectiveHost, split: nil, background: true)
                 }
                 tlog("plugin block close failed during tab cleanup: \(key.effectiveHost)/\(key.id): \(error ?? "")")

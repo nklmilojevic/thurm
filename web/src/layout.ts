@@ -178,21 +178,17 @@ export function tabsOf(layout: any): Tab[] {
   return out.filter((t) => leaves(t.root).length > 0 || pluginBlockRefs(t.root).length > 0);
 }
 
-function normBlockHost(host?: string | null): string | undefined {
-  return host ? host : undefined;
-}
-
 export function canonicalBlockHost(host?: string | null): string | undefined {
   return !host || host === "local" ? undefined : host;
 }
 
 function blockRefKey(ref: BlockRef): string {
-  return `${normBlockHost(ref.host) ?? ""}\0${ref.id}`;
+  return `${canonicalBlockHost(ref.host) ?? ""}\0${ref.id}`;
 }
 
 export function pluginBlockRefs(n: LayoutNode): BlockRef[] {
   if (n.type === "plugin_block") {
-    const host = normBlockHost(n.host);
+    const host = canonicalBlockHost(n.host);
     return host ? [{ id: n.id, host }] : [{ id: n.id }];
   }
   if (n.type === "pane" || n.type === "browser") return [];
@@ -213,15 +209,15 @@ export function containsLocalPane(n: LayoutNode, paneId: number): boolean {
 }
 
 export function containsPluginBlock(n: LayoutNode, blockId: string, host?: string | null): boolean {
-  const wantHost = normBlockHost(host);
-  if (n.type === "plugin_block") return n.id === blockId && normBlockHost(n.host) === wantHost;
+  const wantHost = canonicalBlockHost(host);
+  if (n.type === "plugin_block") return n.id === blockId && canonicalBlockHost(n.host) === wantHost;
   if (n.type === "pane" || n.type === "browser") return false;
   return containsPluginBlock(n.first, blockId, wantHost) || containsPluginBlock(n.second, blockId, wantHost);
 }
 
 function firstPluginBlock(n: LayoutNode): BlockRef | undefined {
   if (n.type === "plugin_block") {
-    const host = normBlockHost(n.host);
+    const host = canonicalBlockHost(n.host);
     return host ? { id: n.id, host } : { id: n.id };
   }
   if (n.type === "pane" || n.type === "browser") return undefined;
@@ -680,7 +676,7 @@ function subtreeIdentityValue(node: LayoutNode): SubtreeIdentityNode {
     case "browser":
       return ["r", node.id];
     case "plugin_block":
-      return ["b", normBlockHost(node.host) ?? "", node.id];
+      return ["b", canonicalBlockHost(node.host) ?? "", node.id];
     case "split":
       return ["s", node.dir, subtreeIdentityValue(node.first), subtreeIdentityValue(node.second)];
   }
@@ -841,7 +837,7 @@ function splitPaneWithOrder(
     if (
       sibling.kind === "block" &&
       node.id === sibling.id &&
-      normBlockHost(node.host) === normBlockHost(sibling.host)
+      canonicalBlockHost(node.host) === canonicalBlockHost(sibling.host)
     ) {
       const restoredLeaf: LayoutNode = { type: "pane", id: restoredId };
       return {

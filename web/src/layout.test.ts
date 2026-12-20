@@ -631,3 +631,47 @@ test("deeply nested block sibling fingerprint encodes once and round-trips undo"
   const restored = reinsertPane(afterClose, 7, placement);
   expect(restored.windows[0].tabs[0].root).toEqual(split("down", 0.25, pane(7), deep));
 });
+
+test("reinsertPane matches local block sibling after explicit local host is omitted", () => {
+  const layout: RawLayout = {
+    windows: [
+      {
+        workspace: 1,
+        selected_tab: 0,
+        tabs: [
+          {
+            root: split(
+              "right",
+              0.4,
+              pane(11),
+              { ...pluginBlock("blk-local", "plugin:demo", "notes", "Local"), host: "local" },
+            ),
+            focused: 11,
+          },
+        ],
+      },
+    ],
+    workspaces: [{ id: 1, name: "Main", tabs: [] }],
+    quick: null,
+  };
+  const placement = describePanePlacement(layout, 11);
+  expect(placement?.kind).toBe("split_block");
+  if (placement?.kind === "split_block") {
+    expect(placement.siblingBlockHost).toBeUndefined();
+  }
+  const afterClose = removePane(layout, 11);
+  const omittedHostLayout: RawLayout = {
+    ...afterClose,
+    windows: [
+      {
+        ...afterClose.windows[0],
+        tabs: [{ root: pluginBlock("blk-local", "plugin:demo", "notes", "Local"), focused: 0 }],
+      },
+    ],
+  };
+  const restored = reinsertPane(omittedHostLayout, 11, placement);
+  expect(restored.windows[0].tabs).toHaveLength(1);
+  expect(restored.windows[0].tabs[0].root).toEqual(
+    split("right", 0.4, pane(11), pluginBlock("blk-local", "plugin:demo", "notes", "Local")),
+  );
+});

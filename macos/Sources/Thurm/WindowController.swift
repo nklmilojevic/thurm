@@ -1608,19 +1608,44 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         _ target: TabItem,
         handoffRemove: String?,
         arenaRemoveGroup: String?,
-        closeWindowIfNeeded: NSWindow?
+        closeWindowIfNeeded: NSWindow?,
+        alreadyClosedBlocks: Set<PluginBlockKey> = []
     ) -> Bool {
         let manager = SessionManager.shared
-        let lastBlocks = manager.lastPlacementPluginBlocks(in: target)
+        let lastBlocks = manager.lastPlacementPluginBlocks(in: target).filter { !alreadyClosedBlocks.contains($0) }
         guard !lastBlocks.isEmpty else {
-            return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+            return completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: !alreadyClosedBlocks.isEmpty
+            )
         }
         let expectedWorkspace = self.workspaceID
+        let confirmedPaneIds = Set(target.content.paneIds)
+        let closedAfterThisBatch = alreadyClosedBlocks.union(lastBlocks)
         manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target, weak closeWindowIfNeeded] ok in
             guard let self, let target, ok, !self.isClosed, !target.isClosed,
                   self.workspaceID == expectedWorkspace,
                   target.windowController === self,
                   self.tabs.contains(where: { $0 === target }) else { return }
+            let addedPanes = Set(target.content.paneIds).subtracting(confirmedPaneIds)
+            if !addedPanes.isEmpty {
+                let (reconfirmed, newHandoffRemove, newArenaRemoveGroup) = self.confirmClose(tab: target)
+                guard reconfirmed else { return }
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: newHandoffRemove,
+                    arenaRemoveGroup: newArenaRemoveGroup,
+                    closeWindowIfNeeded: closeWindowIfNeeded,
+                    alreadyClosedBlocks: closedAfterThisBatch
+                )
+                if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+                return
+            }
             let shouldCloseWindow = self.completeTabClose(
                 target,
                 handoffRemove: handoffRemove,

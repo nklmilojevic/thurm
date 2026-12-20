@@ -1181,4 +1181,269 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertNil(rewrittenRemoteOnly?.focusedPluginBlock)
         XCTAssertNil(rewrittenRemoteOnly?.zoomedPluginBlock)
     }
+
+    func testSendBlockKeyCoalescesErrorsNonModallyAndIgnoresStaleConnection() {
+        let ext = Extensions()
+        var alertsShown = 0
+        var seenErrors: [(HostId, String, String)] = []
+        var pending: [((Any?, String?) -> Void)?] = []
+        ext.presentAlert = { _, _, done in
+            alertsShown += 1
+            done(.alertFirstButtonReturn)
+        }
+        ext.onBlockKeyError = { host, id, message in
+            seenErrors.append((host, id, message))
+        }
+        ext.performExtCall = { method, _, _, _, completion in
+            XCTAssertEqual(method, "blocks.key")
+            pending.append(completion)
+        }
+
+        // Send a burst of keys that all fail with busy/rate-limit/disconnected errors.
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "a")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "b")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "c")
+        ext.sendBlockKey(host: "box", id: "blk-1", key: "d")
+
+        pending[0]?(nil, "block is busy; in-flight queue full")
+        pending[1]?(nil, "block is busy; retry later")
+        pending[2]?(nil, "rate limit exceeded")
+        // Simulate reconnect before the last reply from the previous connection lands.
+        ext.disconnected(host: "box")
+        pending[3]?(nil, "disconnected from daemon")
+
+        XCTAssertEqual(alertsShown, 0, "rejected block keystrokes must never present modal alerts")
+        XCTAssertEqual(seenErrors.count, 3, "stale connection reply must be ignored")
+        XCTAssertEqual(seenErrors[0].2, "Block is busy; some keystrokes were not sent.")
+        XCTAssertEqual(seenErrors[1].2, "Block is busy; some keystrokes were not sent.")
+        XCTAssertEqual(seenErrors[2].2, "Sending keys too fast; some keystrokes were dropped.")
+
+        let ctrl = PluginBlockPaneController(
+            spec: PluginBlockSpec(id: "blk-1", plugin: "plugin:demo", kind: "notes", title: "Notes", host: "box")
+        )
+        ctrl.showKeyError("block is busy; in-flight queue full")
+        XCTAssertEqual(ctrl.displayedKeyError, "Block is busy; some keystrokes were not sent.")
+        ctrl.showKeyError("rate limit exceeded")
+        XCTAssertEqual(ctrl.displayedKeyError, "Sending keys too fast; some keystrokes were dropped.")
+        ctrl.showKeyError("not connected to daemon")
+        XCTAssertEqual(ctrl.displayedKeyError, "Block disconnected; keystrokes could not be sent.")
+        ctrl.clearKeyError()
+        XCTAssertNil(ctrl.displayedKeyError)
+    }
+
+    func testPruneClosedPluginBlocksDoesNotRemountAfterPermanentBlockClosedNotice() {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "prune-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let info = PluginBlockInfo(
+            id: "blk-prune",
+            plugin: "plugin:demo",
+            kind: "notes",
+            title: "Prune Me",
+            hasRendered: true,
+            updatedSeq: 5
+        )
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": info.id,
+                "plugin": info.plugin,
+                "kind": info.kind,
+                "title": info.title,
+                "has_rendered": true,
+                "updated_seq": info.updatedSeq,
+            ]),
+        ], host: "prune-host")
+        XCTAssertNotNil(ext.pluginBlock(id: "blk-prune", host: "prune-host"))
+
+        let key = PluginBlockKey(host: "prune-host", id: "blk-prune")
+        manager.pruneClosedPluginBlocks([key])
+        XCTAssertNotNil(closeCompletion)
+
+        // Daemon broadcasts permanent block_closed before replying with persistence failure.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": "blk-prune",
+                "seq": 9,
+            ]),
+        ], host: "prune-host")
+        XCTAssertNil(ext.pluginBlock(id: "blk-prune", host: "prune-host"))
+
+        closeCompletion?(nil, "failed to persist blocks.json")
+
+        let mounted = manager.liveTabs.contains { $0.content.containsPluginBlock("blk-prune", host: "prune-host") }
+        XCTAssertFalse(mounted, "must not resurrect pre-close block data after permanent block_closed notice")
+    }
+
+    func testBlockOnlyTabStaysOpenUnavailableWhenBlockClosedArrivesBeforeError() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "sole-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = false
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+
+        let spec = PluginBlockSpec(id: "blk-sole", plugin: "plugin:demo", kind: "notes", title: "Sole", host: "sole-host")
+        let ws = manager.makeWorkspace(name: "sole-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "sole-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let window = try XCTUnwrap(c.window)
+
+        ext.handle([
+            "name": "block_updated",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "plugin": spec.plugin,
+                "kind": spec.kind,
+                "title": spec.title,
+                "has_rendered": true,
+                "updated_seq": 2,
+            ]),
+        ], host: "sole-host")
+
+        XCTAssertFalse(c.windowShouldClose(window))
+        XCTAssertNotNil(closeCompletion)
+
+        // Permanent block_closed arrives before the persistence error RPC reply.
+        ext.handle([
+            "name": "block_closed",
+            "payload": JSON.encode([
+                "id": spec.id,
+                "seq": 6,
+            ]),
+        ], host: "sole-host")
+        XCTAssertFalse(c.isClosed, "block-only tab must stay open while close RPC is pending")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "sole-host"))
+
+        closeCompletion?(nil, "failed to persist blocks.json")
+
+        XCTAssertFalse(c.isClosed, "block-only tab must remain open when close RPC fails after block_closed")
+        XCTAssertTrue(c.content.containsPluginBlock(spec.id, host: "sole-host"))
+        let ctrl = try XCTUnwrap(c.content.blockControllers[PluginBlockKey(host: "sole-host", id: spec.id)])
+        XCTAssertTrue(ctrl.isUnavailable, "retained placement must be marked unavailable after failed persistence")
+    }
+
+    func testAsyncBlockTabCloseRechecksNewlyAddedBusyTerminalPane() throws {
+        let ext = Extensions.shared
+        let manager = SessionManager.shared
+        let savedPerform = ext.performExtCall
+        let savedPresent = ext.presentAlert
+        let savedWorkspaces = manager.workspaces
+        let savedSidebarTabs = manager.config.sidebarTabs
+        let savedConfirmClose = manager.config.confirmClose
+        let savedAskBusy = manager.askBusyCloseHandlerForTesting
+        let savedPanes = manager.panes
+        defer {
+            for c in manager.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            ext.performExtCall = savedPerform
+            ext.presentAlert = savedPresent
+            ext.disconnected(host: "race-host")
+            manager.workspaces = savedWorkspaces
+            manager.config.sidebarTabs = savedSidebarTabs
+            manager.config.confirmClose = savedConfirmClose
+            manager.askBusyCloseHandlerForTesting = savedAskBusy
+            manager.panes = savedPanes
+        }
+
+        manager.workspaces = []
+        manager.config.sidebarTabs = true
+        manager.config.confirmClose = true
+        ext.presentAlert = { _, _, done in done(.alertFirstButtonReturn) }
+        var closeCompletion: ((Any?, String?) -> Void)?
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "blocks.close" {
+                closeCompletion = completion
+            } else {
+                completion?(nil, nil)
+            }
+        }
+        var askedBusyIds: [[PaneKey]] = []
+        manager.askBusyCloseHandlerForTesting = { busy in
+            askedBusyIds.append(busy.map { PaneKey(localHost, $0.id) })
+            return false // User cancels close when re-prompted for the newly added busy pane.
+        }
+
+        let spec = PluginBlockSpec(id: "blk-race", plugin: "plugin:demo", kind: "notes", title: "Race", host: "race-host")
+        let ws = manager.makeWorkspace(name: "race-ws")
+        let c = manager.makeController(tabs: [TabItem(layout: TabLayout(root: .pluginBlock(spec), focused: 0, focusedPluginBlock: spec.id, focusedPluginBlockHost: "race-host"))], frame: nil)
+        c.workspaceID = ws.id
+        let window = try XCTUnwrap(c.window)
+
+        XCTAssertFalse(c.windowShouldClose(window))
+        XCTAssertNotNil(closeCompletion)
+        XCTAssertTrue(askedBusyIds.isEmpty)
+
+        // Add a busy terminal pane to the same tab while blocks.close is in flight.
+        let busyPane = PaneKey(localHost, 999)
+        manager.panes[busyPane] = PaneInfo(json: ["id": busyPane.id, "alive": true, "at_prompt": false, "foreground": ["name": "vim"]])
+        c.content.splitSurface(
+            target: .pluginBlock(PluginBlockKey(host: "race-host", id: spec.id)),
+            newNode: .leaf(busyPane),
+            direction: .right
+        )
+        XCTAssertTrue(c.content.paneIds.contains(busyPane))
+
+        closeCompletion?(nil, nil)
+
+        XCTAssertEqual(askedBusyIds, [[busyPane]], "must re-confirm newly added busy terminal pane before closing tab")
+        XCTAssertFalse(c.isClosed, "cancelling re-confirmation must keep window open")
+        XCTAssertTrue(c.content.paneIds.contains(busyPane), "newly added terminal pane must survive cancelled close")
+    }
 }

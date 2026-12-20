@@ -902,7 +902,7 @@ impl BlockRegistry {
             })
             .collect();
         if rec.track_in_flight {
-            rec.in_flight_inputs = drained.len();
+            rec.in_flight_inputs = rec.in_flight_inputs.saturating_add(drained.len());
         }
         Ok((rec.info.clone(), rec.owner_client_id, drained))
     }
@@ -2699,6 +2699,23 @@ mod tests {
             .expect("full in-flight queue must reject before acknowledging");
         assert!(err.contains("busy"), "unexpected error: {err}");
 
+        // Repeating mark_ready for the current generation must preserve outstanding input credits.
+        reg.mark_ready(1, "b-1", Some(gen2)).unwrap();
+        let err = reg
+            .dispatch_key(
+                2,
+                BlockKeyParams {
+                    id: "b-1".into(),
+                    key: "after-repeat-ready".into(),
+                    modifiers: Vec::new(),
+                },
+                "app".into(),
+                full_t + std::time::Duration::from_millis(120),
+            )
+            .err()
+            .expect("repeat mark_ready must not reset in-flight input count");
+        assert!(err.contains("busy"), "unexpected error: {err}");
+
         // Stale generation ack is rejected and does not free capacity.
         assert!(reg.ack_inputs(1, "b-1", Some(gen1), 1).is_err());
         assert!(
@@ -2710,7 +2727,7 @@ mod tests {
                     modifiers: Vec::new(),
                 },
                 "app".into(),
-                full_t + std::time::Duration::from_millis(120),
+                full_t + std::time::Duration::from_millis(240),
             )
             .is_err()
         );
@@ -2726,7 +2743,7 @@ mod tests {
                     modifiers: Vec::new(),
                 },
                 "app".into(),
-                full_t + std::time::Duration::from_millis(240),
+                full_t + std::time::Duration::from_millis(360),
             )
             .unwrap(),
             DispatchOutcome::SendNow(_)

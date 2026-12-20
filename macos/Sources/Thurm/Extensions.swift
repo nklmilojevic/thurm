@@ -65,11 +65,17 @@ final class Extensions {
         var blocksRefreshNeeded = false
         var blocksSnapshotLoaded = false
         var blocksEventSeq: [String: UInt64] = [:]
+        var blocksClosedWithoutSeq: Set<String> = []
         var blocksUpdatedDuringFetch: Set<String> = []
         var blocksClosedDuringFetch: Set<String> = []
+        var lastKeyErrorByBlock: [String: (message: String, uptime: TimeInterval)] = [:]
     }
 
     private var hosts: [HostId: HostState] = [:]
+    private var pendingTabCloseCounts: [PluginBlockKey: Int] = [:]
+    private var deferredClosedDuringTabClose: Set<PluginBlockKey> = []
+    /// Observes nonmodal block key delivery errors (tests).
+    var onBlockKeyError: ((_ host: HostId, _ id: String, _ message: String) -> Void)?
     /// The host whose pane currently holds focus; drives which host's actions/bindings populate
     /// the Commands menu and palette.
     private(set) var activeHost: HostId = localHost
@@ -322,8 +328,10 @@ final class Extensions {
         state.blocksRefreshNeeded = false
         state.blocksSnapshotLoaded = false
         state.blocksEventSeq = [:]
+        state.blocksClosedWithoutSeq = []
         state.blocksUpdatedDuringFetch = []
         state.blocksClosedDuringFetch = []
+        state.lastKeyErrorByBlock = [:]
         hosts[host] = state
         let hadWidgets = widgets.clearHost(host)
         blockTypesByHost.removeValue(forKey: host)
@@ -612,6 +620,8 @@ final class Extensions {
                || (existing.updatedSeq == info.updatedSeq && !existing.nodes.isEmpty && info.nodes.isEmpty) {
             return (existing, false, false)
         }
+        hosts[host]?.blocksClosedWithoutSeq.remove(info.id)
+        deferredClosedDuringTabClose.remove(PluginBlockKey(host: host, id: info.id))
         blocksByHost[host, default: [:]][info.id] = info
         return (info, true, false)
     }
@@ -752,6 +762,63 @@ final class Extensions {
         hosts[host]?.blocksSnapshotLoaded == true
     }
 
+    func connectionGeneration(host: HostId = localHost) -> Int {
+        hostConnection(host)
+    }
+
+    /// Returns whether a permanent `block_closed` notice (or connection change) has invalidated
+    /// a block snapshot captured at `connection` with `updatedSeq == seq`.
+    func isBlockInvalidatedByClose(host: HostId, id: String, connection: Int, seq: UInt64?) -> Bool {
+        guard hostConnection(host) == connection else { return true }
+        guard let state = hosts[host] else { return false }
+        if state.blocksClosedWithoutSeq.contains(id) {
+            return true
+        }
+        if let closedSeq = state.blocksEventSeq[id] {
+            guard let seq else { return true }
+            return closedSeq >= seq
+        }
+        return false
+    }
+
+    func beginPendingTabClose(_ keys: [PluginBlockKey]) {
+        for key in Set(keys) {
+            pendingTabCloseCounts[key, default: 0] += 1
+        }
+    }
+
+    /// Finishes one pending tab-close RPC for `key`. Returns `true` if a permanent `block_closed`
+    /// notice arrived while the close was pending and still needs UI removal after the caller
+    /// decides whether to complete the tab close. On failure after a deferred notice, marks
+    /// mounted placements unavailable so the user can retry or remove them explicitly.
+    @discardableResult
+    func finishPendingTabClose(key: PluginBlockKey, succeeded: Bool) -> Bool {
+        if let count = pendingTabCloseCounts[key] {
+            if count <= 1 {
+                pendingTabCloseCounts.removeValue(forKey: key)
+            } else {
+                pendingTabCloseCounts[key] = count - 1
+            }
+        }
+        let stillPending = pendingTabCloseCounts[key, default: 0] > 0
+        guard !stillPending else { return false }
+        let hadDeferredClose = deferredClosedDuringTabClose.remove(key) != nil
+        guard hadDeferredClose else { return false }
+        if !succeeded {
+            markBlockUnavailable(id: key.id, host: key.effectiveHost)
+            return false
+        }
+        return true
+    }
+
+    func flushDeferredBlockCloses(_ keys: [PluginBlockKey]) {
+        for key in Set(keys) {
+            guard pendingTabCloseCounts[key, default: 0] == 0 else { continue }
+            guard blocksByHost[key.effectiveHost]?[key.id] == nil else { continue }
+            notifyBlockClosed(id: key.id, host: key.effectiveHost)
+        }
+    }
+
     func closeBlock(host: HostId = localHost, id: String, completion: ((String?) -> Void)? = nil) {
         let asked = hostConnection(host)
         call("blocks.close", ["id": id], host: host) { [weak self] _, error in
@@ -794,10 +861,29 @@ final class Extensions {
     }
 
     func sendBlockKey(host: HostId = localHost, id: String, key: String, modifiers: [String] = []) {
+        let asked = hostConnection(host)
         call("blocks.key", ["id": id, "key": key, "modifiers": modifiers], host: host) { [weak self] _, error in
-            if let error {
-                self?.reportBlockError("Could not send block key: \(error)")
-            }
+            guard let self, self.hostConnection(host) == asked, let error else { return }
+            self.reportBlockKeyError(error, host: host, id: id)
+        }
+    }
+
+    private func reportBlockKeyError(_ rawError: String, host: HostId, id: String) {
+        let message = PluginBlockPaneController.coalescedKeyErrorMessage(rawError)
+        let now = ProcessInfo.processInfo.systemUptime
+        let prev = hosts[host]?.lastKeyErrorByBlock[id]
+        let shouldLog = prev.map { $0.message != message || (now - $0.uptime) >= 2.0 } ?? true
+        if shouldLog {
+            hosts[host, default: HostState()].lastKeyErrorByBlock[id] = (message, now)
+            tlog("plugin block key error on \(host)/\(id): \(rawError)")
+        }
+        onBlockKeyError?(host, id, message)
+        guard self === Extensions.shared else { return }
+        let key = PluginBlockKey(host: host, id: id)
+        let allTabs = SessionManager.shared.liveControllers.flatMap(\.tabs)
+            + SessionManager.shared.workspaces.compactMap(\.cachedTabs).joined()
+        for tab in allTabs {
+            tab.content.blockControllers[key]?.showKeyError(message)
         }
     }
 
@@ -835,6 +921,16 @@ final class Extensions {
             + SessionManager.shared.workspaces.compactMap(\.cachedTabs).joined()
         for tab in allTabs {
             tab.content.blockControllers[key]?.setDisconnected(true)
+        }
+    }
+
+    private func markBlockUnavailable(id: String, host: HostId) {
+        guard self === Extensions.shared else { return }
+        let key = PluginBlockKey(host: host, id: id)
+        let allTabs = SessionManager.shared.liveControllers.flatMap(\.tabs)
+            + SessionManager.shared.workspaces.compactMap(\.cachedTabs).joined()
+        for tab in allTabs {
+            tab.content.blockControllers[key]?.setUnavailable(true)
         }
     }
 
@@ -1143,15 +1239,25 @@ final class Extensions {
                     hosts[host, default: HostState()].blocksClosedDuringFetch.insert(id)
                     hosts[host, default: HostState()].blocksUpdatedDuringFetch.remove(id)
                 }
-                if !reloading, let closeSeq {
-                    let prev = hosts[host, default: HostState()].blocksEventSeq[id] ?? 0
-                    hosts[host, default: HostState()].blocksEventSeq[id] = max(prev, closeSeq)
+                if !reloading {
+                    if let closeSeq {
+                        let prev = hosts[host, default: HostState()].blocksEventSeq[id] ?? 0
+                        hosts[host, default: HostState()].blocksEventSeq[id] = max(prev, closeSeq)
+                        hosts[host, default: HostState()].blocksClosedWithoutSeq.remove(id)
+                    } else {
+                        hosts[host, default: HostState()].blocksClosedWithoutSeq.insert(id)
+                    }
                 }
                 blocksByHost[host]?.removeValue(forKey: id)
                 if reloading {
                     markBlockDisconnected(id: id, host: host)
                 } else {
-                    notifyBlockClosed(id: id, host: host)
+                    let key = PluginBlockKey(host: host, id: id)
+                    if pendingTabCloseCounts[key, default: 0] > 0 {
+                        deferredClosedDuringTabClose.insert(key)
+                    } else {
+                        notifyBlockClosed(id: id, host: host)
+                    }
                 }
             }
         case "keys.mode":
