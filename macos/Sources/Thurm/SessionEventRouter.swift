@@ -23,6 +23,7 @@ extension SessionManager {
             if let id = key {
                 PendingPermissionStore.shared.evictPane(id)
                 PostRebootResumeBannerStore.shared.clearPane(id)
+                Extensions.shared.clearLenses(for: id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":

@@ -489,6 +489,96 @@ enum PluginWidgetIdentity {
     }
 }
 
+@MainActor
+struct CommandLensPopoverView: View {
+    let lens: CommandLensView
+    let chrome: ChromePalette
+    let onCopyRaw: () -> Void
+    let onShowRaw: () -> Void
+    var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.accent))
+                Text(lens.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(1)
+                Text(lens.lensId)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Copy Raw", action: onCopyRaw)
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                Button("Raw", action: onShowRaw)
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.accent))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: chrome.surfaceRaised))
+
+            Divider()
+                .overlay(Color(nsColor: chrome.stroke))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    let entries = PluginWidgetIdentity.stableNodes(
+                        Array(lens.nodes.prefix(PluginWidgetBounds.blockMaxNodes))
+                    )
+                    ForEach(entries) { entry in
+                        WidgetNodeView(
+                            node: entry.element,
+                            depth: 1,
+                            chrome: chrome,
+                            maxNodes: PluginWidgetBounds.blockMaxNodes,
+                            interaction: PluginWidgetInteraction(onOpenURL: onOpenURL)
+                        )
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 420)
+        }
+        .frame(minWidth: 420, maxWidth: 640)
+        .background(Color(nsColor: chrome.surface))
+    }
+}
+
+@MainActor
+enum CommandLensPresentation {
+    static func makePopover(
+        lens: CommandLensView,
+        chrome: ChromePalette,
+        onCopyRaw: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) -> NSPopover {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        let root = CommandLensPopoverView(
+            lens: lens,
+            chrome: chrome,
+            onCopyRaw: onCopyRaw,
+            onShowRaw: { [weak popover] in
+                popover?.close()
+                onClose()
+            }
+        )
+        let host = NSHostingController(rootView: root)
+        popover.contentViewController = host
+        return popover
+    }
+}
+
 /// Interactive callbacks for extended widget nodes (used by full-pane plugin blocks).
 struct PluginWidgetInteraction {
     var onButton: (String) -> Void = { _ in }

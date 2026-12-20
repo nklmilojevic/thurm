@@ -133,6 +133,79 @@ final class Extensions {
     private(set) var blockTypesByHost: [HostId: [PluginBlockTypeInfo]] = [:]
     /// Live full-pane plugin block instances indexed by host and block id.
     private(set) var blocksByHost: [HostId: [String: PluginBlockInfo]] = [:]
+    /// Cached declarative command lens views indexed by host -> pane number -> block id.
+    private(set) var lensesByHost: [HostId: [UInt64: [UInt64: CommandLensView]]] = [:]
+
+    static let lensesChangedNotification = Notification.Name("ThurmCommandLensesChanged")
+
+    func lensView(for pane: PaneKey, blockId: UInt64) -> CommandLensView? {
+        lensesByHost[pane.host]?[pane.id]?[blockId]
+    }
+
+    func lensViews(for pane: PaneKey) -> [UInt64: CommandLensView] {
+        lensesByHost[pane.host]?[pane.id] ?? [:]
+    }
+
+    func storeLensView(_ view: CommandLensView, host: HostId) {
+        guard view.blockId > 0, !view.lensId.isEmpty else { return }
+        var paneMap = lensesByHost[host]?[view.pane] ?? [:]
+        if let existing = paneMap[view.blockId], existing.updatedSeq > view.updatedSeq {
+            return
+        }
+        if paneMap[view.blockId] == nil && paneMap.count >= CommandLensView.maxCachedPerPane,
+           let oldest = paneMap.min(by: { $0.value.updatedSeq < $1.value.updatedSeq })?.key {
+            paneMap.removeValue(forKey: oldest)
+        }
+        paneMap[view.blockId] = view
+        lensesByHost[host, default: [:]][view.pane] = paneMap
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host, "pane": view.pane, "block_id": view.blockId]
+        )
+    }
+
+    func clearLenses(for pane: PaneKey, blockId: UInt64? = nil) {
+        if let blockId {
+            guard lensesByHost[pane.host]?[pane.id]?.removeValue(forKey: blockId) != nil else { return }
+        } else {
+            guard lensesByHost[pane.host]?.removeValue(forKey: pane.id) != nil else { return }
+        }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": pane.host, "pane": pane.id]
+        )
+    }
+
+    func clearLenses(for host: HostId) {
+        guard lensesByHost.removeValue(forKey: host) != nil else { return }
+        NotificationCenter.default.post(
+            name: Self.lensesChangedNotification,
+            object: self,
+            userInfo: ["host": host]
+        )
+    }
+
+    func fetchLenses(for pane: PaneKey, completion: (([CommandLensView]) -> Void)? = nil) {
+        let params: [String: Any] = ["pane": pane.number]
+        call("lenses.get", params, host: pane.host, timeout: 10) { [weak self] result, _ in
+            guard let self else {
+                completion?([])
+                return
+            }
+            guard let raw = result,
+                  let data = try? JSONSerialization.data(withJSONObject: raw),
+                  let views = try? JSONDecoder().decode([CommandLensView].self, from: data) else {
+                completion?([])
+                return
+            }
+            for v in views {
+                self.storeLensView(v, host: pane.host)
+            }
+            completion?(views)
+        }
+    }
 
     func pluginBlockTypes(for host: HostId = localHost) -> [PluginBlockTypeInfo] {
         blockTypesByHost[host] ?? []
@@ -326,6 +399,7 @@ final class Extensions {
         let hadWidgets = widgets.clearHost(host)
         blockTypesByHost.removeValue(forKey: host)
         blocksByHost.removeValue(forKey: host)
+        clearLenses(for: host)
         if self === Extensions.shared {
             let allTabs = SessionManager.shared.liveControllers.flatMap(\.tabs)
                 + SessionManager.shared.workspaces.compactMap(\.cachedTabs).joined()
@@ -1124,6 +1198,14 @@ final class Extensions {
                     notifyBlockClosed(id: id, host: host)
                 }
             }
+        case "lens_updated":
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let view = try? JSONDecoder().decode(CommandLensView.self, from: data) else { break }
+            storeLensView(view, host: host)
+        case "lens_cleared":
+            guard let paneNum = jsonUInt64(payload["pane"]) else { break }
+            let blockId = jsonUInt64(payload["block_id"])
+            clearLenses(for: PaneKey(host, paneNum), blockId: blockId)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))

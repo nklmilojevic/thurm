@@ -676,6 +676,14 @@ extension TerminalView {
                 guard let self else { return }
                 self.sendFailureToAgent(for: block, anchorView: self.stickyCommandHeader)
             }
+            v.onToggleLens = { [weak self, weak v] block, lens, anchor in
+                guard let self, let v else { return }
+                let chrome = SessionManager.shared.config.chrome
+                v.toggleLensPopover(for: block, lens: lens, relativeTo: anchor, chrome: chrome) { [weak self] in
+                    guard let self else { return }
+                    _ = self.commandBlockActionRouter.copyOutput(pane: self.pane, block: block, in: self)
+                }
+            }
             if let relative = offlineOverlay ?? permissionDockOverlay ?? toastView {
                 addSubview(v, positioned: .below, relativeTo: relative)
             } else {
@@ -684,7 +692,13 @@ extension TerminalView {
             stickyCommandHeader = v
             return v
         }()
-        header.update(block: stickyBlock, chrome: SessionManager.shared.config.chrome)
+        let activeLens = Extensions.shared.lensView(for: self.pane, blockId: stickyBlock.id)
+        header.update(
+            block: stickyBlock,
+            chrome: SessionManager.shared.config.chrome,
+            lens: activeLens,
+            showingLens: header.showingLens && header.currentBlock?.id == stickyBlock.id
+        )
         header.isHidden = false
         layoutOverlays()
         updateLinkState()
