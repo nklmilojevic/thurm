@@ -302,6 +302,7 @@ extension SessionManager {
         layoutFetchInFlight = false
         pendingExternalLayoutSync = false
         Core.shared.disconnect()
+        BringToMiddleCoordinator.shared.refresh()
         drainQueuedUndoCloseIfReady()
         HandoffCoordinator.shared.refreshFromSession()
         if replacingDaemon {
@@ -378,6 +379,7 @@ extension SessionManager {
         }
         reconcileLocalPaneInfosAfterResync(infos)
         AgentStreamStore.shared.noteHostResynced(localHost)
+        BringToMiddleCoordinator.shared.refresh()
         if liveControllers.isEmpty {
             return false
         }

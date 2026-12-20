@@ -472,6 +472,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.showAgentAttentionInbox()
     }
 
+    @objc func peekNextWaitingAgent(_ sender: Any?) {
+        BringToMiddleCoordinator.shared.peekNextWaiting(from: SessionManager.shared.currentRegularController)
+    }
+
     @objc func renameWorkspace(_ sender: Any?) {
         if let ws = SessionManager.shared.currentWorkspace { SessionManager.shared.renameWorkspace(ws) }
     }

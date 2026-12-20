@@ -1262,6 +1262,9 @@ pub struct Client {
     /// Accepts `PaneIdentity` snapshots with non-reused per-pane `uid` alongside `updated_at_ms`
     /// and `shell_title` ([`thurm_proto::CAP_PANE_UID`]).
     pub pane_uid: AtomicBool,
+    /// Accepts `PaneStatus` snapshots with `status_since_ms` alongside `updated_at_ms`,
+    /// `shell_title`, and optional per-pane `uid` ([`thurm_proto::CAP_AGENT_STATUS_SINCE`]).
+    pub pane_status_since: AtomicBool,
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
@@ -1427,6 +1430,7 @@ impl Client {
             agent_activity: AtomicBool::new(false),
             pane_titles: AtomicBool::new(false),
             pane_uid: AtomicBool::new(false),
+            pane_status_since: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
             agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
@@ -2446,6 +2450,7 @@ pub(crate) fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::PaneActivity(_)
             | Event::PaneTitles(_)
             | Event::PaneIdentity(_)
+            | Event::PaneStatus(_)
             | Event::PaneExited { .. }
             | Event::Bell { .. }
             | Event::Notify { .. }
@@ -2510,7 +2515,8 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
             Event::PaneInfo(info)
             | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
             | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
-            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }),
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. })
+            | Event::PaneStatus(thurm_proto::PaneStatus { info, .. }),
         ) => Some(info.id),
         _ => None,
     }
@@ -2551,6 +2557,7 @@ fn classify_outbound(
                         | Response::PanesWithActivity(_)
                         | Response::PanesWithTitles(_)
                         | Response::PanesWithIdentity(_)
+                        | Response::PanesWithStatus(_)
                         | Response::UndoRestored { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
@@ -2623,7 +2630,8 @@ fn classify_outbound(
             Event::PaneInfo(info)
             | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
             | Event::PaneTitles(thurm_proto::PaneTitles { info, .. })
-            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. }) => {
+            | Event::PaneIdentity(thurm_proto::PaneIdentity { info, .. })
+            | Event::PaneStatus(thurm_proto::PaneStatus { info, .. }) => {
                 let (active, empty) = client.active_flags(info.id);
                 if active || empty {
                     Lane::Normal
@@ -2668,6 +2676,13 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(16)
                     .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(pi.uid.len()),
+            ),
+            Event::PaneStatus(ps) => (
+                false,
+                pane_info_weight(&ps.info)
+                    .saturating_add(32)
+                    .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
             ),
             Event::Ext { name, payload } => {
                 (false, name.len().saturating_add(payload.len()).max(256))
@@ -2837,6 +2852,20 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(16)
                     .saturating_add(pi.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(pi.uid.len()),
+                Response::PanesWithStatus(list) => list
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(32)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                            .saturating_add(p.uid.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::PaneStatus(ps) => pane_info_weight(&ps.info)
+                    .saturating_add(32)
+                    .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
+                    .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -3102,6 +3131,7 @@ fn event_pane_id(event: &Event) -> Option<PaneId> {
         Event::PaneActivity(pa) => Some(pa.info.id),
         Event::PaneTitles(pt) => Some(pt.info.id),
         Event::PaneIdentity(pi) => Some(pi.info.id),
+        Event::PaneStatus(ps) => Some(ps.info.id),
         Event::AgentStream(d) => Some(d.pane),
         Event::AgentStreamV2(d) => Some(d.pane),
         Event::ClipboardStore { .. }
@@ -5313,7 +5343,22 @@ impl Daemon {
                     && c.share_permits_pane_cached(pane)
                 {
                     if pane_titles_only {
-                        if c.pane_uid.load(Ordering::Relaxed)
+                        if c.pane_status_since.load(Ordering::Relaxed)
+                            && let Event::PaneTitles(ref pt) = event
+                        {
+                            let uid = c
+                                .pane_uid
+                                .load(Ordering::Relaxed)
+                                .then(|| pane_uid.clone())
+                                .flatten();
+                            c.send(ServerMessage::Event(Event::PaneStatus(
+                                thurm_proto::PaneStatus::from_info(
+                                    pt.info.clone(),
+                                    pt.shell_title.clone(),
+                                    uid,
+                                ),
+                            )));
+                        } else if c.pane_uid.load(Ordering::Relaxed)
                             && let Some(ref uid) = pane_uid
                             && let Event::PaneTitles(ref pt) = event
                         {
@@ -5326,6 +5371,21 @@ impl Daemon {
                             )));
                         } else if c.pane_titles.load(Ordering::Relaxed) {
                             c.send(ServerMessage::Event(event.clone()));
+                        }
+                    } else if pane_info && c.pane_status_since.load(Ordering::Relaxed) {
+                        if let Event::PaneInfo(ref info) = event {
+                            let uid = c
+                                .pane_uid
+                                .load(Ordering::Relaxed)
+                                .then(|| pane_uid.clone())
+                                .flatten();
+                            c.send(ServerMessage::Event(Event::PaneStatus(
+                                thurm_proto::PaneStatus::from_info(
+                                    info.clone(),
+                                    shell_title.clone(),
+                                    uid,
+                                ),
+                            )));
                         }
                     } else if pane_info
                         && c.pane_uid.load(Ordering::Relaxed)
@@ -5387,7 +5447,22 @@ impl Daemon {
             };
             if pane_titles_only {
                 if !ui_only || app || c.state_events.load(Ordering::Relaxed) {
-                    if c.pane_uid.load(Ordering::Relaxed)
+                    if c.pane_status_since.load(Ordering::Relaxed)
+                        && let Event::PaneTitles(ref pt) = event
+                    {
+                        let uid = c
+                            .pane_uid
+                            .load(Ordering::Relaxed)
+                            .then(|| pane_uid.clone())
+                            .flatten();
+                        c.send(ServerMessage::Event(Event::PaneStatus(
+                            thurm_proto::PaneStatus::from_info(
+                                pt.info.clone(),
+                                pt.shell_title.clone(),
+                                uid,
+                            ),
+                        )));
+                    } else if c.pane_uid.load(Ordering::Relaxed)
                         && let Some(ref uid) = pane_uid
                         && let Event::PaneTitles(ref pt) = event
                     {
@@ -5403,7 +5478,22 @@ impl Daemon {
                     }
                 }
             } else if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
-                if pane_info
+                if pane_info && c.pane_status_since.load(Ordering::Relaxed) {
+                    if let Event::PaneInfo(ref info) = event {
+                        let uid = c
+                            .pane_uid
+                            .load(Ordering::Relaxed)
+                            .then(|| pane_uid.clone())
+                            .flatten();
+                        c.send(ServerMessage::Event(Event::PaneStatus(
+                            thurm_proto::PaneStatus::from_info(
+                                info.clone(),
+                                shell_title.clone(),
+                                uid,
+                            ),
+                        )));
+                    }
+                } else if pane_info
                     && c.pane_uid.load(Ordering::Relaxed)
                     && let Some(ref uid) = pane_uid
                 {

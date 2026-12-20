@@ -678,6 +678,7 @@ extension SessionManager {
                 invalidateLiveTabIndex()
                 refreshSidebars()
                 for c in liveControllers { c.updateTitle() }
+                BringToMiddleCoordinator.shared.refresh()
             }
         }
 

@@ -3036,3 +3036,32 @@ program = "/bin/sh"
     assert!(!after.agents.acp.auto_intercept);
     assert!(after.agents.acp.custom.is_empty());
 }
+
+#[test]
+fn attention_ux_defaults_and_pause_clamping() {
+    let default_cfg = Config::parse("").unwrap();
+    assert!(default_cfg.agents.bring_to_middle);
+    assert_eq!(default_cfg.agents.bring_to_middle_pause_ms, 800);
+    assert!(default_cfg.agents.parked_urgency_sort);
+
+    let low = Config::parse(
+        "[agents]\nbring_to_middle = false\nbring_to_middle_pause_ms = 50\nparked_urgency_sort = false\n",
+    )
+    .unwrap();
+    assert!(!low.agents.bring_to_middle);
+    assert_eq!(low.agents.bring_to_middle_pause_ms, 200);
+    assert!(!low.agents.parked_urgency_sort);
+
+    let negative = Config::parse(
+        "[agents]\nbring_to_middle_pause_ms = -1\nidle_after_ms = 2222\n",
+    )
+    .unwrap();
+    assert_eq!(negative.agents.bring_to_middle_pause_ms, 200);
+    assert_eq!(negative.agents.idle_after_ms, 2222);
+
+    let high = Config::parse("[agents]\nbring_to_middle_pause_ms = 99999\n").unwrap();
+    assert_eq!(high.agents.bring_to_middle_pause_ms, 5000);
+
+    let exact = Config::parse("[agents]\nbring_to_middle_pause_ms = 1250\n").unwrap();
+    assert_eq!(exact.agents.bring_to_middle_pause_ms, 1250);
+}

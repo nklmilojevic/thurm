@@ -534,6 +534,24 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Default agent pane view",
         Kind::Enum(AGENT_DEFAULT_VIEW),
     ),
+    (
+        "agents.bring_to_middle",
+        "Bring waiting agents to middle",
+        Kind::Bool,
+    ),
+    (
+        "agents.bring_to_middle_pause_ms",
+        "Typing pause before waiting overlay (milliseconds)",
+        Kind::Int(Some((
+            crate::schema::MIN_BRING_TO_MIDDLE_PAUSE_MS as f64,
+            crate::schema::MAX_BRING_TO_MIDDLE_PAUSE_MS as f64,
+        ))),
+    ),
+    (
+        "agents.parked_urgency_sort",
+        "Sort parked panes by urgency",
+        Kind::Bool,
+    ),
     ("agents.define", "Custom agents", Kind::Table),
     ("agents.presets", "Launch presets", Kind::Table),
     ("agents.install_hooks", "Install status hooks", Kind::Bool),

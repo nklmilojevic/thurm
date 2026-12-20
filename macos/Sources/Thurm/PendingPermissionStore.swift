@@ -39,6 +39,7 @@ final class PendingPermissionStore: ObservableObject {
     var withdrawPermissionNotification: @MainActor (PaneKey) -> Void
     var markUserInteraction: @MainActor (PaneKey) -> Void
     var refreshPaneAfterStale: @MainActor (PaneKey) -> Void
+    var onPromptsChanged: @MainActor (Set<PaneKey>) -> Void
 
     init(
         isConnected: @escaping @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) },
@@ -71,6 +72,9 @@ final class PendingPermissionStore: ObservableObject {
                 else { return }
                 SessionManager.shared.paneInfoUpdated(info)
             }
+        },
+        onPromptsChanged: @escaping @MainActor (Set<PaneKey>) -> Void = { panes in
+            SessionManager.shared.refreshParkedChips(for: panes)
         }
     ) {
         self.isConnected = isConnected
@@ -84,6 +88,7 @@ final class PendingPermissionStore: ObservableObject {
         self.withdrawPermissionNotification = withdrawPermissionNotification
         self.markUserInteraction = markUserInteraction
         self.refreshPaneAfterStale = refreshPaneAfterStale
+        self.onPromptsChanged = onPromptsChanged
     }
 
     // MARK: Queries
@@ -156,7 +161,11 @@ final class PendingPermissionStore: ObservableObject {
             lastErrors.removeValue(forKey: pane)
             submittingAction.removeValue(forKey: pane)
         }
+        let promptChanged = existing == nil || existing?.id != permission
         prompts[pane] = next
+        if promptChanged {
+            onPromptsChanged([pane])
+        }
     }
 
     func syncPaneInfo(_ info: PaneInfo) {
@@ -250,10 +259,13 @@ final class PendingPermissionStore: ObservableObject {
                 guard let fetched else {
                     if self.prompts[pane]?.id == expectedPromptID {
                         self.prompts.removeValue(forKey: pane)
+                        self.onPromptsChanged([pane])
                     }
                     return
                 }
                 guard fetched.id == expectedPromptID else { return }
+                let hadPrompt = self.prompts[pane] != nil
+                let prevId = self.prompts[pane]?.id
                 var merged = fetched
                 if let existing = self.prompts[pane], existing.id == fetched.id {
                     if !merged.hasVerbatimRequest, existing.hasVerbatimRequest {
@@ -262,6 +274,9 @@ final class PendingPermissionStore: ObservableObject {
                     merged.receivedAt = existing.receivedAt
                 }
                 self.prompts[pane] = merged
+                if !hadPrompt || prevId != merged.id {
+                    self.onPromptsChanged([pane])
+                }
             }
         }
     }
@@ -280,8 +295,11 @@ final class PendingPermissionStore: ObservableObject {
             .union(inFlightRefreshes.keys)
             .union(attemptedRefreshes.keys)
             .union(refreshingPanes)
+        var removedPromptKeys = Set<PaneKey>()
         for key in keys where key.host == host {
-            prompts.removeValue(forKey: key)
+            if prompts.removeValue(forKey: key) != nil {
+                removedPromptKeys.insert(key)
+            }
             submittingAction.removeValue(forKey: key)
             interruptingPanes.remove(key)
             lastErrors.removeValue(forKey: key)
@@ -289,15 +307,21 @@ final class PendingPermissionStore: ObservableObject {
             attemptedRefreshes.removeValue(forKey: key)
             refreshingPanes.remove(key)
         }
+        if !removedPromptKeys.isEmpty {
+            onPromptsChanged(removedPromptKeys)
+        }
     }
 
     private func clearPromptState(for pane: PaneKey) {
-        prompts.removeValue(forKey: pane)
+        let removedPrompt = prompts.removeValue(forKey: pane) != nil
         submittingAction.removeValue(forKey: pane)
         lastErrors.removeValue(forKey: pane)
         inFlightRefreshes.removeValue(forKey: pane)
         attemptedRefreshes.removeValue(forKey: pane)
         refreshingPanes.remove(pane)
+        if removedPrompt {
+            onPromptsChanged([pane])
+        }
     }
 
     func clearError(for pane: PaneKey) {

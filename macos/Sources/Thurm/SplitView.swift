@@ -66,6 +66,8 @@ final class TabContentView: NSView {
     var floatingHidden = false
     /// The cards on screen: none while hidden, and never the minimized ones.
     var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
+    /// Tracks stable wait-start timestamps for this tab's urgency-sorted minimized floating pane chips.
+    private(set) var parkedWaitTracker = ParkedPaneWaitTracker()
     let minimizedBar = MinimizedCardsBar()
     /// The chips of minimized cards dragged out of the row, by surface.
     var placedSurfaceChips: [SurfaceKey: MinimizedCardChip] = [:]
@@ -483,6 +485,9 @@ final class TabContentView: NSView {
             set(overlay, 49_000)
         }
         set(dockIndicator, 50_000)
+        if let waitingOverlay = controller?.waitingAgentOverlayIfLoaded, waitingOverlay.superview === self {
+            set(waitingOverlay, 55_000)
+        }
         withUnsafeMutablePointer(to: &rank) { ranks in
             sortSubviews({ a, b, context in
                 let ranks = context!.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
@@ -599,6 +604,12 @@ final class TabContentView: NSView {
             guard let view = pinnedOutputViews[card.id], !view.isHidden else { return false }
             return view.frame.contains(local)
         }) {
+            return super.hitTest(point)
+        }
+        if let overlay = controller?.waitingAgentOverlayIfLoaded,
+           overlay.superview === self,
+           !overlay.isHidden,
+           overlay.frame.contains(local) {
             return super.hitTest(point)
         }
         if cardEdges(at: local) != nil || dividerAt(local) != nil {
@@ -795,6 +806,37 @@ final class TabContentView: NSView {
         updateBackdrop()
         if controller?.selectedTab.content === self {
             controller?.layoutCursorOverlay()
+            controller?.layoutWaitingAgentOverlay()
+            let visiblePaneSet = Set(visiblePaneIds)
+            if layoutClock == nil {
+                if let prev = lastVisiblePaneIds, prev != visiblePaneSet {
+                    lastVisiblePaneIds = visiblePaneSet
+                    scheduleVisibilityRefresh()
+                } else if lastVisiblePaneIds == nil {
+                    lastVisiblePaneIds = visiblePaneSet
+                }
+            }
+        }
+    }
+
+    private var lastVisiblePaneIds: Set<PaneKey>?
+    private var visibilityRefreshScheduled = false
+    /// Test hook overriding the coalesced visibility-change coordinator refresh.
+    var onVisiblePaneSetChangedForTesting: (() -> Void)?
+
+    private func scheduleVisibilityRefresh() {
+        guard !visibilityRefreshScheduled else { return }
+        visibilityRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.visibilityRefreshScheduled = false
+                if let hook = self.onVisiblePaneSetChangedForTesting {
+                    hook()
+                } else {
+                    BringToMiddleCoordinator.shared.refresh()
+                }
+            }
         }
     }
 
@@ -802,7 +844,20 @@ final class TabContentView: NSView {
         var bottom = full.maxY - 10
         layoutPlacedChips(in: full)
         // Chips show while the cards are hidden too: they take no room, and are the way back.
-        let chips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let unsortedChips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        let prompts = PendingPermissionStore.shared.prompts
+        let waitStarts = parkedWaitTracker.resolve(
+            for: unsortedChips,
+            panes: SessionManager.shared.panes,
+            prompts: prompts
+        )
+        let chips = ParkedPaneSorter.sort(
+            unsortedChips,
+            enabled: SessionManager.shared.config.parkedUrgencySort,
+            panes: SessionManager.shared.panes,
+            prompts: prompts,
+            waitStarts: waitStarts
+        )
         minimizedBar.surfaces = chips
         minimizedBar.isHidden = chips.isEmpty
         if !chips.isEmpty {
