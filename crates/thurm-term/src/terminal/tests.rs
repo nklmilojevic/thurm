@@ -6805,6 +6805,145 @@ fn flow_cards_round3_ed3_wrap_join_split_sgr_prune_ordinals_and_alt_head_pin() {
     assert!(saw_prune_bump, "expected page prune after exiting alt screen");
 }
 
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_round4_blank_wrap_and_prune_before_cap() {
+    let make_term = |cols: u16, rows: u16, scrollback: usize| {
+        Terminal::new(
+            PaneSize {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let card_frame = |id: &str, text: &str| {
+        let json = format!(r#"{{"v":1,"id":"{id}","nodes":[{{"kind":"text","text":"{text}"}}]}}"#);
+        crate::flow::encode_flow_apc_frame(json.as_bytes())
+    };
+
+    // 1. Blank soft-wrap continuation row preserves row-0 and row-1 card anchors across attach.
+    let mut wrap_src = make_term(4, 2, 10);
+    wrap_src.advance(b"ABCD");
+    wrap_src.advance(&card_frame("row0", "on-abcd"));
+    wrap_src.advance(b" ");
+    wrap_src.advance(&card_frame("row1", "on-blank-cont"));
+    assert_eq!(wrap_src.vt.history(), 0);
+    let src_cards = wrap_src.flow_cards();
+    assert_eq!(src_cards.len(), 2);
+    assert_eq!(src_cards[0].abs_row, 0);
+    assert_eq!(src_cards[1].abs_row, 1);
+
+    let snap = wrap_src.capture_attach_snapshot().serialize();
+    let mut wrap_dst = make_term(4, 2, 10);
+    wrap_dst.replay(&snap);
+    let dst_cards = wrap_dst.flow_cards();
+    assert_eq!(dst_cards.len(), 2, "both cards must survive blank soft-wrap continuation");
+    let row0 = dst_cards.iter().find(|c| c.id.as_deref() == Some("row0")).unwrap();
+    let row1 = dst_cards.iter().find(|c| c.id.as_deref() == Some("row1")).unwrap();
+    assert_eq!(row0.abs_row, 0, "row0 card must stay on row 0");
+    assert_eq!(row1.abs_row, 1, "row1 card must stay on blank continuation row 1");
+
+    // Build a parked snapshot with `surv` (seq 1) on page 1, `newer-pruned` (seq 2) on page 0,
+    // and the remaining FLOW_MAX_CARDS - 2 cards on page 1.
+    let mut parked = make_term(200, 4, 1);
+    let page0_node = parked.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut boundary_row = 0usize;
+    for i in 0..500 {
+        let cur_y = parked.vt.history() + parked.vt.cursor().1 as usize;
+        if parked
+            .vt
+            .screen_ref(0, cur_y as u32)
+            .is_some_and(|r| r.node != page0_node)
+        {
+            boundary_row = cur_y;
+            break;
+        }
+        parked.advance(format!("p{i}\r\n").as_bytes());
+    }
+    assert!(boundary_row > 0, "expected page 0 -> page 1 boundary");
+    let cur_y = parked.vt.history() + parked.vt.cursor().1 as usize;
+    assert_eq!(cur_y, boundary_row);
+    // Emit `surv` (seq 1) on page 1 first, then move up to page 0 and emit `newer-pruned` (seq 2).
+    parked.advance(b"surv-marker");
+    parked.advance(&card_frame("surv", "keep-me"));
+    parked.advance(b"\x1b[A");
+    assert_eq!(
+        parked
+            .vt
+            .screen_ref(0, (parked.vt.history() + parked.vt.cursor().1 as usize) as u32)
+            .unwrap()
+            .node,
+        page0_node,
+        "cursor after CUU must sit on page 0"
+    );
+    parked.advance(&card_frame("newer-pruned", "will-be-pruned"));
+    // Return to page 1 and emit the remaining FLOW_MAX_CARDS - 2 parked cards (seq 3..=64).
+    parked.advance(b"\x1b[B\r\n");
+    for i in 2..FLOW_MAX_CARDS {
+        parked.advance(&card_frame(&format!("pk-{i}"), "pk"));
+    }
+    parked.advance(b"after-park\r\n");
+    // Advance enough lines so all 64 cards live inside `capture_scrollback_snapshot` (above the
+    // active 4-row screen) without pruning page 0 yet.
+    for i in 0..4 {
+        parked.advance(format!("pad-{i}\r\n").as_bytes());
+    }
+    assert_eq!(parked.flow_cards().len(), FLOW_MAX_CARDS);
+    assert!(
+        parked.flow_cards().iter().any(|c| c.id.as_deref() == Some("newer-pruned")),
+        "newer-pruned must still be present before live restore prunes page 0"
+    );
+    let parked_bytes = parked.capture_scrollback_snapshot(1).unwrap().serialize();
+
+    // Probe the exact line count after `parked_bytes` that prunes page 0 (`newer-pruned`) while
+    // keeping page 1 (`surv` and `pk-2..pk-63`).
+    let mut probe = make_term(200, 4, 1);
+    probe.restore_scrollback(&parked_bytes).unwrap();
+    let mut live_lines = None;
+    for i in 1..1_500 {
+        probe.advance(format!("probe-{i}\r\n").as_bytes());
+        let cards = probe.flow_cards();
+        if cards.iter().all(|c| c.id.as_deref() != Some("newer-pruned")) {
+            live_lines = Some(i + 2);
+            break;
+        }
+    }
+    let live_lines = live_lines.expect("expected live growth to prune page 0");
+
+    // Build a live terminal of exactly that length plus 1 live card (`live-new`), so total
+    // pre-reconciliation cards = FLOW_MAX_CARDS + 1 and only `newer-pruned` is invalid.
+    let mut live = make_term(200, 4, 1);
+    for i in 0..live_lines {
+        live.advance(format!("live-{i}\r\n").as_bytes());
+    }
+    live.advance(&card_frame("live-new", "newest"));
+    live.advance(b"\r\nlive-end");
+    live.restore_scrollback(&parked_bytes).unwrap();
+
+    let merged = live.flow_cards();
+    assert!(
+        merged.iter().all(|c| c.id.as_deref() != Some("newer-pruned")),
+        "newer-pruned must be pruned after restore"
+    );
+    assert!(
+        merged.iter().any(|c| c.id.as_deref() == Some("surv")),
+        "surv (older seq on surviving page 1) must not be evicted by pruned seq 2; got {} cards",
+        merged.len()
+    );
+    assert!(
+        merged.iter().any(|c| c.id.as_deref() == Some("live-new")),
+        "live-new must survive restore merge"
+    );
+    assert_eq!(merged.len(), FLOW_MAX_CARDS);
+}
+
 #[cfg(not(feature = "flow-cards"))]
 #[test]
 fn flow_cards_disabled_strips_apc_without_leaking_or_forwarding() {

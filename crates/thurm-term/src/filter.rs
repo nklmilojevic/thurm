@@ -221,6 +221,62 @@ impl ModeParams {
     }
 }
 
+/// The parameters of a plain CSI ED (`J`) as they arrive, however long the list.
+/// Matches Ghostty's parameter counting: a trailing `;` commits the preceding parameter without
+/// appending an empty second argument (`CSI 3;J`), while a leading `;`, multiple arguments, or
+/// `:` subparameters invalidate ED 3.
+#[derive(Debug, Default)]
+struct EdParams {
+    count: u8,
+    has_digit: bool,
+    invalid: bool,
+    first: u32,
+    cur: u32,
+}
+
+impl EdParams {
+    fn feed(&mut self, b: u8) {
+        if self.invalid {
+            return;
+        }
+        match b {
+            b'0'..=b'9' => {
+                self.has_digit = true;
+                self.cur = self.cur.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+            b';' => {
+                if !self.has_digit && self.count == 0 {
+                    self.invalid = true;
+                    return;
+                }
+                if self.count == 0 {
+                    self.first = self.cur;
+                }
+                self.count = self.count.saturating_add(1);
+                if self.count > 1 {
+                    self.invalid = true;
+                }
+                self.has_digit = false;
+                self.cur = 0;
+            }
+            _ => {
+                self.invalid = true;
+            }
+        }
+    }
+
+    fn is_ed3(&self) -> bool {
+        if self.invalid {
+            return false;
+        }
+        if self.has_digit {
+            self.count == 0 && self.cur == 3
+        } else {
+            self.count == 1 && self.first == 3
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct StreamFilter {
     state: State,
@@ -231,6 +287,8 @@ pub struct StreamFilter {
     csi_params: Vec<u8>,
     /// True if the current plain CSI parameter buffer exceeded `MAX_CSI_PARAMS` and truncated.
     csi_params_overflow: bool,
+    /// Incremental ED (`J`) parameter tracking across all bytes, independent of `MAX_CSI_PARAMS`.
+    csi_ed: EdParams,
     csi_private: Option<ModeParams>,
     /// The scroll region the stream set since the last [`StreamFilter::take_scroll_region`]
     /// (`Some(None)`: reset to the full screen).
@@ -282,6 +340,7 @@ impl StreamFilter {
             osc_bel: false,
             csi_params: Vec::new(),
             csi_params_overflow: false,
+            csi_ed: EdParams::default(),
             csi_private: None,
             scroll_region: None,
             mouse_format: None,
@@ -484,6 +543,7 @@ impl StreamFilter {
                                     self.state = State::Csi;
                                     self.csi_params.clear();
                                     self.csi_params_overflow = false;
+                                    self.csi_ed = EdParams::default();
                                     self.csi_private = None;
                                 }
                                 b'c' => {
@@ -516,6 +576,7 @@ impl StreamFilter {
                         if let Some(p) = &mut self.csi_private {
                             rest[..n].iter().for_each(|&c| p.feed(c));
                         } else {
+                            rest[..n].iter().for_each(|&c| self.csi_ed.feed(c));
                             let room = MAX_CSI_PARAMS.saturating_sub(self.csi_params.len());
                             if n > room {
                                 self.csi_params_overflow = true;
@@ -532,8 +593,9 @@ impl StreamFilter {
                         } else {
                             let truncated = self.csi_params_overflow;
                             self.csi_params_overflow = false;
+                            let is_ed3 = std::mem::take(&mut self.csi_ed).is_ed3();
                             let params = std::mem::take(&mut self.csi_params);
-                            self.record_plain_csi_params(b, &params, truncated);
+                            self.record_plain_csi_params(b, &params, truncated, is_ed3);
                             self.csi_params = params;
                         }
                         let clear_event = self.pending_clear.take();
@@ -1016,10 +1078,12 @@ impl StreamFilter {
             return None;
         }
         if numeric && params_end == j {
+            let mut ed = EdParams::default();
+            bytes[2..params_end].iter().for_each(|&c| ed.feed(c));
             let param_len = params_end - 2;
             let truncated = param_len > MAX_CSI_PARAMS;
             let params = &bytes[2..params_end.min(2 + MAX_CSI_PARAMS)];
-            self.record_plain_csi_params(fin, params, truncated);
+            self.record_plain_csi_params(fin, params, truncated, ed.is_ed3());
         }
         if bytes[2] == b'?'
             && params_end == j
@@ -1085,11 +1149,11 @@ impl StreamFilter {
         self.state = if b == 0x1b { State::Esc } else { State::Ground };
     }
 
-    fn record_plain_csi_params(&mut self, fin: u8, params: &[u8], truncated: bool) {
+    fn record_plain_csi_params(&mut self, fin: u8, params: &[u8], truncated: bool, is_ed3: bool) {
         match fin {
             b'r' => self.scroll_region = Some(parse_decstbm(params)),
             b'J' => {
-                if !truncated && csi_single_param(params) == Some(3) {
+                if is_ed3 {
                     self.scrollback_cleared = true;
                     self.pending_clear = Some(false);
                     self.broke_scroll_boundary = true;
@@ -1157,17 +1221,6 @@ fn find_esc(bytes: &[u8]) -> Option<usize> {
         return Some(off);
     }
     memchr::memchr(0x1b, &bytes[head..]).map(|off| off + head)
-}
-
-fn csi_single_param(params: &[u8]) -> Option<u32> {
-    // Match Ghostty's parameter counting: a single trailing ';' commits the preceding parameter
-    // without appending an empty second argument (`CSI 3;J`). Reject leading ';', multiple ';',
-    // and ':' subparameters.
-    let body = params.strip_suffix(b";").unwrap_or(params);
-    if body.is_empty() || body.contains(&b';') || body.contains(&b':') {
-        return None;
-    }
-    std::str::from_utf8(body).ok()?.parse::<u32>().ok()
 }
 
 fn csi_has_param(params: &[u8], target: u32) -> bool {
@@ -2186,6 +2239,9 @@ mod tests {
             &b"\x1b[;3J"[..],
             &b"\x1b[3:0J"[..],
             &b"\x1b[0000000000000003;0J"[..],
+            &b"\x1b[0000000000000003;;J"[..],
+            &b"\x1b[00000000000000003;1J"[..],
+            &b"\x1b[4294967299J"[..],
         ] {
             // Whole CSI in one feed.
             let mut f = StreamFilter::new();
@@ -2210,9 +2266,16 @@ mod tests {
             assert!(!f_split.take_scrollback_cleared());
         }
 
-        // Valid single-parameter ED 3 (including leading zeros and Ghostty's trailing semicolon)
-        // emits ClearScrollback.
-        for accepted in [&b"\x1b[3J"[..], &b"\x1b[03J"[..], &b"\x1b[3;J"[..]] {
+        // Valid single-parameter ED 3 (including leading zeros past MAX_CSI_PARAMS and Ghostty's
+        // trailing semicolon) emits ClearScrollback.
+        for accepted in [
+            &b"\x1b[3J"[..],
+            &b"\x1b[03J"[..],
+            &b"\x1b[3;J"[..],
+            &b"\x1b[0000000000000003;J"[..],
+            &b"\x1b[00000000000000003J"[..],
+            &b"\x1b[00000000000000003;J"[..],
+        ] {
             let mut f = StreamFilter::new();
             let mut out = Vec::new();
             f.feed(accepted, &mut out);

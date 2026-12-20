@@ -744,8 +744,16 @@ impl AttachSnapshot {
         #[cfg(feature = "flow-cards")]
         {
             let mut card_idx = 0usize;
+            let mut prev_wrapped = false;
             for (i, AttachRow { row, marks }) in self.primary_rows.into_iter().enumerate() {
                 let wrapped = row.wrapped;
+                let exported = exported_cells(&row);
+                // After a soft wrap, a blank continuation row emits no printable cell to trigger
+                // the deferred wrap; advance explicitly so row-end anchors stay aligned.
+                if prev_wrapped && exported == 0 {
+                    out.push_str("\r\n");
+                }
+                let emits_wrap = wrapped && exported > 0;
                 let mut text = format_styled_row(&row, &mut sgr);
                 for (col, kind) in marks.into_iter().rev() {
                     let at = byte_offset_of_column(&text, col, self.clustered);
@@ -759,9 +767,10 @@ impl AttachSnapshot {
                     insert_offsets.push((card_idx, out.len()));
                     card_idx += 1;
                 }
-                if !wrapped && i + 1 < row_count {
+                if !emits_wrap && i + 1 < row_count {
                     out.push_str("\r\n");
                 }
+                prev_wrapped = emits_wrap;
             }
             while card_idx < flow_cards.len() {
                 insert_offsets.push((card_idx, out.len()));
@@ -994,8 +1003,14 @@ fn format_attach_rows_into(
     out: &mut String,
 ) {
     let count = rows.len();
+    let mut prev_wrapped = false;
     for (i, AttachRow { row, marks }) in rows.into_iter().enumerate() {
         let wrapped = row.wrapped;
+        let exported = exported_cells(&row);
+        if prev_wrapped && exported == 0 {
+            out.push_str("\r\n");
+        }
+        let emits_wrap = wrapped && exported > 0;
         let mut text = format_styled_row(&row, sgr);
         for (col, kind) in marks.into_iter().rev() {
             let at = byte_offset_of_column(&text, col, clustered);
@@ -1005,9 +1020,10 @@ fn format_attach_rows_into(
             );
         }
         out.push_str(&text);
-        if !wrapped && (i + 1 < count || trailing_newline_when_unwrapped) {
+        if !emits_wrap && (i + 1 < count || trailing_newline_when_unwrapped) {
             out.push_str("\r\n");
         }
+        prev_wrapped = emits_wrap;
     }
 }
 
@@ -1022,8 +1038,14 @@ fn format_scrollback_rows_into(
 ) {
     let count = rows.len();
     let mut flow_idx = 0usize;
+    let mut prev_wrapped = false;
     for (i, AttachRow { row, marks }) in rows.into_iter().enumerate() {
         let wrapped = row.wrapped;
+        let exported = exported_cells(&row);
+        if prev_wrapped && exported == 0 {
+            out.push_str("\r\n");
+        }
+        let emits_wrap = wrapped && exported > 0;
         let mut text = format_styled_row(&row, sgr);
         for (col, kind) in marks.into_iter().rev() {
             let at = byte_offset_of_column(&text, col, clustered);
@@ -1050,9 +1072,10 @@ fn format_scrollback_rows_into(
                 out.push_str(anchor_str);
             }
         }
-        if !wrapped && (i + 1 < count || trailing_newline_when_unwrapped) {
+        if !emits_wrap && (i + 1 < count || trailing_newline_when_unwrapped) {
             out.push_str("\r\n");
         }
+        prev_wrapped = emits_wrap;
     }
     while flow_idx < flow_cards.len() {
         let meta = encode_flow_meta_apc_frame(flow_cards[flow_idx].row, flow_cards[flow_idx].ord);
@@ -6701,6 +6724,7 @@ impl Terminal {
                 });
             }
             if merge_existing || !self.flow_cards.is_empty() {
+                self.flow_cards.retain(|c| c.anchor.has_value());
                 for c in anchored {
                     self.flow_cards.push_back(c);
                 }
@@ -6783,6 +6807,7 @@ impl Terminal {
                 });
             }
             if merge_existing || !self.flow_plain_cards.is_empty() {
+                self.flow_plain_cards.retain(|c| c.anchor.has_value());
                 for c in anchored {
                     self.flow_plain_cards.push_back(c);
                 }

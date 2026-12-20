@@ -120,11 +120,10 @@ import {
   type FlowOverlayState,
   type WebFlowCard,
   applyFlowStripPlacement,
-  computeFlowStripPlacement,
   evaluateFlowRefresh,
+  hideFlowOverlay,
   parseWebFlowPayload,
-  pruneDismissedFlowSeqs,
-  reconcileFlowCardElements,
+  syncFlowOverlayState,
 } from "./flow-overlay";
 import { type DrawMeta, type Metrics, PaneView, TERM_MODE_ALT_SCREEN, cssColor, measure } from "./render";
 import {
@@ -358,6 +357,13 @@ const views = new Map<
   } & FlowOverlayState
 >();
 
+function flowSyncHosts() {
+  return {
+    outsideBar: document.getElementById("flow-card-bar"),
+    drawer: document.getElementById("flow-card-drawer"),
+  };
+}
+
 function syncWebFlowOverlay(
   v: FlowOverlayState,
   rows: number,
@@ -367,113 +373,8 @@ function syncWebFlowOverlay(
   cursorY = v.flowCursorY ?? 0,
   cursorH = v.flowCursorH ?? Math.max(1, metrics.ch / metrics.dpr),
 ) {
-  const dismissed = v.dismissedFlowSeqs ?? (v.dismissedFlowSeqs = new Set());
-  v.flowRows = rows;
-  v.flowCursorY = cursorY;
-  v.flowCursorH = cursorH;
-  v.flowLiveSeqs = liveSeqs;
-  v.flowCards = cards;
-
-  if (isAltScreen) {
-    // Hide primary-screen overlay without pruning dismissals while in the alternate screen.
-    v.flowOverlay?.remove();
-    v.flowOverlay = undefined;
-    v.flowCompact = undefined;
-    return;
-  }
-
-  pruneDismissedFlowSeqs(dismissed, liveSeqs, false);
-  const visible = cards.filter(
-    (c) =>
-      !dismissed.has(c.seq) &&
-      c.viewport_row !== null &&
-      c.viewport_row >= 0 &&
-      c.viewport_row < rows,
-  );
-  if (!visible.length) {
-    v.flowOverlay?.remove();
-    v.flowOverlay = undefined;
-    v.flowCompact = undefined;
-    return;
-  }
-  const placement = computeFlowStripPlacement(rows, cursorY, cursorH);
-  let container = v.flowOverlay;
-  if (!container) {
-    container = document.createElement("div");
-    container.className = "flow-card-strip";
-    Object.assign(container.style, {
-      position: "absolute",
-      left: "8px",
-      right: "8px",
-      bottom: "8px",
-      maxHeight: "45%",
-      overflowY: "auto",
-      display: "flex",
-      flexDirection: "column",
-      gap: "4px",
-      zIndex: "1",
-      pointerEvents: "auto",
-    });
-    v.el.append(container);
-    v.flowOverlay = container;
-  }
   const fontSpec = `${Math.max(11, metrics.size - 1)}px ${metrics.family}`;
-  const visibleTail = visible.slice(-8);
-  if (placement.compact) {
-    const label = visibleTail.length === 1 ? "1 card" : `${visibleTail.length} cards`;
-    if (v.flowCompact !== true || container.dataset.flowCompactLabel !== label) {
-      container.dataset.flowCompactLabel = label;
-      const pill = document.createElement("div");
-      pill.dataset.flowCompact = "1";
-      Object.assign(pill.style, {
-        display: "flex",
-        alignItems: "center",
-        gap: "6px",
-        padding: "2px 6px",
-        borderRadius: "999px",
-        border: "1px solid var(--border, rgba(128,128,128,0.35))",
-        background: "var(--surface, var(--bg, #18181b))",
-        color: "var(--fg, inherit)",
-        font: fontSpec,
-        whiteSpace: "nowrap",
-      });
-      const text = document.createElement("span");
-      text.textContent = label;
-      const dismissAll = document.createElement("button");
-      dismissAll.type = "button";
-      dismissAll.textContent = "×";
-      dismissAll.title = "Dismiss cards";
-      Object.assign(dismissAll.style, {
-        border: "none",
-        background: "transparent",
-        color: "inherit",
-        opacity: "0.75",
-        cursor: "pointer",
-        fontSize: "12px",
-        lineHeight: "1",
-        padding: "0 2px",
-      });
-      dismissAll.addEventListener("click", (e) => {
-        e.stopPropagation();
-        for (const c of visibleTail) dismissed.add(c.seq);
-        syncWebFlowOverlay(v, rows, liveSeqs, cards, false, cursorY, cursorH);
-      });
-      pill.append(text, dismissAll);
-      container.replaceChildren(pill);
-    }
-    v.flowCompact = true;
-  } else {
-    if (v.flowCompact === true) {
-      container.replaceChildren();
-      delete container.dataset.flowCompactLabel;
-    }
-    v.flowCompact = false;
-    reconcileFlowCardElements(container, visibleTail, fontSpec, (seq) => {
-      dismissed.add(seq);
-      syncWebFlowOverlay(v, rows, liveSeqs, cards, false, v.flowCursorY, v.flowCursorH);
-    });
-  }
-  applyFlowStripPlacement(v, rows, cursorY, cursorH);
+  syncFlowOverlayState(v, rows, liveSeqs, cards, isAltScreen, cursorY, cursorH, fontSpec, flowSyncHosts());
 }
 const chatPanes = new Set<number>();
 const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
@@ -523,6 +424,7 @@ const unsubscribeGrace = new UnsubscribeGrace((pane) => {
   const v = views.get(pane);
   if (!v || !v.hidden) return;
   conn.with((c) => c.unsubscribe(pane));
+  hideFlowOverlay(v, flowSyncHosts());
   copyStates.delete(pane);
   v.el.remove();
   views.delete(pane);
@@ -3394,6 +3296,7 @@ function togglePaneChat(pane: number) {
   const existingView = views.get(pane);
   if (existingView) {
     conn.with((c) => c.unsubscribe(pane));
+    hideFlowOverlay(existingView, flowSyncHosts());
     existingView.el.remove();
     views.delete(pane);
     dirty.delete(pane);
@@ -3606,6 +3509,7 @@ function showTab() {
     if (chatPanes.has(pane)) {
       unsubscribeGrace.cancel(pane);
       conn.with((c) => c.unsubscribe(pane));
+      hideFlowOverlay(v, flowSyncHosts());
       v.el.remove();
       views.delete(pane);
       dirty.delete(pane);
@@ -3613,6 +3517,7 @@ function showTab() {
     }
     if (!rects.has(pane) && !v.hidden) {
       v.hidden = true;
+      hideFlowOverlay(v, flowSyncHosts());
       v.view.focused = false;
       v.el.classList.remove("focused");
       v.el.remove();
@@ -3654,7 +3559,7 @@ function showTab() {
       el.append(view.canvas);
       panesEl.append(el);
       input.attach(pane, view, () => focusPane(pane));
-      v = { view, el, cols: 0, rows: 0, hidden: false };
+      v = { view, el, cols: 0, rows: 0, hidden: false, paneId: pane };
       views.set(pane, v);
       conn.with((c) => c.subscribe(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
     } else {
@@ -3674,6 +3579,17 @@ function showTab() {
     syncPaneHeaderBadges(pane, v.el);
     syncPanePresence(pane);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+    if (v.flowOverlay || v.flowOutsidePill) {
+      syncWebFlowOverlay(
+        v,
+        v.flowRows ?? rows,
+        v.flowLiveSeqs ?? [],
+        v.flowCards ?? [],
+        false,
+        v.flowCursorY,
+        v.flowCursorH,
+      );
+    }
   }
   const want = incomingPane !== null && rects.has(incomingPane) ? incomingPane : [...rects.keys()][0];
   if (want !== undefined && want !== focusedPane) {
@@ -3976,9 +3892,12 @@ function queueFrame() {
         const rawCards = !isAltScreen && flowGen > 0 ? conn.client?.flow_cards(pane) : undefined;
         const { live_seqs, cards } = parseWebFlowPayload(rawCards);
         syncWebFlowOverlay(v, meta.rows, live_seqs, cards, isAltScreen, cursorRect.y, cursorRect.h);
-      } else if (v.flowOverlay) {
+      } else if (v.flowOverlay || v.flowOutsidePill) {
         const placement = applyFlowStripPlacement(v, meta.rows, cursorRect.y, cursorRect.h);
-        if (placement.compact !== Boolean(v.flowCompact)) {
+        if (
+          placement.compact !== Boolean(v.flowCompact) ||
+          placement.outside !== Boolean(v.flowOutside)
+        ) {
           syncWebFlowOverlay(
             v,
             meta.rows,
@@ -4127,6 +4046,7 @@ function event(ev: Record<string, any> | string) {
     mediaBlobCache.revokePane(closedPane);
     const closedView = views.get(closedPane);
     if (closedView) {
+      hideFlowOverlay(closedView, flowSyncHosts());
       closedView.el.remove();
       views.delete(closedPane);
     }
@@ -4655,6 +4575,7 @@ async function main() {
       closeFindBar(false);
       osc52.clear();
       for (const [pane, v] of views) {
+        hideFlowOverlay(v, flowSyncHosts());
         v.el.remove();
         views.delete(pane);
       }
