@@ -6138,3 +6138,93 @@ fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
     }
     assert!(t.flow_cards().is_empty());
 }
+
+#[test]
+fn flow_cards_round_trip_unicode_escape_and_track_layout_generation() {
+    let make_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 60,
+                rows: 6,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback: 100,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let mut daemon = make_term();
+    let mut client = make_term();
+
+    // Emit a flow card using \u2713 (UTF-8 ✓ contains byte 0x9c!).
+    let card_json = br#"{"v":1,"id":"u1","title":"Check \u2713","nodes":[{"kind":"text","text":"done \u2713"}]}"#;
+    let mut stream = b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07".to_vec();
+    stream.extend_from_slice(&encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"out1\r\nout2\r\nout3\r\n\x1b]133;D;0\x07");
+
+    let fwd = daemon.advance_forward(&stream);
+    client.advance(&fwd);
+
+    // Client grid must remain empty of APC JSON / checkmark leak, and card arrives intact.
+    let client_screen = client.screen_text();
+    assert!(!client_screen.contains("thurm;flow"));
+    assert!(!client_screen.contains("done"));
+    assert!(!client_screen.contains('✓'));
+    let client_cards = client.flow_cards();
+    assert_eq!(client_cards.len(), 1);
+    assert_eq!(client_cards[0].id.as_deref(), Some("u1"));
+    assert_eq!(client_cards[0].title.as_deref(), Some("Check ✓"));
+    assert!(client_cards[0].nodes_json.contains('✓'));
+
+    // Output scrolling bumps flow_generation without bumping blocks_generation for flow-only changes.
+    let fg0 = client.flow_generation();
+    let bg0 = client.blocks_generation();
+    let pure_flow = encode_flow_apc_frame(
+        br#"{"v":1,"id":"u2","nodes":[{"kind":"text","text":"second"}]}"#,
+    );
+    client.advance(&pure_flow);
+    assert!(client.flow_generation() > fg0);
+    assert_eq!(client.blocks_generation(), bg0);
+
+    let fg1 = client.flow_generation();
+    client.advance(b"line\r\nline\r\nline\r\nline\r\n");
+    assert!(client.flow_generation() > fg1, "output scroll must bump flow_generation");
+
+    // resize() bumps flow_generation.
+    let fg2 = client.flow_generation();
+    client.resize(PaneSize {
+        cols: 40,
+        rows: 4,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    assert!(client.flow_generation() > fg2, "resize must bump flow_generation");
+
+    // scroll(Top/Bottom) bumps flow_generation.
+    let fg3 = client.flow_generation();
+    client.scroll(ScrollCmd::Top);
+    assert!(client.flow_generation() > fg3, "scroll Top must bump flow_generation");
+    let fg4 = client.flow_generation();
+    client.scroll(ScrollCmd::Bottom);
+    assert!(client.flow_generation() > fg4, "scroll Bottom must bump flow_generation");
+
+    // apply_block_fold() bumps flow_generation when folding changes card positions.
+    let block_id = client.command_blocks()[0].id;
+    let fg5 = client.flow_generation();
+    assert_eq!(client.apply_block_fold(block_id, true), Some(true));
+    assert!(client.flow_generation() > fg5, "apply_block_fold must bump flow_generation");
+
+    // restore_scrollback clears flow cards and bumps flow_generation.
+    let saved = client
+        .capture_scrollback_snapshot(1)
+        .expect("should capture")
+        .serialize();
+    assert!(!client.flow_cards().is_empty());
+    let fg6 = client.flow_generation();
+    client.restore_scrollback(&saved).unwrap();
+    assert!(client.flow_cards().is_empty());
+    assert!(client.flow_generation() > fg6);
+}

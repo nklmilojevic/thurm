@@ -761,7 +761,7 @@ impl StreamFilter {
                 State::Apc => {
                     match input[i..]
                         .iter()
-                        .position(|&b| matches!(b, 0x1b | 0x07 | 0x9c | CAN | SUB))
+                        .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
                     {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             // Cancelled: drop it; CAN/SUB go on to the terminal.
@@ -834,7 +834,7 @@ impl StreamFilter {
                 State::Discard => {
                     match input[i..]
                         .iter()
-                        .position(|&b| matches!(b, 0x1b | 0x07 | 0x9c | CAN | SUB))
+                        .position(|&b| matches!(b, 0x1b | 0x07 | CAN | SUB))
                     {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             self.state = State::Ground;
@@ -854,13 +854,15 @@ impl StreamFilter {
                     pass_start = i;
                 }
                 State::DiscardEsc => {
-                    self.state = if b == b'\\' {
-                        State::Ground
+                    if b == b'\\' {
+                        self.state = State::Ground;
+                        i += 1;
+                        pass_start = i;
                     } else {
-                        State::Discard
-                    };
-                    i += 1;
-                    pass_start = i;
+                        // ESC aborted the oversized APC: reprocess ESC + b normally.
+                        self.state = State::Esc;
+                        pass_start = i;
+                    }
                 }
                 State::DiscardOsc => {
                     match input[i..]
@@ -1894,12 +1896,12 @@ mod tests {
         assert!(f.buf.capacity() <= MAX_FLOW_APC + 16 || f.buf.is_empty());
         assert!(out2.contains(&Chunk::Pass(Cow::Borrowed(b"tail"))));
 
-        // Oversized chunked flow APC terminated with C1 ST (0x9c) recovers cleanly.
+        // Oversized chunked flow APC terminated with BEL (0x07) recovers cleanly.
         let mut out3 = Vec::new();
         f.feed(b"\x1b_thurm;flow;", &mut out3);
         let chunk = vec![b'x'; MAX_FLOW_APC];
         f.feed(&chunk, &mut out3);
-        f.feed(b"overflow\x9crecovered", &mut out3);
+        f.feed(b"overflow\x07recovered", &mut out3);
         assert_eq!(f.take_flow_dropped(), 1);
         assert!(!out3.iter().any(|c| matches!(c, Chunk::Apc(_))));
         assert!(out3.contains(&Chunk::Pass(Cow::Borrowed(b"recovered"))));
@@ -1910,5 +1912,124 @@ mod tests {
         f.feed(&big, &mut out4);
         assert_eq!(f.take_flow_dropped(), 1);
         assert!(!out4.iter().any(|c| matches!(c, Chunk::Apc(_))));
+    }
+
+    #[test]
+    fn flow_apc_preserves_utf8_0x9c_bytes_and_handles_split_st_bel_can_sub() {
+        let mut f = StreamFilter::new();
+        // ✓ (E2 9C 93), ✅ (E2 9C 85), and “ (E2 80 9C) all contain raw byte 0x9c.
+        let utf8_payload = "thurm;flow;{\"v\":1,\"title\":\"✓ ✅ “ok”\",\"nodes\":[{\"kind\":\"text\",\"text\":\"✓\"}]}".as_bytes();
+        assert!(utf8_payload.contains(&0x9c));
+        let mut frame = b"\x1b_".to_vec();
+        frame.extend_from_slice(utf8_payload);
+        frame.extend_from_slice(b"\x1b\\after");
+        let mut out = Vec::new();
+        f.feed(&frame, &mut out);
+        assert!(out.contains(&Chunk::Apc(utf8_payload.to_vec())));
+        assert_eq!(out.iter().filter(|c| matches!(c, Chunk::Pass(_))).count(), 1);
+        assert!(out.contains(&Chunk::Pass(Cow::Borrowed(b"after"))));
+
+        // Split ESC + \ across two feed calls.
+        let mut out_split = Vec::new();
+        f.feed(b"\x1b_", &mut out_split);
+        f.feed(utf8_payload, &mut out_split);
+        f.feed(b"\x1b", &mut out_split);
+        assert!(out_split.is_empty());
+        f.feed(b"\\done", &mut out_split);
+        assert!(out_split.contains(&Chunk::Apc(utf8_payload.to_vec())));
+        assert!(out_split.contains(&Chunk::Pass(Cow::Borrowed(b"done"))));
+
+        // BEL termination delivers the APC intact.
+        let mut bel_frame = b"\x1b_".to_vec();
+        bel_frame.extend_from_slice(utf8_payload);
+        bel_frame.extend_from_slice(b"\x07ok");
+        let mut out_bel = Vec::new();
+        f.feed(&bel_frame, &mut out_bel);
+        assert!(out_bel.contains(&Chunk::Apc(utf8_payload.to_vec())));
+        assert!(out_bel.contains(&Chunk::Pass(Cow::Borrowed(b"ok"))));
+
+        // CAN and SUB cancel the APC and forward CAN/SUB to the terminal.
+        for cancel in [CAN, SUB] {
+            let mut out_c = Vec::new();
+            let tail = [cancel, b'X'];
+            f.feed(b"\x1b_thurm;flow;{\"v\":1", &mut out_c);
+            f.feed(&tail, &mut out_c);
+            assert!(!out_c.iter().any(|c| matches!(c, Chunk::Apc(_))));
+            let passed: Vec<u8> = out_c
+                .iter()
+                .filter_map(|c| match c {
+                    Chunk::Pass(b) => Some(b.as_ref()),
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(passed, vec![cancel, b'X']);
+        }
+    }
+
+    #[test]
+    fn oversized_flow_apc_aborted_by_esc_sequences_reprocesses_escape() {
+        let mut f = StreamFilter::new();
+        let make_overflow = |tail: &[u8]| {
+            let mut b = b"\x1b_thurm;flow;".to_vec();
+            b.extend(std::iter::repeat_n(b'a', MAX_FLOW_APC + 16));
+            b.extend_from_slice(tail);
+            b
+        };
+
+        // ESC [ 3 J clears scrollback and passes through cleanly.
+        let mut out1 = Vec::new();
+        let buf1 = make_overflow(b"\x1b[3Jafter");
+        f.feed(&buf1, &mut out1);
+        assert_eq!(f.take_flow_dropped(), 1);
+        assert!(f.take_scrollback_cleared());
+        let p1: Vec<u8> = out1
+            .iter()
+            .filter_map(|c| match c {
+                Chunk::Pass(b) => Some(b.as_ref()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(p1, b"\x1b[3Jafter");
+
+        // ESC c (RIS) clears scrollback and passes through cleanly.
+        let mut out2 = Vec::new();
+        let buf2 = make_overflow(b"\x1bcnext");
+        f.feed(&buf2, &mut out2);
+        assert_eq!(f.take_flow_dropped(), 1);
+        assert!(f.take_scrollback_cleared());
+        let p2: Vec<u8> = out2
+            .iter()
+            .filter_map(|c| match c {
+                Chunk::Pass(b) => Some(b.as_ref()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(p2, b"\x1bcnext");
+
+        // ESC ESC \ aborts discard, reprocesses ESC \, and returns to Ground.
+        let mut out3 = Vec::new();
+        let buf3 = make_overflow(b"\x1b\x1b\\live");
+        f.feed(&buf3, &mut out3);
+        assert_eq!(f.take_flow_dropped(), 1);
+        let p3: Vec<u8> = out3
+            .iter()
+            .filter_map(|c| match c {
+                Chunk::Pass(b) => Some(b.as_ref()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert!(p3.ends_with(b"live"), "got {p3:?}");
+        // Verify filter is back in Ground by framing a valid APC next.
+        let mut out4 = Vec::new();
+        f.feed(b"\x1b_thurm;flow;{\"v\":1}\x1b\\", &mut out4);
+        assert!(out4.contains(&Chunk::Apc(b"thurm;flow;{\"v\":1}".to_vec())));
     }
 }

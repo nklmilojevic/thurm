@@ -321,7 +321,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var flowCards: [FlowCardInfo] = []
     var lastFlowCardsFetchKey: FlowCardRefreshKey?
     var flowCardOverlayState = FlowCardOverlayState()
-    var flowCardHostViews: [UInt64: NSHostingView<FlowCardOverlayView>] = [:]
+    var flowCardHostViews: [UInt64: FlowCardHostingView] = [:]
     var flowGenerationFetcherForTesting: ((PaneKey) -> UInt64)?
     var flowCardsFetcherForTesting: ((PaneKey) -> [FlowCardInfo])?
 
@@ -745,6 +745,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         lastCommandBlocksFetchKey = nil
         lastFlowCardsFetchKey = nil
         flowCards = []
+        flowCardOverlayState = FlowCardOverlayState()
         clearFlowCardOverlays()
         lastRunningStickyRefreshTime = 0
         runningStickyDeferredUntil = 0
@@ -763,6 +764,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         updateMarkedTextOverlay()
         updatePermissionDockOverlay()
         updateStickyCommandHeader()
+        layoutFlowCardOverlays()
     }
 
     private func updateScale() {
@@ -1140,7 +1142,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         if let delay = runningStickyHeaderNextRefreshDelay, delay <= 0.005 {
             refreshCommandBlocks()
-        refreshFlowCards()
         }
         let blinking = config.cursorBlink || renderer.snapshot.info.cursor_blinking
         let needsDisplayWake = wantsTick
@@ -1200,7 +1201,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             renderNow()
         } else if let delay = runningStickyHeaderNextRefreshDelay, delay <= 0.005 {
             refreshCommandBlocks()
-        refreshFlowCards()
         }
     }
 

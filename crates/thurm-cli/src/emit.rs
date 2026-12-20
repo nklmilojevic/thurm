@@ -89,13 +89,22 @@ pub enum TableFormat {
     Json,
 }
 
+fn should_emit_plain(
+    plain_flag: bool,
+    apc_flag: bool,
+    is_tty: bool,
+    plain_env: Option<&str>,
+) -> bool {
+    let env_plain = plain_env
+        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "yes" | "YES"));
+    plain_flag || env_plain || (!is_tty && !apc_flag)
+}
+
 pub fn run(args: EmitArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let spec = build_spec(&args, &mut io::stdin().lock())?;
     let is_tty = io::stdout().is_terminal();
-    let plain_env = std::env::var("THURM_PLAIN")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"));
-    let use_plain = args.plain || plain_env || (!is_tty && !args.apc);
+    let plain_env = std::env::var("THURM_PLAIN").ok();
+    let use_plain = should_emit_plain(args.plain, args.apc, is_tty, plain_env.as_deref());
 
     let mut out = io::stdout().lock();
     emit_spec(&spec, use_plain, &mut out)?;
@@ -268,7 +277,7 @@ fn parse_nodes_or_card_json(
     }
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
+fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();
@@ -295,8 +304,11 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             }
         }
     }
+    if in_quotes {
+        return Err("unclosed quote in CSV input".into());
+    }
     fields.push(cur);
-    fields
+    Ok(fields)
 }
 
 fn build_table_spec(
@@ -312,8 +324,12 @@ fn build_table_spec(
         if headers.is_some() || !rows.is_empty() {
             let hdr = headers
                 .map(parse_csv_line)
+                .transpose()?
                 .unwrap_or_default();
-            let parsed_rows: Vec<Vec<String>> = rows.iter().map(|r| parse_csv_line(r)).collect();
+            let parsed_rows: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| parse_csv_line(r))
+                .collect::<Result<_, _>>()?;
             let final_hdr = if hdr.is_empty() {
                 let width = parsed_rows.iter().map(Vec::len).max().unwrap_or(0);
                 (1..=width).map(|i| format!("Col {i}")).collect()
@@ -447,8 +463,8 @@ fn parse_table_from_text(
         }
         TableFormat::Csv | TableFormat::Auto => {
             let mut lines = trimmed.lines().filter(|l| !l.is_empty());
-            let hdr = parse_csv_line(lines.next().ok_or("CSV table input is empty")?);
-            let rows = lines.map(parse_csv_line).collect();
+            let hdr = parse_csv_line(lines.next().ok_or("CSV table input is empty")?)?;
+            let rows = lines.map(parse_csv_line).collect::<Result<_, _>>()?;
             Ok((hdr, rows))
         }
     }
@@ -788,5 +804,92 @@ mod tests {
             }),
         };
         assert!(build_spec(&bad_args, &mut Cursor::new(b"")).is_err());
+    }
+
+    #[test]
+    fn emit_edge_cases_malformed_tables_utf8_duplicate_stdin_and_plain_env() {
+        let table_args = |format: TableFormat| EmitArgs {
+            id: None,
+            title: None,
+            icon: None,
+            json: None,
+            plain: true,
+            apc: false,
+            sub: Some(EmitSub::Table {
+                headers: None,
+                rows: vec![],
+                format,
+            }),
+        };
+
+        // Empty JSON array `[]`, array of empty objects `[{}]`, and mixed JSON array.
+        assert!(build_spec(&table_args(TableFormat::Json), &mut Cursor::new(b"[]")).is_err());
+        assert!(build_spec(&table_args(TableFormat::Json), &mut Cursor::new(b"[{}]")).is_err());
+        assert!(
+            build_spec(
+                &table_args(TableFormat::Json),
+                &mut Cursor::new(br#"[{"a":1}, "not-an-object"]"#)
+            )
+            .is_err()
+        );
+
+        // Unclosed CSV quote.
+        assert!(
+            build_spec(
+                &table_args(TableFormat::Csv),
+                &mut Cursor::new(b"a,b\n\"unclosed,2\n")
+            )
+            .is_err()
+        );
+
+        // >16 columns rejected.
+        let wide_hdr = (0..17).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",");
+        let wide_row = (0..17).map(|i| format!("v{i}")).collect::<Vec<_>>().join(",");
+        let wide_csv = format!("{wide_hdr}\n{wide_row}\n");
+        assert!(
+            build_spec(&table_args(TableFormat::Csv), &mut Cursor::new(wide_csv.as_bytes()))
+                .is_err()
+        );
+
+        // >128 rows rejected.
+        let mut many_csv = String::from("a,b\n");
+        for i in 0..129 {
+            many_csv.push_str(&format!("{i},ok\n"));
+        }
+        assert!(
+            build_spec(&table_args(TableFormat::Csv), &mut Cursor::new(many_csv.as_bytes()))
+                .is_err()
+        );
+
+        // Invalid UTF-8 stdin rejected.
+        assert!(read_bounded_stdin(&mut Cursor::new([0xff, 0xfe]), MAX_STDIN_BYTES).is_err());
+
+        // Duplicate `-` stdin reference rejected.
+        let dup_stdin = EmitArgs {
+            id: None,
+            title: None,
+            icon: None,
+            json: None,
+            plain: true,
+            apc: false,
+            sub: Some(EmitSub::Card {
+                markdown: Some("-".into()),
+                code: Some("-".into()),
+                lang: None,
+                diff: None,
+                path: None,
+                kvs: vec![],
+            }),
+        };
+        assert!(build_spec(&dup_stdin, &mut Cursor::new(b"hello")).is_err());
+
+        // THURM_PLAIN=1 forces plain output even when --apc and TTY are set.
+        assert!(should_emit_plain(false, true, true, Some("1")));
+        assert!(should_emit_plain(false, true, true, Some("true")));
+        assert!(should_emit_plain(false, true, true, Some("yes")));
+        assert!(should_emit_plain(true, true, true, None));
+        assert!(!should_emit_plain(false, true, false, None));
+        assert!(should_emit_plain(false, false, false, None));
+        assert!(!should_emit_plain(false, false, true, None));
     }
 }

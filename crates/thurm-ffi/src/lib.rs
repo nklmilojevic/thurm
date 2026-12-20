@@ -465,6 +465,7 @@ fn try_reserve_warm_bytes(counter: &AtomicUsize, add: usize, max_total: usize) -
 struct LocalEntry {
     id: u64,
     key_state: AtomicU32,
+    flow_generation: AtomicU64,
     key_enc: Mutex<StandaloneKeyEncoder>,
     pane: Mutex<Option<LocalPane>>,
     warm: Mutex<WarmQueue>,
@@ -476,10 +477,16 @@ struct LocalEntry {
 impl LocalEntry {
     fn new(mut local: LocalPane) -> Arc<Self> {
         let state = local.term.key_state_bits();
+        let flow_gen = if local.term.is_alt_screen() {
+            0
+        } else {
+            local.term.flow_generation()
+        };
         let activity = local.term.compression_activity();
         Arc::new(Self {
             id: LOCAL_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             key_state: AtomicU32::new(state),
+            flow_generation: AtomicU64::new(flow_gen),
             key_enc: Mutex::new(StandaloneKeyEncoder::new()),
             pane: Mutex::new(Some(local)),
             warm: Mutex::new(WarmQueue::default()),
@@ -489,9 +496,19 @@ impl LocalEntry {
         })
     }
 
+    fn sync_flow_generation(&self, term: &Terminal) {
+        let flow_gen = if term.is_alt_screen() {
+            0
+        } else {
+            term.flow_generation()
+        };
+        self.flow_generation.store(flow_gen, Ordering::Release);
+    }
+
     fn sync_key_state(&self, term: &mut Terminal) {
         self.key_state
             .store(term.key_state_bits(), Ordering::Release);
+        self.sync_flow_generation(term);
     }
 
     fn cancel_warm(&self, total_bytes: &AtomicUsize) {
@@ -5794,6 +5811,7 @@ unsafe fn grid_lock_inner(
             let mut guard = local.pane.lock();
             match guard.as_mut() {
                 Some(l) => {
+                    local.sync_flow_generation(&l.term);
                     let snap = l.term.snapshot(pane, &mut l.view);
                     let blocks_source = if snap.is_none() && l.term.in_sync() {
                         BlocksSourceState::Held
@@ -6632,7 +6650,9 @@ pub unsafe extern "C" fn thurm_pane_block_toggle_fold(
         let Some(l) = guard.as_mut() else {
             return -1;
         };
-        l.term.toggle_block_fold(block_id)
+        let res = l.term.toggle_block_fold(block_id);
+        local.sync_flow_generation(&l.term);
+        res
     };
     let Some(folded) = result else {
         return -1;
@@ -6659,7 +6679,9 @@ pub unsafe extern "C" fn thurm_pane_block_set_folded(
         let Some(l) = guard.as_mut() else {
             return false;
         };
-        l.term.set_block_folded(block_id, folded)
+        let changed = l.term.set_block_folded(block_id, folded);
+        local.sync_flow_generation(&l.term);
+        changed
     };
     if changed {
         fire_frame(c.on_frame, &c.ctx, pane);
@@ -6752,14 +6774,7 @@ pub unsafe extern "C" fn thurm_pane_flow_generation(
     let Some(local) = c.shared.local_entry(pane) else {
         return 0;
     };
-    let guard = local.pane.lock();
-    let Some(l) = guard.as_ref() else {
-        return 0;
-    };
-    if l.term.is_alt_screen() {
-        return 0;
-    }
-    l.term.flow_generation()
+    local.flow_generation.load(Ordering::Acquire)
 }
 
 #[unsafe(no_mangle)]
@@ -14588,6 +14603,7 @@ command_glob = "sudo *"
                 br#"{"v":1,"id":"f1","title":"Check","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
             );
             guard.as_mut().unwrap().term.advance(&flow_apc);
+            local.sync_flow_generation(&guard.as_ref().unwrap().term);
         }
         assert!(unsafe { thurm_pane_flow_generation(client, 1) } > flow_gen_before);
         let flow_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
@@ -14604,6 +14620,7 @@ command_glob = "sudo *"
             let local = c.shared.local_entry(1).unwrap();
             let mut guard = local.pane.lock();
             guard.as_mut().unwrap().term.advance(b"\x1b[?1049h");
+            local.sync_flow_generation(&guard.as_ref().unwrap().term);
         }
         unsafe {
             assert_eq!(thurm_pane_flow_generation(client, 1), 0);
@@ -14618,6 +14635,7 @@ command_glob = "sudo *"
             let local = c.shared.local_entry(1).unwrap();
             let mut guard = local.pane.lock();
             guard.as_mut().unwrap().term.advance(b"\x1b[?1049l");
+            local.sync_flow_generation(&guard.as_ref().unwrap().term);
         }
         let restored = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
         assert_eq!(restored.as_array().unwrap().len(), 3);

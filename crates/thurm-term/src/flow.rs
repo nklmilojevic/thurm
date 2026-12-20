@@ -31,7 +31,16 @@ pub struct FlowCardView {
 }
 
 /// Wraps a canonical validated JSON payload into an in-band APC frame (`ESC _ thurm;flow;<json> ESC \`).
+///
+/// Panics if `canonical_json` contains raw `ESC` (`0x1b`), `BEL` (`0x07`), `CAN` (`0x18`), or
+/// `SUB` (`0x1a`) bytes that would prematurely terminate or abort the APC frame.
 pub fn encode_flow_apc_frame(canonical_json: &[u8]) -> Vec<u8> {
+    assert!(
+        !canonical_json
+            .iter()
+            .any(|&b| matches!(b, 0x1b | 0x07 | 0x18 | 0x1a)),
+        "flow APC payload must not contain raw ESC, BEL, CAN, or SUB bytes"
+    );
     let mut out = Vec::with_capacity(2 + FLOW_APC_PREFIX.len() + canonical_json.len() + 2);
     out.extend_from_slice(b"\x1b_");
     out.extend_from_slice(FLOW_APC_PREFIX);

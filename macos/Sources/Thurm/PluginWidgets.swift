@@ -121,12 +121,21 @@ enum PluginWidgetSanitizer {
         return raw
     }
 
-    /// Validates a Markdown/widget URL: strictly `http` or `https` with a non-empty host and no
-    /// unsafe/percent-smuggled control or bidi scalars.
+    /// Validates a Markdown/widget URL: strictly `http` or `https` with a non-empty host, no
+    /// userinfo (`user:pass@`), and no unsafe/percent-smuggled control or bidi scalars.
     static func sanitizeURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         guard !trimmed.isEmpty, !TerminalURLPolicy.hasUnsafeScalars(trimmed) else { return nil }
-        guard let url = URL(string: trimmed), TerminalURLPolicy.isAllowedWebURL(url) else {
+        guard let url = URL(string: trimmed),
+              TerminalURLPolicy.isAllowedWebURL(url),
+              url.user == nil,
+              url.password == nil,
+              let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              let host = components.host,
+              !host.isEmpty
+        else {
             return nil
         }
         return url

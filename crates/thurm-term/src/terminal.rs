@@ -612,6 +612,8 @@ pub struct Terminal {
     flow_dropped: u64,
     /// Monotonic counter bumped whenever `flow_cards()` output can change.
     flow_generation: u64,
+    /// Last observed flow card layout state for detecting scrollback/viewport/fold/resize shifts.
+    flow_layout_state: FlowLayoutState,
     #[cfg(any(test, feature = "testing"))]
     clock_override: Option<Instant>,
     #[cfg(test)]
@@ -992,6 +994,7 @@ impl Terminal {
             next_flow_seq: 1,
             flow_dropped: 0,
             flow_generation: 0,
+            flow_layout_state: FlowLayoutState::empty(rows as usize),
             #[cfg(any(test, feature = "testing"))]
             clock_override: None,
             #[cfg(test)]
@@ -1132,7 +1135,33 @@ impl Terminal {
 
     fn bump_flow_generation(&mut self) {
         self.flow_generation = self.flow_generation.wrapping_add(1);
-        self.bump_blocks_generation();
+    }
+
+    fn current_flow_layout_state(&self) -> FlowLayoutState {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for card in self.flow_cards.iter().take(FLOW_MAX_CARDS) {
+            card.seq.hash(&mut h);
+            card.anchor.has_value().hash(&mut h);
+            card.anchor.screen_point().map(|(_, y)| y).hash(&mut h);
+        }
+        FlowLayoutState {
+            history: self.vt.history(),
+            rows: self.rows,
+            fold_generation: self.fold_generation,
+            display_offset: self.display_offset(),
+            card_positions_digest: h.finish(),
+        }
+    }
+
+    fn sync_flow_layout_generation(&mut self) {
+        if self.flow_cards.is_empty() || self.alt_screen {
+            return;
+        }
+        let state = self.current_flow_layout_state();
+        if state != self.flow_layout_state {
+            self.flow_layout_state = state;
+            self.bump_flow_generation();
+        }
     }
 
     fn has_scrollback_overlays(&self) -> bool {
@@ -1140,6 +1169,7 @@ impl Terminal {
     }
 
     fn clear_flow_cards(&mut self) {
+        self.flow_layout_state = FlowLayoutState::empty(self.rows);
         if !self.flow_cards.is_empty() {
             self.flow_cards.clear();
             self.bump_flow_generation();
@@ -1153,6 +1183,7 @@ impl Terminal {
         let before = self.flow_cards.len();
         self.flow_cards.retain(|c| c.anchor.has_value());
         if self.flow_cards.len() != before {
+            self.flow_layout_state = self.current_flow_layout_state();
             self.bump_flow_generation();
         }
     }
@@ -1431,6 +1462,7 @@ impl Terminal {
                     }
                 }
                 self.reconcile_blocks_after_vt_change();
+                self.reconcile_flow_cards();
             } else if old_scrollback == 0
                 && !self.blocks.is_empty()
                 && !self.is_alt_screen()
@@ -1441,6 +1473,7 @@ impl Terminal {
             self.reset_active_block_tracking();
             self.refresh_active_block_tracking();
             self.sync_blocks_layout_generation();
+            self.sync_flow_layout_generation();
         }
         // Programs that asked (mode 2031) hear about appearance changes.
         if scheme_changed && self.vt.mode(vt::mode(2031, false)) {
@@ -1620,6 +1653,9 @@ impl Terminal {
             }
             if !self.flow_cards.is_empty() {
                 self.bump_flow_generation();
+                if !alt {
+                    self.flow_layout_state = self.current_flow_layout_state();
+                }
             }
             if !self.blocks.is_empty() {
                 self.bump_blocks_generation();
@@ -1673,6 +1709,7 @@ impl Terminal {
                 self.folded_cache_key = None;
             }
             self.sync_blocks_layout_generation();
+            self.sync_flow_layout_generation();
         }
     }
 
@@ -1870,6 +1907,7 @@ impl Terminal {
             self.frame_rows.clear();
             self.folded_cache_key = None;
         }
+        self.sync_flow_layout_generation();
         self.collect_events();
         self.generation += 1;
     }
@@ -2105,9 +2143,7 @@ impl Terminal {
         if target != current {
             self.vt.scroll_delta((current - target) as isize);
             if self.has_scrollback_overlays() && !self.is_alt_screen() {
-                if !self.flow_cards.is_empty() {
-                    self.flow_generation = self.flow_generation.wrapping_add(1);
-                }
+                self.sync_flow_layout_generation();
                 self.bump_blocks_generation();
             }
         }
@@ -2133,9 +2169,7 @@ impl Terminal {
             let target = offset.clamp(0, max_off) as usize;
             self.folded_display_offset = Some(target);
             if target != current && self.has_scrollback_overlays() && !self.is_alt_screen() {
-                if !self.flow_cards.is_empty() {
-                    self.flow_generation = self.flow_generation.wrapping_add(1);
-                }
+                self.sync_flow_layout_generation();
                 self.bump_blocks_generation();
             }
         } else {
@@ -2296,6 +2330,7 @@ impl Terminal {
             self.fold_generation = self.fold_generation.wrapping_add(1);
             self.frame_rows.clear();
             self.folded_cache_key = None;
+            self.sync_flow_layout_generation();
         }
     }
 
@@ -3111,6 +3146,7 @@ impl Terminal {
                 self.set_vt_display_offset(vt_offset as i64);
             }
         }
+        self.sync_flow_layout_generation();
         Some(folded)
     }
 
@@ -3593,6 +3629,7 @@ impl Terminal {
             nodes_json,
             anchor,
         });
+        self.flow_layout_state = self.current_flow_layout_state();
         self.bump_flow_generation();
         self.forward
             .is_some()
@@ -4599,6 +4636,7 @@ impl Terminal {
             if !self.blocks.is_empty() && !self.is_alt_screen() {
                 self.bump_blocks_generation();
             }
+            self.sync_flow_layout_generation();
             self.sync_copy_mode_viewport_from_vt();
             self.generation += 1;
             true
@@ -4697,6 +4735,7 @@ impl Terminal {
             return b;
         }
         self.scroll_lines(lines as i64);
+        self.sync_flow_layout_generation();
         self.sync_copy_mode_viewport_from_vt();
         self.generation += 1;
         Vec::new()
@@ -4738,6 +4777,7 @@ impl Terminal {
             ScrollCmd::NextPrompt => self.jump_prompt(false),
             ScrollCmd::Offset(n) => self.set_display_offset(n as i64),
         }
+        self.sync_flow_layout_generation();
         self.sync_copy_mode_viewport_from_vt();
         self.generation += 1;
     }
@@ -4819,9 +4859,7 @@ impl Terminal {
             }
             self.vt.scroll_bottom();
             if offset != 0 && self.has_scrollback_overlays() && !self.is_alt_screen() {
-                if !self.flow_cards.is_empty() {
-                    self.flow_generation = self.flow_generation.wrapping_add(1);
-                }
+                self.sync_flow_layout_generation();
                 self.bump_blocks_generation();
             }
         }
@@ -6078,6 +6116,7 @@ impl Terminal {
         let cm = CopyMode::new(self, CopyPoint::new(initial_row, cpoint.col), viewport_top);
         let target_offset = history.saturating_sub(cm.viewport_top_row());
         self.set_vt_display_offset(target_offset as i64);
+        self.sync_flow_layout_generation();
         let snap = cm.snapshot(self);
         self.copy_mode = Some(self.build_copy_session(cm));
         self.generation += 1;
@@ -6100,6 +6139,7 @@ impl Terminal {
             self.bump_blocks_generation();
             self.frame_rows.clear();
             self.folded_cache_key = None;
+            self.sync_flow_layout_generation();
         }
     }
 
@@ -6354,6 +6394,27 @@ impl BlocksLayoutState {
             rows,
             running_cursor: None,
             active_blocks_digest: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlowLayoutState {
+    history: usize,
+    rows: usize,
+    fold_generation: u64,
+    display_offset: usize,
+    card_positions_digest: u64,
+}
+
+impl FlowLayoutState {
+    fn empty(rows: usize) -> Self {
+        Self {
+            history: 0,
+            rows,
+            fold_generation: 0,
+            display_offset: 0,
+            card_positions_digest: 0,
         }
     }
 }

@@ -1658,27 +1658,48 @@ pub struct BlockInvokeClose {
     pub kind: String,
 }
 
-/// Whether `c` is a forbidden control, line-separator, or bidi scalar in widget text.
+/// Returns `true` if `c` belongs to Unicode general category `Cf` (Format).
+fn is_unicode_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Whether `c` is a forbidden control, format (`Cf`), line-separator, or bidi scalar in widget
+/// text.
 ///
 /// Multiline text (`allow_multiline == true`) permits `\n` and `\t` while rejecting all other
 /// C0 (`\0`, `\u{0001}..=\u{001F}`), DEL (`\u{007F}`), C1 (`\u{0080}..=\u{009F}`), Unicode
-/// line/paragraph separators (`\u{2028}`, `\u{2029}`), and bidirectional override/isolate
-/// controls (`\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`, `\u{061C}`, `\u{200E}`, `\u{200F}`).
+/// line/paragraph separators (`\u{2028}`, `\u{2029}`), and Unicode format (`Cf`) scalars
+/// (including bidi override/isolate controls, zero-width spaces, BOM, and tag characters).
 pub fn is_forbidden_widget_scalar(c: char, allow_multiline: bool) -> bool {
     if allow_multiline && matches!(c, '\n' | '\t') {
         return false;
     }
     c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-        )
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || is_unicode_format_char(c)
 }
 
 /// Validates a widget, panel, or button identifier: `1..=WIDGET_MAX_ID_BYTES` ASCII bytes in
@@ -2339,87 +2360,56 @@ pub struct FlowCardSpec {
     pub nodes: Vec<WidgetNode>,
 }
 
-/// Validates inline Markdown links `[label](url)` and angle-bracket autolinks `<scheme:...>`
-/// inside a flow card node tree, rejecting any non-`http`/`https` URL or unsafe authority form.
-/// Skips fenced code blocks and inline backtick spans so code examples do not false-positive.
-fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
-    let bytes = text.as_bytes();
+/// Scans a single Markdown segment for any `](` link target (without requiring a matched `[`,
+/// balanced `(`, or skipping backticks/fences) and any `<scheme:...>` autolink.
+fn validate_markdown_segment_urls(seg: &str) -> Result<(), String> {
+    let bytes = seg.as_bytes();
     let mut i = 0;
-    let mut in_inline_code = false;
-    let mut inline_ticks = 0usize;
-    let mut in_fence = false;
-    let mut line_start = true;
     while i < bytes.len() {
-        if line_start && bytes[i..].starts_with(b"```") {
-            in_fence = !in_fence;
-            i += 3;
-            line_start = false;
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            line_start = true;
-            in_inline_code = false;
-            inline_ticks = 0;
-            i += 1;
-            continue;
-        }
-        line_start = false;
-        if in_fence {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let mut ticks = 0usize;
-            while bytes.get(i + ticks) == Some(&b'`') {
-                ticks += 1;
-            }
-            if !in_inline_code {
-                in_inline_code = true;
-                inline_ticks = ticks;
-            } else if ticks == inline_ticks {
-                in_inline_code = false;
-                inline_ticks = 0;
-            }
-            i += ticks;
-            continue;
-        }
-        if in_inline_code {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            // Find matching closing bracket on the same line.
-            if let Some(close_bracket_rel) =
-                bytes[i + 1..].iter().position(|&b| b == b']' || b == b'\n')
-            {
-                let close_bracket = i + 1 + close_bracket_rel;
-                if bytes[close_bracket] == b']' && bytes.get(close_bracket + 1) == Some(&b'(') {
-                    let url_start = close_bracket + 2;
-                    let mut depth = 1usize;
-                    let mut j = url_start;
-                    while j < bytes.len() && bytes[j] != b'\n' {
-                        match bytes[j] {
-                            b'(' => depth += 1,
-                            b')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
+        // Check EVERY `](` substring so nested brackets, unclosed backticks, fenced code blocks,
+        // and unbalanced parens cannot slip past Swift's simpler Markdown inline parser.
+        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
+            let url_start = i + 2;
+            let rest = &seg[url_start..];
+            let first_close = rest.find(')');
+            let mut depth = 1usize;
+            let mut bal_close = None;
+            for (off, b) in rest.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            bal_close = Some(off);
+                            break;
                         }
-                        j += 1;
                     }
-                    if depth == 0 {
-                        let raw_url = text[url_start..j].trim();
-                        if !raw_url.is_empty() {
-                            validate_widget_url(raw_url)?;
-                        }
-                        i = j + 1;
-                        continue;
-                    }
+                    _ => {}
                 }
             }
+            if let Some(fc) = first_close {
+                let first_target = rest[..fc].trim();
+                if !first_target.is_empty() {
+                    validate_widget_url(first_target)?;
+                }
+            }
+            if let Some(bc) = bal_close
+                && Some(bc) != first_close
+            {
+                let bal_target = rest[..bc].trim();
+                if !bal_target.is_empty() {
+                    validate_widget_url(bal_target)?;
+                }
+            }
+            if first_close.is_none() {
+                let unclosed = rest.split_whitespace().next().unwrap_or("");
+                if !unclosed.is_empty() {
+                    validate_widget_url(unclosed)?;
+                }
+            }
+            // Advance only past `](` so nested `](` inside the target are also checked.
+            i += 2;
+            continue;
         }
         // Check bare autolinks `<scheme:...>` so sneaky non-http schemes cannot slip past.
         if bytes[i] == b'<'
@@ -2428,7 +2418,7 @@ fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
         {
             let close = i + 1 + close_rel;
             if bytes[close] == b'>' {
-                let inner = &text[i + 1..close];
+                let inner = &seg[i + 1..close];
                 if let Some((scheme, _)) = inner.split_once(':')
                     && !scheme.is_empty()
                     && scheme.as_bytes()[0].is_ascii_alphabetic()
@@ -2438,7 +2428,7 @@ fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
                 {
                     validate_widget_url(inner)?;
                 }
-                i = close + 1;
+                i += 1;
                 continue;
             }
         }
@@ -2447,12 +2437,83 @@ fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_flow_node_urls(node: &WidgetNode) -> Result<(), String> {
+/// Validates inline Markdown links and angle-bracket autolinks `<scheme:...>` inside a flow card
+/// node tree, rejecting any non-`http`/`https` URL or unsafe authority form.
+///
+/// Scans both raw lines AND consecutive paragraph-joined lines (matching Swift's
+/// `PluginWidgetMarkdown`), and deliberately never skips backticks or fenced code blocks so
+/// parser differentials cannot bypass URL validation.
+fn validate_markdown_inline_urls(text: &str) -> Result<(), String> {
+    let mut paragraph: Vec<&str> = Vec::new();
+    let flush_paragraph = |buf: &mut Vec<&str>| -> Result<(), String> {
+        if !buf.is_empty() {
+            let joined = buf.join(" ");
+            buf.clear();
+            validate_markdown_segment_urls(&joined)?;
+        }
+        Ok(())
+    };
+
+    for raw_line in text.split('\n') {
+        validate_markdown_segment_urls(raw_line)?;
+        let trimmed = raw_line.trim_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph)?;
+        } else if let Some(rest) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_paragraph(&mut paragraph)?;
+            validate_markdown_segment_urls(rest)?;
+        } else {
+            paragraph.push(trimmed);
+        }
+    }
+    flush_paragraph(&mut paragraph)?;
+    Ok(())
+}
+
+fn validate_flow_json_scalars(value: &Value, field: &str) -> Result<(), String> {
+    match value {
+        Value::String(s) => {
+            if s.chars().any(|c| is_forbidden_widget_scalar(c, false)) {
+                return Err(format!(
+                    "{field} contains forbidden control, format, or bidi characters"
+                ));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_flow_json_scalars(item, field)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.chars().any(|c| is_forbidden_widget_scalar(c, false)) {
+                    return Err(format!(
+                        "{field} key contains forbidden control, format, or bidi characters"
+                    ));
+                }
+                validate_flow_json_scalars(v, field)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_flow_node_safety(node: &WidgetNode) -> Result<(), String> {
     match node {
         WidgetNode::Markdown { text } => validate_markdown_inline_urls(text)?,
+        WidgetNode::Button {
+            args: Some(args), ..
+        } => validate_flow_json_scalars(args, "button.args")?,
         WidgetNode::Section { children, .. } | WidgetNode::Row { children } => {
             for child in children {
-                validate_flow_node_urls(child)?;
+                validate_flow_node_safety(child)?;
             }
         }
         _ => {}
@@ -2486,7 +2547,7 @@ pub fn validate_flow_card_spec(spec: &FlowCardSpec) -> Result<(), String> {
     };
     for node in &spec.nodes {
         validate_widget_node(node, 1, &mut state)?;
-        validate_flow_node_urls(node)?;
+        validate_flow_node_safety(node)?;
     }
     Ok(())
 }
@@ -2509,6 +2570,12 @@ pub fn parse_and_validate_flow_card(
         .map_err(|e| format!("failed to serialize flow nodes: {e}"))?;
     let canonical = serde_json::to_vec(&spec)
         .map_err(|e| format!("failed to serialize flow card: {e}"))?;
+    if canonical
+        .iter()
+        .any(|&b| matches!(b, 0x1b | 0x07 | 0x18 | 0x1a))
+    {
+        return Err("canonical flow card payload contains forbidden APC control byte".into());
+    }
     if canonical.len() > FLOW_MAX_APC_BYTES {
         return Err(format!(
             "canonical flow card payload exceeds maximum of {FLOW_MAX_APC_BYTES} bytes"
@@ -3243,5 +3310,153 @@ mod tests {
             "a\n\tbc"
         );
         assert_eq!(sanitize_widget_string("ééé", 4, false), "éé");
+
+        // Duplicate interactive IDs rejected.
+        let dup_btn = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: vec![
+                WidgetNode::Button {
+                    id: "dup".into(),
+                    label: "A".into(),
+                    icon: None,
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    action: None,
+                    args: None,
+                },
+                WidgetNode::Button {
+                    id: "dup".into(),
+                    label: "B".into(),
+                    icon: None,
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    action: None,
+                    args: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(validate_flow_card_spec(&dup_btn).is_err());
+
+        // Depth > WIDGET_MAX_DEPTH (6) rejected.
+        let mut deep = WidgetNode::Text {
+            text: "leaf".into(),
+            tone: BadgeTone::Neutral,
+            style: TextStyle::Body,
+            multiline: false,
+        };
+        for _ in 0..WIDGET_MAX_DEPTH {
+            deep = WidgetNode::Section {
+                title: None,
+                children: vec![deep],
+            };
+        }
+        assert!(validate_flow_card_spec(&FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: vec![deep],
+            ..Default::default()
+        }).is_err());
+
+        // Node count > FLOW_MAX_NODES (128) rejected.
+        let too_many = (0..=FLOW_MAX_NODES)
+            .map(|i| WidgetNode::Text {
+                text: format!("n{i}"),
+                tone: BadgeTone::Neutral,
+                style: TextStyle::Body,
+                multiline: false,
+            })
+            .collect();
+        assert!(validate_flow_card_spec(&FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: too_many,
+            ..Default::default()
+        }).is_err());
+
+        // Unicode Cf format scalars rejected in text fields and Button args leaves/keys.
+        for bad_ch in ['\u{0600}', '\u{200B}', '\u{FEFF}', '\u{E0001}', '\u{E0041}'] {
+            assert!(is_forbidden_widget_scalar(bad_ch, false));
+            assert!(is_forbidden_widget_scalar(bad_ch, true));
+            let card = FlowCardSpec {
+                v: FLOW_APC_VERSION,
+                title: Some(format!("a{bad_ch}b")),
+                nodes: vec![WidgetNode::Text {
+                    text: "ok".into(),
+                    tone: BadgeTone::Neutral,
+                    style: TextStyle::Body,
+                    multiline: false,
+                }],
+                ..Default::default()
+            };
+            assert!(validate_flow_card_spec(&card).is_err());
+
+            let btn_args = FlowCardSpec {
+                v: FLOW_APC_VERSION,
+                nodes: vec![WidgetNode::Button {
+                    id: "b1".into(),
+                    label: "Go".into(),
+                    icon: None,
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    action: None,
+                    args: Some(serde_json::json!({ "nested": [format!("x{bad_ch}y")] })),
+                }],
+                ..Default::default()
+            };
+            assert!(validate_flow_card_spec(&btn_args).is_err());
+        }
+
+        // Button args rejecting raw control characters as well.
+        let btn_ctrl = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: vec![WidgetNode::Button {
+                id: "b2".into(),
+                label: "Go".into(),
+                icon: None,
+                style: ButtonStyle::Secondary,
+                disabled: false,
+                action: None,
+                args: Some(serde_json::json!({ "k": "a\x1bb" })),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_flow_card_spec(&btn_ctrl).is_err());
+
+        // Markdown URL bypass forms rejected (unclosed backtick, fenced code block, cross-line
+        // link, nested brackets, unbalanced parens).
+        for bypass_md in [
+            "`[click](javascript:alert(1))",
+            "```\n[click](javascript:alert(1))\n```",
+            "[click\n](javascript:alert(1))",
+            "[click](javascript:\nalert(1))",
+            "[click](javascript:alert(\n1))",
+            "[[ok](javascript:alert(1))](https://example.com)",
+            "[click](javascript:alert(1)",
+            "[click](https://example.com)[x](data:text/html,hi)",
+            "prefix](file:///etc/passwd)",
+            "```\n<javascript:alert(1)>\n```",
+            "`<data:text/plain,evil>",
+        ] {
+            let card = FlowCardSpec {
+                v: FLOW_APC_VERSION,
+                nodes: vec![WidgetNode::Markdown {
+                    text: bypass_md.into(),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_flow_card_spec(&card).is_err(),
+                "should reject markdown bypass: {bypass_md:?}"
+            );
+        }
+
+        // Valid cross-line/http URLs remain accepted.
+        let ok_md = FlowCardSpec {
+            v: FLOW_APC_VERSION,
+            nodes: vec![WidgetNode::Markdown {
+                text: "See [docs](https://example.com/guide) and <https://example.org>".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_flow_card_spec(&ok_md).is_ok());
     }
 }
