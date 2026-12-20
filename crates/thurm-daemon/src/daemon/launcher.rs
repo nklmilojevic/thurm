@@ -1311,12 +1311,19 @@ mod tests {
             "agents.launcher_allow_remote_full_access",
             "agents.launcher_models",
             "agents.launcher_models.claude",
+            "agents.acp",
+            "agents.acp.auto_intercept",
+            "agents.acp.custom",
         ] {
             assert!(super::super::dispatch::is_protected_agent_setting_key(key));
             let req = Request::SetSetting {
                 key: key.into(),
                 value: if key.contains("models") {
                     "[\"sonnet\"]".into()
+                } else if key == "agents.acp.custom" {
+                    "[]".into()
+                } else if key == "agents.acp" {
+                    "{}".into()
                 } else {
                     "true".into()
                 },

@@ -98,6 +98,7 @@ impl Config {
             cfg.session.resume_default_rules,
             &cfg.session.resume_rules,
         ));
+        unknown.extend(cfg.agents.acp.warnings());
         Ok((cfg, unknown))
     }
 

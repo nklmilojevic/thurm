@@ -1260,6 +1260,8 @@ final class Extensions {
                     }
                 }
             }
+        case "acp.state_changed":
+            AgentStreamStore.shared.recordAcpState(host: host, payload: payload)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))

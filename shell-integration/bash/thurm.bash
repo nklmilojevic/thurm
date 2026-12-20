@@ -213,4 +213,43 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
       builtin trap '_thurm_preexec' DEBUG
     fi
   fi
+
+  # Opt-in ACP chat interception for interactive agent CLIs (`THURM_ACP_AUTO=1`).
+  # Bypassed whenever `THURM_PLAIN=1`, stdin/stdout is not a TTY, or the CLI is listed
+  # in `THURM_ACP_KEEP_TUI`.
+  _thurm_acp_dispatch() {
+    local cli="$1"
+    shift
+    if [[ "${THURM_ACP_AUTO-}" != 1 || "${THURM_PLAIN-}" == 1 || ! -t 0 || ! -t 1 ]]; then
+      command "$cli" "$@"
+      return $?
+    fi
+    local _thurm_keep="${THURM_ACP_KEEP_TUI-}"
+    if [[ ",${_thurm_keep// /,}," == *",$cli,"* ]]; then
+      command "$cli" "$@"
+      return $?
+    fi
+    if command -v thurm >/dev/null 2>&1; then
+      # `thurm acp --typed` opens the ACP pane itself and execs the native CLI on
+      # unavailable/unsupported daemon states; return its status unchanged.
+      command thurm acp "$cli" --typed="$cli" -- "$@"
+      return $?
+    else
+      command "$cli" "$@"
+    fi
+  }
+
+  if [[ "${THURM_ACP_AUTO-}" == 1 && "${THURM_PLAIN-}" != 1 ]]; then
+    for _thurm_cli in claude codex copilot agy; do
+      if ! declare -F "$_thurm_cli" >/dev/null 2>&1; then
+        case "$_thurm_cli" in
+          claude) function claude { _thurm_acp_dispatch claude "$@"; } ;;
+          codex) function codex { _thurm_acp_dispatch codex "$@"; } ;;
+          copilot) function copilot { _thurm_acp_dispatch copilot "$@"; } ;;
+          agy) function agy { _thurm_acp_dispatch agy "$@"; } ;;
+        esac
+      fi
+    done
+    builtin unset _thurm_cli
+  fi
 fi

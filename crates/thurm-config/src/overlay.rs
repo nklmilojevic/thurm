@@ -252,6 +252,7 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
                     "launcher_allow_full_access",
                     "launcher_allow_remote_full_access",
                     "launcher_models",
+                    "acp",
                 ] {
                     if agents.remove(key).is_some() {
                         stripped_agent_key = true;
