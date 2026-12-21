@@ -670,6 +670,7 @@ impl Daemon {
                                 thurm_proto::CAP_BROWSER,
                                 thurm_proto::CAP_EXT_OPEN_APP,
                                 thurm_proto::CAP_EXACT_GIT_ROOT,
+                                thurm_proto::CAP_ACP_STOP_QUEUE,
                                 thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
                                 thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                             ])
@@ -940,6 +941,7 @@ impl Daemon {
                             thurm_proto::CAP_BROWSER,
                             thurm_proto::CAP_EXT_OPEN_APP,
                             thurm_proto::CAP_EXACT_GIT_ROOT,
+                            thurm_proto::CAP_ACP_STOP_QUEUE,
                             thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
                             thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
                         ])

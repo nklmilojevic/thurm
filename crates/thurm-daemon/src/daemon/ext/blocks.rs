@@ -355,6 +355,17 @@ impl BlockRegistry {
                 .is_some_and(|pending| pending.iter().any(|(_, pid)| pid == id))
     }
 
+    fn has_stale_disk_entry_for_id(&self, id: &str) -> bool {
+        self.on_disk
+            .iter()
+            .any(|k| k.1 == id && !self.persisted.contains_key(k))
+            || self.pending_on_disk.as_ref().is_some_and(|pending| {
+                pending
+                    .iter()
+                    .any(|k| k.1 == id && !self.persisted.contains_key(k))
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn encode_persisted(&self) -> Result<Vec<u8>, String> {
         self.snapshot_persisted().map(|(bytes, _)| bytes)
@@ -776,12 +787,15 @@ impl BlockRegistry {
     ///
     /// When `caller_plugin` is `Some(plugin_id)`, live blocks must be owned by
     /// `caller_client_id` and persisted-only blocks must belong to `plugin_id`.
-    /// UI/CLI callers pass `None` and may close any block.
+    /// When `live_only` is `true` (ordinary remote/mobile/SSH UI closes), missing
+    /// live blocks return `(None, false)` without purging saved-only snapshots.
+    /// Local UI/CLI callers pass `(None, false)` and may close any block.
     pub(super) fn close_block(
         &mut self,
         caller_client_id: u64,
         caller_plugin: Option<&str>,
         id: &str,
+        live_only: bool,
         now: Instant,
     ) -> Result<(Option<ClosedBlock>, bool), String> {
         validate_widget_id(id)?;
@@ -793,7 +807,8 @@ impl BlockRegistry {
             {
                 return Err("only the owning plugin may close this block".into());
             }
-            if !self.blocks.contains_key(id)
+            if !live_only
+                && !self.blocks.contains_key(id)
                 && self
                     .persisted
                     .keys()
@@ -804,6 +819,13 @@ impl BlockRegistry {
         }
 
         let Some(rec) = self.blocks.remove(id) else {
+            if live_only {
+                // Never purge saved-only snapshots for offline plugins on remote closes,
+                // while still retrying persistence if an earlier live close left a stale
+                // `(plugin, id)` entry on disk (or in flight) or post-rename dir-sync debt.
+                let persist_needed = self.has_stale_disk_entry_for_id(id) || self.dir_sync_dirty;
+                return Ok((None, persist_needed));
+            }
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
                 let removed = self.persisted.remove(&key).is_some();
@@ -1522,7 +1544,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            reg.close_block(99, Some("plugin:other"), "b-1", now)
+            reg.close_block(99, Some("plugin:other"), "b-1", false, now)
                 .is_err()
         );
 
@@ -1616,6 +1638,11 @@ mod tests {
         // Simulate daemon restart: reload from disk, plugin re-defines type -> block restored.
         let mut reloaded = BlockRegistry::load_from_dir(&tmp);
         assert!(reloaded.list_blocks().is_empty());
+        // A remote/live-only close must not purge a saved-only snapshot or request a disk write.
+        let (remote_closed, remote_persist) =
+            reloaded.close_block(50, None, "b-1", true, now).unwrap();
+        assert!(remote_closed.is_none());
+        assert!(!remote_persist);
         let (_, restored) = reloaded
             .define_type(
                 20,
@@ -1642,7 +1669,7 @@ mod tests {
         assert_eq!(restored[0].owner_client_id, 20);
 
         // UI/CLI caller (caller_plugin = None) may close any block.
-        let (closed, persist) = reloaded.close_block(50, None, "b-1", now).unwrap();
+        let (closed, persist) = reloaded.close_block(50, None, "b-1", false, now).unwrap();
         assert!(closed.is_some());
         assert!(persist);
         let (bytes, keys) = reloaded.snapshot_persisted().unwrap();
@@ -1734,7 +1761,7 @@ mod tests {
 
         // Beta cannot close Alpha's persisted entry or collide with its explicit ID.
         assert!(
-            reg.close_block(2, Some("plugin:beta"), "shared-id", now)
+            reg.close_block(2, Some("plugin:beta"), "shared-id", false, now)
                 .is_err()
         );
         assert!(
@@ -2031,14 +2058,16 @@ mod tests {
         );
 
         // Closing b-unsaved must request a rewrite even though it was never in `persisted`.
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "b-unsaved", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "b-unsaved", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
         // Simulate failed disk write (do NOT call mark_persisted_on_disk): a retry close still
         // requests a rewrite because `on_disk` was not cleared.
         let (closed_again, persist_retry) = reg
-            .close_block(1, Some("plugin:demo"), "b-unsaved", now)
+            .close_block(1, Some("plugin:demo"), "b-unsaved", false, now)
             .unwrap();
         assert!(closed_again.is_none());
         assert!(persist_retry);
@@ -2266,7 +2295,9 @@ mod tests {
         assert!(keys.contains(&("plugin:demo".into(), "n-1".into())));
 
         // Close before finish_persisted_write: must still request rewrite!
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
@@ -2331,7 +2362,7 @@ mod tests {
         }
         assert!(saw_limit);
         // Same UI client can still close the block immediately.
-        let (closed, _) = reg.close_block(2, None, "p-1", now).unwrap();
+        let (closed, _) = reg.close_block(2, None, "p-1", false, now).unwrap();
         assert!(closed.is_some());
 
         // Re-open, save, disconnect owner -> returned in `disconnected`, not `closed`.
@@ -2491,7 +2522,9 @@ mod tests {
         assert!(!reg.dir_sync_dirty());
 
         // First close removes the block and needs persistence.
-        let (closed, persist_needed) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (closed, persist_needed) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(closed.is_some());
         assert!(persist_needed);
 
@@ -2503,15 +2536,198 @@ mod tests {
         assert!(reg.dir_sync_dirty());
 
         let (closed_retry, persist_retry) =
-            reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+            reg.close_block(1, Some("plugin:demo"), "n-1", false, now).unwrap();
         assert!(closed_retry.is_none());
         assert!(persist_retry);
 
         // Successful sync clears the debt.
         reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
         assert!(!reg.dir_sync_dirty());
-        let (_, persist_clean) = reg.close_block(1, Some("plugin:demo"), "n-1", now).unwrap();
+        let (_, persist_clean) = reg
+            .close_block(1, Some("plugin:demo"), "n-1", false, now)
+            .unwrap();
         assert!(!persist_clean);
+    }
+
+    #[test]
+    fn live_only_close_retries_failed_persist_and_dir_sync_while_preserving_saved_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thurm-blocks-live-only-retry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "note".into(),
+                title: "Note".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            2,
+            BlockOpenParams {
+                kind: "note".into(),
+                id: Some("r-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "r-1".into(),
+                state: serde_json::json!({"body": "hello"}),
+            },
+            now,
+        )
+        .unwrap();
+        let (bytes, keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &bytes).unwrap();
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+
+        // 1. Live-only close removes live + persisted entry; simulate pre-rename write failure.
+        let (closed, persist_needed) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+        let (_, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert!(empty_keys.is_empty());
+        reg.finish_persisted_write(empty_keys, WriteFinish::FailedBeforeRename);
+        assert!(reg.id_on_or_pending_disk("r-1"));
+
+        // Retrying live-only close must retry persistence because r-1 is no longer retained
+        // in memory but remains on disk.
+        let (retry_closed, retry_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(retry_closed.is_none());
+        assert!(retry_persist);
+
+        // 2. Simulate post-rename dir fsync failure; live-only retry must still ask to sync.
+        let (empty_bytes, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &empty_bytes).unwrap();
+        reg.finish_persisted_write(empty_keys.clone(), WriteFinish::RenamedNeedsSync);
+        assert!(reg.dir_sync_dirty());
+
+        let (dir_closed, dir_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(dir_closed.is_none());
+        assert!(dir_persist);
+
+        reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+        let (clean_closed, clean_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(clean_closed.is_none());
+        assert!(!clean_persist);
+
+        // 3. Saved-only block for an offline plugin must be preserved by live-only close.
+        reg.open_block(
+            2,
+            BlockOpenParams {
+                kind: "note".into(),
+                id: Some("r-saved".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "r-saved".into(),
+                state: serde_json::json!({"keep": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let (saved_bytes, saved_keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &saved_bytes).unwrap();
+        reg.finish_persisted_write(saved_keys, WriteFinish::Synced);
+        let _ = reg.client_gone(1);
+
+        let (saved_closed, saved_persist) =
+            reg.close_block(50, None, "r-saved", true, now).unwrap();
+        assert!(saved_closed.is_none());
+        assert!(!saved_persist);
+
+        let (_, restored) = reg
+            .define_type(
+                10,
+                "plugin:demo".into(),
+                BlockTypeDef {
+                    id: "note".into(),
+                    title: "Note".into(),
+                    ..Default::default()
+                },
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].info.id, "r-saved");
+        assert_eq!(restored[0].init.saved, serde_json::json!({"keep": true}));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_only_close_retry_checks_per_plugin_key_not_id_alone() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        let alpha_key = ("plugin:alpha".to_owned(), "blk-1".to_owned());
+        let beta_key = ("plugin:beta".to_owned(), "blk-1".to_owned());
+
+        // Seed plugin:beta's retained saved-only snapshot under "blk-1".
+        reg.persisted.insert(
+            beta_key.clone(),
+            PersistedBlock {
+                id: "blk-1".into(),
+                plugin: "plugin:beta".into(),
+                kind: "note".into(),
+                title: "Beta Note".into(),
+                icon: None,
+                pane: None,
+                args: Value::Null,
+                saved: serde_json::json!({"owner": "beta"}),
+            },
+        );
+        // Simulate plugin:alpha's ("plugin:alpha", "blk-1") having been removed from memory on a
+        // live-only close whose pre-rename write failed, leaving both keys in `on_disk`.
+        reg.on_disk.insert(beta_key.clone());
+        reg.on_disk.insert(alpha_key.clone());
+
+        let (closed, persist_needed) = reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed.is_none());
+        assert!(
+            persist_needed,
+            "stale (plugin:alpha, blk-1) on disk must trigger retry even when (plugin:beta, blk-1) is retained"
+        );
+        assert!(reg.persisted.contains_key(&beta_key));
+
+        // Rewrite drops alpha while preserving beta; retry becomes clean after sync.
+        let (_bytes, keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert_eq!(keys, [beta_key.clone()].into_iter().collect());
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+
+        let (closed_after, persist_after) =
+            reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed_after.is_none());
+        assert!(!persist_after);
+        assert!(reg.persisted.contains_key(&beta_key));
+
+        // Same per-key check must apply to `pending_on_disk`.
+        reg.pending_on_disk = Some([alpha_key, beta_key.clone()].into_iter().collect());
+        let (closed_pending, persist_pending) =
+            reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed_pending.is_none());
+        assert!(persist_pending);
+        assert!(reg.persisted.contains_key(&beta_key));
     }
 
     #[test]
@@ -2642,7 +2858,8 @@ mod tests {
             )
             .unwrap();
         let gen1 = first.init.generation;
-        reg.close_block(1, Some("plugin:demo"), "b-1", now).unwrap();
+        reg.close_block(1, Some("plugin:demo"), "b-1", false, now)
+            .unwrap();
 
         let second = reg
             .open_block(

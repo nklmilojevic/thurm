@@ -659,6 +659,12 @@ pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
 /// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
 pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
 
+/// The daemon's `acp.cancel` handler accepts an optional boolean `pause_queue` parameter
+/// (default `false`); when `true`, queued follow-up prompts are discarded atomically before
+/// cancelling so `PromptCompleted` cannot drain them after explicit Stop.
+/// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
+pub const CAP_ACP_STOP_QUEUE: &str = "acp-stop-queue";
+
 /// The daemon accepts [`Request::AgentHookWithDecision`] and answers [`Response::HookDecision`]
 /// when `[agents.policy]` auto-allows or auto-denies a synchronous permission hook (such as
 /// Claude Code's `PermissionRequest`), letting the hook apply the decision natively without
@@ -6447,6 +6453,15 @@ mod tests {
         assert!(
             !CAPABILITIES.contains(&CAP_EXACT_GIT_ROOT),
             "CAP_EXACT_GIT_ROOT is daemon-advertised and intentionally omitted from shared CAPABILITIES"
+        );
+    }
+
+    #[test]
+    fn cap_acp_stop_queue_wire_contract() {
+        assert_eq!(CAP_ACP_STOP_QUEUE, "acp-stop-queue");
+        assert!(
+            !CAPABILITIES.contains(&CAP_ACP_STOP_QUEUE),
+            "CAP_ACP_STOP_QUEUE is daemon-advertised and intentionally omitted from shared CAPABILITIES"
         );
     }
 

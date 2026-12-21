@@ -4329,6 +4329,57 @@ fn plugin_blocks_tailnet_auth_and_lifecycle() {
     call(&plugin, method::BLOCKS_DEFINE, json!({ "id": "overview", "title": "Overview" })).unwrap();
     let _ = next(&ui_rx, notice::BLOCK_TYPES_CHANGED);
 
+    // Real tailnet mobile client negotiating CAP_MOBILE + CAP_MOBILE_EXT_UI over Hello can open,
+    // interact with, and close blocks; other desktop UI receives neutral metadata without open or
+    // placement hints.
+    let (mobile_ext, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let remote_opened = call(
+        &mobile_ext,
+        method::BLOCKS_OPEN,
+        json!({ "kind": "overview", "id": "blk-remote", "split": "right" }),
+    )
+    .unwrap();
+    assert_eq!(remote_opened["id"], "blk-remote");
+    let remote_init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
+    assert_eq!(remote_init["id"], "blk-remote");
+    let desktop_upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(desktop_upd["id"], "blk-remote");
+    assert!(
+        desktop_upd.get("open").is_none()
+            && desktop_upd.get("split").is_none()
+            && desktop_upd.get("background").is_none(),
+        "desktop UI must receive neutral metadata on remote open: {desktop_upd}"
+    );
+    let mobile_upd = next(&mobile_rx, notice::BLOCK_UPDATED);
+    assert_eq!(mobile_upd["id"], "blk-remote");
+    assert_eq!(mobile_upd["open"], true);
+    assert_eq!(mobile_upd["split"], "right");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_EVENT,
+        json!({ "id": "blk-remote", "kind": "button", "control_id": "tap" }),
+    )
+    .unwrap();
+    let remote_ev = next(&plugin_rx, notice::BLOCK_INVOKE_EVENT);
+    assert_eq!(remote_ev["id"], "blk-remote");
+    assert_eq!(remote_ev["event"]["control_id"], "tap");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_KEY,
+        json!({ "id": "blk-remote", "key": "Enter" }),
+    )
+    .unwrap();
+    let remote_k = next(&plugin_rx, notice::BLOCK_INVOKE_KEY);
+    assert_eq!(remote_k["id"], "blk-remote");
+    assert_eq!(remote_k["key"], "Enter");
+
+    call(&mobile_ext, method::BLOCKS_CLOSE, json!({ "id": "blk-remote" })).unwrap();
+    let remote_close = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
+    assert_eq!(remote_close["id"], "blk-remote");
+    let _ = next(&ui_rx, notice::BLOCK_CLOSED);
+
     let opened = call(&ui, method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })).unwrap();
     assert_eq!(opened["id"], "blk-1");
     let init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
@@ -4370,4 +4421,125 @@ fn plugin_blocks_tailnet_auth_and_lifecycle() {
     let _ = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
     let _ = next(&ui_rx, notice::BLOCK_CLOSED);
     assert_eq!(call(&ui, method::BLOCKS_LIST, json!({})).unwrap().as_array().unwrap().len(), 0);
+
+    // Managed tailnet mobile clients negotiating CAP_PLUGIN_BLOCK_LAYOUT preserve plugin-only
+    // tabs, mixed pane + plugin_block splits, and floating plugin blocks on GetLayoutVersioned,
+    // while clients without it still receive the projected layout without plugin_block surfaces.
+    let desktop_layout = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "desktop-layout",
+            ui: true,
+        },
+        &[CAP_EXT, CAP_EXT_UI, CAP_PLUGIN_BLOCK_LAYOUT],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let pane = create(&desktop_layout, &env.dir);
+    let layout_json = json!({
+        "windows": [{
+            "tabs": [
+                {
+                    "title": "Plugin Only",
+                    "root": {
+                        "type": "plugin_block",
+                        "id": "blk-tab",
+                        "plugin": "plugin:demo",
+                        "kind": "overview",
+                        "title": "Overview",
+                    },
+                    "focused": 0,
+                    "focused_plugin_block": "blk-tab",
+                    "zoomed_plugin_block": "blk-tab",
+                },
+                {
+                    "title": "Mixed",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": pane },
+                        "second": {
+                            "type": "plugin_block",
+                            "id": "blk-split",
+                            "plugin": "plugin:demo",
+                            "kind": "overview",
+                            "title": "Split Block",
+                        },
+                    },
+                    "focused": pane,
+                    "floating_plugin_blocks": [{
+                        "id": "blk-float",
+                        "plugin": "plugin:demo",
+                        "kind": "overview",
+                        "title": "Floating Block",
+                        "frame": [0.1, 0.2, 0.4, 0.4],
+                    }],
+                },
+            ],
+        }],
+    })
+    .to_string();
+    desktop_layout
+        .request(Request::SetLayout { json: layout_json })
+        .unwrap();
+
+    let (mobile_with_blocks, _) =
+        tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI, CAP_PLUGIN_BLOCK_LAYOUT]);
+    let Response::LayoutVersioned {
+        json: Some(with_blocks_json),
+        rev: with_blocks_rev,
+    } = mobile_with_blocks
+        .request(Request::GetLayoutVersioned)
+        .unwrap()
+    else {
+        panic!("expected LayoutVersioned with layout JSON");
+    };
+    assert!(with_blocks_rev >= 1);
+    let with_blocks: Layout = serde_json::from_str(&with_blocks_json).unwrap();
+    assert_eq!(with_blocks.windows.len(), 1);
+    let tabs = &with_blocks.windows[0].tabs;
+    assert_eq!(tabs.len(), 2);
+    assert!(matches!(
+        &tabs[0].root,
+        LayoutNode::PluginBlock { id, plugin, kind, .. }
+            if id == "blk-tab" && plugin == "plugin:demo" && kind == "overview"
+    ));
+    assert_eq!(tabs[0].focused_plugin_block.as_deref(), Some("blk-tab"));
+    assert_eq!(tabs[0].zoomed_plugin_block.as_deref(), Some("blk-tab"));
+    assert!(matches!(
+        &tabs[1].root,
+        LayoutNode::Split { first, second, .. }
+            if matches!(first.as_ref(), LayoutNode::Pane { id, .. } if *id == pane)
+                && matches!(
+                    second.as_ref(),
+                    LayoutNode::PluginBlock { id, plugin, kind, .. }
+                        if id == "blk-split" && plugin == "plugin:demo" && kind == "overview"
+                )
+    ));
+    assert_eq!(tabs[1].floating_plugin_blocks.len(), 1);
+    assert_eq!(tabs[1].floating_plugin_blocks[0].id, "blk-float");
+
+    let Response::LayoutVersioned {
+        json: Some(without_blocks_json),
+        rev: without_blocks_rev,
+    } = mobile_ext.request(Request::GetLayoutVersioned).unwrap()
+    else {
+        panic!("expected projected LayoutVersioned with layout JSON");
+    };
+    assert_eq!(without_blocks_rev, with_blocks_rev);
+    assert!(
+        !without_blocks_json.contains("plugin_block"),
+        "client without CAP_PLUGIN_BLOCK_LAYOUT must not receive plugin_block surfaces: {without_blocks_json}"
+    );
+    let without_blocks: Layout = serde_json::from_str(&without_blocks_json).unwrap();
+    assert_eq!(without_blocks.windows.len(), 1);
+    assert_eq!(without_blocks.windows[0].tabs.len(), 1);
+    assert!(matches!(
+        &without_blocks.windows[0].tabs[0].root,
+        LayoutNode::Pane { id, .. } if *id == pane
+    ));
+    assert!(without_blocks.windows[0].tabs[0].floating_plugin_blocks.is_empty());
 }
