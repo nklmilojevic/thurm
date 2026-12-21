@@ -18249,6 +18249,12 @@ mod ai_and_replay_tests {
                         .any(|c| c == thurm_proto::CAP_EXACT_GIT_ROOT),
                     "daemon Hello must advertise CAP_EXACT_GIT_ROOT"
                 );
+                assert!(
+                    capabilities
+                        .iter()
+                        .any(|c| c == thurm_proto::CAP_ACP_STOP_QUEUE),
+                    "daemon Hello must advertise CAP_ACP_STOP_QUEUE"
+                );
             }
             other => panic!("expected Hello, got {other:?}"),
         }

@@ -598,6 +598,7 @@ impl AcpManager {
                     let sid = st.session_id.clone();
                     let before = thurm_acp::ext::ahead_count(&st.queue);
                     st.steering_in_flight = true;
+                    st.discard_pending_steer_requeue = false;
                     st.pending_steer = Some(PendingSteer {
                         prompt: QueuedPrompt {
                             text: prompt_text.clone(),
@@ -706,9 +707,11 @@ impl AcpManager {
                     let (requeued, queue_count, notice) = {
                         let mut st = session.state.lock();
                         st.steering_in_flight = false;
+                        let discard_requeue = std::mem::take(&mut st.discard_pending_steer_requeue);
                         let mut requeued = false;
                         if let Some(p) = st.pending_steer.take()
                             && can_requeue
+                            && !discard_requeue
                             && st.queue.len() < MAX_QUEUE_LEN
                         {
                             p.requeue(&mut st.queue);
@@ -1045,22 +1048,34 @@ impl AcpManager {
         })
     }
 
-    pub fn cancel(&self, daemon: &Arc<Daemon>, pane: PaneId) -> Result<(), String> {
+    pub fn cancel(
+        &self,
+        daemon: &Arc<Daemon>,
+        pane: PaneId,
+        clear_queue: bool,
+    ) -> Result<(), String> {
         let session = self
             .get(pane)
             .ok_or_else(|| format!("pane {pane} has no active ACP session"))?;
         let (sid, notice) = {
             let mut st = session.state.lock();
             st.stopping = true;
+            if clear_queue {
+                st.queue.clear();
+                st.discard_pending_steer_requeue = st.pending_steer.is_some();
+            }
             (st.session_id.clone(), st.to_notice(pane))
         };
+        // Publish state transition notice (including queue_count == 0 when clear_queue is true)
+        // BEFORE sending session_cancel so a fast PromptCompleted notice cannot be overtaken by a
+        // stale stopping=true notice, and so cleared queues are reflected even if the RPC fails.
+        broadcast_acp_notice(daemon, &notice);
         if let Some(sid) = sid {
             session
                 .client
                 .session_cancel(&sid)
                 .map_err(|e| format!("ACP cancel failed: {e}"))?;
         }
-        broadcast_acp_notice(daemon, &notice);
         Ok(())
     }
 
@@ -1368,6 +1383,7 @@ impl AcpSession {
                 rewinding: false,
                 steering_in_flight: false,
                 pending_steer: None,
+                discard_pending_steer_requeue: false,
                 queue: Vec::new(),
                 pending_permissions: VecDeque::new(),
                 in_flight_permission_id: None,
@@ -1474,6 +1490,7 @@ struct AcpSessionState {
     rewinding: bool,
     steering_in_flight: bool,
     pending_steer: Option<PendingSteer>,
+    discard_pending_steer_requeue: bool,
     queue: Vec<QueuedPrompt>,
     pending_permissions: VecDeque<ActivePermission>,
     in_flight_permission_id: Option<u64>,
@@ -1935,6 +1952,7 @@ fn run_session_loop(
                 let (accepted_text, should_drain, sid, notice) = {
                     let mut st = session.state.lock();
                     st.steering_in_flight = false;
+                    let discard_requeue = std::mem::take(&mut st.discard_pending_steer_requeue);
                     let mut accepted_text = None;
                     if let Some(pending) = st.pending_steer.take() {
                         if accepted {
@@ -1944,7 +1962,7 @@ fn run_session_loop(
                                 st.turn_epoch = st.turn_epoch.wrapping_add(1);
                                 st.stopping = false;
                             }
-                        } else if st.queue.len() < MAX_QUEUE_LEN {
+                        } else if !discard_requeue && st.queue.len() < MAX_QUEUE_LEN {
                             pending.requeue(&mut st.queue);
                         }
                     }
@@ -2935,6 +2953,7 @@ fn apply_rewind_event(
         st.stopping = false;
         st.steering_in_flight = false;
         st.pending_steer = None;
+        st.discard_pending_steer_requeue = false;
         st.queue.clear();
         st.assistant_buf.clear();
         st.thinking_buf.clear();
@@ -3120,6 +3139,7 @@ pub(crate) mod tests {
             rewinding: false,
             steering_in_flight: false,
             pending_steer: None,
+            discard_pending_steer_requeue: false,
             queue: vec![QueuedPrompt {
                 text: "next".into(),
                 delivery: Delivery::FollowUp,
@@ -3765,6 +3785,7 @@ pub(crate) mod tests {
                 },
                 before: 0,
             }),
+            discard_pending_steer_requeue: false,
             queue: (0..MAX_QUEUE_LEN - 1)
                 .map(|i| QueuedPrompt {
                     text: format!("q-{i}"),
@@ -4841,6 +4862,7 @@ pub(crate) mod tests {
             rewinding: false,
             steering_in_flight: false,
             pending_steer: None,
+            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -4942,6 +4964,7 @@ pub(crate) mod tests {
             rewinding: false,
             steering_in_flight: false,
             pending_steer: None,
+            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -5174,6 +5197,7 @@ pub(crate) mod tests {
             rewinding: false,
             steering_in_flight: false,
             pending_steer: None,
+            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -5880,6 +5904,390 @@ for line in sys.stdin:
         );
 
         sess1.stop();
+        daemon.acp.close_pane_and_notify(&daemon, pane_id);
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn acp_cancel_pause_queue_clears_follow_ups_and_prevents_drain() {
+        use thurm_proto::{Event, ServerMessage};
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-acp-cancel-pause-queue-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let prompt_log = base.join("prompts.log");
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]),
+                    ..CreatePane::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let (ui, ui_rx) = daemon.add_client();
+        *ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        ui.ui.store(true, Ordering::Relaxed);
+        ui.ext_ui.store(true, Ordering::Relaxed);
+
+        let script = r#"
+import json, os, sys
+log_path = os.environ["ACP_PROMPT_LOG"]
+pending_prompt_id = None
+pending_prompt_text = None
+pending_steer_id = None
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def record(text):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "_meta": {"steering": {"supported": True}}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-cancel"}})
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        record(text)
+        pending_prompt_id = rid
+        pending_prompt_text = text
+        if text == "drain-me":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            pending_prompt_id = None
+            pending_prompt_text = None
+    elif m == "_session/steering":
+        pending_steer_id = rid
+    elif m == "session/cancel":
+        if pending_prompt_id is not None:
+            send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "cancelled"}})
+            pending_prompt_id = None
+            pending_prompt_text = None
+        if pending_steer_id is not None:
+            send({"jsonrpc": "2.0", "id": pending_steer_id, "result": {"outcome": "failed"}})
+            pending_steer_id = None
+    elif m == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        break
+"#;
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-u", "-c", script]);
+        cmd.env("ACP_PROMPT_LOG", &prompt_log);
+        let agent = thurm_acp::AgentInfo {
+            id: "mock".into(),
+            name: "Mock".into(),
+            cli: None,
+            cli_path: None,
+            launch: thurm_acp::Launch::Command {
+                program: "python3".into(),
+                args: vec![],
+                env: vec![],
+            },
+            source: thurm_acp::Source::Custom,
+            available: true,
+            supports_message_cut: false,
+        };
+        let req = AcpStartRequest {
+            agent: "mock".into(),
+            cwd: Some(base.to_string_lossy().into_owned()),
+            pane: Some(pane_id),
+            prompt: Some("first".into()),
+            ..Default::default()
+        };
+        daemon
+            .acp
+            .start_with_command(&daemon, req, agent, base.clone(), cmd)
+            .unwrap();
+
+        let wait_for_prompts = |expected: &[&str]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let got: Vec<String> = std::fs::read_to_string(&prompt_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                if got.iter().map(String::as_str).collect::<Vec<_>>() == expected {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for prompts {expected:?}, got {got:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let collect_notices = |rx: &crate::daemon::ClientReceiver,
+                               out: &mut Vec<AcpStateNotice>| {
+            while let Ok(msg) = rx.try_recv() {
+                if let ServerMessage::Event(Event::Ext { name, payload }) = msg
+                    && name == thurm_proto::ext::notice::ACP_STATE_CHANGED
+                    && let Ok(n) = serde_json::from_str::<AcpStateNotice>(&payload)
+                {
+                    out.push(n);
+                }
+            }
+        };
+        let wait_for_turn = |active: bool, notices: &mut Vec<AcpStateNotice>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                collect_notices(&ui_rx, notices);
+                if daemon
+                    .acp
+                    .get(pane_id)
+                    .is_some_and(|s| s.state.lock().turn_active == active)
+                {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for turn_active == {active}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let mut notices = Vec::new();
+        wait_for_prompts(&["first"]);
+        wait_for_turn(true, &mut notices);
+
+        // Non-boolean pause_queue is rejected.
+        let bad = daemon.ext_call(
+            &ui,
+            thurm_proto::ext::method::ACP_CANCEL,
+            json!({ "pane": pane_id, "pause_queue": "yes" }),
+        );
+        assert!(bad.is_err(), "non-boolean pause_queue must be rejected");
+
+        // Queue a follow-up prompt (queue_count == 1).
+        let queued = daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "queued-follow-up".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(queued.lane, "queue");
+        assert_eq!(queued.queue_count, 1);
+
+        // Drain prior notices so we assert the exact notices emitted by cancel + PromptCompleted.
+        notices.clear();
+        collect_notices(&ui_rx, &mut notices);
+        notices.clear();
+
+        // Explicit Stop with pause_queue: true clears queue before cancelling.
+        daemon
+            .ext_call(
+                &ui,
+                thurm_proto::ext::method::ACP_CANCEL,
+                json!({ "pane": pane_id, "pause_queue": true }),
+            )
+            .unwrap();
+        let steer_done = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = daemon.acp.get(pane_id).is_some_and(|s| {
+                let st = s.state.lock();
+                !st.turn_active && !st.steering_in_flight
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < steer_done,
+                "timed out waiting for cancelled turn and rejected steer"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        collect_notices(&ui_rx, &mut notices);
+
+        let stopping_idx = notices
+            .iter()
+            .position(|n| n.stopping && n.queue_count == 0)
+            .expect("expected acp.state_changed with stopping=true and queue_count=0");
+        let completed_idx = notices
+            .iter()
+            .position(|n| !n.turn_active && !n.stopping && n.queue_count == 0)
+            .expect("expected acp.state_changed after PromptCompleted with queue_count=0");
+        assert!(
+            stopping_idx < completed_idx,
+            "cancel notice (queue_count=0) must arrive before PromptCompleted notice"
+        );
+        let got: Vec<String> = std::fs::read_to_string(&prompt_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            got,
+            vec!["first"],
+            "cleared follow-up must NOT be drained after pause_queue=true"
+        );
+
+        // Also verify in-flight steer rejected after pause_queue=true is NOT requeued/drained.
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "second".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        wait_for_prompts(&["first", "second"]);
+        wait_for_turn(true, &mut notices);
+        let steer_resp = daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "in-flight-steer".into(),
+                    delivery: Some("interrupt".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(steer_resp.lane, "steer");
+        daemon
+            .ext_call(
+                &ui,
+                thurm_proto::ext::method::ACP_CANCEL,
+                json!({ "pane": pane_id, "pause_queue": true }),
+            )
+            .unwrap();
+        let steer_done = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = daemon.acp.get(pane_id).is_some_and(|s| {
+                let st = s.state.lock();
+                !st.turn_active && !st.steering_in_flight
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < steer_done,
+                "timed out waiting for cancelled turn and rejected steer"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let got_after_steer: Vec<String> = std::fs::read_to_string(&prompt_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            got_after_steer,
+            vec!["first", "second"],
+            "rejected steer in flight during pause_queue=true must NOT requeue and drain"
+        );
+
+        // Contrast: calling acp.cancel without pause_queue (default false) preserves drain behavior.
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "third".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        wait_for_prompts(&["first", "second", "third"]);
+        wait_for_turn(true, &mut notices);
+        let queued2 = daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "drain-me".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(queued2.queue_count, 1);
+
+        daemon
+            .ext_call(
+                &ui,
+                thurm_proto::ext::method::ACP_CANCEL,
+                json!({ "pane": pane_id }),
+            )
+            .unwrap();
+        wait_for_prompts(&["first", "second", "third", "drain-me"]);
+        wait_for_turn(false, &mut notices);
+
+        // Also confirm explicit pause_queue: false parses cleanly and keeps drain behavior.
+        daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "fourth".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        wait_for_prompts(&["first", "second", "third", "drain-me", "fourth"]);
+        wait_for_turn(true, &mut notices);
+        let queued3 = daemon
+            .acp
+            .steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "drain-me".into(),
+                    delivery: Some("follow_up".into()),
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(queued3.queue_count, 1);
+        daemon
+            .ext_call(
+                &ui,
+                thurm_proto::ext::method::ACP_CANCEL,
+                json!({ "pane": pane_id, "pause_queue": false }),
+            )
+            .unwrap();
+        wait_for_prompts(&["first", "second", "third", "drain-me", "fourth", "drain-me"]);
+        wait_for_turn(false, &mut notices);
+
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&base);

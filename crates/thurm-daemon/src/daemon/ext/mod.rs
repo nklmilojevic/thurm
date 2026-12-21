@@ -1667,7 +1667,8 @@ impl Daemon {
                     return Err("acp.cancel is not permitted for this client".into());
                 }
                 let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
-                self.acp.cancel(self, pane)?;
+                let pause_queue = opt_bool(&p, "pause_queue")?.unwrap_or(false);
+                self.acp.cancel(self, pane, pause_queue)?;
                 Ok(json!({ "ok": true }))
             }
             method::ACP_CLOSE => {
