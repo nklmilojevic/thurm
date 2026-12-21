@@ -355,6 +355,17 @@ impl BlockRegistry {
                 .is_some_and(|pending| pending.iter().any(|(_, pid)| pid == id))
     }
 
+    fn has_stale_disk_entry_for_id(&self, id: &str) -> bool {
+        self.on_disk
+            .iter()
+            .any(|k| k.1 == id && !self.persisted.contains_key(k))
+            || self.pending_on_disk.as_ref().is_some_and(|pending| {
+                pending
+                    .iter()
+                    .any(|k| k.1 == id && !self.persisted.contains_key(k))
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn encode_persisted(&self) -> Result<Vec<u8>, String> {
         self.snapshot_persisted().map(|(bytes, _)| bytes)
@@ -810,11 +821,9 @@ impl BlockRegistry {
         let Some(rec) = self.blocks.remove(id) else {
             if live_only {
                 // Never purge saved-only snapshots for offline plugins on remote closes,
-                // while still retrying persistence if an earlier live close left stale
-                // disk state or post-rename dir-sync debt.
-                let has_retained_persisted = self.persisted.keys().any(|(_, pid)| pid == id);
-                let persist_needed = (!has_retained_persisted && self.id_on_or_pending_disk(id))
-                    || self.dir_sync_dirty;
+                // while still retrying persistence if an earlier live close left a stale
+                // `(plugin, id)` entry on disk (or in flight) or post-rename dir-sync debt.
+                let persist_needed = self.has_stale_disk_entry_for_id(id) || self.dir_sync_dirty;
                 return Ok((None, persist_needed));
             }
             let persist_needed = if let Some(plugin_id) = caller_plugin {
@@ -2665,6 +2674,60 @@ mod tests {
         assert_eq!(restored[0].init.saved, serde_json::json!({"keep": true}));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_only_close_retry_checks_per_plugin_key_not_id_alone() {
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        let alpha_key = ("plugin:alpha".to_owned(), "blk-1".to_owned());
+        let beta_key = ("plugin:beta".to_owned(), "blk-1".to_owned());
+
+        // Seed plugin:beta's retained saved-only snapshot under "blk-1".
+        reg.persisted.insert(
+            beta_key.clone(),
+            PersistedBlock {
+                id: "blk-1".into(),
+                plugin: "plugin:beta".into(),
+                kind: "note".into(),
+                title: "Beta Note".into(),
+                icon: None,
+                pane: None,
+                args: Value::Null,
+                saved: serde_json::json!({"owner": "beta"}),
+            },
+        );
+        // Simulate plugin:alpha's ("plugin:alpha", "blk-1") having been removed from memory on a
+        // live-only close whose pre-rename write failed, leaving both keys in `on_disk`.
+        reg.on_disk.insert(beta_key.clone());
+        reg.on_disk.insert(alpha_key.clone());
+
+        let (closed, persist_needed) = reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed.is_none());
+        assert!(
+            persist_needed,
+            "stale (plugin:alpha, blk-1) on disk must trigger retry even when (plugin:beta, blk-1) is retained"
+        );
+        assert!(reg.persisted.contains_key(&beta_key));
+
+        // Rewrite drops alpha while preserving beta; retry becomes clean after sync.
+        let (_bytes, keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert_eq!(keys, [beta_key.clone()].into_iter().collect());
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+
+        let (closed_after, persist_after) =
+            reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed_after.is_none());
+        assert!(!persist_after);
+        assert!(reg.persisted.contains_key(&beta_key));
+
+        // Same per-key check must apply to `pending_on_disk`.
+        reg.pending_on_disk = Some([alpha_key, beta_key.clone()].into_iter().collect());
+        let (closed_pending, persist_pending) =
+            reg.close_block(50, None, "blk-1", true, now).unwrap();
+        assert!(closed_pending.is_none());
+        assert!(persist_pending);
+        assert!(reg.persisted.contains_key(&beta_key));
     }
 
     #[test]
