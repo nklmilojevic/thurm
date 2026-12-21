@@ -17,9 +17,10 @@ use crate::{
 /// What the app says in `Hello` besides the build's capabilities: a phone that pages between
 /// panes (the iPad too, holding the panes it shows), and takes the time of each agent's last
 /// report (`PaneActivity`; a daemon without it sends `PaneInfo`). Direct mode (`thurm-direct`)
-/// keeps `PaneIdentity` and does not run daemon agent tracking; `REMOTE_CAPABILITIES`,
-/// `REMOTE_CAPABILITIES_NO_PORTS`, and `thurm-ssh`'s `MOBILE_CAPABILITIES` /
-/// `MOBILE_CAPABILITIES_NO_DEFLATE` advertise `CAP_AGENT_STATUS_SINCE` to `thurmd`.
+/// keeps `PaneIdentity` and does not run daemon agent tracking or daemon plugin blocks;
+/// `REMOTE_CAPABILITIES`, `REMOTE_CAPABILITIES_NO_PORTS`, and `thurm-ssh`'s `MOBILE_CAPABILITIES`
+/// / `MOBILE_CAPABILITIES_NO_DEFLATE` advertise `CAP_AGENT_STATUS_SINCE` and
+/// `CAP_PLUGIN_BLOCK_LAYOUT` to `thurmd`.
 const APP_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
@@ -44,6 +45,7 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_PORT_EVENTS_V2,
     thurm_proto::CAP_DEFLATE,
@@ -62,6 +64,7 @@ const REMOTE_CAPABILITIES_NO_PORTS: &[&str] = &[
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -2688,6 +2691,9 @@ mod tests {
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_AGENT_STATUS_SINCE));
         assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_AGENT_STATUS_SINCE));
         assert!(REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_AGENT_STATUS_SINCE));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT));
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT));
+        assert!(REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT));
         assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_PORT_EVENTS));
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));

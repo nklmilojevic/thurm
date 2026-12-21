@@ -2913,7 +2913,8 @@ impl thurm_client::stream::StreamOpener for SshStreamOpener {
 /// What the app says in `Hello` over ssh besides the build's capabilities: a phone that pages
 /// between panes, takes the time of each agent's last report (`PaneActivity`) and status
 /// transition (`PanesWithStatus` / `PaneStatus` with `status_since_ms`) like its tailnet
-/// connection, and takes deflated events.
+/// connection, opts into `plugin_block` layout nodes (`CAP_PLUGIN_BLOCK_LAYOUT`), and takes
+/// deflated events.
 pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
@@ -2925,6 +2926,7 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_PORT_EVENTS_V2,
     thurm_proto::CAP_DEFLATE,
@@ -2944,6 +2946,7 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_PORT_EVENTS_V2,
 ];
@@ -3259,6 +3262,12 @@ mod unit_tests {
             assert_eq!(
                 sent.iter()
                     .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_STATUS_SINCE)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT)
                     .count(),
                 1
             );
