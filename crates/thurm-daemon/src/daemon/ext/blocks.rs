@@ -809,7 +809,13 @@ impl BlockRegistry {
 
         let Some(rec) = self.blocks.remove(id) else {
             if live_only {
-                return Ok((None, false));
+                // Never purge saved-only snapshots for offline plugins on remote closes,
+                // while still retrying persistence if an earlier live close left stale
+                // disk state or post-rename dir-sync debt.
+                let has_retained_persisted = self.persisted.keys().any(|(_, pid)| pid == id);
+                let persist_needed = (!has_retained_persisted && self.id_on_or_pending_disk(id))
+                    || self.dir_sync_dirty;
+                return Ok((None, persist_needed));
             }
             let persist_needed = if let Some(plugin_id) = caller_plugin {
                 let key = (plugin_id.to_owned(), id.to_owned());
@@ -2532,6 +2538,133 @@ mod tests {
             .close_block(1, Some("plugin:demo"), "n-1", false, now)
             .unwrap();
         assert!(!persist_clean);
+    }
+
+    #[test]
+    fn live_only_close_retries_failed_persist_and_dir_sync_while_preserving_saved_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thurm-blocks-live-only-retry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut reg = BlockRegistry::default();
+        let now = Instant::now();
+        reg.define_type(
+            1,
+            "plugin:demo".into(),
+            BlockTypeDef {
+                id: "note".into(),
+                title: "Note".into(),
+                ..Default::default()
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        reg.open_block(
+            2,
+            BlockOpenParams {
+                kind: "note".into(),
+                id: Some("r-1".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "r-1".into(),
+                state: serde_json::json!({"body": "hello"}),
+            },
+            now,
+        )
+        .unwrap();
+        let (bytes, keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &bytes).unwrap();
+        reg.finish_persisted_write(keys, WriteFinish::Synced);
+
+        // 1. Live-only close removes live + persisted entry; simulate pre-rename write failure.
+        let (closed, persist_needed) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(closed.is_some());
+        assert!(persist_needed);
+        let (_, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        assert!(empty_keys.is_empty());
+        reg.finish_persisted_write(empty_keys, WriteFinish::FailedBeforeRename);
+        assert!(reg.id_on_or_pending_disk("r-1"));
+
+        // Retrying live-only close must retry persistence because r-1 is no longer retained
+        // in memory but remains on disk.
+        let (retry_closed, retry_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(retry_closed.is_none());
+        assert!(retry_persist);
+
+        // 2. Simulate post-rename dir fsync failure; live-only retry must still ask to sync.
+        let (empty_bytes, empty_keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &empty_bytes).unwrap();
+        reg.finish_persisted_write(empty_keys.clone(), WriteFinish::RenamedNeedsSync);
+        assert!(reg.dir_sync_dirty());
+
+        let (dir_closed, dir_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(dir_closed.is_none());
+        assert!(dir_persist);
+
+        reg.finish_persisted_write(empty_keys, WriteFinish::Synced);
+        assert!(!reg.dir_sync_dirty());
+        let (clean_closed, clean_persist) = reg.close_block(50, None, "r-1", true, now).unwrap();
+        assert!(clean_closed.is_none());
+        assert!(!clean_persist);
+
+        // 3. Saved-only block for an offline plugin must be preserved by live-only close.
+        reg.open_block(
+            2,
+            BlockOpenParams {
+                kind: "note".into(),
+                id: Some("r-saved".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        reg.save_state(
+            1,
+            BlockStateSaveParams {
+                id: "r-saved".into(),
+                state: serde_json::json!({"keep": true}),
+            },
+            now,
+        )
+        .unwrap();
+        let (saved_bytes, saved_keys) = reg.snapshot_persisted_for_write().unwrap();
+        write_blocks_file(&tmp, &saved_bytes).unwrap();
+        reg.finish_persisted_write(saved_keys, WriteFinish::Synced);
+        let _ = reg.client_gone(1);
+
+        let (saved_closed, saved_persist) =
+            reg.close_block(50, None, "r-saved", true, now).unwrap();
+        assert!(saved_closed.is_none());
+        assert!(!saved_persist);
+
+        let (_, restored) = reg
+            .define_type(
+                10,
+                "plugin:demo".into(),
+                BlockTypeDef {
+                    id: "note".into(),
+                    title: "Note".into(),
+                    ..Default::default()
+                },
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].info.id, "r-saved");
+        assert_eq!(restored[0].init.saved, serde_json::json!({"keep": true}));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
