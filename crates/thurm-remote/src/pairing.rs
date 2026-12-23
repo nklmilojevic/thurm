@@ -167,6 +167,10 @@ pub struct PairingPayload {
     pub sync_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
+    /// The one-scan pairing endpoint of the host showing this code. A phone without it, or that
+    /// does not know it, registers by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<thurm_iroh::pair::PairTicket>,
 }
 
 impl PairingPayload {
@@ -188,6 +192,9 @@ impl PairingPayload {
 
     pub fn to_link(&self) -> Result<String, String> {
         self.validate_iroh()?;
+        if let Some(pair) = &self.pair {
+            pair.validate()?;
+        }
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(format!(
             "{}{}",
@@ -209,6 +216,39 @@ impl PairingPayload {
             serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))?;
         payload.validate_iroh()?;
         Ok(payload)
+    }
+}
+
+/// The code a host shows while it can pair in one scan: only how to reach its pairing endpoint,
+/// so it stays small enough to scan easily and to fit a terminal. The phone gets the
+/// [`PairingPayload`] from there. Apps that only know version 1 ask to be updated.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ShortCode {
+    pub v: u32,
+    /// The host's name, to show while connecting.
+    pub name: String,
+    pub pair: thurm_iroh::pair::PairTicket,
+}
+
+impl ShortCode {
+    pub const VERSION: u32 = 2;
+
+    pub fn new(name: impl Into<String>, pair: thurm_iroh::pair::PairTicket) -> Self {
+        Self {
+            v: Self::VERSION,
+            name: name.into(),
+            pair,
+        }
+    }
+
+    pub fn to_link(&self) -> Result<String, String> {
+        self.pair.validate()?;
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{}{}",
+            PairingPayload::URL_PREFIX,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        ))
     }
 }
 
@@ -2498,6 +2538,8 @@ mod tests {
         assert_eq!(legacy.iroh, None);
         assert_eq!(legacy.sync_key, None);
         assert_eq!(legacy.daemon_id, None);
+        assert_eq!(legacy.pair, None);
+        assert!(serde_json::to_value(&legacy).unwrap().get("pair").is_none());
         let legacy_link = legacy.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
 
@@ -2534,9 +2576,30 @@ mod tests {
             }],
             sync_key: Some("BTestSec1PubKey==".into()),
             daemon_id: Some("did-studio".into()),
+            pair: Some(thurm_iroh::pair::PairTicket {
+                endpoint_id: valid_id_a.parse().unwrap(),
+                relay_url: Some("https://relay.example.com/".into()),
+                secret: thurm_iroh::pair::PairSecret::generate().unwrap(),
+            }),
         };
         let link = modern.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
+
+        // The short code says only where to pair, whatever else the host offers.
+        let pair = modern.pair.clone().unwrap();
+        let short = ShortCode::new("studio", pair.clone()).to_link().unwrap();
+        assert!(short.len() < 300, "{}", short.len());
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(short.strip_prefix(PairingPayload::URL_PREFIX).unwrap())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"v": 2, "name": "studio", "pair": pair})
+        );
+
+        let mut insecure = modern;
+        insecure.pair.as_mut().unwrap().relay_url = Some("http://relay.example.com".into());
+        assert!(insecure.to_link().is_err());
     }
 
     #[test]
@@ -2576,6 +2639,7 @@ mod tests {
             remotes: vec![],
             sync_key: None,
             daemon_id: None,
+            pair: None,
         };
         assert!(bad_payload.to_link().is_err());
         let raw_bad = serde_json::to_vec(&bad_payload).unwrap();

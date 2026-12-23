@@ -910,6 +910,11 @@ impl IrohClient {
         self.inner.conns.lock().retain(|k, _| &k.peer_id != id);
     }
 
+    /// The endpoint and runtime for a connection outside the pool ([`crate::pair`]).
+    pub(crate) fn endpoint(&self) -> (Endpoint, tokio::runtime::Handle) {
+        (self.inner.endpoint.clone(), self.inner.handle.clone())
+    }
+
     /// Explicitly shuts down the endpoint and dedicated Tokio runtime. Idempotent.
     pub fn shutdown(&self) {
         self.inner.shutdown_inner();

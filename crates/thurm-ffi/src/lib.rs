@@ -7,6 +7,7 @@ mod iroh;
 mod mobile;
 #[cfg(feature = "mobile")]
 mod mobile_forwards;
+mod pair;
 #[cfg(feature = "desktop")]
 mod remote;
 mod transfer;

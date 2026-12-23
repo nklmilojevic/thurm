@@ -4615,6 +4615,7 @@ dependencies = [
 name = "thurm-ffi"
 version = "0.40.0"
 dependencies = [
+ "crossbeam-channel",
  "libc",
  "log",
  "parking_lot 0.13.0",
@@ -4639,11 +4640,15 @@ version = "0.40.0"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
+ "getrandom 0.4.3",
  "iroh",
  "log",
  "noq",
  "parking_lot 0.13.0",
  "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "thurm-client",
  "thurm-config",
@@ -6062,6 +6067,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
