@@ -62,8 +62,7 @@ checks the same for a host you have added.
 ## Push notifications
 
 Agent notices reach your phone through a push relay. Set its address and
-registration code on the host, then pair the phone again so the pairing code
-carries them:
+registration code on the host, then pair the phone again so that it gets them:
 
 ```sh
 thurm set push.relay https://push.example.net
@@ -91,17 +90,16 @@ self-hosted Tailscale-compatible control server also works. The
 [Remote](/remote/) page covers it.
 
 **Over ssh, through a Mac.** You can pair a host without Thurm's tools from the
-Mac. In **Thurm › Remotes… › Pair iPhone…**, **Add Device Key** adds the device
-key the phone shows to the host's `authorized_keys`. A key added this way carries
+Mac. When you [pair the phone](/remote/#pair-an-iphone-or-ipad) with the host
+selected, the Mac adds the phone's key to the host's `authorized_keys`. A key added this way carries
 the `restrict` option, which blocks terminals. The phone can reach the host but
 cannot open a shell there. For a host the phone should open
 shells on, add the key yourself without `restrict`, or use the Tailscale route.
 
 **Over Iroh, through a Mac.** Enable the [Iroh listener](#iroh-listener) on the
 Linux host and connect your Mac to it before opening
-**Thurm › Remotes… › Pair iPhone…**. The Mac includes the host's Iroh
-`EndpointId` (and custom relay URL, if set) in the pairing code and authorizes
-the phone on remotes that have an SSH management target. For an Iroh-only remote
+**Thurm › Remotes… › Pair iPhone…**. The Mac gives the phone the host's Iroh
+`EndpointId` (and custom relay URL, if set) and authorizes the phone on remotes that have an SSH management target. For an Iroh-only remote
 without an SSH management target, run the `thurm iroh authorize` command shown
 by the pairing dialog on the Linux host. See
 [Authorize and revoke clients](/remote/#authorize-and-revoke-clients).

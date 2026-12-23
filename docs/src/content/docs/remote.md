@@ -191,29 +191,38 @@ connection to your Mac.
 
 The Mac adds the phone's keys on itself and on the remote hosts you selected, and
 shows the result for each host. Nothing is added before you click **Allow**.
-**Remove** takes the phone off again.
+**Remove** revokes the keys and Iroh peers that this pairing added. It does not
+change access that your tailnet policy gives.
 
 - **Connection Options** has the address, the port, the remote hosts to pair, and
   the choice to sync your list of hosts with the phone.
-- If no route to this Mac is on, the sheet offers **Turn On Iroh**.
+- If this Mac has no usable route and Iroh is off, the sheet offers **Turn On
+  Iroh**.
 - If another device already has the phone's name, choose on the phone to use a
   new name or to replace the other device. Replacing revokes the other device.
-- A code works once, for up to five minutes. The sheet renews it while it is
-  open. If two devices use the same code, neither is added. If the second one
-  comes after you clicked **Allow**, the sheet warns you.
+- A new code works for up to five minutes, and the sheet renews it while it is
+  open. A phone that loses its connection can use its code again.
+- If two devices use the same code before you click **Allow**, neither is added.
+  If the second one comes later, your phone is still added and the sheet warns
+  you. If that phone is not yours, click **Remove**.
 
 The phone sends its keys to the Mac over a short-lived Iroh connection, even when
 `[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
 is set. The code only says where to connect. The phone gets the list of hosts from
 the Mac.
 
-An older app cannot use this code. Open **Enter Device Key Manually**, scan the
-code there, and paste the device key that the app shows. When the relay cannot be
-reached, the sheet shows that code first. If it would be too large, use **Copy
-Pairing Link**.
+An older app cannot use this code:
+
+1. Open **Enter Device Key Manually** and scan the code there. If the code would
+   be too large, use **Copy Pairing Link**.
+2. If the app shows a device key, paste it in the sheet and click **Add Device
+   Key**. Hosts that the phone reaches only over Tailscale need no key.
+
+When the relay cannot be reached, the sheet shows that code first.
 
 If `~/.ssh/authorized_keys` is read-only, for example because Home Manager
-manages it, the sheet shows the line to add there.
+manages it, the sheet shows a line. Add it to your managed configuration and
+apply that.
 
 ## Serve over Tailscale
 
@@ -228,12 +237,12 @@ The first time, it prints a sign-in link. The link also appears under
 **Settings › Remotes › Tailscale** and as a notification. Sign in with your
 Tailscale account, and the daemon joins your tailnet as `thurm`. `--hostname`
 changes the name. The daemon serves `wss://thurm.YOUR-TAILNET.ts.net/v1/connect`
-with the tailnet's HTTPS certificate. **Pair iPhone** then puts that address in
-the pairing code. The app connects there first and falls back to ssh. The phone
+with the tailnet's HTTPS certificate. **Pair iPhone** then gives that address to
+the phone. The app connects there first and falls back to ssh. The phone
 needs the Tailscale app, signed in to the same tailnet.
 
-A remote host that serves over Tailscale also goes into the pairing code, with
-its own address. The phone connects to that host's daemon directly. It connects
+**Pair iPhone** also gives the phone the address of each remote host that serves
+over Tailscale. The phone connects to that host's daemon directly. It connects
 over ssh only when this Mac knows the host's key. When the phone reaches the
 host over Tailscale alone, the host needs no host key and no device key. The Mac
 must be connected to the host when you open **Pair iPhone**, so that it can ask
@@ -296,7 +305,7 @@ header, so the node refuses browsers on these addresses.
 
 The phone must be on the same tailnet, through a headscale client or through the
 Tailscale app signed in to the same server. **Pair iPhone** and `thurm pair` then
-put the plain addresses in the pairing code as `tailnet_plain`. The app connects
+give the phone the plain addresses as `tailnet_plain`. The app connects
 to them over the tailnet.
 
 To serve through the machine's own Tailscale client instead, when that client is
