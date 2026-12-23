@@ -3708,7 +3708,16 @@ mod tests {
         ] {
             serde_json::from_str::<Call>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
-        // Assert `temporary` and `at` actually decode (Serde ignores unknown fields by default).
+        // Assert `keys`, `temporary` and `at` actually decode (Serde ignores unknown fields by default).
+        for (request, wanted) in [
+            (r#"{"op":"paired_devices","name":"pi"}"#, false),
+            (r#"{"op":"paired_devices","name":"pi","keys":true}"#, true),
+        ] {
+            assert!(matches!(
+                serde_json::from_str::<Call>(request).unwrap(),
+                Call::PairedDevices { name, keys } if name == "pi" && keys == wanted
+            ));
+        }
         assert!(matches!(
             serde_json::from_str::<Call>(
                 r#"{"op":"forward_open","host":"pi","port":54321,"local":54321,"temporary":true}"#

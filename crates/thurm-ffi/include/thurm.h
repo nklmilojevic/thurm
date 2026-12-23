@@ -1025,7 +1025,8 @@ void thurm_remote_reset(const char *name);
  *   {"op":"authorize_iroh_peer","name":"devbox","device":"iPhone","endpoint_id":"<64-hex>"}
  *        {"device":"iPhone","endpoint_id":"...","status":<IrohStatus>}
  *   {"op":"revoke_device","name":"devbox","device":"iPhone"}   "Ok"
- *   {"op":"paired_devices","name":"devbox"}                ["iPhone", ...]
+ *   {"op":"paired_devices","name":"devbox","keys"?:bool}   ["iPhone", ...], or with "keys":true
+ *        [{"device":"iPhone","key":"ecdsa-sha2-nistp256 <base64>"}, ...] (type and blob, no comment)
  * A handoff: {"id":"devbox/<repo id>/<slug>","host":...,"repo":"<local path>","branch":
  * "agent/<slug>","worktree":"<remote path>","git_remote":"thurm-devbox","pane":n|null,...} */
 char *thurm_remote_call(const char *json);

@@ -589,7 +589,7 @@ const LIST: &str = concat!(
     "while IFS= read -r L || [ -n \"$L\" ]; do ",
     "case \"$L\" in \"restrict,port-forwarding ecdsa-sha2-nistp256 \"?*) ;; *) continue ;; esac; ",
     "R=\"${L#restrict,port-forwarding ecdsa-sha2-nistp256 }\"; B=\"${R%% *}\"; C=\"${R#\"$B\" }\"; ",
-    "case \"$C\" in *\" \"*) ;; thurm-ios:?*) [ \"$1\" != keys ] || printf \"%s \" \"$B\"; ",
+    "case \"$C\" in *\" \"*) ;; thurm-ios:?*) [ \"$1\" != keys ] || printf \"%sthurm-device %s \" \"$N\" \"$B\"; ",
     "printf \"%s$N\" \"${C#thurm-ios:}\" ;; esac; done < \"$F\""
 );
 
@@ -1560,12 +1560,13 @@ pub fn devices(ssh: &dyn RemoteExec) -> Result<Vec<String>, SshError> {
         .collect())
 }
 
-/// The same devices with their keys.
+/// The same devices with their keys. Each record has a prefix, so that what a login prints is not
+/// taken for a device.
 pub fn device_keys(ssh: &dyn RemoteExec) -> Result<Vec<DeviceKey>, SshError> {
     let out = ssh.run(LIST, &["keys"], None, Duration::from_secs(30))?;
     Ok(out
         .lines()
-        .filter_map(|l| l.trim().split_once(' '))
+        .filter_map(|l| l.trim().strip_prefix("thurm-device ")?.split_once(' '))
         .map(|(blob, device)| DeviceKey {
             key: format!("ecdsa-sha2-nistp256 {blob}"),
             device: device.to_owned(),
@@ -1820,6 +1821,22 @@ mod tests {
         }
     }
 
+    /// An account whose login prints something first.
+    struct Banner<'a>(&'a Local<'a>, &'a str);
+
+    impl RemoteExec for Banner<'_> {
+        fn run(
+            &self,
+            script: &str,
+            args: &[&str],
+            input: Option<&[u8]>,
+            timeout: Duration,
+        ) -> Result<String, SshError> {
+            let out = self.0.run(script, args, input, timeout)?;
+            Ok(format!("{}{out}", self.1))
+        }
+    }
+
     /// A device name can't end the Nix string or interpolate into the configuration.
     #[test]
     fn nixos_snippet_is_one_string_literal() {
@@ -1867,6 +1884,9 @@ mod tests {
         authorize(&local, &k1).unwrap();
         authorize(&local, &k2).unwrap();
         assert_eq!(device_keys(&local).unwrap(), [k1.clone(), k2.clone()]);
+        // The second banner has no newline of its own.
+        let chatty = Banner(&local, "Welcome iPhone\nLast login: iPad");
+        assert_eq!(device_keys(&chatty).unwrap(), [k1.clone(), k2.clone()]);
         assert_eq!(devices(&local).unwrap(), ["iPhone", "iPhone-9c04"]);
 
         // Renaming k1 from generic "iPhone" to unique "iPhone-7f3a" removes the old "iPhone" line
