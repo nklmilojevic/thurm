@@ -189,11 +189,11 @@ connection to your Mac.
 2. In the Thurm app on the phone, scan the code and confirm.
 3. On the Mac, check the device name and click **Allow**.
 
-The Mac adds the phone's keys on itself and on the remote hosts in the code, and
+The Mac adds the phone's keys on itself and on the remote hosts you selected, and
 shows the result for each host. Nothing is added before you click **Allow**.
 **Remove** takes the phone off again.
 
-- **Connection Options** has the address, port and remote hosts in the code, and
+- **Connection Options** has the address, the port, the remote hosts to pair, and
   the choice to sync your list of hosts with the phone.
 - If no route to this Mac is on, the sheet offers **Turn On Iroh**.
 - If another device already has the phone's name, choose on the phone to use a
@@ -204,8 +204,13 @@ shows the result for each host. Nothing is added before you click **Allow**.
 
 The phone sends its keys to the Mac over a short-lived Iroh connection, even when
 `[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
-is set. When the relay cannot be reached, or the app is an older one, copy the
-device key that the app shows and paste it under **Enter Device Key Manually**.
+is set. The code only says where to connect. The phone gets the list of hosts from
+the Mac.
+
+An older app cannot use this code. Open **Enter Device Key Manually**, scan the
+code there, and paste the device key that the app shows. When the relay cannot be
+reached, the sheet shows that code first. If it would be too large, use **Copy
+Pairing Link**.
 
 If `~/.ssh/authorized_keys` is read-only, for example because Home Manager
 manages it, the sheet shows the line to add there.
@@ -642,8 +647,8 @@ Clients can be authorized in three ways:
   ```
 
 - **iPhone and iPad.** [Pair the phone from the Mac](#pair-an-iphone-or-ipad).
-  The pairing code includes the Iroh `EndpointId` and any custom relay URL for
-  hosts that serve over Iroh. The Mac authorizes the phone's Iroh identity on the
+  The phone gets the Iroh `EndpointId` and any custom relay URL of each host that
+  serves over Iroh. The Mac authorizes the phone's Iroh identity on the
   local daemon and on remotes that have an SSH management target. For a remote
   without one, run the `thurm iroh authorize` command that the sheet shows on
   that host.
