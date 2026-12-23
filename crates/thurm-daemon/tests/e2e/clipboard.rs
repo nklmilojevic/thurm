@@ -866,6 +866,128 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             b"sh -c 'case \":$PATH:\" in *::*|*:.:*) echo EMPTY-$((1))KEPT;; *) echo EMPTY-LOST;; esac'\r",
             "(?m)^EMPTY-1KEPT$",
         );
+        // After a prompt hook or direnv/nix reload demotes/duplicates shims (or re-adds them
+        // when a display is set), the next prompt puts them back first (or removes them when a
+        // display is set).
+        let reset_path = if name == "fish" {
+            if display {
+                format!(
+                    "set -gx PATH {s:?} {:?} {s:?} /usr/bin /bin; echo RESET-(echo DONE)\r",
+                    real.display().to_string(),
+                    s = shims.display().to_string()
+                )
+            } else {
+                format!(
+                    "set -gx PATH {:?} {s:?} {s:?} /usr/bin /bin; echo RESET-(echo DONE)\r",
+                    real.display().to_string(),
+                    s = shims.display().to_string()
+                )
+            }
+        } else if display {
+            format!(
+                "export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; echo RESET-$((1))\r",
+                real.display().to_string(),
+                s = shims.display().to_string()
+            )
+        } else {
+            format!(
+                "export PATH={:?}:{s:?}:{s:?}:/usr/bin:/bin; echo RESET-$((1))\r",
+                real.display().to_string(),
+                s = shims.display().to_string()
+            )
+        };
+        send_until(
+            &c,
+            pane,
+            reset_path.as_bytes(),
+            if name == "fish" {
+                "(?m)^RESET-DONE$"
+            } else {
+                "(?m)^RESET-1$"
+            },
+        );
+        send_until(
+            &c,
+            pane,
+            b"sh -c 'echo AFTER:$(command -v xclip)'\r",
+            &format!("(?m)^AFTER:{first}$"),
+        );
+        send_until(
+            &c,
+            pane,
+            b"sh -c 'echo AFTER-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"s*x\")'\r",
+            if display {
+                "(?m)^AFTER-SHIMS-0$"
+            } else {
+                "(?m)^AFTER-SHIMS-1$"
+            },
+        );
+        // Also simulate a prompt hook that drops shims (or re-adds them with a display) on every
+        // prompt (matching direnv/mise); verify the shims still win (or stay absent).
+        let hook_cmd = if name == "fish" {
+            if display {
+                format!(
+                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {s:?} {:?} {s:?} /usr/bin /bin; end; echo HOOK-(echo OK)\r",
+                    real.display().to_string(),
+                    s = shims.display().to_string()
+                )
+            } else {
+                format!(
+                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {:?} /usr/bin /bin; end; echo HOOK-(echo OK)\r",
+                    real.display().to_string()
+                )
+            }
+        } else if name == "zsh" {
+            if display {
+                format!(
+                    "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
+                    real.display().to_string(),
+                    s = shims.display().to_string()
+                )
+            } else {
+                format!(
+                    "_fake_direnv() {{ export PATH={:?}:/usr/bin:/bin; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
+                    real.display().to_string()
+                )
+            }
+        } else if display {
+            format!(
+                "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND=(_fake_direnv \"${{PROMPT_COMMAND[@]}}\"); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
+                real.display().to_string(),
+                s = shims.display().to_string()
+            )
+        } else {
+            format!(
+                "_fake_direnv() {{ export PATH={:?}:/usr/bin:/bin; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND=(_fake_direnv \"${{PROMPT_COMMAND[@]}}\"); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
+                real.display().to_string()
+            )
+        };
+        send_until(
+            &c,
+            pane,
+            hook_cmd.as_bytes(),
+            if name == "fish" {
+                "(?m)^HOOK-OK$"
+            } else {
+                "(?m)^HOOK-1$"
+            },
+        );
+        send_until(
+            &c,
+            pane,
+            b"sh -c 'echo HOOK-AFTER:$(command -v xclip)'\r",
+            &format!("(?m)^HOOK-AFTER:{first}$"),
+        );
+        send_until(
+            &c,
+            pane,
+            b"sh -c 'echo HOOK-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"s*x\")'\r",
+            if display {
+                "(?m)^HOOK-SHIMS-0$"
+            } else {
+                "(?m)^HOOK-SHIMS-1$"
+            },
+        );
         tested.push(name.to_owned());
     }
     assert!(

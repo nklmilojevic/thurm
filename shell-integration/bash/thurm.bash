@@ -66,9 +66,24 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     export PATH="$PATH:$THURM_BIN_DIR"
   fi
   # Clipboard tools that reach the app's clipboard: first on PATH, after the startup files
-  # above made their changes; off it when those set a display, whose own tools then work.
-  if [[ -n "${THURM_CLIP_SHIMS-}" ]]; then
-    _thurm_p=":$PATH:"
+  # above and prompt hooks (direnv, mise) made their changes; off it when those set a display.
+  _thurm_ensure_clip_shims() {
+    [[ -n "${THURM_CLIP_SHIMS-}" ]] || return 0
+    # Restricted bash forbids changing PATH once startup files finish.
+    [[ $- == *r* ]] && return 0
+    # Guard empty or unset PATH before toggling nocasematch or referencing $PATH under set -u.
+    if [[ -z "${PATH-}" ]]; then
+      [[ -z "${DISPLAY-}${WAYLAND_DISPLAY-}" ]] && export PATH="$THURM_CLIP_SHIMS"
+      return 0
+    fi
+    # Bash < 4.4 checks `==` case-insensitively under `nocasematch` while `//` stays
+    # case-sensitive (hanging the loop below); 4.4+ would strip differently-cased entries.
+    local _thurm_ncm=0
+    if builtin shopt -q nocasematch 2>/dev/null; then
+      _thurm_ncm=1
+      builtin shopt -u nocasematch
+    fi
+    local _thurm_p=":$PATH:"
     # Again until none is left: two entries side by side share the colon between them.
     while [[ "$_thurm_p" == *":$THURM_CLIP_SHIMS:"* ]]; do
       _thurm_p=${_thurm_p//":$THURM_CLIP_SHIMS:"/:}
@@ -83,12 +98,16 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
         _thurm_p=$THURM_CLIP_SHIMS
       fi
     elif [[ -z "$_thurm_p" && ":$PATH:" != *"::"* ]]; then
-      # A display, and nothing but the shims on PATH: PATH stays, an empty one finds nothing.
+      # A display, and nothing but the shims on PATH: keep PATH rather than leaving PATH=""
+      # (which searches only the current working directory).
       _thurm_p=$PATH
     fi
-    export PATH="$_thurm_p"
-    builtin unset _thurm_p
-  fi
+    if [[ "$_thurm_p" != "$PATH" ]]; then
+      export PATH="$_thurm_p"
+    fi
+    if (( _thurm_ncm )); then builtin shopt -s nocasematch; fi
+  }
+  _thurm_ensure_clip_shims
 
   _thurm_urlencode() {
     local LC_ALL=C s="$1" out="" hex="" c i
@@ -129,6 +148,7 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
       builtin printf '\e]133;D;%s\a' "$_thurm_ret"
     fi
     _thurm_executing=""
+    _thurm_ensure_clip_shims
     local _thurm_encoded=""
     _thurm_urlencode "$PWD"
     builtin printf '\e]7;file://%s%s\a' "$HOSTNAME" "$_thurm_encoded"

@@ -35,27 +35,56 @@ if status is-interactive; and not set -q __thurm_fish_loaded
     # Clipboard tools that reach the app's clipboard: first on PATH at the first prompt, once
     # config.fish (which runs after this file) has made its changes; off it when that set a
     # display.
-    if set -q THURM_CLIP_SHIMS
-        function __thurm_clip_shims --on-event fish_prompt
-            functions -e __thurm_clip_shims
+    if set -q THURM_CLIP_SHIMS; and test -n "$THURM_CLIP_SHIMS"; and not string match -q '*:*' -- "$THURM_CLIP_SHIMS"
+        function __thurm_ensure_clip_shims
+            set -q THURM_CLIP_SHIMS; and test -n "$THURM_CLIP_SHIMS"; and not string match -q '*:*' -- "$THURM_CLIP_SHIMS"; or return
             # Compared as text: the path may hold characters a pattern would read as a glob.
             set -l rest
+            set -l found 0
+            set -l dup 0
             for p in $PATH
-                test "$p" = "$THURM_CLIP_SHIMS"; or set -a rest $p
+                if test "$p" = "$THURM_CLIP_SHIMS"
+                    if test "$found" = 0
+                        set found 1
+                    else
+                        set dup 1
+                    end
+                else
+                    set -a rest $p
+                end
             end
             if test -z "$DISPLAY$WAYLAND_DISPLAY"
-                set -gx PATH $THURM_CLIP_SHIMS $rest
-            else if set -q rest[1]
-                # With a display and nothing but the shims on PATH, PATH stays: empty, it
-                # finds nothing.
+                if test "$found" = 0; or test "$dup" = 1; or test "$PATH[1]" != "$THURM_CLIP_SHIMS"
+                    set -gx PATH $THURM_CLIP_SHIMS $rest
+                end
+            else if test "$found" = 1; and set -q rest[1]
+                # With a display and nothing but the shims on PATH, keep PATH rather than leaving
+                # PATH="" (which searches only the current working directory).
                 set -gx PATH $rest
             end
+        end
+        function __thurm_clip_shims --on-event fish_prompt
+            # Re-register once so subsequent prompts usually run after handlers config.fish
+            # added (such as direnv or mise). Fish does not guarantee --on-event ordering across
+            # files or handlers added after prompt 1, so __thurm_clip_shims_preexec below is the
+            # guarantee before command execution.
+            functions -e __thurm_clip_shims
+            function __thurm_clip_shims --on-event fish_prompt
+                __thurm_ensure_clip_shims
+            end
+            __thurm_ensure_clip_shims
+        end
+        function __thurm_clip_shims_preexec --on-event fish_preexec
+            __thurm_ensure_clip_shims
         end
     end
 
     function __thurm_prompt --on-event fish_prompt
         # A restore's resume runs the prompt handlers ahead of the program: not a prompt yet.
         set -q __thurm_resuming; and return
+        if functions -q __thurm_ensure_clip_shims
+            __thurm_ensure_clip_shims
+        end
         printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
         # $PATH for Thurm's tab completion (only when it changed). Untraced, like the token's
         # capture.
@@ -128,6 +157,11 @@ if status is-interactive; and set -q __thurm_resume_ready
         set -g __thurm_resuming 1
         emit fish_prompt
         set -e __thurm_resuming
+        # config.fish prompt handlers (direnv, mise) ran after __thurm_clip_shims on the first
+        # prompt and may have replaced PATH before the resumed program starts.
+        if functions -q __thurm_ensure_clip_shims
+            __thurm_ensure_clip_shims
+        end
         # Its own process group, as for a command typed at a prompt, so Ctrl-Z stops it (fish
         # treats a `-C` command as non-interactive in its default job-control mode).
         set -l jc none
