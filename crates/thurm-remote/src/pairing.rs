@@ -192,6 +192,9 @@ impl PairingPayload {
 
     pub fn to_link(&self) -> Result<String, String> {
         self.validate_iroh()?;
+        if let Some(pair) = &self.pair {
+            pair.validate()?;
+        }
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(format!(
             "{}{}",
@@ -2503,7 +2506,7 @@ mod tests {
         assert_eq!(legacy.sync_key, None);
         assert_eq!(legacy.daemon_id, None);
         assert_eq!(legacy.pair, None);
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("pair"));
+        assert!(serde_json::to_value(&legacy).unwrap().get("pair").is_none());
         let legacy_link = legacy.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
 
@@ -2548,6 +2551,10 @@ mod tests {
         };
         let link = modern.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
+
+        let mut insecure = modern;
+        insecure.pair.as_mut().unwrap().relay_url = Some("http://relay.example.com".into());
+        assert!(insecure.to_link().is_err());
     }
 
     #[test]
