@@ -1431,7 +1431,7 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *   {"event":"disconnected"}   it left before approval and its request is void; then either
  *       "connected" (it is back) or a new code follows
  *   {"event":"second_device"}  another device presented the code after a phone was approved
- *       with it: warn the user, who may have approved the wrong one
+ *       with it, reported once: warn the user, who may have approved the wrong one
  *   {"event":"ended","reason":"offline"|"two_devices"|"broken"}
  *       no code works until "new_code" */
 thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb, void *ctx,

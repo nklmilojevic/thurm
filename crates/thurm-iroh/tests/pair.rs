@@ -217,9 +217,12 @@ fn leaving_voids_the_request_and_the_same_phone_can_return() {
     assert!(host.approve(asked.id));
 
     // Someone else holds the code that was shown meanwhile: too late to stop it, but not silent.
-    let (_other, refused) = dial(&phone(), &host, &fresh);
-    closes(&refused, PairClosed::TwoDevices);
+    for _ in 0..2 {
+        let (_other, refused) = dial(&phone(), &host, &fresh);
+        closes(&refused, PairClosed::TwoDevices);
+    }
     second_device(&events);
+    assert!(events.recv_timeout(QUIET).is_err(), "warned once");
 }
 
 #[test]
@@ -692,6 +695,10 @@ fn a_phone_pairs_through_a_public_relay() {
         "code after {:?} via {:?}",
         started.elapsed(),
         ticket.relay_url
+    );
+    assert!(
+        host.local_addrs().is_empty(),
+        "reachable through the relay only"
     );
     let client = IrohClient::start(generate_secret_key(), None, true).unwrap();
     let dialed = Instant::now();

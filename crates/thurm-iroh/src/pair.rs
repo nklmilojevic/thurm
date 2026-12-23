@@ -262,7 +262,7 @@ pub enum PairHostEvent {
     Request(PairRequest),
     /// The phone left before it was approved; any request is void, and a new code follows.
     Disconnected,
-    /// Another device presented the code after a phone was approved with it. The approved one may
+    /// Another device presented the code after a phone was approved with it; reported once. The approved one may
     /// not be the one the user meant.
     SecondDevice,
     /// No code is active until [`PairHost::new_code`].
@@ -591,6 +591,8 @@ enum Phase {
         request: u64,
         link: Option<Link>,
         last: Option<HostMessage>,
+        /// The host heard about a second device.
+        warned: bool,
     },
 }
 
@@ -858,11 +860,15 @@ impl Session {
         // A code is for one device. While a phone holds one, so is any other code still out there.
         if !owner && (bound || held) {
             close(&conn, CLOSE_TWO_DEVICES);
-            return if matches!(self.phase, Phase::Approved { .. }) {
-                self.emit(PairHostEvent::SecondDevice);
-            } else {
-                self.end(PairEnd::TwoDevices, CLOSE_TWO_DEVICES);
-            };
+            match &mut self.phase {
+                Phase::Approved { warned, .. } => {
+                    if !std::mem::replace(warned, true) {
+                        self.emit(PairHostEvent::SecondDevice);
+                    }
+                }
+                _ => self.end(PairEnd::TwoDevices, CLOSE_TWO_DEVICES),
+            }
+            return;
         }
         if let Some(fresh) = fresh {
             self.codes.remove(fresh);
@@ -983,6 +989,7 @@ impl Session {
                         request,
                         link: Some(link),
                         last: None,
+                        warned: false,
                     };
                 }
             }
@@ -998,6 +1005,7 @@ impl Session {
                     request: approved,
                     link,
                     last,
+                    ..
                 } = &mut self.phase
                     && *approved == request
                     && !is_final(last.as_ref())
@@ -1050,6 +1058,7 @@ impl Session {
                 request,
                 link,
                 last,
+                warned,
             } => {
                 let last = if is_final(last.as_ref()) {
                     last
@@ -1063,6 +1072,7 @@ impl Session {
                     request,
                     link: None,
                     last,
+                    warned,
                 };
             }
             other => self.phase = other,
@@ -1070,8 +1080,8 @@ impl Session {
     }
 }
 
-/// The relays without UDP address discovery, which takes three seconds where UDP is filtered.
-/// Pairing is a few messages: the relay alone carries them.
+/// The relays without UDP address discovery, which takes three seconds where UDP is filtered and
+/// is of no use to an endpoint without direct paths.
 fn relay_only(mode: &RelayMode) -> RelayMode {
     let relays: Vec<_> = mode.relay_map().relays();
     RelayMode::Custom(
@@ -1090,13 +1100,14 @@ async fn bind(
     relay_mode: RelayMode,
     online_timeout: Option<Duration>,
 ) -> Result<Endpoint, PairEnd> {
+    // No direct paths: they would add nothing here, and make the phone ask for local network access.
     let mut builder = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
         .relay_mode(relay_mode)
         .secret_key(generate_secret_key())
         .alpns(vec![PAIR_ALPN.to_vec()]);
     if online_timeout.is_none() {
         builder = builder
-            .clear_ip_transports()
             .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| PairEnd::Broken)?;
     }
