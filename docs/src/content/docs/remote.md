@@ -183,6 +183,33 @@ your tailnet policy. The tags are examples:
 With no grant from `tag:devbox` to `tag:mac`, nothing on the devbox can open a
 connection to your Mac.
 
+## Pair an iPhone or iPad
+
+1. On the Mac, open **Thurm › Remotes… › Pair iPhone…**.
+2. In the Thurm app on the phone, scan the code and confirm.
+3. On the Mac, check the device name and click **Allow**.
+
+The Mac adds the phone's keys on itself and on the remote hosts in the code, and
+shows the result for each host. Nothing is added before you click **Allow**.
+**Remove** takes the phone off again.
+
+- **Connection Options** has the address, port and remote hosts in the code, and
+  the choice to sync your list of hosts with the phone.
+- If no route to this Mac is on, the sheet offers **Turn On Iroh**.
+- If another device already has the phone's name, choose on the phone to use a
+  new name or to replace the other device. Replacing revokes the other device.
+- A code works once, for up to five minutes. The sheet renews it while it is
+  open. If two devices use the same code, neither is added. If the second one
+  comes after you clicked **Allow**, the sheet warns you.
+
+The phone sends its keys to the Mac over a short-lived Iroh connection, even when
+`[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
+is set. When the relay cannot be reached, or the app is an older one, copy the
+device key that the app shows and paste it under **Enter Device Key Manually**.
+
+If `~/.ssh/authorized_keys` is read-only, for example because Home Manager
+manages it, the sheet shows the line to add there.
+
 ## Serve over Tailscale
 
 `thurmd` can also be a device on your tailnet itself, so your iPhone and other
@@ -614,12 +641,12 @@ Clients can be authorized in three ways:
   thurm iroh authorize laptop CLIENT_ENDPOINT_ID
   ```
 
-- **iPhone and iPad.** In **Thurm › Remotes… › Pair iPhone…**, the pairing code
-  includes the Iroh `EndpointId` and any custom relay URL for hosts that serve
-  over Iroh. The Mac authorizes the phone's Iroh identity on the local daemon
-  and on remotes that have an SSH management target. For a remote without an SSH
-  management target, run the `thurm iroh authorize` command shown by the pairing
-  dialog on that host.
+- **iPhone and iPad.** [Pair the phone from the Mac](#pair-an-iphone-or-ipad).
+  The pairing code includes the Iroh `EndpointId` and any custom relay URL for
+  hosts that serve over Iroh. The Mac authorizes the phone's Iroh identity on the
+  local daemon and on remotes that have an SSH management target. For a remote
+  without one, run the `thurm iroh authorize` command that the sheet shows on
+  that host.
 - **Static config peers.** Add `[[iroh.listen.peers]]` entries with `name` and
   `endpoint_id` in `~/.config/thurm/config.toml` (up to 64 static peers).
 
