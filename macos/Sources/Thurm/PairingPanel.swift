@@ -7,13 +7,22 @@ enum PairingReach: Equatable, Sendable {
     case reachable
     /// Only over SSH, where a login does not find `thurm`.
     case needsCLI
+    /// Only at an SSH address the user entered, which does not answer from here.
+    case unconfirmed
     case unreachable
 
     static func evaluate(hasTailnet: Bool, hasIroh: Bool, hasSSH: Bool, remoteLogin: Bool?, cliReady: Bool?,
-                         loading: Bool) -> PairingReach {
+                         customAddress: Bool = false, loading: Bool) -> PairingReach {
         if hasTailnet || hasIroh { return .reachable }
         if hasSSH && remoteLogin == true { return cliReady == false ? .needsCLI : .reachable }
+        if hasSSH && remoteLogin == false && customAddress { return .unconfirmed }
         return loading || (hasSSH && remoteLogin == nil) ? .checking : .unreachable
+    }
+
+    /// Whether a code would give the phone a way in, to this Mac or to a remote host.
+    func allowsCode(canPair: Bool, loading: Bool, remotes: Bool) -> Bool {
+        guard !loading, self != .checking else { return false }
+        return remotes || (canPair && self != .unreachable)
     }
 }
 
@@ -49,8 +58,8 @@ extension PairingPhase {
         case .adding(let device, _): return "Adding \(device)\u{2026}"
         case .joined(let device, let hosts):
             return hosts.contains { $0.state == .added } ? "\(device) is ready" : "One step left for \(device)"
-        case .removed(let device, let failures):
-            return failures.isEmpty ? "\(device) was removed" : "\(device) was not removed everywhere"
+        case .removed(let removal):
+            return removal.failures.isEmpty ? "\(removal.device) was removed" : "\(removal.device) was not removed everywhere"
         case .problem(let problem):
             switch problem {
             case .twoDevices: return "Two devices used this code"
@@ -70,7 +79,10 @@ extension PairingPhase {
         case .approval(let approval, _): return approval.detail
         case .joined(_, let hosts):
             return hosts.count == 1 && hosts[0].message == nil ? ["It can reach \(hosts[0].name) now."] : []
-        case .removed(_, let failures): return failures
+        case .removed(let removal):
+            return removal.failures
+                + (removal.keepsEarlier ? ["It keeps the access it had before."] : [])
+                + (removal.keepsTailnet ? ["Access over Tailscale stays until your tailnet policy changes."] : [])
         case .problem(let problem):
             switch problem {
             case .twoDevices: return ["Neither was added. Make sure only your phone sees the new code."]
@@ -91,7 +103,9 @@ extension PairingPhase {
     var secondDeviceWarning: String? {
         switch self {
         case .adding(let device, _): return "Another device used the same code. Check that \(device) is yours."
-        case .joined(let device, _): return "Another device used the same code. If \(device) is not yours, remove it."
+        case .joined(let device, _):
+            return "Another device used the same code. "
+                + (removable.isEmpty ? "Check that \(device) is yours." : "If \(device) is not yours, remove it.")
         default: return nil
         }
     }
@@ -105,8 +119,8 @@ extension PairingPhase {
         }
     }
 
-    var announcement: String {
-        ([title] + detail + warnings + hosts.compactMap { host in host.message.map { "\(host.name): \($0)" } })
+    func announcement(secondDevice: Bool) -> String {
+        ([title] + detail + warnings + (secondDevice ? [secondDeviceWarning].compactMap(\.self) : []) + hosts.compactMap { host in host.message.map { "\(host.name): \($0)" } })
             .joined(separator: " ")
     }
 }
@@ -122,18 +136,23 @@ extension PairingApproval {
         if routes.hasMac && !remotes.isEmpty { lines.append("It can also use \(remotes.formatted(.list(type: .and))).") }
         if !routes.hasMac { lines.append("These are \(remotes.formatted(.list(type: .and))).") }
         if routes.trustSync { lines.append("It syncs your list of hosts.") }
+        if !replace && !unread.isEmpty {
+            lines.append("\(names(unread)) did not list its devices yet. If another \(device) is there, this one is not added.")
+        }
         return lines
     }
 
     var warnings: [String] {
         var lines: [String] = []
-        if !replacedOn.isEmpty {
-            lines.append("This replaces the other \(device) on \(replacedOn.formatted(.list(type: .and))).")
-        }
-        if !maybeReplacedOn.isEmpty {
-            lines.append("Any other device named \(device) on \(maybeReplacedOn.formatted(.list(type: .and))) is replaced.")
-        }
+        if !replaces.isEmpty { lines.append("This replaces the other \(device) on \(names(replaces)).") }
+        let unseen = replace ? unread.subtracting(replaces) : []
+        if !unseen.isEmpty { lines.append("Any other device named \(device) on \(names(unseen)) is replaced.") }
         return lines
+    }
+
+    private func names(_ places: Set<PhonePairing.Place>) -> String {
+        ((places.contains(.mac) ? [routes.macName] : [])
+            + routes.remoteNames.filter { places.contains(.remote($0)) }).formatted(.list(type: .and))
     }
 }
 
@@ -212,6 +231,9 @@ struct PairingPanel<Extras: View>: View {
                         } else if reach == .unreachable {
                             notice("The phone can reach your remote hosts, but not this Mac.",
                                    button: canTurnOnIroh ? "Turn On Iroh" : nil, action: actions.turnOnIroh)
+                        } else if reach == .unconfirmed {
+                            notice("SSH does not answer on this Mac at the port you entered. Check that your phone can reach the address.",
+                                   button: nil, action: {})
                         }
                     }
                     extras(proxy).padding(.top, 2)
@@ -240,7 +262,9 @@ struct PairingPanel<Extras: View>: View {
         var shown = code
         if case .preparing = phase { shown = .loading }
         // Offline the code is followed by the field to paste the key in: leave it room.
-        return PairingCode(code: shown, side: phase == .offline ? 232 : 308, copyLink: actions.copyLink)
+        var side: CGFloat = 308
+        if phase == .offline { if case .image(let image) = shown { side = PairingCode.compactSide(image) } else { side = 232 } }
+        return PairingCode(code: shown, side: side, copyLink: actions.copyLink)
     }
 
     private var relayLine: some View {
@@ -352,7 +376,8 @@ struct PairingPanel<Extras: View>: View {
             hosts.contains { $0.state == .added }
                 ? symbol("checkmark.circle.fill", theme.success)
                 : symbol("hand.point.up.left.fill", theme.warning)
-        case .problem(.declined), .removed(_, failures: []): symbol("iphone.slash", theme.secondaryText)
+        case .problem(.declined): symbol("iphone.slash", theme.secondaryText)
+        case .removed(let removal) where removal.failures.isEmpty: symbol("iphone.slash", theme.secondaryText)
         case .problem, .removed: symbol("exclamationmark.triangle.fill", theme.warning)
         default: symbol("iphone", theme.accent)
         }
@@ -373,18 +398,14 @@ struct PairingPanel<Extras: View>: View {
             switch phase {
             case .approval:
                 Color.clear
-            case .joined(_, let hosts):
-                if hosts.contains(where: \.canRemove) {
-                    Button("Remove", action: actions.remove)
-                        .buttonStyle(ThemedActionButtonStyle(variant: .destructive))
-                        .disabled(removing)
-                }
-                if removing { ProgressView().controlSize(.small) }
+            case .joined:
+                removeButton("Remove")
                 Spacer()
                 Button("Done", action: actions.close)
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
             case .problem, .removed:
+                if case .removed = phase { removeButton("Remove Again") } else { removeButton("Remove") }
                 Spacer()
                 closeButton
                 Button(phase == .problem(.broken) ? "Try Again" : "New Code", action: actions.restart)
@@ -403,6 +424,15 @@ struct PairingPanel<Extras: View>: View {
         .frame(height: 28)
     }
 
+    @ViewBuilder private func removeButton(_ title: String) -> some View {
+        if !phase.removable.isEmpty {
+            Button(title, action: actions.remove)
+                .buttonStyle(ThemedActionButtonStyle(variant: .destructive))
+                .disabled(removing)
+            if removing { ProgressView().controlSize(.small) }
+        }
+    }
+
     private var closeButton: some View {
         Button("Close", action: actions.close)
             .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
@@ -416,6 +446,12 @@ struct PairingCode: View {
     var side: CGFloat
     var copyLink: () -> Void
     @Environment(\.settingsTheme) private var theme
+
+    /// The smaller size, unless that leaves a dot of the code under 1.5 points, too fine to scan.
+    static func compactSide(_ image: NSImage) -> CGFloat {
+        let dots = image.size.width / PhonePairing.qrDotSize
+        return (232 - 28) / dots >= 1.5 ? 232 : 308
+    }
 
     var body: some View {
         // Scanners need dark on white with a margin, whatever the theme.
@@ -455,8 +491,8 @@ struct PairingCode: View {
 }
 
 extension PhonePairing.HostReport {
-    /// Something was added there that revoking takes away.
-    var canRemove: Bool { ssh?.isAdded == true || iroh?.isAdded == true }
+    /// This pairing gave the phone something there that can be taken away.
+    var canRemove: Bool { !added.isEmpty }
 }
 
 /// Time left on the code. It renews itself, so this only shows that it is alive.

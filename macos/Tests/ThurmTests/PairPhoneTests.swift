@@ -1432,6 +1432,7 @@ final class PairPhoneTests: XCTestCase {
         var order: [String] = []
         remoteResults = [:]
         var deferredSSHDone: (@MainActor @Sendable (PhonePairing.RemoteSSHAuthOutcome) -> Void)?
+        var completions: [[PhonePairing.HostReport]] = []
 
         PhonePairing.submitDeviceRegistration(
             text: combined,
@@ -1452,11 +1453,14 @@ final class PairPhoneTests: XCTestCase {
                 done(nil)
             },
             onHost: { remoteResults[$0.name] = $0 },
-            completion: { _ in }
+            completion: { completions.append($0) }
         )
         XCTAssertEqual(order, ["ssh-start"], "Iroh auth must wait until SSH finishes")
         XCTAssertEqual(remoteResults["devbox"]?.iroh, .waitingForSSHCleanup)
+        XCTAssertTrue(completions.isEmpty, "SSH is still pending")
         deferredSSHDone?(.cleanupPending("earlier replacement still pending"))
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertEqual(completions.first?.last, remoteResults["devbox"])
         XCTAssertEqual(order, ["ssh-start"], "cleanupPending must NOT start Iroh auth")
         if case .addedWithWarning = remoteResults["devbox"]?.ssh {} else {
             XCTFail("expected addedWithWarning for SSH, got \(String(describing: remoteResults["devbox"]?.ssh))")
@@ -1964,6 +1968,71 @@ final class PairPhoneTests: XCTestCase {
         )
         XCTAssertEqual(reports.map(\.state), [.added])
         XCTAssertEqual(PhonePairing.devices(in: authKeys).map(\.name), ["iPhone"])
+    }
+
+    @MainActor
+    func testDirectRevokeFailureDoesNotLeaveFlushableDirectEntryWhenPinnedTargetExists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+        let pinned = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-old",
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@old:22\0",
+            expectedRemoteSocket: "/run/user/1000/old.sock"
+        )
+        try store.insert(pinned)
+        XCTAssertTrue(try store.contains("iPhone", host: "studio"))
+        XCTAssertFalse(try store.containsDirect("iPhone", host: "studio"))
+
+        // Alias "studio" is now SSH-connected to a new daemon; direct revoke fails to remove key.
+        var revokeRes: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteWithPushCleanup(
+            host: "studio",
+            device: "iPhone",
+            managementTarget: nil,
+            pendingStore: store,
+            revokeRemoteKey: { _, _, done in
+                done(.failure(NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "ssh denied"])))
+            },
+            revokePhone: { _, _, _ in
+                XCTFail("revokePhone must not be called when revokeRemoteKey fails")
+            },
+            completion: { revokeRes = $0 }
+        )
+        if case .failed = revokeRes {} else {
+            XCTFail("expected .failed, got \(String(describing: revokeRes))")
+        }
+
+        // The old pinned target stays intact AND NO direct entry was left behind!
+        XCTAssertEqual(store.managementTargets(for: "studio"), [pinned])
+        XCTAssertEqual(store.directPending(for: "studio"), [])
+
+        // Flushing when connected must NOT invoke direct revokePhone for the new daemon.
+        var directCalls = 0
+        var managementCalls = 0
+        PhonePairing.flushPendingPushRevokes(
+            for: "studio",
+            pendingStore: store,
+            isConnected: { _ in true },
+            revokePhone: { _, _, done in
+                directCalls += 1
+                done(.success)
+            },
+            revokeViaManagement: { _, done in
+                managementCalls += 1
+                done(.failure("still pointed elsewhere"))
+            },
+            completion: {}
+        )
+        XCTAssertEqual(directCalls, 0, "failed direct key removal must never create a flushable direct entry")
+        XCTAssertEqual(managementCalls, 1)
+        XCTAssertEqual(store.managementTargets(for: "studio"), [pinned])
     }
 
     func testManualIrohOnlyRemoteEntersPairingCodeAndShowsManualAuthorizeCommand() {

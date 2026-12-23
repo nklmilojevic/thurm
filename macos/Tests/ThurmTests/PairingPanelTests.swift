@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import XCTest
 @testable import Thurm
@@ -21,12 +22,13 @@ final class PairingPanelTests: XCTestCase {
     }
 
     private func approval(_ device: String = "Nikola-iPhone", remotes: [PhonePairing.RemoteHost] = [],
-                          replaced: [String] = [], maybe: [String] = [], sync: Bool = false) -> PairingPhase {
+                          replaced: Set<PhonePairing.Place> = [], unread: Set<PhonePairing.Place> = [],
+                          sync: Bool = false) -> PairingPhase {
         .approval(PairingApproval(
             request: 1, device: device, registration: "",
             routes: .init(macName: "MacBook Pro", hasSSH: true, hasTailnet: false, hasIroh: true,
                           remotes: remotes, trustSync: sync),
-            replacedOn: replaced, maybeReplacedOn: maybe))
+            replace: !replaced.isEmpty, replaces: replaced, unread: unread))
     }
 
     private func sheet(_ phase: PairingPhase, iroh on: Bool = true, remotes: [PhonePairing.RemoteHost] = [],
@@ -61,8 +63,11 @@ final class PairingPanelTests: XCTestCase {
         let line = "restrict,port-forwarding ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCX3gCbaYfg5u9YLs2Wl thurm-ios:Nikola-iPhone"
         let many = (1...12).map {
             PhonePairing.RemoteHost(name: "host-\($0)", address: "host-\($0).example.com", user: "me",
-                                    hostKeys: keys(), irohEndpointId: endpoint)
+                                    hostKeys: keys($0), irohEndpointId: endpoint)
         }
+        let served = Report(name: "MacBook Pro", isMac: true, tailnet: true, iroh: .added)
+        var partly = PairingRemoval(device: "Nikola-iPhone", reports: [mac])
+        partly.failed(mac, "Could not revoke Nikola-iPhone now; queued cleanup to retry when connected (this Mac's Thurm daemon is not connected).")
         let phases: [(String, AnyView)] = [
             ("01-preparing", AnyView(sheet(.preparing()))),
             ("02-ready", AnyView(sheet(ready()))),
@@ -80,12 +85,14 @@ final class PairingPanelTests: XCTestCase {
             ("09-turning-on-iroh", AnyView(PairingPanel(phase: ready(), code: .unreachable, reach: .unreachable,
                                                        turningOnIroh: true) { _ in EmptyView() })),
             ("10-needs-cli", AnyView(PairingPanel(phase: ready(), code: .image(qr()), reach: .needsCLI) { _ in EmptyView() })),
+            ("10-unconfirmed", AnyView(PairingPanel(phase: ready(), code: .image(qr()), reach: .unconfirmed) { _ in EmptyView() })),
             ("11-connected", AnyView(sheet(.connected()))),
             ("12-name-taken", AnyView(sheet(.connected(nameTaken: "iPhone")))),
             ("13-approval", AnyView(sheet(approval()))),
             ("14-approval-remotes", AnyView(sheet(approval(remotes: remotes, sync: true)))),
             ("15-approval-replaces", AnyView(sheet(approval(
-                "iPhone", remotes: remotes, replaced: ["MacBook Pro"], maybe: ["studio"], sync: true)))),
+                "iPhone", remotes: remotes, replaced: [.mac], unread: [.remote("studio")], sync: true)))),
+            ("15-approval-unread", AnyView(sheet(approval(remotes: remotes, unread: [.remote("studio")], sync: true)))),
             ("16-approval-long-name", AnyView(sheet(approval(String(repeating: "Long-Phone-Name-", count: 8))))),
             ("17-adding", AnyView(sheet(.adding(device: "Nikola-iPhone", hosts: [
                 mac, .init(name: "devbox", ssh: .adding), .init(name: "studio", ssh: .added)])))),
@@ -97,11 +104,15 @@ final class PairingPanelTests: XCTestCase {
                 .init(name: "MacBook Pro", isMac: true,
                       ssh: .manual("This Mac's ~/.ssh/authorized_keys is read-only. Add this line where you manage it.", text: line))])))),
             ("26-second-device", AnyView(sheet(.joined(device: "Nikola-iPhone", hosts: [mac]), secondDevice: true))),
-            ("21-removed", AnyView(sheet(.removed(device: "Nikola-iPhone", failures: [])))),
+            ("21-removed", AnyView(sheet(.removed(PairingRemoval(device: "Nikola-iPhone"))))),
+            ("21-removed-tailnet", AnyView(sheet(.removed(PairingRemoval(device: "Nikola-iPhone", reports: [served]))))),
+            ("21-removed-partly", AnyView(sheet(.removed(partly)))),
             ("22-declined", AnyView(sheet(.problem(.declined(device: "Nikola-iPhone"))))),
             ("23-two-devices", AnyView(sheet(.problem(.twoDevices)))),
             ("24-not-added", AnyView(sheet(.problem(.notAdded(device: "Nikola-iPhone", hosts: [
                 .init(name: "MacBook Pro", isMac: true, iroh: .failed("This Mac's Thurm daemon is not connected."))]))))),
+            ("24-not-added-stored", AnyView(sheet(.problem(.notAdded(device: "Nikola-iPhone", hosts: [
+                .init(name: "MacBook Pro", isMac: true, ssh: .added, sshOff: true)]))))),
             ("25-broken", AnyView(sheet(.problem(.broken)))),
         ]
         let shots = ProcessInfo.processInfo.environment["THURM_PAIRING_SHOTS"].map(URL.init(fileURLWithPath:))
@@ -112,50 +123,72 @@ final class PairingPanelTests: XCTestCase {
                     .environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 XCTAssertEqual(host.fittingSize, PairingPanel<EmptyView>.size, name)
-                guard let shots else { break }
+                guard let shots else { continue }
                 try await shoot(host, to: shots.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
             }
         }
     }
 
-    /// A full code as the sheet draws it on a Retina display, read back.
-    private func read(_ remotes: [PhonePairing.RemoteHost]) throws -> Bool? {
-        let link = PhonePairing.payload(name: "MacBook Pro", host: "macbook.example.com", port: 22, user: "someone",
-                                        hostKeys: keys(), relay: nil, code: nil, remotes: remotes,
-                                        irohEndpointId: endpoint)
-        return try reads(link, remotes: remotes.count)
+    func testReturnNeverAllowsAPhone() throws {
+        func pressReturn(_ phase: PairingPhase) throws -> [String] {
+            var pressed: [String] = []
+            let panel = PairingPanel(phase: phase, actions: .init(
+                allow: { pressed.append("allow") }, decline: { pressed.append("decline") },
+                close: { pressed.append("close") })) { _ in EmptyView() }
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: PairingPanel<EmptyView>.size),
+                                  styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = NSHostingView(rootView: panel)
+            window.layoutIfNeeded()
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            _ = window.performKeyEquivalent(with: event)
+            return pressed
+        }
+        XCTAssertEqual(try pressReturn(.joined(device: "iPhone", hosts: [mac])), ["close"], "Return does press a default button")
+        XCTAssertEqual(try pressReturn(approval()), [])
     }
 
-    private func reads(_ link: String, remotes: Int = 0) throws -> Bool? {
+    /// A code as the sheet draws it on a Retina display, `side` points wide, read back.
+    private func reads(_ link: String, remotes: Int = 0, side: Int = 308) throws -> Bool? {
         guard let code = PhonePairing.qrCGImage(link, remotes: remotes) else { return nil }
-        let drawn = try XCTUnwrap(CGContext(data: nil, width: 616, height: 616, bitsPerComponent: 8, bytesPerRow: 0,
+        let pixels = side * 2
+        let drawn = try XCTUnwrap(CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                                             space: CGColorSpaceCreateDeviceRGB(),
                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         drawn.setFillColor(.white)
-        drawn.fill(CGRect(x: 0, y: 0, width: 616, height: 616))
+        drawn.fill(CGRect(x: 0, y: 0, width: pixels, height: pixels))
         drawn.interpolationQuality = .none
-        drawn.draw(code, in: CGRect(x: 28, y: 28, width: 560, height: 560))
+        drawn.draw(code, in: CGRect(x: 28, y: 28, width: pixels - 56, height: pixels - 56))
         let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                   options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
         let found = detector?.features(in: CIImage(cgImage: try XCTUnwrap(drawn.makeImage()))) ?? []
         return found.contains { ($0 as? CIQRCodeFeature)?.messageString == link }
     }
 
-    private func keys() -> [String] {
-        (0..<3).map { _ in "SHA256:" + Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString().dropLast() }
+    /// As varied as real fingerprints, and the same in every run.
+    private func keys(_ host: Int = 0) -> [String] {
+        (0..<3).map { "SHA256:" + Data(SHA256.hash(data: Data("\(host)/\($0)".utf8))).base64EncodedString().dropLast() }
     }
 
     func testCodesReadFromTheScreen() throws {
-        XCTAssertEqual(try reads(PhonePairing.shortCode(name: "MacBook Pro", pair: XCTUnwrap(ready().ticket))), true)
-        func hosts(_ count: Int, iroh: Bool) -> [PhonePairing.RemoteHost] {
-            (0..<count).map {
-                .init(name: "host-\($0)", address: "host-\($0).example.com", user: "someone", hostKeys: keys(),
-                      irohEndpointId: iroh ? endpoint : nil)
-            }
-        }
+        let ticket = try XCTUnwrap(PairingTicket(json: [
+            "id": endpoint, "secret": Data(SHA256.hash(data: Data("ticket".utf8))).base64EncodedString()]))
+        XCTAssertEqual(try reads(PhonePairing.shortCode(name: "MacBook Pro", pair: ticket)), true)
         for (count, iroh) in [(0, false), (3, true), (4, true), (6, false)] {
-            let code = try XCTUnwrap(read(hosts(count, iroh: iroh)), "\(count) remotes, Iroh \(iroh)")
-            XCTAssertTrue(code, "\(count) remotes, Iroh \(iroh)")
+            let remotes = (1..<(count + 1)).map {
+                PhonePairing.RemoteHost(name: "host-\($0)", address: "host-\($0).example.com", user: "someone", hostKeys: keys($0),
+                                        irohEndpointId: iroh ? endpoint : nil)
+            }
+            let link = PhonePairing.payload(name: "MacBook Pro", host: "macbook.example.com", port: 22, user: "someone",
+                                            hostKeys: keys(), relay: nil, code: nil, remotes: remotes, irohEndpointId: endpoint)
+            let offline = Int(PairingCode.compactSide(try XCTUnwrap(PhonePairing.qrImage(link, remotes: count))))
+            if count == 0 { XCTAssertEqual(offline, 232) }
+            for side in [308, offline] {
+                XCTAssertEqual(try reads(link, remotes: count, side: side), true, "\(count) remotes, Iroh \(iroh), \(side) points")
+            }
         }
     }
 

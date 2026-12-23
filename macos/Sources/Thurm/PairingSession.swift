@@ -167,10 +167,42 @@ struct PairingApproval: Equatable, Sendable {
     var device: String
     var registration: String
     var routes: PhonePairing.Routes
-    /// Hosts where another device with this name is replaced.
-    var replacedOn: [String] = []
-    /// Hosts with a device of this name whose key is unknown here: replaced if it is another one.
-    var maybeReplacedOn: [String] = []
+    /// The user chose, on the phone, to replace the device with its name.
+    var replace = false
+    /// Where another device with this name is replaced.
+    var replaces: Set<PhonePairing.Place> = []
+    /// Where the paired devices could not be read, so another one may have the name.
+    var unread: Set<PhonePairing.Place> = []
+    /// What the phone could already use.
+    var held: [PhonePairing.Place: PhonePairing.Access] = [:]
+
+    /// Whether the user agreed to replace a device there.
+    func mayReplace(_ place: PhonePairing.Place) -> Bool {
+        replaces.contains(place) || (replace && unread.contains(place))
+    }
+}
+
+/// How taking a phone off again went.
+struct PairingRemoval: Equatable, Sendable {
+    var device: String
+    var failures: [String] = []
+    /// The hosts to try again.
+    var left: [PhonePairing.HostReport] = []
+    /// It reaches a host over the tailnet, whatever is removed here.
+    var keepsTailnet = false
+    /// It was paired before, and that stays.
+    var keepsEarlier = false
+
+    init(device: String, reports: [PhonePairing.HostReport] = []) {
+        self.device = device
+        keepsTailnet = reports.contains(where: \.tailnet)
+        keepsEarlier = reports.contains { !$0.held.isEmpty }
+    }
+
+    mutating func failed(_ report: PhonePairing.HostReport, _ why: String) {
+        failures.append(why)
+        left.append(report)
+    }
 }
 
 /// What the pairing sheet shows.
@@ -196,8 +228,8 @@ enum PairingPhase: Equatable, Sendable {
     case approval(PairingApproval, deciding: Bool = false)
     case adding(device: String, hosts: [PhonePairing.HostReport])
     case joined(device: String, hosts: [PhonePairing.HostReport])
-    /// The user took the phone off again right after pairing. `failures`: where that did not work.
-    case removed(device: String, failures: [String])
+    /// The user took the phone off again right after pairing.
+    case removed(PairingRemoval)
     case problem(Problem)
 
     /// The phase after `event`. A phone's request changes nothing until it was reviewed.
@@ -232,6 +264,25 @@ enum PairingPhase: Equatable, Sendable {
             : .problem(.notAdded(device: device, hosts: hosts))
     }
 
+    /// The phone that was added, or partly.
+    var device: String? {
+        switch self {
+        case .joined(let device, _), .problem(.notAdded(let device, _)): return device
+        case .removed(let removal): return removal.device
+        default: return nil
+        }
+    }
+
+    /// The hosts where Remove has something to take away. A pairing that worked nowhere may still
+    /// have stored a key.
+    var removable: [PhonePairing.HostReport] {
+        switch self {
+        case .joined(_, let hosts), .problem(.notAdded(_, let hosts)): return hosts.filter(\.canRemove)
+        case .removed(let removal): return removal.left
+        default: return []
+        }
+    }
+
     /// `pair` for the code on screen.
     var ticket: PairingTicket? {
         if case .ready(let ticket, _, _, _) = self { return ticket }
@@ -254,8 +305,8 @@ final class PairingSession: ObservableObject {
     struct Host {
         /// The hosts and routes in the code on screen.
         var routes: @MainActor () -> PhonePairing.Routes
-        /// Devices the user already paired.
-        var known: @MainActor () async -> [PhonePairing.KnownDevice]
+        /// Devices the user already paired with the hosts of these routes.
+        var known: @MainActor (_ registration: String, PhonePairing.Routes) async -> PhonePairing.KnownDevices
         var register: @MainActor (
             PairingApproval,
             _ onHost: @escaping @MainActor (PhonePairing.HostReport) -> Void,
@@ -311,6 +362,8 @@ final class PairingSession: ObservableObject {
 
     private func openChannel() {
         generation += 1
+        hasOffer = false
+        offerRefused = false
         let gen = generation
         let onEvent: @Sendable (PairingEvent) -> Void = { [weak self] event in
             DispatchQueue.main.async { [weak self] in
@@ -342,7 +395,7 @@ final class PairingSession: ObservableObject {
         send(.offer(offered)) { [weak self] ok in
             guard let self, self.offered == offered else { return }
             self.hasOffer = ok
-            self.offerRefused = !ok && self.phase.ticket != nil
+            self.offerRefused = !ok
         }
     }
 
@@ -374,7 +427,7 @@ final class PairingSession: ObservableObject {
         request = asked.id
         guard let host, let routes else { return }
         Task {
-            let known = await host.known()
+            let known = await host.known(asked.registration, routes)
             guard request == asked.id, !closed else { return }
             switch PhonePairing.review(asked, routes: routes, known: known) {
             case .ask(let approval):
@@ -441,9 +494,9 @@ final class PairingSession: ObservableObject {
         send(.decline(approval.request))
     }
 
-    func removed(_ device: String, failures: [String]) {
-        guard case .joined(device, _) = phase else { return }
-        phase = .removed(device: device, failures: failures)
+    func removed(_ removal: PairingRemoval) {
+        guard phase.device == removal.device else { return }
+        phase = .removed(removal)
     }
 
     /// New Code and Try Again.

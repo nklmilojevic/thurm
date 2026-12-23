@@ -12,6 +12,8 @@ private final class FakeChannel: PairingChannel, @unchecked Sendable {
     private var onEvent: (@Sendable (PairingEvent) -> Void)?
     private var opened = 0
     private var calledOnMain = false
+    private var refusesOffers = false
+    private var gate: (holds: @Sendable (PairingCommand) -> Bool, open: DispatchSemaphore)?
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -24,6 +26,13 @@ private final class FakeChannel: PairingChannel, @unchecked Sendable {
     var openCount: Int { locked { opened } }
     var ranOnMain: Bool { locked { calledOnMain } }
 
+    /// Answers to matching commands wait for `release`.
+    func hold(_ holds: @escaping @Sendable (PairingCommand) -> Bool) {
+        locked { gate = (holds, DispatchSemaphore(value: 0)) }
+    }
+
+    func release() { locked { gate }?.open.signal() }
+    func refuseOffers() { locked { refusesOffers = true } }
     func voidRequests() { locked { answers = false } }
     func emit(_ event: PairingEvent) { locked { onEvent }?(event) }
 
@@ -40,10 +49,15 @@ private final class FakeChannel: PairingChannel, @unchecked Sendable {
     }
 
     func send(_ command: PairingCommand) -> Bool {
-        locked {
+        let gate = locked {
             sent.append(command)
+            return self.gate
+        }
+        if let gate, gate.holds(command) { gate.open.wait() }
+        return locked {
             calledOnMain = calledOnMain || Thread.isMainThread
             switch command {
+            case .offer: return !refusesOffers
             case .ask, .approve, .decline, .nameTaken: return answers
             default: return true
             }
@@ -65,7 +79,7 @@ final class PairingSessionTests: XCTestCase {
 
     private var routes = PhonePairing.Routes(
         macName: "MacBook", hasSSH: true, hasTailnet: false, hasIroh: true, remotes: [], trustSync: false)
-    private var known: [PhonePairing.KnownDevice] = []
+    private var known = PhonePairing.KnownDevices()
     private var registered: [PairingApproval] = []
     private var onHost: (@MainActor (PhonePairing.HostReport) -> Void)?
     private var onDone: (@MainActor ([PhonePairing.HostReport]) -> Void)?
@@ -102,7 +116,7 @@ final class PairingSessionTests: XCTestCase {
     private func session(_ channel: FakeChannel) -> PairingSession {
         let session = PairingSession(patience: .milliseconds(50), open: channel.opener())
         session.start(relayURL: nil, host: .init(
-            routes: { self.routes }, known: { self.known },
+            routes: { self.routes }, known: { _, _ in self.known },
             register: { approval, onHost, onDone in
                 self.registered.append(approval)
                 self.onHost = onHost
@@ -114,6 +128,11 @@ final class PairingSessionTests: XCTestCase {
     private func wait(_ what: String, until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
         for _ in 0..<400 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(done(), "timed out waiting for \(what)", file: file, line: line)
+    }
+
+    /// Returns once everything queued on the main queue so far ran.
+    private func drainMain() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     }
 
     private func toApproval(_ session: PairingSession, _ channel: FakeChannel,
@@ -150,7 +169,7 @@ final class PairingSessionTests: XCTestCase {
         // The user already allowed the phone, or nothing works until they act: nothing swaps the screen.
         let settled: [PairingPhase] = [
             .offline, .adding(device: "iPhone", hosts: []), .joined(device: "iPhone", hosts: []),
-            .removed(device: "iPhone", failures: []), .problem(.twoDevices),
+            .removed(PairingRemoval(device: "iPhone")), .problem(.twoDevices),
         ]
         for phase in settled {
             for event in [.code(next, shownFor: 200), .connected, .disconnected, .ended(.offline)] as [PairingEvent] {
@@ -220,17 +239,35 @@ final class PairingSessionTests: XCTestCase {
         let session = PairingSession(open: channel.opener())
         session.offer(#"{"v":1}"#)
         XCTAssertFalse(session.hasOffer)
-        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { [] }, register: { _, _, _ in }))
+        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { _, _ in .init() }, register: { _, _, _ in }))
         await wait("the offer") { session.hasOffer }
         session.offer(#"{"v":1}"#)
         session.offer(#"{"v":1,"name":"Mac"}"#)
         await wait("the change") { channel.commands.count == 2 }
         XCTAssertEqual(channel.commands, [.offer(#"{"v":1}"#), .offer(#"{"v":1,"name":"Mac"}"#)])
+        channel.hold { if case .offer = $0 { return true } else { return false } }
         channel.emit(.ended(.offline))
         await wait("offline") { session.phase == .offline }
         session.restart()
         await wait("the offer again") { channel.commands.count == 3 }
         XCTAssertEqual(channel.commands.last, .offer(#"{"v":1,"name":"Mac"}"#))
+        channel.emit(.code(ticket(), shownFor: 240))
+        await wait("the code") { session.phase.ticket != nil }
+        XCTAssertFalse(session.hasOffer, "the new endpoint has not taken it yet")
+        channel.release()
+        await wait("the new endpoint's answer") { session.hasOffer }
+    }
+
+    func testARefusedOfferIsKnownOnceTheCodeArrives() async {
+        let channel = FakeChannel()
+        channel.refuseOffers()
+        let session = session(channel)
+        session.offer(#"{"v":1}"#)
+        await wait("the refusal") { session.offerRefused }
+        channel.emit(.code(ticket(), shownFor: 240))
+        await wait("the code") { session.phase.ticket != nil }
+        XCTAssertTrue(session.offerRefused)
+        XCTAssertFalse(session.hasOffer)
     }
 
     func testTheLinkCarriesPairOnlyWhenAskedTo() throws {
@@ -253,8 +290,13 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertTrue(registered.isEmpty, "nothing is written before Allow")
         XCTAssertEqual(channel.commands, [.ask(7)])
 
+        channel.hold { $0 == .approve(7) }
         session.allow()
         session.allow()
+        await wait("the endpoint to be asked") { channel.commands.last == .approve(7) }
+        await drainMain()
+        XCTAssertTrue(registered.isEmpty, "the endpoint has not agreed yet")
+        channel.release()
         await wait("registration") { !registered.isEmpty }
         XCTAssertEqual(registered, [approval].compactMap { $0 }, "exactly what was shown is added, once")
         XCTAssertEqual(channel.commands.filter { $0 == .approve(7) }.count, 1)
@@ -308,7 +350,72 @@ final class PairingSessionTests: XCTestCase {
         onDone?([added])
         XCTAssertEqual(session.phase.secondDeviceWarning,
                        "Another device used the same code. If iPhone is not yours, remove it.")
-        XCTAssertTrue(added.canRemove)
+        XCTAssertEqual(session.phase.removable, [added])
+        let tailnet = PhonePairing.HostReport(name: "MacBook", isMac: true, tailnet: true)
+        XCTAssertEqual(PairingPhase.joined(device: "iPhone", hosts: [tailnet]).secondDeviceWarning,
+                       "Another device used the same code. Check that iPhone is yours.", "there is nothing to remove")
+    }
+
+    func testASecondDeviceBeforeTheEndpointAgreedIsAnnouncedWithTheNextScreen() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        _ = await toApproval(session, channel)
+        channel.emit(.secondDevice)
+        await wait("the second device") { session.secondDevice }
+        XCTAssertNil(session.phase.secondDeviceWarning)
+        session.allow()
+        await wait("registration") { !registered.isEmpty }
+        XCTAssertTrue(session.phase.announcement(secondDevice: session.secondDevice)
+            .contains("Another device used the same code."))
+        XCTAssertFalse(session.phase.announcement(secondDevice: false).contains("Another device"))
+    }
+
+    // MARK: Remove
+
+    func testRemoveTakesOnlyWhatThisPairingAdded() {
+        let new = PhonePairing.HostReport(name: "MacBook", isMac: true, ssh: .added, iroh: .added, sync: .added)
+        XCTAssertEqual(new.added, [.ssh, .iroh, .sync])
+        var again = new
+        again.held = [.ssh, .sync]
+        XCTAssertEqual(again.added, .iroh)
+        again.held = [.ssh, .iroh, .sync]
+        XCTAssertFalse(again.canRemove, "the phone was already paired")
+        let synced = PhonePairing.HostReport(name: "MacBook", isMac: true, tailnet: true, sync: .added)
+        XCTAssertTrue(synced.canRemove, "host sync alone can be taken back")
+        XCTAssertFalse(PhonePairing.HostReport(name: "MacBook", isMac: true, tailnet: true, sync: .failed("no")).canRemove)
+    }
+
+    func testAKeyThatWorksNowhereCanStillBeRemovedAndRetried() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        _ = await toApproval(session, channel)
+        session.allow()
+        await wait("registration") { !registered.isEmpty }
+        let stored = PhonePairing.HostReport(name: "MacBook", isMac: true, ssh: .added, sshOff: true)
+        let failed = PhonePairing.HostReport(name: "devbox", ssh: .failed("no answer"))
+        onDone?([stored, failed])
+        XCTAssertEqual(session.phase, .problem(.notAdded(device: "iPhone", hosts: [stored, failed])))
+        XCTAssertEqual(session.phase.removable, [stored])
+
+        var removal = PairingRemoval(device: "iPhone", reports: [stored])
+        removal.failed(stored, "no")
+        session.removed(removal)
+        XCTAssertEqual(session.phase.title, "iPhone was not removed everywhere")
+        XCTAssertEqual(session.phase.removable, [stored], "to try again")
+        session.removed(PairingRemoval(device: "iPhone", reports: [stored]))
+        XCTAssertEqual(session.phase.title, "iPhone was removed")
+        XCTAssertEqual(session.phase.removable, [])
+        XCTAssertEqual(session.phase.detail, [])
+    }
+
+    func testRemoveSaysWhatItLeaves() {
+        var report = PhonePairing.HostReport(name: "MacBook", isMac: true, tailnet: true, iroh: .added)
+        XCTAssertEqual(PairingPhase.removed(PairingRemoval(device: "iPhone", reports: [report])).detail,
+                       ["Access over Tailscale stays until your tailnet policy changes."])
+        report.tailnet = false
+        report.held = .ssh
+        XCTAssertEqual(PairingPhase.removed(PairingRemoval(device: "iPhone", reports: [report])).detail,
+                       ["It keeps the access it had before."])
     }
 
     func testDontAllowDeclinesAndOffersANewCode() async {
@@ -358,7 +465,7 @@ final class PairingSessionTests: XCTestCase {
     }
 
     func testATakenNameIsSettledOnThePhone() async {
-        known = [.init(name: "iPhone", credential: .iroh(otherId))]
+        known.devices = [.init(name: "iPhone", credential: .iroh(otherId))]
         let channel = FakeChannel()
         let session = session(channel)
         await wait("the endpoint") { channel.openCount > 0 }
@@ -370,7 +477,7 @@ final class PairingSessionTests: XCTestCase {
         channel.emit(.request(request(8, replace: true)))
         await wait("approval") { if case .approval = session.phase { return true } else { return false } }
         guard case .approval(let approval, _) = session.phase else { return }
-        XCTAssertEqual(approval.replacedOn, ["MacBook"])
+        XCTAssertEqual(approval.replaces, [.mac])
     }
 
     func testAnUnreadableRequestFailsOnBothSides() async {
@@ -386,7 +493,7 @@ final class PairingSessionTests: XCTestCase {
 
     func testWithoutAnEndpointTheOldCodeShows() async {
         let session = PairingSession(open: { _, _ in nil })
-        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { [] }, register: { _, _, _ in }))
+        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { _, _ in .init() }, register: { _, _, _ in }))
         await wait("the fallback") { session.phase == .offline }
         XCTAssertNil(session.phase.ticket)
     }
@@ -411,7 +518,7 @@ final class PairingSessionTests: XCTestCase {
         await wait("stop") { channel.stopCount == 1 }
         let shown = session.phase
         channel.emit(.connected)
-        try? await Task.sleep(for: .milliseconds(30))
+        await drainMain()
         XCTAssertEqual(session.phase, shown)
         XCTAssertTrue(registered.isEmpty)
         XCTAssertFalse(channel.ranOnMain)
@@ -448,36 +555,35 @@ final class PairingSessionTests: XCTestCase {
         PhonePairing.review(request, routes: routes, known: known)
     }
 
-    func testTheSamePhoneAgainIsNoConflict() {
-        routes.remotes = [remote("devbox")]
-        let key = keyLine("iPhone")
-        known = [
-            .init(name: "iPhone", credential: .ssh(key.key)),
-            .init(name: "iPhone", credential: .sync(key.sec1)),
-            .init(name: "iPhone", credential: .iroh(phoneId)),
-            .init(host: "devbox", name: "iPhone", credential: .unreadSSH),
-            .init(name: "iPad", credential: .iroh(otherId)),
-        ]
-        guard case .ask(let approval) = review(request(key: key.line)) else { return XCTFail("a conflict") }
-        XCTAssertEqual(approval.replacedOn, [])
-        XCTAssertEqual(approval.maybeReplacedOn, ["devbox"], "its key there was not compared, and the user is told")
-
-        known[3].credential = .ssh(key.key)
-        guard case .ask(let compared) = review(request(key: key.line)) else { return XCTFail("a conflict") }
-        XCTAssertEqual(compared.warnings, [], "the same key there replaces nothing")
-        known = [known[3]]
-        guard case .ask(let first) = review(request(key: key.line)) else { return XCTFail("a conflict") }
-        XCTAssertEqual(first.warnings, [], "known from the remote alone")
+    private func approval(_ request: PairingRequest, file: StaticString = #filePath, line: UInt = #line) -> PairingApproval? {
+        guard case .ask(let approval) = review(request) else {
+            XCTFail("\(review(request))", file: file, line: line)
+            return nil
+        }
+        return approval
     }
 
-    func testPairedDevicesReadsKeysAndBareNames() {
+    func testTheSamePhoneAgainIsNoConflictAndKeepsWhatItHad() {
+        routes.remotes = [remote("devbox")]
+        let key = keyLine("iPhone")
+        known.devices = [
+            .init(name: "iPhone", credential: .ssh(key.key)),
+            .init(name: "iPhone", credential: .sync(key.sec1)),
+            .init(name: "Old name", credential: .iroh(phoneId)),
+            .init(place: .remote("devbox"), name: "iPhone", credential: .ssh(key.key)),
+            .init(name: "iPad", credential: .iroh(otherId)),
+        ]
+        let approval = approval(request(key: key.line))
+        XCTAssertEqual(approval?.warnings, [])
+        XCTAssertEqual(approval?.held, [.mac: [.ssh, .sync, .iroh], .remote("devbox"): .ssh])
+    }
+
+    func testPairedDevicesReadsKeys() {
         let key = keyLine("iPhone").key
-        let read = [["device": "iPhone", "key": key] as Any, "iPad", 7].map(PhonePairing.RemoteKey.init(json:))
-        XCTAssertEqual(read[0]?.device, "iPhone")
-        XCTAssertEqual(read[0]?.key, key)
-        XCTAssertEqual(read[1]?.device, "iPad")
-        XCTAssertNil(read[1]?.key)
-        XCTAssertNil(read[2])
+        let read = PhonePairing.RemoteKey(json: ["device": "iPhone", "key": key])
+        XCTAssertEqual(read?.device, "iPhone")
+        XCTAssertEqual(read?.key, key)
+        XCTAssertNil(PhonePairing.RemoteKey(json: "iPad"))
     }
 
     func testAnotherPhoneWithTheNameIsAConflictWhereverItIs() {
@@ -487,20 +593,51 @@ final class PairingSessionTests: XCTestCase {
             .init(name: "iPhone", credential: .ssh(keyLine("iPhone").key)),
             .init(name: "iPhone", credential: .sync(keyLine("iPhone").sec1)),
             .init(name: "iPhone", credential: .iroh(otherId)),
-            .init(host: "devbox", name: "iPhone", credential: .iroh(otherId)),
-            .init(host: "devbox", name: "iPhone", credential: .unreadSSH),
-            .init(host: "devbox", name: "iPhone", credential: .ssh(keyLine("iPhone").key)),
+            .init(place: .remote("devbox"), name: "iPhone", credential: .iroh(otherId)),
+            .init(place: .remote("devbox"), name: "iPhone", credential: .ssh(keyLine("iPhone").key)),
         ]
         for device in elsewhere {
-            known = [device]
+            known.devices = [device]
             XCTAssertEqual(review(request()), taken, "\(device)")
-            guard case .ask(let approval) = review(request(replace: true)) else { return XCTFail("\(device)") }
-            XCTAssertEqual(approval.replacedOn + approval.maybeReplacedOn, [device.host ?? "MacBook"])
+            XCTAssertEqual(approval(request(replace: true))?.replaces, [device.place])
         }
         // A host left out of the code is not touched, so its names do not matter.
-        known = [.init(host: "devbox", name: "iPhone", credential: .iroh(otherId))]
+        known.devices = [.init(place: .remote("devbox"), name: "iPhone", credential: .iroh(otherId))]
         routes.remotes[0].included = false
-        guard case .ask = review(request()) else { return XCTFail("a conflict on a host that is not in the code") }
+        XCTAssertNotNil(approval(request()))
+    }
+
+    func testReplacingOnARemoteNamedLikeThisMacLeavesThisMacAlone() {
+        routes.remotes = [remote("MacBook")]
+        known.devices = [.init(place: .remote("MacBook"), name: "iPhone", credential: .iroh(otherId))]
+        let approval = approval(request(replace: true))
+        XCTAssertEqual(approval?.replaces, [.remote("MacBook")])
+        XCTAssertEqual(approval?.mayReplace(.mac), false)
+        XCTAssertEqual(approval?.mayReplace(.remote("MacBook")), true)
+    }
+
+    func testAnOldSSHKeyIsAConflictForAPhoneThatSendsOnlyIroh() {
+        known.devices = [.init(name: "iPhone", credential: .ssh(keyLine("iPhone").key))]
+        let irohOnly = PairingRequest(id: 7, registration: "thurm-iroh:\(phoneId) iPhone", replace: true, endpointId: phoneId)
+        let approval = approval(irohOnly)
+        XCTAssertEqual(approval?.replaces, [.mac])
+        XCTAssertEqual(approval?.routes.writes(irohOnly.registration), [.mac: .iroh],
+                       "no key is written over the old one, so it has to be revoked")
+    }
+
+    func testAnUnreadDeviceListIsNotAnEmptyOne() {
+        routes.remotes = [remote("devbox")]
+        known.unread = [.remote("devbox"): .ssh, .remote("other"): .ssh, .mac: .sync]
+        let first = approval(request())
+        XCTAssertEqual(first?.unread, [.remote("devbox")], "only where something is written")
+        XCTAssertEqual(first?.mayReplace(.remote("devbox")), false)
+        XCTAssertEqual(first?.warnings, [])
+        XCTAssertEqual(first?.detail.last,
+                       "devbox did not list its devices yet. If another iPhone is there, this one is not added.")
+        let replacing = approval(request(replace: true))
+        XCTAssertEqual(replacing?.mayReplace(.remote("devbox")), true)
+        XCTAssertEqual(replacing?.mayReplace(.mac), false)
+        XCTAssertEqual(replacing?.warnings, ["Any other device named iPhone on devbox is replaced."])
     }
 
     func testTheSuggestedNameIsFreeEverywhereAndValid() {
@@ -523,6 +660,7 @@ final class PairingSessionTests: XCTestCase {
         remotes: [PhonePairing.RemoteHost],
         local: PhonePairing.LocalKeyAddResult = .added(replaced: false),
         namesake: @escaping (PhonePairing.RemoteHost?) -> String? = { _ in nil },
+        sync: PhonePairing.CleanupResult = .success,
         remoteSSH: @escaping (PhonePairing.RemoteHost) -> PhonePairing.RemoteSSHAuthOutcome = { _ in .added },
         trace: @escaping (String) -> Void = { _ in }
     ) -> [PhonePairing.HostReport]? {
@@ -530,9 +668,12 @@ final class PairingSessionTests: XCTestCase {
         PhonePairing.submitDeviceRegistration(
             text: request().registration, macName: "MacBook", localHasSSH: true, localHasTailnet: false,
             localHasIroh: true, remotes: remotes, shouldTrustSync: true,
-            revokeNamesake: { host, _, done in trace("namesake \(host?.name ?? "mac")"); done(namesake(host)) },
+            prepare: { host, done in
+                trace("namesake \(host?.name ?? "mac")")
+                done(namesake(host).map { .failure(RemoteCallError($0)) } ?? .success(host == nil ? .iroh : []))
+            },
             addLocalSSH: { _, _, done in trace("ssh mac"); done(local) },
-            trustLocalSync: { _, _, done in trace("sync"); done(.success) },
+            trustLocalSync: { _, _, done in trace("sync"); done(sync) },
             authorizeLocalIroh: { _, _, done in trace("iroh mac"); done(nil) },
             authorizeRemoteSSH: { h, _, done in trace("ssh \(h.name)"); done(remoteSSH(h)) },
             authorizeRemoteIroh: { h, _, _, done in trace("iroh \(h.name)"); done(nil) },
@@ -550,6 +691,7 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(reports?.last?.message, "no answer")
         XCTAssertFalse(steps.contains("iroh studio"))
         XCTAssertEqual(steps.prefix(2), ["namesake mac", "ssh mac"], "the other phone goes first")
+        XCTAssertEqual(reports?.map(\.added), [[.ssh, .sync], [.ssh, .iroh], []], "the Mac already had its Iroh peer")
     }
 
     func testAReadOnlyKeyFileLeavesOneStepAndIrohStillWorks() {
@@ -557,6 +699,63 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(reports?.map(\.state), [.added])
         XCTAssertEqual(reports?.first?.manualText, "the line")
         XCTAssertEqual(reports?.first?.message, "SSH: read-only")
+        let both = submit(remotes: [], local: .manual("read-only", text: "the line"), sync: .failure("no answer"))
+        XCTAssertEqual(both?.first?.message, "SSH: read-only\nHost sync is off: no answer")
+    }
+
+    func testTheOtherPhonesRemovalSettlesBeforeAHostIsDone() {
+        var tailnet = remote("devbox")
+        tailnet.setTailnet("wss://devbox.tail1234.ts.net/v1/connect")
+        var answer: ((Result<PhonePairing.Access, RemoteCallError>) -> Void)?
+        var result: [PhonePairing.HostReport]?
+        PhonePairing.submitDeviceRegistration(
+            text: request().registration, localHasSSH: false, localHasTailnet: false, localHasIroh: false,
+            remotes: [tailnet], shouldTrustSync: false, prepare: { _, done in answer = { done($0) } },
+            addLocalSSH: { _, _, _ in XCTFail("no Mac") }, trustLocalSync: { _, _, _ in XCTFail("no sync") },
+            authorizeLocalIroh: { _, _, _ in XCTFail("no Mac") },
+            authorizeRemoteSSH: { _, _, _ in XCTFail("the other phone is still there") },
+            authorizeRemoteIroh: { _, _, _, _ in XCTFail("the other phone is still there") },
+            completion: { result = $0 })
+        XCTAssertNil(result, "served over the tailnet, but not settled")
+        answer?(.failure(RemoteCallError("still there")))
+        XCTAssertEqual(result?.first?.state, .added)
+        XCTAssertEqual(result?.first?.message, "SSH: still there")
+    }
+
+    func testAnotherKeyIsOnlyReplacedWhenTheUserAgreed() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("authorized_keys")
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+        let old = keyLine("iPhone"), new = keyLine("iPhone")
+        _ = try PhonePairing.add(key: old.key, device: "iPhone", to: file)
+        func add(replace: Bool) -> PhonePairing.LocalKeyAddResult? {
+            var result: PhonePairing.LocalKeyAddResult?
+            PhonePairing.addWithPushCleanup(key: new.key, device: "iPhone", replace: replace, to: file, pendingStore: store,
+                                            daemonReady: { nil }, revokePhone: { _, done in done(.success) },
+                                            completion: { result = $0 })
+            return result
+        }
+        XCTAssertEqual(add(replace: false), .failed(PhonePairing.nameTaken("iPhone", on: "this Mac")))
+        XCTAssertTrue(PhonePairing.devices(in: file).allSatisfy { $0.line.contains(old.key) })
+        XCTAssertFalse(try store.contains("iPhone"))
+        XCTAssertEqual(add(replace: true), .added(replaced: true))
+        XCTAssertTrue(PhonePairing.devices(in: file).allSatisfy { $0.line.contains(new.key) })
+    }
+
+    func testAPastedKeyDoesOnlyWhatItsButtonSays() {
+        let all = PhonePairing.Routes(macName: "MacBook", hasSSH: false, hasTailnet: true, hasIroh: false,
+                                      remotes: [remote("devbox")], trustSync: true)
+        let line = keyLine("iPhone").line
+        XCTAssertEqual(PhonePairing.PasteAction.addSSHKey.routes(all).writes(line), [.mac: .ssh])
+        var macOnly = all
+        macOnly.remotes = []
+        XCTAssertEqual(PhonePairing.PasteAction.syncHosts.routes(macOnly).writes(line), [.mac: .sync])
+        let ready = PhonePairing.RegistrationReadiness(isReady: true)
+        XCTAssertTrue(PhonePairing.PasteAction.addSSHKey.accepts(line, readiness: ready))
+        XCTAssertFalse(PhonePairing.PasteAction.addSSHKey.accepts("thurm-iroh:\(phoneId) iPhone", readiness: ready))
+        XCTAssertTrue(PhonePairing.PasteAction.addDevice.accepts("thurm-iroh:\(phoneId) iPhone", readiness: ready))
     }
 
     func testFailedMeansNoWayIn() {
@@ -615,7 +814,8 @@ final class PairingSessionTests: XCTestCase {
                                             completion: { result = $0 })
             return result
         }
-        guard case .manual(_, let line)? = add() else { return XCTFail("no line to add") }
+        guard case .manual(let step, let line)? = add() else { return XCTFail("no line to add") }
+        XCTAssertTrue(step.contains("Add this line"), step)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: managed.path)
         try Data((line + "\n").utf8).write(to: managed)
         try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: managed.path)
@@ -625,7 +825,10 @@ final class PairingSessionTests: XCTestCase {
         let other = keyLine("iPhone")
         PhonePairing.addWithPushCleanup(key: other.key, device: "iPhone", to: link, pendingStore: store,
                                         daemonReady: { nil }, revokePhone: { _, _ in XCTFail("nothing was replaced") },
-                                        completion: { _ in })
+                                        completion: {
+            guard case .manual(let step, _) = $0 else { return XCTFail("\($0)") }
+            XCTAssertTrue(step.contains("Replace iPhone's line with this one"), step)
+        })
         XCTAssertFalse(try store.contains("iPhone"))
     }
 
@@ -643,5 +846,31 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(reach(cli: false), .needsCLI)
         XCTAssertEqual(reach(iroh: true, login: false, cli: false), .reachable, "SSH is not needed")
         XCTAssertEqual(reach(tailnet: true, ssh: false, login: false), .reachable)
+        XCTAssertEqual(PairingReach.evaluate(hasTailnet: false, hasIroh: false, hasSSH: true, remoteLogin: false,
+                                             cliReady: true, customAddress: true, loading: false), .unconfirmed)
+    }
+
+    func testACodeNeedsOneWayInAnywhere() {
+        XCTAssertTrue(PairingReach.unconfirmed.allowsCode(canPair: true, loading: false, remotes: false))
+        XCTAssertFalse(PairingReach.unreachable.allowsCode(canPair: true, loading: false, remotes: false))
+        XCTAssertTrue(PairingReach.unreachable.allowsCode(canPair: false, loading: false, remotes: true))
+        XCTAssertFalse(PairingReach.unreachable.allowsCode(canPair: false, loading: true, remotes: true))
+        XCTAssertFalse(PairingReach.checking.allowsCode(canPair: true, loading: false, remotes: true))
+    }
+
+    func testWithNoWayToThisMacARemoteHostLeadsThePayload() {
+        func payload(hostKeys: [String]) -> [String: Any] {
+            PhonePairing.payloadObject(name: "MacBook", host: "mac.local", port: 22, user: "me", hostKeys: hostKeys,
+                                       relay: "https://push.example", code: nil, remotes: [remote("devbox"), remote("studio")],
+                                       syncKey: "k", daemonID: "mac-id")
+        }
+        let remotesOnly = payload(hostKeys: [])
+        XCTAssertEqual(remotesOnly["name"] as? String, "devbox")
+        XCTAssertEqual(remotesOnly["host"] as? String, "devbox.example")
+        XCTAssertEqual((remotesOnly["remotes"] as? [[String: Any]])?.map { $0["name"] as? String }, ["studio"])
+        XCTAssertNil(remotesOnly["sync_key"], "that one is this Mac's")
+        XCTAssertNil(remotesOnly["daemon_id"])
+        XCTAssertEqual(remotesOnly["relay"] as? String, "https://push.example")
+        XCTAssertEqual(payload(hostKeys: ["SHA256:k"])["name"] as? String, "MacBook")
     }
 }
