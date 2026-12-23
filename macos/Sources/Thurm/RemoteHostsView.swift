@@ -423,7 +423,13 @@ private struct RemoteHostSheets: ViewModifier {
                 switch sheet {
                 case .add: AddHostSheet(store: store, remotes: remotes)
                 case .details(let host): HostDetails(name: host, store: store, remotes: remotes)
-                case .pairPhone: PairPhoneSheet(remotes: remotes)
+                case .pairPhone:
+                    PairPhoneSheet(
+                        remotes: remotes,
+                        relayURL: (store.setting("iroh.listen.relay_url")?.value as? String)
+                            .flatMap(PhonePairing.validIrohRelayURL),
+                        enableIroh: { store.commit("iroh.listen.enabled", true) }
+                    )
                 }
             }
             .environment(\.settingsTheme, theme)
