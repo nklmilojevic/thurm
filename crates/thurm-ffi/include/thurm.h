@@ -1019,7 +1019,8 @@ void thurm_remote_reset(const char *name);
  *   {"op":"host_book_get"}                                SignedHostBook JSON (local Mac daemon)
  *   {"op":"host_book_sync_from_config"}                   SignedHostBook JSON after ReloadConfig
  *   {"op":"host_book_adopt","record":<SyncedHostRecord>}  {"name","adopted":true,"daemon_id"?}
- *   {"op":"authorize_device","name":"devbox","key":"ecdsa-sha2-nistp256 ... thurm-ios:iPhone"}
+ *   {"op":"authorize_device","name":"devbox","key":"ecdsa-sha2-nistp256 ... thurm-ios:iPhone",
+ *    "replace"?:true}   with false, another key under the name stays: "would_replace":true
  *        {"device":"iPhone"}, or {"error":...,"not_writable":true,"line":"<to add by hand>",
  *        "nixos":"<snippet>"|null}
  *   {"op":"authorize_iroh_peer","name":"devbox","device":"iPhone","endpoint_id":"<64-hex>"}
@@ -1427,7 +1428,8 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *       show it as a short code, `thurm://pair?d=` and base64url of {"v":2,"name","pair"}; it
  *       replaces any earlier code. Links to copy carry the whole payload instead, "v":1 with
  *       `pair`, which apps that only know "v":1 can use without it.
- *   {"event":"connected"}      a phone presented the code
+ *   {"event":"connected","offer":3|null}
+ *       a phone presented the code and got the payload offered with that id
  *   {"event":"request","request":7,"registration":"...","replace":false,"endpoint_id":"..."}
  *       the phone asks to be added
  *   {"event":"disconnected"}   it left before approval and its request is void; then either
@@ -1441,7 +1443,7 @@ thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb
 
 /* Send one command:
  *   {"cmd":"new_code"}
- *   {"cmd":"offer","payload":{...}}   the "v":1 payload phones get when they connect; set it
+ *   {"cmd":"offer","id":3,"payload":{...}}   the "v":1 payload phones get when they connect; set it
  *       before showing a short code, and when it changes. False when too long (60 KiB)
  *   {"cmd":"ask","request":7}                                   tell the phone the user is asked
  *   {"cmd":"name_taken","request":7,"suggested":"iPhone-2"}     voids the request

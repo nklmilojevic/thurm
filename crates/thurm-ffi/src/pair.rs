@@ -132,6 +132,8 @@ struct HostConfig {
 enum HostCommand {
     NewCode,
     Offer {
+        #[serde(default)]
+        id: u64,
         payload: Value,
     },
     Ask {
@@ -167,7 +169,7 @@ fn host_event(event: &PairHostEvent) -> Value {
         PairHostEvent::Code { ticket, shown_for } => {
             json!({"event": "code", "pair": ticket, "shown_for": shown_for.as_secs()})
         }
-        PairHostEvent::Connected => json!({"event": "connected"}),
+        PairHostEvent::Connected { offer } => json!({"event": "connected", "offer": offer}),
         PairHostEvent::Request(request) => json!({
             "event": "request",
             "request": request.id,
@@ -253,7 +255,7 @@ pub unsafe extern "C" fn thurm_pair_host_command(
         }
         HostCommand::Approve { request } => return host.approve(request),
         HostCommand::Decline { request } => return host.decline(request),
-        HostCommand::Offer { payload } => return host.offer(payload),
+        HostCommand::Offer { id, payload } => return host.offer(id, payload),
         HostCommand::NewCode => host.new_code(),
         HostCommand::Progress { request, progress } => host.progress(request, progress),
         HostCommand::Done { request, hosts } => host.done(request, hosts),

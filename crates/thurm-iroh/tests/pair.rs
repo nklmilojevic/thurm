@@ -66,7 +66,10 @@ fn closes(events: &Receiver<PairPhoneEvent>, why: PairClosed) {
 
 fn connected(events: &Receiver<PairHostEvent>) {
     let event = events.recv_timeout(WAIT).unwrap();
-    assert!(matches!(event, PairHostEvent::Connected), "{event:?}");
+    assert!(
+        matches!(event, PairHostEvent::Connected { .. }),
+        "{event:?}"
+    );
 }
 
 fn disconnected(events: &Receiver<PairHostEvent>) {
@@ -768,11 +771,11 @@ fn a_registration_that_cannot_be_sent_says_so() {
 #[test]
 fn a_connecting_phone_gets_the_latest_offer() {
     let (host, events, ticket) = host(config());
-    assert!(host.offer(serde_json::json!({"name": "old"})));
+    assert!(host.offer(1, serde_json::json!({"name": "old"})));
     let payload = serde_json::json!({"name": "mac", "remotes": ["devbox"]});
-    assert!(host.offer(payload.clone()));
+    assert!(host.offer(2, payload.clone()));
     assert!(
-        !host.offer("x".repeat(64 * 1024).into()),
+        !host.offer(3, "x".repeat(64 * 1024).into()),
         "too long to send"
     );
     let (_phone, heard) = dial(&phone(), &host, &ticket);
@@ -782,5 +785,9 @@ fn a_connecting_phone_gets_the_latest_offer() {
             payload: Some(payload),
         },
     );
-    connected(&events);
+    let event = events.recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(event, PairHostEvent::Connected { offer: Some(2) }),
+        "{event:?}"
+    );
 }
