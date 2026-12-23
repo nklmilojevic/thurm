@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -44,7 +45,12 @@ impl Host {
         let dir = std::env::temp_dir().join(format!("thurm-cli-pair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["config", "state", "home", "remote"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            // The daemon refuses a config directory others can write, as some umasks make it.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir.join(sub))
+                .unwrap();
         }
         std::fs::write(
             dir.join("config/config.toml"),
@@ -101,7 +107,7 @@ impl Host {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                &raw mut size,
             )
         };
         assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
