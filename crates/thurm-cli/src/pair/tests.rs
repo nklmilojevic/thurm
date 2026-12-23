@@ -3,7 +3,6 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::net::SocketAddr;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -145,7 +144,7 @@ fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 struct Session {
     pty: Pty,
     modes: (libc::tcflag_t, libc::cc_t),
-    addrs: Vec<SocketAddr>,
+    pairing: Arc<PairHost>,
     stop: Arc<AtomicBool>,
     daemon: Arc<FakeDaemon>,
     home: PathBuf,
@@ -180,10 +179,11 @@ impl Session {
             ..config
         })
         .unwrap();
-        let addrs = pairing.local_addrs();
+        let pairing = Arc::new(pairing);
         let stop = Arc::new(AtomicBool::new(false));
         let live = {
             let (daemon, stop, home) = (daemon.clone(), stop.clone(), home.clone());
+            let pairing = pairing.clone();
             let tty = pty.slave.try_clone().unwrap();
             std::thread::spawn(move || {
                 let payload = PairingPayload {
@@ -225,15 +225,14 @@ impl Session {
                 }
                 .run(tty.as_fd(), tty.as_fd())
                 .unwrap();
-                // As `run` does: the last message must still go out.
-                std::thread::sleep(Duration::from_millis(500));
+                pairing.stop();
                 end
             })
         };
         Self {
             pty,
             modes,
-            addrs,
+            pairing,
             stop,
             daemon,
             home,
@@ -320,7 +319,7 @@ impl Phone {
 
     fn scan(&self, session: &Session, ticket: &PairTicket) -> Link {
         let (phone, events) =
-            PairPhone::connect(&self.client, ticket, session.addrs.clone(), WAIT).unwrap();
+            PairPhone::connect(&self.client, ticket, session.pairing.local_addrs(), WAIT).unwrap();
         Link { phone, events }
     }
 
@@ -353,7 +352,7 @@ impl Link {
     /// Asks to be added, up to the question on the host.
     fn asks(&self, registration: String, replace: bool) {
         assert_eq!(self.hears(), HostMessage::Ready);
-        self.phone.register(registration, replace);
+        assert!(self.phone.register(registration, replace));
         assert_eq!(self.hears(), HostMessage::WaitingForApproval);
     }
 
@@ -500,12 +499,12 @@ fn a_name_another_device_has_is_settled_on_the_phone() {
     let phone = Phone::new();
     let link = phone.scan(&session, &session.ticket(0));
     assert_eq!(link.hears(), HostMessage::Ready);
-    link.phone.register(phone.registration("iPhone"), false);
+    assert!(link.phone.register(phone.registration("iPhone"), false));
     let suggested = "iPhone-3".to_owned();
     assert_eq!(link.hears(), HostMessage::NameTaken { suggested });
     session.sees("Another device here is named iPhone.");
 
-    link.phone.register(phone.registration("iPhone-3"), false);
+    assert!(link.phone.register(phone.registration("iPhone-3"), false));
     assert_eq!(link.hears(), HostMessage::WaitingForApproval);
     session.sees("Allow iPhone-3 to use this host?");
     session.types("y\n");
@@ -659,6 +658,57 @@ fn a_second_device_ends_it_for_both() {
     };
     assert!(why.contains("Two devices"), "{why}");
     session.nothing_changed();
+}
+
+#[test]
+fn a_second_device_after_allow_offers_to_remove_the_first() {
+    for (answer, removed) in [("y\n", true), ("\n", false)] {
+        let mut session = Session::start(|_, _| {});
+        let ticket = session.ticket(0);
+        let (one, two) = (Phone::new(), Phone::new());
+        let link = one.scan(&session, &ticket);
+        link.asks(one.registration("iPhone"), false);
+        session.sees("[y/N] ");
+        session.types("y\n");
+        link.done();
+        let _other = two.scan(&session, &ticket);
+        session.sees("Another device scanned this code too.");
+        session.sees("Remove iPhone? [y/N] ");
+        assert!(!session.authorized_keys().is_empty());
+        session.types(answer);
+        match session.ends() {
+            End::Removed { device, result } if removed => {
+                assert_eq!((device.as_str(), result), ("iPhone", Ok(())));
+                assert_eq!(session.authorized_keys(), "");
+                assert!(session.daemon.peers.lock().is_empty());
+            }
+            End::Allowed { .. } if !removed => {
+                assert_eq!(session.authorized_keys(), key_line(&one.key, "iPhone"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The phone's connection drops and it dials again with the same code.
+#[test]
+fn a_phone_that_comes_back_does_not_flash_the_code() {
+    let mut session = Session::start(|_, _| {});
+    let ticket = session.ticket(0);
+    let phone = Phone::new();
+    let first = phone.scan(&session, &ticket);
+    first.asks(phone.registration("iPhone"), false);
+    session.sees("[y/N] ");
+    let again = phone.scan(&session, &ticket);
+    again.asks(phone.registration("iPhone"), false);
+    until("the second question", || {
+        (session.pty.text().matches("[y/N] ").count() == 2).then_some(())
+    });
+    assert_eq!(session.links().len(), 1);
+    assert!(!session.pty.text().contains("The phone left"));
+    session.types("y\n");
+    assert_eq!(again.done().state, HostState::Added);
+    allowed(session.ends());
 }
 
 #[test]

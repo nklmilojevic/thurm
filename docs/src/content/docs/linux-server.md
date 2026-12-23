@@ -78,17 +78,41 @@ turn notifications off.
 You can pair the phone over Tailscale, SSH, or Iroh, and it can use any
 combination of them.
 
-**Over Tailscale, from the host.** When the host is on your tailnet and serves
-over Tailscale (see [Remote](/remote/#serve-over-tailscale)), run:
+**From the host.** Run this in a terminal on the host:
 
 ```sh
 thurm pair
 ```
 
-It prints a QR code and the same link as text. Scan the code in the Thurm app
-with **+**. The phone connects over Tailscale alone, with no ssh fallback. A
-self-hosted Tailscale-compatible control server also works. The
-[Remote](/remote/) page covers it.
+1. Scan the QR code in the Thurm app with **+**.
+2. Confirm on the phone.
+3. Answer `y` when the terminal asks to allow the phone.
+
+The code carries every route the host has, and one is enough:
+
+- **Tailscale**, when the daemon [serves over Tailscale](/remote/#serve-over-tailscale).
+  A self-hosted Tailscale-compatible control server also works.
+- **Iroh**, when the [Iroh listener](#iroh-listener) is on.
+- **SSH**, when an SSH server answers on this machine. The code uses the
+  machine's address on its default network and port 22. Give another one with
+  `thurm pair --address HOST:PORT`.
+
+When you allow the phone, Thurm adds its SSH key to `~/.ssh/authorized_keys` and
+authorizes its Iroh identity, for the routes in the code. Nothing is written
+before that. If another device has the same name, the phone asks whether to use a
+new name or replace that device.
+
+If Thurm cannot write `authorized_keys`, as on NixOS systems that manage it, it
+prints what to add by hand.
+
+If the window is too small for the QR code, enlarge it or make its text smaller.
+The code is redrawn when it fits.
+
+Pairing itself goes through an Iroh relay: `iroh.listen.relay_url` when set,
+otherwise n0's public relays. When no relay answers, `thurm pair` prints a code
+without live pairing and says what to add by hand. `thurm pair --link` always
+prints such a link. A code without live pairing also suits an older version of
+the app.
 
 **Over ssh, through a Mac.** You can pair a host without Thurm's tools from the
 Mac. In **Thurm › Remotes… › Pair iPhone…**, **Add Device Key** adds the device

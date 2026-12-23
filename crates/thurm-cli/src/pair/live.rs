@@ -2,7 +2,7 @@
 
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use thurm_iroh::pair::{HostProgress, HostState, PairEnd, PairHost, PairHostEvent, PairRequest};
@@ -12,12 +12,19 @@ use super::admit::{Host, Outcome, Registration};
 use super::term::{Qr, Screen, wrap};
 
 const TICK: Duration = Duration::from_millis(50);
+/// How long a second device with the code is looked for after a phone was added.
+const WATCH: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     Allowed {
         device: String,
         outcome: Outcome,
+    },
+    /// Added, then removed because another device had the code too. `Err` says what is left.
+    Removed {
+        device: String,
+        result: Result<(), String>,
     },
     Declined {
         device: String,
@@ -86,11 +93,15 @@ impl Live<'_> {
                     if asking {
                         screen.asked()?;
                     }
+                    // What follows it says where things stand: a new code, or the phone again.
+                    let more = matches!(event, PairHostEvent::Disconnected);
                     match self.on(event, phase)? {
                         Ok(next) => phase = next,
                         Err(end) => return Ok(end),
                     }
-                    self.draw(&screen, &phase)?;
+                    if !more {
+                        self.draw(&screen, &phase)?;
+                    }
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => return Ok(broken()),
@@ -113,7 +124,7 @@ impl Live<'_> {
             };
             screen.asked()?;
             let device = registration.device.clone();
-            if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            if !yes(&answer) {
                 self.pairing.decline(*request);
                 return Ok(End::Declined { device });
             }
@@ -122,7 +133,8 @@ impl Live<'_> {
             }
             if self.pairing.approve(*request) {
                 screen.show(&format!("Adding {device}…"))?;
-                return Ok(self.add(registration, *replace));
+                let outcome = self.add(*request, registration, *replace);
+                return self.watch(&screen, device, outcome);
             }
             // The event that voided the request says what happened.
             phase = Phase::Connected {
@@ -153,7 +165,7 @@ impl Live<'_> {
                 status: "Continue on your iPhone or iPad. Ctrl-C cancels.".into(),
             }),
             PairHostEvent::Request(request) => self.asked(&request),
-            // A new code follows, and shows this with it.
+            PairHostEvent::SecondDevice => Ok(phase),
             PairHostEvent::Disconnected => Ok(Phase::Connected {
                 status: "The phone left before it was added. Scan again, or Ctrl-C cancels.".into(),
             }),
@@ -168,7 +180,7 @@ impl Live<'_> {
 
     fn asked(&self, request: &PairRequest) -> Result<Phase, End> {
         let refuse = |why: &str| {
-            self.pairing.fail(why.to_owned());
+            self.pairing.fail(request.id, why.to_owned());
             End::Failed(why.to_owned())
         };
         let registration = Registration::parse(&request.registration).ok_or_else(|| {
@@ -198,20 +210,60 @@ impl Live<'_> {
         })
     }
 
-    fn add(&self, registration: &Registration, replace: bool) -> End {
+    fn add(&self, request: u64, registration: &Registration, replace: bool) -> Outcome {
         let progress = |state, message| HostProgress {
             host: self.host.name.clone(),
             state,
             message,
         };
-        self.pairing.progress(progress(HostState::Adding, None));
-        let outcome = self.host.admit(registration, replace);
         self.pairing
-            .done(vec![progress(outcome.state, outcome.message.clone())]);
-        End::Allowed {
-            device: registration.device.clone(),
-            outcome,
+            .progress(request, progress(HostState::Adding, None));
+        let outcome = self.host.admit(registration, replace);
+        self.pairing.done(
+            request,
+            vec![progress(outcome.state, outcome.message.clone())],
+        );
+        outcome
+    }
+
+    /// Shows how it went. When a second device had the code, the phone just added may not be the
+    /// user's, so asks whether to keep it.
+    fn watch(&self, screen: &Screen<'_>, device: String, outcome: Outcome) -> R<End> {
+        let cols = screen.size().cols;
+        screen.show(&wrap(&[outcome.summary(&device)], cols).join("\n"))?;
+        let until = Instant::now() + WATCH;
+        let second = loop {
+            if self.stop.load(Ordering::Relaxed) || Instant::now() >= until {
+                break false;
+            }
+            match self.events.recv_timeout(TICK) {
+                Ok(PairHostEvent::SecondDevice) => break true,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break false,
+            }
+        };
+        if !second || outcome.state == HostState::Failed {
+            return Ok(End::Allowed { device, outcome });
         }
+        let question = [
+            format!(
+                "Another device scanned this code too. If {device} is not your iPhone or iPad, remove it: it can control this host's terminals."
+            ),
+            String::new(),
+            format!("Remove {device}? [y/N] "),
+        ];
+        screen.ask(&wrap(&question, cols).join("\n"))?;
+        while !self.stop.load(Ordering::Relaxed) {
+            let Some(answer) = screen.answer(TICK)? else {
+                continue;
+            };
+            if yes(&answer) {
+                let result = self.host.remove(&device);
+                return Ok(End::Removed { device, result });
+            }
+            break;
+        }
+        Ok(End::Allowed { device, outcome })
     }
 
     fn draw(&self, screen: &Screen<'_>, phase: &Phase) -> R<()> {
@@ -263,6 +315,10 @@ impl Live<'_> {
         }
         Ok(())
     }
+}
+
+fn yes(answer: &str) -> bool {
+    matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn broken() -> End {

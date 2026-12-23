@@ -15,8 +15,8 @@ use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use base64::Engine as _;
 use sha2::Digest as _;
@@ -33,8 +33,6 @@ use term::Qr;
 
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
 const SSHD_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the pairing endpoint stays after its last message, which it must still deliver.
-const LINGER: Duration = Duration::from_secs(2);
 
 pub fn run(
     c: &Client,
@@ -124,19 +122,22 @@ pub fn run(
     };
     let code = match end {
         End::Allowed { device, outcome } => {
-            match outcome.state {
-                HostState::Failed => println!("{device} was not added."),
-                _ if outcome.routes.is_empty() => println!("{device} needs one more step."),
-                _ => println!(
-                    "{device} can use this host now, over {}.",
-                    list(&outcome.routes)
-                ),
-            }
+            println!("{}", outcome.summary(&device));
             for note in &outcome.notes {
                 println!("{note}");
             }
             ExitCode::from(u8::from(outcome.state == HostState::Failed))
         }
+        End::Removed { device, result } => match result {
+            Ok(()) => {
+                println!("{device} was removed. Run `thurm pair` for a new code.");
+                ExitCode::FAILURE
+            }
+            Err(why) => {
+                eprintln!("thurm: {device} was not removed completely: {why}");
+                ExitCode::FAILURE
+            }
+        },
         End::Declined { device } => {
             println!("{device} was not allowed. Nothing was changed.");
             ExitCode::FAILURE
@@ -147,18 +148,14 @@ pub fn run(
         }
         End::Cancelled => {
             println!("Pairing cancelled. Nothing was changed.");
-            return Ok(ExitCode::from(130));
+            ExitCode::from(130)
         }
         End::Offline => {
-            println!("No pairing relay answered, so this code needs a step by hand.\n");
+            println!("The pairing relay does not answer, so this code needs a step by hand.\n");
             print_code(&payload, &routes)?;
-            return Ok(ExitCode::SUCCESS);
+            ExitCode::SUCCESS
         }
     };
-    let deadline = Instant::now() + LINGER;
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
     Ok(code)
 }
 

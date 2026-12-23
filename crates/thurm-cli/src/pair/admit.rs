@@ -17,7 +17,8 @@ use thurm_remote::{RemoteExec, SshError};
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
 /// This host in the record of pending push cleanups, whose other keys start with `remote:`.
 const LOCAL_KEY: &str = "local";
-const MAX_NAME: usize = 128;
+/// The app cuts longer names, which would undo a suggested ending.
+const MAX_NAME: usize = 64;
 
 /// The daemon's part in adding a phone.
 pub trait Daemon {
@@ -149,6 +150,19 @@ pub struct Outcome {
     pub message: Option<String>,
     /// For the user of this host.
     pub notes: Vec<String>,
+}
+
+impl Outcome {
+    pub fn summary(&self, device: &str) -> String {
+        match self.state {
+            HostState::Failed => format!("{device} was not added."),
+            _ if self.routes.is_empty() => format!("{device} needs one more step."),
+            _ => format!(
+                "{device} can use this host now, over {}.",
+                super::list(&self.routes)
+            ),
+        }
+    }
 }
 
 /// Whether other devices have a phone's name.
@@ -327,6 +341,24 @@ impl Host<'_> {
         out.notes.splice(0..0, problems);
         out.notes.extend(by_hand);
         out
+    }
+
+    /// Takes `device` off this host again.
+    pub fn remove(&self, device: &str) -> Result<(), String> {
+        let key = match pairing::revoke(&LocalExec(&self.home), device) {
+            // A key added by hand is the user's to remove too.
+            Err(PairingError::NotWritable { .. })
+                if !self.keys().iter().any(|k| k.device == device) =>
+            {
+                Ok(())
+            }
+            other => other.map_err(|e| format!("its SSH key is still there: {e}")),
+        };
+        let peer = self
+            .daemon
+            .revoke_phone(device)
+            .map_err(|e| format!("the daemon did not remove it: {e}"));
+        key.and(peer)
     }
 }
 
