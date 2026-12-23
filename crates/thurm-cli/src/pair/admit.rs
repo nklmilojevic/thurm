@@ -241,6 +241,10 @@ impl Host<'_> {
             .collect()
     }
 
+    fn has_key(&self, key: &DeviceKey) -> bool {
+        self.keys().iter().any(|k| k.key == key.key)
+    }
+
     /// The names (as `RevokePhone` compares them) and ids of the Iroh peers.
     fn peers(&self) -> Vec<(String, String)> {
         self.daemon.iroh().map_or_else(|_| Vec::new(), named_peers)
@@ -256,14 +260,17 @@ impl Host<'_> {
             message: None,
             notes: Vec::new(),
         };
+        if self.tailnet {
+            out.routes.push("Tailscale");
+            out.state = HostState::Added;
+        }
         if taken.any() && !replace {
-            let why = format!("Another device named {device} was just added. Pair again.");
+            let why = format!(
+                "Another device named {device} was just added, so nothing was changed. Pair again."
+            );
             out.message = Some(why.clone());
             out.notes.push(why);
             return out;
-        }
-        if self.tailnet {
-            out.routes.push("Tailscale");
         }
         let mut problems = Vec::new();
         let mut by_hand = None;
@@ -287,10 +294,19 @@ impl Host<'_> {
                     out.routes.push("SSH");
                     problems.push(why);
                 }
+                // The user added it by hand before.
+                Err(PairingError::NotWritable { .. }) if !taken.key && self.has_key(key) => {
+                    out.routes.push("SSH");
+                }
                 Err(PairingError::NotWritable { nixos }) => {
                     by_hand = Some(add_by_hand(key, nixos, taken.key));
                 }
-                Err(e) => problems.push(format!("SSH: {e}")),
+                Err(e) => {
+                    if self.has_key(key) {
+                        out.routes.push("SSH");
+                    }
+                    problems.push(format!("SSH: {e}"));
+                }
             }
         } else if taken.key {
             match pairing::revoke(&exec, device) {
@@ -321,7 +337,13 @@ impl Host<'_> {
                         ));
                     }
                 }
-                Err(e) => problems.push(format!("Iroh: {e}")),
+                Err(e) => {
+                    // It can fail after it saved the peer.
+                    if self.peers().iter().any(|(_, id)| id == peer) {
+                        out.routes.insert(usize::from(self.tailnet), "Iroh");
+                    }
+                    problems.push(format!("Iroh: {e}"));
+                }
             },
             _ => {}
         }

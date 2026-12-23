@@ -33,6 +33,8 @@ const LEAVE: &str = "\x1b[?25h\x1b[?1049l";
 struct FakeDaemon {
     peers: Mutex<Vec<(String, String)>>,
     revoked: Mutex<Vec<String>>,
+    /// Saves a peer and then says it failed.
+    fails_late: AtomicBool,
 }
 
 impl Daemon for FakeDaemon {
@@ -63,6 +65,9 @@ impl Daemon for FakeDaemon {
         peers.retain(|(_, id)| id != endpoint_id);
         peers.push((name.to_owned(), endpoint_id.to_owned()));
         drop(peers);
+        if self.fails_late.load(Ordering::Relaxed) {
+            return Err("not confirmed".into());
+        }
         self.iroh()
     }
 }
@@ -129,6 +134,49 @@ impl Pty {
     }
 }
 
+/// The payload of a host reached over Iroh and SSH.
+fn payload() -> PairingPayload {
+    PairingPayload {
+        v: 1,
+        name: "box".into(),
+        host: "192.0.2.5".into(),
+        port: 22,
+        user: "me".into(),
+        host_keys: Vec::new(),
+        tailnet: None,
+        tailnet_plain: Vec::new(),
+        iroh: Some(PairingIroh {
+            endpoint_id: "ab".repeat(32),
+            relay_url: None,
+        }),
+        relay: None,
+        code: None,
+        remotes: Vec::new(),
+        sync_key: None,
+        daemon_id: None,
+        pair: None,
+    }
+}
+
+fn ready() -> HostMessage {
+    HostMessage::Ready {
+        payload: Some(serde_json::to_value(payload()).unwrap()),
+    }
+}
+
+/// A host with Iroh, no SSH and no home.
+fn bare_host(daemon: &FakeDaemon, tailnet: bool) -> Host<'_> {
+    Host {
+        name: "box".into(),
+        tailnet,
+        iroh: true,
+        ssh: false,
+        daemon,
+        pending: PendingPushRevokes::new("/nonexistent/pending.json".into()),
+        home: "/nonexistent".into(),
+    }
+}
+
 fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -186,26 +234,7 @@ impl Session {
             let pairing = pairing.clone();
             let tty = pty.slave.try_clone().unwrap();
             std::thread::spawn(move || {
-                let payload = PairingPayload {
-                    v: 1,
-                    name: "box".into(),
-                    host: "192.0.2.5".into(),
-                    port: 22,
-                    user: "me".into(),
-                    host_keys: Vec::new(),
-                    tailnet: None,
-                    tailnet_plain: Vec::new(),
-                    iroh: Some(PairingIroh {
-                        endpoint_id: "ab".repeat(32),
-                        relay_url: None,
-                    }),
-                    relay: None,
-                    code: None,
-                    remotes: Vec::new(),
-                    sync_key: None,
-                    daemon_id: None,
-                    pair: None,
-                };
+                let payload = payload();
                 let end = Live {
                     pairing: &pairing,
                     events: &events,
@@ -342,21 +371,24 @@ struct Link {
 }
 
 impl Link {
+    #[track_caller]
     fn hears(&self) -> HostMessage {
-        match self.events.recv_timeout(WAIT).unwrap() {
-            PairPhoneEvent::Message(message) => message,
+        match self.events.recv_timeout(WAIT) {
+            Ok(PairPhoneEvent::Message(message)) => message,
             other => panic!("{other:?}"),
         }
     }
 
     /// Asks to be added, up to the question on the host.
+    #[track_caller]
     fn asks(&self, registration: String, replace: bool) {
-        assert_eq!(self.hears(), HostMessage::Ready);
+        assert_eq!(self.hears(), ready());
         assert!(self.phone.register(registration, replace));
         assert_eq!(self.hears(), HostMessage::WaitingForApproval);
     }
 
     /// The outcome after Allow.
+    #[track_caller]
     fn done(&self) -> HostProgress {
         let HostMessage::Progress(adding) = self.hears() else {
             panic!("progress first")
@@ -498,7 +530,7 @@ fn a_name_another_device_has_is_settled_on_the_phone() {
     });
     let phone = Phone::new();
     let link = phone.scan(&session, &session.ticket(0));
-    assert_eq!(link.hears(), HostMessage::Ready);
+    assert_eq!(link.hears(), ready());
     assert!(link.phone.register(phone.registration("iPhone"), false));
     let suggested = "iPhone-3".to_owned();
     assert_eq!(link.hears(), HostMessage::NameTaken { suggested });
@@ -524,15 +556,7 @@ fn a_suggested_name_survives_the_app() {
     let long = "x".repeat(64);
     let daemon = FakeDaemon::default();
     daemon.peers.lock().push((long.clone(), "cd".repeat(32)));
-    let host = Host {
-        name: "box".into(),
-        tailnet: false,
-        iroh: true,
-        ssh: false,
-        daemon: &daemon,
-        pending: PendingPushRevokes::new("/nonexistent/pending.json".into()),
-        home: "/nonexistent".into(),
-    };
+    let host = bare_host(&daemon, false);
     assert_eq!(host.free_name(&long), format!("{}-2", &long[..62]));
 }
 
@@ -603,6 +627,23 @@ fn a_read_only_authorized_keys_is_left_for_the_user() {
 }
 
 #[test]
+fn a_key_already_added_by_hand_needs_nothing_more() {
+    let phone = Phone::new();
+    let line = key_line(&phone.key, "iPhone");
+    let mut session = Session::start(|home, _| {
+        std::fs::write(home.join("managed"), &line).unwrap();
+        symlink(home.join("managed"), home.join(".ssh/authorized_keys")).unwrap();
+    });
+    let link = phone.scan(&session, &session.ticket(0));
+    link.asks(phone.registration("iPhone"), false);
+    session.sees("[y/N] ");
+    session.types("y\n");
+    assert_eq!(link.done().state, HostState::Added);
+    assert_eq!(allowed(session.ends()).1.routes, ["Iroh", "SSH"]);
+    assert_eq!(session.authorized_keys(), line);
+}
+
+#[test]
 fn ctrl_c_cancels_in_every_phase() {
     for asking in [false, true] {
         let mut session = Session::start(|_, _| {});
@@ -612,7 +653,7 @@ fn ctrl_c_cancels_in_every_phase() {
             link.asks(phone.registration("iPhone"), false);
             session.sees("[y/N] ");
         } else {
-            assert_eq!(link.hears(), HostMessage::Ready);
+            assert_eq!(link.hears(), ready());
         }
         session.stop.store(true, Ordering::Relaxed);
         assert_eq!(session.ends(), End::Cancelled);
@@ -645,22 +686,90 @@ fn a_renewed_code_replaces_the_one_shown() {
 }
 
 #[test]
-fn the_code_is_drawn_once_the_window_has_room() {
-    const MODULES: &str = "\x1b[30;107m";
+fn a_common_window_shows_the_short_code_and_a_small_one_the_full_link() {
     let session = Session::start(|_, _| {});
-    session.ticket(0);
     session.sees("This window is too small for the QR code");
-    assert!(!session.pty.text().contains(MODULES));
-    session.pty.resize(200, 100);
-    session.sees(MODULES);
+    let link = until("the link", || session.links().first().cloned());
+    let full = PairingPayload::from_link(&link).unwrap();
+    let ticket = full.pair.clone().unwrap();
+    assert_eq!(PairingPayload { pair: None, ..full }, payload());
+
+    session.pty.resize(120, 40);
+    let code = ShortCode::new("box", ticket).to_link().unwrap();
+    let qr = Qr::new(&code, true).unwrap();
+    session.sees(&qr.text.replace('\n', "\r\n"));
+    session.sees("It connects over Iroh and SSH.\r\nWaiting for your iPhone or iPad.");
     let text = session.pty.text();
-    let frame = until("the frame", || {
-        let text = session.pty.text();
-        let frame = text.split(CLEAR).last()?.to_owned();
-        frame.contains("Ctrl-C cancels.").then_some(frame)
+    let frame = text.split(CLEAR).last().unwrap();
+    assert!(!frame.contains("thurm://"));
+}
+
+/// With its relay gone too, the host has no new code to show for a while.
+#[test]
+fn a_phone_that_left_takes_its_question_along() {
+    let pty = Pty::new(80, 24);
+    let (pairing, _) = PairHost::start(PairHostConfig {
+        disable_relay: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (events, receiver) = crossbeam_channel::unbounded();
+    let stop = AtomicBool::new(false);
+    let phone = Phone::new();
+    let daemon = FakeDaemon::default();
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| {
+            Live {
+                pairing: &pairing,
+                events: &receiver,
+                host: &bare_host(&daemon, false),
+                payload: &payload(),
+                reach: "",
+                stop: &stop,
+                color: true,
+            }
+            .run(pty.slave.as_fd(), pty.slave.as_fd())
+            .unwrap()
+        });
+        let sees = |what: &str| until(what, || pty.text().contains(what).then_some(()));
+        events
+            .send(PairHostEvent::Request(PairRequest {
+                id: 1,
+                registration: phone.registration("iPhone"),
+                replace: false,
+                endpoint_id: phone.client.endpoint_id(),
+            }))
+            .unwrap();
+        sees("[y/N] ");
+        events.send(PairHostEvent::Disconnected).unwrap();
+        sees("The phone left before it was added.");
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(live.join().unwrap(), End::Cancelled);
     });
-    assert!(!frame.contains("thurm://"), "{text}");
-    assert!(frame.contains("It connects over Iroh and SSH."));
+}
+
+/// `failed` tells the phone that no route works.
+#[test]
+fn a_route_that_works_is_not_a_failure() {
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+
+    let daemon = FakeDaemon::default();
+    daemon.fails_late.store(true, Ordering::Relaxed);
+    let outcome = bare_host(&daemon, false).admit(&registration, false);
+    assert_eq!(outcome.state, HostState::Added);
+    assert_eq!(outcome.routes, ["Iroh"]);
+    assert!(outcome.message.unwrap().contains("not confirmed"));
+
+    let other = ("iPhone".to_owned(), "cd".repeat(32));
+    for (tailnet, state) in [(true, HostState::Added), (false, HostState::Failed)] {
+        let daemon = FakeDaemon::default();
+        daemon.peers.lock().push(other.clone());
+        let outcome = bare_host(&daemon, tailnet).admit(&registration, false);
+        assert_eq!(outcome.state, state, "a name taken while the user decided");
+        assert!(outcome.message.is_some());
+        assert_eq!(*daemon.peers.lock(), std::slice::from_ref(&other));
+    }
 }
 
 #[test]

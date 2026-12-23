@@ -128,12 +128,12 @@ impl<'a> Screen<'a> {
 
     /// Shows a question. What was typed before it was asked does not answer it.
     pub fn ask(&self, text: &str) -> io::Result<()> {
-        self.show(text)?;
         self.echo(true)?;
+        // Before the question shows: from then on, what comes in is the answer.
         if unsafe { libc::tcflush(self.input.as_raw_fd(), libc::TCIFLUSH) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        self.write("\x1b[?25h")
+        self.show(&format!("{text}\x1b[?25h"))
     }
 
     /// Ends a question.

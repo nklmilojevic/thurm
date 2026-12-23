@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
+use thurm_iroh::pair::PairTicket;
 use thurm_iroh::pair::{HostProgress, HostState, PairEnd, PairHost, PairHostEvent, PairRequest};
-use thurm_remote::pairing::PairingPayload;
+use thurm_remote::pairing::{PairingPayload, ShortCode};
 
 use super::admit::{Host, Outcome, Registration};
 use super::term::{Qr, Screen, wrap};
@@ -39,7 +40,7 @@ pub struct Live<'a> {
     pub pairing: &'a PairHost,
     pub events: &'a Receiver<PairHostEvent>,
     pub host: &'a Host<'a>,
-    /// What the code carries besides `pair`.
+    /// What the phone gets when it connects.
     pub payload: &'a PairingPayload,
     /// How the phone will connect, in one sentence.
     pub reach: &'a str,
@@ -48,9 +49,9 @@ pub struct Live<'a> {
 }
 
 enum Phase {
-    /// `link` is empty until the first code.
+    /// There is no ticket until the first code.
     Waiting {
-        link: String,
+        ticket: Option<PairTicket>,
         status: String,
     },
     Connected {
@@ -68,13 +69,19 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 impl Live<'_> {
     /// Runs until the phone is added or refused, or the user leaves. Restores the terminal.
     pub fn run(&self, input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> R<End> {
+        // Before the first short code, which leaves it out.
+        if !self.pairing.offer(serde_json::to_value(self.payload)?) {
+            return Err("the pairing details of this host are too long to send".into());
+        }
         let screen = Screen::open(input, output)?;
         let mut size = screen.size();
         let mut phase = Phase::Waiting {
-            link: String::new(),
+            ticket: None,
             status: "Preparing a code…".into(),
         };
         self.draw(&screen, &phase)?;
+        // The phone left, and what follows is not known yet: it may be back at once.
+        let mut left = false;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Cancelled);
@@ -93,19 +100,21 @@ impl Live<'_> {
                     if asking {
                         screen.asked()?;
                     }
-                    // What follows it says where things stand: a new code, or the phone again.
-                    let more = matches!(event, PairHostEvent::Disconnected);
+                    left = matches!(event, PairHostEvent::Disconnected);
                     match self.on(event, phase)? {
                         Ok(next) => phase = next,
                         Err(end) => return Ok(end),
                     }
-                    if !more {
+                    if !left {
                         self.draw(&screen, &phase)?;
                     }
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => return Ok(broken()),
                 Err(TryRecvError::Empty) => {}
+            }
+            if std::mem::take(&mut left) {
+                self.draw(&screen, &phase)?;
             }
             let Phase::Asking {
                 request,
@@ -148,16 +157,15 @@ impl Live<'_> {
         Ok(match event {
             PairHostEvent::Code { ticket, .. } => {
                 let status = match phase {
-                    Phase::Waiting { link, status } if !link.is_empty() => status,
+                    Phase::Waiting {
+                        ticket: Some(_),
+                        status,
+                    } => status,
                     Phase::Connected { status } => status,
                     _ => "Waiting for your iPhone or iPad. Ctrl-C cancels.".into(),
                 };
-                let payload = PairingPayload {
-                    pair: Some(ticket),
-                    ..self.payload.clone()
-                };
                 Ok(Phase::Waiting {
-                    link: payload.to_link()?,
+                    ticket: Some(ticket),
                     status,
                 })
             }
@@ -270,8 +278,12 @@ impl Live<'_> {
         let size = screen.size();
         let text = |lines: &[String]| wrap(lines, size.cols).join("\n");
         match phase {
-            Phase::Waiting { link, status } if !link.is_empty() => {
-                let qr = Qr::new(link, self.color)?;
+            Phase::Waiting {
+                ticket: Some(ticket),
+                status,
+            } => {
+                let code = ShortCode::new(&self.payload.name, ticket.clone()).to_link()?;
+                let qr = Qr::new(&code, self.color)?;
                 let lines = [
                     "Scan this with the Thurm app on your iPhone or iPad.".to_owned(),
                     self.reach.to_owned(),
@@ -285,7 +297,13 @@ impl Live<'_> {
                         qr.cols,
                         qr.rows + wrap(&lines, qr.cols).len()
                     );
-                    // Not wrapped, so that it copies as one line.
+                    // A link carries everything, for apps that do not know short codes. Not
+                    // wrapped, so that it copies as one line.
+                    let link = PairingPayload {
+                        pair: Some(ticket.clone()),
+                        ..self.payload.clone()
+                    }
+                    .to_link()?;
                     screen.show(&format!(
                         "{}\n\n{link}\n\n{}",
                         text(&[why]),

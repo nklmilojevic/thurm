@@ -105,8 +105,8 @@ new name or replace that device.
 If Thurm cannot write `authorized_keys`, as on NixOS systems that manage it, it
 prints what to add by hand.
 
-If the window is too small for the QR code, enlarge it or make its text smaller.
-The code is redrawn when it fits.
+If the window is too small for the QR code, the command shows a link instead.
+Enlarge the window or make its text smaller, and the code is drawn when it fits.
 
 Pairing itself goes through an Iroh relay: `iroh.listen.relay_url` when set,
 otherwise n0's public relays. When no relay answers, `thurm pair` prints a code
