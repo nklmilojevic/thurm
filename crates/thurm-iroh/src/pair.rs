@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,6 +27,7 @@ use iroh::endpoint::{
 use iroh::{Endpoint, RelayConfig, RelayMode, Watcher as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -47,6 +49,7 @@ pub const REGISTRATION_PREFIX: &str = "thurm-iroh:";
 const SECRET_LEN: usize = 16;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_REGISTRATION: usize = 8 * 1024;
+const MAX_OFFER: usize = 60 * 1024;
 /// Connections that have not presented the secret yet. One more pushes out the oldest, so idle
 /// strangers cannot keep the phone out.
 const MAX_UNPROVEN: usize = 32;
@@ -207,8 +210,12 @@ enum PhoneMessage {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
-    /// The code is right: register when the user confirms.
-    Ready,
+    /// The code is right: register when the user confirms. `payload` is the pairing payload of
+    /// the host, which a short code leaves out.
+    Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
     /// The host's user is being asked.
     WaitingForApproval,
     /// Another device has this name: register again under another one, or with `replace`.
@@ -262,7 +269,7 @@ pub enum PairHostEvent {
     Request(PairRequest),
     /// The phone left before it was approved; any request is void, and a new code follows.
     Disconnected,
-    /// Another device presented the code after a phone was approved with it. The approved one may
+    /// Another device presented the code after a phone was approved with it; reported once. The approved one may
     /// not be the one the user meant.
     SecondDevice,
     /// No code is active until [`PairHost::new_code`].
@@ -297,6 +304,7 @@ impl Default for PairHostConfig {
 
 enum Command {
     NewCode,
+    Offer(Value),
     Ask {
         request: u64,
         reply: Sender<bool>,
@@ -393,6 +401,7 @@ impl PairHost {
             codes: Vec::new(),
             bound: None,
             relay_lost: None,
+            offer: None,
             phase: Phase::Idle,
         };
         rt.spawn(async move {
@@ -420,6 +429,14 @@ impl PairHost {
     /// Drops whatever is going on and shows a new code, on a new endpoint.
     pub fn new_code(&self) {
         let _ = self.commands.send(Command::NewCode);
+    }
+
+    /// Sets the pairing payload that phones get when they connect. Call it before showing the
+    /// first short code, and when the payload changes; a connected phone keeps the one it got.
+    /// False when it is too long to send.
+    pub fn offer(&self, payload: Value) -> bool {
+        payload.to_string().len() <= MAX_OFFER
+            && self.commands.send(Command::Offer(payload)).is_ok()
     }
 
     /// Tells the phone its request waits for this host's user. False when the request is void.
@@ -568,6 +585,12 @@ struct Bound {
     until: Option<Instant>,
 }
 
+impl Bound {
+    fn expired(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now >= until)
+    }
+}
+
 struct Open {
     endpoint: Endpoint,
     accepting: AbortHandle,
@@ -591,6 +614,8 @@ enum Phase {
         request: u64,
         link: Option<Link>,
         last: Option<HostMessage>,
+        /// The host heard about a second device.
+        warned: bool,
     },
 }
 
@@ -608,6 +633,8 @@ struct Session {
     codes: Vec<Code>,
     bound: Option<Bound>,
     relay_lost: Option<Instant>,
+    /// The payload a phone gets with [`HostMessage::Ready`].
+    offer: Option<Value>,
     phase: Phase,
 }
 
@@ -770,11 +797,7 @@ impl Session {
         while self.writers.try_join_next().is_some() {}
         let now = Instant::now();
         self.codes.retain(|c| c.expires_at > now);
-        if self
-            .bound
-            .as_ref()
-            .is_some_and(|b| b.until.is_some_and(|until| now >= until))
-        {
+        if self.bound.as_ref().is_some_and(|b| b.expired(now)) {
             self.bound = None;
         }
         match &self.phase {
@@ -812,7 +835,11 @@ impl Session {
             bound.until = Some(Instant::now() + self.cfg.valid_for);
         }
         self.emit(PairHostEvent::Disconnected);
-        self.issue();
+        self.phase = Phase::Waiting;
+        // Without a relay nobody could use a new code: `tick` shows one when it is back.
+        if self.cfg.disable_relay || self.relay_connected() {
+            self.issue();
+        }
     }
 
     fn wire(&mut self, event: Wire) {
@@ -846,6 +873,9 @@ impl Session {
             .codes
             .iter()
             .position(|c| c.expires_at > now && c.secret.matches(&secret));
+        if self.bound.as_ref().is_some_and(|b| b.expired(now)) {
+            self.bound = None;
+        }
         let bound = self
             .bound
             .as_ref()
@@ -858,11 +888,15 @@ impl Session {
         // A code is for one device. While a phone holds one, so is any other code still out there.
         if !owner && (bound || held) {
             close(&conn, CLOSE_TWO_DEVICES);
-            return if matches!(self.phase, Phase::Approved { .. }) {
-                self.emit(PairHostEvent::SecondDevice);
-            } else {
-                self.end(PairEnd::TwoDevices, CLOSE_TWO_DEVICES);
-            };
+            match &mut self.phase {
+                Phase::Approved { warned, .. } => {
+                    if !std::mem::replace(warned, true) {
+                        self.emit(PairHostEvent::SecondDevice);
+                    }
+                }
+                _ => self.end(PairEnd::TwoDevices, CLOSE_TWO_DEVICES),
+            }
+            return;
         }
         if let Some(fresh) = fresh {
             self.codes.remove(fresh);
@@ -892,7 +926,9 @@ impl Session {
             self.emit(PairHostEvent::Disconnected);
         }
         let link = self.link(conn, send, recv);
-        link.send(HostMessage::Ready);
+        link.send(HostMessage::Ready {
+            payload: self.offer.clone(),
+        });
         self.phase = Phase::Reviewing {
             link,
             since: now,
@@ -949,6 +985,7 @@ impl Session {
     fn command(&mut self, command: Command) {
         match command {
             Command::NewCode => self.open(),
+            Command::Offer(payload) => self.offer = Some(payload),
             Command::Ask { request, reply } => {
                 let link = self.requested(request);
                 let _ = reply.send_timeout(link.is_some(), HANDOFF);
@@ -983,6 +1020,7 @@ impl Session {
                         request,
                         link: Some(link),
                         last: None,
+                        warned: false,
                     };
                 }
             }
@@ -998,6 +1036,7 @@ impl Session {
                     request: approved,
                     link,
                     last,
+                    ..
                 } = &mut self.phase
                     && *approved == request
                     && !is_final(last.as_ref())
@@ -1050,6 +1089,7 @@ impl Session {
                 request,
                 link,
                 last,
+                warned,
             } => {
                 let last = if is_final(last.as_ref()) {
                     last
@@ -1063,6 +1103,7 @@ impl Session {
                     request,
                     link: None,
                     last,
+                    warned,
                 };
             }
             other => self.phase = other,
@@ -1070,8 +1111,8 @@ impl Session {
     }
 }
 
-/// The relays without UDP address discovery, which takes three seconds where UDP is filtered.
-/// Pairing is a few messages: the relay alone carries them.
+/// The relays without UDP address discovery, which takes three seconds where UDP is filtered and
+/// is of no use to an endpoint without direct paths.
 fn relay_only(mode: &RelayMode) -> RelayMode {
     let relays: Vec<_> = mode.relay_map().relays();
     RelayMode::Custom(
@@ -1090,13 +1131,14 @@ async fn bind(
     relay_mode: RelayMode,
     online_timeout: Option<Duration>,
 ) -> Result<Endpoint, PairEnd> {
+    // No direct paths: they would add nothing here, and make the phone ask for local network access.
     let mut builder = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
         .relay_mode(relay_mode)
         .secret_key(generate_secret_key())
         .alpns(vec![PAIR_ALPN.to_vec()]);
     if online_timeout.is_none() {
         builder = builder
-            .clear_ip_transports()
             .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| PairEnd::Broken)?;
     }
@@ -1251,6 +1293,8 @@ pub enum PairPhoneEvent {
 pub struct PairPhone {
     outbox: mpsc::UnboundedSender<PhoneMessage>,
     stop: watch::Sender<bool>,
+    /// Cleared before [`PairPhoneEvent::Closed`] is reported.
+    open: Arc<AtomicBool>,
     /// The connection lives on its endpoint, which closes with the last client.
     _client: IrohClient,
 }
@@ -1271,6 +1315,8 @@ impl PairPhone {
             .with_direct_addrs(direct_addrs);
         let (endpoint, handle) = client.endpoint();
         let secret = ticket.secret.clone();
+        let open = Arc::new(AtomicBool::new(true));
+        let still_open = open.clone();
         let (outbox, mut queued) = mpsc::unbounded_channel();
         let (events, event_rx) = crossbeam_channel::unbounded();
         let (stop, mut stopped) = watch::channel(false);
@@ -1299,6 +1345,7 @@ impl PairPhone {
             let (conn, mut send, mut recv) = match opened {
                 Ok(opened) => opened,
                 Err(why) => {
+                    still_open.store(false, Ordering::Release);
                     let _ = events.send(PairPhoneEvent::Closed(why));
                     return;
                 }
@@ -1321,6 +1368,7 @@ impl PairPhone {
                         .map_or(PairClosed::Lost, |e| closed(&e))
                 };
                 close(&reader_conn, CLOSE_DONE);
+                still_open.store(false, Ordering::Release);
                 let _ = events.send(PairPhoneEvent::Closed(why));
             });
             // One future, so a host that stops reading cannot hold up `close`.
@@ -1343,6 +1391,7 @@ impl PairPhone {
             Self {
                 outbox,
                 stop,
+                open,
                 _client: client.clone(),
             },
             event_rx,
@@ -1354,6 +1403,7 @@ impl PairPhone {
     #[must_use]
     pub fn register(&self, registration: String, replace: bool) -> bool {
         registration.len() <= MAX_REGISTRATION
+            && self.open.load(Ordering::Acquire)
             && self
                 .outbox
                 .send(PhoneMessage::Register {
@@ -1411,6 +1461,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_up_to_the_limit_are_read_and_longer_ones_refused_unread() {
+        assert_eq!(MAX_FRAME, 64 * 1024);
         let text = "x".repeat(MAX_FRAME - 2);
         let body = serde_json::to_vec(&text).unwrap();
         assert_eq!(body.len(), MAX_FRAME);
