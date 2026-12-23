@@ -304,7 +304,6 @@ impl Default for PairHostConfig {
 
 enum Command {
     NewCode,
-    Offer(Value),
     Ask {
         request: u64,
         reply: Sender<bool>,
@@ -361,6 +360,7 @@ enum Wire {
 pub struct PairHost {
     commands: mpsc::UnboundedSender<Command>,
     endpoint: Arc<Mutex<Option<Endpoint>>>,
+    offer: Arc<Mutex<Option<Value>>>,
     stop: watch::Sender<bool>,
     /// Disconnects when the session has said its last word.
     ended: Receiver<()>,
@@ -389,6 +389,7 @@ impl PairHost {
         let (wire, wire_rx) = mpsc::channel(MAX_UNPROVEN);
         let (alive, ended) = crossbeam_channel::bounded(0);
         let endpoint = Arc::new(Mutex::new(None));
+        let offer = Arc::new(Mutex::new(None));
         let session = Session {
             cfg,
             relay_mode,
@@ -401,7 +402,8 @@ impl PairHost {
             codes: Vec::new(),
             bound: None,
             relay_lost: None,
-            offer: None,
+            offer: offer.clone(),
+            code_due: false,
             phase: Phase::Idle,
         };
         rt.spawn(async move {
@@ -412,6 +414,7 @@ impl PairHost {
             Self {
                 commands,
                 endpoint,
+                offer,
                 stop,
                 ended,
                 rt: Mutex::new(Some(rt)),
@@ -435,8 +438,11 @@ impl PairHost {
     /// first short code, and when the payload changes; a connected phone keeps the one it got.
     /// False when it is too long to send.
     pub fn offer(&self, payload: Value) -> bool {
-        payload.to_string().len() <= MAX_OFFER
-            && self.commands.send(Command::Offer(payload)).is_ok()
+        if payload.to_string().len() > MAX_OFFER {
+            return false;
+        }
+        *self.offer.lock() = Some(payload);
+        true
     }
 
     /// Tells the phone its request waits for this host's user. False when the request is void.
@@ -633,8 +639,10 @@ struct Session {
     codes: Vec<Code>,
     bound: Option<Bound>,
     relay_lost: Option<Instant>,
+    /// The host waits for a code that the relay's absence held back.
+    code_due: bool,
     /// The payload a phone gets with [`HostMessage::Ready`].
-    offer: Option<Value>,
+    offer: Arc<Mutex<Option<Value>>>,
     phase: Phase,
 }
 
@@ -782,6 +790,7 @@ impl Session {
             expires_at: now + self.cfg.valid_for,
         });
         self.relay_lost = None;
+        self.code_due = false;
         self.phase = Phase::Waiting;
         self.emit(PairHostEvent::Code {
             ticket: PairTicket {
@@ -810,9 +819,11 @@ impl Session {
             Phase::Waiting => {
                 self.relay_lost = None;
                 let relay_url = self.relay_url();
-                let stale = self.codes.last().is_none_or(|shown| {
-                    now >= shown.renew_at || (relay_url.is_some() && relay_url != shown.relay_url)
-                });
+                let stale = self.code_due
+                    || self.codes.last().is_none_or(|shown| {
+                        now >= shown.renew_at
+                            || (relay_url.is_some() && relay_url != shown.relay_url)
+                    });
                 if stale {
                     self.issue();
                 }
@@ -836,6 +847,7 @@ impl Session {
         }
         self.emit(PairHostEvent::Disconnected);
         self.phase = Phase::Waiting;
+        self.code_due = true;
         // Without a relay nobody could use a new code: `tick` shows one when it is back.
         if self.cfg.disable_relay || self.relay_connected() {
             self.issue();
@@ -927,7 +939,7 @@ impl Session {
         }
         let link = self.link(conn, send, recv);
         link.send(HostMessage::Ready {
-            payload: self.offer.clone(),
+            payload: self.offer.lock().clone(),
         });
         self.phase = Phase::Reviewing {
             link,
@@ -985,7 +997,7 @@ impl Session {
     fn command(&mut self, command: Command) {
         match command {
             Command::NewCode => self.open(),
-            Command::Offer(payload) => self.offer = Some(payload),
+
             Command::Ask { request, reply } => {
                 let link = self.requested(request);
                 let _ = reply.send_timeout(link.is_some(), HANDOFF);
