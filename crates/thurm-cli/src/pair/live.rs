@@ -15,16 +15,19 @@ use super::term::{Qr, Screen, wrap};
 const TICK: Duration = Duration::from_millis(50);
 /// How long a second device with the code is looked for after a phone was added.
 const WATCH: Duration = Duration::from_secs(2);
+pub const TAILSCALE_STAYS: &str = "Tailscale access cannot be removed here.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     Allowed {
         device: String,
-        outcome: Outcome,
+        outcome: Box<Outcome>,
     },
-    /// Added, then removed because another device had the code too. `Err` says what is left.
+    /// Added, then taken back because another device had the code too. `Err` says what is left.
     Removed {
         device: String,
+        /// It keeps the access it had before.
+        earlier: bool,
         result: Result<(), String>,
     },
     Declined {
@@ -134,20 +137,19 @@ impl Live<'_> {
             screen.asked()?;
             let device = registration.device.clone();
             if !yes(&answer) {
-                self.pairing.decline(*request);
-                return Ok(End::Declined { device });
-            }
-            if self.stop.load(Ordering::Relaxed) {
+                if self.pairing.decline(*request) {
+                    return Ok(End::Declined { device });
+                }
+            } else if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Cancelled);
-            }
-            if self.pairing.approve(*request) {
+            } else if self.pairing.approve(*request) {
                 screen.show(&format!("Adding {device}…"))?;
                 let outcome = self.add(*request, registration, *replace);
                 return self.watch(&screen, device, outcome);
             }
             // The event that voided the request says what happened.
             phase = Phase::Connected {
-                status: format!("{device} left before it was added."),
+                status: format!("{device} left before you answered."),
             };
             self.draw(&screen, &phase)?;
         }
@@ -199,7 +201,11 @@ impl Live<'_> {
                 "The phone sent no key for the ways this host can be reached. Update the app and pair again.",
             ));
         }
-        let taken = self.host.taken(&registration).any();
+        let taken = self
+            .host
+            .taken(&registration)
+            .map_err(|e| refuse(&format!("The Thurm daemon does not answer: {e}")))?
+            .any();
         let device = &registration.device;
         if taken && !request.replace {
             let status = format!(
@@ -235,8 +241,8 @@ impl Live<'_> {
     }
 
     /// Shows how it went. When a second device had the code, the phone just added may not be the
-    /// user's, so asks whether to keep it.
-    fn watch(&self, screen: &Screen<'_>, device: String, outcome: Outcome) -> R<End> {
+    /// user's, so asks whether to keep what it got.
+    fn watch(&self, screen: &Screen<'_>, device: String, mut outcome: Outcome) -> R<End> {
         let cols = screen.size().cols;
         screen.show(&wrap(&[outcome.summary(&device)], cols).join("\n"))?;
         let until = Instant::now() + WATCH;
@@ -250,28 +256,54 @@ impl Live<'_> {
                 Err(RecvTimeoutError::Disconnected) => break false,
             }
         };
-        if !second || outcome.state == HostState::Failed {
-            return Ok(End::Allowed { device, outcome });
+        if !second {
+            return Ok(End::Allowed {
+                device,
+                outcome: outcome.into(),
+            });
         }
-        let question = [
-            format!(
-                "Another device scanned this code too. If {device} is not your iPhone or iPad, remove it: it can control this host's terminals."
-            ),
-            String::new(),
-            format!("Remove {device}? [y/N] "),
-        ];
+        if !outcome.added.any() {
+            outcome.notes.push(format!(
+                "Another device scanned this code too. This pairing gave {device} no new access."
+            ));
+            return Ok(End::Allowed {
+                device,
+                outcome: outcome.into(),
+            });
+        }
+        let earlier = outcome.added.earlier;
+        let mut why = format!(
+            "Another device scanned this code too. If {device} is not your iPhone or iPad, remove it: it can control this host's terminals."
+        );
+        if self.host.tailnet {
+            why.push(' ');
+            why.push_str(TAILSCALE_STAYS);
+        }
+        let question = if earlier {
+            format!("Remove what this pairing added for {device}? [y/N] ")
+        } else {
+            format!("Remove {device}? [y/N] ")
+        };
+        let question = [why, String::new(), question];
         screen.ask(&wrap(&question, cols).join("\n"))?;
         while !self.stop.load(Ordering::Relaxed) {
             let Some(answer) = screen.answer(TICK)? else {
                 continue;
             };
             if yes(&answer) {
-                let result = self.host.remove(&device);
-                return Ok(End::Removed { device, result });
+                let result = self.host.remove(&device, &outcome.added);
+                return Ok(End::Removed {
+                    device,
+                    earlier,
+                    result,
+                });
             }
             break;
         }
-        Ok(End::Allowed { device, outcome })
+        Ok(End::Allowed {
+            device,
+            outcome: outcome.into(),
+        })
     }
 
     fn draw(&self, screen: &Screen<'_>, phase: &Phase) -> R<()> {
@@ -293,19 +325,14 @@ impl Live<'_> {
                     screen.show(&format!("{}{}", qr.text, text(&lines)))?;
                 } else {
                     let why = format!(
-                        "This window is too small for the QR code, which needs {} columns and {} rows. Enlarge the window or make its text smaller, or open this link on your iPhone or iPad:",
+                        "This window is too small for the QR code, which needs {} columns and {} rows. Enlarge the window or make its text smaller, or open the link below on your iPhone or iPad. If the app asks for an update, `thurm pair --link` gives a link for older apps.",
                         qr.cols,
                         qr.rows + wrap(&lines, qr.cols).len()
                     );
-                    // A link carries everything, for apps that do not know short codes. Not
-                    // wrapped, so that it copies as one line.
-                    let link = PairingPayload {
-                        pair: Some(ticket.clone()),
-                        ..self.payload.clone()
-                    }
-                    .to_link()?;
+                    // Last, so that a very small window still shows it, and not wrapped, so that it
+                    // copies as one line.
                     screen.show(&format!(
-                        "{}\n\n{link}\n\n{}",
+                        "{}\n\n{}\n\n{code}",
                         text(&[why]),
                         text(&lines[1..])
                     ))?;

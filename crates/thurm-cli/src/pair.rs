@@ -28,7 +28,7 @@ use thurm_proto::{Request, Response, TailscaleStatus};
 use thurm_remote::pairing::{PairingIroh, PairingPayload, PairingTailnet, PendingPushRevokes};
 
 use admit::{Daemon as _, Host};
-use live::{End, Live};
+use live::{End, Live, TAILSCALE_STAYS};
 use term::Qr;
 
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
@@ -128,16 +128,23 @@ pub fn run(
             }
             ExitCode::from(u8::from(outcome.state == HostState::Failed))
         }
-        End::Removed { device, result } => match result {
-            Ok(()) => {
-                println!("{device} was removed. Run `thurm pair` for a new code.");
-                ExitCode::FAILURE
+        End::Removed {
+            device,
+            earlier,
+            result,
+        } => {
+            match result {
+                Ok(()) if earlier => println!(
+                    "What this pairing added for {device} was removed. The access it had before stays."
+                ),
+                Ok(()) => println!("{device} was removed. Run `thurm pair` for a new code."),
+                Err(why) => eprintln!("thurm: {device} was not removed completely: {why}"),
             }
-            Err(why) => {
-                eprintln!("thurm: {device} was not removed completely: {why}");
-                ExitCode::FAILURE
+            if routes.tailnet.is_some() {
+                println!("{TAILSCALE_STAYS}");
             }
-        },
+            ExitCode::FAILURE
+        }
         End::Declined { device } => {
             println!("{device} was not allowed. Nothing was changed.");
             ExitCode::FAILURE
@@ -421,9 +428,17 @@ fn ssh_route(address: Option<&(String, u16)>, key_dir: &Path) -> Result<SshRoute
             22,
         ),
     };
-    // A public address may not lead back here from inside its own network.
-    let answers = sshd_answers(&host, port)
-        || (address.is_some() && [port, 22].iter().any(|p| sshd_answers("127.0.0.1", *p)));
+    let answers = match probe(&host, port) {
+        Probe::Ssh => true,
+        Probe::Other => false,
+        // A public address may not lead back here from inside its own network.
+        Probe::Unreachable => {
+            address.is_some()
+                && [port, 22]
+                    .iter()
+                    .any(|p| probe("127.0.0.1", *p) == Probe::Ssh)
+        }
+    };
     if !answers {
         return Err(format!(
             "SSH: {turn_on} (none answers at {host} port {port}), or give its address with `thurm pair --address HOST:PORT`."
@@ -486,17 +501,35 @@ fn default_address() -> Option<IpAddr> {
         })
 }
 
-fn sshd_answers(host: &str, port: u16) -> bool {
-    let greets = |addr: SocketAddr| {
-        let mut stream = TcpStream::connect_timeout(&addr, SSHD_TIMEOUT).ok()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Probe {
+    Unreachable,
+    /// Something that is not an SSH server.
+    Other,
+    Ssh,
+}
+
+/// What answers at the addresses of `host`, an SSH server if any does.
+fn probe(host: &str, port: u16) -> Probe {
+    let greets = |mut stream: &TcpStream| {
         stream.set_read_timeout(Some(SSHD_TIMEOUT)).ok()?;
         let mut start = [0u8; 4];
         stream.read_exact(&mut start).ok()?;
         (&start == b"SSH-").then_some(())
     };
-    (host, port)
-        .to_socket_addrs()
-        .is_ok_and(|mut addrs| addrs.any(|addr| greets(addr).is_some()))
+    let probe = |addr: SocketAddr| match TcpStream::connect_timeout(&addr, SSHD_TIMEOUT) {
+        Err(_) => Probe::Unreachable,
+        Ok(stream) if greets(&stream).is_some() => Probe::Ssh,
+        Ok(_) => Probe::Other,
+    };
+    let mut best = Probe::Unreachable;
+    for addr in (host, port).to_socket_addrs().into_iter().flatten() {
+        best = best.max(probe(addr));
+        if best == Probe::Ssh {
+            break;
+        }
+    }
+    best
 }
 
 /// The fingerprints of the host keys sshd uses by default.
@@ -826,12 +859,12 @@ mod tests {
 
     #[test]
     fn ssh_is_offered_only_when_a_server_answers() {
-        let dir = std::env::temp_dir().join(format!("thurm-pair-keys-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = KeyDir::new();
+        let dir = dir.0.as_path();
         let address = |port| ("127.0.0.1".to_owned(), port);
         let sshd = address(server(b"SSH-2.0-OpenSSH_10.0\r\n"));
 
-        let err = ssh_route(Some(&sshd), &dir).unwrap_err();
+        let err = ssh_route(Some(&sshd), dir).unwrap_err();
         assert!(err.contains("keys"), "{err}");
         let blob = base64::engine::general_purpose::STANDARD.encode("a key");
         std::fs::write(
@@ -839,14 +872,42 @@ mod tests {
             format!("ssh-ed25519 {blob} root@box\n"),
         )
         .unwrap();
-        let route = ssh_route(Some(&sshd), &dir).unwrap();
+        let route = ssh_route(Some(&sshd), dir).unwrap();
         assert_eq!((route.host.as_str(), route.port), ("127.0.0.1", sshd.1));
         let [key] = &route.host_keys[..] else {
             panic!("{route:?}")
         };
         assert_eq!(key.len(), "SHA256:".len() + 43, "{key}");
 
-        assert!(!sshd_answers("127.0.0.1", server(b"HTTP/1.1 400\r\n")));
-        let _ = std::fs::remove_dir_all(&dir);
+        let web = server(b"HTTP/1.1 400\r\n");
+        assert_eq!(probe("127.0.0.1", web), Probe::Other);
+        assert!(ssh_route(Some(&address(web)), dir).is_err());
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(probe("127.0.0.1", port), Probe::Unreachable);
+    }
+
+    /// A new directory, gone with the test.
+    struct KeyDir(PathBuf);
+
+    impl KeyDir {
+        fn new() -> Self {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("thurm-pair-keys-{}-{now}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for KeyDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

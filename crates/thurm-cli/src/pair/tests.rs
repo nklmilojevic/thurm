@@ -35,11 +35,14 @@ struct FakeDaemon {
     revoked: Mutex<Vec<String>>,
     /// Saves a peer and then says it failed.
     fails_late: AtomicBool,
+    /// Its Iroh listener does not run.
+    down: AtomicBool,
 }
 
 impl Daemon for FakeDaemon {
     fn iroh(&self) -> Result<IrohStatus, String> {
         Ok(IrohStatus {
+            running: !self.down.load(Ordering::Relaxed),
             paired_peers: self
                 .peers
                 .lock()
@@ -188,6 +191,51 @@ fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A temporary home with `.ssh`.
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "thurm-pair-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        Self(home)
+    }
+
+    /// A host with this home, Iroh and SSH.
+    fn host<'a>(&self, daemon: &'a FakeDaemon) -> Host<'a> {
+        Host {
+            ssh: true,
+            home: self.0.clone(),
+            pending: PendingPushRevokes::new(self.0.join("pending.json")),
+            ..bare_host(daemon, false)
+        }
+    }
+
+    fn keys(&self) -> String {
+        std::fs::read_to_string(self.0.join(".ssh/authorized_keys")).unwrap_or_default()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// `thurm pair` on a host reached over Iroh and SSH.
 struct Session {
     pty: Pty,
@@ -195,7 +243,7 @@ struct Session {
     pairing: Arc<PairHost>,
     stop: Arc<AtomicBool>,
     daemon: Arc<FakeDaemon>,
-    home: PathBuf,
+    home: Home,
     live: Option<JoinHandle<End>>,
 }
 
@@ -209,16 +257,9 @@ impl Session {
         (cols, rows): (u16, u16),
         prepare: impl FnOnce(&Path, &FakeDaemon),
     ) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let home = std::env::temp_dir().join(format!(
-            "thurm-pair-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let home = Home::new();
         let daemon = Arc::new(FakeDaemon::default());
-        prepare(&home, &daemon);
+        prepare(&home.0, &daemon);
 
         let pty = Pty::new(cols, rows);
         let modes = pty.modes();
@@ -230,7 +271,7 @@ impl Session {
         let pairing = Arc::new(pairing);
         let stop = Arc::new(AtomicBool::new(false));
         let live = {
-            let (daemon, stop, home) = (daemon.clone(), stop.clone(), home.clone());
+            let (daemon, stop, home) = (daemon.clone(), stop.clone(), home.0.clone());
             let pairing = pairing.clone();
             let tty = pty.slave.try_clone().unwrap();
             std::thread::spawn(move || {
@@ -278,8 +319,9 @@ impl Session {
         let text = self.pty.text();
         let mut links: Vec<String> = text
             .match_indices(PairingPayload::URL_PREFIX)
+            .map(|(at, _)| text[at..].split(['\r', '\x1b']).next().unwrap().to_owned())
             // The last one may still be arriving.
-            .filter_map(|(at, _)| Some(text[at..].split_once('\r')?.0.to_owned()))
+            .filter(|link| decode(link).is_some())
             .collect();
         links.dedup();
         links
@@ -288,7 +330,7 @@ impl Session {
     /// The code shown after `earlier` others.
     fn ticket(&self, earlier: usize) -> PairTicket {
         let link = until("a code", || self.links().get(earlier).cloned());
-        PairingPayload::from_link(&link).unwrap().pair.unwrap()
+        decode(&link).unwrap()
     }
 
     fn types(&self, text: &str) {
@@ -296,7 +338,7 @@ impl Session {
     }
 
     fn authorized_keys(&self) -> String {
-        std::fs::read_to_string(self.home.join(".ssh/authorized_keys")).unwrap_or_default()
+        self.home.keys()
     }
 
     /// How it ended. The terminal is as it was before.
@@ -312,7 +354,7 @@ impl Session {
         assert_eq!(self.authorized_keys(), "");
         assert!(self.daemon.peers.lock().is_empty());
         assert!(self.daemon.revoked.lock().is_empty());
-        assert!(!self.home.join("pending.json").exists());
+        assert!(!self.home.0.join("pending.json").exists());
     }
 }
 
@@ -322,7 +364,6 @@ impl Drop for Session {
         if let Some(live) = self.live.take() {
             let _ = live.join();
         }
-        let _ = std::fs::remove_dir_all(&self.home);
     }
 }
 
@@ -426,6 +467,17 @@ fn device_key() -> String {
     format!("ecdsa-sha2-nistp256 {}", STANDARD.encode(blob))
 }
 
+/// The ticket in a short code.
+fn decode(link: &str) -> Option<PairTicket> {
+    let data = link.strip_prefix(PairingPayload::URL_PREFIX)?;
+    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(data)
+        .ok()?;
+    let code: ShortCode = serde_json::from_slice(&json).ok()?;
+    assert_eq!((code.v, code.name.as_str()), (ShortCode::VERSION, "box"));
+    Some(code.pair)
+}
+
 fn key_line(key: &str, name: &str) -> String {
     format!("restrict,port-forwarding {key} thurm-ios:{name}\n")
 }
@@ -436,7 +488,7 @@ fn write_keys(home: &Path, text: &str) {
 
 fn allowed(end: End) -> (String, Outcome) {
     match end {
-        End::Allowed { device, outcome } => (device, outcome),
+        End::Allowed { device, outcome } => (device, *outcome),
         other => panic!("{other:?}"),
     }
 }
@@ -616,10 +668,11 @@ fn a_read_only_authorized_keys_is_left_for_the_user() {
     session.sees("[y/N] ");
     session.types("y\n");
     let done = link.done();
-    assert_eq!(done.state, HostState::Manual);
-    assert!(done.message.unwrap().contains("box"));
+    assert_eq!(done.state, HostState::Added, "Iroh works");
+    assert!(done.message.unwrap().contains("add the key by hand"));
     let (_, outcome) = allowed(session.ends());
-    assert_eq!(outcome.routes, ["Iroh"], "the other route still works");
+    assert_eq!(outcome.routes, ["Iroh"]);
+    assert_eq!(outcome.added.key, None);
     let notes = outcome.notes.join("\n");
     let line = key_line(&phone.key, "iPhone");
     assert!(notes.contains(line.trim_end()), "{notes}");
@@ -686,17 +739,16 @@ fn a_renewed_code_replaces_the_one_shown() {
 }
 
 #[test]
-fn a_common_window_shows_the_short_code_and_a_small_one_the_full_link() {
+fn a_common_window_shows_the_code_and_a_small_one_its_link() {
     let session = Session::start(|_, _| {});
     session.sees("This window is too small for the QR code");
     let link = until("the link", || session.links().first().cloned());
-    let full = PairingPayload::from_link(&link).unwrap();
-    let ticket = full.pair.clone().unwrap();
-    assert_eq!(PairingPayload { pair: None, ..full }, payload());
+    let text = session.pty.text();
+    assert!(text.contains("`thurm pair --link`"), "{text}");
+    assert!(text.ends_with(&link), "nothing scrolls the link away");
 
     session.pty.resize(120, 40);
-    let code = ShortCode::new("box", ticket).to_link().unwrap();
-    let qr = Qr::new(&code, true).unwrap();
+    let qr = Qr::new(&link, true).unwrap();
     session.sees(&qr.text.replace('\n', "\r\n"));
     session.sees("It connects over Iroh and SSH.\r\nWaiting for your iPhone or iPad.");
     let text = session.pty.text();
@@ -704,9 +756,170 @@ fn a_common_window_shows_the_short_code_and_a_small_one_the_full_link() {
     assert!(!frame.contains("thurm://"));
 }
 
+/// Until the daemon's listener is back, the phone has nothing to connect to, but its access is
+/// there and can be removed.
+#[test]
+fn a_saved_peer_is_not_yet_a_route() {
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let daemon = FakeDaemon::default();
+    daemon.fails_late.store(true, Ordering::Relaxed);
+    daemon.down.store(true, Ordering::Relaxed);
+    let host = bare_host(&daemon, false);
+    let outcome = host.admit(&registration, false);
+    assert_eq!(outcome.state, HostState::Manual);
+    assert_eq!(outcome.routes, [""; 0]);
+    assert!(outcome.message.unwrap().contains("thurm iroh status"));
+    daemon.fails_late.store(false, Ordering::Relaxed);
+    host.remove("iPhone", &outcome.added).unwrap();
+    assert!(daemon.peers.lock().is_empty());
+
+    let outcome = std::thread::scope(|scope| {
+        let admitted = scope.spawn(|| bare_host(&daemon, false).admit(&registration, false));
+        until("the peer", || {
+            (!daemon.peers.lock().is_empty()).then_some(())
+        });
+        daemon.down.store(false, Ordering::Relaxed);
+        admitted.join().unwrap()
+    });
+    assert_eq!(outcome.state, HostState::Added, "it came back");
+}
+
+/// An SSH key and an Iroh peer of one name are one device, as revoking treats them.
+#[test]
+fn a_name_is_taken_in_either_store() {
+    let home = Home::new();
+    let phone = Phone::new();
+    let both = phone.registration("iPhone");
+    let (ssh, iroh) = both.split_once('\n').unwrap();
+    let parse = |text: &str| Registration::parse(text).unwrap();
+    let other = ("iPhone".to_owned(), "cd".repeat(32));
+    let daemon = FakeDaemon::default();
+    let host = home.host(&daemon);
+    let taken = |text: &str| host.taken(&parse(text)).unwrap().any();
+
+    write_keys(&home.0, &key_line(&device_key(), "iPhone"));
+    assert!(taken(iroh), "another phone's SSH key");
+    daemon.peers.lock().push(phone.peer("iPhone"));
+    assert!(!taken(iroh), "the same phone, by its Iroh peer");
+    assert!(taken(&both), "a different key");
+
+    write_keys(&home.0, "");
+    *daemon.peers.lock() = vec![other];
+    assert!(taken(ssh), "another phone's Iroh peer");
+    write_keys(&home.0, &key_line(&phone.key, "iPhone"));
+    assert!(!taken(ssh), "the same phone, by its SSH key");
+}
+
+/// The question says that the other device loses access: it must not keep a key on a route that is
+/// not in the code, and the phone must not lose what it had there.
+#[test]
+fn replace_covers_routes_that_are_not_in_the_code() {
+    let home = Home::new();
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let daemon = FakeDaemon::default();
+    write_keys(&home.0, &key_line(&device_key(), "iPhone"));
+    let host = Host {
+        ssh: false,
+        ..home.host(&daemon)
+    };
+    assert_eq!(host.admit(&registration, true).routes, ["Iroh"]);
+    assert_eq!(home.keys(), "");
+    assert_eq!(*daemon.revoked.lock(), ["iPhone"]);
+    assert_eq!(*daemon.peers.lock(), [phone.peer("iPhone")]);
+
+    write_keys(&home.0, &key_line(&device_key(), "iPhone"));
+    let host = Host {
+        iroh: false,
+        ..home.host(&daemon)
+    };
+    let outcome = host.admit(&registration, true);
+    assert_eq!(outcome.routes, ["SSH"]);
+    assert_eq!(home.keys(), key_line(&phone.key, "iPhone"));
+    assert_eq!(*daemon.peers.lock(), [phone.peer("iPhone")]);
+}
+
+/// Removing takes back what the pairing added, and nothing the phone or another one had.
+#[test]
+fn removing_keeps_earlier_access() {
+    let home = Home::new();
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let line = key_line(&phone.key, "iPhone");
+    let daemon = FakeDaemon::default();
+    let host = home.host(&daemon);
+
+    daemon.peers.lock().push(phone.peer("iPhone"));
+    let outcome = host.admit(&registration, false);
+    assert!(outcome.added.earlier && outcome.added.peer.is_none());
+    assert_eq!(home.keys(), line);
+    host.remove("iPhone", &outcome.added).unwrap();
+    assert_eq!(home.keys(), "");
+    assert_eq!(*daemon.peers.lock(), [phone.peer("iPhone")]);
+
+    daemon.peers.lock().clear();
+    write_keys(&home.0, &line);
+    let outcome = host.admit(&registration, false);
+    assert!(outcome.added.earlier && outcome.added.key.is_none());
+    // Another device takes the name before the answer.
+    let other = ("iPhone".to_owned(), "cd".repeat(32));
+    daemon.peers.lock().push(other.clone());
+    host.remove("iPhone", &outcome.added).unwrap();
+    assert_eq!(home.keys(), line);
+    assert_eq!(*daemon.peers.lock(), [other]);
+}
+
+#[test]
+fn an_unreadable_file_is_not_a_removed_key() {
+    let home = Home::new();
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let daemon = FakeDaemon::default();
+    let host = home.host(&daemon);
+    let outcome = host.admit(&registration, false);
+    // A link, since root reads everything.
+    let file = home.0.join(".ssh/authorized_keys");
+    std::fs::remove_file(&file).unwrap();
+    symlink("/nonexistent/keys", &file).unwrap();
+    let why = host.remove("iPhone", &outcome.added).unwrap_err();
+    assert!(why.contains("SSH key is still there"), "{why}");
+    assert!(daemon.peers.lock().is_empty(), "the rest is removed");
+}
+
+/// The line is one read for the terminal and more than one for the command.
+#[test]
+fn a_long_line_that_starts_like_yes_is_not_yes() {
+    let pty = Pty::new(80, 24);
+    let screen = Screen::open(pty.slave.as_fd(), pty.slave.as_fd()).unwrap();
+    screen.ask("? ").unwrap();
+    (&pty.master)
+        .write_all(format!("y{}no\n", " ".repeat(1100)).as_bytes())
+        .unwrap();
+    // macOS drops what does not fit a line, with its end.
+    if cfg!(target_os = "linux") {
+        let answer = until("an answer", || screen.answer(TICK).unwrap());
+        assert!(!yes(&answer), "{answer:?}");
+    } else {
+        assert!(
+            !screen
+                .answer(TICK * 4)
+                .unwrap()
+                .is_some_and(|answer| yes(&answer))
+        );
+    }
+}
+
 /// With its relay gone too, the host has no new code to show for a while.
 #[test]
 fn a_phone_that_left_takes_its_question_along() {
+    for declined in [false, true] {
+        phone_leaves(declined);
+    }
+}
+
+/// `declined`: the user refuses before this side hears that the phone left.
+fn phone_leaves(declined: bool) {
     let pty = Pty::new(80, 24);
     let (pairing, _) = PairHost::start(PairHostConfig {
         disable_relay: true,
@@ -718,6 +931,8 @@ fn a_phone_that_left_takes_its_question_along() {
     let phone = Phone::new();
     let daemon = FakeDaemon::default();
     std::thread::scope(|scope| {
+        // Ends the thread when a check below fails, or the scope would wait for it.
+        let _stop = StopOnDrop(&stop);
         let live = scope.spawn(|| {
             Live {
                 pairing: &pairing,
@@ -741,6 +956,10 @@ fn a_phone_that_left_takes_its_question_along() {
             }))
             .unwrap();
         sees("[y/N] ");
+        if declined {
+            (&pty.master).write_all(b"n\n").unwrap();
+            sees("iPhone left before you answered.");
+        }
         events.send(PairHostEvent::Disconnected).unwrap();
         sees("The phone left before it was added.");
         stop.store(true, Ordering::Relaxed);
@@ -757,9 +976,8 @@ fn a_route_that_works_is_not_a_failure() {
     let daemon = FakeDaemon::default();
     daemon.fails_late.store(true, Ordering::Relaxed);
     let outcome = bare_host(&daemon, false).admit(&registration, false);
-    assert_eq!(outcome.state, HostState::Added);
+    assert_eq!(outcome.state, HostState::Added, "it runs with the peer");
     assert_eq!(outcome.routes, ["Iroh"]);
-    assert!(outcome.message.unwrap().contains("not confirmed"));
 
     let other = ("iPhone".to_owned(), "cd".repeat(32));
     for (tailnet, state) in [(true, HostState::Added), (false, HostState::Failed)] {
@@ -804,8 +1022,15 @@ fn a_second_device_after_allow_offers_to_remove_the_first() {
         assert!(!session.authorized_keys().is_empty());
         session.types(answer);
         match session.ends() {
-            End::Removed { device, result } if removed => {
-                assert_eq!((device.as_str(), result), ("iPhone", Ok(())));
+            End::Removed {
+                device,
+                earlier,
+                result,
+            } if removed => {
+                assert_eq!(
+                    (device.as_str(), earlier, result),
+                    ("iPhone", false, Ok(()))
+                );
                 assert_eq!(session.authorized_keys(), "");
                 assert!(session.daemon.peers.lock().is_empty());
             }
@@ -815,6 +1040,29 @@ fn a_second_device_after_allow_offers_to_remove_the_first() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[test]
+fn a_second_device_does_not_cost_a_known_phone_its_access() {
+    let phone = Phone::new();
+    let mut session = Session::start(|home, daemon| {
+        write_keys(home, &key_line(&phone.key, "iPhone"));
+        daemon.peers.lock().push(phone.peer("iPhone"));
+    });
+    let ticket = session.ticket(0);
+    let link = phone.scan(&session, &ticket);
+    link.asks(phone.registration("iPhone"), false);
+    session.sees("[y/N] ");
+    session.types("y\n");
+    link.done();
+    let _other = Phone::new().scan(&session, &ticket);
+    let (_, outcome) = allowed(session.ends());
+    let notes = outcome.notes.join("\n");
+    assert!(notes.contains("no new access"), "{notes}");
+    assert!(!session.pty.text().contains("Remove "));
+    assert_eq!(session.authorized_keys(), key_line(&phone.key, "iPhone"));
+    assert_eq!(*session.daemon.peers.lock(), [phone.peer("iPhone")]);
+    assert!(session.daemon.revoked.lock().is_empty());
 }
 
 /// The phone's connection drops and it dials again with the same code.

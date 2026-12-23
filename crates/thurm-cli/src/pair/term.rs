@@ -142,7 +142,8 @@ impl<'a> Screen<'a> {
         self.write("\x1b[?25l")
     }
 
-    /// The line the user entered, if one comes within `wait`. Empty at the end of input.
+    /// The line the user entered, if one comes within `wait`. Empty at the end of input, and for a
+    /// line too long to be an answer.
     pub fn answer(&self, wait: Duration) -> io::Result<Option<String>> {
         let mut poll = libc::pollfd {
             fd: self.input.as_raw_fd(),
@@ -158,6 +159,7 @@ impl<'a> Screen<'a> {
         let mut line = [0u8; 1024];
         let n = unsafe { libc::read(poll.fd, line.as_mut_ptr().cast(), line.len()) };
         match usize::try_from(n) {
+            Ok(n) if n == line.len() && line[n - 1] != b'\n' => Ok(Some(String::new())),
             Ok(n) => Ok(Some(String::from_utf8_lossy(&line[..n]).trim().to_owned())),
             Err(_) => interrupted(),
         }

@@ -741,7 +741,7 @@ enum Cmd {
         action: iroh::IrohCmd,
     },
     /// Pair an iPhone or iPad with this host: scan the QR code with the Thurm app, then allow the
-    /// phone here. The code carries every route this host has: Tailscale, Iroh and SSH.
+    /// phone here. The phone gets every route this host has: Tailscale, Iroh and SSH.
     Pair {
         /// The name the phone shows (default: the daemon's name on the tailnet, else this
         /// machine's name).

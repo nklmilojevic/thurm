@@ -4,7 +4,7 @@
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thurm_client::Client;
 use thurm_iroh::pair::{HostState, REGISTRATION_PREFIX};
@@ -15,6 +15,8 @@ use thurm_remote::pairing::{
 use thurm_remote::{RemoteExec, SshError};
 
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a daemon that saved a peer may take to serve it: its Iroh helper restarts by itself.
+const IROH_RECOVERY: Duration = Duration::from_secs(4);
 /// This host in the record of pending push cleanups, whose other keys start with `remote:`.
 const LOCAL_KEY: &str = "local";
 /// The app cuts longer names, which would undo a suggested ending.
@@ -61,11 +63,21 @@ fn iroh_status<E: std::fmt::Display>(response: Result<Response, E>) -> Result<Ir
     }
 }
 
-struct Cleanup<'a>(&'a dyn Daemon);
+/// Revokes a device's name but keeps the Iroh peers in `keep`.
+struct Cleanup<'a> {
+    daemon: &'a dyn Daemon,
+    keep: Vec<String>,
+}
 
 impl PushCleanupClient for Cleanup<'_> {
     fn revoke_phone(&self, device: &str) -> Result<(), String> {
-        self.0.revoke_phone(device)
+        self.daemon.revoke_phone(device)?;
+        for peer in &self.keep {
+            self.daemon
+                .authorize_peer(device, peer)
+                .map_err(|e| format!("its earlier Iroh access was not restored: {e}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -150,6 +162,22 @@ pub struct Outcome {
     pub message: Option<String>,
     /// For the user of this host.
     pub notes: Vec<String>,
+    pub added: Added,
+}
+
+/// The credentials a pairing put on this host, which is all that removing the phone takes back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Added {
+    pub key: Option<DeviceKey>,
+    pub peer: Option<String>,
+    /// The phone had other access here before, which stays.
+    pub earlier: bool,
+}
+
+impl Added {
+    pub fn any(&self) -> bool {
+        self.key.is_some() || self.peer.is_some()
+    }
 }
 
 impl Outcome {
@@ -165,17 +193,26 @@ impl Outcome {
     }
 }
 
-/// Whether other devices have a phone's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What other devices with a phone's name have here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Taken {
-    key: bool,
-    peer: bool,
+    keys: Vec<DeviceKey>,
+    peers: Vec<String>,
 }
 
 impl Taken {
-    pub fn any(self) -> bool {
-        self.key || self.peer
+    pub fn any(&self) -> bool {
+        !self.keys.is_empty() || !self.peers.is_empty()
     }
+}
+
+/// An Iroh peer the daemon allows.
+struct Peer {
+    /// As `RevokePhone` compares it.
+    name: String,
+    id: String,
+    /// Allowed by the config file, which the daemon does not change.
+    fixed: bool,
 }
 
 /// The host a phone is added to. `tailnet`, `iroh` and `ssh` are the routes in the code.
@@ -198,19 +235,32 @@ impl Host<'_> {
             || (self.ssh && registration.key.is_some())
     }
 
-    pub fn taken(&self, registration: &Registration) -> Taken {
-        Taken {
-            key: registration.key.as_ref().is_some_and(|key| {
-                self.keys()
-                    .iter()
-                    .any(|k| k.device == key.device && k.key != key.key)
-            }),
-            peer: registration.peer.as_ref().is_some_and(|peer| {
-                self.peers()
-                    .iter()
-                    .any(|(name, id)| *name == registration.device && id != peer)
-            }),
+    /// Looks at both the SSH keys and the Iroh peers, since a name is revoked in both. A credential
+    /// of a kind the phone did not send is its own only when another one matches.
+    pub fn taken(&self, registration: &Registration) -> Result<Taken, String> {
+        let (mut mine, mut keys) = (false, Vec::new());
+        let named = |name: &str| name == registration.device;
+        for key in self.keys().into_iter().filter(|k| named(&k.device)) {
+            match &registration.key {
+                Some(own) if own.key == key.key => mine = true,
+                _ => keys.push(key),
+            }
         }
+        let mut peers = Vec::new();
+        for peer in self.peers()?.into_iter().filter(|p| named(&p.name)) {
+            if registration.peer.as_ref() == Some(&peer.id) {
+                mine = true;
+            } else {
+                peers.push(peer.id);
+            }
+        }
+        if mine && registration.key.is_none() {
+            keys.clear();
+        }
+        if mine && registration.peer.is_none() {
+            peers.clear();
+        }
+        Ok(Taken { keys, peers })
     }
 
     /// The first of `NAME-2`, `NAME-3`, … that no device has.
@@ -219,7 +269,7 @@ impl Host<'_> {
             .keys()
             .into_iter()
             .map(|k| k.device)
-            .chain(self.peers().into_iter().map(|(name, _)| name))
+            .chain(self.peers().unwrap_or_default().into_iter().map(|p| p.name))
             .collect();
         (2u32..)
             .map(|n| {
@@ -245,150 +295,221 @@ impl Host<'_> {
         self.keys().iter().any(|k| k.key == key.key)
     }
 
-    /// The names (as `RevokePhone` compares them) and ids of the Iroh peers.
-    fn peers(&self) -> Vec<(String, String)> {
-        self.daemon.iroh().map_or_else(|_| Vec::new(), named_peers)
+    fn peers(&self) -> Result<Vec<Peer>, String> {
+        self.daemon.iroh().map(named_peers)
     }
 
-    /// Adds the phone on the routes in the code. Call only once the user allowed it.
+    /// Revokes `device` by name, except for the paired Iroh peers `keep` picks.
+    fn cleanup(&self, device: &str, keep: impl Fn(&str) -> bool) -> Result<Cleanup<'_>, String> {
+        let keep = self
+            .peers()?
+            .into_iter()
+            .filter(|p| !p.fixed && p.name == device && keep(&p.id))
+            .map(|p| p.id)
+            .collect();
+        Ok(Cleanup {
+            daemon: self.daemon,
+            keep,
+        })
+    }
+
+    /// Adds the phone on the routes in the code. Call only once the user allowed it, with `replace`
+    /// when that was the question.
     pub fn admit(&self, registration: &Registration, replace: bool) -> Outcome {
         let device = &registration.device;
-        let taken = self.taken(registration);
         let mut out = Outcome {
             state: HostState::Failed,
             routes: Vec::new(),
             message: None,
             notes: Vec::new(),
+            added: Added::default(),
         };
         if self.tailnet {
             out.routes.push("Tailscale");
             out.state = HostState::Added;
         }
+        let refuse = |mut out: Outcome, why: String| {
+            out.message = Some(why.clone());
+            out.notes.push(why);
+            out
+        };
+        let (taken, before) = match (self.taken(registration), self.peers()) {
+            (Ok(taken), Ok(before)) => (taken, before),
+            (Err(e), _) | (_, Err(e)) => {
+                return refuse(out, format!("The Thurm daemon does not answer: {e}"));
+            }
+        };
         if taken.any() && !replace {
             let why = format!(
                 "Another device named {device} was just added, so nothing was changed. Pair again."
             );
-            out.message = Some(why.clone());
-            out.notes.push(why);
-            return out;
+            return refuse(out, why);
         }
+        let had_key = registration.key.as_ref().is_some_and(|k| self.has_key(k));
+        let had_peer = |id: &String| before.iter().any(|p| p.id == *id);
+        out.added.earlier = had_key || registration.peer.as_ref().is_some_and(had_peer);
+        let own_peer = |id: &str| registration.peer.as_deref() == Some(id);
+
         let mut problems = Vec::new();
         let mut by_hand = None;
-
+        let mut revoke = false;
         // The SSH key first: replacing one revokes the name, which would drop a peer added before.
         let exec = LocalExec(&self.home);
-        let mut revoke = false;
         if self.ssh
             && let Some(key) = &registration.key
         {
-            match pairing::authorize_with_push_cleanup(
+            let edited = pairing::authorize_with_push_cleanup(
                 &exec,
                 key,
                 "this host",
                 &self.pending,
                 LOCAL_KEY,
-                || Ok(Cleanup(self.daemon)),
-            ) {
-                Ok(_) => out.routes.push("SSH"),
+                || self.cleanup(device, own_peer),
+            );
+            let mut works = self.has_key(key);
+            match edited {
+                Ok(_) => works = true,
                 Err(PairingError::CleanupPending(why)) => {
-                    out.routes.push("SSH");
+                    works = true;
                     problems.push(why);
                 }
                 // The user added it by hand before.
-                Err(PairingError::NotWritable { .. }) if !taken.key && self.has_key(key) => {
-                    out.routes.push("SSH");
-                }
+                Err(PairingError::NotWritable { .. }) if taken.keys.is_empty() && works => {}
                 Err(PairingError::NotWritable { nixos }) => {
-                    by_hand = Some(add_by_hand(key, nixos, taken.key));
+                    works = false;
+                    by_hand = Some(add_by_hand(key, nixos, !taken.keys.is_empty()));
                 }
-                Err(e) => {
-                    if self.has_key(key) {
-                        out.routes.push("SSH");
-                    }
-                    problems.push(format!("SSH: {e}"));
-                }
+                Err(e) => problems.push(format!("SSH: {e}")),
             }
-        } else if taken.key {
-            match pairing::revoke(&exec, device) {
-                Ok(()) => revoke = true,
-                Err(e) => {
-                    problems.push(format!("The other {device}'s SSH key is still there: {e}"))
+            if works {
+                out.routes.push("SSH");
+                out.added.key = (!had_key).then(|| key.clone());
+            }
+        } else {
+            revoke = !taken.keys.is_empty();
+            for key in &taken.keys {
+                if let Err(e) = pairing::revoke_key(&exec, key) {
+                    problems.push(format!("The other {device}'s SSH key is still there: {e}"));
                 }
             }
         }
 
-        revoke |= self.taken(registration).peer;
-        let revoked = if revoke {
-            self.daemon.revoke_phone(device)
-        } else {
-            Ok(())
+        // Again, now that replacing an SSH key may have revoked the name.
+        let left = self.taken(registration);
+        let cleared = match &left {
+            Err(e) => Err(format!("The Thurm daemon does not answer: {e}")),
+            Ok(left) if !replace && !left.peers.is_empty() => Err(format!(
+                "Another device named {device} was just added over Iroh, so this one was not. Pair again."
+            )),
+            Ok(left) if revoke || !left.peers.is_empty() => self
+                .cleanup(device, own_peer)
+                .and_then(|c| c.revoke_phone(device))
+                .map_err(|e| format!("The other {device} was not removed: {e}")),
+            Ok(_) => Ok(()),
         };
-        match (&registration.peer, revoked) {
-            (_, Err(e)) => problems.push(format!("The other {device} was not removed: {e}")),
-            (Some(peer), Ok(())) if self.iroh => match self.daemon.authorize_peer(device, peer) {
-                Ok(status) => {
+        let mut recovering = false;
+        match (&registration.peer, cleared) {
+            (_, Err(why)) => problems.push(why),
+            (Some(peer), Ok(())) if self.iroh => {
+                let (saved, serving, error) = self.authorize_peer(device, peer);
+                if saved && !had_peer(peer) {
+                    out.added.peer = Some(peer.clone());
+                }
+                if serving {
                     out.routes.insert(usize::from(self.tailnet), "Iroh");
-                    if named_peers(status)
+                } else if saved {
+                    recovering = true;
+                    problems.push(format!(
+                        "Iroh is not running on {} right now. Connect once `thurm iroh status` there says it runs.",
+                        self.name
+                    ));
+                }
+                problems.extend(error.map(|e| format!("Iroh: {e}")));
+                if self.peers().is_ok_and(|peers| {
+                    peers
                         .iter()
-                        .any(|(name, id)| name == device && id != peer)
-                    {
-                        out.notes.push(format!(
-                            "Another device named {device} is still allowed by [[iroh.listen.peers]] in config.toml. Remove it there."
-                        ));
-                    }
+                        .any(|p| p.fixed && p.name == *device && p.id != *peer)
+                }) {
+                    out.notes.push(format!(
+                        "Another device named {device} is still allowed by [[iroh.listen.peers]] in config.toml. Remove it there."
+                    ));
                 }
-                Err(e) => {
-                    // It can fail after it saved the peer.
-                    if self.peers().iter().any(|(_, id)| id == peer) {
-                        out.routes.insert(usize::from(self.tailnet), "Iroh");
-                    }
-                    problems.push(format!("Iroh: {e}"));
-                }
-            },
+            }
             _ => {}
         }
 
-        out.state = match &by_hand {
-            Some(_) => HostState::Manual,
-            None if out.routes.is_empty() => HostState::Failed,
-            None => HostState::Added,
+        out.state = if !out.routes.is_empty() {
+            HostState::Added
+        } else if by_hand.is_some() || recovering {
+            HostState::Manual
+        } else {
+            HostState::Failed
         };
-        out.message = match &by_hand {
-            Some(_) => Some(format!(
-                "Add the SSH key by hand: {} shows what to add.",
+        let mut message = problems.clone();
+        if by_hand.is_some() {
+            message.push(format!(
+                "For SSH, add the key by hand: {} shows what to add.",
                 self.name
-            )),
-            None => (!problems.is_empty()).then(|| problems.join(" ")),
-        };
+            ));
+        }
+        out.message = (!message.is_empty()).then(|| message.join(" "));
         out.notes.splice(0..0, problems);
         out.notes.extend(by_hand);
         out
     }
 
-    /// Takes `device` off this host again.
-    pub fn remove(&self, device: &str) -> Result<(), String> {
-        let key = match pairing::revoke(&LocalExec(&self.home), device) {
-            // A key added by hand is the user's to remove too.
-            Err(PairingError::NotWritable { .. })
-                if !self.keys().iter().any(|k| k.device == device) =>
-            {
-                Ok(())
-            }
-            other => other.map_err(|e| format!("its SSH key is still there: {e}")),
+    /// Whether the daemon saved the peer, whether it serves it, and what went wrong.
+    fn authorize_peer(&self, device: &str, peer: &str) -> (bool, bool, Option<String>) {
+        let (mut status, error) = match self.daemon.authorize_peer(device, peer) {
+            Ok(status) => (Ok(status), None),
+            // It can fail after it saved the peer.
+            Err(e) => (self.daemon.iroh(), Some(e)),
         };
+        let until = Instant::now() + IROH_RECOVERY;
+        let mut saved = false;
+        loop {
+            if let Ok(status) = status {
+                let serving = status.running;
+                saved = named_peers(status).iter().any(|p| p.id == peer);
+                if serving && saved {
+                    return (true, true, None);
+                }
+            }
+            if !saved || Instant::now() >= until {
+                return (saved, false, error);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            status = self.daemon.iroh();
+        }
+    }
+
+    /// Takes back what a pairing added for `device`.
+    pub fn remove(&self, device: &str, added: &Added) -> Result<(), String> {
+        let key = added.key.as_ref().map_or(Ok(()), |key| {
+            pairing::revoke_key(&LocalExec(&self.home), key)
+                .map_err(|e| format!("its SSH key is still there: {e}"))
+        });
+        // By name, which also ends its open connections.
         let peer = self
-            .daemon
-            .revoke_phone(device)
+            .cleanup(device, |id| added.peer.as_deref() != Some(id))
+            .and_then(|c| c.revoke_phone(device))
             .map_err(|e| format!("the daemon did not remove it: {e}"));
-        key.and(peer)
+        match (key, peer) {
+            (Err(key), Err(peer)) => Err(format!("{key}; {peer}")),
+            (key, peer) => key.and(peer),
+        }
     }
 }
 
-fn named_peers(status: IrohStatus) -> Vec<(String, String)> {
+fn named_peers(status: IrohStatus) -> Vec<Peer> {
     status
         .paired_peers
         .into_iter()
-        .filter_map(|p| Some((p.name?.replace(' ', "-"), p.endpoint_id)))
+        .map(|p| Peer {
+            name: p.name.unwrap_or_default().replace(' ', "-"),
+            id: p.endpoint_id,
+            fixed: p.source != "paired",
+        })
         .collect()
 }
 
