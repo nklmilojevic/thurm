@@ -56,16 +56,27 @@ impl Qr {
 
     /// Whether the code and `lines` of text under it are visible at once.
     pub fn fits(&self, size: Size, lines: &[String]) -> bool {
-        self.cols <= size.cols && self.rows + rows(lines, size.cols) <= size.rows
+        self.cols <= size.cols && self.rows + wrap(lines, size.cols).len() <= size.rows
     }
 }
 
-/// The rows `lines` take, wrapped at `cols`.
-pub fn rows(lines: &[String], cols: usize) -> usize {
-    lines
-        .iter()
-        .map(|l| l.chars().count().div_ceil(cols.max(1)).max(1))
-        .sum()
+/// `lines` broken between words to fit `cols`.
+pub fn wrap(lines: &[String], cols: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        let mut row = String::new();
+        for word in line.split(' ') {
+            if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > cols {
+                out.push(std::mem::take(&mut row));
+            }
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+        out.push(row);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,7 +269,24 @@ mod tests {
             },
             &text
         ));
-        let wrapped = ["x".repeat(qr.cols + 1), "Waiting".to_owned()];
+        let wrapped = [
+            format!("Scan {}", "x".repeat(qr.cols)),
+            "Waiting".to_owned(),
+        ];
         assert!(!qr.fits(size, &wrapped));
+    }
+
+    #[test]
+    fn text_wraps_between_words() {
+        let lines = [
+            "Allow it? [y/N] ".to_owned(),
+            String::new(),
+            "abcdefgh ij".into(),
+        ];
+        assert_eq!(wrap(&lines, 80), lines);
+        assert_eq!(
+            wrap(&lines, 6),
+            ["Allow", "it?", "[y/N] ", "", "abcdefgh", "ij"]
+        );
     }
 }

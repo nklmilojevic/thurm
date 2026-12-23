@@ -174,7 +174,7 @@ fn print_code(payload: &PairingPayload, routes: &Routes) -> Result<(), Box<dyn s
         .filter(|size| !qr.fits(*size, &[]));
     if too_small.is_some() {
         println!(
-            "This window is too small for the QR code, which needs {} columns and {} rows. Open this link on your iPhone or iPad:",
+            "This window is too small for the QR code, which needs {} columns and {} rows. Enlarge the window or make its text smaller and run this again, or open this link on your iPhone or iPad:",
             qr.cols, qr.rows
         );
     } else {

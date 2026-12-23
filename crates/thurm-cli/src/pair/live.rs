@@ -9,7 +9,7 @@ use thurm_iroh::pair::{HostProgress, HostState, PairEnd, PairHost, PairHostEvent
 use thurm_remote::pairing::PairingPayload;
 
 use super::admit::{Host, Outcome, Registration};
-use super::term::{Qr, Screen};
+use super::term::{Qr, Screen, wrap};
 
 const TICK: Duration = Duration::from_millis(50);
 
@@ -215,29 +215,35 @@ impl Live<'_> {
     }
 
     fn draw(&self, screen: &Screen<'_>, phase: &Phase) -> R<()> {
+        let size = screen.size();
+        let text = |lines: &[String]| wrap(lines, size.cols).join("\n");
         match phase {
             Phase::Waiting { link, status } if !link.is_empty() => {
                 let qr = Qr::new(link, self.color)?;
-                let size = screen.size();
-                let mut lines = vec![
+                let lines = [
                     "Scan this with the Thurm app on your iPhone or iPad.".to_owned(),
                     self.reach.to_owned(),
                     status.clone(),
                 ];
-                let code = if qr.fits(size, &lines) {
-                    qr.text.as_str()
+                if qr.fits(size, &lines) {
+                    screen.show(&format!("{}{}", qr.text, text(&lines)))?;
                 } else {
-                    let needs = qr.rows + super::term::rows(&lines, qr.cols);
-                    lines[0] = format!(
-                        "This window is too small for the QR code, which needs {} columns and {needs} rows. Enlarge it, or open this link on your iPhone or iPad:",
-                        qr.cols
+                    let why = format!(
+                        "This window is too small for the QR code, which needs {} columns and {} rows. Enlarge the window or make its text smaller, or open this link on your iPhone or iPad:",
+                        qr.cols,
+                        qr.rows + wrap(&lines, qr.cols).len()
                     );
-                    lines.insert(1, format!("\n{link}\n"));
-                    ""
-                };
-                screen.show(&format!("{code}{}", lines.join("\n")))?;
+                    // Not wrapped, so that it copies as one line.
+                    screen.show(&format!(
+                        "{}\n\n{link}\n\n{}",
+                        text(&[why]),
+                        text(&lines[1..])
+                    ))?;
+                }
             }
-            Phase::Waiting { status, .. } | Phase::Connected { status } => screen.show(status)?,
+            Phase::Waiting { status, .. } | Phase::Connected { status } => {
+                screen.show(&text(std::slice::from_ref(status)))?;
+            }
             Phase::Asking {
                 registration,
                 replace,
@@ -251,9 +257,8 @@ impl Live<'_> {
                 } else {
                     format!("{device} wants to connect to this host and control its terminals.")
                 };
-                screen.ask(&format!(
-                    "{what}\n\nAllow {device} to use this host? [y/N] "
-                ))?;
+                let question = format!("Allow {device} to use this host? [y/N] ");
+                screen.ask(&text(&[what, String::new(), question]))?;
             }
         }
         Ok(())
