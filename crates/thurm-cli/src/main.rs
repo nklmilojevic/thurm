@@ -740,14 +740,18 @@ enum Cmd {
         #[command(subcommand)]
         action: iroh::IrohCmd,
     },
-    /// Pair the phone with this host directly: a QR code (and link) for the Thurm app, with this
-    /// daemon's Tailscale address. Needs `thurm tailscale on`; the phone connects over Tailscale,
-    /// signed in to the same account.
+    /// Pair an iPhone or iPad with this host: scan the QR code with the Thurm app, then allow the
+    /// phone here. The code carries every route this host has: Tailscale, Iroh and SSH.
     Pair {
-        /// The name the phone shows (default: the daemon's name on the tailnet).
+        /// The name the phone shows (default: the daemon's name on the tailnet, else this
+        /// machine's name).
         #[arg(long)]
         name: Option<String>,
-        /// Print only the link, no QR code.
+        /// The address the phone reaches this machine's SSH server at (default: this machine's
+        /// address on its default network, port 22).
+        #[arg(long, value_name = "HOST[:PORT]")]
+        address: Option<String>,
+        /// Print only the link, no QR code. The phone is then added by hand.
         #[arg(long)]
         link: bool,
     },
@@ -3009,7 +3013,11 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Iroh { action } => return iroh::run_connected(c, action, json),
         Cmd::Share(args) => return share::run(c, args, json),
         Cmd::Whoami => return tailscale::whoami(c, json),
-        Cmd::Pair { name, link } => return pair::run(c, name, link, json),
+        Cmd::Pair {
+            name,
+            address,
+            link,
+        } => return pair::run(c, name, address.as_deref(), link, json),
         Cmd::Reload => {
             c.request(Request::ReloadConfig)?;
             println!("configuration reloaded");

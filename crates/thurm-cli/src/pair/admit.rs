@@ -1,0 +1,361 @@
+//! What allowing a phone changes on this host: its SSH key in `authorized_keys` and its Iroh peer
+//! in the daemon.
+
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use thurm_client::Client;
+use thurm_iroh::pair::{HostState, REGISTRATION_PREFIX};
+use thurm_proto::{IrohStatus, Request, Response};
+use thurm_remote::pairing::{
+    self, DeviceKey, KEY_OPTIONS, PairingError, PendingPushRevokes, PushCleanupClient,
+};
+use thurm_remote::{RemoteExec, SshError};
+
+const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
+/// This host in the record of pending push cleanups, whose other keys start with `remote:`.
+const LOCAL_KEY: &str = "local";
+const MAX_NAME: usize = 128;
+
+/// The daemon's part in adding a phone.
+pub trait Daemon {
+    fn iroh(&self) -> Result<IrohStatus, String>;
+    /// Drops the phones named `device`: connections, push registrations and Iroh peers.
+    fn revoke_phone(&self, device: &str) -> Result<(), String>;
+    fn authorize_peer(&self, name: &str, endpoint_id: &str) -> Result<IrohStatus, String>;
+}
+
+impl Daemon for Client {
+    fn iroh(&self) -> Result<IrohStatus, String> {
+        iroh_status(self.request_timeout(Request::IrohStatus, Some(DAEMON_TIMEOUT)))
+    }
+
+    fn revoke_phone(&self, device: &str) -> Result<(), String> {
+        let request = Request::RevokePhone {
+            name: device.to_owned(),
+        };
+        match self.request_timeout(request, Some(DAEMON_TIMEOUT)) {
+            Ok(Response::Ok) => Ok(()),
+            Ok(_) => Err("unexpected response".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn authorize_peer(&self, name: &str, endpoint_id: &str) -> Result<IrohStatus, String> {
+        let request = Request::IrohAuthorizePeer {
+            name: name.to_owned(),
+            endpoint_id: endpoint_id.to_owned(),
+        };
+        iroh_status(self.request_timeout(request, Some(DAEMON_TIMEOUT)))
+    }
+}
+
+fn iroh_status<E: std::fmt::Display>(response: Result<Response, E>) -> Result<IrohStatus, String> {
+    match response {
+        Ok(Response::IrohStatus(status)) => Ok(status),
+        Ok(_) => Err("unexpected response".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+struct Cleanup<'a>(&'a dyn Daemon);
+
+impl PushCleanupClient for Cleanup<'_> {
+    fn revoke_phone(&self, device: &str) -> Result<(), String> {
+        self.0.revoke_phone(device)
+    }
+}
+
+/// Runs scripts on this machine, in a process group of their own: Ctrl-C must not cut an edit of
+/// `authorized_keys` short.
+struct LocalExec<'a>(&'a PathBuf);
+
+impl RemoteExec for LocalExec<'_> {
+    /// The scripts in `pairing` bound their own waits and read no input.
+    fn run(
+        &self,
+        script: &str,
+        args: &[&str],
+        _input: Option<&[u8]>,
+        _timeout: Duration,
+    ) -> Result<String, SshError> {
+        let out = Command::new("/bin/sh")
+            .args(["-c", script, "thurm"])
+            .args(args)
+            .env("THURM_HOME", self.0)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .output()
+            .map_err(|e| SshError::Attention(format!("sh: {e}")))?;
+        match out.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            code => Err(SshError::Remote {
+                code: code.unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+        }
+    }
+}
+
+/// What a phone asks to be added with: an SSH key line, a `thurm-iroh:` line, or both under one
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub device: String,
+    pub key: Option<DeviceKey>,
+    pub peer: Option<String>,
+}
+
+impl Registration {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (mut key, mut peer) = (None, None);
+        let mut device: Option<String> = None;
+        for line in text.trim().lines() {
+            let name = if let Some(rest) = line.strip_prefix(REGISTRATION_PREFIX) {
+                let (id, name) = rest.split_once(' ')?;
+                pairing::validate_device_name(name).ok()?;
+                let id = thurm_config::validate_iroh_endpoint_id(id).ok()?;
+                if peer.replace(id).is_some() {
+                    return None;
+                }
+                name.to_owned()
+            } else {
+                let parsed = DeviceKey::parse(line).ok()?;
+                let name = parsed.device.clone();
+                if key.replace(parsed).is_some() {
+                    return None;
+                }
+                name
+            };
+            if device.get_or_insert_with(|| name.clone()) != &name {
+                return None;
+            }
+        }
+        // The user approves by this name: nothing in it may hide or reorder text.
+        let device = device.filter(|d| d.chars().all(|c| c.is_ascii_graphic()))?;
+        Some(Self { device, key, peer })
+    }
+}
+
+/// How adding a phone went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub state: HostState,
+    /// The routes the phone can use now.
+    pub routes: Vec<&'static str>,
+    /// For the phone, which shows it.
+    pub message: Option<String>,
+    /// For the user of this host.
+    pub notes: Vec<String>,
+}
+
+/// Whether other devices have a phone's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Taken {
+    key: bool,
+    peer: bool,
+}
+
+impl Taken {
+    pub fn any(self) -> bool {
+        self.key || self.peer
+    }
+}
+
+/// The host a phone is added to. `tailnet`, `iroh` and `ssh` are the routes in the code.
+pub struct Host<'a> {
+    pub name: String,
+    pub tailnet: bool,
+    pub iroh: bool,
+    pub ssh: bool,
+    pub daemon: &'a dyn Daemon,
+    /// Holds `.ssh/authorized_keys`.
+    pub home: PathBuf,
+    pub pending: PendingPushRevokes,
+}
+
+impl Host<'_> {
+    /// Whether `registration` has what one of the routes needs.
+    pub fn usable(&self, registration: &Registration) -> bool {
+        self.tailnet
+            || (self.iroh && registration.peer.is_some())
+            || (self.ssh && registration.key.is_some())
+    }
+
+    pub fn taken(&self, registration: &Registration) -> Taken {
+        Taken {
+            key: registration.key.as_ref().is_some_and(|key| {
+                self.keys()
+                    .iter()
+                    .any(|k| k.device == key.device && k.key != key.key)
+            }),
+            peer: registration.peer.as_ref().is_some_and(|peer| {
+                self.peers()
+                    .iter()
+                    .any(|(name, id)| *name == registration.device && id != peer)
+            }),
+        }
+    }
+
+    /// The first of `NAME-2`, `NAME-3`, … that no device has.
+    pub fn free_name(&self, device: &str) -> String {
+        let used: Vec<String> = self
+            .keys()
+            .into_iter()
+            .map(|k| k.device)
+            .chain(self.peers().into_iter().map(|(name, _)| name))
+            .collect();
+        (2u32..)
+            .map(|n| {
+                let suffix = format!("-{n}");
+                let end = device.floor_char_boundary(MAX_NAME - suffix.len());
+                format!("{}{suffix}", &device[..end])
+            })
+            .find(|name| !used.contains(name))
+            .unwrap_or_default()
+    }
+
+    /// Thurm's device keys. An unreadable file has none here, and the edit refuses it too.
+    fn keys(&self) -> Vec<DeviceKey> {
+        std::fs::read_to_string(self.home.join(".ssh/authorized_keys"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(KEY_OPTIONS)?.strip_prefix(' '))
+            .filter_map(|line| DeviceKey::parse(line).ok())
+            .collect()
+    }
+
+    /// The names (as `RevokePhone` compares them) and ids of the Iroh peers.
+    fn peers(&self) -> Vec<(String, String)> {
+        self.daemon.iroh().map_or_else(|_| Vec::new(), named_peers)
+    }
+
+    /// Adds the phone on the routes in the code. Call only once the user allowed it.
+    pub fn admit(&self, registration: &Registration, replace: bool) -> Outcome {
+        let device = &registration.device;
+        let taken = self.taken(registration);
+        let mut out = Outcome {
+            state: HostState::Failed,
+            routes: Vec::new(),
+            message: None,
+            notes: Vec::new(),
+        };
+        if taken.any() && !replace {
+            let why = format!("Another device named {device} was just added. Pair again.");
+            out.message = Some(why.clone());
+            out.notes.push(why);
+            return out;
+        }
+        if self.tailnet {
+            out.routes.push("Tailscale");
+        }
+        let mut problems = Vec::new();
+        let mut by_hand = None;
+
+        // The SSH key first: replacing one revokes the name, which would drop a peer added before.
+        let exec = LocalExec(&self.home);
+        let mut revoke = false;
+        if self.ssh
+            && let Some(key) = &registration.key
+        {
+            match pairing::authorize_with_push_cleanup(
+                &exec,
+                key,
+                "this host",
+                &self.pending,
+                LOCAL_KEY,
+                || Ok(Cleanup(self.daemon)),
+            ) {
+                Ok(_) => out.routes.push("SSH"),
+                Err(PairingError::CleanupPending(why)) => {
+                    out.routes.push("SSH");
+                    problems.push(why);
+                }
+                Err(PairingError::NotWritable { nixos }) => {
+                    by_hand = Some(add_by_hand(key, nixos, taken.key));
+                }
+                Err(e) => problems.push(format!("SSH: {e}")),
+            }
+        } else if taken.key {
+            match pairing::revoke(&exec, device) {
+                Ok(()) => revoke = true,
+                Err(e) => {
+                    problems.push(format!("The other {device}'s SSH key is still there: {e}"))
+                }
+            }
+        }
+
+        revoke |= self.taken(registration).peer;
+        let revoked = if revoke {
+            self.daemon.revoke_phone(device)
+        } else {
+            Ok(())
+        };
+        match (&registration.peer, revoked) {
+            (_, Err(e)) => problems.push(format!("The other {device} was not removed: {e}")),
+            (Some(peer), Ok(())) if self.iroh => match self.daemon.authorize_peer(device, peer) {
+                Ok(status) => {
+                    out.routes.insert(usize::from(self.tailnet), "Iroh");
+                    if named_peers(status)
+                        .iter()
+                        .any(|(name, id)| name == device && id != peer)
+                    {
+                        out.notes.push(format!(
+                            "Another device named {device} is still allowed by [[iroh.listen.peers]] in config.toml. Remove it there."
+                        ));
+                    }
+                }
+                Err(e) => problems.push(format!("Iroh: {e}")),
+            },
+            _ => {}
+        }
+
+        out.state = match &by_hand {
+            Some(_) => HostState::Manual,
+            None if out.routes.is_empty() => HostState::Failed,
+            None => HostState::Added,
+        };
+        out.message = match &by_hand {
+            Some(_) => Some(format!(
+                "Add the SSH key by hand: {} shows what to add.",
+                self.name
+            )),
+            None => (!problems.is_empty()).then(|| problems.join(" ")),
+        };
+        out.notes.splice(0..0, problems);
+        out.notes.extend(by_hand);
+        out
+    }
+}
+
+fn named_peers(status: IrohStatus) -> Vec<(String, String)> {
+    status
+        .paired_peers
+        .into_iter()
+        .filter_map(|p| Some((p.name?.replace(' ', "-"), p.endpoint_id)))
+        .collect()
+}
+
+fn add_by_hand(key: &DeviceKey, nixos: bool, replaces: bool) -> String {
+    let device = &key.device;
+    let mut text = if nixos {
+        format!(
+            "Thurm cannot change ~/.ssh/authorized_keys here. For SSH, add {device}'s key to your NixOS configuration:\n\n{}",
+            pairing::nixos_snippet(key)
+        )
+    } else {
+        format!(
+            "Thurm cannot change ~/.ssh/authorized_keys here. For SSH, add this line to it:\n\n{}",
+            key.line()
+        )
+    };
+    if replaces {
+        text.push_str(&format!(
+            "\n\nRemove the other line that ends in {}{device}.",
+            pairing::COMMENT_PREFIX
+        ));
+    }
+    text
+}
