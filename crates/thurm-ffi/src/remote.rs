@@ -1116,6 +1116,9 @@ enum Call {
     /// The devices with a key on `name`.
     PairedDevices {
         name: String,
+        /// Answer `[{device, key}]` instead of the names.
+        #[serde(default)]
+        keys: bool,
     },
     /// Whether this Mac's `thurm` is found, and speaks our protocol, from the environment sshd
     /// gives a login (Pair iPhone's check of the command-line tool).
@@ -2289,8 +2292,15 @@ fn call(c: Call) -> Result<Value, String> {
             pairing::revoke(&ep.ssh, &device).map_err(|e| e.to_string())?;
             json!("Ok")
         }
-        Call::PairedDevices { name } => {
+        Call::PairedDevices { name, keys } => {
             let ep = ssh_for(&name)?;
+            if keys {
+                let devices = pairing::device_keys(&ep.ssh).map_err(|e| e.to_string())?;
+                return Ok(devices
+                    .iter()
+                    .map(|d| json!({"device": d.device, "key": d.key}))
+                    .collect());
+            }
             json!(pairing::devices(&ep.ssh).map_err(|e| e.to_string())?)
         }
         Call::ForwardOpen {
@@ -3680,6 +3690,7 @@ mod tests {
             r#"{"op":"authorize_device","name":"pi","key":"ecdsa-sha2-nistp256 AAAA thurm-ios:iPhone"}"#,
             r#"{"op":"revoke_device","name":"pi","device":"iPhone"}"#,
             r#"{"op":"paired_devices","name":"pi"}"#,
+            r#"{"op":"paired_devices","name":"pi","keys":true}"#,
             r#"{"op":"local_probe"}"#,
             r#"{"op":"forward_open","host":"pi","port":5173}"#,
             r#"{"op":"forward_open","host":"pi","url":"http://localhost:5173/","local":5174}"#,

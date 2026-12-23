@@ -580,7 +580,7 @@ const EDIT: &str = concat!(
 );
 
 /// Prints the device names of the keys Thurm wrote in `authorized_keys` (the lines [`EDIT`] would
-/// replace), one per line. No file:
+/// replace), one per line; with `keys` as its argument, each after its key and a space. No file:
 /// none; a file it can't read: an error (its keys may still let phones in).
 const LIST: &str = concat!(
     "TH=\"${THURM_HOME:-$HOME}\"; F=\"$TH/.ssh/authorized_keys\"; N=\"\n\"; ",
@@ -589,7 +589,8 @@ const LIST: &str = concat!(
     "while IFS= read -r L || [ -n \"$L\" ]; do ",
     "case \"$L\" in \"restrict,port-forwarding ecdsa-sha2-nistp256 \"?*) ;; *) continue ;; esac; ",
     "R=\"${L#restrict,port-forwarding ecdsa-sha2-nistp256 }\"; B=\"${R%% *}\"; C=\"${R#\"$B\" }\"; ",
-    "case \"$C\" in *\" \"*) ;; thurm-ios:?*) printf \"%s$N\" \"${C#thurm-ios:}\" ;; esac; done < \"$F\""
+    "case \"$C\" in *\" \"*) ;; thurm-ios:?*) [ \"$1\" != keys ] || printf \"%s \" \"$B\"; ",
+    "printf \"%s$N\" \"${C#thurm-ios:}\" ;; esac; done < \"$F\""
 );
 
 fn edit_inner(
@@ -1559,6 +1560,19 @@ pub fn devices(ssh: &dyn RemoteExec) -> Result<Vec<String>, SshError> {
         .collect())
 }
 
+/// The same devices with their keys.
+pub fn device_keys(ssh: &dyn RemoteExec) -> Result<Vec<DeviceKey>, SshError> {
+    let out = ssh.run(LIST, &["keys"], None, Duration::from_secs(30))?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .map(|(blob, device)| DeviceKey {
+            key: format!("ecdsa-sha2-nistp256 {blob}"),
+            device: device.to_owned(),
+        })
+        .collect())
+}
+
 /// What to put in the NixOS configuration when the host's keys are managed there.
 pub fn nixos_snippet(key: &DeviceKey) -> String {
     format!(
@@ -1852,6 +1866,7 @@ mod tests {
 
         authorize(&local, &k1).unwrap();
         authorize(&local, &k2).unwrap();
+        assert_eq!(device_keys(&local).unwrap(), [k1.clone(), k2.clone()]);
         assert_eq!(devices(&local).unwrap(), ["iPhone", "iPhone-9c04"]);
 
         // Renaming k1 from generic "iPhone" to unique "iPhone-7f3a" removes the old "iPhone" line
