@@ -490,6 +490,18 @@ enum PhonePairing {
                         plain: [String] = [], irohEndpointId: String? = nil, irohRelayUrl: String? = nil,
                         syncKey: String? = nil, daemonID: String? = nil,
                         pair: PairingTicket? = nil) -> String {
+        link(payloadObject(name: name, host: host, port: port, user: user, hostKeys: hostKeys, relay: relay,
+                           code: code, remotes: remotes, tailnet: tailnet, plain: plain,
+                           irohEndpointId: irohEndpointId, irohRelayUrl: irohRelayUrl, syncKey: syncKey,
+                           daemonID: daemonID, pair: pair))
+    }
+
+    /// `payload` before it becomes a link.
+    static func payloadObject(name: String, host: String, port: Int, user: String, hostKeys: [String],
+                              relay: String?, code: String?, remotes: [RemoteHost] = [], tailnet: String? = nil,
+                              plain: [String] = [], irohEndpointId: String? = nil, irohRelayUrl: String? = nil,
+                              syncKey: String? = nil, daemonID: String? = nil,
+                              pair: PairingTicket? = nil) -> [String: Any] {
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
         let validPort = (1...65535).contains(port)
         let validSSH = !trimmedHost.isEmpty && validPort
@@ -516,7 +528,17 @@ enum PhonePairing {
         if let pair { d["pair"] = pair.json }
         let remotes = inCode(remotes)
         if !remotes.isEmpty { d["remotes"] = remotes.map(\.payload) }
-        let json = (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])) ?? Data()
+        return d
+    }
+
+    /// The code to scan while the pairing endpoint is up. It says only how to reach that; the phone
+    /// gets `payload` from there, so the code stays as small with ten remote hosts as with none.
+    static func shortCode(name: String, pair: PairingTicket) -> String {
+        link(["v": 2, "name": name, "pair": pair.json])
+    }
+
+    static func link(_ object: [String: Any]) -> String {
+        let json = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
         let b64 = json.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
@@ -1937,7 +1959,7 @@ enum PhonePairing {
         return local.hasSuffix(".local") ? local : local + ".local"
     }
 
-    /// Each remote host adds about 150 bytes (60 more with a Tailscale address): "M" keeps the code readable up to about six,
+    /// For a full payload. Each remote host adds about 150 bytes (60 more with a Tailscale address): "M" keeps the code readable up to about six,
     /// "L" beyond keeps it from getting too dense to scan.
     static func correctionLevel(remotes: Int) -> String {
         remotes > 6 ? "L" : "M"
@@ -2195,6 +2217,8 @@ enum PhonePairing {
         var hasIroh: Bool
         var remotes: [RemoteHost]
         var trustSync: Bool
+        /// Remote Login is off on this Mac.
+        var sshOff = false
 
         /// The remote hosts in the code.
         var remoteNames: [String] { inCode(remotes).map(\.name) }
@@ -2216,6 +2240,23 @@ enum PhonePairing {
         var host: String?
         var name: String
         var credential: Credential
+    }
+
+    /// A device with an SSH key on a remote host (`paired_devices`). A bare name has no key to compare.
+    struct RemoteKey: Equatable, Sendable {
+        var device: String
+        var key: String?
+
+        init?(json: Any?) {
+            if let name = jsonString(json) {
+                device = name
+            } else if let d = json as? [String: Any], let name = jsonString(d["device"]) {
+                device = name
+                key = jsonString(d["key"])
+            } else {
+                return nil
+            }
+        }
     }
 
     enum RequestReview: Equatable, Sendable {
@@ -2252,7 +2293,11 @@ enum PhonePairing {
         let unread = parsed.sshKey == nil ? [] : namesakes.filter {
             $0.credential == .unreadSSH && $0.host.map(keyed.contains) == true
         }
-        let others = namesakes.filter { isSame($0.credential) == false }
+        let others = namesakes.filter { known in
+            // Where the code offers no SSH, no SSH key is replaced.
+            if case .ssh = known.credential, let host = known.host, !keyed.contains(host) { return false }
+            return isSame(known.credential) == false
+        }
         // An unread key is most likely this phone's own when the phone is known by this name.
         if !request.replace, !others.isEmpty || (!unread.isEmpty && !recognized) {
             return .nameTaken(device: parsed.device, suggested: freeName(parsed.device, taken: Set(known.map(\.name))))
@@ -2316,6 +2361,8 @@ enum PhonePairing {
         /// Host-book sync is still being turned on for the phone.
         var syncing = false
         var syncFailure: String?
+        /// Remote Login is off there, so an SSH key alone does not let the phone in.
+        var sshOff = false
 
         var id: String { isMac ? "" : name }
 
@@ -2323,10 +2370,12 @@ enum PhonePairing {
             [ssh.map { ("SSH", $0) }, iroh.map { ("Iroh", $0) }].compactMap(\.self)
         }
 
-        /// One working way in is enough for `added`.
+        /// One working way in is enough for `added`; `failed` means there is none.
         var state: State {
-            let results = transports.map(\.result)
-            if syncing || results.contains(where: { $0 == .adding || $0 == .waitingForSSHCleanup }) { return .adding }
+            if syncing || transports.contains(where: { $0.result == .adding || $0.result == .waitingForSSHCleanup }) {
+                return .adding
+            }
+            let results = transports.filter { !sshOff || $0.label != "SSH" }.map(\.result)
             if tailnet || results.contains(where: \.isAdded) { return .added }
             if results.contains(where: { $0.manualText != nil }) { return .manual }
             return .failed
@@ -2335,6 +2384,11 @@ enum PhonePairing {
         /// What to know about `state`, if anything.
         var message: String? {
             guard state != .adding else { return nil }
+            // The step to do matters more than what else went wrong.
+            if state == .manual {
+                for case (_, .manual(let why, _)) in transports { return why }
+            }
+            if state == .failed && sshOff && ssh?.isAdded == true { return "Remote Login is off on this Mac." }
             for (label, result) in transports {
                 let why: String
                 switch result {
@@ -2389,6 +2443,7 @@ enum PhonePairing {
         localHasSSH: Bool,
         localHasTailnet: Bool,
         localHasIroh: Bool,
+        localSSHOff: Bool = false,
         remotes: [RemoteHost],
         shouldTrustSync: Bool,
         revokeNamesake: @escaping (_ host: RemoteHost?, _ device: String, _ done: @escaping @MainActor @Sendable (String?) -> Void) -> Void = { _, _, done in done(nil) },
@@ -2418,24 +2473,28 @@ enum PhonePairing {
         let hosts = inCode(remotes)
         let hasMac = localHasSSH || localHasIroh || localHasTailnet
 
+        /// Iroh on a host this Mac cannot manage: the user can still let the phone in there.
+        func byHand(_ h: RemoteHost) -> TransportAuthResult? {
+            guard let endpointId = parsed.irohEndpointId, h.hasIroh, !h.canManageIroh else { return nil }
+            return .manual("Run this on \(h.name).",
+                           text: manualIrohAuthorizeCommand(device: device, endpointId: endpointId))
+        }
+
         // Every step to come is marked before any runs, so nothing looks settled too early.
         var planned: [HostReport] = []
         if hasMac {
             planned.append(HostReport(
                 name: macName, isMac: true, tailnet: localHasTailnet,
                 ssh: macKey.map { _ in .adding }, iroh: macIrohId.map { _ in .adding },
-                syncing: syncKey != nil))
+                syncing: syncKey != nil, sshOff: localSSHOff))
         }
         for h in hosts {
             let ssh = h.phoneSSH && parsed.sshKey != nil
             var iroh: TransportAuthResult?
-            if let endpointId = parsed.irohEndpointId {
-                if h.canPairIroh {
-                    iroh = ssh ? .waitingForSSHCleanup : .adding
-                } else if h.hasIroh && !ssh {
-                    iroh = .manual("Run this on \(h.name).",
-                                   text: manualIrohAuthorizeCommand(device: device, endpointId: endpointId))
-                }
+            if parsed.irohEndpointId != nil && h.canPairIroh {
+                iroh = ssh ? .waitingForSSHCleanup : .adding
+            } else if !ssh {
+                iroh = byHand(h)
             }
             planned.append(HostReport(name: h.name, tailnet: !(h.tailnet ?? "").isEmpty || !h.plain.isEmpty,
                                       ssh: ssh ? .adding : nil, iroh: iroh))
@@ -2471,7 +2530,7 @@ enum PhonePairing {
                 case .failed(let why):
                     board.update(h.name) {
                         $0.ssh = .failed(why)
-                        if $0.iroh != nil { $0.iroh = .failed("Skipped because the SSH key was not added.") }
+                        $0.iroh = $0.iroh == nil ? byHand(h) : .failed("Skipped because the SSH key was not added.")
                     }
                 }
             }
@@ -2726,7 +2785,7 @@ struct PairPhoneSheet: View {
     @State private var remoteHosts: [PhonePairing.RemoteHost] = []
     @State private var loadingHosts = true
     /// Devices with a key on each remote host.
-    @State private var remoteDevices: [String: [String]] = [:]
+    @State private var remoteDevices: [String: [PhonePairing.RemoteKey]] = [:]
     /// Devices paired over Iroh on each remote host, bound to the exact daemon ID and resolved
     /// remote Unix socket captured from the same SSH administrative session that listed them.
     @State private var remoteIrohSnapshots: [String: PhonePairing.RemoteIrohPeerSnapshot] = [:]
@@ -2741,6 +2800,7 @@ struct PairPhoneSheet: View {
     @State private var loadingLocalData = true
     @State private var localDisplayName: String?
     @State private var qrCache = PairPhoneQRCache()
+    @State private var fullQRCache = PairPhoneQRCache()
     private let user = NSUserName()
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
@@ -2756,23 +2816,40 @@ struct PairPhoneSheet: View {
 
     private var macName: String { localDisplayName ?? host }
 
-    private var link: String {
+    private func payload(pair: PairingTicket? = nil) -> [String: Any] {
         let irohRoute = iroh.status?.pairingRoute
-        return PhonePairing.payload(name: macName, host: host, port: port,
-                                    user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
-                                    remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
-                                    plain: tailscale.status?.pairingPlain ?? [],
-                                    irohEndpointId: irohRoute?.endpointId,
-                                    irohRelayUrl: irohRoute?.relayUrl,
-                                    syncKey: localSyncKey, daemonID: localDaemonID,
-                                    pair: session.phase.ticket)
+        return PhonePairing.payloadObject(
+            name: macName, host: host, port: port,
+            user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
+            remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
+            plain: tailscale.status?.pairingPlain ?? [],
+            irohEndpointId: irohRoute?.endpointId,
+            irohRelayUrl: irohRoute?.relayUrl,
+            syncKey: localSyncKey, daemonID: localDaemonID,
+            pair: pair)
     }
 
+    /// Whether the payload is complete and gives the phone a way in.
+    private var hasPayload: Bool {
+        canPair && reach != .checking && (reach != .unreachable || !PhonePairing.inCode(remoteHosts).isEmpty)
+    }
+
+    /// Everything about the hosts, for apps that cannot fetch it and for when no relay answers.
+    private var fullCodeKey: PairPhoneQRKey? {
+        guard hasPayload else { return nil }
+        return PairPhoneQRKey(payload: PhonePairing.link(payload()),
+                              remoteCount: PhonePairing.inCode(remoteHosts).count)
+    }
+
+    /// The code on top. It shows once the endpoint has the payload it leaves out.
     private var qrPayloadKey: PairPhoneQRKey? {
-        guard canPair, session.phase.ticket != nil || session.phase == .offline else { return nil }
-        let inCode = remoteHosts.filter(\.inCode).count
-        guard reach != .checking, reach != .unreachable || inCode > 0 else { return nil }
-        return PairPhoneQRKey(payload: link, remoteCount: inCode)
+        if session.phase == .offline { return fullCodeKey }
+        guard let ticket = session.phase.ticket, hasPayload, session.hasOffer else { return nil }
+        return PairPhoneQRKey(payload: PhonePairing.shortCode(name: macName, pair: ticket), remoteCount: 0)
+    }
+
+    private var manualCodeKey: PairPhoneQRKey? {
+        showManual && session.phase.showsCode && session.phase != .offline ? fullCodeKey : nil
     }
 
     private var validPort: Bool {
@@ -2802,11 +2879,16 @@ struct PairPhoneSheet: View {
 
     private var code: PairingCodeImage {
         if reach == .unreachable && PhonePairing.inCode(remoteHosts).isEmpty { return .unreachable }
-        guard let key = qrPayloadKey else { return .loading }
-        switch qrCache.displayState(for: key) {
+        if session.offerRefused && session.phase.ticket != nil { return .failed }
+        return Self.image(of: qrPayloadKey, in: qrCache)
+    }
+
+    private static func image(of key: PairPhoneQRKey?, in cache: PairPhoneQRCache) -> PairingCodeImage {
+        guard let key else { return .loading }
+        switch cache.displayState(for: key) {
         case .ready(let image): return .image(image)
         // A renewed code's predecessor still works while the next one is drawn; a spent one is gone.
-        case .pending: return qrCache.image.map { .image($0) } ?? .loading
+        case .pending: return cache.image.map { .image($0) } ?? .loading
         case .failed: return .failed
         }
     }
@@ -2820,7 +2902,7 @@ struct PairPhoneSheet: View {
     private var routes: PhonePairing.Routes {
         PhonePairing.Routes(macName: macName, hasSSH: localHasSSH, hasTailnet: localHasTailnet,
                             hasIroh: localHasIroh, remotes: remoteHosts,
-                            trustSync: trustForHostBookSync && canSync)
+                            trustSync: trustForHostBookSync && canSync, sshOff: remoteLogin == false)
     }
 
     private var needsDeviceRegistration: Bool {
@@ -2833,6 +2915,8 @@ struct PairPhoneSheet: View {
 
     var body: some View {
         let currentQRKey = qrPayloadKey
+        let manualKey = manualCodeKey
+        let offer = hasPayload ? JSON.encode(payload(), sorted: true) : nil
         PairingPanel(
             phase: session.phase,
             code: code,
@@ -2850,7 +2934,8 @@ struct PairPhoneSheet: View {
                 remove: removeJoined,
                 close: { remotes.sheet = nil },
                 turnOnIroh: turnOnIroh,
-                installCLI: { Integrations.shared.installCLI { checkCLI() } }
+                installCLI: { Integrations.shared.installCLI { checkCLI() } },
+                copyLink: copyLink
             )
         ) { scroll in
             sections(scroll)
@@ -2859,6 +2944,9 @@ struct PairPhoneSheet: View {
             if session.phase == .offline { showManual = true }
             if case .joined = session.phase { refreshDevices() }
             announce(session.phase.announcement)
+        }
+        .onChange(of: offer, initial: true) { _, offer in
+            if let offer { session.offer(offer) }
         }
         .onChange(of: session.secondDevice) { _, second in
             if second, let warning = session.phase.secondDeviceWarning { announce(warning) }
@@ -2902,6 +2990,12 @@ struct PairPhoneSheet: View {
             )
             guard !Task.isCancelled else { return }
             qrCache.apply(outcome)
+        }
+        .task(id: manualKey) {
+            let outcome = await PairPhoneQRCache.refreshStep(
+                current: fullQRCache, key: manualKey, render: loader.renderQR)
+            guard !Task.isCancelled else { return }
+            fullQRCache.apply(outcome)
         }
         .task(id: turningOnIroh) {
             guard turningOnIroh else { return }
@@ -3036,12 +3130,16 @@ struct PairPhoneSheet: View {
                     .toggleStyle(.checkbox)
                     .foregroundStyle(theme.primaryText)
             }
-            Button("Copy Pairing Link") {
-                if let key = qrPayloadKey { PasteboardCache.shared.writeString(key.payload) }
-            }
-            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
-            .disabled(qrPayloadKey == nil)
+            Button("Copy Pairing Link", action: copyLink)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                .disabled(!hasPayload)
         }
+    }
+
+    /// The whole payload, which every version of the app reads.
+    private func copyLink() {
+        guard hasPayload else { return }
+        PasteboardCache.shared.writeString(PhonePairing.link(payload(pair: session.phase.ticket)))
     }
 
     private func optionLabel(_ text: String) -> some View {
@@ -3060,6 +3158,11 @@ struct PairPhoneSheet: View {
             text: deviceKey, localHasSSH: localHasSSH, localHasTailnet: localHasTailnet,
             localHasIroh: localHasIroh, remotes: remoteHosts)
         return VStack(alignment: .leading, spacing: 10) {
+            if session.phase != .offline {
+                hint("If the app cannot use the code above, scan this one.")
+                PairingCode(code: Self.image(of: manualCodeKey, in: fullQRCache), side: 308, copyLink: copyLink)
+                    .frame(maxWidth: .infinity)
+            }
             hint(needsDeviceRegistration
                  ? "If the app shows a device key, copy it there and paste it here."
                  : "Over Tailscale the app needs no key. Paste one to sync hosts, or to allow SSH too.")
@@ -3097,7 +3200,7 @@ struct PairPhoneSheet: View {
             }
         } else if !remoteHosts.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Remote hosts in the code").foregroundStyle(theme.primaryText)
+                Text("Remote hosts to pair").foregroundStyle(theme.primaryText)
                 ForEach($remoteHosts) { $h in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -3303,7 +3406,8 @@ struct PairPhoneSheet: View {
 
     private func loadDevices(on name: String) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let list = Core.shared.remoteCall(["op": "paired_devices", "name": name]) as? [String]
+            let list = (Core.shared.remoteCall(["op": "paired_devices", "name": name, "keys": true]) as? [Any])?
+                .compactMap(PhonePairing.RemoteKey.init(json:))
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     if let list { remoteDevices[name] = list }
@@ -3345,7 +3449,7 @@ struct PairPhoneSheet: View {
     }
 
     private func remoteDevices(on host: String) -> [RemoteDevice] {
-        let sshNames = remoteDevices[host] ?? []
+        let sshNames = (remoteDevices[host] ?? []).map(\.device)
         guard let snap = remoteIrohSnapshots[host] else { return sshNames.map { RemoteDevice(host: host, name: $0) } }
         let irohOnly = Set(snap.peers.compactMap(\.name)).subtracting(sshNames).sorted()
         return sshNames.map { RemoteDevice(host: host, name: $0) } + irohOnly.map {
@@ -3398,7 +3502,9 @@ struct PairPhoneSheet: View {
         }
         known += irohPeers(iroh.status?.pairedPeers ?? [], on: nil)
         for h in remoteHosts {
-            known += (remoteDevices[h.name] ?? []).map { .init(host: h.name, name: $0, credential: .unreadSSH) }
+            known += (remoteDevices[h.name] ?? []).map {
+                .init(host: h.name, name: $0.device, credential: $0.key.map { .ssh($0) } ?? .unreadSSH)
+            }
             known += irohPeers(remoteIrohSnapshots[h.name]?.peers ?? [], on: h.name)
         }
         return known
@@ -3572,6 +3678,7 @@ struct PairPhoneSheet: View {
             localHasSSH: routes.hasSSH,
             localHasTailnet: routes.hasTailnet,
             localHasIroh: routes.hasIroh,
+            localSSHOff: routes.sshOff,
             remotes: routes.remotes,
             shouldTrustSync: routes.trustSync,
             revokeNamesake: revokeNamesake,

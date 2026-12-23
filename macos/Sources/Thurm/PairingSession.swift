@@ -1,7 +1,7 @@
 import CThurm
 import Foundation
 
-/// `pair` in the pairing code: how the phone reaches this sheet's own endpoint, and the one-time
+/// `pair` in a pairing code: how the phone reaches this sheet's own endpoint, and the one-time
 /// secret that proves it saw the code.
 struct PairingTicket: Equatable, Sendable, CustomStringConvertible {
     var id: String
@@ -73,6 +73,8 @@ struct PairingRequest: Equatable, Sendable {
 
 enum PairingCommand: Equatable, Sendable {
     case newCode
+    /// The payload (a JSON object) that the phone gets when it connects.
+    case offer(String)
     case ask(UInt64)
     case nameTaken(UInt64, suggested: String)
     case approve(UInt64)
@@ -89,6 +91,7 @@ enum PairingCommand: Equatable, Sendable {
         }
         switch self {
         case .newCode: return JSON.encode(["cmd": "new_code"])
+        case .offer(let payload): return #"{"cmd":"offer","payload":\#(payload)}"#
         case .ask(let id): return JSON.encode(["cmd": "ask", "request": id])
         case .nameTaken(let id, let suggested):
             return JSON.encode(["cmd": "name_taken", "request": id, "suggested": suggested])
@@ -263,6 +266,11 @@ final class PairingSession: ObservableObject {
     @Published private(set) var phase: PairingPhase
     /// Another device used the code of the phone the user allowed, so it may be the wrong one.
     @Published private(set) var secondDevice: Bool
+    /// The endpoint has the payload that the short code leaves out.
+    @Published private(set) var hasOffer = false
+    /// The payload is too long for the endpoint; only a link can carry it.
+    @Published private(set) var offerRefused = false
+    private var offered: String?
     /// How long a phone that dropped off may take to be back, or its new code to come.
     private let patience: Duration
     private let open: PairingChannelOpener
@@ -280,10 +288,11 @@ final class PairingSession: ObservableObject {
     /// Set and read on `queue` only.
     private final class ChannelBox: @unchecked Sendable { var channel: PairingChannel? }
 
-    init(phase: PairingPhase = .preparing(), secondDevice: Bool = false, patience: Duration = .seconds(3),
+    init(phase: PairingPhase = .preparing(), secondDevice: Bool = false, hasOffer: Bool = false, patience: Duration = .seconds(3),
          open: @escaping PairingChannelOpener = { FFIPairingChannel(relayURL: $0, onEvent: $1) }) {
         self.phase = phase
         self.secondDevice = secondDevice
+        self.hasOffer = hasOffer
         self.patience = patience
         self.open = open
     }
@@ -317,6 +326,23 @@ final class PairingSession: ObservableObject {
             box.channel = open(relayURL, onEvent)
             // Without an endpoint the phone's key can still be pasted.
             if box.channel == nil { onEvent(.ended(.offline)) }
+        }
+        sendOffer()
+    }
+
+    /// Sets what a phone learns about the hosts when it connects.
+    func offer(_ payload: String) {
+        guard payload != offered, !closed else { return }
+        offered = payload
+        sendOffer()
+    }
+
+    private func sendOffer() {
+        guard let offered, host != nil else { return }
+        send(.offer(offered)) { [weak self] ok in
+            guard let self, self.offered == offered else { return }
+            self.hasOffer = ok
+            self.offerRefused = !ok && self.phase.ticket != nil
         }
     }
 

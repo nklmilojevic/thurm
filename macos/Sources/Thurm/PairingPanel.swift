@@ -172,6 +172,7 @@ struct PairingPanel<Extras: View>: View {
         var close: () -> Void = {}
         var turnOnIroh: () -> Void = {}
         var installCLI: () -> Void = {}
+        var copyLink: () -> Void = {}
     }
 
     var body: some View {
@@ -236,39 +237,10 @@ struct PairingPanel<Extras: View>: View {
     }
 
     private var codeImage: some View {
-        // Scanners need dark on white with a margin, whatever the theme.
-        ZStack {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(codeIsShown ? Color.white : theme.cardBackground)
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(theme.cardBorder, lineWidth: theme.borderWidth)
-            switch code {
-            case .image(let image) where codeIsShown:
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .padding(14)
-                    .accessibilityLabel("Pairing code")
-            case .failed:
-                Text("The code holds too many hosts to draw. Turn some off under Connection Options.")
-                    .font(.callout)
-                    .foregroundStyle(theme.secondaryText)
-                    .multilineTextAlignment(.center)
-                    .padding(24)
-            case .image, .loading, .unreachable:
-                ProgressView().accessibilityLabel("Making a pairing code")
-            }
-        }
-        .frame(width: codeSide, height: codeSide)
-    }
-
-    /// Large, for a code dense with hosts. Offline it holds less and leaves room to paste the key.
-    private var codeSide: CGFloat { phase == .offline ? 232 : 308 }
-
-    private var codeIsShown: Bool {
-        if case .preparing = phase { return false }
-        if case .image = code { return true }
-        return false
+        var shown = code
+        if case .preparing = phase { shown = .loading }
+        // Offline the code is followed by the field to paste the key in: leave it room.
+        return PairingCode(code: shown, side: phase == .offline ? 232 : 308, copyLink: actions.copyLink)
     }
 
     private var relayLine: some View {
@@ -435,6 +407,50 @@ struct PairingPanel<Extras: View>: View {
         Button("Close", action: actions.close)
             .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             .keyboardShortcut(.cancelAction)
+    }
+}
+
+/// A QR code, or its place while it is drawn.
+struct PairingCode: View {
+    var code: PairingCodeImage
+    var side: CGFloat
+    var copyLink: () -> Void
+    @Environment(\.settingsTheme) private var theme
+
+    var body: some View {
+        // Scanners need dark on white with a margin, whatever the theme.
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(isDrawn ? Color.white : theme.cardBackground)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(theme.cardBorder, lineWidth: theme.borderWidth)
+            switch code {
+            case .image(let image):
+                Image(nsImage: image)
+                    .interpolation(.none)
+                    .resizable()
+                    .padding(14)
+                    .accessibilityLabel("Pairing code")
+            case .failed:
+                VStack(spacing: 10) {
+                    Text("Too many remote hosts for one code. Send the link to your phone instead.")
+                        .font(.callout)
+                        .foregroundStyle(theme.secondaryText)
+                        .multilineTextAlignment(.center)
+                    Button("Copy Pairing Link", action: copyLink)
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                }
+                .padding(24)
+            case .loading, .unreachable:
+                ProgressView().accessibilityLabel("Making a pairing code")
+            }
+        }
+        .frame(width: side, height: side)
+    }
+
+    private var isDrawn: Bool {
+        if case .image = code { return true }
+        return false
     }
 }
 

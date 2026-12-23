@@ -47,7 +47,7 @@ final class PairingPanelTests: XCTestCase {
             loadRemoteHosts: { remotes })
         return PairPhoneSheet(
             remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false, relayURL: relay,
-            session: PairingSession(phase: phase, secondDevice: secondDevice, open: { _, _ in nil }), iroh: iroh,
+            session: PairingSession(phase: phase, secondDevice: secondDevice, hasOffer: true, open: { _, _ in nil }), iroh: iroh,
             showOptions: options, showManual: manual, showDevices: devices)
     }
 
@@ -59,6 +59,10 @@ final class PairingPanelTests: XCTestCase {
 
     func testEveryPhaseKeepsTheSheetsSize() async throws {
         let line = "restrict,port-forwarding ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCX3gCbaYfg5u9YLs2Wl thurm-ios:Nikola-iPhone"
+        let many = (1...12).map {
+            PhonePairing.RemoteHost(name: "host-\($0)", address: "host-\($0).example.com", user: "me",
+                                    hostKeys: keys(), irohEndpointId: endpoint)
+        }
         let phases: [(String, AnyView)] = [
             ("01-preparing", AnyView(sheet(.preparing()))),
             ("02-ready", AnyView(sheet(ready()))),
@@ -66,6 +70,8 @@ final class PairingPanelTests: XCTestCase {
             ("04-phone-left", AnyView(sheet(ready(.phoneLeft)))),
             ("05-options", AnyView(sheet(ready(), remotes: remotes, options: true))),
             ("05-options-end", AnyView(sheet(ready(), remotes: remotes, options: true))),
+            ("06-too-many-end", AnyView(sheet(ready(), remotes: many, manual: true))),
+            ("07-offline-too-many", AnyView(sheet(.offline, remotes: many, manual: true))),
             ("06-manual-end", AnyView(sheet(ready(), manual: true, devices: true))),
             ("06-manual", AnyView(sheet(ready(), manual: true, devices: true))),
             ("07-offline", AnyView(sheet(.offline, manual: true))),
@@ -112,13 +118,16 @@ final class PairingPanelTests: XCTestCase {
         }
     }
 
-    /// The code as the sheet draws it on a Retina display, read back.
+    /// A full code as the sheet draws it on a Retina display, read back.
     private func read(_ remotes: [PhonePairing.RemoteHost]) throws -> Bool? {
-        guard case .ready(let ticket, _, _, _) = ready() else { return nil }
         let link = PhonePairing.payload(name: "MacBook Pro", host: "macbook.example.com", port: 22, user: "someone",
                                         hostKeys: keys(), relay: nil, code: nil, remotes: remotes,
-                                        irohEndpointId: endpoint, pair: ticket)
-        guard let code = PhonePairing.qrCGImage(link, remotes: remotes.count) else { return nil }
+                                        irohEndpointId: endpoint)
+        return try reads(link, remotes: remotes.count)
+    }
+
+    private func reads(_ link: String, remotes: Int = 0) throws -> Bool? {
+        guard let code = PhonePairing.qrCGImage(link, remotes: remotes) else { return nil }
         let drawn = try XCTUnwrap(CGContext(data: nil, width: 616, height: 616, bitsPerComponent: 8, bytesPerRow: 0,
                                             space: CGColorSpaceCreateDeviceRGB(),
                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -136,7 +145,8 @@ final class PairingPanelTests: XCTestCase {
         (0..<3).map { _ in "SHA256:" + Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString().dropLast() }
     }
 
-    func testCodesWithRemotesStillReadFromTheScreen() throws {
+    func testCodesReadFromTheScreen() throws {
+        XCTAssertEqual(try reads(PhonePairing.shortCode(name: "MacBook Pro", pair: XCTUnwrap(ready().ticket))), true)
         func hosts(_ count: Int, iroh: Bool) -> [PhonePairing.RemoteHost] {
             (0..<count).map {
                 .init(name: "host-\($0)", address: "host-\($0).example.com", user: "someone", hostKeys: keys(),

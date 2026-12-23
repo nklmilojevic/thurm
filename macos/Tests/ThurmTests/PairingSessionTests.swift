@@ -183,6 +183,7 @@ final class PairingSessionTests: XCTestCase {
     func testCommandsEncodeAsDocumented() {
         func decoded(_ command: PairingCommand) -> NSDictionary? { JSON.decode(command.json) as? NSDictionary }
         XCTAssertEqual(decoded(.newCode), ["cmd": "new_code"])
+        XCTAssertEqual(decoded(.offer(#"{"v":1}"#)), ["cmd": "offer", "payload": ["v": 1]])
         XCTAssertEqual(decoded(.ask(7)), ["cmd": "ask", "request": 7])
         XCTAssertEqual(decoded(.approve(7)), ["cmd": "approve", "request": 7])
         XCTAssertEqual(decoded(.decline(7)), ["cmd": "decline", "request": 7])
@@ -199,15 +200,43 @@ final class PairingSessionTests: XCTestCase {
         ])
     }
 
+    private func decode(_ link: String) throws -> [String: Any] {
+        var text = try XCTUnwrap(link.components(separatedBy: "thurm://pair?d=").last)
+            .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while text.count % 4 != 0 { text += "=" }
+        let data = try XCTUnwrap(Data(base64Encoded: text))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testTheShortCodeSaysOnlyWhereToPair() throws {
+        let ticket = ticket()
+        let link = PhonePairing.shortCode(name: "MacBook", pair: ticket)
+        XCTAssertEqual(try decode(link) as NSDictionary,
+                       ["v": 2, "name": "MacBook", "pair": ["id": ticket.id, "secret": ticket.secret]])
+    }
+
+    func testTheOfferReachesEveryEndpointBeforeACodeCanShow() async {
+        let channel = FakeChannel()
+        let session = PairingSession(open: channel.opener())
+        session.offer(#"{"v":1}"#)
+        XCTAssertFalse(session.hasOffer)
+        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { [] }, register: { _, _, _ in }))
+        await wait("the offer") { session.hasOffer }
+        session.offer(#"{"v":1}"#)
+        session.offer(#"{"v":1,"name":"Mac"}"#)
+        await wait("the change") { channel.commands.count == 2 }
+        XCTAssertEqual(channel.commands, [.offer(#"{"v":1}"#), .offer(#"{"v":1,"name":"Mac"}"#)])
+        channel.emit(.ended(.offline))
+        await wait("offline") { session.phase == .offline }
+        session.restart()
+        await wait("the offer again") { channel.commands.count == 3 }
+        XCTAssertEqual(channel.commands.last, .offer(#"{"v":1,"name":"Mac"}"#))
+    }
+
     func testTheLinkCarriesPairOnlyWhenAskedTo() throws {
         func payload(_ pair: PairingTicket?) throws -> [String: Any] {
-            let link = PhonePairing.payload(name: "MacBook", host: "mac.local", port: 22, user: "me",
-                                            hostKeys: ["SHA256:k"], relay: nil, code: nil, pair: pair)
-            var text = try XCTUnwrap(link.components(separatedBy: "d=").last)
-                .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            while text.count % 4 != 0 { text += "=" }
-            let data = try XCTUnwrap(Data(base64Encoded: text))
-            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            try decode(PhonePairing.payload(name: "MacBook", host: "mac.local", port: 22, user: "me",
+                                            hostKeys: ["SHA256:k"], relay: nil, code: nil, pair: pair))
         }
         let ticket = ticket()
         XCTAssertEqual(try payload(ticket)["pair"] as? [String: String], ["id": ticket.id, "secret": ticket.secret])
@@ -432,6 +461,23 @@ final class PairingSessionTests: XCTestCase {
         guard case .ask(let approval) = review(request(key: key.line)) else { return XCTFail("a conflict") }
         XCTAssertEqual(approval.replacedOn, [])
         XCTAssertEqual(approval.maybeReplacedOn, ["devbox"], "its key there was not compared, and the user is told")
+
+        known[3].credential = .ssh(key.key)
+        guard case .ask(let compared) = review(request(key: key.line)) else { return XCTFail("a conflict") }
+        XCTAssertEqual(compared.warnings, [], "the same key there replaces nothing")
+        known = [known[3]]
+        guard case .ask(let first) = review(request(key: key.line)) else { return XCTFail("a conflict") }
+        XCTAssertEqual(first.warnings, [], "known from the remote alone")
+    }
+
+    func testPairedDevicesReadsKeysAndBareNames() {
+        let key = keyLine("iPhone").key
+        let read = [["device": "iPhone", "key": key] as Any, "iPad", 7].map(PhonePairing.RemoteKey.init(json:))
+        XCTAssertEqual(read[0]?.device, "iPhone")
+        XCTAssertEqual(read[0]?.key, key)
+        XCTAssertEqual(read[1]?.device, "iPad")
+        XCTAssertNil(read[1]?.key)
+        XCTAssertNil(read[2])
     }
 
     func testAnotherPhoneWithTheNameIsAConflictWhereverItIs() {
@@ -443,6 +489,7 @@ final class PairingSessionTests: XCTestCase {
             .init(name: "iPhone", credential: .iroh(otherId)),
             .init(host: "devbox", name: "iPhone", credential: .iroh(otherId)),
             .init(host: "devbox", name: "iPhone", credential: .unreadSSH),
+            .init(host: "devbox", name: "iPhone", credential: .ssh(keyLine("iPhone").key)),
         ]
         for device in elsewhere {
             known = [device]
@@ -510,6 +557,30 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(reports?.map(\.state), [.added])
         XCTAssertEqual(reports?.first?.manualText, "the line")
         XCTAssertEqual(reports?.first?.message, "SSH: read-only")
+    }
+
+    func testFailedMeansNoWayIn() {
+        // SSH failed, but the user can still allow Iroh there by hand.
+        var unmanaged = remote("devbox")
+        unmanaged.canManageIroh = false
+        let byHand = submit(remotes: [unmanaged], remoteSSH: { _ in .failed("no answer") })?.last
+        XCTAssertEqual(byHand?.state, .manual)
+        XCTAssertEqual(byHand?.message, "Run this on devbox.")
+
+        // Served over the tailnet, it is reachable whatever became of its keys.
+        var tailnet = remote("devbox")
+        tailnet.setTailnet("wss://devbox.tail1234.ts.net/v1/connect")
+        let served = submit(remotes: [tailnet], remoteSSH: { _ in .failed("no answer") })?.last
+        XCTAssertEqual(served?.state, .added)
+        XCTAssertEqual(served?.message, "SSH: no answer")
+
+        // An SSH key is no way in while Remote Login is off.
+        var mac = PhonePairing.HostReport(name: "MacBook", isMac: true, ssh: .added, iroh: .failed("no"), sshOff: true)
+        XCTAssertEqual(mac.state, .failed)
+        XCTAssertEqual(mac.message, "Remote Login is off on this Mac.")
+        mac.iroh = .added
+        XCTAssertEqual(mac.state, .added)
+        XCTAssertNil(mac.message)
     }
 
     func testAMacThatFailedStopsTheRest() {
