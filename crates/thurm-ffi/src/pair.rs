@@ -131,6 +131,9 @@ struct HostConfig {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum HostCommand {
     NewCode,
+    Offer {
+        payload: Value,
+    },
     Ask {
         request: u64,
     },
@@ -250,6 +253,7 @@ pub unsafe extern "C" fn thurm_pair_host_command(
         }
         HostCommand::Approve { request } => return host.approve(request),
         HostCommand::Decline { request } => return host.decline(request),
+        HostCommand::Offer { payload } => return host.offer(payload),
         HostCommand::NewCode => host.new_code(),
         HostCommand::Progress { request, progress } => host.progress(request, progress),
         HostCommand::Done { request, hosts } => host.done(request, hosts),

@@ -103,7 +103,7 @@ fn a_phone_is_added_after_the_host_approves() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (phone, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
 
     assert!(phone.register(line(&client, "iPhone"), false));
@@ -144,7 +144,7 @@ fn a_wrong_secret_is_refused_and_leaves_the_code_working() {
 
     let client = phone();
     let (_phone, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn a_second_device_with_the_code_ends_the_pairing_for_both() {
     let (host, events, ticket) = host(config());
     let first = phone();
     let (phone_a, heard_a) = dial(&first, &host, &ticket);
-    says(&heard_a, HostMessage::Ready);
+    says(&heard_a, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(phone_a.register(line(&first, "iPhone"), false));
     let asked = request(&events);
@@ -170,7 +170,7 @@ fn a_second_device_with_the_code_ends_the_pairing_for_both() {
     host.new_code();
     let fresh = code(&events);
     let (_again, heard) = dial(&first, &host, &fresh);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn a_second_device_is_caught_even_while_the_first_is_away() {
     let (host, events, ticket) = host(config());
     let first = phone();
     let (phone_a, heard) = dial(&first, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     phone_a.close();
     disconnected(&events);
@@ -198,7 +198,7 @@ fn leaving_voids_the_request_and_the_same_phone_can_return() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (first, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(first.register(line(&client, "iPhone"), false));
     let stale = request(&events);
@@ -208,7 +208,7 @@ fn leaving_voids_the_request_and_the_same_phone_can_return() {
     assert!(!host.approve(stale.id));
 
     let (again, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(again.register(line(&client, "iPhone"), false));
     let asked = request(&events);
@@ -230,7 +230,7 @@ fn an_approved_phone_that_lost_its_link_hears_the_outcome() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (first, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(first.register(line(&client, "iPhone"), false));
     let asked = request(&events);
@@ -261,7 +261,7 @@ fn a_taken_name_is_asked_again() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (phone, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(phone.register(line(&client, "iPhone"), false));
     let first = request(&events);
@@ -288,7 +288,7 @@ fn declining_tells_the_phone_and_spends_the_code() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (phone, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(phone.register(line(&client, "iPhone"), false));
     let asked = request(&events);
@@ -306,7 +306,7 @@ fn a_phone_cannot_register_another_endpoint() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (phone_a, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(phone_a.register(line(&phone(), "iPhone"), false));
     closes(&heard, PairClosed::Refused);
@@ -323,7 +323,7 @@ fn a_shown_code_is_renewed_and_the_last_one_works_until_it_expires() {
     let _second = code(&events);
     let client = phone();
     let (just_in_time, heard) = dial(&client, &host, &first);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     // Held by a phone: neither renewed nor expired under it.
     assert!(events.recv_timeout(Duration::from_secs(6)).is_err());
@@ -352,7 +352,7 @@ fn stopping_ends_every_phase_and_the_events() {
         let mut heard = None;
         if phase > 0 {
             let (phone, rx) = dial(&client, &host, &ticket);
-            says(&rx, HostMessage::Ready);
+            says(&rx, HostMessage::Ready { payload: None });
             connected(&events);
             if phase > 1 {
                 assert!(phone.register(line(&client, "iPhone"), false));
@@ -406,7 +406,7 @@ fn oversized_and_malformed_frames_close_only_that_connection() {
     });
     assert!(events.recv_timeout(QUIET).is_err());
     let (_phone, heard) = dial(&phone(), &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn silent_strangers_cannot_keep_the_phone_out() {
         (endpoint, held)
     });
     let (_phone, heard) = dial(&phone(), &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn the_last_word_arrives_even_when_the_host_stops_at_once() {
         let (host, events, ticket) = host(config());
         let client = phone();
         let (phone, heard) = dial(&client, &host, &ticket);
-        says(&heard, HostMessage::Ready);
+        says(&heard, HostMessage::Ready { payload: None });
         connected(&events);
         assert!(phone.register(line(&client, "iPhone"), false));
         let asked = request(&events);
@@ -592,7 +592,7 @@ fn a_presented_code_expires_once_its_phone_left() {
         ..config()
     });
     let (first, heard) = dial(&phone(), &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     first.close();
     disconnected(&events);
@@ -615,7 +615,7 @@ fn two_devices_with_overlapping_codes_end_the_pairing() {
     let newer = code(&events);
     let first = phone();
     let (stranger, heard) = dial(&first, &host, &older);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(stranger.register(line(&first, "iPhone"), false));
     let asked = request(&events);
@@ -634,12 +634,12 @@ fn a_reconnect_reports_that_the_request_is_void() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (first, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(first.register(line(&client, "iPhone"), false));
     let asked = request(&events);
     let (_again, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     disconnected(&events);
     connected(&events);
     assert!(!host.approve(asked.id));
@@ -703,7 +703,7 @@ fn a_phone_pairs_through_a_public_relay() {
     let client = IrohClient::start(generate_secret_key(), None, true).unwrap();
     let dialed = Instant::now();
     let (phone, heard) = PairPhone::connect(&client, &ticket, Vec::new(), WAIT).unwrap();
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     println!("connected after {:?}", dialed.elapsed());
     connected(&events);
     assert!(phone.register(line(&client, "iPhone"), false));
@@ -725,7 +725,7 @@ fn a_late_outcome_does_not_reach_the_next_phone() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (first, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(first.register(line(&client, "iPhone"), false));
     let old = request(&events);
@@ -735,7 +735,7 @@ fn a_late_outcome_does_not_reach_the_next_phone() {
     let ticket = code(&events);
     let client = phone();
     let (second, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(second.register(line(&client, "iPad"), false));
     let asked = request(&events);
@@ -757,17 +757,30 @@ fn a_registration_that_cannot_be_sent_says_so() {
     let (host, events, ticket) = host(config());
     let client = phone();
     let (phone, heard) = dial(&client, &host, &ticket);
-    says(&heard, HostMessage::Ready);
+    says(&heard, HostMessage::Ready { payload: None });
     connected(&events);
     assert!(!phone.register("x".repeat(9 * 1024), false));
     host.stop();
     while heard.recv_timeout(WAIT).is_ok() {}
-    let deadline = Instant::now() + WAIT;
-    while phone.register(line(&client, "iPhone"), false) {
-        assert!(
-            Instant::now() < deadline,
-            "still accepted after the connection ended"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(!phone.register(line(&client, "iPhone"), false));
+}
+
+#[test]
+fn a_connecting_phone_gets_the_latest_offer() {
+    let (host, events, ticket) = host(config());
+    assert!(host.offer(serde_json::json!({"name": "old"})));
+    let payload = serde_json::json!({"name": "mac", "remotes": ["devbox"]});
+    assert!(host.offer(payload.clone()));
+    assert!(
+        !host.offer("x".repeat(64 * 1024).into()),
+        "too long to send"
+    );
+    let (_phone, heard) = dial(&phone(), &host, &ticket);
+    says(
+        &heard,
+        HostMessage::Ready {
+            payload: Some(payload),
+        },
+    );
+    connected(&events);
 }

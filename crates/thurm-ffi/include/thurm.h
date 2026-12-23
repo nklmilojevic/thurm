@@ -1424,7 +1424,9 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  * (`offline` skips relays, for tests). Returns at once, or NULL with `*err` set (free with
  * `thurm_string_free()`). Events:
  *   {"event":"code","pair":{"id","relay"?,"secret"},"shown_for":240}
- *       put `pair` in the pairing payload and show it; it replaces any earlier code
+ *       show it as a short code, `thurm://pair?d=` and base64url of {"v":2,"name","pair"}; it
+ *       replaces any earlier code. Links to copy carry the whole payload instead, "v":1 with
+ *       `pair`, which apps that only know "v":1 can use without it.
  *   {"event":"connected"}      a phone presented the code
  *   {"event":"request","request":7,"registration":"...","replace":false,"endpoint_id":"..."}
  *       the phone asks to be added
@@ -1439,6 +1441,8 @@ thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb
 
 /* Send one command:
  *   {"cmd":"new_code"}
+ *   {"cmd":"offer","payload":{...}}   the "v":1 payload phones get when they connect; set it
+ *       before showing a short code, and when it changes. False when too long (60 KiB)
  *   {"cmd":"ask","request":7}                                   tell the phone the user is asked
  *   {"cmd":"name_taken","request":7,"suggested":"iPhone-2"}     voids the request
  *   {"cmd":"approve","request":7}   {"cmd":"decline","request":7}
@@ -1459,7 +1463,8 @@ void thurm_pair_host_stop(thurm_pair_host *host);
 /* Connect to the host of a scanned code with the identity given to `thurm_iroh_init`.
  * `pair_json` is the payload's `pair` object. Returns at once, or NULL with `*err` set. Events:
  *   {"event":"message","message":{"type": ...}} with type
- *       "ready"                 the code is right; register once the user confirms
+ *       "ready" (payload?)      the code is right; register once the user confirms. `payload`
+ *                               is the host's pairing payload, which a short code leaves out
  *       "waiting_for_approval"  the host's user is asked
  *       "name_taken" (suggested)  register again under another name, or with `replace`
  *       "progress" (host, state, message?)
