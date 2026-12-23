@@ -845,6 +845,7 @@ struct Shared {
     pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
     published_blocks: Mutex<HashMap<PaneId, PublishedBlocksState>>,
+    blocks_capture_enabled: AtomicBool,
     published_flow: Mutex<HashMap<PaneId, PublishedFlowState>>,
     next_flow_token: AtomicU64,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
@@ -873,6 +874,7 @@ impl Default for Shared {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             grids: Default::default(),
             published_blocks: Default::default(),
+            blocks_capture_enabled: AtomicBool::new(true),
             published_flow: Default::default(),
             next_flow_token: AtomicU64::new(1),
             locked: Default::default(),
@@ -5826,12 +5828,16 @@ unsafe fn grid_lock_inner(
         Missing,
     }
 
-    let prev_captured_key = c
-        .shared
-        .published_blocks
-        .lock()
-        .contains_key(&pane)
-        .then_some(guard.last_captured_blocks_key)
+    let capture_blocks = c.shared.blocks_capture_enabled.load(Ordering::Acquire);
+    let prev_captured_key = capture_blocks
+        .then(|| {
+            c.shared
+                .published_blocks
+                .lock()
+                .contains_key(&pane)
+                .then_some(guard.last_captured_blocks_key)
+                .flatten()
+        })
         .flatten();
     let prev_flow_key = c
         .shared
@@ -5857,7 +5863,8 @@ unsafe fn grid_lock_inner(
                         let display_offset = l.term.display_offset();
                         let alt_screen = l.term.is_alt_screen();
                         let key = (local_id, term_blocks_gen, display_offset, alt_screen);
-                        let captured_blocks = if (snap.is_some() || grid_had_frame)
+                        let captured_blocks = if capture_blocks
+                            && (snap.is_some() || grid_had_frame)
                             && prev_captured_key != Some(key)
                         {
                             Some(if alt_screen {
@@ -5952,8 +5959,12 @@ unsafe fn grid_lock_inner(
                 guard.info.generation = guard.info.generation.saturating_add(1);
             }
             if guard.has_frame {
-                let serialized = captured_blocks
-                    .map(|opt| opt.map(|blocks| PublishedBlocksPayload::from_blocks(&blocks)));
+                let serialized = if capture_blocks {
+                    captured_blocks
+                        .map(|opt| opt.map(|blocks| PublishedBlocksPayload::from_blocks(&blocks)))
+                } else {
+                    None
+                };
                 let serialized_flow: Option<Option<Arc<str>>> = captured_flow.map(|opt| {
                     opt.map(|cards| {
                         let arr: Vec<serde_json::Value> =
@@ -5966,36 +5977,39 @@ unsafe fn grid_lock_inner(
                 // an in-flight grid lock for the evicted `LocalEntry`.
                 let locals = c.shared.locals.lock();
                 if locals.get(&pane).is_some_and(|cur| cur.id == local_id) {
-                    let mut published = c.shared.published_blocks.lock();
-                    let payload = match serialized {
-                        Some(fresh) => {
-                            guard.last_captured_blocks_key =
-                                Some((local_id, term_blocks_gen, display_offset, alt_screen));
-                            fresh
-                        }
-                        None => published
-                            .get(&pane)
-                            .filter(|prev| {
-                                prev.local_id == local_id
-                                    && prev.term_blocks_gen == term_blocks_gen
-                                    && prev.display_offset == display_offset
-                                    && prev.alt_screen == alt_screen
-                            })
-                            .and_then(|prev| prev.payload.clone()),
-                    };
-                    published.insert(
-                        pane,
-                        PublishedBlocksState {
-                            local_id,
-                            term_blocks_gen,
-                            display_offset,
-                            grid_blocks_gen: guard.info.blocks_generation,
-                            alt_screen,
-                            sync_held: false,
-                            payload,
-                        },
-                    );
-                    drop(published);
+                    if capture_blocks && c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+                        let mut published = c.shared.published_blocks.lock();
+                        let payload = match serialized {
+                            Some(fresh) => {
+                                guard.last_captured_blocks_key =
+                                    Some((local_id, term_blocks_gen, display_offset, alt_screen));
+                                fresh
+                            }
+                            None => published
+                                .get(&pane)
+                                .filter(|prev| {
+                                    prev.local_id == local_id
+                                        && prev.term_blocks_gen == term_blocks_gen
+                                        && prev.display_offset == display_offset
+                                        && prev.alt_screen == alt_screen
+                                })
+                                .and_then(|prev| prev.payload.clone()),
+                        };
+                        published.insert(
+                            pane,
+                            PublishedBlocksState {
+                                local_id,
+                                term_blocks_gen,
+                                display_offset,
+                                grid_blocks_gen: guard.info.blocks_generation,
+                                alt_screen,
+                                sync_held: false,
+                                payload,
+                            },
+                        );
+                    } else {
+                        guard.last_captured_blocks_key = None;
+                    }
 
                     let mut published_flow = c.shared.published_flow.lock();
                     let next_token = || {
@@ -6056,7 +6070,9 @@ unsafe fn grid_lock_inner(
             }
         }
         BlocksSourceState::Held => {
-            if let Some(published) = c.shared.published_blocks.lock().get_mut(&pane) {
+            if capture_blocks
+                && let Some(published) = c.shared.published_blocks.lock().get_mut(&pane)
+            {
                 published.sync_held = true;
             }
         }
@@ -6651,6 +6667,93 @@ pub unsafe extern "C" fn thurm_pane_blocks_json(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_set_blocks_capture_enabled(
+    client: *mut thurm_client,
+    enabled: bool,
+) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    let prev = c.shared.blocks_capture_enabled.swap(enabled, Ordering::AcqRel);
+    let slots: Vec<(PaneId, Arc<Mutex<Grid>>)> = c
+        .shared
+        .grids
+        .lock()
+        .iter()
+        .map(|(&pane, slot)| (pane, Arc::clone(slot)))
+        .collect();
+
+    if !enabled {
+        for (_, slot) in slots {
+            let mut guard = slot.lock_arc();
+            guard.last_captured_blocks_key = None;
+        }
+        c.shared.published_blocks.lock().clear();
+        return;
+    }
+
+    if prev {
+        return;
+    }
+
+    // Transitioned false -> true: invalidate capture keys and backfill any live framed panes so
+    // `thurm_pane_blocks_json_sync` reflects current blocks even when the terminal is idle.
+    for (pane, slot) in slots {
+        let mut guard = slot.lock_arc();
+        guard.last_captured_blocks_key = None;
+        if !guard.has_frame {
+            continue;
+        }
+        let Some(local) = c.shared.local_entry(pane) else {
+            continue;
+        };
+        let local_id = local.id;
+        let captured = {
+            let pane_guard = local.pane.lock();
+            match pane_guard.as_ref() {
+                Some(l) if !l.term.in_sync() => {
+                    let term_blocks_gen = l.term.blocks_generation();
+                    let display_offset = l.term.display_offset();
+                    let alt_screen = l.term.is_alt_screen();
+                    let payload = if alt_screen {
+                        None
+                    } else {
+                        Some(PublishedBlocksPayload::from_blocks(&l.term.command_blocks()))
+                    };
+                    Some((term_blocks_gen, display_offset, alt_screen, payload))
+                }
+                _ => None,
+            }
+        };
+        let Some((term_blocks_gen, display_offset, alt_screen, payload)) = captured else {
+            continue;
+        };
+        let locals = c.shared.locals.lock();
+        if locals.get(&pane).is_some_and(|cur| cur.id == local_id) {
+            if !c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            guard.last_blocks_source = Some((local_id, term_blocks_gen));
+            guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
+            guard.last_captured_blocks_key =
+                Some((local_id, term_blocks_gen, display_offset, alt_screen));
+            c.shared.published_blocks.lock().insert(
+                pane,
+                PublishedBlocksState {
+                    local_id,
+                    term_blocks_gen,
+                    display_offset,
+                    grid_blocks_gen: guard.info.blocks_generation,
+                    alt_screen,
+                    sync_held: false,
+                    payload,
+                },
+            );
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
     client: *mut thurm_client,
     pane: u64,
@@ -6665,6 +6768,9 @@ pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return 0;
     };
+    if !c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+        return 0;
+    }
     let Some(local) = c.shared.local_entry(pane) else {
         return 0;
     };
@@ -17071,5 +17177,122 @@ command_glob = "sudo *"
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocks_capture_gate_skips_command_block_snapshots_until_enabled() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-gate", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        let size = PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        term.advance(&thurm_term::encode_flow_apc_frame(
+            br#"{"v":1,"id":"f1","title":"Flow","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
+        ));
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let lock_info = || -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) });
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+        let read_sync = |expected_gen: u64| -> (i32, Option<String>) {
+            let mut ptr: *mut c_char = std::ptr::null_mut();
+            let status =
+                unsafe { thurm_pane_blocks_json_sync(client, 1, expected_gen, true, &mut ptr) };
+            let text = if ptr.is_null() {
+                None
+            } else {
+                let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(ptr) };
+                Some(s)
+            };
+            (status, text)
+        };
+
+        let info_off = lock_info();
+        assert!(
+            c.shared.published_blocks.lock().is_empty(),
+            "disabled blocks capture must not populate published_blocks"
+        );
+        assert!(
+            c.shared
+                .grids
+                .lock()
+                .get(&1)
+                .unwrap()
+                .lock_arc()
+                .last_captured_blocks_key
+                .is_none()
+        );
+        assert_eq!(read_sync(info_off.blocks_generation), (0, None));
+        let flow_ptr = unsafe { thurm_pane_flow_cards_json(client, 1) };
+        assert!(!flow_ptr.is_null(), "flow cards must remain captured independently");
+        let flow_json = unsafe { CStr::from_ptr(flow_ptr) }.to_string_lossy().into_owned();
+        unsafe { thurm_string_free(flow_ptr) };
+        assert!(flow_json.contains("\"Flow\""));
+
+        // Re-enabling immediately backfills idle framed panes.
+        unsafe { thurm_set_blocks_capture_enabled(client, true) };
+        let info_on = lock_info();
+        assert!(
+            c.shared.published_blocks.lock().contains_key(&1),
+            "re-enabling blocks capture must populate published_blocks"
+        );
+        let (status, json) = read_sync(info_on.blocks_generation);
+        assert_eq!(status, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["command"].as_str(), Some("echo ok"));
+
+        // Disabling again immediately drops cached serialized payloads.
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+        assert!(c.shared.published_blocks.lock().is_empty());
+        assert_eq!(read_sync(info_on.blocks_generation), (0, None));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

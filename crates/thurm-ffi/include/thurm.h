@@ -755,6 +755,11 @@ char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const c
  * Semantic Command Blocks (OSC 133 / 633).
  * ------------------------------------------------------------------------------------- */
 
+/* Enable or disable command-block JSON snapshot capture during `thurm_grid_lock` (default true).
+ * Disabling skips `command_blocks()` capture and clears cached payloads without affecting grids
+ * or flow cards; re-enabling invalidates capture keys and backfills live framed panes. */
+void thurm_set_blocks_capture_enabled(thurm_client *client, bool enabled);
+
 /* Command block metadata array for `pane` as JSON:
  *   [{"id":1,"phase":"finished"|"running"|"prompt","command":"...","exit_code":0|null,
  *     "duration_ms":123|null,"folded":false,"total_output_lines":40,"hidden_output_lines":0,
