@@ -518,6 +518,24 @@ fn a_name_another_device_has_is_settled_on_the_phone() {
     assert!(session.daemon.revoked.lock().is_empty());
 }
 
+/// The app cuts names at 64 characters.
+#[test]
+fn a_suggested_name_survives_the_app() {
+    let long = "x".repeat(64);
+    let daemon = FakeDaemon::default();
+    daemon.peers.lock().push((long.clone(), "cd".repeat(32)));
+    let host = Host {
+        name: "box".into(),
+        tailnet: false,
+        iroh: true,
+        ssh: false,
+        daemon: &daemon,
+        pending: PendingPushRevokes::new("/nonexistent/pending.json".into()),
+        home: "/nonexistent".into(),
+    };
+    assert_eq!(host.free_name(&long), format!("{}-2", &long[..62]));
+}
+
 #[test]
 fn replace_removes_the_other_device() {
     let other = ("iPhone".to_owned(), "cd".repeat(32));
