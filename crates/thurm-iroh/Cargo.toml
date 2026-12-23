@@ -8,14 +8,18 @@ rust-version.workspace = true
 [dependencies]
 base64 = { workspace = true }
 crossbeam-channel = { workspace = true }
+getrandom = "0.4"
 iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
 log = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = "2.6"
 thiserror = "2"
 thurm-client = { workspace = true }
 thurm-config = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "net", "sync", "time"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["derive", "serde"] }
 
 [dev-dependencies]
 noq = { version = "1.7.0", default-features = false, features = ["rustls"] }

@@ -26,7 +26,6 @@ fn client_slot() -> &'static Mutex<Option<IrohClient>> {
     IROH_CLIENT.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(feature = "mobile")]
 pub(crate) fn current_client() -> Option<IrohClient> {
     client_slot().lock().clone()
 }

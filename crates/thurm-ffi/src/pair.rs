@@ -1,0 +1,385 @@
+//! One-scan pairing ([`thurm_iroh::pair`]) for the Mac app, which shows the code, and the iOS app,
+//! which scans it. Events and commands are JSON objects; see `include/thurm.h`.
+
+use std::ffi::{CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::Receiver;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use thurm_iroh::pair::{
+    HostProgress, PairClosed, PairEnd, PairHost, PairHostConfig, PairHostEvent, PairPhone,
+    PairPhoneEvent, PairTicket,
+};
+use zeroize::Zeroizing;
+
+use crate::{into_c, opt_str};
+
+pub type thurm_pair_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs the callback on a thread of its own, one event at a time, until stopped.
+struct Events {
+    stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Callback {
+    cb: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ctx: *mut c_void,
+}
+
+// SAFETY: the contract in `thurm.h` lets the callback run on any thread with `ctx`.
+unsafe impl Send for Callback {}
+
+impl Callback {
+    fn call(&self, event: &Value) {
+        let text = Zeroizing::new(event.to_string());
+        if let Ok(text) = CString::new(text.as_str()) {
+            // SAFETY: `ctx` stays valid until `Events::stop` returned, which joins this thread.
+            unsafe { (self.cb)(self.ctx, text.as_ptr()) };
+        }
+    }
+}
+
+impl Events {
+    fn start<E: Send + 'static>(
+        events: Receiver<E>,
+        callback: Callback,
+        encode: fn(&E) -> Value,
+    ) -> Result<Self, String> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let quiet = stopped.clone();
+        let thread = std::thread::Builder::new()
+            .name("thurm-pair-events".into())
+            .spawn(move || {
+                for event in events {
+                    if quiet.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if catch_unwind(AssertUnwindSafe(|| callback.call(&encode(&event)))).is_err() {
+                        log::error!("a pairing event panicked");
+                    }
+                }
+            })
+            .map_err(|e| format!("start pairing events: {e}"))?;
+        Ok(Self {
+            stopped,
+            thread: Some(thread),
+        })
+    }
+
+    /// No callback starts after this.
+    fn silence(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Waits for a callback that is running.
+    fn join(&mut self) {
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn callback(cb: thurm_pair_cb, ctx: *mut c_void) -> Result<Callback, String> {
+    cb.map(|cb| Callback { cb, ctx })
+        .ok_or_else(|| "no pairing callback".to_owned())
+}
+
+fn parse<'a, T: Deserialize<'a>>(json: Option<&'a str>, what: &str) -> Result<T, String> {
+    let json = json.ok_or_else(|| format!("no {what}"))?;
+    serde_json::from_str(json).map_err(|e| format!("bad {what}: {e}"))
+}
+
+unsafe fn boxed<T>(made: Result<T, String>, err: *mut *mut c_char) -> *mut T {
+    if !err.is_null() {
+        unsafe { *err = std::ptr::null_mut() };
+    }
+    match made {
+        Ok(made) => Box::into_raw(Box::new(made)),
+        Err(e) => {
+            if !err.is_null() {
+                unsafe { *err = into_c(e) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+pub struct thurm_pair_host {
+    host: PairHost,
+    events: Events,
+}
+
+#[derive(Deserialize)]
+struct HostConfig {
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    offline: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum HostCommand {
+    NewCode,
+    Ask { request: u64 },
+    NameTaken { request: u64, suggested: String },
+    Approve { request: u64 },
+    Decline { request: u64 },
+    Progress(HostProgress),
+    Done { hosts: Vec<HostProgress> },
+    Fail { message: String },
+}
+
+fn host_event(event: &PairHostEvent) -> Value {
+    match event {
+        PairHostEvent::Code { ticket, shown_for } => {
+            json!({"event": "code", "pair": ticket, "shown_for": shown_for.as_secs()})
+        }
+        PairHostEvent::Connected => json!({"event": "connected"}),
+        PairHostEvent::Request(request) => json!({
+            "event": "request",
+            "request": request.id,
+            "registration": request.registration,
+            "replace": request.replace,
+            "endpoint_id": request.endpoint_id.to_string(),
+        }),
+        PairHostEvent::Disconnected => json!({"event": "disconnected"}),
+        PairHostEvent::Ended(end) => {
+            let reason = match end {
+                PairEnd::Offline => "offline",
+                PairEnd::TwoDevices => "two_devices",
+                PairEnd::Broken => "broken",
+            };
+            json!({"event": "ended", "reason": reason})
+        }
+    }
+}
+
+fn phone_event(event: &PairPhoneEvent) -> Value {
+    match event {
+        PairPhoneEvent::Message(message) => json!({"event": "message", "message": message}),
+        PairPhoneEvent::Closed(why) => {
+            let reason = match why {
+                PairClosed::Finished => "finished",
+                PairClosed::BadCode => "bad_code",
+                PairClosed::Busy => "busy",
+                PairClosed::TwoDevices => "two_devices",
+                PairClosed::Unsupported => "unsupported",
+                PairClosed::Ended => "ended",
+                PairClosed::Unreachable => "unreachable",
+                PairClosed::Lost => "lost",
+            };
+            json!({"event": "closed", "reason": reason})
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_host_start(
+    config_json: *const c_char,
+    cb: thurm_pair_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_pair_host {
+    let config = unsafe { opt_str(config_json) };
+    let start = || {
+        let callback = callback(cb, ctx)?;
+        let config: HostConfig = parse(config, "pairing config")?;
+        let (host, events) = PairHost::start(PairHostConfig {
+            relay_url: config.relay_url,
+            disable_relay: config.offline,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        let events = Events::start(events, callback, host_event)?;
+        Ok(thurm_pair_host { host, events })
+    };
+    unsafe { boxed(start(), err) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_host_command(
+    host: *const thurm_pair_host,
+    command_json: *const c_char,
+) -> bool {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return false;
+    };
+    let command = match parse(unsafe { opt_str(command_json) }, "pairing command") {
+        Ok(command) => command,
+        Err(e) => {
+            log::warn!("{e}");
+            return false;
+        }
+    };
+    let host = &host.host;
+    match command {
+        HostCommand::Ask { request } => return host.ask(request),
+        HostCommand::NameTaken { request, suggested } => {
+            return host.name_taken(request, suggested);
+        }
+        HostCommand::Approve { request } => return host.approve(request),
+        HostCommand::Decline { request } => return host.decline(request),
+        HostCommand::NewCode => host.new_code(),
+        HostCommand::Progress(progress) => host.progress(progress),
+        HostCommand::Done { hosts } => host.done(hosts),
+        HostCommand::Fail { message } => host.fail(message),
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_host_stop(host: *mut thurm_pair_host) {
+    if host.is_null() {
+        return;
+    }
+    let mut host = unsafe { Box::from_raw(host) };
+    host.events.silence();
+    host.host.stop();
+    host.events.join();
+}
+
+pub struct thurm_pair_phone {
+    phone: PairPhone,
+    events: Events,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_phone_connect(
+    pair_json: *const c_char,
+    cb: thurm_pair_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_pair_phone {
+    let pair = unsafe { opt_str(pair_json) };
+    let connect = || {
+        let callback = callback(cb, ctx)?;
+        let ticket: PairTicket = parse(pair, "pairing code")?;
+        let client = crate::iroh::current_client()
+            .ok_or("iroh client is not initialized (thurm_iroh_init)")?;
+        let (phone, events) = PairPhone::connect(&client, &ticket, Vec::new(), DIAL_TIMEOUT)
+            .map_err(|e| e.to_string())?;
+        let events = Events::start(events, callback, phone_event)?;
+        Ok(thurm_pair_phone { phone, events })
+    };
+    unsafe { boxed(connect(), err) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_phone_register(
+    phone: *const thurm_pair_phone,
+    registration: *const c_char,
+    replace: bool,
+) -> bool {
+    match unsafe { (phone.as_ref(), opt_str(registration)) } {
+        (Some(phone), Some(registration)) => {
+            phone.phone.register(registration.to_owned(), replace);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_phone_close(phone: *mut thurm_pair_phone) {
+    if phone.is_null() {
+        return;
+    }
+    let mut phone = unsafe { Box::from_raw(phone) };
+    phone.events.silence();
+    phone.phone.close();
+    phone.events.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn record(ctx: *mut c_void, json: *const c_char) {
+        let seen = unsafe { &*ctx.cast::<crossbeam_channel::Sender<Value>>() };
+        let text = unsafe { opt_str(json) }.unwrap();
+        seen.send(serde_json::from_str(text).unwrap()).unwrap();
+    }
+
+    fn c(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    #[test]
+    fn a_host_reports_its_code_and_stays_silent_after_stop() {
+        let (tx, rx) = crossbeam_channel::unbounded::<Value>();
+        let ctx = Box::into_raw(Box::new(tx));
+        let mut err = std::ptr::null_mut();
+        let host = unsafe {
+            thurm_pair_host_start(
+                c(r#"{"offline":true}"#).as_ptr(),
+                Some(record),
+                ctx.cast(),
+                &mut err,
+            )
+        };
+        assert!(!host.is_null() && err.is_null());
+        let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(code["event"], "code");
+        serde_json::from_value::<PairTicket>(code["pair"].clone()).unwrap();
+
+        let send = |text: &str| unsafe { thurm_pair_host_command(host, c(text).as_ptr()) };
+        assert!(!send(r#"{"cmd":"approve","request":1}"#), "nobody asked");
+        assert!(!send(r#"{"cmd":"unheard_of"}"#));
+        assert!(!send("not json"));
+        assert!(send(r#"{"cmd":"new_code"}"#));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()["event"],
+            "code"
+        );
+
+        assert!(send(r#"{"cmd":"new_code"}"#));
+        unsafe { thurm_pair_host_stop(host) };
+        // The callback can no longer run, so its context can go.
+        drop(unsafe { Box::from_raw(ctx) });
+        while rx.try_recv().is_ok() {}
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn bad_arguments_are_errors_not_crashes() {
+        let null = std::ptr::null_mut::<c_void>();
+        unsafe {
+            for config in [std::ptr::null(), c("{").into_raw().cast_const()] {
+                let mut err = std::ptr::null_mut();
+                assert!(thurm_pair_host_start(config, Some(record), null, &mut err).is_null());
+                assert!(!err.is_null());
+                crate::thurm_string_free(err);
+                if !config.is_null() {
+                    drop(CString::from_raw(config.cast_mut()));
+                }
+            }
+            let empty = c("{}");
+            assert!(
+                thurm_pair_host_start(empty.as_ptr(), None, null, std::ptr::null_mut()).is_null()
+            );
+            assert!(
+                thurm_pair_phone_connect(empty.as_ptr(), Some(record), null, std::ptr::null_mut())
+                    .is_null()
+            );
+            assert!(!thurm_pair_host_command(std::ptr::null(), empty.as_ptr()));
+            assert!(!thurm_pair_phone_register(
+                std::ptr::null(),
+                empty.as_ptr(),
+                false
+            ));
+            thurm_pair_host_stop(std::ptr::null_mut());
+            thurm_pair_phone_close(std::ptr::null_mut());
+        }
+    }
+}

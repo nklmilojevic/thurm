@@ -27,6 +27,7 @@ parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 serde_json.workspace = true
 log.workspace = true
 libc.workspace = true
+crossbeam-channel.workspace = true
 zeroize = "1.9"
 
 [features]

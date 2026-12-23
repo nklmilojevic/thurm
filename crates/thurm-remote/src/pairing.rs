@@ -167,6 +167,10 @@ pub struct PairingPayload {
     pub sync_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
+    /// The one-scan pairing endpoint of the host showing this code. A phone without it, or that
+    /// does not know it, registers by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<thurm_iroh::pair::PairTicket>,
 }
 
 impl PairingPayload {
@@ -2498,6 +2502,8 @@ mod tests {
         assert_eq!(legacy.iroh, None);
         assert_eq!(legacy.sync_key, None);
         assert_eq!(legacy.daemon_id, None);
+        assert_eq!(legacy.pair, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("pair"));
         let legacy_link = legacy.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
 
@@ -2534,6 +2540,11 @@ mod tests {
             }],
             sync_key: Some("BTestSec1PubKey==".into()),
             daemon_id: Some("did-studio".into()),
+            pair: Some(thurm_iroh::pair::PairTicket {
+                endpoint_id: valid_id_a.parse().unwrap(),
+                relay_url: Some("https://relay.example.com/".into()),
+                secret: thurm_iroh::pair::PairSecret::generate().unwrap(),
+            }),
         };
         let link = modern.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
@@ -2576,6 +2587,7 @@ mod tests {
             remotes: vec![],
             sync_key: None,
             daemon_id: None,
+            pair: None,
         };
         assert!(bad_payload.to_link().is_err());
         let raw_bad = serde_json::to_vec(&bad_payload).unwrap();

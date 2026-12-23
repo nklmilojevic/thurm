@@ -8,11 +8,13 @@
 //!   remote streams with local peer sockets.
 //! - [`IrohClient`] and [`IrohStreamOpener`]: a reusable process-wide `iroh::Endpoint` with
 //!   per-peer `Connection` pooling implementing [`thurm_client::stream::StreamOpener`].
+//! - [`pair`]: the short-lived endpoint behind a pairing code, separate from the daemon's listener.
 
 mod bridge;
 mod client;
 mod error;
 mod gate;
+pub mod pair;
 mod server;
 mod stream;
 mod types;

@@ -1406,6 +1406,70 @@ void thurm_iroh_detach_peer(const char *endpoint_id);
  * `<config_dir>/iroh-client.key` (`0600`). */
 char *thurm_iroh_client_endpoint_id(char **err);
 
+/* ---------------------------------------------------------------------------------------
+ * One-scan pairing. The host showing a pairing code runs a short-lived Iroh endpoint of its
+ * own, separate from the daemon's; the phone that scanned the code connects to it, asks to be
+ * added, and hears how that goes.
+ *
+ * Callbacks get one JSON object (`{"event": ...}`), valid during the call, on a thread of the
+ * pairing's own, one at a time. They must not call the matching stop or close.
+ * ------------------------------------------------------------------------------------- */
+typedef void (*thurm_pair_cb)(void *ctx, const char *json);
+typedef struct thurm_pair_host thurm_pair_host;
+typedef struct thurm_pair_phone thurm_pair_phone;
+
+/* Start the host's side. `config_json`: {"relay_url"?: "https://...", "offline"?: false}
+ * (`offline` skips relays, for tests). Returns at once, or NULL with `*err` set (free with
+ * `thurm_string_free()`). Events:
+ *   {"event":"code","pair":{"id","relay"?,"secret"},"shown_for":240}
+ *       put `pair` in the pairing payload and show it; it replaces any earlier code
+ *   {"event":"connected"}      a phone presented the code
+ *   {"event":"request","request":7,"registration":"...","replace":false,"endpoint_id":"..."}
+ *       the phone asks to be added; an earlier request is void
+ *   {"event":"disconnected"}   it left before approval; its request is void, a new code follows
+ *   {"event":"ended","reason":"offline"|"two_devices"|"broken"}
+ *       no code works until "new_code" */
+thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb, void *ctx,
+                                       char **err);
+
+/* Send one command:
+ *   {"cmd":"new_code"}
+ *   {"cmd":"ask","request":7}                                   tell the phone the user is asked
+ *   {"cmd":"name_taken","request":7,"suggested":"iPhone-2"}     voids the request
+ *   {"cmd":"approve","request":7}   {"cmd":"decline","request":7}
+ *   {"cmd":"progress","host":"mac","state":"adding"|"added"|"manual"|"failed","message"?:"..."}
+ *   {"cmd":"done","hosts":[{"host","state","message"?}]}   {"cmd":"fail","message":"..."}
+ * Commands naming a request return false when it is void: add the phone only after "approve"
+ * returned true. */
+bool thurm_pair_host_command(const thurm_pair_host *host, const char *command_json);
+
+/* End the code, close the endpoint and free `host`. No callback runs after this returns. Can
+ * block for a few seconds: call off the main thread. */
+void thurm_pair_host_stop(thurm_pair_host *host);
+
+/* Connect to the host of a scanned code with the identity given to `thurm_iroh_init`.
+ * `pair_json` is the payload's `pair` object. Returns at once, or NULL with `*err` set. Events:
+ *   {"event":"message","message":{"type": ...}} with type
+ *       "ready"                 the code is right; register once the user confirms
+ *       "waiting_for_approval"  the host's user is asked
+ *       "name_taken" (suggested)  register again under another name, or with `replace`
+ *       "progress" (host, state, message?)
+ *       "done" (hosts), "declined", "failed" (message)
+ *     ignore types and states you do not know
+ *   {"event":"closed","reason":"finished"|"bad_code"|"busy"|"two_devices"|"unsupported"|
+ *                              "ended"|"unreachable"|"lost"}   always last; after "lost" the
+ *       same phone may connect with the same code again */
+thurm_pair_phone *thurm_pair_phone_connect(const char *pair_json, thurm_pair_cb cb, void *ctx,
+                                           char **err);
+
+/* Ask to be added. `registration` is the text the app offers for pasting: an SSH key line, a
+ * `thurm-iroh:` line, or both. False for a NULL argument. */
+bool thurm_pair_phone_register(const thurm_pair_phone *phone, const char *registration,
+                               bool replace);
+
+/* Close the connection and free `phone`. No callback runs after this returns. */
+void thurm_pair_phone_close(thurm_pair_phone *phone);
+
 /* Port forwarding for mobile connections. Network and listener lifecycle calls are non-blocking:
  * open/close dispatch on background workers, and status/connection updates are emitted through
  * `cb` set by `thurm_forwards_set_cb`. */
