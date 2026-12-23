@@ -1412,7 +1412,9 @@ char *thurm_iroh_client_endpoint_id(char **err);
  * added, and hears how that goes.
  *
  * Callbacks get one JSON object (`{"event": ...}`), valid during the call, on a thread of the
- * pairing's own, one at a time. They must not call the matching stop or close.
+ * pairing's own, one at a time. The first can come before start or connect returned. `ctx` must
+ * stay valid until stop or close returned, which callbacks must not call. Stop and close free
+ * their argument: no other call may use it at the same time or later.
  * ------------------------------------------------------------------------------------- */
 typedef void (*thurm_pair_cb)(void *ctx, const char *json);
 typedef struct thurm_pair_host thurm_pair_host;
@@ -1425,8 +1427,11 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *       put `pair` in the pairing payload and show it; it replaces any earlier code
  *   {"event":"connected"}      a phone presented the code
  *   {"event":"request","request":7,"registration":"...","replace":false,"endpoint_id":"..."}
- *       the phone asks to be added; an earlier request is void
- *   {"event":"disconnected"}   it left before approval; its request is void, a new code follows
+ *       the phone asks to be added
+ *   {"event":"disconnected"}   it left before approval and its request is void; then either
+ *       "connected" (it is back) or a new code follows
+ *   {"event":"second_device"}  another device presented the code after a phone was approved
+ *       with it: warn the user, who may have approved the wrong one
  *   {"event":"ended","reason":"offline"|"two_devices"|"broken"}
  *       no code works until "new_code" */
 thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb, void *ctx,
@@ -1437,13 +1442,17 @@ thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb
  *   {"cmd":"ask","request":7}                                   tell the phone the user is asked
  *   {"cmd":"name_taken","request":7,"suggested":"iPhone-2"}     voids the request
  *   {"cmd":"approve","request":7}   {"cmd":"decline","request":7}
- *   {"cmd":"progress","host":"mac","state":"adding"|"added"|"manual"|"failed","message"?:"..."}
- *   {"cmd":"done","hosts":[{"host","state","message"?}]}   {"cmd":"fail","message":"..."}
- * Commands naming a request return false when it is void: add the phone only after "approve"
- * returned true. */
+ *   {"cmd":"progress","request":7,"host":"mac","state":"adding"|"added"|"manual"|"failed","message"?:"..."}
+ *   {"cmd":"done","request":7,"hosts":[{"host","state","message"?}]}
+ *   {"cmd":"fail","request":7,"message":"..."}
+ * "progress" and "done" are for an approved request, "fail" for any current one; with another id
+ * they do nothing. "new_code" also drops whatever is going on.
+ * "ask", "name_taken", "approve" and "decline" return false when the request is void: add the
+ * phone only after "approve" returned true. */
 bool thurm_pair_host_command(const thurm_pair_host *host, const char *command_json);
 
-/* End the code, close the endpoint and free `host`. No callback runs after this returns. Can
+/* End the code, close the endpoint and free `host`. What was already sent, such as "done", still
+ * reaches the phone. No callback runs after this returns. Can
  * block for a few seconds: call off the main thread. */
 void thurm_pair_host_stop(thurm_pair_host *host);
 
@@ -1456,14 +1465,15 @@ void thurm_pair_host_stop(thurm_pair_host *host);
  *       "progress" (host, state, message?)
  *       "done" (hosts), "declined", "failed" (message)
  *     ignore types and states you do not know
- *   {"event":"closed","reason":"finished"|"bad_code"|"busy"|"two_devices"|"unsupported"|
+ *   {"event":"closed","reason":"finished"|"bad_code"|"refused"|"two_devices"|"unsupported"|
  *                              "ended"|"unreachable"|"lost"}   always last; after "lost" the
  *       same phone may connect with the same code again */
 thurm_pair_phone *thurm_pair_phone_connect(const char *pair_json, thurm_pair_cb cb, void *ctx,
                                            char **err);
 
 /* Ask to be added. `registration` is the text the app offers for pasting: an SSH key line, a
- * `thurm-iroh:` line, or both. False for a NULL argument. */
+ * `thurm-iroh:` line, or both. True means it is on its way, not that it arrived; false that it
+ * cannot be sent (NULL, over 8 KiB, or the connection ended). */
 bool thurm_pair_phone_register(const thurm_pair_phone *phone, const char *registration,
                                bool replace);
 

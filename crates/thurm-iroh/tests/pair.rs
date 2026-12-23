@@ -1,13 +1,13 @@
 //! Loopback tests of the pairing endpoint: every way a phone can come, wait, and leave.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 use thurm_iroh::pair::{
     HostMessage, HostProgress, HostState, PAIR_ALPN, PairClosed, PairEnd, PairHost, PairHostConfig,
     PairHostEvent, PairPhone, PairPhoneEvent, PairRequest, PairSecret, PairTicket,
 };
-use thurm_iroh::{IrohClient, IrohClientConfig, generate_secret_key};
+use thurm_iroh::{IrohClient, IrohClientConfig, PeerId, generate_secret_key};
 
 const WAIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(700);
@@ -74,6 +74,11 @@ fn disconnected(events: &Receiver<PairHostEvent>) {
     assert!(matches!(event, PairHostEvent::Disconnected), "{event:?}");
 }
 
+fn second_device(events: &Receiver<PairHostEvent>) {
+    let event = events.recv_timeout(WAIT).unwrap();
+    assert!(matches!(event, PairHostEvent::SecondDevice), "{event:?}");
+}
+
 fn request(events: &Receiver<PairHostEvent>) -> PairRequest {
     match events.recv_timeout(WAIT).unwrap() {
         PairHostEvent::Request(request) => request,
@@ -101,7 +106,7 @@ fn a_phone_is_added_after_the_host_approves() {
     says(&heard, HostMessage::Ready);
     connected(&events);
 
-    phone.register(line(&client, "iPhone"), false);
+    assert!(phone.register(line(&client, "iPhone"), false));
     let asked = request(&events);
     assert_eq!(asked.registration, line(&client, "iPhone"));
     assert_eq!(asked.endpoint_id, client.endpoint_id());
@@ -110,9 +115,10 @@ fn a_phone_is_added_after_the_host_approves() {
     assert!(host.ask(asked.id));
     says(&heard, HostMessage::WaitingForApproval);
     assert!(host.approve(asked.id));
-    host.progress(added("mac"));
+    assert!(!host.approve(asked.id), "an approval works once");
+    host.progress(asked.id, added("mac"));
     says(&heard, HostMessage::Progress(added("mac")));
-    host.done(vec![added("mac")]);
+    host.done(asked.id, vec![added("mac")]);
     says(
         &heard,
         HostMessage::Done {
@@ -120,7 +126,6 @@ fn a_phone_is_added_after_the_host_approves() {
         },
     );
     closes(&heard, PairClosed::Finished);
-    assert!(!host.approve(asked.id), "an approval works once");
 }
 
 #[test]
@@ -149,7 +154,7 @@ fn a_second_device_with_the_code_ends_the_pairing_for_both() {
     let (phone_a, heard_a) = dial(&first, &host, &ticket);
     says(&heard_a, HostMessage::Ready);
     connected(&events);
-    phone_a.register(line(&first, "iPhone"), false);
+    assert!(phone_a.register(line(&first, "iPhone"), false));
     let asked = request(&events);
 
     let (_phone_b, heard_b) = dial(&phone(), &host, &ticket);
@@ -164,8 +169,6 @@ fn a_second_device_with_the_code_ends_the_pairing_for_both() {
 
     host.new_code();
     let fresh = code(&events);
-    let (_again, heard) = dial(&first, &host, &ticket);
-    closes(&heard, PairClosed::BadCode);
     let (_again, heard) = dial(&first, &host, &fresh);
     says(&heard, HostMessage::Ready);
 }
@@ -197,7 +200,7 @@ fn leaving_voids_the_request_and_the_same_phone_can_return() {
     let (first, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    first.register(line(&client, "iPhone"), false);
+    assert!(first.register(line(&client, "iPhone"), false));
     let stale = request(&events);
     first.close();
     disconnected(&events);
@@ -207,14 +210,16 @@ fn leaving_voids_the_request_and_the_same_phone_can_return() {
     let (again, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    again.register(line(&client, "iPhone"), false);
+    assert!(again.register(line(&client, "iPhone"), false));
     let asked = request(&events);
     assert!(!host.approve(stale.id));
 
-    // The code shown meanwhile went with the phone's return.
-    let (_other, refused) = dial(&phone(), &host, &fresh);
-    closes(&refused, PairClosed::BadCode);
     assert!(host.approve(asked.id));
+
+    // Someone else holds the code that was shown meanwhile: too late to stop it, but not silent.
+    let (_other, refused) = dial(&phone(), &host, &fresh);
+    closes(&refused, PairClosed::TwoDevices);
+    second_device(&events);
 }
 
 #[test]
@@ -224,11 +229,11 @@ fn an_approved_phone_that_lost_its_link_hears_the_outcome() {
     let (first, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    first.register(line(&client, "iPhone"), false);
+    assert!(first.register(line(&client, "iPhone"), false));
     let asked = request(&events);
     assert!(host.approve(asked.id));
     first.close();
-    host.done(vec![added("mac")]);
+    host.done(asked.id, vec![added("mac")]);
 
     let (_again, heard) = dial(&client, &host, &ticket);
     // `Done` may have been queued behind the reconnect.
@@ -245,10 +250,7 @@ fn an_approved_phone_that_lost_its_link_hears_the_outcome() {
 
     let (_late, heard) = dial(&phone(), &host, &ticket);
     closes(&heard, PairClosed::TwoDevices);
-    assert!(
-        events.recv_timeout(QUIET).is_err(),
-        "a latecomer changes nothing"
-    );
+    second_device(&events);
 }
 
 #[test]
@@ -258,7 +260,7 @@ fn a_taken_name_is_asked_again() {
     let (phone, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    phone.register(line(&client, "iPhone"), false);
+    assert!(phone.register(line(&client, "iPhone"), false));
     let first = request(&events);
     assert!(host.name_taken(first.id, "iPhone-2".into()));
     says(
@@ -272,7 +274,7 @@ fn a_taken_name_is_asked_again() {
         "the refused name cannot be approved"
     );
 
-    phone.register(line(&client, "iPhone"), true);
+    assert!(phone.register(line(&client, "iPhone"), true));
     let second = request(&events);
     assert!(second.replace);
     assert!(host.approve(second.id));
@@ -285,7 +287,7 @@ fn declining_tells_the_phone_and_spends_the_code() {
     let (phone, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    phone.register(line(&client, "iPhone"), false);
+    assert!(phone.register(line(&client, "iPhone"), false));
     let asked = request(&events);
     assert!(host.decline(asked.id));
     says(&heard, HostMessage::Declined);
@@ -303,8 +305,8 @@ fn a_phone_cannot_register_another_endpoint() {
     let (phone_a, heard) = dial(&client, &host, &ticket);
     says(&heard, HostMessage::Ready);
     connected(&events);
-    phone_a.register(line(&phone(), "iPhone"), false);
-    closes(&heard, PairClosed::Lost);
+    assert!(phone_a.register(line(&phone(), "iPhone"), false));
+    closes(&heard, PairClosed::Refused);
     disconnected(&events);
 }
 
@@ -322,7 +324,7 @@ fn a_shown_code_is_renewed_and_the_last_one_works_until_it_expires() {
     connected(&events);
     // Held by a phone: neither renewed nor expired under it.
     assert!(events.recv_timeout(Duration::from_secs(6)).is_err());
-    just_in_time.register(line(&client, "iPhone"), false);
+    assert!(just_in_time.register(line(&client, "iPhone"), false));
     assert!(host.approve(request(&events).id));
 }
 
@@ -350,7 +352,7 @@ fn stopping_ends_every_phase_and_the_events() {
             says(&rx, HostMessage::Ready);
             connected(&events);
             if phase > 1 {
-                phone.register(line(&client, "iPhone"), false);
+                assert!(phone.register(line(&client, "iPhone"), false));
                 let asked = request(&events);
                 if phase > 2 {
                     assert!(host.approve(asked.id));
@@ -360,7 +362,11 @@ fn stopping_ends_every_phase_and_the_events() {
         }
         host.stop();
         host.stop();
-        assert!(events.recv_timeout(WAIT).is_err(), "phase {phase}");
+        assert_eq!(
+            events.recv_timeout(WAIT).err(),
+            Some(RecvTimeoutError::Disconnected),
+            "phase {phase}"
+        );
         assert!(!host.approve(1));
         if let Some((_phone, rx)) = heard {
             assert!(
@@ -444,5 +450,317 @@ fn tickets_travel_as_json_and_bad_ones_are_refused() {
             serde_json::from_value::<PairTicket>(broken).is_err(),
             "{key}"
         );
+    }
+}
+
+async fn stranger() -> iroh::Endpoint {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap()
+}
+
+fn address(host: &PairHost, ticket: &PairTicket) -> iroh::EndpointAddr {
+    host.local_addrs().into_iter().fold(
+        iroh::EndpointAddr::new(ticket.endpoint_id.into_inner()),
+        |addr, ip| addr.with_ip_addr(ip),
+    )
+}
+
+fn frame(message: &serde_json::Value) -> Vec<u8> {
+    let body = serde_json::to_vec(message).unwrap();
+    [&u32::try_from(body.len()).unwrap().to_be_bytes()[..], &body].concat()
+}
+
+#[test]
+fn silent_strangers_cannot_keep_the_phone_out() {
+    let (host, _events, ticket) = host(config());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _held = rt.block_on(async {
+        let endpoint = stranger().await;
+        let mut held = Vec::new();
+        for _ in 0..40 {
+            held.push(endpoint.connect(address(&host, &ticket), PAIR_ALPN).await);
+        }
+        (endpoint, held)
+    });
+    let (_phone, heard) = dial(&phone(), &host, &ticket);
+    says(&heard, HostMessage::Ready);
+}
+
+#[test]
+fn a_new_code_moves_to_a_new_endpoint() {
+    let (host, events, ticket) = host(config());
+    host.new_code();
+    assert_ne!(code(&events).endpoint_id, ticket.endpoint_id);
+}
+
+#[test]
+fn a_phone_that_floods_requests_is_dropped() {
+    let (host, events, ticket) = host(config());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let endpoint = stranger().await;
+        let conn = endpoint
+            .connect(address(&host, &ticket), PAIR_ALPN)
+            .await
+            .unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let hello = serde_json::json!({"type": "hello", "v": 1, "secret": *ticket.secret.encode()});
+        send.write_all(&frame(&hello)).await.unwrap();
+        let register = frame(&serde_json::json!({"type": "register", "registration": "x"}));
+        while send.write_all(&register).await.is_ok() {}
+    });
+    connected(&events);
+    let asked = request(&events);
+    disconnected(&events);
+    assert!(!host.approve(asked.id));
+}
+
+#[test]
+fn the_last_word_arrives_even_when_the_host_stops_at_once() {
+    for approve in [true, false].repeat(5) {
+        let (host, events, ticket) = host(config());
+        let client = phone();
+        let (phone, heard) = dial(&client, &host, &ticket);
+        says(&heard, HostMessage::Ready);
+        connected(&events);
+        assert!(phone.register(line(&client, "iPhone"), false));
+        let asked = request(&events);
+        let last = if approve {
+            assert!(host.approve(asked.id));
+            host.done(asked.id, vec![added("mac")]);
+            HostMessage::Done {
+                hosts: vec![added("mac")],
+            }
+        } else {
+            assert!(host.decline(asked.id));
+            HostMessage::Declined
+        };
+        host.stop();
+        says(&heard, last);
+        closes(&heard, PairClosed::Finished);
+    }
+}
+
+#[test]
+fn closing_does_not_wait_for_a_host_that_stopped_reading() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = rt.block_on(async {
+        let transport = iroh::endpoint::QuicTransportConfig::builder()
+            .stream_receive_window(1024u32.into())
+            .build();
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![PAIR_ALPN.to_vec()])
+            .transport_config(transport)
+            .bind()
+            .await
+            .unwrap()
+    });
+    let ticket = PairTicket {
+        endpoint_id: PeerId::from_inner(endpoint.id()),
+        relay_url: None,
+        secret: PairSecret::generate().unwrap(),
+    };
+    let addrs = endpoint.addr().ip_addrs().copied().collect();
+    let accepted = rt.spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let streams = conn.accept_bi().await.unwrap();
+        (endpoint, conn, streams)
+    });
+    let (phone, heard) = PairPhone::connect(&phone(), &ticket, addrs, WAIT).unwrap();
+    let _held = rt.block_on(accepted).unwrap();
+    assert!(phone.register("x".repeat(4096), false));
+    std::thread::sleep(Duration::from_millis(300));
+    phone.close();
+    assert_eq!(
+        heard.recv_timeout(Duration::from_secs(3)),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn a_presented_code_expires_once_its_phone_left() {
+    let (host, events, ticket) = host(PairHostConfig {
+        renew_after: Duration::from_secs(1),
+        valid_for: Duration::from_secs(1),
+        ..config()
+    });
+    let (first, heard) = dial(&phone(), &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    first.close();
+    disconnected(&events);
+    std::thread::sleep(Duration::from_secs(3));
+    let (_late, heard) = dial(&phone(), &host, &ticket);
+    closes(&heard, PairClosed::BadCode);
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, PairHostEvent::Ended(_)))
+    );
+}
+
+#[test]
+fn two_devices_with_overlapping_codes_end_the_pairing() {
+    let (host, events, older) = host(PairHostConfig {
+        renew_after: Duration::from_secs(2),
+        ..config()
+    });
+    let newer = code(&events);
+    let first = phone();
+    let (stranger, heard) = dial(&first, &host, &older);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    assert!(stranger.register(line(&first, "iPhone"), false));
+    let asked = request(&events);
+    let (_mine, mine) = dial(&phone(), &host, &newer);
+    closes(&mine, PairClosed::TwoDevices);
+    let event = events.recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(event, PairHostEvent::Ended(PairEnd::TwoDevices)),
+        "{event:?}"
+    );
+    assert!(!host.approve(asked.id));
+}
+
+#[test]
+fn a_reconnect_reports_that_the_request_is_void() {
+    let (host, events, ticket) = host(config());
+    let client = phone();
+    let (first, heard) = dial(&client, &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    assert!(first.register(line(&client, "iPhone"), false));
+    let asked = request(&events);
+    let (_again, heard) = dial(&client, &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    disconnected(&events);
+    connected(&events);
+    assert!(!host.approve(asked.id));
+}
+
+#[test]
+fn commands_and_stop_do_not_wait_for_the_relay() {
+    let (host, events) = PairHost::start(PairHostConfig {
+        relay_url: Some("https://127.0.0.1:1/".into()),
+        online_timeout: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .unwrap();
+    let started = Instant::now();
+    assert!(!host.approve(1));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    host.stop();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(1)).err(),
+        Some(RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn no_relay_means_offline() {
+    let (_host, events) = PairHost::start(PairHostConfig {
+        relay_url: Some("https://127.0.0.1:1/".into()),
+        online_timeout: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .unwrap();
+    let event = events.recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(event, PairHostEvent::Ended(PairEnd::Offline)),
+        "{event:?}"
+    );
+}
+
+/// Needs the network: `cargo test -p thurm-iroh --test pair -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses n0's public relays"]
+fn a_phone_pairs_through_a_public_relay() {
+    let started = Instant::now();
+    let (host, events, ticket) = host(PairHostConfig {
+        online_timeout: WAIT,
+        ..Default::default()
+    });
+    println!(
+        "code after {:?} via {:?}",
+        started.elapsed(),
+        ticket.relay_url
+    );
+    let client = IrohClient::start(generate_secret_key(), None, true).unwrap();
+    let dialed = Instant::now();
+    let (phone, heard) = PairPhone::connect(&client, &ticket, Vec::new(), WAIT).unwrap();
+    says(&heard, HostMessage::Ready);
+    println!("connected after {:?}", dialed.elapsed());
+    connected(&events);
+    assert!(phone.register(line(&client, "iPhone"), false));
+    let asked = request(&events);
+    assert!(host.approve(asked.id));
+    host.done(asked.id, vec![added("mac")]);
+    host.stop();
+    says(
+        &heard,
+        HostMessage::Done {
+            hosts: vec![added("mac")],
+        },
+    );
+    closes(&heard, PairClosed::Finished);
+}
+
+#[test]
+fn a_late_outcome_does_not_reach_the_next_phone() {
+    let (host, events, ticket) = host(config());
+    let client = phone();
+    let (first, heard) = dial(&client, &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    assert!(first.register(line(&client, "iPhone"), false));
+    let old = request(&events);
+    assert!(host.approve(old.id));
+
+    host.new_code();
+    let ticket = code(&events);
+    let client = phone();
+    let (second, heard) = dial(&client, &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    assert!(second.register(line(&client, "iPad"), false));
+    let asked = request(&events);
+    host.fail(old.id, "late".into());
+    assert!(host.approve(asked.id));
+    host.progress(old.id, added("late"));
+    host.done(old.id, vec![added("late")]);
+    host.done(asked.id, vec![added("mac")]);
+    says(
+        &heard,
+        HostMessage::Done {
+            hosts: vec![added("mac")],
+        },
+    );
+}
+
+#[test]
+fn a_registration_that_cannot_be_sent_says_so() {
+    let (host, events, ticket) = host(config());
+    let client = phone();
+    let (phone, heard) = dial(&client, &host, &ticket);
+    says(&heard, HostMessage::Ready);
+    connected(&events);
+    assert!(!phone.register("x".repeat(9 * 1024), false));
+    host.stop();
+    while heard.recv_timeout(WAIT).is_ok() {}
+    let deadline = Instant::now() + WAIT;
+    while phone.register(line(&client, "iPhone"), false) {
+        assert!(
+            Instant::now() < deadline,
+            "still accepted after the connection ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

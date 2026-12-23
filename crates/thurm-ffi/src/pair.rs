@@ -131,13 +131,32 @@ struct HostConfig {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum HostCommand {
     NewCode,
-    Ask { request: u64 },
-    NameTaken { request: u64, suggested: String },
-    Approve { request: u64 },
-    Decline { request: u64 },
-    Progress(HostProgress),
-    Done { hosts: Vec<HostProgress> },
-    Fail { message: String },
+    Ask {
+        request: u64,
+    },
+    NameTaken {
+        request: u64,
+        suggested: String,
+    },
+    Approve {
+        request: u64,
+    },
+    Decline {
+        request: u64,
+    },
+    Progress {
+        request: u64,
+        #[serde(flatten)]
+        progress: HostProgress,
+    },
+    Done {
+        request: u64,
+        hosts: Vec<HostProgress>,
+    },
+    Fail {
+        request: u64,
+        message: String,
+    },
 }
 
 fn host_event(event: &PairHostEvent) -> Value {
@@ -154,6 +173,7 @@ fn host_event(event: &PairHostEvent) -> Value {
             "endpoint_id": request.endpoint_id.to_string(),
         }),
         PairHostEvent::Disconnected => json!({"event": "disconnected"}),
+        PairHostEvent::SecondDevice => json!({"event": "second_device"}),
         PairHostEvent::Ended(end) => {
             let reason = match end {
                 PairEnd::Offline => "offline",
@@ -172,7 +192,7 @@ fn phone_event(event: &PairPhoneEvent) -> Value {
             let reason = match why {
                 PairClosed::Finished => "finished",
                 PairClosed::BadCode => "bad_code",
-                PairClosed::Busy => "busy",
+                PairClosed::Refused => "refused",
                 PairClosed::TwoDevices => "two_devices",
                 PairClosed::Unsupported => "unsupported",
                 PairClosed::Ended => "ended",
@@ -231,9 +251,9 @@ pub unsafe extern "C" fn thurm_pair_host_command(
         HostCommand::Approve { request } => return host.approve(request),
         HostCommand::Decline { request } => return host.decline(request),
         HostCommand::NewCode => host.new_code(),
-        HostCommand::Progress(progress) => host.progress(progress),
-        HostCommand::Done { hosts } => host.done(hosts),
-        HostCommand::Fail { message } => host.fail(message),
+        HostCommand::Progress { request, progress } => host.progress(request, progress),
+        HostCommand::Done { request, hosts } => host.done(request, hosts),
+        HostCommand::Fail { request, message } => host.fail(request, message),
     }
     true
 }
@@ -282,10 +302,7 @@ pub unsafe extern "C" fn thurm_pair_phone_register(
     replace: bool,
 ) -> bool {
     match unsafe { (phone.as_ref(), opt_str(registration)) } {
-        (Some(phone), Some(registration)) => {
-            phone.phone.register(registration.to_owned(), replace);
-            true
-        }
+        (Some(phone), Some(registration)) => phone.phone.register(registration.to_owned(), replace),
         _ => false,
     }
 }
@@ -315,40 +332,60 @@ mod tests {
         CString::new(text).unwrap()
     }
 
+    /// Reports each event, then waits to be let go.
+    struct Gate {
+        seen: crossbeam_channel::Sender<Value>,
+        release: Receiver<()>,
+    }
+
+    unsafe extern "C" fn gated(ctx: *mut c_void, json: *const c_char) {
+        let gate = unsafe { &*ctx.cast::<Gate>() };
+        let text = unsafe { opt_str(json) }.unwrap();
+        gate.seen.send(serde_json::from_str(text).unwrap()).unwrap();
+        let _ = gate.release.recv_timeout(Duration::from_secs(10));
+    }
+
     #[test]
-    fn a_host_reports_its_code_and_stays_silent_after_stop() {
-        let (tx, rx) = crossbeam_channel::unbounded::<Value>();
-        let ctx = Box::into_raw(Box::new(tx));
+    fn a_host_takes_commands_and_stop_waits_for_the_running_callback() {
+        let wait = Duration::from_secs(10);
+        let (seen, events) = crossbeam_channel::unbounded();
+        let (let_go, release) = crossbeam_channel::unbounded();
+        let gate = Box::new(Gate { seen, release });
+        let ctx = std::ptr::from_ref(gate.as_ref())
+            .cast_mut()
+            .cast::<c_void>();
         let mut err = std::ptr::null_mut();
-        let host = unsafe {
-            thurm_pair_host_start(
-                c(r#"{"offline":true}"#).as_ptr(),
-                Some(record),
-                ctx.cast(),
-                &mut err,
-            )
-        };
+        let config = c(r#"{"offline":true}"#);
+        let host = unsafe { thurm_pair_host_start(config.as_ptr(), Some(gated), ctx, &mut err) };
         assert!(!host.is_null() && err.is_null());
-        let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let code = events.recv_timeout(wait).unwrap();
         assert_eq!(code["event"], "code");
         serde_json::from_value::<PairTicket>(code["pair"].clone()).unwrap();
+        let_go.send(()).unwrap();
 
         let send = |text: &str| unsafe { thurm_pair_host_command(host, c(text).as_ptr()) };
         assert!(!send(r#"{"cmd":"approve","request":1}"#), "nobody asked");
         assert!(!send(r#"{"cmd":"unheard_of"}"#));
         assert!(!send("not json"));
+        assert!(send(
+            r#"{"cmd":"progress","request":1,"host":"mac","state":"added"}"#
+        ));
         assert!(send(r#"{"cmd":"new_code"}"#));
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(10)).unwrap()["event"],
-            "code"
-        );
+        assert_eq!(events.recv_timeout(wait).unwrap()["event"], "code");
 
-        assert!(send(r#"{"cmd":"new_code"}"#));
-        unsafe { thurm_pair_host_stop(host) };
-        // The callback can no longer run, so its context can go.
-        drop(unsafe { Box::from_raw(ctx) });
-        while rx.try_recv().is_ok() {}
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        // That callback is still running.
+        let host = host as usize;
+        let (stopped, done) = crossbeam_channel::bounded(1);
+        let stopping = std::thread::spawn(move || {
+            unsafe { thurm_pair_host_stop(host as *mut thurm_pair_host) };
+            stopped.send(()).unwrap();
+        });
+        assert!(done.recv_timeout(Duration::from_secs(1)).is_err());
+        let_go.send(()).unwrap();
+        done.recv_timeout(wait).unwrap();
+        stopping.join().unwrap();
+        assert!(events.try_recv().is_err(), "nothing after stop");
+        drop(gate);
     }
 
     #[test]
