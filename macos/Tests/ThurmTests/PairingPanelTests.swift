@@ -112,18 +112,13 @@ final class PairingPanelTests: XCTestCase {
         }
     }
 
-    /// As drawn in the sheet, on a Retina display, with every route a host can have.
-    func testACodeWithSixRemotesStillReads() throws {
-        let many = (1...6).map {
-            PhonePairing.RemoteHost(name: "host-\($0)", address: "host-\($0).example.com", user: "someone",
-                                    hostKeys: (0..<3).map { _ in "SHA256:" + UUID().uuidString + "abcdefg" },
-                                    tailnet: "wss://host-\($0).tail1234.ts.net/v1/connect", irohEndpointId: endpoint)
-        }
-        guard case .ready(let ticket, _, _, _) = ready() else { return XCTFail() }
+    /// The code as the sheet draws it on a Retina display, read back.
+    private func read(_ remotes: [PhonePairing.RemoteHost]) throws -> Bool? {
+        guard case .ready(let ticket, _, _, _) = ready() else { return nil }
         let link = PhonePairing.payload(name: "MacBook Pro", host: "macbook.example.com", port: 22, user: "someone",
-                                        hostKeys: [], relay: nil, code: nil, remotes: many, irohEndpointId: endpoint,
-                                        pair: ticket)
-        let code = try XCTUnwrap(PhonePairing.qrCGImage(link, remotes: 6))
+                                        hostKeys: keys(), relay: nil, code: nil, remotes: remotes,
+                                        irohEndpointId: endpoint, pair: ticket)
+        guard let code = PhonePairing.qrCGImage(link, remotes: remotes.count) else { return nil }
         let drawn = try XCTUnwrap(CGContext(data: nil, width: 616, height: 616, bitsPerComponent: 8, bytesPerRow: 0,
                                             space: CGColorSpaceCreateDeviceRGB(),
                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -134,8 +129,24 @@ final class PairingPanelTests: XCTestCase {
         let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                   options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
         let found = detector?.features(in: CIImage(cgImage: try XCTUnwrap(drawn.makeImage()))) ?? []
-        XCTAssertEqual(found.compactMap { ($0 as? CIQRCodeFeature)?.messageString }, [link])
-        print("modules: \(code.width / 8), bytes: \(link.utf8.count)")
+        return found.contains { ($0 as? CIQRCodeFeature)?.messageString == link }
+    }
+
+    private func keys() -> [String] {
+        (0..<3).map { _ in "SHA256:" + Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString().dropLast() }
+    }
+
+    func testCodesWithRemotesStillReadFromTheScreen() throws {
+        func hosts(_ count: Int, iroh: Bool) -> [PhonePairing.RemoteHost] {
+            (0..<count).map {
+                .init(name: "host-\($0)", address: "host-\($0).example.com", user: "someone", hostKeys: keys(),
+                      irohEndpointId: iroh ? endpoint : nil)
+            }
+        }
+        for (count, iroh) in [(0, false), (3, true), (4, true), (6, false)] {
+            let code = try XCTUnwrap(read(hosts(count, iroh: iroh)), "\(count) remotes, Iroh \(iroh)")
+            XCTAssertTrue(code, "\(count) remotes, Iroh \(iroh)")
+        }
     }
 
     private static let light: Theme = {

@@ -1949,6 +1949,10 @@ enum PhonePairing {
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(text.utf8), forKey: "inputMessage")
         filter.setValue(correctionLevel(remotes: remotes), forKey: "inputCorrectionLevel")
+        if filter.outputImage == nil {
+            // Too much for "M": "L" holds a quarter more.
+            filter.setValue("L", forKey: "inputCorrectionLevel")
+        }
         guard let image = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else {
             return nil
         }
@@ -2801,7 +2805,7 @@ struct PairPhoneSheet: View {
         guard let key = qrPayloadKey else { return .loading }
         switch qrCache.displayState(for: key) {
         case .ready(let image): return .image(image)
-        // The last code still works while the next one is drawn.
+        // A renewed code's predecessor still works while the next one is drawn; a spent one is gone.
         case .pending: return qrCache.image.map { .image($0) } ?? .loading
         case .failed: return .failed
         }
@@ -2891,8 +2895,6 @@ struct PairPhoneSheet: View {
             if runAppearanceTasks { askRemoteHosts() }
         }
         .task(id: currentQRKey) {
-            // Nothing to draw while a phone is connected: the code fades out as it was.
-            guard session.phase.showsCode else { return }
             let outcome = await PairPhoneQRCache.refreshStep(
                 current: qrCache,
                 key: currentQRKey,
