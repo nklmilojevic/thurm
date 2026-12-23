@@ -921,7 +921,8 @@ const CLIP_SHIMS_SH: &str = concat!(
     "unset IFS; set +f; case $PATH in *:) p=\"$p:\";; esac; ",
     "if [ -z \"$DISPLAY$WAYLAND_DISPLAY\" ]; then ",
     "if [ $n = 0 ]; then p=$THURM_CLIP_SHIMS; else p=\"$THURM_CLIP_SHIMS:$p\"; fi; ",
-    // With a display and nothing but the shims on PATH, PATH stays: an empty one finds nothing.
+    // With a display and nothing but the shims on PATH, keep PATH rather than leaving PATH=""
+    // (which searches only the current working directory).
     "elif [ $n = 0 ]; then p=$PATH; fi; ",
     "PATH=$p; export PATH; exec \"$@\"",
 );
