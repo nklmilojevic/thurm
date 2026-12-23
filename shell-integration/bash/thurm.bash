@@ -183,6 +183,16 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     # The DEBUG trap also fires for PROMPT_COMMAND itself: not a command (an empty Enter
     # would otherwise report one, with the previous exit status).
     [[ "${BASH_COMMAND-}" == _thurm_prompt_start* ]] && return
+    # Bash 5.1+ can append entries to the PROMPT_COMMAND array after _thurm_prompt_end.
+    if [[ -z "${bash_preexec_imported-}${__bp_imported-}" ]] && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+      local _thurm_pc
+      for _thurm_pc in "${PROMPT_COMMAND[@]}"; do
+        [[ -n "$_thurm_pc" && "${BASH_COMMAND-}" == "$_thurm_pc" ]] && return
+      done
+    fi
+    # Repair even if an earlier hook ran after _thurm_prompt_end (including compound
+    # PROMPT_COMMAND entries or bash-preexec hooks).
+    _thurm_ensure_clip_shims
     if [[ -z "$_thurm_executing" ]]; then
       _thurm_executing=1
       # The command line (bash-preexec's, else the first command), which names the program

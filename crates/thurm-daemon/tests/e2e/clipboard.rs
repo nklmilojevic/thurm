@@ -724,19 +724,30 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             .map(|d| d.join(name))
             .find(|p| p.is_file())
     };
-    let shells: Vec<String> = ["zsh", "bash", "fish"]
+    let mut shells: Vec<String> = ["zsh", "bash", "fish"]
         .into_iter()
         .filter_map(on_path)
         .map(|p| p.display().to_string())
         .collect();
-    // zsh twice: GLOB_SUBST changes how it reads a substituted value in a pattern.
-    // zsh twice more: GLOB_SUBST changes how it reads a substituted value in a pattern. And
-    // each shell once with a startup file that sets a display: its own tools then work.
+    // On macOS with a newer Bash ahead of /bin/bash, also exercise bundled Bash 3.2's scalar
+    // PROMPT_COMMAND path when /bin/bash is distinct from the first bash on PATH.
+    let sys_bash = Path::new("/bin/bash");
+    if sys_bash.is_file() {
+        let sys_canon = std::fs::canonicalize(sys_bash).ok();
+        let already = shells.iter().any(|s| {
+            s == "/bin/bash" || std::fs::canonicalize(s).ok() == sys_canon
+        });
+        if !already {
+            shells.push("/bin/bash".into());
+        }
+    }
+    // zsh runs with GLOB_SUBST, SH_GLOB (with parens/pipe in the shim path), and default; each
+    // shell also runs once with a startup file that sets a display.
     let cases: Vec<(&String, &str, bool)> = shells
         .iter()
         .flat_map(|sh| {
             let opts: &[&str] = if sh.ends_with("/zsh") {
-                &["", "setopt globsubst\n"]
+                &["", "setopt globsubst\n", "setopt shglob\n"]
             } else {
                 &[""]
             };
@@ -750,9 +761,12 @@ fn clipboard_tools_come_first_after_the_startup_files() {
         let name = shell.rsplit('/').next().unwrap();
         let env = Env::new(&format!("clip-path-{name}-{i}"));
         let home = env.dir.join("home");
-        // A glob character in the shims' path, and a directory its pattern would match: the
-        // shims must be compared literally.
-        let shims = env.dir.join("shims*x");
+        // A glob/SH_GLOB character in the shims' path, and a directory its pattern would match:
+        // the shims must be compared literally.
+        let use_shglob = zsh_opts.contains("shglob");
+        let shims_name = if use_shglob { "shims(1)|x" } else { "shims*x" };
+        let shims_needle = if use_shglob { "(1)|x" } else { "s*x" };
+        let shims = env.dir.join(shims_name);
         let lookalike = env.dir.join("shims1x");
         let real = home.join("real");
         for dir in [&shims, &lookalike, &real, &home.join(".config/fish")] {
@@ -847,12 +861,14 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             b"command -v lookalike-tool\r",
             &format!("(?m)^{kept}$"),
         );
-        // Once on PATH (none with a display): the line counts the entries with `s*x`, which
-        // only the shims' has.
+        // Once on PATH (none with a display): count exact shim directory matches.
+        let count_cmd = format!(
+            "sh -c 'echo SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"{shims_needle}\")'\r"
+        );
         send_until(
             &c,
             pane,
-            b"sh -c 'echo SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"s*x\")'\r",
+            count_cmd.as_bytes(),
             if display {
                 "(?m)^SHIMS-0$"
             } else {
@@ -866,32 +882,45 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             b"sh -c 'case \":$PATH:\" in *::*|*:.:*) echo EMPTY-$((1))KEPT;; *) echo EMPTY-LOST;; esac'\r",
             "(?m)^EMPTY-1KEPT$",
         );
+        // Preserve directories of `tr` and `grep` so probes keep working on minimal/Nix hosts.
+        let probe_dirs = ["tr", "grep"]
+            .into_iter()
+            .filter_map(on_path)
+            .filter_map(|p| p.parent().map(|d| d.display().to_string()))
+            .collect::<Vec<_>>()
+            .join(":");
+        let base_dirs_sh = if probe_dirs.is_empty() {
+            "/usr/bin:/bin".to_owned()
+        } else {
+            format!("/usr/bin:/bin:{probe_dirs}")
+        };
+        let base_dirs_fish = base_dirs_sh.replace(':', " ");
         // After a prompt hook or direnv/nix reload demotes/duplicates shims (or re-adds them
         // when a display is set), the next prompt puts them back first (or removes them when a
         // display is set).
         let reset_path = if name == "fish" {
             if display {
                 format!(
-                    "set -gx PATH {s:?} {:?} {s:?} /usr/bin /bin; echo RESET-(echo DONE)\r",
+                    "set -gx PATH {s:?} {:?} {s:?} {base_dirs_fish}; echo RESET-(echo DONE)\r",
                     real.display().to_string(),
                     s = shims.display().to_string()
                 )
             } else {
                 format!(
-                    "set -gx PATH {:?} {s:?} {s:?} /usr/bin /bin; echo RESET-(echo DONE)\r",
+                    "set -gx PATH {:?} {s:?} {s:?} {base_dirs_fish}; echo RESET-(echo DONE)\r",
                     real.display().to_string(),
                     s = shims.display().to_string()
                 )
             }
         } else if display {
             format!(
-                "export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; echo RESET-$((1))\r",
+                "export PATH={s:?}:{:?}:{s:?}:{base_dirs_sh}; echo RESET-$((1))\r",
                 real.display().to_string(),
                 s = shims.display().to_string()
             )
         } else {
             format!(
-                "export PATH={:?}:{s:?}:{s:?}:/usr/bin:/bin; echo RESET-$((1))\r",
+                "export PATH={:?}:{s:?}:{s:?}:{base_dirs_sh}; echo RESET-$((1))\r",
                 real.display().to_string(),
                 s = shims.display().to_string()
             )
@@ -912,10 +941,13 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             b"sh -c 'echo AFTER:$(command -v xclip)'\r",
             &format!("(?m)^AFTER:{first}$"),
         );
+        let after_count_cmd = format!(
+            "sh -c 'echo AFTER-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"{shims_needle}\")'\r"
+        );
         send_until(
             &c,
             pane,
-            b"sh -c 'echo AFTER-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"s*x\")'\r",
+            after_count_cmd.as_bytes(),
             if display {
                 "(?m)^AFTER-SHIMS-0$"
             } else {
@@ -923,42 +955,42 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             },
         );
         // Also simulate a prompt hook that drops shims (or re-adds them with a display) on every
-        // prompt (matching direnv/mise); verify the shims still win (or stay absent).
+        // prompt (matching direnv/mise); for Bash 5.1+ append after Thurm to test preexec repair.
         let hook_cmd = if name == "fish" {
             if display {
                 format!(
-                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {s:?} {:?} {s:?} /usr/bin /bin; end; echo HOOK-(echo OK)\r",
+                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {s:?} {:?} {s:?} {base_dirs_fish}; end; echo HOOK-(echo OK)\r",
                     real.display().to_string(),
                     s = shims.display().to_string()
                 )
             } else {
                 format!(
-                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {:?} /usr/bin /bin; end; echo HOOK-(echo OK)\r",
+                    "function __fake_direnv --on-event fish_prompt; set -gx PATH {:?} {base_dirs_fish}; end; echo HOOK-(echo OK)\r",
                     real.display().to_string()
                 )
             }
         } else if name == "zsh" {
             if display {
                 format!(
-                    "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
+                    "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:{base_dirs_sh}; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
                     real.display().to_string(),
                     s = shims.display().to_string()
                 )
             } else {
                 format!(
-                    "_fake_direnv() {{ export PATH={:?}:/usr/bin:/bin; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
+                    "_fake_direnv() {{ export PATH={:?}:{base_dirs_sh}; }}; precmd_functions=(_fake_direnv \"${{precmd_functions[@]}}\"); echo HOOK-$((1))\r",
                     real.display().to_string()
                 )
             }
         } else if display {
             format!(
-                "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:/usr/bin:/bin; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND=(_fake_direnv \"${{PROMPT_COMMAND[@]}}\"); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
+                "_fake_direnv() {{ export PATH={s:?}:{:?}:{s:?}:{base_dirs_sh}; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND+=(_fake_direnv); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
                 real.display().to_string(),
                 s = shims.display().to_string()
             )
         } else {
             format!(
-                "_fake_direnv() {{ export PATH={:?}:/usr/bin:/bin; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND=(_fake_direnv \"${{PROMPT_COMMAND[@]}}\"); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
+                "_fake_direnv() {{ export PATH={:?}:{base_dirs_sh}; }}; if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND+=(_fake_direnv); else PROMPT_COMMAND=\"_fake_direnv;${{PROMPT_COMMAND}}\"; fi; echo HOOK-$((1))\r",
                 real.display().to_string()
             )
         };
@@ -978,10 +1010,13 @@ fn clipboard_tools_come_first_after_the_startup_files() {
             b"sh -c 'echo HOOK-AFTER:$(command -v xclip)'\r",
             &format!("(?m)^HOOK-AFTER:{first}$"),
         );
+        let hook_count_cmd = format!(
+            "sh -c 'echo HOOK-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"{shims_needle}\")'\r"
+        );
         send_until(
             &c,
             pane,
-            b"sh -c 'echo HOOK-SHIMS-$(echo \"$PATH\" | tr : \"\\n\" | grep -cF \"s*x\")'\r",
+            hook_count_cmd.as_bytes(),
             if display {
                 "(?m)^HOOK-SHIMS-0$"
             } else {

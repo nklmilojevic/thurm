@@ -35,6 +35,18 @@ if status is-interactive; and not set -q __thurm_fish_loaded
     # Clipboard tools that reach the app's clipboard: first on PATH at the first prompt, once
     # config.fish (which runs after this file) has made its changes; off it when that set a
     # display.
+    function __thurm_report_path
+        # $PATH for Thurm's tab completion (only when it changed). Untraced, like the token's
+        # capture.
+        begin
+            set -l fish_trace
+            set -l path (string join : -- $PATH)
+            if test -n "$__thurm_token"; and test "$path" != "$__thurm_last_path"
+                printf '\e]633;P;ThurmPath=%s:%s\a' $__thurm_token (string replace -a ';' '\\x3b' -- $path)
+                set -g __thurm_last_path $path
+            end
+        end
+    end
     if set -q THURM_CLIP_SHIMS; and test -n "$THURM_CLIP_SHIMS"; and not string match -q '*:*' -- "$THURM_CLIP_SHIMS"
         function __thurm_ensure_clip_shims
             set -q THURM_CLIP_SHIMS; and test -n "$THURM_CLIP_SHIMS"; and not string match -q '*:*' -- "$THURM_CLIP_SHIMS"; or return
@@ -64,18 +76,20 @@ if status is-interactive; and not set -q __thurm_fish_loaded
             end
         end
         function __thurm_clip_shims --on-event fish_prompt
-            # Re-register once so subsequent prompts usually run after handlers config.fish
-            # added (such as direnv or mise). Fish does not guarantee --on-event ordering across
-            # files or handlers added after prompt 1, so __thurm_clip_shims_preexec below is the
-            # guarantee before command execution.
+            # Re-register prompt and preexec handlers after config.fish finishes loading so
+            # startup direnv/mise handlers (including eval_after_arrow preexec hooks) run first.
             functions -e __thurm_clip_shims
             function __thurm_clip_shims --on-event fish_prompt
                 __thurm_ensure_clip_shims
+                set -q __thurm_resuming; or __thurm_report_path
+            end
+            if not functions -q __thurm_clip_shims_preexec
+                function __thurm_clip_shims_preexec --on-event fish_preexec
+                    __thurm_ensure_clip_shims
+                end
             end
             __thurm_ensure_clip_shims
-        end
-        function __thurm_clip_shims_preexec --on-event fish_preexec
-            __thurm_ensure_clip_shims
+            set -q __thurm_resuming; or __thurm_report_path
         end
     end
 
@@ -86,16 +100,7 @@ if status is-interactive; and not set -q __thurm_fish_loaded
             __thurm_ensure_clip_shims
         end
         printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
-        # $PATH for Thurm's tab completion (only when it changed). Untraced, like the token's
-        # capture.
-        begin
-            set -l fish_trace
-            set -l path (string join : -- $PATH)
-            if test -n "$__thurm_token"; and test "$path" != "$__thurm_last_path"
-                printf '\e]633;P;ThurmPath=%s:%s\a' $__thurm_token (string replace -a ';' '\\x3b' -- $path)
-                set -g __thurm_last_path $path
-            end
-        end
+        __thurm_report_path
         # fish redraws its prompt on resize: Thurm clears the old one first (no copies).
         printf '\e]133;A;redraw=1\a'
     end
