@@ -1007,6 +1007,80 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertNotEqual(offered("two.example.com"), second, "a new offer, not the withdrawn one")
     }
 
+    /// A remote host that can be switched off, and counts what it is asked.
+    private final class FakeRemote: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isUp = false
+        private var asked: [String: Int] = [:]
+        private let status: String
+
+        init(status: String) { self.status = status }
+
+        func start() { lock.withLock { isUp = true } }
+        func count(_ op: String) -> Int { lock.withLock { asked[op] ?? 0 } }
+
+        func call(_ request: String) -> String? {
+            guard let op = jsonString((JSON.decode(request) as? [String: Any])?["op"]) else { return nil }
+            return lock.withLock {
+                asked[op, default: 0] += 1
+                if op == "paired_devices" { return "[]" }
+                return isUp ? status : #"{"error":"connection refused"}"#
+            }
+        }
+    }
+
+    func testARemoteThatComesBackWhileTheCodeShowsIsOfferedWithIroh() async {
+        let devbox = FakeRemote(status: JSON.encode([
+            "daemon_id": "d1", "remote_socket": "/run/thurm.sock",
+            "status": ["enabled": true, "running": true, "endpoint_id": otherId] as [String: Any],
+        ]))
+        let id = phoneId
+        let iroh = IrohService(isConnected: { _ in true }, connectionEpoch: { _ in 1 }, sendRequest: { _, _, _, done in
+            done(["IrohStatus": ["enabled": true, "running": true, "endpoint_id": id] as [String: Any]])
+        }, loadClientEndpointId: { .failure(RemoteCallError("none")) })
+        iroh.refreshStatus()
+        let channel = FakeChannel()
+        let session = PairingSession(open: channel.opener())
+        session.start(relayURL: nil, host: .init(known: { _, _ in .init() }, register: { _, _, _ in }))
+        let host = PhonePairing.RemoteHost(name: "devbox", address: "devbox.example", user: "me", hostKeys: ["SHA256:k"])
+        let loader = PairPhoneLoader(
+            loadLocalData: { .init(devices: [], hostKeys: ["SHA256:k"], localizedName: "MacBook") },
+            loadDefaultHostName: { "macbook.example.com" }, loadRemoteHosts: { [host] },
+            remoteCall: { devbox.call($0) })
+        let view = NSHostingView(rootView: PairPhoneSheet(
+            remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false, remoteRetry: .milliseconds(100),
+            session: session, iroh: iroh))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .titled,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil }
+
+        await wait("another try") { devbox.count("remote_iroh_status") >= 3 }
+        await wait("the offer") { session.hasOffer }
+        guard case .offer(let first, let payload)? = channel.offers.last else { return XCTFail("no offer") }
+        XCTAssertTrue(payload.contains("devbox"))
+        XCTAssertFalse(payload.contains(otherId))
+
+        channel.emit(.connected(offer: first))
+        await wait("the phone") { session.phase == .connected() }
+        try? await Task.sleep(for: .milliseconds(150))
+        let asked = devbox.count("remote_iroh_status")
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(devbox.count("remote_iroh_status"), asked, "not while a phone is under review")
+
+        devbox.start()
+        channel.emit(.code(ticket(), shownFor: 240))
+        await wait("the route") {
+            if case .offer(let id, let payload)? = channel.offers.last { return id > first && payload.contains(otherId) }
+            return false
+        }
+        let answered = devbox.count("remote_iroh_status")
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(devbox.count("remote_iroh_status"), answered, "it answered")
+        XCTAssertEqual(devbox.count("paired_devices"), 1, "that read did not fail")
+    }
+
     func testPollingFollowsTheRelayAndKeepsAFailureOnDisplay() {
         var answers: [@MainActor @Sendable (Any?) -> Void] = []
         let iroh = IrohService(isConnected: { _ in true }, connectionEpoch: { _ in 1 },

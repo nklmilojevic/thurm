@@ -2866,12 +2866,15 @@ struct PairPhoneLoader: Sendable {
     let loadLocalData: @Sendable () -> LocalData
     let loadDefaultHostName: @Sendable () -> String
     let loadRemoteHosts: @Sendable () -> [PhonePairing.RemoteHost]
+    /// Reads from a remote host (`thurm_remote_call`). Blocks.
+    let remoteCall: @Sendable (String) -> String?
     let renderQR: @Sendable (PairPhoneQRKey) -> CGImage?
 
     init(
         loadLocalData: @escaping @Sendable () -> LocalData,
         loadDefaultHostName: @escaping @Sendable () -> String,
         loadRemoteHosts: @escaping @Sendable () -> [PhonePairing.RemoteHost] = { [] },
+        remoteCall: @escaping @Sendable (String) -> String? = { _ in nil },
         renderQR: @escaping @Sendable (PairPhoneQRKey) -> CGImage? = { key in
             PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
         }
@@ -2879,6 +2882,7 @@ struct PairPhoneLoader: Sendable {
         self.loadLocalData = loadLocalData
         self.loadDefaultHostName = loadDefaultHostName
         self.loadRemoteHosts = loadRemoteHosts
+        self.remoteCall = remoteCall
         self.renderQR = renderQR
     }
 
@@ -2896,7 +2900,8 @@ struct PairPhoneLoader: Sendable {
         loadRemoteHosts: {
             (Core.shared.remoteCall(["op": "pairing_hosts"]) as? [Any] ?? [])
                 .compactMap(PhonePairing.RemoteHost.init(json:))
-        }
+        },
+        remoteCall: { Core.shared.remoteCallRaw($0) }
     )
 }
 
@@ -2905,6 +2910,8 @@ struct PairPhoneSheet: View {
     @ObservedObject var remotes: RemoteHosts
     var loader: PairPhoneLoader = .live
     var runAppearanceTasks: Bool = true
+    /// How long to wait before asking a remote host again that did not answer.
+    var remoteRetry: Duration = .seconds(20)
     /// `iroh.listen.relay_url`, which pairing goes through too.
     var relayURL: String?
     /// `iroh.listen.discovery`: phones find this Mac's endpoint without knowing its relay.
@@ -2946,6 +2953,9 @@ struct PairPhoneSheet: View {
     @State private var remoteIrohSnapshots: [String: PhonePairing.RemoteIrohPeerSnapshot] = [:]
     /// Explicit reason when a remote host's Iroh paired-peer list could not be read.
     @State private var remoteIrohUnavailable: [String: String] = [:]
+    /// The remote hosts whose last read failed.
+    @State private var failedDeviceReads: Set<String> = []
+    @State private var failedIrohReads: Set<String> = []
     /// Local daemon's host-book P-256 signing public key (`sync_key`) & `daemon_id` (`book_id`).
     @State private var localSyncKey: String?
     @State private var localDaemonID: String?
@@ -3164,7 +3174,7 @@ struct PairPhoneSheet: View {
             let loader = self.loader
             remoteHosts = await Self.runOffMain { loader.loadRemoteHosts() }
             loadingHosts = false
-            if runAppearanceTasks { askRemoteHosts() }
+            askRemoteHosts()
         }
         .task(id: currentQRKey) {
             let outcome = await PairPhoneQRCache.refreshStep(
@@ -3186,6 +3196,18 @@ struct PairPhoneSheet: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 if !Task.isCancelled { iroh.pollStatus() }
+            }
+        }
+        .task(id: session.phase.showsCode) {
+            // A host can come back while the code shows. As many tries as a code lives for.
+            guard session.phase.showsCode else { return }
+            for _ in 0..<15 {
+                try? await Task.sleep(for: remoteRetry)
+                guard !Task.isCancelled else { return }
+                for h in remoteHosts {
+                    if failedDeviceReads.contains(h.name) { loadDevices(on: h.name) }
+                    if failedIrohReads.contains(h.name) { loadIroh(on: h) }
+                }
             }
         }
         .task(id: missingRelay) {
@@ -3519,8 +3541,10 @@ struct PairPhoneSheet: View {
             req["expected_daemon_endpoint_id"] = expectedId
         }
         let requestJSON = JSON.encode(req)
+        let remoteCall = loader.remoteCall
+        failedIrohReads.remove(name)
         DispatchQueue.global(qos: .userInitiated).async {
-            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
+            let responseJSON = remoteCall(requestJSON)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     defer { done() }
@@ -3532,6 +3556,7 @@ struct PairPhoneSheet: View {
                             // verified remote socket so SSH-paired phone revocation works.
                             loadRemoteDaemonIdentity(on: host)
                         } else {
+                            failedIrohReads.insert(name)
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name): \(err)"
                         }
                         return
@@ -3549,6 +3574,7 @@ struct PairPhoneSheet: View {
                     guard let statusPayload = r?["status"],
                           let status = IrohStatusModel(json: statusPayload)
                     else {
+                        failedIrohReads.insert(name)
                         remoteIrohSnapshots.removeValue(forKey: name)
                         if host.hasIroh {
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name)."
@@ -3610,12 +3636,15 @@ struct PairPhoneSheet: View {
     }
 
     private func loadDevices(on name: String, then done: @escaping @MainActor @Sendable () -> Void = {}) {
+        let requestJSON = JSON.encode(["op": "paired_devices", "name": name, "keys": true])
+        let remoteCall = loader.remoteCall
+        failedDeviceReads.remove(name)
         DispatchQueue.global(qos: .userInitiated).async {
-            let list = (Core.shared.remoteCall(["op": "paired_devices", "name": name, "keys": true]) as? [Any])?
+            let list = (remoteCall(requestJSON).flatMap(JSON.decode) as? [Any])?
                 .compactMap(PhonePairing.RemoteKey.init(json:))
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if let list { remoteDevices[name] = list }
+                    if let list { remoteDevices[name] = list } else { failedDeviceReads.insert(name) }
                     done()
                 }
             }
