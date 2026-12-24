@@ -3223,6 +3223,8 @@ struct PairPhoneSheet: View {
             canTurnOnIroh: canTurnOnIroh,
             turningOnIroh: turningOnIroh,
             irohError: irohError,
+            relayRefused: session.relayRefused,
+            phoneToList: session.phoneToList,
             secondDevice: session.secondDevice,
             removing: removing,
             actions: .init(

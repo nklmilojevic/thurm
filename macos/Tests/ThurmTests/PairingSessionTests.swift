@@ -194,7 +194,7 @@ final class PairingSessionTests: XCTestCase {
         let secret = UUID().uuidString
         let code = JSON.encode(["event": "code", "pair": ["id": phoneId, "relay": "https://r.example/", "secret": secret],
                                 "shown_for": 240])
-        guard case .code(let ticket, 240)? = PairingEvent(json: code) else { return XCTFail("no code") }
+        guard case .code(let ticket, 240, relayRefused: false)? = PairingEvent(json: code) else { return XCTFail("no code") }
         XCTAssertEqual(ticket.json as? [String: String], ["id": phoneId, "relay": "https://r.example/", "secret": secret])
         XCTAssertFalse("\(ticket)".contains(secret))
         XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":3}"#), .connected(offer: 3))
@@ -203,6 +203,9 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(PairingEvent(json: #"{"event":"second_device"}"#), .secondDevice)
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"two_devices"}"#), .ended(.twoDevices))
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"offline"}"#), .ended(.offline))
+        XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"refused"}"#), .ended(.refused))
+        let refused = JSON.encode(["event": "code", "pair": ["id": phoneId, "secret": secret], "relay_refused": true])
+        guard case .code(_, _, relayRefused: true)? = PairingEvent(json: refused) else { return XCTFail("not refused") }
         XCTAssertEqual(
             PairingEvent(json: JSON.encode(["event": "request", "request": 7, "registration": "r", "replace": true,
                                             "endpoint_id": phoneId])),
@@ -268,6 +271,37 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertFalse(session.hasOffer, "the new endpoint has not taken it yet")
         channel.release()
         await wait("the new endpoint's answer") { session.hasOffer }
+    }
+
+    func testARefusingRelayIsToldAndThePhoneIsNamedForItsAllowlist() async {
+        for refused in [true, false] {
+            let channel = FakeChannel()
+            let session = session(channel)
+            session.offer(#"{"v":1}"#, routes: routes)
+            channel.emit(.code(ticket(), shownFor: 240, relayRefused: refused))
+            await wait("the code") { session.phase.ticket != nil && session.hasOffer }
+            XCTAssertEqual(session.relayRefused, refused)
+            channel.emit(.connected(offer: 1))
+            channel.emit(.request(request()))
+            await wait("the question") { if case .approval = session.phase { return true } else { return false } }
+            onDone = nil
+            session.allow()
+            await wait("adding") { self.onDone != nil }
+            XCTAssertNil(session.phoneToList, "not added yet")
+            onDone?([.init(name: "MacBook", isMac: true, ssh: .added, iroh: .added)])
+            XCTAssertEqual(session.phoneToList, refused ? phoneId : nil)
+            session.restart()
+            XCTAssertNil(session.phoneToList)
+        }
+    }
+
+    func testARefusingRelayWithoutPublicOnesFallsBackToPasting() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        await wait("the endpoint") { channel.openCount == 1 }
+        channel.emit(.ended(.refused))
+        await wait("offline") { session.phase == .offline }
+        XCTAssertTrue(session.relayRefused)
     }
 
     func testARefusedOfferIsKnownOnceTheCodeArrives() async {

@@ -15,6 +15,8 @@ use super::term::{Qr, Screen, wrap};
 const TICK: Duration = Duration::from_millis(50);
 /// How long a second device with the code is looked for after a phone was added.
 const WATCH: Duration = Duration::from_secs(2);
+const RELAY_REFUSED: &str =
+    "Your relay does not let pairing in, so only this step uses Iroh's public relays.";
 pub const TAILSCALE_STAYS: &str = "Tailscale access cannot be removed here.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,8 +35,11 @@ pub enum End {
     Declined {
         device: String,
     },
-    /// No phone can reach the pairing endpoint: show the code without it.
-    Offline,
+    /// No phone can reach the pairing endpoint: show the code without it. `refused` when that is
+    /// because the user's relay does not let it in.
+    Offline {
+        refused: bool,
+    },
     Cancelled,
     Failed(String),
 }
@@ -51,6 +56,8 @@ pub struct Live<'a> {
     pub reach: &'a dyn Fn(bool) -> String,
     pub stop: &'a AtomicBool,
     pub color: bool,
+    /// The user's relay refused the pairing endpoint, so the code uses public ones.
+    pub relay_refused: bool,
 }
 
 enum Phase {
@@ -139,6 +146,9 @@ impl Live<'_> {
                         screen.asked()?;
                     }
                     left = matches!(event, PairHostEvent::Disconnected);
+                    if let PairHostEvent::Code { relay_refused, .. } = &event {
+                        self.relay_refused |= relay_refused;
+                    }
                     if let PairHostEvent::Connected { offer } = &event {
                         given = offer
                             .and_then(|id| offers.get(usize::try_from(id).ok()?))
@@ -222,7 +232,8 @@ impl Live<'_> {
                 status: "The phone left before it was added. Open Thurm on it to continue, or scan again. Ctrl-C cancels."
                     .into(),
             }),
-            PairHostEvent::Ended(PairEnd::Offline) => Err(End::Offline),
+            PairHostEvent::Ended(PairEnd::Offline) => Err(End::Offline { refused: false }),
+            PairHostEvent::Ended(PairEnd::Refused) => Err(End::Offline { refused: true }),
             PairHostEvent::Ended(PairEnd::TwoDevices) => Err(End::Failed(
                 "Two devices used this code, so neither was added. Run `thurm pair` for a new one."
                     .into(),
@@ -280,7 +291,15 @@ impl Live<'_> {
         };
         self.pairing
             .progress(request, progress(HostState::Adding, None));
-        let outcome = self.host.admit(registration, replace);
+        let mut outcome = self.host.admit(registration, replace);
+        if self.relay_refused
+            && outcome.routes.contains(&"Iroh")
+            && let Some(peer) = &registration.peer
+        {
+            outcome.notes.push(format!(
+                "Your relay only lets in devices it knows. Unless this phone is on its allowlist already, add its Iroh ID there:\n{peer}"
+            ));
+        }
         self.pairing.done(
             request,
             vec![progress(outcome.state, outcome.message.clone())],
@@ -370,11 +389,14 @@ impl Live<'_> {
             } => {
                 let code = ShortCode::new(&self.payload.name, ticket.clone()).to_link()?;
                 let qr = Qr::new(&code, self.color)?;
-                let lines = [
+                let mut lines = vec![
                     "Scan this with the Thurm app on your iPhone or iPad.".to_owned(),
                     (self.reach)(self.payload.iroh.is_some()),
-                    status.clone(),
                 ];
+                if self.relay_refused {
+                    lines.push(RELAY_REFUSED.to_owned());
+                }
+                lines.push(status.clone());
                 if qr.fits(size, &lines) {
                     screen.show(&format!("{}{}", qr.text, text(&lines)))?;
                 } else {

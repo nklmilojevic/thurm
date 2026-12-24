@@ -24,3 +24,4 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 [dev-dependencies]
 noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
 rustls = { workspace = true }
+thurm-iroh-relay = { path = "../thurm-iroh-relay" }

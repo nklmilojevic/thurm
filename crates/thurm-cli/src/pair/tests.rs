@@ -291,6 +291,18 @@ impl Session {
         ssh: bool,
         prepare: impl FnOnce(&Path, &FakeDaemon),
     ) -> Self {
+        Self::through(false, config, (cols, rows), payload, ssh, prepare)
+    }
+
+    /// With `relay_refused`, as when the user's relay did not let the pairing endpoint in.
+    fn through(
+        relay_refused: bool,
+        config: PairHostConfig,
+        (cols, rows): (u16, u16),
+        payload: PairingPayload,
+        ssh: bool,
+        prepare: impl FnOnce(&Path, &FakeDaemon),
+    ) -> Self {
         let home = Home::new();
         let daemon = Arc::new(FakeDaemon::default());
         prepare(&home.0, &daemon);
@@ -330,6 +342,7 @@ impl Session {
                     },
                     stop: &stop,
                     color: true,
+                    relay_refused,
                 }
                 .run(tty.as_fd(), tty.as_fd())
                 .unwrap();
@@ -768,6 +781,33 @@ fn ctrl_c_cancels_in_every_phase() {
 }
 
 #[test]
+fn a_relay_that_refuses_pairing_is_told_with_the_id_it_needs() {
+    let mut session = Session::through(
+        true,
+        PairHostConfig::default(),
+        (80, 24),
+        payload(),
+        true,
+        |_, _| {},
+    );
+    session.sees("Your relay does not let pairing in");
+    let phone = Phone::new();
+    let link = phone.scan(&session, &session.ticket(0));
+    link.asks(phone.registration("iPhone"), false);
+    session.sees("[y/N] ");
+    session.types("y\n");
+    assert_eq!(link.done().message, None, "it is for this host's user");
+    let (_, outcome) = allowed(session.ends());
+    let notes = outcome.notes.join("\n");
+    assert!(notes.contains("allowlist"), "{notes}");
+    let id = phone.client.endpoint_id().to_string();
+    assert!(
+        notes.lines().any(|l| l == id),
+        "copies as one line: {notes}"
+    );
+}
+
+#[test]
 fn a_renewed_code_replaces_the_one_shown() {
     let session = Session::with(
         PairHostConfig {
@@ -1018,6 +1058,7 @@ fn phone_leaves(declined: bool) {
                 reach: &|_| String::new(),
                 stop: &stop,
                 color: true,
+                relay_refused: false,
             }
             .run(pty.slave.as_fd(), pty.slave.as_fd())
             .unwrap()

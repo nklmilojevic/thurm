@@ -183,6 +183,10 @@ struct PairingPanel<Extras: View>: View {
     var canTurnOnIroh = false
     var turningOnIroh = false
     var irohError: String?
+    /// That relay does not let pairing in, so it goes through n0's.
+    var relayRefused = false
+    /// The Iroh id of the phone just added, for that relay's allowlist.
+    var phoneToList: String?
     var secondDevice = false
     var removing = false
     var actions = Actions()
@@ -257,7 +261,9 @@ struct PairingPanel<Extras: View>: View {
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(theme.primaryText)
                 .accessibilityAddTraits(.isHeader)
-            ForEach(phase.detail, id: \.self) { line in
+            ForEach(phase == .offline && relayRefused
+                    ? ["Your relay does not let pairing in, and n0's relays could not be reached."]
+                    : phase.detail, id: \.self) { line in
                 Text(line).font(.callout).foregroundStyle(theme.secondaryText)
             }
         }
@@ -279,7 +285,9 @@ struct PairingPanel<Extras: View>: View {
             if case .ready(_, let until, let shownFor, _) = phase {
                 ExpiryRing(until: until, shownFor: shownFor)
             }
-            Text("Pairing connects through \(relay ?? "n0's relay").")
+            Text(relayRefused
+                 ? "Your relay does not let pairing in, so only this step uses n0's."
+                 : "Pairing connects through \(relay ?? "n0's relay").")
                 .font(.caption)
                 .foregroundStyle(theme.secondaryText)
         }
@@ -361,6 +369,7 @@ struct PairingPanel<Extras: View>: View {
             if secondDevice, let warning = phase.secondDeviceWarning {
                 notice(warning, button: nil, action: {})
             }
+            if case .joined = phase, let phoneToList { listPhone(phoneToList) }
             if case .approval(_, let deciding) = phase {
                 // No default button: Return must never let a device in.
                 HStack(spacing: 12) {
@@ -375,6 +384,27 @@ struct PairingPanel<Extras: View>: View {
             }
         }
         .padding(28)
+    }
+
+    private func listPhone(_ id: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Your relay only lets in devices it knows. Unless this phone is on its allowlist already, add its Iroh ID there.")
+                .font(.callout)
+                .foregroundStyle(theme.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 8) {
+                Text(id)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(theme.secondaryText)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                Button("Copy") { PasteboardCache.shared.writeString(id) }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                    .accessibilityLabel("Copy the phone's Iroh ID")
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(theme.warningSoft))
     }
 
     @ViewBuilder private var icon: some View {

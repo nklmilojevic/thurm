@@ -33,7 +33,8 @@ final class PairingPanelTests: XCTestCase {
 
     private func sheet(_ phase: PairingPhase, iroh on: Bool = true, remotes: [PhonePairing.RemoteHost] = [],
                        relay: String? = nil, options: Bool = false, manual: Bool = false,
-                       devices: Bool = false, secondDevice: Bool = false) -> some View {
+                       devices: Bool = false, secondDevice: Bool = false,
+                       relayRefused: Bool = false, phoneToList: String? = nil) -> some View {
         let status = IrohStatusModel(enabled: on, running: on, endpointId: on ? endpoint : nil)
         let payload: [String: Any] = ["IrohStatus": [
             "enabled": status.enabled, "running": status.running, "endpoint_id": status.endpointId ?? NSNull(),
@@ -49,7 +50,8 @@ final class PairingPanelTests: XCTestCase {
             loadRemoteHosts: { remotes })
         return PairPhoneSheet(
             remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false, relayURL: relay,
-            session: PairingSession(phase: phase, secondDevice: secondDevice, hasOffer: true, open: { _, _ in nil }), iroh: iroh,
+            session: PairingSession(phase: phase, secondDevice: secondDevice, hasOffer: true,
+                                    relayRefused: relayRefused, phoneToList: phoneToList, open: { _, _ in nil }), iroh: iroh,
             showOptions: options, showManual: manual, showDevices: devices)
     }
 
@@ -80,6 +82,10 @@ final class PairingPanelTests: XCTestCase {
             ("06-manual-end", AnyView(sheet(ready(), manual: true, devices: true))),
             ("06-manual", AnyView(sheet(ready(), manual: true, devices: true))),
             ("07-offline", AnyView(sheet(.offline, manual: true))),
+            ("07-offline-refused", AnyView(sheet(.offline, relay: "https://relay.example.com/", manual: true, relayRefused: true))),
+            ("03-ready-refused", AnyView(sheet(ready(), relay: "https://relay.example.com/", relayRefused: true))),
+            ("18-joined-refused", AnyView(sheet(.joined(device: "Nikola-iPhone", hosts: [mac]),
+                                               relayRefused: true, phoneToList: endpoint))),
             ("08-unreachable", AnyView(PairingPanel(phase: ready(), code: .unreachable, reach: .unreachable,
                                                    canTurnOnIroh: true) { _ in EmptyView() })),
             ("09-turning-on-iroh", AnyView(PairingPanel(phase: ready(), code: .unreachable, reach: .unreachable,

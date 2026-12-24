@@ -250,6 +250,8 @@ pub struct PairRequest {
 pub enum PairEnd {
     /// No relay answered, so no phone could reach this host.
     Offline,
+    /// The custom relay refused the pairing endpoint, and no public relay answered.
+    Refused,
     /// Two devices presented the same code. Neither was added.
     TwoDevices,
     /// The endpoint stopped working.
@@ -262,6 +264,9 @@ pub enum PairHostEvent {
     Code {
         ticket: PairTicket,
         shown_for: Duration,
+        /// The custom relay refused the pairing endpoint, so this code uses n0's. A relay that
+        /// lists who may use it does not know the phone either.
+        relay_refused: bool,
     },
     /// A phone presented the code. `offer` is the id of the payload it was sent.
     Connected { offer: Option<u64> },
@@ -278,7 +283,8 @@ pub enum PairHostEvent {
 
 #[derive(Clone, Debug)]
 pub struct PairHostConfig {
-    /// Custom relay; `None` uses n0's.
+    /// Custom relay; `None` uses n0's. When it refuses the pairing endpoint, whose id is new each
+    /// time and so on no allowlist, n0's are used instead. When it does not answer, they are not.
     pub relay_url: Option<String>,
     /// Loopback only, for tests.
     pub disable_relay: bool,
@@ -339,6 +345,7 @@ enum Wire {
     Opened {
         opening: u64,
         endpoint: Result<Endpoint, PairEnd>,
+        relay_refused: bool,
     },
     Hello {
         conn: Connection,
@@ -378,11 +385,20 @@ impl PairHost {
     /// disconnects after [`Self::stop`].
     pub fn start(cfg: PairHostConfig) -> Result<(Self, Receiver<PairHostEvent>), IrohError> {
         let relay = parse_optional_relay(cfg.relay_url.as_deref())?;
-        let relay_mode = match relay {
-            _ if cfg.disable_relay => RelayMode::Disabled,
-            Some(url) => relay_only(&RelayMode::custom([url])),
-            None => relay_only(&RelayMode::Default),
+        let public = relay_only(&RelayMode::Default);
+        let (relay_mode, fallback) = match relay {
+            _ if cfg.disable_relay => (RelayMode::Disabled, None),
+            Some(url) => (relay_only(&RelayMode::custom([url])), Some(public)),
+            None => (public, None),
         };
+        Self::start_on(cfg, relay_mode, fallback)
+    }
+
+    fn start_on(
+        cfg: PairHostConfig,
+        relay_mode: RelayMode,
+        fallback: Option<RelayMode>,
+    ) -> Result<(Self, Receiver<PairHostEvent>), IrohError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("thurm-pair")
@@ -399,6 +415,8 @@ impl PairHost {
         let session = Session {
             cfg,
             relay_mode,
+            fallback,
+            relay_refused: false,
             endpoint: None,
             shared_endpoint: endpoint.clone(),
             events,
@@ -635,6 +653,9 @@ enum Phase {
 struct Session {
     cfg: PairHostConfig,
     relay_mode: RelayMode,
+    /// Used once `relay_mode`'s relay refused.
+    fallback: Option<RelayMode>,
+    relay_refused: bool,
     endpoint: Option<Open>,
     shared_endpoint: Arc<Mutex<Option<Endpoint>>>,
     events: Sender<PairHostEvent>,
@@ -744,22 +765,37 @@ impl Session {
         }
         let opening = self.id();
         self.phase = Phase::Opening(opening);
-        let relay_mode = self.relay_mode.clone();
+        let (relay_mode, fallback) = (self.relay_mode.clone(), self.fallback.clone());
         let online_timeout = (!self.cfg.disable_relay).then_some(self.cfg.online_timeout);
         let wire = self.wire.clone();
         tokio::spawn(async move {
-            let endpoint = bind(relay_mode, online_timeout).await;
-            let _ = wire.send(Wire::Opened { opening, endpoint }).await;
+            let mut endpoint = bind(relay_mode, online_timeout).await;
+            let relay_refused = matches!(endpoint, Err(PairEnd::Refused));
+            if relay_refused && let Some(public) = fallback {
+                log::info!("thurm-pair: the relay refused the pairing endpoint; using n0's");
+                endpoint = bind(public, online_timeout).await.map_err(|end| match end {
+                    PairEnd::Offline => PairEnd::Refused,
+                    end => end,
+                });
+            }
+            let _ = wire
+                .send(Wire::Opened {
+                    opening,
+                    endpoint,
+                    relay_refused,
+                })
+                .await;
         });
     }
 
-    fn opened(&mut self, opening: u64, endpoint: Result<Endpoint, PairEnd>) {
+    fn opened(&mut self, opening: u64, endpoint: Result<Endpoint, PairEnd>, relay_refused: bool) {
         if !matches!(self.phase, Phase::Opening(current) if current == opening) {
             if let Ok(endpoint) = endpoint {
                 tokio::spawn(async move { endpoint.close().await });
             }
             return;
         }
+        self.relay_refused = relay_refused;
         match endpoint {
             Ok(endpoint) => {
                 *self.shared_endpoint.lock() = Some(endpoint.clone());
@@ -806,6 +842,7 @@ impl Session {
                 secret,
             },
             shown_for: self.cfg.renew_after,
+            relay_refused: self.relay_refused,
         });
     }
 
@@ -820,7 +857,12 @@ impl Session {
             Phase::Waiting if !self.cfg.disable_relay && !self.relay_connected() => {
                 let since = *self.relay_lost.get_or_insert(now);
                 if now - since > RELAY_GRACE {
-                    self.end(PairEnd::Offline, CLOSE_ENDED);
+                    let end = if self.relay_refused {
+                        PairEnd::Refused
+                    } else {
+                        PairEnd::Offline
+                    };
+                    self.end(end, CLOSE_ENDED);
                 }
             }
             Phase::Waiting => {
@@ -863,7 +905,11 @@ impl Session {
 
     fn wire(&mut self, event: Wire) {
         match event {
-            Wire::Opened { opening, endpoint } => self.opened(opening, endpoint),
+            Wire::Opened {
+                opening,
+                endpoint,
+                relay_refused,
+            } => self.opened(opening, endpoint, relay_refused),
             Wire::Hello {
                 conn,
                 send,
@@ -1164,15 +1210,32 @@ async fn bind(
         log::warn!("thurm-pair: could not open an endpoint: {e}");
         PairEnd::Broken
     })?;
-    if let Some(timeout) = online_timeout
-        && tokio::time::timeout(timeout, endpoint.online())
-            .await
-            .is_err()
-    {
-        endpoint.close().await;
-        return Err(PairEnd::Offline);
+    if let Some(timeout) = online_timeout {
+        let online = async {
+            tokio::select! {
+                () = endpoint.online() => Ok(()),
+                () = refused(&endpoint) => Err(PairEnd::Refused),
+            }
+        };
+        let online = tokio::time::timeout(timeout, online).await;
+        if let Err(end) = online.unwrap_or(Err(PairEnd::Offline)) {
+            endpoint.close().await;
+            return Err(end);
+        }
     }
     Ok(endpoint)
+}
+
+/// Returns once a relay denied `endpoint` access.
+async fn refused(endpoint: &Endpoint) {
+    let mut relays = endpoint.home_relay_status();
+    let mut now = relays.get();
+    while !now.iter().any(|r| r.auth_denied_reason().is_some()) {
+        now = match relays.updated().await {
+            Ok(now) => now,
+            Err(_) => return std::future::pending().await,
+        };
+    }
 }
 
 /// Closes an endpoint once its links delivered what was said on them.
@@ -1490,5 +1553,96 @@ mod tests {
         let too_long = u32::try_from(MAX_FRAME + 1).unwrap().to_be_bytes().to_vec();
         let error = read(too_long).await.unwrap_err();
         assert!(error.to_string().contains("too long"), "{error}");
+    }
+
+    /// A relay for everyone, or for one endpoint that is nobody here.
+    async fn relay(everyone: bool) -> (impl Sized, RelayMode) {
+        let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let nobody = generate_secret_key().public();
+        let server = thurm_iroh_relay::spawn_server(&thurm_iroh_relay::ResolvedConfig {
+            dev: true,
+            behind_tls_proxy: false,
+            http_bind: local,
+            https_bind: None,
+            quic_bind: None,
+            quic_addr_discovery: false,
+            tls_mode: thurm_iroh_relay::TlsMode::None,
+            cert: None,
+            key: None,
+            hostnames: Vec::new(),
+            acme_contact: None,
+            acme_cache_dir: None,
+            acme_staging: false,
+            allow_peers: (!everyone).then_some(nobody).into_iter().collect(),
+            allow_peers_file: None,
+            access_token_env: None,
+            allow_all: everyone,
+            client_rx_bytes_per_sec: None,
+            client_rx_burst_bytes: None,
+            relay_urls: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let url = format!("http://{}", server.http_addr().unwrap());
+        (server, relay_at(&url))
+    }
+
+    fn relay_at(url: &str) -> RelayMode {
+        relay_only(&RelayMode::custom([url.parse().unwrap()]))
+    }
+
+    /// The first event of a host on `own`, with `public` in place of n0's relays.
+    async fn first_event(own: &RelayMode, public: &RelayMode, timeout: Duration) -> PairHostEvent {
+        let cfg = PairHostConfig {
+            online_timeout: timeout,
+            ..Default::default()
+        };
+        let (host, events) = PairHost::start_on(cfg, own.clone(), Some(public.clone())).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let event = events.recv_timeout(Duration::from_secs(30)).unwrap();
+            host.stop();
+            event
+        })
+        .await
+        .unwrap()
+    }
+
+    fn is_on(ticket: &PairTicket, relay: &RelayMode) -> bool {
+        let url = relay.relay_map().urls::<Vec<_>>()[0].to_string();
+        ticket.relay_url == Some(url)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_relay_that_refuses_pairing_is_replaced_by_public_ones() {
+        let (_open, open) = relay(true).await;
+        let (_strict, strict) = relay(false).await;
+        let (_public, public) = relay(true).await;
+        let dead = relay_at("http://127.0.0.1:1");
+        let (long, short) = (Duration::from_secs(20), Duration::from_secs(2));
+
+        let event = first_event(&open, &public, long).await;
+        assert!(
+            matches!(&event, PairHostEvent::Code { ticket, relay_refused: false, .. } if is_on(ticket, &open)),
+            "{event:?}"
+        );
+        let started = Instant::now();
+        let event = first_event(&strict, &public, long).await;
+        assert!(
+            matches!(&event, PairHostEvent::Code { ticket, relay_refused: true, .. } if is_on(ticket, &public)),
+            "{event:?}"
+        );
+        assert!(started.elapsed() < long, "a refusal is not waited out");
+        let event = first_event(&dead, &public, short).await;
+        assert!(
+            matches!(event, PairHostEvent::Ended(PairEnd::Offline)),
+            "a relay that is down is not replaced: {event:?}"
+        );
+        for unusable in [&dead, &strict] {
+            let event = first_event(&strict, unusable, short).await;
+            assert!(
+                matches!(event, PairHostEvent::Ended(PairEnd::Refused)),
+                "{event:?}"
+            );
+        }
     }
 }
