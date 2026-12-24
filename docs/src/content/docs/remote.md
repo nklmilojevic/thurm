@@ -191,8 +191,9 @@ connection to your Mac.
 
 The Mac adds the phone's keys on itself and on the remote hosts you selected, and
 shows the result for each host. Nothing is added before you click **Allow**.
-**Remove** revokes the keys and Iroh peers that this pairing added. It does not
-change access that your tailnet policy gives.
+**Remove** revokes the access that this pairing added. It does not change earlier
+access or access that your tailnet policy gives. Undo a step that you did by hand
+on the host itself.
 
 - **Connection Options** has the address, the port, the remote hosts to pair, and
   the choice to sync your list of hosts with the phone.
@@ -211,15 +212,17 @@ change access that your tailnet policy gives.
 
 The phone sends its keys to the Mac over a short-lived Iroh connection, even when
 `[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
-is set. The code only says where to connect. The phone gets the list of hosts from
-the Mac.
+is set. The code has the pairing endpoint and a temporary secret. The phone gets
+the list of hosts from the Mac before you approve it, so keep the code and a copied
+pairing link private.
 
 An older app cannot use this code:
 
 1. Open **Enter Device Key Manually** and scan the code there. If the code would
    be too large, use **Copy Pairing Link**.
 2. If the app shows a device key, paste it in the sheet and click **Add Device
-   Key**. Hosts that the phone reaches only over Tailscale need no key.
+   Key**. A phone that uses only Tailscale needs no key. The sheet then shows
+   **Sync Hosts** and **Add SSH Key** instead, for host sync and optional SSH.
 
 When the relay cannot be reached, the sheet shows that code first.
 
