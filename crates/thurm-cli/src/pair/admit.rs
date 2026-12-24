@@ -10,7 +10,7 @@ use thurm_client::Client;
 use thurm_iroh::pair::{HostState, REGISTRATION_PREFIX};
 use thurm_proto::{IrohStatus, Request, Response};
 use thurm_remote::pairing::{
-    self, DeviceKey, KEY_OPTIONS, PairingError, PendingPushRevokes, PushCleanupClient,
+    self, DeviceKey, KEY_OPTIONS, OnConflict, PairingError, PendingPushRevokes, PushCleanupClient,
 };
 use thurm_remote::{RemoteExec, SshError};
 
@@ -55,7 +55,9 @@ impl Daemon for Client {
     }
 }
 
-fn iroh_status<E: std::fmt::Display>(response: Result<Response, E>) -> Result<IrohStatus, String> {
+pub fn iroh_status<E: std::fmt::Display>(
+    response: Result<Response, E>,
+) -> Result<IrohStatus, String> {
     match response {
         Ok(Response::IrohStatus(status)) => Ok(status),
         Ok(_) => Err("unexpected response".into()),
@@ -339,11 +341,11 @@ impl Host<'_> {
                 return refuse(out, format!("The Thurm daemon does not answer: {e}"));
             }
         };
+        let just_taken = format!(
+            "Another device named {device} was just added, so nothing was changed. Pair again."
+        );
         if taken.any() && !replace {
-            let why = format!(
-                "Another device named {device} was just added, so nothing was changed. Pair again."
-            );
-            return refuse(out, why);
+            return refuse(out, just_taken);
         }
         let had_key = registration.key.as_ref().is_some_and(|k| self.has_key(k));
         let had_peer = |id: &String| before.iter().any(|p| p.id == *id);
@@ -364,6 +366,11 @@ impl Host<'_> {
                 "this host",
                 &self.pending,
                 LOCAL_KEY,
+                if replace {
+                    OnConflict::Replace
+                } else {
+                    OnConflict::Refuse
+                },
                 || self.cleanup(device, own_peer),
             );
             let mut works = self.has_key(key);
@@ -373,6 +380,7 @@ impl Host<'_> {
                     works = true;
                     problems.push(why);
                 }
+                Err(PairingError::WouldReplace) => return refuse(out, just_taken),
                 // The user added it by hand before.
                 Err(PairingError::NotWritable { .. }) if taken.keys.is_empty() && works => {}
                 Err(PairingError::NotWritable { nixos }) => {
@@ -411,7 +419,8 @@ impl Host<'_> {
         match (&registration.peer, cleared) {
             (_, Err(why)) => problems.push(why),
             (Some(peer), Ok(())) if self.iroh => {
-                let (saved, serving, error) = self.authorize_peer(device, peer);
+                let fixed = before.iter().any(|p| p.fixed && p.id == *peer);
+                let (saved, serving, error) = self.authorize_peer(device, peer, fixed);
                 if saved && !had_peer(peer) {
                     out.added.peer = Some(peer.clone());
                 }
@@ -458,12 +467,22 @@ impl Host<'_> {
         out
     }
 
-    /// Whether the daemon saved the peer, whether it serves it, and what went wrong.
-    fn authorize_peer(&self, device: &str, peer: &str) -> (bool, bool, Option<String>) {
-        let (mut status, error) = match self.daemon.authorize_peer(device, peer) {
-            Ok(status) => (Ok(status), None),
-            // It can fail after it saved the peer.
-            Err(e) => (self.daemon.iroh(), Some(e)),
+    /// Whether the daemon saved the peer, whether it serves it, and what went wrong. A `fixed` peer
+    /// gets no second entry, which would outlast the one in the config file.
+    fn authorize_peer(
+        &self,
+        device: &str,
+        peer: &str,
+        fixed: bool,
+    ) -> (bool, bool, Option<String>) {
+        let (mut status, error) = if fixed {
+            (self.daemon.iroh(), None)
+        } else {
+            match self.daemon.authorize_peer(device, peer) {
+                Ok(status) => (Ok(status), None),
+                // It can fail after it saved the peer.
+                Err(e) => (self.daemon.iroh(), Some(e)),
+            }
         };
         let until = Instant::now() + IROH_RECOVERY;
         let mut saved = false;
@@ -472,7 +491,9 @@ impl Host<'_> {
                 let serving = status.running;
                 saved = named_peers(status).iter().any(|p| p.id == peer);
                 if serving && saved {
-                    return (true, true, None);
+                    // Serving it does not mean that it is safely on disk. Saving it again tells.
+                    let error = error.and_then(|_| self.daemon.authorize_peer(device, peer).err());
+                    return (true, true, error);
                 }
             }
             if !saved || Instant::now() >= until {

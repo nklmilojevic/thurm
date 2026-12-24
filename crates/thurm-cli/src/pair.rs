@@ -16,23 +16,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use sha2::Digest as _;
 use thurm_client::Client;
 use thurm_config::Config;
 use thurm_iroh::pair::{HostState, PairHost, PairHostConfig};
 use thurm_proto::tailnet::{HttpsState, TailscaleState};
-use thurm_proto::{Request, Response, TailscaleStatus};
+use thurm_proto::{IrohStatus, Request, Response, TailscaleStatus};
 use thurm_remote::pairing::{PairingIroh, PairingPayload, PairingTailnet, PendingPushRevokes};
 
-use admit::{Daemon as _, Host};
+use admit::{Host, iroh_status};
 use live::{End, Live, TAILSCALE_STAYS};
 use term::Qr;
 
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
 const SSHD_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a daemon that just started may take to find its Iroh relay.
+const RELAY_WAIT: Duration = Duration::from_secs(5);
+const IROH_REFRESH: Duration = Duration::from_secs(3);
+/// Short, since the end of the command waits for a refresh that is under way.
+const IROH_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn run(
     c: &Client,
@@ -53,9 +59,11 @@ pub fn run(
     if let (Some(_), Err(why)) = (&address, &ssh) {
         return Err(why.clone().into());
     }
+    let discovery = config.iroh_listen.discovery;
+    let iroh = |timeout| iroh_status(c.request_timeout(Request::IrohStatus, Some(timeout)));
     let routes = Routes::new(
         tailscale.as_ref().map_err(Clone::clone).and_then(tailnet),
-        iroh_route(c),
+        iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, RELAY_WAIT),
         ssh,
     )?;
     let name = match (name, &tailscale) {
@@ -65,7 +73,7 @@ pub fn run(
     };
     let user = user_name().ok_or("could not tell this user's name")?;
     let (sync_key, daemon_id) = sync_identity(c);
-    let payload = PairingPayload {
+    let mut payload = PairingPayload {
         relay: non_empty(config.push.relay.clone()),
         code: non_empty(config.push.code.clone()).filter(|_| !config.push.relay.is_empty()),
         sync_key,
@@ -100,10 +108,8 @@ pub fn run(
         ..Default::default()
     });
     let end = match &pairing {
-        Ok((pairing, events)) => Live {
-            pairing,
-            events,
-            host: &Host {
+        Ok((pairing, events)) => {
+            let host = Host {
                 name,
                 tailnet: routes.tailnet.is_some(),
                 iroh: routes.iroh.is_some(),
@@ -111,13 +117,31 @@ pub fn run(
                 daemon: c,
                 home: home().ok_or("could not find the home directory")?,
                 pending: PendingPushRevokes::default(),
-            },
-            payload: &payload,
-            reach: &format!("It connects over {}.", routes.describe(&user)),
-            stop: &stop,
-            color: color(),
+            };
+            let (changed, moved) = crossbeam_channel::unbounded();
+            let (running, ended) = crossbeam_channel::bounded(0);
+            std::thread::scope(|scope| {
+                // Dropped when pairing ends, which ends the thread.
+                let _running: Sender<()> = running;
+                if let Some(known) = routes.iroh.clone() {
+                    let read = || iroh(IROH_REFRESH_TIMEOUT);
+                    scope.spawn(move || {
+                        watch_iroh(read, discovery, known, IROH_REFRESH, &changed, &ended);
+                    });
+                }
+                Live {
+                    pairing,
+                    events,
+                    host: &host,
+                    payload: &payload,
+                    moved: &moved,
+                    reach: &format!("It connects over {}.", routes.describe(&user)),
+                    stop: &stop,
+                    color: color(),
+                }
+                .run(stdin.as_fd(), stdout.as_fd())
+            })?
         }
-        .run(stdin.as_fd(), stdout.as_fd())?,
         Err(_) => End::Offline,
     };
     let code = match end {
@@ -159,6 +183,11 @@ pub fn run(
         }
         End::Offline => {
             println!("The pairing relay does not answer, so this code needs a step by hand.\n");
+            if routes.iroh.is_some()
+                && let Ok(now) = iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, Duration::ZERO)
+            {
+                payload.iroh = Some(now);
+            }
             print_code(&payload, &routes)?;
             ExitCode::SUCCESS
         }
@@ -380,17 +409,50 @@ fn ws_host(url: &str) -> &str {
     rest.split(['/', ':']).next().unwrap_or_default()
 }
 
-fn iroh_route(c: &Client) -> Result<PairingIroh, String> {
-    let status = c
-        .iroh()
-        .map_err(|e| format!("Iroh: the daemon gave no status ({e})."))?;
-    PairingIroh::from_status(&status).ok_or_else(|| match status.error {
-        Some(e) if status.enabled => format!("Iroh: it is on but does not run: {e}."),
-        _ if status.enabled => {
-            "Iroh: it is starting, and `thurm iroh status` says when it runs.".into()
+/// The host's Iroh address. Without discovery a phone finds the host only through its relay, so this
+/// waits up to `wait` for the daemon to have one.
+fn iroh_route(
+    read: impl Fn() -> Result<IrohStatus, String>,
+    discovery: bool,
+    wait: Duration,
+) -> Result<PairingIroh, String> {
+    let until = Instant::now() + wait;
+    loop {
+        let status = read().map_err(|e| format!("Iroh: the daemon gave no status ({e})."))?;
+        let route = PairingIroh::from_status(&status).ok_or_else(|| match status.error {
+            Some(e) if status.enabled => format!("Iroh: it is on but does not run: {e}."),
+            _ if status.enabled => {
+                "Iroh: it is starting, and `thurm iroh status` says when it runs.".into()
+            }
+            _ => "Iroh: run `thurm iroh enable`.".into(),
+        })?;
+        if discovery || route.relay_url.is_some() {
+            return Ok(route);
         }
-        _ => "Iroh: run `thurm iroh enable`.".into(),
-    })
+        if Instant::now() >= until {
+            return Err("Iroh: it is on but has no relay yet, which a phone needs while `iroh.listen.discovery` is off. Run this again once `thurm iroh status` shows a relay.".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Sends the host's Iroh address each time it changes from `known`, until `ended` disconnects.
+fn watch_iroh(
+    read: impl Fn() -> Result<IrohStatus, String>,
+    discovery: bool,
+    mut known: PairingIroh,
+    every: Duration,
+    changed: &Sender<PairingIroh>,
+    ended: &Receiver<()>,
+) {
+    while ended.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+        if let Ok(now) = iroh_route(&read, discovery, Duration::ZERO)
+            && now != known
+        {
+            known = now.clone();
+            let _ = changed.send(now);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,6 +762,57 @@ mod tests {
             ..Default::default()
         });
         assert!(login.unwrap_err().contains("sign"));
+    }
+
+    fn running(relay: Option<&str>) -> IrohStatus {
+        IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some("ab".repeat(32)),
+            relay_url: relay.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn iroh_without_discovery_needs_its_relay() {
+        let wait = Duration::from_millis(500);
+        let none = || Ok(running(None));
+        assert!(iroh_route(none, true, wait).is_ok(), "discovery finds it");
+        let err = iroh_route(none, false, wait).unwrap_err();
+        assert!(err.contains("no relay yet"), "{err}");
+
+        let asked = std::cell::Cell::new(0);
+        let late = || {
+            asked.set(asked.get() + 1);
+            Ok(running(
+                (asked.get() > 1).then_some("https://relay.example"),
+            ))
+        };
+        let route = iroh_route(late, false, Duration::from_secs(10)).unwrap();
+        assert!(route.relay_url.is_some());
+    }
+
+    #[test]
+    fn a_new_relay_is_passed_on_once() {
+        let relay = parking_lot::Mutex::new(Some("https://one.example"));
+        let (changed, moved) = crossbeam_channel::unbounded();
+        let (running_, ended) = crossbeam_channel::bounded::<()>(0);
+        let known = PairingIroh::from_status(&running(Some("https://one.example"))).unwrap();
+        std::thread::scope(|scope| {
+            let _running = running_;
+            let every = Duration::from_millis(10);
+            let read = || Ok(running(*relay.lock()));
+            scope.spawn(move || watch_iroh(read, false, known, every, &changed, &ended));
+            assert!(moved.recv_timeout(every * 10).is_err(), "nothing changed");
+            // Between two relays it has none, which is no address to give out.
+            *relay.lock() = None;
+            assert!(moved.recv_timeout(every * 10).is_err());
+            *relay.lock() = Some("https://two.example");
+            let now = moved.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(now.relay_url.unwrap().contains("two.example"));
+            assert!(moved.recv_timeout(every * 10).is_err(), "sent once");
+        });
     }
 
     #[test]

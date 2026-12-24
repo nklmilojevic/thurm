@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use thurm_iroh::pair::PairTicket;
 use thurm_iroh::pair::{HostProgress, HostState, PairEnd, PairHost, PairHostEvent, PairRequest};
-use thurm_remote::pairing::{PairingPayload, ShortCode};
+use thurm_remote::pairing::{PairingIroh, PairingPayload, ShortCode};
 
 use super::admit::{Host, Outcome, Registration};
 use super::term::{Qr, Screen, wrap};
@@ -45,6 +45,8 @@ pub struct Live<'a> {
     pub host: &'a Host<'a>,
     /// What the phone gets when it connects.
     pub payload: &'a PairingPayload,
+    /// The host's Iroh address, each time it changes.
+    pub moved: &'a Receiver<PairingIroh>,
     /// How the phone will connect, in one sentence.
     pub reach: &'a str,
     pub stop: &'a AtomicBool,
@@ -73,7 +75,9 @@ impl Live<'_> {
     /// Runs until the phone is added or refused, or the user leaves. Restores the terminal.
     pub fn run(&self, input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> R<End> {
         // Before the first short code, which leaves it out.
-        if !self.pairing.offer(serde_json::to_value(self.payload)?) {
+        let mut payload = self.payload.clone();
+        let mut offer = 1;
+        if !self.pairing.offer(offer, serde_json::to_value(&payload)?) {
             return Err("the pairing details of this host are too long to send".into());
         }
         let screen = Screen::open(input, output)?;
@@ -88,6 +92,11 @@ impl Live<'_> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Cancelled);
+            }
+            for iroh in self.moved.try_iter() {
+                payload.iroh = Some(iroh);
+                offer += 1;
+                self.pairing.offer(offer, serde_json::to_value(&payload)?);
             }
             let asking = matches!(phase, Phase::Asking { .. });
             let event = if asking {
@@ -171,13 +180,14 @@ impl Live<'_> {
                     status,
                 })
             }
-            PairHostEvent::Connected => Ok(Phase::Connected {
+            PairHostEvent::Connected { .. } => Ok(Phase::Connected {
                 status: "Continue on your iPhone or iPad. Ctrl-C cancels.".into(),
             }),
             PairHostEvent::Request(request) => self.asked(&request),
             PairHostEvent::SecondDevice => Ok(phase),
             PairHostEvent::Disconnected => Ok(Phase::Connected {
-                status: "The phone left before it was added. Scan again, or Ctrl-C cancels.".into(),
+                status: "The phone left before it was added. Open Thurm on it to continue, or scan again. Ctrl-C cancels."
+                    .into(),
             }),
             PairHostEvent::Ended(PairEnd::Offline) => Err(End::Offline),
             PairHostEvent::Ended(PairEnd::TwoDevices) => Err(End::Failed(

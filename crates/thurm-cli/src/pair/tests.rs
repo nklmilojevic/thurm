@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use thurm_iroh::pair::{
     HostMessage, PairClosed, PairHostConfig, PairPhone, PairPhoneEvent, PairSecret, PairTicket,
@@ -37,21 +38,35 @@ struct FakeDaemon {
     fails_late: AtomicBool,
     /// Its Iroh listener does not run.
     down: AtomicBool,
+    /// Peers from the config file.
+    fixed: Vec<(String, String)>,
+    /// Runs at the next status request.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Daemon for FakeDaemon {
     fn iroh(&self) -> Result<IrohStatus, String> {
+        if let Some(run) = self.meanwhile.lock().take() {
+            run();
+        }
+        let info = |source: &str, (name, id): &(String, String)| IrohPeerInfo {
+            name: Some(name.clone()),
+            endpoint_id: id.clone(),
+            source: source.into(),
+        };
+        let paired = self.peers.lock();
         Ok(IrohStatus {
             running: !self.down.load(Ordering::Relaxed),
             paired_peers: self
-                .peers
-                .lock()
+                .fixed
                 .iter()
-                .map(|(name, id)| IrohPeerInfo {
-                    name: Some(name.clone()),
-                    endpoint_id: id.clone(),
-                    source: "paired".into(),
-                })
+                .map(|p| info("config", p))
+                .chain(
+                    paired
+                        .iter()
+                        .filter(|(_, id)| self.fixed.iter().all(|(_, f)| f != id))
+                        .map(|p| info("paired", p)),
+                )
                 .collect(),
             ..Default::default()
         })
@@ -243,6 +258,7 @@ struct Session {
     pairing: Arc<PairHost>,
     stop: Arc<AtomicBool>,
     daemon: Arc<FakeDaemon>,
+    moved: Sender<PairingIroh>,
     home: Home,
     live: Option<JoinHandle<End>>,
 }
@@ -270,6 +286,7 @@ impl Session {
         .unwrap();
         let pairing = Arc::new(pairing);
         let stop = Arc::new(AtomicBool::new(false));
+        let (moved, changes) = crossbeam_channel::unbounded();
         let live = {
             let (daemon, stop, home) = (daemon.clone(), stop.clone(), home.0.clone());
             let pairing = pairing.clone();
@@ -289,6 +306,7 @@ impl Session {
                         home,
                     },
                     payload: &payload,
+                    moved: &changes,
                     reach: "It connects over Iroh and SSH.",
                     stop: &stop,
                     color: true,
@@ -305,6 +323,7 @@ impl Session {
             pairing,
             stop,
             daemon,
+            moved,
             home,
             live: Some(live),
         }
@@ -557,7 +576,8 @@ fn a_phone_that_leaves_during_the_question_gets_a_new_code() {
     session.sees("Allow iPhone to use this host?");
     session.types("y");
     link.phone.close();
-    session.sees("The phone left before it was added. Scan again");
+    session
+        .sees("The phone left before it was added. Open Thurm on it to continue, or scan again.");
     let ticket = session.ticket(1);
     // The rest of the old answer reaches no question.
     session.types("\n");
@@ -939,6 +959,7 @@ fn phone_leaves(declined: bool) {
                 events: &receiver,
                 host: &bare_host(&daemon, false),
                 payload: &payload(),
+                moved: &crossbeam_channel::never(),
                 reach: "",
                 stop: &stop,
                 color: true,
@@ -978,6 +999,10 @@ fn a_route_that_works_is_not_a_failure() {
     let outcome = bare_host(&daemon, false).admit(&registration, false);
     assert_eq!(outcome.state, HostState::Added, "it runs with the peer");
     assert_eq!(outcome.routes, ["Iroh"]);
+    assert!(
+        outcome.message.unwrap().contains("not confirmed"),
+        "it may be gone after a crash"
+    );
 
     let other = ("iPhone".to_owned(), "cd".repeat(32));
     for (tailnet, state) in [(true, HostState::Added), (false, HostState::Failed)] {
@@ -988,6 +1013,69 @@ fn a_route_that_works_is_not_a_failure() {
         assert!(outcome.message.is_some());
         assert_eq!(*daemon.peers.lock(), std::slice::from_ref(&other));
     }
+}
+
+/// Another `thurm pair` adds the name after this one looked.
+#[test]
+fn a_key_added_meanwhile_is_not_replaced() {
+    let home = Home::new();
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let other = key_line(&device_key(), "iPhone");
+    let daemon = FakeDaemon::default();
+    let (dir, line) = (home.0.clone(), other.clone());
+    *daemon.meanwhile.lock() = Some(Box::new(move || write_keys(&dir, &line)));
+    let outcome = home.host(&daemon).admit(&registration, false);
+    assert_eq!(outcome.state, HostState::Failed);
+    let why = outcome.message.unwrap();
+    assert!(why.contains("Another device named iPhone"), "{why}");
+    assert!(!outcome.added.any());
+    assert_eq!(home.keys(), other);
+    assert!(daemon.peers.lock().is_empty());
+    assert!(daemon.revoked.lock().is_empty());
+}
+
+/// Its own entry would stay when the user takes the phone out of the config file.
+#[test]
+fn a_peer_from_the_config_file_gets_no_second_entry() {
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let daemon = FakeDaemon {
+        fixed: vec![phone.peer("iPhone")],
+        ..Default::default()
+    };
+    let outcome = bare_host(&daemon, false).admit(&registration, false);
+    assert_eq!(outcome.state, HostState::Added);
+    assert_eq!(outcome.routes, ["Iroh"]);
+    assert!(outcome.added.earlier && !outcome.added.any());
+    assert!(daemon.peers.lock().is_empty());
+}
+
+#[test]
+fn a_phone_gets_the_address_the_host_has_now() {
+    let session = Session::start(|_, _| {});
+    let ticket = session.ticket(0);
+    let iroh = PairingIroh {
+        endpoint_id: "ab".repeat(32),
+        relay_url: Some("https://relay.example".into()),
+    };
+    session.moved.send(iroh.clone()).unwrap();
+    until("the new address to be taken", || {
+        session.moved.is_empty().then_some(())
+    });
+    // It is offered right after it is taken.
+    std::thread::sleep(TICK * 4);
+    let link = Phone::new().scan(&session, &ticket);
+    let payload = serde_json::to_value(PairingPayload {
+        iroh: Some(iroh),
+        ..payload()
+    });
+    assert_eq!(
+        link.hears(),
+        HostMessage::Ready {
+            payload: Some(payload.unwrap())
+        }
+    );
 }
 
 #[test]
