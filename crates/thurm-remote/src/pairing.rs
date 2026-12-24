@@ -1591,6 +1591,7 @@ pub fn device_keys(ssh: &dyn RemoteExec) -> Result<Vec<DeviceKey>, SshError> {
     Ok(out
         .lines()
         .filter_map(|l| l.trim().strip_prefix("thurm-device ")?.split_once(' '))
+        .filter(|(blob, _)| !blob.is_empty())
         .map(|(blob, device)| DeviceKey {
             key: format!("ecdsa-sha2-nistp256 {blob}"),
             device: device.to_owned(),
@@ -1912,6 +1913,12 @@ mod tests {
         let chatty = Banner(&local, "Welcome iPhone\nLast login: iPad");
         assert_eq!(device_keys(&chatty).unwrap(), [k1.clone(), k2.clone()]);
         assert_eq!(devices(&local).unwrap(), ["iPhone", "iPhone-9c04"]);
+        // A line without its key lets nobody in, and holds no name.
+        let whole = std::fs::read_to_string(&file).unwrap();
+        let broken = "restrict,port-forwarding ecdsa-sha2-nistp256  thurm-ios:iPad";
+        std::fs::write(&file, format!("{whole}{broken}\n")).unwrap();
+        assert_eq!(device_keys(&local).unwrap(), [k1.clone(), k2.clone()]);
+        std::fs::write(&file, whole).unwrap();
 
         // Renaming k1 from generic "iPhone" to unique "iPhone-7f3a" removes the old "iPhone" line
         // so revoking "iPhone-7f3a" leaves zero entries for k1.
