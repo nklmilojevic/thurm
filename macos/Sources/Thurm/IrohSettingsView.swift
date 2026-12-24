@@ -181,6 +181,11 @@ struct IrohStatusModel: Equatable, Sendable {
         guard running, let endpointId else { return nil }
         return (endpointId, relayUrl)
     }
+
+    /// The route to put in a pairing payload. Without discovery only a relay leads to the endpoint.
+    func pairingRoute(discovery: Bool) -> (endpointId: String, relayUrl: String?)? {
+        pairingRoute.flatMap { discovery || $0.relayUrl != nil ? $0 : nil }
+    }
 }
 
 /// Manages the local daemon's Iroh peer-to-peer QUIC status (`Request::IrohStatus`), peer
@@ -190,7 +195,11 @@ struct IrohStatusModel: Equatable, Sendable {
 final class IrohService: ObservableObject {
     static let shared = IrohService()
 
-    @Published private(set) var status: IrohStatusModel?
+    @Published private(set) var status: IrohStatusModel? {
+        didSet { if status != nil { statusError = nil } }
+    }
+    /// Why the last status could not be read. `failure` is about what the user did.
+    @Published private(set) var statusError: String?
     @Published private(set) var clientEndpointId: String?
     @Published private(set) var clientEndpointError: String?
     @Published private(set) var unavailable: String?
@@ -201,6 +210,8 @@ final class IrohService: ObservableObject {
     private let sendRequest: @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void
     private let loadClientEndpointId: @Sendable () -> Result<String, RemoteCallError>
     private var statusRequestGeneration: UInt64 = 0
+    /// The status request still to be answered.
+    private var pendingStatus: UInt64?
     private var clientIdGeneration: UInt64 = 0
 
     init(
@@ -234,18 +245,31 @@ final class IrohService: ObservableObject {
     }
 
     /// Refreshes daemon Iroh status without repeating desktop client key lookup.
-    func refreshStatus() {
+    func refreshStatus(then done: @escaping @MainActor @Sendable () -> Void = {}) {
+        requestStatus(keepsFailure: false, then: done)
+    }
+
+    /// Follows the listener, whose relay can appear or change at any time. Leaves alone an answer
+    /// that is still due, and a failure on display.
+    func pollStatus() {
+        guard pendingStatus == nil, isConnected(localHost) else { return }
+        requestStatus(keepsFailure: true)
+    }
+
+    private func requestStatus(keepsFailure: Bool, then done: @escaping @MainActor @Sendable () -> Void = {}) {
         statusRequestGeneration &+= 1
         let gen = statusRequestGeneration
         guard isConnected(localHost) else {
-            status = nil
-            failure = nil
-            unavailable = "Thurm's daemon is not connected."
-            return
+            handleLocalDisconnect()
+            return done()
         }
         let epoch = connectionEpoch(localHost)
+        pendingStatus = gen
         sendRequest("IrohStatus", localHost, 10) { [weak self] resp in
-            self?.answered(resp, epoch: epoch, generation: gen)
+            defer { done() }
+            guard let self else { return }
+            if self.pendingStatus == gen { self.pendingStatus = nil }
+            self.answered(resp, epoch: epoch, generation: gen, keepsFailure: keepsFailure)
         }
     }
 
@@ -254,6 +278,7 @@ final class IrohService: ObservableObject {
     func handleLocalDisconnect() {
         statusRequestGeneration &+= 1
         status = nil
+        statusError = nil
         failure = nil
         unavailable = "Thurm's daemon is not connected."
     }
@@ -263,6 +288,7 @@ final class IrohService: ObservableObject {
     func noteReloadFailure(_ message: String) {
         statusRequestGeneration &+= 1
         status = nil
+        statusError = nil
         unavailable = nil
         failure = "Could not apply Iroh settings: \(message)"
     }
@@ -423,7 +449,7 @@ final class IrohService: ObservableObject {
         }
     }
 
-    private func answered(_ resp: Any?, epoch: Int, generation: UInt64) {
+    private func answered(_ resp: Any?, epoch: Int, generation: UInt64, keepsFailure: Bool) {
         guard connectionEpoch(localHost) == epoch, isConnected(localHost) else {
             if !isConnected(localHost) {
                 status = nil
@@ -432,20 +458,21 @@ final class IrohService: ObservableObject {
             return
         }
         guard generation == statusRequestGeneration else { return }
+        if failure != nil && !keepsFailure { failure = nil }
         guard let resp else {
             status = nil
-            failure = nil
+            statusError = nil
             unavailable = "Thurm's daemon is not connected."
             return
         }
         if let error = (resp as? [String: Any])?["error"] as? String {
             status = nil
             if error.contains("does not know the request") {
-                failure = nil
+                statusError = nil
                 unavailable = "This Mac's session daemon is older than the app and does not support Iroh yet."
             } else {
                 unavailable = nil
-                failure = error
+                statusError = error
             }
             return
         }
@@ -454,12 +481,11 @@ final class IrohService: ObservableObject {
         else {
             status = nil
             unavailable = nil
-            failure = "The daemon returned an unreadable Iroh status."
+            statusError = "The daemon returned an unreadable Iroh status."
             return
         }
-        unavailable = nil
-        failure = nil
-        status = parsed
+        if unavailable != nil { unavailable = nil }
+        if status != parsed { status = parsed }
     }
 }
 
@@ -544,7 +570,7 @@ struct IrohSettingsRows: View {
             } else {
                 insetDivider
                 HStack(spacing: 12) {
-                    Text(service.failure == nil ? "Loading Iroh status\u{2026}" : "Iroh status unavailable.")
+                    Text(service.statusError == nil && service.failure == nil ? "Loading Iroh status\u{2026}" : "Iroh status unavailable.")
                         .font(.system(size: 13))
                         .foregroundStyle(theme.secondaryText)
                     Spacer(minLength: 12)
@@ -655,7 +681,7 @@ struct IrohSettingsRows: View {
                 .padding(.vertical, 10)
             }
 
-            if let failure = service.failure {
+            if let failure = service.failure ?? service.statusError {
                 insetDivider
                 Label {
                     Text(failure)

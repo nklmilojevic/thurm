@@ -483,7 +483,7 @@ final class PairPhoneTests: XCTestCase {
             XCTAssertEqual(try? store.contains(name), true, "recorded before the key file changed")
             done(.failure("timeout"))
         }
-        guard case .failed(let msg) = failed else { return XCTFail("\(String(describing: failed))") }
+        guard case .cleanupPending(let msg) = failed else { return XCTFail("\(String(describing: failed))") }
         XCTAssertTrue(msg.contains("timeout"), msg)
         XCTAssertEqual(PhonePairing.devices(in: file).map(\.line), [line(key2)])
         XCTAssertTrue(try store.contains(device))
@@ -1376,7 +1376,7 @@ final class PairPhoneTests: XCTestCase {
         var localSSHCalls = 0
         var localIrohCalls = 0
         var remoteIrohCalls: [String] = []
-        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        var remoteResults: [String: PhonePairing.HostReport] = [:]
 
         PhonePairing.submitDeviceRegistration(
             text: irohLine,
@@ -1390,14 +1390,8 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, done in localIrohCalls += 1; done(nil) },
             authorizeRemoteSSH: { _, _, done in done(.added) },
             authorizeRemoteIroh: { h, _, _, done in remoteIrohCalls.append(h.name); done(nil) },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var r = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&r)
-                remoteResults[name] = r
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { _ in }
         )
         XCTAssertEqual(localSSHCalls, 0)
         XCTAssertEqual(localIrohCalls, 0, "Tailscale-only Mac must not persist a local Iroh peer")
@@ -1420,10 +1414,7 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, done in localIrohCalls += 1; done(nil) },
             authorizeRemoteSSH: { _, _, done in done(.added) },
             authorizeRemoteIroh: { _, _, _, done in done(nil) },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { _, _ in },
-            onBusyChanged: { _ in }
+            completion: { _ in }
         )
         XCTAssertEqual(localSSHCalls, 0, "Iroh-only Mac must not touch local authorized_keys")
         XCTAssertEqual(localIrohCalls, 1)
@@ -1441,6 +1432,7 @@ final class PairPhoneTests: XCTestCase {
         var order: [String] = []
         remoteResults = [:]
         var deferredSSHDone: (@MainActor @Sendable (PhonePairing.RemoteSSHAuthOutcome) -> Void)?
+        var completions: [[PhonePairing.HostReport]] = []
 
         PhonePairing.submitDeviceRegistration(
             text: combined,
@@ -1460,18 +1452,15 @@ final class PairPhoneTests: XCTestCase {
                 order.append("iroh-start")
                 done(nil)
             },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var r = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&r)
-                remoteResults[name] = r
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { completions.append($0) }
         )
         XCTAssertEqual(order, ["ssh-start"], "Iroh auth must wait until SSH finishes")
         XCTAssertEqual(remoteResults["devbox"]?.iroh, .waitingForSSHCleanup)
+        XCTAssertTrue(completions.isEmpty, "SSH is still pending")
         deferredSSHDone?(.cleanupPending("earlier replacement still pending"))
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertEqual(completions.first?.last, remoteResults["devbox"])
         XCTAssertEqual(order, ["ssh-start"], "cleanupPending must NOT start Iroh auth")
         if case .addedWithWarning = remoteResults["devbox"]?.ssh {} else {
             XCTFail("expected addedWithWarning for SSH, got \(String(describing: remoteResults["devbox"]?.ssh))")
@@ -1494,14 +1483,8 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, done in done(nil) },
             authorizeRemoteSSH: { _, _, done in done(.manual("NixOS managed", text: "users.users.me...")) },
             authorizeRemoteIroh: { _, _, _, done in done(nil) },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var r = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&r)
-                remoteResults[name] = r
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { _ in }
         )
         XCTAssertEqual(remoteResults["devbox"]?.ssh, .manual("NixOS managed", text: "users.users.me..."))
         XCTAssertEqual(remoteResults["devbox"]?.iroh, .added)
@@ -1931,7 +1914,7 @@ final class PairPhoneTests: XCTestCase {
     }
 
     @MainActor
-    func testOptionalLocalSSHKeyHandlerInstallsSSHKeyEvenWhenActiveQRRoutesHaveNoSSH() throws {
+    func testAnSSHKeyCanBeAddedWhenTheCodeOffersNoSSH() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1953,33 +1936,19 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, done in done(nil) },
             authorizeRemoteSSH: { _, _, done in done(.added) },
             authorizeRemoteIroh: { _, _, _, done in done(nil) },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { _, _ in },
-            onBusyChanged: { _ in }
+            completion: { _ in }
         )
         XCTAssertEqual(routeScopedLocalCalls, 0, "route-scoped submitDeviceRegistration must stay route-scoped")
 
-        // Dedicated optional SSH handler rejects non-SSH (Iroh-only) input.
-        var invalidMsg: String?
-        var invalidCleared = false
-        PhonePairing.submitOptionalLocalSSHKey(
-            text: "thurm-iroh:\(validIrohIdA) iPhone",
-            addLocalSSH: { _, _, done in XCTFail("must not call addLocalSSH for non-SSH input"); done(.added(replaced: false)) },
-            onMessage: { invalidMsg = $0 },
-            onClearInput: { invalidCleared = true },
-            onBusyChanged: { _ in }
-        )
-        XCTAssertNotNil(invalidMsg)
-        XCTAssertFalse(invalidCleared)
-
-        // Dedicated optional SSH handler installs the key into authorized_keys, clears input, and refreshes devices.
-        var cleared = false
-        var refreshed = false
-        var busyHistory: [Bool] = []
-        var message: String?
-        PhonePairing.submitOptionalLocalSSHKey(
+        // Add SSH Key asks for it all the same, and the key goes in.
+        var reports: [PhonePairing.HostReport] = []
+        PhonePairing.submitDeviceRegistration(
             text: deviceKey,
+            localHasSSH: true,
+            localHasTailnet: true,
+            localHasIroh: false,
+            remotes: [],
+            shouldTrustSync: false,
             addLocalSSH: { key, device, done in
                 PhonePairing.addWithPushCleanup(
                     key: key,
@@ -1991,15 +1960,13 @@ final class PairPhoneTests: XCTestCase {
                     completion: done
                 )
             },
-            onMessage: { message = $0 },
-            onClearInput: { cleared = true },
-            onDevicesRefreshed: { refreshed = true },
-            onBusyChanged: { busyHistory.append($0) }
+            trustLocalSync: { _, _, _ in XCTFail("no sync") },
+            authorizeLocalIroh: { _, _, _ in XCTFail("no local Iroh") },
+            authorizeRemoteSSH: { _, _, _ in XCTFail("no remote") },
+            authorizeRemoteIroh: { _, _, _, _ in XCTFail("no remote") },
+            completion: { reports = $0 }
         )
-        XCTAssertTrue(cleared)
-        XCTAssertTrue(refreshed)
-        XCTAssertEqual(busyHistory, [true, false])
-        XCTAssertTrue(message?.contains("Added iPhone on this Mac") == true, String(describing: message))
+        XCTAssertEqual(reports.map(\.state), [.added])
         XCTAssertEqual(PhonePairing.devices(in: authKeys).map(\.name), ["iPhone"])
     }
 
@@ -2068,7 +2035,6 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(store.managementTargets(for: "studio"), [pinned])
     }
 
-    @MainActor
     func testManualIrohOnlyRemoteEntersPairingCodeAndShowsManualAuthorizeCommand() {
         let manualRemote = PhonePairing.RemoteHost(
             name: "studio-manual",
@@ -2086,7 +2052,7 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(PhonePairing.irohHosts([manualRemote]), [])
         XCTAssertEqual(PhonePairing.manualIrohHosts([manualRemote]), [manualRemote])
 
-        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        var remoteResults: [String: PhonePairing.HostReport] = [:]
         var autoIrohCalls = 0
         PhonePairing.submitDeviceRegistration(
             text: "thurm-iroh:\(validIrohIdB) iPhone",
@@ -2103,14 +2069,8 @@ final class PairPhoneTests: XCTestCase {
                 autoIrohCalls += 1
                 done("should not run")
             },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&current)
-                remoteResults[name] = current
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { _ in }
         )
         XCTAssertEqual(autoIrohCalls, 0)
         if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
@@ -2142,7 +2102,7 @@ final class PairPhoneTests: XCTestCase {
             irohEndpointId: validIrohIdA,
             canManageIroh: false
         )
-        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        var remoteResults: [String: PhonePairing.HostReport] = [:]
         PhonePairing.submitDeviceRegistration(
             text: "thurm-iroh:\(validIrohIdB) --phone;id|echo",
             localHasSSH: false,
@@ -2155,14 +2115,8 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, _ in XCTFail("no local Iroh") },
             authorizeRemoteSSH: { _, _, _ in XCTFail("no remote SSH") },
             authorizeRemoteIroh: { _, _, _, _ in XCTFail("no auto remote Iroh") },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&current)
-                remoteResults[name] = current
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { _ in }
         )
         if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
             XCTAssertEqual(cmd, "thurm iroh authorize -- '--phone;id|echo' \(validIrohIdB)")
@@ -2244,7 +2198,7 @@ final class PairPhoneTests: XCTestCase {
 
         // Submitting combined paste installs local SSH AND renders the quoted manual Iroh command.
         var addedLocalSSH = false
-        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        var remoteResults: [String: PhonePairing.HostReport] = [:]
         PhonePairing.submitDeviceRegistration(
             text: combined,
             localHasSSH: true,
@@ -2260,14 +2214,8 @@ final class PairPhoneTests: XCTestCase {
             authorizeLocalIroh: { _, _, _ in XCTFail("no local Iroh") },
             authorizeRemoteSSH: { _, _, _ in XCTFail("no remote SSH") },
             authorizeRemoteIroh: { _, _, _, _ in XCTFail("no auto remote Iroh") },
-            onMessage: { _ in },
-            onClearInput: {},
-            onRemoteResult: { name, update in
-                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
-                update(&current)
-                remoteResults[name] = current
-            },
-            onBusyChanged: { _ in }
+            onHost: { remoteResults[$0.name] = $0 },
+            completion: { _ in }
         )
         XCTAssertTrue(addedLocalSSH)
         if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {

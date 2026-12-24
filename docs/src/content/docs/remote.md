@@ -183,6 +183,53 @@ your tailnet policy. The tags are examples:
 With no grant from `tag:devbox` to `tag:mac`, nothing on the devbox can open a
 connection to your Mac.
 
+## Pair an iPhone or iPad
+
+1. On the Mac, open **Thurm › Remotes… › Pair iPhone…**.
+2. In the Thurm app on the phone, scan the code and confirm.
+3. On the Mac, check the device name and click **Allow**.
+
+The Mac adds the phone's keys on itself and on the remote hosts you selected, and
+shows the result for each host. Nothing is added before you click **Allow**.
+**Remove** revokes the access that this pairing added. It does not change earlier
+access or access that your tailnet policy gives. Undo a step that you did by hand
+on the host itself.
+
+- **Connection Options** has the address, the port, the remote hosts to pair, and
+  the choice to sync your list of hosts with the phone.
+- If this Mac has no usable route and Iroh is off, the sheet offers **Turn On
+  Iroh**.
+- If another device already has the phone's name, choose on the phone to use a
+  new name or to replace the other device. Replacing revokes the other device.
+- A new code works for up to five minutes, and the sheet renews it while it is
+  open. If the phone disconnects before you answer, return to Thurm on the phone to
+  continue, or scan again.
+- If `iroh.listen.discovery` is off, the sheet offers Iroh only after `thurmd`
+  connects to a relay.
+- If two devices use the same code before you click **Allow**, neither is added.
+  If the second one comes later, your phone is still added and the sheet warns
+  you. If that phone is not yours, click **Remove**.
+
+The phone sends its keys to the Mac over a short-lived Iroh connection, even when
+`[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
+is set. The code has the pairing endpoint and a temporary secret. The phone gets
+the list of hosts from the Mac before you approve it, so keep the code and a copied
+pairing link private.
+
+An older app cannot use this code:
+
+1. Open **Enter Device Key Manually** and scan the code there. If the code would
+   be too large, use **Copy Pairing Link**.
+2. If the app shows a device key, paste it in the sheet and click **Add Device
+   Key**. A phone that uses only Tailscale needs no key. The sheet then shows
+   **Sync Hosts** and **Add SSH Key** instead, for host sync and optional SSH.
+
+When the relay cannot be reached, the sheet shows that code first.
+
+If `~/.ssh/authorized_keys` is read-only, for example because Home Manager
+manages it, the sheet shows a line. Add it to your managed configuration and
+apply that.
+
 ## Serve over Tailscale
 
 `thurmd` can also be a device on your tailnet itself, so your iPhone and other
@@ -196,12 +243,12 @@ The first time, it prints a sign-in link. The link also appears under
 **Settings › Remotes › Tailscale** and as a notification. Sign in with your
 Tailscale account, and the daemon joins your tailnet as `thurm`. `--hostname`
 changes the name. The daemon serves `wss://thurm.YOUR-TAILNET.ts.net/v1/connect`
-with the tailnet's HTTPS certificate. **Pair iPhone** then puts that address in
-the pairing code. The app connects there first and falls back to ssh. The phone
+with the tailnet's HTTPS certificate. **Pair iPhone** then gives that address to
+the phone. The app connects there first and falls back to ssh. The phone
 needs the Tailscale app, signed in to the same tailnet.
 
-A remote host that serves over Tailscale also goes into the pairing code, with
-its own address. The phone connects to that host's daemon directly. It connects
+**Pair iPhone** also gives the phone the address of each remote host that serves
+over Tailscale. The phone connects to that host's daemon directly. It connects
 over ssh only when this Mac knows the host's key. When the phone reaches the
 host over Tailscale alone, the host needs no host key and no device key. The Mac
 must be connected to the host when you open **Pair iPhone**, so that it can ask
@@ -266,7 +313,7 @@ header, so the node refuses browsers on these addresses.
 
 The phone must be on the same tailnet, through a headscale client or through the
 Tailscale app signed in to the same server. **Pair iPhone** and `thurm pair` then
-put the plain addresses in the pairing code as `tailnet_plain`. The app connects
+give the phone the plain addresses as `tailnet_plain`. The app connects
 to them over the tailnet.
 
 To serve through the machine's own Tailscale client instead, when that client is
@@ -616,12 +663,12 @@ Clients can be authorized in three ways:
   thurm iroh authorize laptop CLIENT_ENDPOINT_ID
   ```
 
-- **iPhone and iPad.** In **Thurm › Remotes… › Pair iPhone…**, the pairing code
-  includes the Iroh `EndpointId` and any custom relay URL for hosts that serve
-  over Iroh. The Mac authorizes the phone's Iroh identity on the local daemon
-  and on remotes that have an SSH management target. For a remote without an SSH
-  management target, run the `thurm iroh authorize` command shown by the pairing
-  dialog on that host.
+- **iPhone and iPad.** [Pair the phone from the Mac](#pair-an-iphone-or-ipad).
+  The phone gets the Iroh `EndpointId` and any custom relay URL of each host that
+  serves over Iroh. The Mac authorizes the phone's Iroh identity on the
+  local daemon and on remotes that have an SSH management target. For a remote
+  without one, run the `thurm iroh authorize` command that the sheet shows on
+  that host.
 - **Static config peers.** Add `[[iroh.listen.peers]]` entries with `name` and
   `endpoint_id` in `~/.config/thurm/config.toml` (up to 64 static peers).
 

@@ -138,8 +138,9 @@ struct Variant {
 
 enum JSON {
     /// Serializes a JSONSerialization-compatible value (use NSNull for `null`).
-    static func encode(_ object: Any) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed]),
+    static func encode(_ object: Any, sorted: Bool = false) -> String {
+        let options: JSONSerialization.WritingOptions = sorted ? [.fragmentsAllowed, .sortedKeys] : .fragmentsAllowed
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: options),
               let text = String(data: data, encoding: .utf8)
         else {
             tlog("could not encode JSON object \(object)")
