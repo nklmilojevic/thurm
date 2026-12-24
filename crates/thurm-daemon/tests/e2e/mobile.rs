@@ -1741,7 +1741,7 @@ fn oversized_claim_lists_are_refused() {
 #[test]
 fn remote_key_replacement_revokes_old_push_and_follow_without_mac_client() {
     use thurm_remote::pairing::{
-        DeviceKey, PendingPushRevokes, RemoteDaemonSession, authorize_with_push_cleanup,
+        DeviceKey, OnConflict, PendingPushRevokes, RemoteDaemonSession, authorize_with_push_cleanup,
     };
     use thurm_remote::{RemoteExec, SshError};
 
@@ -1821,6 +1821,7 @@ fn remote_key_replacement_revokes_old_push_and_follow_without_mac_client() {
             "devbox",
             &pending,
             "remote:devbox",
+            OnConflict::Refuse,
             || -> Result<RemoteDaemonSession, String> { panic!("unexpected daemon open") },
         )
         .unwrap()
@@ -1836,6 +1837,7 @@ fn remote_key_replacement_revokes_old_push_and_follow_without_mac_client() {
         "devbox",
         &pending,
         "remote:devbox",
+        OnConflict::Replace,
         move || {
             let client = Client::connect(
                 ConnectOptions {
