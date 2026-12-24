@@ -109,6 +109,8 @@ extension PairingPhase {
         case .joined(let device, _):
             return "Another device used the same code. "
                 + (removable.isEmpty ? "Check that \(device) is yours." : "If \(device) is not yours, remove it.")
+        case .problem(.notAdded(let device, _)) where !removable.isEmpty:
+            return "Another device used the same code. If \(device) is not yours, remove it."
         default: return nil
         }
     }
@@ -413,6 +415,7 @@ struct PairingPanel<Extras: View>: View {
                 closeButton
                 Button(phase == .problem(.broken) ? "Try Again" : "New Code", action: actions.restart)
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                    .disabled(removing)
                     .keyboardShortcut(.defaultAction)
             case .offline:
                 Button("Try Again", action: actions.restart)

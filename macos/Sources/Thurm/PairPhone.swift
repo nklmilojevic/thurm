@@ -2404,9 +2404,9 @@ enum PhonePairing {
         let there = known.devices.filter { $0.place == place }
         var held: Access = []
         for device in there where isSame(device.credential) == true { held.insert(device.credential.kind) }
-        let conflict = there.contains {
-            $0.name == parsed.device && !(isSame($0.credential) ?? !held.isEmpty)
-        }
+        let namesakes = there.filter { $0.name == parsed.device }
+        let isNamesake = namesakes.contains { isSame($0.credential) == true }
+        let conflict = namesakes.contains { !(isSame($0.credential) ?? isNamesake) }
         return (held, conflict)
     }
 
@@ -3831,12 +3831,11 @@ struct PairPhoneSheet: View {
 
     /// Takes away what this pairing gave the phone, or what an earlier try left of it.
     private func removeAdded() {
-        guard let device = session.phase.device, !removing else { return }
         let reports = session.phase.removable
-        guard !reports.isEmpty else { return }
+        guard var removal = session.phase.removal, !reports.isEmpty, !removing else { return }
+        let device = removal.device
         removing = true
         Task {
-            var removal = PairingRemoval(device: device, reports: reports)
             for report in reports {
                 if let failure = await remove(device, from: report) { removal.failed(report, failure) }
             }

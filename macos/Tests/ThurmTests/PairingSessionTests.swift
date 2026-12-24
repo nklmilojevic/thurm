@@ -406,6 +406,9 @@ final class PairingSessionTests: XCTestCase {
         onDone?([stored, failed])
         XCTAssertEqual(session.phase, .problem(.notAdded(device: "iPhone", hosts: [stored, failed])))
         XCTAssertEqual(session.phase.removable, [stored])
+        XCTAssertEqual(session.phase.secondDeviceWarning,
+                       "Another device used the same code. If iPhone is not yours, remove it.")
+        XCTAssertNil(PairingPhase.problem(.notAdded(device: "iPhone", hosts: [failed])).secondDeviceWarning)
 
         var removal = PairingRemoval(device: "iPhone", reports: [stored])
         removal.failed(stored, "no")
@@ -426,6 +429,22 @@ final class PairingSessionTests: XCTestCase {
         report.held = .ssh
         XCTAssertEqual(PairingPhase.removed(PairingRemoval(device: "iPhone", reports: [report])).detail,
                        ["It keeps the access it had before."])
+    }
+
+    func testRemoveSaysWhatStaysOnHostsItDoesNotTouchAlsoAfterARetry() throws {
+        let added = PhonePairing.HostReport(name: "MacBook", isMac: true, ssh: .added)
+        let tailnet = PhonePairing.HostReport(name: "devbox", tailnet: true)
+        var earlier = PhonePairing.HostReport(name: "studio", ssh: .added)
+        earlier.held = .ssh
+        let joined = PairingPhase.joined(device: "iPhone", hosts: [added, tailnet, earlier])
+        XCTAssertEqual(joined.removable, [added])
+        var first = try XCTUnwrap(joined.removal)
+        first.failed(added, "no")
+        let retry = try XCTUnwrap(PairingPhase.removed(first).removal)
+        XCTAssertEqual(retry.left, [])
+        XCTAssertEqual(PairingPhase.removed(retry).detail, [
+            "It keeps the access it had before.", "Access over Tailscale stays until your tailnet policy changes.",
+        ])
     }
 
     func testDontAllowDeclinesAndOffersANewCode() async {
@@ -518,6 +537,18 @@ final class PairingSessionTests: XCTestCase {
                        .manual("Its authorized_keys is read-only. Replace the key that has this name with it.", text: "L"))
         XCTAssertEqual(outcome(#"{"error":"read-only","not_writable":true,"line":"L","nixos":"N"}"#),
                        .manual("Its keys are managed by its NixOS configuration. Add the key there.", text: "N"))
+    }
+
+    func testAPhoneKnownUnderAnotherNameDoesNotOwnTheNameItAsksFor() {
+        let request = PairingRequest(id: 7, registration: "thurm-iroh:\(phoneId) iPhone", replace: false, endpointId: phoneId)
+        known.devices = [.init(name: "WorkPhone", credential: .iroh(phoneId)),
+                         .init(name: "iPhone", credential: .ssh(keyLine("iPhone").key))]
+        XCTAssertEqual(PhonePairing.review(request, routes: routes, known: known),
+                       .nameTaken(device: "iPhone", suggested: "iPhone-2"))
+        known.devices[0].name = "iPhone"
+        guard case .ask = PhonePairing.review(request, routes: routes, known: known) else {
+            return XCTFail("its own endpoint has the name")
+        }
     }
 
     func testATakenNameIsSettledOnThePhone() async {

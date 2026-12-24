@@ -194,6 +194,7 @@ struct PairingRemoval: Equatable, Sendable {
     /// It was paired before, and that stays.
     var keepsEarlier = false
 
+    /// `reports`: all hosts of the pairing, also those with nothing to remove.
     init(device: String, reports: [PhonePairing.HostReport] = []) {
         self.device = device
         keepsTailnet = reports.contains(where: \.tailnet)
@@ -281,6 +282,19 @@ enum PairingPhase: Equatable, Sendable {
         case .joined(_, let hosts), .problem(.notAdded(_, let hosts)): return hosts.filter(\.canRemove)
         case .removed(let removal): return removal.left
         default: return []
+        }
+    }
+
+    /// A removal to fill in: what the phone keeps is known, how it went is not.
+    var removal: PairingRemoval? {
+        switch self {
+        case .joined(let device, let hosts), .problem(.notAdded(let device, let hosts)):
+            return PairingRemoval(device: device, reports: hosts)
+        case .removed(var removal):
+            removal.failures = []
+            removal.left = []
+            return removal
+        default: return nil
         }
     }
 

@@ -131,11 +131,12 @@ final class PairingPanelTests: XCTestCase {
         }
     }
 
-    func testReturnNeverAllowsAPhone() throws {
-        func pressReturn(_ phase: PairingPhase) throws -> [String] {
+    func testReturnNeverAllowsAPhoneOrLeavesARemoval() throws {
+        func pressReturn(_ phase: PairingPhase, removing: Bool = false) throws -> [String] {
             var pressed: [String] = []
-            let panel = PairingPanel(phase: phase, actions: .init(
+            let panel = PairingPanel(phase: phase, removing: removing, actions: .init(
                 allow: { pressed.append("allow") }, decline: { pressed.append("decline") },
+                restart: { pressed.append("new code") },
                 close: { pressed.append("close") })) { _ in EmptyView() }
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: PairingPanel<EmptyView>.size),
                                   styleMask: .titled, backing: .buffered, defer: false)
@@ -151,6 +152,10 @@ final class PairingPanelTests: XCTestCase {
         }
         XCTAssertEqual(try pressReturn(.joined(device: "iPhone", hosts: [mac])), ["close"], "Return does press a default button")
         XCTAssertEqual(try pressReturn(approval()), [])
+        let stored = PairingPhase.problem(.notAdded(device: "iPhone", hosts: [
+            .init(name: "MacBook Pro", isMac: true, ssh: .added, sshOff: true)]))
+        XCTAssertEqual(try pressReturn(stored), ["new code"])
+        XCTAssertEqual(try pressReturn(stored, removing: true), [], "the result is still to come")
     }
 
     /// A code as the sheet draws it on a Retina display, `side` points wide, read back.
