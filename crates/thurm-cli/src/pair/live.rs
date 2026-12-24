@@ -89,10 +89,7 @@ impl Live<'_> {
         }
         let screen = Screen::open(input, output)?;
         let mut size = screen.size();
-        let mut phase = Phase::Waiting {
-            ticket: None,
-            status: "Preparing a code…".into(),
-        };
+        let mut phase = preparing();
         self.draw(&screen, &phase)?;
         // The phone left, and what follows is not known yet: it may be back at once.
         let mut left = false;
@@ -222,6 +219,7 @@ impl Live<'_> {
                     status,
                 })
             }
+            PairHostEvent::Withdrawn => Ok(preparing()),
             PairHostEvent::Connected { .. } => Ok(Phase::Connected {
                 status: "Continue on your iPhone or iPad. Ctrl-C cancels.".into(),
             }),
@@ -440,6 +438,13 @@ impl Live<'_> {
 
 fn yes(answer: &str) -> bool {
     matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn preparing() -> Phase {
+    Phase::Waiting {
+        ticket: None,
+        status: "Preparing a code…".into(),
+    }
 }
 
 fn broken() -> End {

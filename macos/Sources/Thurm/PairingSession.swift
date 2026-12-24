@@ -32,6 +32,8 @@ enum PairingEvent: Equatable, Sendable {
 
     /// `relayRefused`: the user's relay did not let the endpoint in, so this code uses n0's.
     case code(PairingTicket, shownFor: TimeInterval, relayRefused: Bool = false)
+    /// The code shown stopped working before its time. Another one or `ended` follows.
+    case withdrawn
     /// A phone presented the code. `offer` is the id of the payload it was sent.
     case connected(offer: UInt64?)
     case request(PairingRequest)
@@ -48,6 +50,7 @@ enum PairingEvent: Equatable, Sendable {
             guard let ticket = PairingTicket(json: d["pair"]) else { return nil }
             self = .code(ticket, shownFor: TimeInterval(jsonInt(d["shown_for"]) ?? 240),
                          relayRefused: jsonBool(d["relay_refused"]) ?? false)
+        case "withdrawn": self = .withdrawn
         case "connected": self = .connected(offer: (d["offer"] as? NSNumber)?.uint64Value)
         case "request":
             guard let id = (d["request"] as? NSNumber)?.uint64Value,
@@ -252,6 +255,9 @@ enum PairingPhase: Equatable, Sendable {
             default: break
             }
             return .ready(ticket, until: now.addingTimeInterval(shownFor), shownFor: shownFor, notice: notice)
+        case .withdrawn:
+            if case .ready(_, _, _, let notice) = self { return .preparing(notice) }
+            return self
         case .connected: return .connected()
         case .request, .secondDevice: return self
         case .disconnected: return .reconnecting
@@ -468,7 +474,7 @@ final class PairingSession: ObservableObject {
             // Without an offer it went by a link, which carries the payload itself.
             if let offer { routes = offers[offer] } else { routes = offered?.routes }
         case .request(let request): review(request)
-        case .code, .disconnected, .ended: request = nil
+        case .code, .withdrawn, .disconnected, .ended: request = nil
         case .secondDevice: secondDevice = true
         }
     }

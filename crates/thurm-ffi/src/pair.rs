@@ -176,6 +176,7 @@ fn host_event(event: &PairHostEvent) -> Value {
             "shown_for": shown_for.as_secs(),
             "relay_refused": relay_refused,
         }),
+        PairHostEvent::Withdrawn => json!({"event": "withdrawn"}),
         PairHostEvent::Connected { offer } => json!({"event": "connected", "offer": offer}),
         PairHostEvent::Request(request) => json!({
             "event": "request",

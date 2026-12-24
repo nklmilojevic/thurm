@@ -200,6 +200,7 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":3}"#), .connected(offer: 3))
         XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":null}"#), .connected(offer: nil))
         XCTAssertEqual(PairingEvent(json: #"{"event":"disconnected"}"#), .disconnected)
+        XCTAssertEqual(PairingEvent(json: #"{"event":"withdrawn"}"#), .withdrawn)
         XCTAssertEqual(PairingEvent(json: #"{"event":"second_device"}"#), .secondDevice)
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"two_devices"}"#), .ended(.twoDevices))
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"offline"}"#), .ended(.offline))
@@ -293,6 +294,18 @@ final class PairingSessionTests: XCTestCase {
             session.restart()
             XCTAssertNil(session.phoneToList)
         }
+    }
+
+    func testAWithdrawnCodeIsGoneBeforeTheNextOneCame() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        channel.emit(.code(ticket(), shownFor: 240))
+        await wait("the code") { session.phase.ticket != nil }
+        channel.emit(.withdrawn)
+        await wait("no code") { session.phase == .preparing() }
+        XCTAssertNil(session.linkTicket)
+        channel.emit(.code(ticket(), shownFor: 240, relayRefused: true))
+        await wait("the next code") { session.phase.ticket != nil }
     }
 
     func testARefusingRelayWithoutPublicOnesFallsBackToPasting() async {

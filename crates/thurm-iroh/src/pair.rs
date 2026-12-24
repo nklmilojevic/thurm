@@ -268,6 +268,9 @@ pub enum PairHostEvent {
         /// say whether that relay lets the phone in.
         relay_refused: bool,
     },
+    /// The code shown stopped working before its time: hide it. Another one or
+    /// [`PairHostEvent::Ended`] follows.
+    Withdrawn,
     /// A phone presented the code. `offer` is the id of the payload it was sent.
     Connected { offer: Option<u64> },
     /// The phone asks to be added.
@@ -871,6 +874,7 @@ impl Session {
         match &self.phase {
             Phase::Waiting if self.fallback.is_some() && self.relay_denied() => {
                 if let Some(public) = self.fallback.clone() {
+                    self.emit(PairHostEvent::Withdrawn);
                     self.open_on(public, None, true);
                 }
             }
@@ -1757,6 +1761,8 @@ mod tests {
         );
         open.shutdown().await.unwrap();
         let strict = reopen(false, port).await;
+        let gone = next(&events).await;
+        assert!(matches!(gone, PairHostEvent::Withdrawn), "{gone:?}");
         let second = next(&events).await;
         assert!(
             matches!(&second, PairHostEvent::Code { ticket, relay_refused: true, .. } if is_on(ticket, &public)),

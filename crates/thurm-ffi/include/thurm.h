@@ -1431,6 +1431,8 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *       `pair`, which apps that only know "v":1 can use without it. `relay_refused`: the relay
  *       at `relay_url` refused the pairing endpoint, whose id is new each time, so the code uses
  *       n0's relays. Tell the user. It does not say whether that relay lets the phone in
+ *   {"event":"withdrawn"}   the code shown stopped working before its time: hide it. Another
+ *       "code" or "ended" follows
  *   {"event":"connected","offer":3|null}
  *       a phone presented the code. `offer` is the id of the payload being sent to it, null
  *       without one; it does not mean the phone has read it

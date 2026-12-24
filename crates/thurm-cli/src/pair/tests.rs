@@ -1105,6 +1105,47 @@ fn phone_leaves(declined: bool) {
     });
 }
 
+#[test]
+fn a_withdrawn_code_leaves_the_screen_at_once() {
+    let pty = Pty::new(80, 24);
+    let (pairing, real) = PairHost::start(PairHostConfig {
+        disable_relay: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (events, receiver) = crossbeam_channel::unbounded();
+    let stop = AtomicBool::new(false);
+    let daemon = FakeDaemon::default();
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        let live = scope.spawn(|| {
+            Live {
+                pairing: &pairing,
+                events: &receiver,
+                host: bare_host(&daemon, false),
+                payload: payload(),
+                moved: &crossbeam_channel::never(),
+                reach: &|_| String::new(),
+                stop: &stop,
+                color: true,
+                relay_refused: false,
+            }
+            .run(pty.slave.as_fd(), pty.slave.as_fd())
+            .unwrap()
+        });
+        let shown = || pty.text().rsplit(CLEAR).next().unwrap().to_owned();
+        events.send(real.recv_timeout(WAIT).unwrap()).unwrap();
+        until("the code", || shown().contains("thurm://").then_some(()));
+        events.send(PairHostEvent::Withdrawn).unwrap();
+        until("no code", || {
+            shown().contains("Preparing a code").then_some(())
+        });
+        assert!(!shown().contains("thurm://"));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(live.join().unwrap(), End::Cancelled);
+    });
+}
+
 /// `failed` tells the phone that no route works.
 #[test]
 fn a_route_that_works_is_not_a_failure() {
