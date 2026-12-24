@@ -1429,7 +1429,8 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *       replaces any earlier code. Links to copy carry the whole payload instead, "v":1 with
  *       `pair`, which apps that only know "v":1 can use without it.
  *   {"event":"connected","offer":3|null}
- *       a phone presented the code and got the payload offered with that id
+ *       a phone presented the code. `offer` is the id of the payload being sent to it, null
+ *       without one; it does not mean the phone has read it
  *   {"event":"request","request":7,"registration":"...","replace":false,"endpoint_id":"..."}
  *       the phone asks to be added
  *   {"event":"disconnected"}   it left before approval and its request is void; then either
@@ -1444,7 +1445,7 @@ thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb
 /* Send one command:
  *   {"cmd":"new_code"}
  *   {"cmd":"offer","id":3,"payload":{...}}   the "v":1 payload phones get when they connect; set it
- *       before showing a short code, and when it changes. False when too long (60 KiB)
+ *       before showing a short code, and when it changes, each time with a new id. False when too long (60 KiB)
  *   {"cmd":"ask","request":7}                                   tell the phone the user is asked
  *   {"cmd":"name_taken","request":7,"suggested":"iPhone-2"}     voids the request
  *   {"cmd":"approve","request":7}   {"cmd":"decline","request":7}

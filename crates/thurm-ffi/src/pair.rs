@@ -395,6 +395,17 @@ mod tests {
     }
 
     #[test]
+    fn an_offer_id_goes_in_and_comes_back() {
+        let command: HostCommand =
+            serde_json::from_str(r#"{"cmd":"offer","id":3,"payload":{"v":1}}"#).unwrap();
+        assert!(matches!(command, HostCommand::Offer { id: 3, .. }));
+        let event = host_event(&PairHostEvent::Connected { offer: Some(3) });
+        assert_eq!(event, json!({"event": "connected", "offer": 3}));
+        let event = host_event(&PairHostEvent::Connected { offer: None });
+        assert_eq!(event["offer"], Value::Null);
+    }
+
+    #[test]
     fn bad_arguments_are_errors_not_crashes() {
         let null = std::ptr::null_mut::<c_void>();
         unsafe {

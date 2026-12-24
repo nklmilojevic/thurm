@@ -3776,6 +3776,15 @@ mod tests {
         );
         let v = call(Call::ClipboardRead { host: None }).unwrap();
         assert_eq!(v, json!("allow"));
+        // Refusing to replace a key must survive decoding, and not asking keeps replacing.
+        for (field, expected) in [("", true), (r#","replace":false"#, false)] {
+            let text = format!(r#"{{"op":"authorize_device","name":"pi","key":"k"{field}}}"#);
+            let parsed: Call = serde_json::from_str(&text).unwrap();
+            assert!(
+                matches!(parsed, Call::AuthorizeDevice { replace, .. } if replace == expected),
+                "{text}"
+            );
+        }
         // A bad key is refused before looking for the host.
         let e = call(Call::AuthorizeDevice {
             name: "nowhere".into(),
