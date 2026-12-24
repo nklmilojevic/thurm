@@ -207,12 +207,14 @@ host over Tailscale alone, the host needs no host key and no device key. The Mac
 must be connected to the host when you open **Pair iPhone**, so that it can ask
 the host for the address.
 
-Without a Mac, pair the phone on the host itself. `thurm pair` prints a QR code
-to scan in the app, and the same link as text to paste instead. The code carries
-only this host's Tailscale address, plus the push relay when the host's config
-has one. The phone connects over Tailscale alone, with no ssh fallback. When
-HTTPS is not ready, `thurm pair` carries the plain addresses described in
-[Headscale](#headscale) instead. It fails only when there are neither.
+Without a Mac, pair the phone on the host itself with `thurm pair`. Scan the QR
+code in the app, confirm on the phone, and allow it in the terminal. After
+the scan, the phone gets every route the host has: its Tailscale address, its
+Iroh `EndpointId` and its SSH address, plus the push relay when the host's config
+has one. Without HTTPS, the Tailscale addresses are the plain ones described in
+[Headscale](#headscale), if the host serves them. When the host has no route at
+all, the command says how to turn each on. See
+[Pair the iPhone](/linux-server/#pair-the-iphone).
 
 `thurm tailscale on` lasts until the daemon restarts. To keep it on, turn on
 **Serve over Tailscale** in Settings, or run:

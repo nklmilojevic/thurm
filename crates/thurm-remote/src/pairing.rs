@@ -524,11 +524,11 @@ const WOULD_REPLACE: i32 = 6;
 /// through a temporary file and `mv`.
 /// Every other line stays byte for byte, a last line without a newline included (one is put before
 /// the appended key only); a revoke that matches nothing leaves the file alone. A link (managed
-/// elsewhere) or an unreadable file is not touched.
+/// elsewhere) or an unreadable file is not touched. `$4` (a key blob) limits a revoke to that key.
 const EDIT: &str = concat!(
-    // A/V/KB/NR: the key, device, key blob and optional "no-replace" guard (`$1`/`$2` inside
-    // `ours` would be the function's args).
-    "TH=\"${THURM_HOME:-$HOME}\"; D=\"$TH/.ssh\"; F=\"$D/authorized_keys\"; T=\"$F.thurm-$$\"; N=\"\n\"; A=\"$1\"; V=\"$2\"; NR=\"$3\"; KB=\"${A#ecdsa-sha2-nistp256 }\"; ",
+    // A/V/KB/NR/OK: the key, device, key blob, optional "no-replace" guard and only key to revoke
+    // (`$1`/`$2` inside `ours` would be the function's args).
+    "TH=\"${THURM_HOME:-$HOME}\"; D=\"$TH/.ssh\"; F=\"$D/authorized_keys\"; T=\"$F.thurm-$$\"; N=\"\n\"; A=\"$1\"; V=\"$2\"; NR=\"$3\"; OK=\"$4\"; KB=\"${A#ecdsa-sha2-nistp256 }\"; ",
     "nw() { [ -e /etc/NIXOS ] && echo nixos >&2; echo \"authorized_keys is not writable\" >&2; exit 4; }; ",
     "if [ -z \"$1\" ] && [ ! -e \"$F\" ] && [ ! -L \"$F\" ]; then exit 0; fi; ",
     "if [ -L \"$F\" ]; then nw; fi; ",
@@ -560,7 +560,7 @@ const EDIT: &str = concat!(
     "ours() { case \"$L\" in \"restrict,port-forwarding ecdsa-sha2-nistp256 \"?*) ;; *) return 1 ;; esac; ",
     "R=\"${L#restrict,port-forwarding ecdsa-sha2-nistp256 }\"; B=\"${R%% *}\"; [ -n \"$B\" ] || return 1; ",
     "C=\"${R#\"$B\" }\"; case \"$C\" in *\" \"*) return 1 ;; thurm-ios:?*) ;; *) return 1 ;; esac; ",
-    "D0=\"${C#thurm-ios:}\"; if [ -z \"$A\" ]; then [ \"$D0\" = \"$V\" ]; return $?; fi; ",
+    "D0=\"${C#thurm-ios:}\"; if [ -z \"$A\" ]; then [ \"$D0\" = \"$V\" ] && { [ -z \"$OK\" ] || [ \"$B\" = \"$OK\" ]; }; return $?; fi; ",
     "if [ \"$D0\" = \"$V\" ] && [ \"$B\" != \"$KB\" ]; then RK=1; return 0; fi; ",
     "[ \"$D0\" = \"$V\" ] || [ \"$B\" = \"$KB\" ]; }; ",
     // E: the line read had no newline (the last one). P: the last line written has none. M: a
@@ -598,9 +598,13 @@ fn edit_inner(
     device: &str,
     no_replace: bool,
 ) -> Result<bool, PairingError> {
-    validate_device_name(device).map_err(PairingError::Invalid)?;
     let guard = if no_replace { "no-replace" } else { "" };
-    match ssh.run(EDIT, &[key, device, guard], None, Duration::from_secs(30)) {
+    run_edit(ssh, device, &[key, device, guard])
+}
+
+fn run_edit(ssh: &dyn RemoteExec, device: &str, args: &[&str]) -> Result<bool, PairingError> {
+    validate_device_name(device).map_err(PairingError::Invalid)?;
+    match ssh.run(EDIT, args, None, Duration::from_secs(30)) {
         Ok(out) => Ok(out.lines().any(|l| l.trim() == "replaced")),
         Err(SshError::Remote { code, stderr }) if code == NOT_WRITABLE => {
             Err(PairingError::NotWritable {
@@ -1559,6 +1563,15 @@ pub fn revoke(ssh: &dyn RemoteExec, device: &str) -> Result<(), PairingError> {
     edit(ssh, "", device).map(|_| ())
 }
 
+/// Removes only this key of the device from the host's `authorized_keys`.
+pub fn revoke_key(ssh: &dyn RemoteExec, key: &DeviceKey) -> Result<(), PairingError> {
+    let blob = key.key.split(' ').nth(1).unwrap_or_default();
+    if blob.is_empty() {
+        return Err(PairingError::Invalid("the key is empty".into()));
+    }
+    run_edit(ssh, &key.device, &["", &key.device, "", blob]).map(|_| ())
+}
+
 /// The devices with a key in the host's `authorized_keys`.
 pub fn devices(ssh: &dyn RemoteExec) -> Result<Vec<String>, SshError> {
     let out = ssh.run(LIST, &[], None, Duration::from_secs(30))?;
@@ -2333,6 +2346,33 @@ mod tests {
         assert!(!authorize_with_status(&local, &renamed_same).unwrap());
         assert!(!authorize_with_status(&local, &key).unwrap());
         assert!(authorize_with_status(&local, &other_same_name).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn revoking_one_key_keeps_the_devices_other_key() {
+        let home = std::env::temp_dir().join(format!("thurm-pair-one-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let local = Local(home.clone(), vec![]);
+        let file = home.join(".ssh/authorized_keys");
+        let key = DeviceKey::parse(KEY).unwrap();
+        let mut blob = base64::engine::general_purpose::STANDARD
+            .decode(KEY.split(' ').nth(1).unwrap())
+            .unwrap();
+        blob[103] ^= 0x05;
+        let other = DeviceKey {
+            key: format!(
+                "ecdsa-sha2-nistp256 {}",
+                base64::engine::general_purpose::STANDARD.encode(&blob)
+            ),
+            device: key.device.clone(),
+        };
+        std::fs::write(&file, format!("{}\n{}\n", key.line(), other.line())).unwrap();
+        revoke_key(&local, &key).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other.line() + "\n");
+        revoke_key(&local, &key).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other.line() + "\n");
         let _ = std::fs::remove_dir_all(&home);
     }
 
