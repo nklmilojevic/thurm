@@ -302,6 +302,14 @@ final class PairingSessionTests: XCTestCase {
         channel.emit(.ended(.refused))
         await wait("offline") { session.phase == .offline }
         XCTAssertTrue(session.relayRefused)
+        XCTAssertTrue(session.phase.announcement(secondDevice: false, relayRefused: true).contains("does not let pairing in"))
+        XCTAssertFalse(session.phase.announcement(secondDevice: false, relayRefused: true).contains("The pairing relay could not"))
+        session.restart()
+        XCTAssertFalse(session.relayRefused, "the next attempt tries the user's relay again")
+        channel.emit(.code(ticket(), shownFor: 240, relayRefused: true))
+        await wait("the code") { session.phase.ticket != nil }
+        XCTAssertTrue(session.phase.announcement(secondDevice: false, relayRefused: true).contains(PairingPhase.publicRelays))
+        XCTAssertFalse(session.phase.announcement(secondDevice: false).contains(PairingPhase.publicRelays))
     }
 
     func testARefusedOfferIsKnownOnceTheCodeArrives() async {

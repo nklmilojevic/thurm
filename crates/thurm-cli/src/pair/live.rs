@@ -147,7 +147,7 @@ impl Live<'_> {
                     }
                     left = matches!(event, PairHostEvent::Disconnected);
                     if let PairHostEvent::Code { relay_refused, .. } = &event {
-                        self.relay_refused |= relay_refused;
+                        self.relay_refused = *relay_refused;
                     }
                     if let PairHostEvent::Connected { offer } = &event {
                         given = offer
@@ -293,11 +293,11 @@ impl Live<'_> {
             .progress(request, progress(HostState::Adding, None));
         let mut outcome = self.host.admit(registration, replace);
         if self.relay_refused
-            && outcome.routes.contains(&"Iroh")
+            && outcome.iroh_saved
             && let Some(peer) = &registration.peer
         {
             outcome.notes.push(format!(
-                "Your relay only lets in devices it knows. Unless this phone is on its allowlist already, add its Iroh ID there:\n{peer}"
+                "Your relay refused the pairing, so check that it lets this phone in. If it has an allowlist of Iroh IDs, this one must be on it:\n{peer}"
             ));
         }
         self.pairing.done(

@@ -566,6 +566,7 @@ final class PairingSession: ObservableObject {
         request = nil
         secondDevice = false
         phoneToList = nil
+        relayRefused = false
         phase = .preparing(notice)
         if reopen { openChannel() } else { send(.newCode) }
     }

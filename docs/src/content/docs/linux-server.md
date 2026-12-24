@@ -118,9 +118,9 @@ without live pairing and says what to add by hand.
 Pairing uses a new Iroh identity each time, so a relay with an allowlist refuses
 it. `thurm pair` then uses n0's public relays for this step only and says so. The
 connection is encrypted, but these relays see the IP addresses and Iroh IDs of
-both devices. A relay that does not answer is not replaced. Afterwards the phone
-connects through your relay: `thurm pair` prints the phone's Iroh ID, so that you
-can add it to the relay's allowlist.
+both devices. A relay that does not answer is not replaced. If the phone was added
+over Iroh, `thurm pair` then prints its Iroh ID. Add it to the relay's allowlist,
+because the phone connects through your relay from then on.
 
 For an older version of the app, open the link that
 `thurm pair --link` prints. Then add what the app shows on the host:

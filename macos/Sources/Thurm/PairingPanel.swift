@@ -124,8 +124,20 @@ extension PairingPhase {
         }
     }
 
-    func announcement(secondDevice: Bool) -> String {
-        ([title] + detail + warnings + (secondDevice ? [secondDeviceWarning].compactMap(\.self) : []) + hosts.compactMap { host in host.message.map { "\(host.name): \($0)" } })
+    static let publicRelays = "Your relay does not let pairing in, so only this step uses n0's."
+    static let listPhone = "Your relay refused the pairing, so check that it lets this phone in. If it has an allowlist of Iroh IDs, this one must be on it."
+
+    /// `detail`, with what the user's relay has to do with it.
+    func detail(relayRefused: Bool) -> [String] {
+        self == .offline && relayRefused
+            ? ["Your relay does not let pairing in, and n0's relays could not be reached."] : detail
+    }
+
+    func announcement(secondDevice: Bool, relayRefused: Bool = false, phoneToList: Bool = false) -> String {
+        var relay: [String] = []
+        if case .ready = self, relayRefused { relay = [Self.publicRelays] }
+        if case .joined = self, phoneToList { relay = [Self.listPhone] }
+        return ([title] + detail(relayRefused: relayRefused) + relay + warnings + (secondDevice ? [secondDeviceWarning].compactMap(\.self) : []) + hosts.compactMap { host in host.message.map { "\(host.name): \($0)" } })
             .joined(separator: " ")
     }
 }
@@ -261,9 +273,7 @@ struct PairingPanel<Extras: View>: View {
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(theme.primaryText)
                 .accessibilityAddTraits(.isHeader)
-            ForEach(phase == .offline && relayRefused
-                    ? ["Your relay does not let pairing in, and n0's relays could not be reached."]
-                    : phase.detail, id: \.self) { line in
+            ForEach(phase.detail(relayRefused: relayRefused), id: \.self) { line in
                 Text(line).font(.callout).foregroundStyle(theme.secondaryText)
             }
         }
@@ -286,7 +296,7 @@ struct PairingPanel<Extras: View>: View {
                 ExpiryRing(until: until, shownFor: shownFor)
             }
             Text(relayRefused
-                 ? "Your relay does not let pairing in, so only this step uses n0's."
+                 ? PairingPhase.publicRelays
                  : "Pairing connects through \(relay ?? "n0's relay").")
                 .font(.caption)
                 .foregroundStyle(theme.secondaryText)
@@ -388,7 +398,7 @@ struct PairingPanel<Extras: View>: View {
 
     private func listPhone(_ id: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Your relay only lets in devices it knows. Unless this phone is on its allowlist already, add its Iroh ID there.")
+            Text(PairingPhase.listPhone)
                 .font(.callout)
                 .foregroundStyle(theme.primaryText)
                 .fixedSize(horizontal: false, vertical: true)

@@ -182,21 +182,21 @@ pub fn run(
             ExitCode::from(130)
         }
         End::Offline { refused } => {
+            let why = if refused {
+                "Your relay does not let pairing in, and Iroh's public relays do not answer"
+            } else {
+                "The pairing relay does not answer"
+            };
             match iroh_route(|| iroh(DAEMON_TIMEOUT), iroh_on, discovery, Duration::ZERO) {
-                Err(why) if routes.tailnet.is_none() && routes.ssh.is_none() => {
-                    return Err(format!("a phone cannot reach this host right now. {why}").into());
+                Err(iroh) if routes.tailnet.is_none() && routes.ssh.is_none() => {
+                    return Err(
+                        format!("a phone cannot reach this host right now. {iroh} {why}.").into(),
+                    );
                 }
                 now => routes.iroh = now.ok(),
             }
             payload.iroh = routes.iroh.clone();
-            println!(
-                "{}, so this code needs a step by hand.\n",
-                if refused {
-                    "Your relay does not let pairing in, and Iroh's public relays do not answer"
-                } else {
-                    "The pairing relay does not answer"
-                }
-            );
+            println!("{why}, so this code needs a step by hand.\n");
             print_code(&payload, &routes)?;
             ExitCode::SUCCESS
         }
