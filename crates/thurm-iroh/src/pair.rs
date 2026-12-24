@@ -263,8 +263,8 @@ pub enum PairHostEvent {
         ticket: PairTicket,
         shown_for: Duration,
     },
-    /// A phone presented the code.
-    Connected,
+    /// A phone presented the code. `offer` is the id of the payload it was sent.
+    Connected { offer: Option<u64> },
     /// The phone asks to be added.
     Request(PairRequest),
     /// The phone left before it was approved; any request is void, and a new code follows.
@@ -356,11 +356,17 @@ enum Wire {
     },
 }
 
+#[derive(Clone)]
+struct Offer {
+    id: u64,
+    payload: Value,
+}
+
 /// The host's side of a pairing code. Dropping it ends the code and closes the endpoint.
 pub struct PairHost {
     commands: mpsc::UnboundedSender<Command>,
     endpoint: Arc<Mutex<Option<Endpoint>>>,
-    offer: Arc<Mutex<Option<Value>>>,
+    offer: Arc<Mutex<Option<Offer>>>,
     stop: watch::Sender<bool>,
     /// Disconnects when the session has said its last word.
     ended: Receiver<()>,
@@ -436,12 +442,13 @@ impl PairHost {
 
     /// Sets the pairing payload that phones get when they connect. Call it before showing the
     /// first short code, and when the payload changes; a connected phone keeps the one it got.
+    /// `id` is the caller's: [`PairHostEvent::Connected`] names the offer the phone got.
     /// False when it is too long to send.
-    pub fn offer(&self, payload: Value) -> bool {
+    pub fn offer(&self, id: u64, payload: Value) -> bool {
         if payload.to_string().len() > MAX_OFFER {
             return false;
         }
-        *self.offer.lock() = Some(payload);
+        *self.offer.lock() = Some(Offer { id, payload });
         true
     }
 
@@ -642,7 +649,7 @@ struct Session {
     /// The host waits for a code that the relay's absence held back.
     code_due: bool,
     /// The payload a phone gets with [`HostMessage::Ready`].
-    offer: Arc<Mutex<Option<Value>>>,
+    offer: Arc<Mutex<Option<Offer>>>,
     phase: Phase,
 }
 
@@ -938,15 +945,14 @@ impl Session {
             self.emit(PairHostEvent::Disconnected);
         }
         let link = self.link(conn, send, recv);
-        link.send(HostMessage::Ready {
-            payload: self.offer.lock().clone(),
-        });
+        let (offer, payload) = self.offer.lock().clone().map(|o| (o.id, o.payload)).unzip();
+        link.send(HostMessage::Ready { payload });
         self.phase = Phase::Reviewing {
             link,
             since: now,
             request: None,
         };
-        self.emit(PairHostEvent::Connected);
+        self.emit(PairHostEvent::Connected { offer });
     }
 
     /// The approved phone is back: tell it where things stand.

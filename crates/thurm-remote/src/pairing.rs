@@ -1467,10 +1467,20 @@ impl Drop for Transaction {
     }
 }
 
+/// What to do when another key has the device's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnConflict {
+    /// Change nothing and return [`PairingError::WouldReplace`]: nobody agreed to replace it.
+    Refuse,
+    Replace,
+}
+
 /// Authorizes `key` on `ssh`; when that replaces another key under the same device name, the
 /// host's daemon then revokes the name (`RevokePhone`), so the phone that held the old key loses
 /// its push registration and its open connections. Returns whether a key was replaced.
 ///
+/// - Another key under the name is replaced only with [`OnConflict::Replace`]. The check and the
+///   edit are one locked step on the host, so a key added meanwhile counts too.
 /// - A new name (or the same key again) needs no daemon, unless an earlier attempt's cleanup is
 ///   still pending, which this finishes.
 /// - Replacing a key reaches the daemon first and changes nothing when it can't.
@@ -1482,6 +1492,7 @@ pub fn authorize_with_push_cleanup<F, C>(
     host_label: &str,
     pending: &PendingPushRevokes,
     host_key: &str,
+    on_conflict: OnConflict,
     open_daemon: F,
 ) -> Result<bool, PairingError>
 where
@@ -1520,7 +1531,7 @@ where
             let _ = pending.remove(host_key, &key.device);
             Ok(true)
         }
-        Err(PairingError::WouldReplace) => {
+        Err(PairingError::WouldReplace) if on_conflict == OnConflict::Replace => {
             let daemon = open_daemon().map_err(|e| {
                 PairingError::PushCleanup(format!(
                     "{}'s key on {host_label} was not replaced: its Thurm could not be reached \
@@ -2409,14 +2420,46 @@ mod tests {
 
         // A new name needs no daemon.
         assert!(
-            !authorize_with_push_cleanup(&local, &k1, "devbox", &pending, host, no_daemon).unwrap()
+            !authorize_with_push_cleanup(
+                &local,
+                &k1,
+                "devbox",
+                &pending,
+                host,
+                OnConflict::Replace,
+                no_daemon
+            )
+            .unwrap()
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), k1.line() + "\n");
 
+        // Without consent the other key stays, and the daemon is not even asked.
+        let refused = authorize_with_push_cleanup(
+            &local,
+            &k2,
+            "devbox",
+            &pending,
+            host,
+            OnConflict::Refuse,
+            no_daemon,
+        );
+        assert!(
+            matches!(refused, Err(PairingError::WouldReplace)),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), k1.line() + "\n");
+        assert!(!pending.contains(host, &k2.device).unwrap());
+
         // Replacing it with the daemon out of reach changes nothing.
-        let err = authorize_with_push_cleanup(&local, &k2, "devbox", &pending, host, || {
-            Err::<FakeDaemon, _>("unreachable".into())
-        })
+        let err = authorize_with_push_cleanup(
+            &local,
+            &k2,
+            "devbox",
+            &pending,
+            host,
+            OnConflict::Replace,
+            || Err::<FakeDaemon, _>("unreachable".into()),
+        )
         .unwrap_err();
         assert!(matches!(err, PairingError::PushCleanup(_)), "{err:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), k1.line() + "\n");
@@ -2428,9 +2471,16 @@ mod tests {
             ..Default::default()
         };
         fake.fail.store(true, Ordering::SeqCst);
-        let err =
-            authorize_with_push_cleanup(&local, &k2, "devbox", &pending, host, || Ok(fake.clone()))
-                .unwrap_err();
+        let err = authorize_with_push_cleanup(
+            &local,
+            &k2,
+            "devbox",
+            &pending,
+            host,
+            OnConflict::Replace,
+            || Ok(fake.clone()),
+        )
+        .unwrap_err();
         assert!(matches!(err, PairingError::PushCleanup(_)), "{err:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), k2.line() + "\n");
         assert_eq!(*fake.pending_seen.lock(), [true]);
@@ -2439,15 +2489,32 @@ mod tests {
         // The same key again (nothing left to replace) finishes the cleanup.
         fake.fail.store(false, Ordering::SeqCst);
         assert!(
-            authorize_with_push_cleanup(&local, &k2, "devbox", &pending, host, || Ok(fake.clone()))
-                .unwrap()
+            authorize_with_push_cleanup(
+                &local,
+                &k2,
+                "devbox",
+                &pending,
+                host,
+                OnConflict::Replace,
+                || Ok(fake.clone())
+            )
+            .unwrap()
         );
         assert_eq!(*fake.revoked.lock(), ["iPhone"]);
         assert!(!pending.contains(host, "iPhone").unwrap());
 
         // Done: adding it once more needs no daemon.
         assert!(
-            !authorize_with_push_cleanup(&local, &k2, "devbox", &pending, host, no_daemon).unwrap()
+            !authorize_with_push_cleanup(
+                &local,
+                &k2,
+                "devbox",
+                &pending,
+                host,
+                OnConflict::Replace,
+                no_daemon
+            )
+            .unwrap()
         );
 
         // A replacement whose edit commits but whose reply is lost (an ssh error here) is
@@ -2455,17 +2522,31 @@ mod tests {
         let lossy = Local(home.clone(), vec![]);
         pending.insert(host, "iPhone").unwrap();
         assert!(
-            authorize_with_push_cleanup(&lossy, &k2, "devbox", &pending, host, || Ok(fake.clone()))
-                .unwrap()
+            authorize_with_push_cleanup(
+                &lossy,
+                &k2,
+                "devbox",
+                &pending,
+                host,
+                OnConflict::Replace,
+                || Ok(fake.clone())
+            )
+            .unwrap()
         );
         assert_eq!(*fake.revoked.lock(), ["iPhone", "iPhone"]);
 
         // An earlier replacement's cleanup that still fails doesn't fail this add (nothing was
         // replaced by it): it says so, and stays pending for the next one.
         pending.insert(host, "iPhone").unwrap();
-        let away = authorize_with_push_cleanup(&local, &k2, "devbox", &pending, host, || {
-            Err::<FakeDaemon, _>("unreachable".into())
-        })
+        let away = authorize_with_push_cleanup(
+            &local,
+            &k2,
+            "devbox",
+            &pending,
+            host,
+            OnConflict::Replace,
+            || Err::<FakeDaemon, _>("unreachable".into()),
+        )
         .unwrap_err();
         assert!(matches!(away, PairingError::CleanupPending(_)), "{away:?}");
         assert!(away.to_string().starts_with("added iPhone's key"), "{away}");
@@ -2477,9 +2558,16 @@ mod tests {
         let journal = home.join("pending.json");
         pending.insert(host, "iPad").unwrap();
         std::fs::write(&journal, b"{not json").unwrap();
-        let err =
-            authorize_with_push_cleanup(&local, &k1, "devbox", &pending, host, || Ok(fake.clone()))
-                .unwrap_err();
+        let err = authorize_with_push_cleanup(
+            &local,
+            &k1,
+            "devbox",
+            &pending,
+            host,
+            OnConflict::Replace,
+            || Ok(fake.clone()),
+        )
+        .unwrap_err();
         assert!(matches!(err, PairingError::PushCleanup(_)), "{err:?}");
         assert!(pending.insert(host, "iPhone").is_err());
         assert!(pending.remove(host, "iPad").is_err());

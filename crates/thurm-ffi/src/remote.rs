@@ -1067,6 +1067,10 @@ enum Call {
     AuthorizeDevice {
         name: String,
         key: String,
+        /// Whether the user agreed to replace another key under this device name. Absent
+        /// replaces it, as callers that never ask expect.
+        #[serde(default = "default_true")]
+        replace: bool,
     },
     /// Authorizes an Iroh peer (`device`, `endpoint_id`) on remote `name`'s daemon via
     /// `Request::IrohAuthorizePeer` over an administrative (local-peer / SSH) route, verifying
@@ -2032,7 +2036,7 @@ fn call(c: Call) -> Result<Value, String> {
                 "daemon_id": entry.daemon_id,
             })
         }
-        Call::AuthorizeDevice { name, key } => {
+        Call::AuthorizeDevice { name, key, replace } => {
             let key = pairing::DeviceKey::parse(&key)?;
             let ep = ssh_for(&name)?;
             let pending = pairing::PendingPushRevokes::default();
@@ -2056,11 +2060,20 @@ fn call(c: Call) -> Result<Value, String> {
                 &name,
                 &pending,
                 &journal_key,
+                if replace {
+                    pairing::OnConflict::Replace
+                } else {
+                    pairing::OnConflict::Refuse
+                },
                 || pairing::connect_remote_daemon(&ep.ssh, &name, ep.remote.socket.as_deref()),
             ) {
                 Ok(replaced) => json!({ "device": key.device, "replaced": replaced }),
                 Err(e @ pairing::PairingError::CleanupPending(_)) => json!({
                     "device": key.device, "replaced": false, "warning": e.to_string(),
+                }),
+                Err(e @ pairing::PairingError::WouldReplace) => json!({
+                    "error": e.to_string(),
+                    "would_replace": true,
                 }),
                 Err(e @ pairing::PairingError::NotWritable { nixos }) => json!({
                     "error": e.to_string(),
@@ -3688,6 +3701,7 @@ mod tests {
             r#"{"op":"host_book_sync_from_config"}"#,
             r#"{"op":"host_book_adopt","record":{"id":"id-1","name":"mini","ssh_host":"mini.tail.ts.net","ssh_port":22,"ssh_user":"nkl","ssh_host_keys":[],"tailnet_url":"wss://mini.tail.ts.net/v1/connect","plain_urls":[],"forward_links":false,"enabled":true,"rev":1,"updated_at_ms":100,"writer_id":"mac","deleted":false}}"#,
             r#"{"op":"authorize_device","name":"pi","key":"ecdsa-sha2-nistp256 AAAA thurm-ios:iPhone"}"#,
+            r#"{"op":"authorize_device","name":"pi","key":"ecdsa-sha2-nistp256 AAAA thurm-ios:iPhone","replace":false}"#,
             r#"{"op":"revoke_device","name":"pi","device":"iPhone"}"#,
             r#"{"op":"paired_devices","name":"pi"}"#,
             r#"{"op":"paired_devices","name":"pi","keys":true}"#,
@@ -3782,10 +3796,20 @@ mod tests {
         );
         let v = call(Call::ClipboardRead { host: None }).unwrap();
         assert_eq!(v, json!("allow"));
+        // Refusing to replace a key must survive decoding, and not asking keeps replacing.
+        for (field, expected) in [("", true), (r#","replace":false"#, false)] {
+            let text = format!(r#"{{"op":"authorize_device","name":"pi","key":"k"{field}}}"#);
+            let parsed: Call = serde_json::from_str(&text).unwrap();
+            assert!(
+                matches!(parsed, Call::AuthorizeDevice { replace, .. } if replace == expected),
+                "{text}"
+            );
+        }
         // A bad key is refused before looking for the host.
         let e = call(Call::AuthorizeDevice {
             name: "nowhere".into(),
             key: "ssh-ed25519 AAAA thurm-ios:iPhone".into(),
+            replace: true,
         })
         .unwrap_err();
         assert!(e.contains("not a Thurm device key"), "{e}");
