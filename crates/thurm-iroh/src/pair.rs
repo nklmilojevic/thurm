@@ -417,7 +417,6 @@ impl PairHost {
             relay_mode,
             fallback,
             relay_refused: false,
-            switched: false,
             endpoint: None,
             shared_endpoint: endpoint.clone(),
             events,
@@ -657,8 +656,6 @@ struct Session {
     /// Used once `relay_mode`'s relay refused.
     fallback: Option<RelayMode>,
     relay_refused: bool,
-    /// `relay_mode` is the fallback: the relay let pairing in at first and refused it later.
-    switched: bool,
     endpoint: Option<Open>,
     shared_endpoint: Arc<Mutex<Option<Endpoint>>>,
     events: Sender<PairHostEvent>,
@@ -771,19 +768,22 @@ impl Session {
 
     /// Starts over on a new endpoint: whoever knew the last one's id cannot disturb this one.
     fn open(&mut self) {
+        self.open_on(self.relay_mode.clone(), self.fallback.clone(), false);
+    }
+
+    /// `refused`: `relay_mode` already stands in for the relay that refused.
+    fn open_on(&mut self, relay_mode: RelayMode, fallback: Option<RelayMode>, refused: bool) {
         self.leave();
         if let Some(open) = self.endpoint.take() {
             tokio::spawn(retire(open, std::mem::take(&mut self.writers)));
         }
         let opening = self.id();
         self.phase = Phase::Opening(opening);
-        let (relay_mode, fallback) = (self.relay_mode.clone(), self.fallback.clone());
         let online_timeout = (!self.cfg.disable_relay).then_some(self.cfg.online_timeout);
         let wire = self.wire.clone();
-        let switched = self.switched;
         tokio::spawn(async move {
             let mut endpoint = bind(relay_mode, online_timeout).await;
-            let relay_refused = switched || matches!(endpoint, Err(PairEnd::Refused));
+            let relay_refused = refused || matches!(endpoint, Err(PairEnd::Refused));
             if matches!(endpoint, Err(PairEnd::Refused))
                 && let Some(public) = fallback
             {
@@ -870,10 +870,8 @@ impl Session {
         }
         match &self.phase {
             Phase::Waiting if self.fallback.is_some() && self.relay_denied() => {
-                if let Some(public) = self.fallback.take() {
-                    self.relay_mode = public;
-                    self.switched = true;
-                    self.open();
+                if let Some(public) = self.fallback.clone() {
+                    self.open_on(public, None, true);
                 }
             }
             Phase::Waiting if !self.cfg.disable_relay && !self.relay_connected() => {
@@ -1733,6 +1731,17 @@ mod tests {
             .unwrap();
     }
 
+    /// A relay on the port of one that just stopped, which is free again in a moment.
+    async fn reopen(everyone: bool, port: u16) -> thurm_iroh_relay::RunningRelay {
+        for _ in 0..50 {
+            if let Ok((server, _)) = relay_on(everyone, port).await {
+                return server;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("port {port} stayed taken");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_starts_refusing_is_replaced_too() {
         let (open, own) = relay(true).await;
@@ -1747,20 +1756,20 @@ mod tests {
             "{first:?}"
         );
         open.shutdown().await.unwrap();
-        // The port is free again in a moment.
-        let mut strict = relay_on(false, port).await;
-        for _ in 0..50 {
-            if strict.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            strict = relay_on(false, port).await;
-        }
-        let _strict = strict.unwrap();
+        let strict = reopen(false, port).await;
         let second = next(&events).await;
         assert!(
             matches!(&second, PairHostEvent::Code { ticket, relay_refused: true, .. } if is_on(ticket, &public)),
             "{second:?}"
+        );
+
+        strict.shutdown().await.unwrap();
+        let _open = reopen(true, port).await;
+        host.new_code();
+        let third = next(&events).await;
+        assert!(
+            matches!(&third, PairHostEvent::Code { ticket, relay_refused: false, .. } if is_on(ticket, &own)),
+            "a new code tries the user's relay again: {third:?}"
         );
         tokio::task::spawn_blocking(move || host.stop())
             .await

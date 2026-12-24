@@ -338,10 +338,14 @@ final class PairingSessionTests: XCTestCase {
 
     func testOnlyARenewedShortCodeKeepsTheLastImage() {
         var cache = PairPhoneQRCache()
-        cache.store(NSImage(size: NSSize(width: 1, height: 1)), for: PairPhoneQRKey(payload: "old", remoteCount: 0))
-        let next = PairPhoneQRKey(payload: "new", remoteCount: 0)
+        cache.store(NSImage(size: NSSize(width: 1, height: 1)), for: PairPhoneQRKey(payload: "old", remoteCount: 0, endpoint: phoneId))
+        let next = PairPhoneQRKey(payload: "new", remoteCount: 0, endpoint: phoneId)
         guard case .loading = PairPhoneSheet.image(of: next, in: cache) else { return XCTFail("shows the old options") }
         guard case .image = PairPhoneSheet.image(of: next, in: cache, renewing: true) else { return XCTFail("flashes") }
+        let moved = PairPhoneQRKey(payload: "new", remoteCount: 0, endpoint: otherId)
+        guard case .loading = PairPhoneSheet.image(of: moved, in: cache, renewing: true) else {
+            return XCTFail("shows a code whose endpoint is gone")
+        }
     }
 
     func testTheLinkCarriesPairOnlyWhenAskedTo() throws {
