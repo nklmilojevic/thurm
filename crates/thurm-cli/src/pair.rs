@@ -35,7 +35,7 @@ use term::Qr;
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
 const SSHD_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a daemon that just started may take to find its Iroh relay.
-const RELAY_WAIT: Duration = Duration::from_secs(5);
+const RELAY_WAIT: Duration = Duration::from_secs(8);
 const IROH_REFRESH: Duration = Duration::from_secs(3);
 /// Short, since the end of the command waits for a refresh that is under way.
 const IROH_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,10 +60,11 @@ pub fn run(
         return Err(why.clone().into());
     }
     let discovery = config.iroh_listen.discovery;
+    let iroh_on = config.iroh_listen.enabled;
     let iroh = |timeout| iroh_status(c.request_timeout(Request::IrohStatus, Some(timeout)));
     let mut routes = Routes::new(
         tailscale.as_ref().map_err(Clone::clone).and_then(tailnet),
-        iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, RELAY_WAIT),
+        iroh_route(|| iroh(DAEMON_TIMEOUT), iroh_on, discovery, RELAY_WAIT),
         ssh,
     )?;
     let name = match (name, &tailscale) {
@@ -180,7 +181,7 @@ pub fn run(
             ExitCode::from(130)
         }
         End::Offline => {
-            match iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, Duration::ZERO) {
+            match iroh_route(|| iroh(DAEMON_TIMEOUT), iroh_on, discovery, Duration::ZERO) {
                 Err(why) if routes.tailnet.is_none() && routes.ssh.is_none() => {
                     return Err(format!("a phone cannot reach this host right now. {why}").into());
                 }
@@ -425,9 +426,11 @@ fn iroh_address(status: &IrohStatus, discovery: bool) -> Result<PairingIroh, Str
     Ok(address)
 }
 
-/// Waits up to `wait` for a running listener to have an address.
+/// Waits up to `wait` for a listener that is on to have an address. `on` is what the config says: a
+/// daemon this command just started reports the listener as off, then as starting.
 fn iroh_route(
     read: impl Fn() -> Result<IrohStatus, String>,
+    on: bool,
     discovery: bool,
     wait: Duration,
 ) -> Result<PairingIroh, String> {
@@ -435,7 +438,9 @@ fn iroh_route(
     loop {
         let status = read().map_err(|e| format!("Iroh: the daemon gave no status ({e})."))?;
         match iroh_address(&status, discovery) {
-            Err(_) if status.running && Instant::now() < until => {
+            Err(_)
+                if (on || status.enabled) && status.error.is_none() && Instant::now() < until =>
+            {
                 std::thread::sleep(Duration::from_millis(200));
             }
             address => return address,
@@ -787,9 +792,45 @@ mod tests {
     fn iroh_without_discovery_needs_its_relay() {
         let wait = Duration::from_millis(500);
         let none = || Ok(running(None));
-        assert!(iroh_route(none, true, wait).is_ok(), "discovery finds it");
-        let err = iroh_route(none, false, wait).unwrap_err();
+        assert!(
+            iroh_route(none, true, true, wait).is_ok(),
+            "discovery finds it"
+        );
+        let err = iroh_route(none, true, false, wait).unwrap_err();
         assert!(err.contains("no relay yet"), "{err}");
+
+        // A daemon that was just started: off, starting, running.
+        let asked = std::cell::Cell::new(0);
+        let started = || {
+            asked.set(asked.get() + 1);
+            Ok(match asked.get() {
+                1 => IrohStatus::default(),
+                2 => IrohStatus {
+                    enabled: true,
+                    ..Default::default()
+                },
+                _ => running(None),
+            })
+        };
+        assert!(iroh_route(started, true, true, Duration::from_secs(10)).is_ok());
+
+        // Off, or failed: nothing to wait for.
+        let begun = Instant::now();
+        let long = Duration::from_secs(60);
+        assert!(iroh_route(|| Ok(IrohStatus::default()), false, true, long).is_err());
+        let failed = || {
+            Ok(IrohStatus {
+                enabled: true,
+                error: Some("no key".into()),
+                ..Default::default()
+            })
+        };
+        assert!(
+            iroh_route(failed, true, true, long)
+                .unwrap_err()
+                .contains("no key")
+        );
+        assert!(begun.elapsed() < Duration::from_secs(5));
 
         let asked = std::cell::Cell::new(0);
         let late = || {
@@ -798,7 +839,7 @@ mod tests {
                 (asked.get() > 1).then_some("https://relay.example"),
             ))
         };
-        let route = iroh_route(late, false, Duration::from_secs(10)).unwrap();
+        let route = iroh_route(late, true, false, Duration::from_secs(10)).unwrap();
         assert!(route.relay_url.is_some());
     }
 
