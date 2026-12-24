@@ -42,13 +42,13 @@ pub enum End {
 pub struct Live<'a> {
     pub pairing: &'a PairHost,
     pub events: &'a Receiver<PairHostEvent>,
-    pub host: &'a Host<'a>,
+    pub host: Host<'a>,
     /// What the phone gets when it connects.
-    pub payload: &'a PairingPayload,
-    /// The host's Iroh address, each time it changes.
-    pub moved: &'a Receiver<PairingIroh>,
-    /// How the phone will connect, in one sentence.
-    pub reach: &'a str,
+    pub payload: PairingPayload,
+    /// The host's Iroh address, each time it changes. `None` when a phone cannot reach it.
+    pub moved: &'a Receiver<Option<PairingIroh>>,
+    /// How the phone will connect, in one sentence, with Iroh or without.
+    pub reach: &'a dyn Fn(bool) -> String,
     pub stop: &'a AtomicBool,
     pub color: bool,
 }
@@ -63,21 +63,21 @@ enum Phase {
         status: String,
     },
     Asking {
-        request: u64,
+        request: PairRequest,
         registration: Registration,
         replace: bool,
     },
+    /// The phone asked while no route works. The user is asked once one does.
+    Held(PairRequest),
 }
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 impl Live<'_> {
     /// Runs until the phone is added or refused, or the user leaves. Restores the terminal.
-    pub fn run(&self, input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> R<End> {
+    pub fn run(mut self, input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> R<End> {
         // Before the first short code, which leaves it out.
-        let mut payload = self.payload.clone();
-        let mut offer = 1;
-        if !self.pairing.offer(offer, serde_json::to_value(&payload)?) {
+        if !self.pairing.offer(0, serde_json::to_value(&self.payload)?) {
             return Err("the pairing details of this host are too long to send".into());
         }
         let screen = Screen::open(input, output)?;
@@ -89,14 +89,40 @@ impl Live<'_> {
         self.draw(&screen, &phase)?;
         // The phone left, and what follows is not known yet: it may be back at once.
         let mut left = false;
+        // Whether each offer had Iroh, by its id, and whether the phone's one did.
+        let mut offers = vec![self.payload.iroh.is_some()];
+        let mut given = false;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Cancelled);
             }
-            for iroh in self.moved.try_iter() {
-                payload.iroh = Some(iroh);
-                offer += 1;
-                self.pairing.offer(offer, serde_json::to_value(&payload)?);
+            if let Some(iroh) = self.moved.try_iter().last() {
+                self.payload.iroh = iroh;
+                // With no route, the last offer stays: it works again when Iroh is back.
+                if self.reachable()
+                    && self
+                        .pairing
+                        .offer(offers.len() as u64, serde_json::to_value(&self.payload)?)
+                {
+                    offers.push(self.payload.iroh.is_some());
+                }
+                self.host.iroh = given && self.payload.iroh.is_some();
+                let held = matches!(phase, Phase::Held(_));
+                phase = match phase {
+                    Phase::Asking { request, .. } if !self.reachable() => {
+                        screen.asked()?;
+                        Phase::Held(request)
+                    }
+                    Phase::Held(request) if self.reachable() => match self.asked(request) {
+                        Ok(next) => next,
+                        Err(end) => return Ok(end),
+                    },
+                    other => other,
+                };
+                // Drawing a question again would discard an answer being typed.
+                if !matches!(phase, Phase::Asking { .. }) || held {
+                    self.draw(&screen, &phase)?;
+                }
             }
             let asking = matches!(phase, Phase::Asking { .. });
             let event = if asking {
@@ -113,6 +139,12 @@ impl Live<'_> {
                         screen.asked()?;
                     }
                     left = matches!(event, PairHostEvent::Disconnected);
+                    if let PairHostEvent::Connected { offer } = &event {
+                        given = offer
+                            .and_then(|id| offers.get(usize::try_from(id).ok()?))
+                            .is_some_and(|iroh| *iroh);
+                        self.host.iroh = given && self.payload.iroh.is_some();
+                    }
                     match self.on(event, phase)? {
                         Ok(next) => phase = next,
                         Err(end) => return Ok(end),
@@ -144,16 +176,16 @@ impl Live<'_> {
                 continue;
             };
             screen.asked()?;
-            let device = registration.device.clone();
+            let (request, device) = (request.id, registration.device.clone());
             if !yes(&answer) {
-                if self.pairing.decline(*request) {
+                if self.pairing.decline(request) {
                     return Ok(End::Declined { device });
                 }
             } else if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Cancelled);
-            } else if self.pairing.approve(*request) {
+            } else if self.pairing.approve(request) {
                 screen.show(&format!("Adding {device}…"))?;
-                let outcome = self.add(*request, registration, *replace);
+                let outcome = self.add(request, registration, *replace);
                 return self.watch(&screen, device, outcome);
             }
             // The event that voided the request says what happened.
@@ -183,7 +215,8 @@ impl Live<'_> {
             PairHostEvent::Connected { .. } => Ok(Phase::Connected {
                 status: "Continue on your iPhone or iPad. Ctrl-C cancels.".into(),
             }),
-            PairHostEvent::Request(request) => self.asked(&request),
+            PairHostEvent::Request(request) if self.reachable() => self.asked(request),
+            PairHostEvent::Request(request) => Ok(Phase::Held(request)),
             PairHostEvent::SecondDevice => Ok(phase),
             PairHostEvent::Disconnected => Ok(Phase::Connected {
                 status: "The phone left before it was added. Open Thurm on it to continue, or scan again. Ctrl-C cancels."
@@ -198,7 +231,12 @@ impl Live<'_> {
         })
     }
 
-    fn asked(&self, request: &PairRequest) -> Result<Phase, End> {
+    /// Whether a phone has any way to this host now.
+    fn reachable(&self) -> bool {
+        self.host.tailnet || self.host.ssh || self.payload.iroh.is_some()
+    }
+
+    fn asked(&self, request: PairRequest) -> Result<Phase, End> {
         let refuse = |why: &str| {
             self.pairing.fail(request.id, why.to_owned());
             End::Failed(why.to_owned())
@@ -228,7 +266,7 @@ impl Live<'_> {
         }
         self.pairing.ask(request.id);
         Ok(Phase::Asking {
-            request: request.id,
+            request,
             registration,
             replace: taken,
         })
@@ -320,6 +358,12 @@ impl Live<'_> {
         let size = screen.size();
         let text = |lines: &[String]| wrap(lines, size.cols).join("\n");
         match phase {
+            _ if !self.reachable() => {
+                let why = "No phone can reach this host right now: Iroh is down, and `thurm iroh status` says more. Pairing continues here by itself once it is back. Ctrl-C cancels.";
+                screen.show(&text(&[why.to_owned()]))?;
+            }
+            // Only until the phase is settled.
+            Phase::Held(_) => {}
             Phase::Waiting {
                 ticket: Some(ticket),
                 status,
@@ -328,7 +372,7 @@ impl Live<'_> {
                 let qr = Qr::new(&code, self.color)?;
                 let lines = [
                     "Scan this with the Thurm app on your iPhone or iPad.".to_owned(),
-                    self.reach.to_owned(),
+                    (self.reach)(self.payload.iroh.is_some()),
                     status.clone(),
                 ];
                 if qr.fits(size, &lines) {

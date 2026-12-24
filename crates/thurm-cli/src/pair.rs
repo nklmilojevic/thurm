@@ -61,7 +61,7 @@ pub fn run(
     }
     let discovery = config.iroh_listen.discovery;
     let iroh = |timeout| iroh_status(c.request_timeout(Request::IrohStatus, Some(timeout)));
-    let routes = Routes::new(
+    let mut routes = Routes::new(
         tailscale.as_ref().map_err(Clone::clone).and_then(tailnet),
         iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, RELAY_WAIT),
         ssh,
@@ -123,19 +123,17 @@ pub fn run(
             std::thread::scope(|scope| {
                 // Dropped when pairing ends, which ends the thread.
                 let _running: Sender<()> = running;
-                if let Some(known) = routes.iroh.clone() {
-                    let read = || iroh(IROH_REFRESH_TIMEOUT);
-                    scope.spawn(move || {
-                        watch_iroh(read, discovery, known, IROH_REFRESH, &changed, &ended);
-                    });
-                }
+                let (read, known) = (|| iroh(IROH_REFRESH_TIMEOUT), routes.iroh.clone());
+                scope.spawn(move || {
+                    watch_iroh(read, discovery, known, IROH_REFRESH, &changed, &ended);
+                });
                 Live {
                     pairing,
                     events,
-                    host: &host,
-                    payload: &payload,
+                    host,
+                    payload: payload.clone(),
                     moved: &moved,
-                    reach: &format!("It connects over {}.", routes.describe(&user)),
+                    reach: &|iroh| format!("It connects over {}.", routes.describe(&user, iroh)),
                     stop: &stop,
                     color: color(),
                 }
@@ -182,12 +180,14 @@ pub fn run(
             ExitCode::from(130)
         }
         End::Offline => {
-            println!("The pairing relay does not answer, so this code needs a step by hand.\n");
-            if routes.iroh.is_some()
-                && let Ok(now) = iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, Duration::ZERO)
-            {
-                payload.iroh = Some(now);
+            match iroh_route(|| iroh(DAEMON_TIMEOUT), discovery, Duration::ZERO) {
+                Err(why) if routes.tailnet.is_none() && routes.ssh.is_none() => {
+                    return Err(format!("a phone cannot reach this host right now. {why}").into());
+                }
+                now => routes.iroh = now.ok(),
             }
+            payload.iroh = routes.iroh.clone();
+            println!("The pairing relay does not answer, so this code needs a step by hand.\n");
             print_code(&payload, &routes)?;
             ExitCode::SUCCESS
         }
@@ -276,12 +276,12 @@ impl Routes {
         }
     }
 
-    fn describe(&self, user: &str) -> String {
+    fn describe(&self, user: &str, iroh: bool) -> String {
         let mut names = Vec::new();
         if self.tailnet.is_some() {
             names.push("Tailscale".to_owned());
         }
-        if self.iroh.is_some() {
+        if iroh {
             names.push("Iroh".to_owned());
         }
         if let Some(ssh) = &self.ssh {
@@ -409,8 +409,23 @@ fn ws_host(url: &str) -> &str {
     rest.split(['/', ':']).next().unwrap_or_default()
 }
 
-/// The host's Iroh address. Without discovery a phone finds the host only through its relay, so this
-/// waits up to `wait` for the daemon to have one.
+/// The host's Iroh address, or why a phone cannot use one. Without discovery a phone finds the host
+/// only through its relay.
+fn iroh_address(status: &IrohStatus, discovery: bool) -> Result<PairingIroh, String> {
+    let address = PairingIroh::from_status(status).ok_or_else(|| match &status.error {
+        Some(e) if status.enabled => format!("Iroh: it is on but does not run: {e}."),
+        _ if status.enabled => {
+            "Iroh: it is starting, and `thurm iroh status` says when it runs.".into()
+        }
+        _ => "Iroh: run `thurm iroh enable`.".into(),
+    })?;
+    if !discovery && address.relay_url.is_none() {
+        return Err("Iroh: it is on but has no relay yet, which a phone needs while `iroh.listen.discovery` is off. Run this again once `thurm iroh status` shows a relay.".into());
+    }
+    Ok(address)
+}
+
+/// Waits up to `wait` for a running listener to have an address.
 fn iroh_route(
     read: impl Fn() -> Result<IrohStatus, String>,
     discovery: bool,
@@ -419,38 +434,32 @@ fn iroh_route(
     let until = Instant::now() + wait;
     loop {
         let status = read().map_err(|e| format!("Iroh: the daemon gave no status ({e})."))?;
-        let route = PairingIroh::from_status(&status).ok_or_else(|| match status.error {
-            Some(e) if status.enabled => format!("Iroh: it is on but does not run: {e}."),
-            _ if status.enabled => {
-                "Iroh: it is starting, and `thurm iroh status` says when it runs.".into()
+        match iroh_address(&status, discovery) {
+            Err(_) if status.running && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(200));
             }
-            _ => "Iroh: run `thurm iroh enable`.".into(),
-        })?;
-        if discovery || route.relay_url.is_some() {
-            return Ok(route);
+            address => return address,
         }
-        if Instant::now() >= until {
-            return Err("Iroh: it is on but has no relay yet, which a phone needs while `iroh.listen.discovery` is off. Run this again once `thurm iroh status` shows a relay.".into());
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// Sends the host's Iroh address each time it changes from `known`, until `ended` disconnects.
+/// Sends the host's Iroh address each time it changes from `known`, or goes away, until `ended`
+/// disconnects. A daemon that does not answer changes nothing.
 fn watch_iroh(
     read: impl Fn() -> Result<IrohStatus, String>,
     discovery: bool,
-    mut known: PairingIroh,
+    mut known: Option<PairingIroh>,
     every: Duration,
-    changed: &Sender<PairingIroh>,
+    changed: &Sender<Option<PairingIroh>>,
     ended: &Receiver<()>,
 ) {
     while ended.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-        if let Ok(now) = iroh_route(&read, discovery, Duration::ZERO)
-            && now != known
-        {
-            known = now.clone();
-            let _ = changed.send(now);
+        if let Ok(status) = read() {
+            let now = iroh_address(&status, discovery).ok();
+            if now != known {
+                known.clone_from(&now);
+                let _ = changed.send(now);
+            }
         }
     }
 }
@@ -794,24 +803,30 @@ mod tests {
     }
 
     #[test]
-    fn a_new_relay_is_passed_on_once() {
-        let relay = parking_lot::Mutex::new(Some("https://one.example"));
+    fn each_change_of_the_address_is_passed_on_once() {
+        let status = parking_lot::Mutex::new(Ok(running(None)));
         let (changed, moved) = crossbeam_channel::unbounded();
-        let (running_, ended) = crossbeam_channel::bounded::<()>(0);
-        let known = PairingIroh::from_status(&running(Some("https://one.example"))).unwrap();
+        let (open, ended) = crossbeam_channel::bounded::<()>(0);
         std::thread::scope(|scope| {
-            let _running = running_;
+            let _open = open;
             let every = Duration::from_millis(10);
-            let read = || Ok(running(*relay.lock()));
-            scope.spawn(move || watch_iroh(read, false, known, every, &changed, &ended));
-            assert!(moved.recv_timeout(every * 10).is_err(), "nothing changed");
-            // Between two relays it has none, which is no address to give out.
-            *relay.lock() = None;
-            assert!(moved.recv_timeout(every * 10).is_err());
-            *relay.lock() = Some("https://two.example");
-            let now = moved.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert!(now.relay_url.unwrap().contains("two.example"));
-            assert!(moved.recv_timeout(every * 10).is_err(), "sent once");
+            let read = || status.lock().clone();
+            scope.spawn(move || watch_iroh(read, false, None, every, &changed, &ended));
+            let quiet = || assert!(moved.recv_timeout(every * 10).is_err());
+            quiet();
+            for relay in [
+                Some("https://one.example/"),
+                Some("https://two.example/"),
+                None,
+            ] {
+                *status.lock() = Ok(running(relay));
+                let now = moved.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(now.and_then(|a| a.relay_url).as_deref(), relay);
+                *status.lock() = Err("no answer".into());
+                quiet();
+                *status.lock() = Ok(running(relay));
+                quiet();
+            }
         });
     }
 
@@ -926,7 +941,7 @@ mod tests {
         assert_eq!(payload.iroh, Some(iroh()));
         assert!(payload.tailnet.is_some());
         assert_eq!(
-            all.describe("me"),
+            all.describe("me", true),
             "Tailscale, Iroh and SSH (me@192.168.1.5, port 2222)"
         );
         assert_eq!(all.by_hand("me").len(), 3);

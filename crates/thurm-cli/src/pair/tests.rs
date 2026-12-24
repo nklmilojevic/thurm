@@ -36,6 +36,8 @@ struct FakeDaemon {
     revoked: Mutex<Vec<String>>,
     /// Saves a peer and then says it failed.
     fails_late: AtomicBool,
+    /// Its Iroh listener stops when it saves a peer that it has.
+    stops_on_retry: AtomicBool,
     /// Its Iroh listener does not run.
     down: AtomicBool,
     /// Peers from the config file.
@@ -80,6 +82,11 @@ impl Daemon for FakeDaemon {
 
     fn authorize_peer(&self, name: &str, endpoint_id: &str) -> Result<IrohStatus, String> {
         let mut peers = self.peers.lock();
+        if self.stops_on_retry.load(Ordering::Relaxed)
+            && peers.iter().any(|(_, id)| id == endpoint_id)
+        {
+            self.down.store(true, Ordering::Relaxed);
+        }
         peers.retain(|(_, id)| id != endpoint_id);
         peers.push((name.to_owned(), endpoint_id.to_owned()));
         drop(peers);
@@ -258,7 +265,7 @@ struct Session {
     pairing: Arc<PairHost>,
     stop: Arc<AtomicBool>,
     daemon: Arc<FakeDaemon>,
-    moved: Sender<PairingIroh>,
+    moved: Sender<Option<PairingIroh>>,
     home: Home,
     live: Option<JoinHandle<End>>,
 }
@@ -270,7 +277,18 @@ impl Session {
 
     fn with(
         config: PairHostConfig,
+        size: (u16, u16),
+        prepare: impl FnOnce(&Path, &FakeDaemon),
+    ) -> Self {
+        Self::on(config, size, payload(), true, prepare)
+    }
+
+    /// On a host with these routes, `ssh` and the payload's Iroh.
+    fn on(
+        config: PairHostConfig,
         (cols, rows): (u16, u16),
+        payload: PairingPayload,
+        ssh: bool,
         prepare: impl FnOnce(&Path, &FakeDaemon),
     ) -> Self {
         let home = Home::new();
@@ -292,22 +310,24 @@ impl Session {
             let pairing = pairing.clone();
             let tty = pty.slave.try_clone().unwrap();
             std::thread::spawn(move || {
-                let payload = payload();
                 let end = Live {
                     pairing: &pairing,
                     events: &events,
-                    host: &Host {
+                    host: Host {
                         name: "box".into(),
                         tailnet: false,
-                        iroh: true,
-                        ssh: true,
+                        iroh: payload.iroh.is_some(),
+                        ssh,
                         daemon: &*daemon,
                         pending: PendingPushRevokes::new(home.join("pending.json")),
                         home,
                     },
-                    payload: &payload,
+                    payload,
                     moved: &changes,
-                    reach: "It connects over Iroh and SSH.",
+                    reach: &|iroh| {
+                        let iroh = if iroh { "Iroh and " } else { "" };
+                        format!("It connects over {iroh}SSH.")
+                    },
                     stop: &stop,
                     color: true,
                 }
@@ -350,6 +370,15 @@ impl Session {
     fn ticket(&self, earlier: usize) -> PairTicket {
         let link = until("a code", || self.links().get(earlier).cloned());
         decode(&link).unwrap()
+    }
+
+    /// Reports the host's Iroh address, and waits until it is offered.
+    fn moves(&self, iroh: Option<PairingIroh>) {
+        self.moved.send(iroh).unwrap();
+        until("the new address to be taken", || {
+            self.moved.is_empty().then_some(())
+        });
+        std::thread::sleep(TICK * 4);
     }
 
     fn types(&self, text: &str) {
@@ -957,10 +986,10 @@ fn phone_leaves(declined: bool) {
             Live {
                 pairing: &pairing,
                 events: &receiver,
-                host: &bare_host(&daemon, false),
-                payload: &payload(),
+                host: bare_host(&daemon, false),
+                payload: payload(),
                 moved: &crossbeam_channel::never(),
-                reach: "",
+                reach: &|_| String::new(),
                 stop: &stop,
                 color: true,
             }
@@ -1059,12 +1088,7 @@ fn a_phone_gets_the_address_the_host_has_now() {
         endpoint_id: "ab".repeat(32),
         relay_url: Some("https://relay.example".into()),
     };
-    session.moved.send(iroh.clone()).unwrap();
-    until("the new address to be taken", || {
-        session.moved.is_empty().then_some(())
-    });
-    // It is offered right after it is taken.
-    std::thread::sleep(TICK * 4);
+    session.moves(Some(iroh.clone()));
     let link = Phone::new().scan(&session, &ticket);
     let payload = serde_json::to_value(PairingPayload {
         iroh: Some(iroh),
@@ -1076,6 +1100,116 @@ fn a_phone_gets_the_address_the_host_has_now() {
             payload: Some(payload.unwrap())
         }
     );
+}
+
+/// The phone is added on the routes it was given.
+#[test]
+fn iroh_can_come_and_go_next_to_another_route() {
+    let without = || PairingPayload {
+        iroh: None,
+        ..payload()
+    };
+    for comes in [true, false] {
+        let first = if comes { without() } else { payload() };
+        let mut session = Session::on(PairHostConfig::default(), (120, 40), first, true, |_, _| {});
+        session.sees("Waiting for your iPhone or iPad.");
+        session.moves(if comes { payload().iroh } else { None });
+        session.sees(if comes {
+            "It connects over Iroh and SSH."
+        } else {
+            "It connects over SSH."
+        });
+        session.pty.resize(80, 24);
+        let phone = Phone::new();
+        let link = phone.scan(&session, &session.ticket(0));
+        let now = if comes { payload() } else { without() };
+        assert_eq!(
+            link.hears(),
+            HostMessage::Ready {
+                payload: Some(serde_json::to_value(now).unwrap())
+            }
+        );
+        assert!(link.phone.register(phone.registration("iPhone"), false));
+        assert_eq!(link.hears(), HostMessage::WaitingForApproval);
+        session.sees("[y/N] ");
+        session.types("y\n");
+        assert_eq!(link.done().state, HostState::Added);
+        let routes = allowed(session.ends()).1.routes;
+        if comes {
+            assert_eq!(routes, ["Iroh", "SSH"]);
+            assert_eq!(*session.daemon.peers.lock(), [phone.peer("iPhone")]);
+        } else {
+            assert_eq!(routes, ["SSH"]);
+            assert!(session.daemon.peers.lock().is_empty());
+        }
+    }
+}
+
+/// `asked`: the question is already there when the last route goes away.
+#[test]
+fn with_no_route_nobody_is_added_until_one_is_back() {
+    for asked in [false, true] {
+        let mut session = Session::on(
+            PairHostConfig::default(),
+            (80, 24),
+            payload(),
+            false,
+            |_, _| {},
+        );
+        let ticket = session.ticket(0);
+        let phone = Phone::new();
+        let link = if asked {
+            let link = phone.scan(&session, &ticket);
+            link.asks(phone.registration("iPhone"), false);
+            session.sees("[y/N] ");
+            session.moves(None);
+            link
+        } else {
+            session.moves(None);
+            let link = phone.scan(&session, &ticket);
+            assert_eq!(link.hears(), ready());
+            assert!(link.phone.register(phone.registration("iPhone"), false));
+            link
+        };
+        session.sees("No phone can reach this host right now");
+        session.types("y\n");
+        std::thread::sleep(Duration::from_millis(300));
+        let text = session.pty.text();
+        let frame = text.split(CLEAR).last().unwrap();
+        assert!(frame.starts_with("No phone can reach"), "{frame}");
+        session.nothing_changed();
+
+        // The same connection goes on, without another scan.
+        session.moves(payload().iroh);
+        assert_eq!(link.hears(), HostMessage::WaitingForApproval);
+        until("the question", || {
+            let text = session.pty.text();
+            let frame = text.split(CLEAR).last()?;
+            frame.contains("[y/N] ").then_some(())
+        });
+        session.nothing_changed();
+        session.types("y\n");
+        assert_eq!(link.done().state, HostState::Added);
+        assert_eq!(allowed(session.ends()).1.routes, ["Iroh"]);
+    }
+}
+
+/// Saving a peer again can stop the listener that served it.
+#[test]
+fn a_retry_that_stops_iroh_is_not_a_working_route() {
+    let phone = Phone::new();
+    let registration = Registration::parse(&phone.registration("iPhone")).unwrap();
+    let daemon = FakeDaemon::default();
+    daemon.fails_late.store(true, Ordering::Relaxed);
+    daemon.stops_on_retry.store(true, Ordering::Relaxed);
+    let outcome = bare_host(&daemon, false).admit(&registration, false);
+    assert_eq!(outcome.state, HostState::Manual);
+    assert_eq!(outcome.routes, [""; 0]);
+    assert!(outcome.added.peer.is_some());
+    let message = outcome.message.unwrap();
+    for part in ["thurm iroh status", "not confirmed"] {
+        assert!(message.contains(part), "{message}");
+    }
 }
 
 #[test]

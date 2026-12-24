@@ -217,7 +217,7 @@ struct Peer {
     fixed: bool,
 }
 
-/// The host a phone is added to. `tailnet`, `iroh` and `ssh` are the routes in the code.
+/// The host a phone is added to. `tailnet`, `iroh` and `ssh` are the routes the phone was given.
 pub struct Host<'a> {
     pub name: String,
     pub tailnet: bool,
@@ -475,7 +475,7 @@ impl Host<'_> {
         peer: &str,
         fixed: bool,
     ) -> (bool, bool, Option<String>) {
-        let (mut status, error) = if fixed {
+        let (mut status, mut error) = if fixed {
             (self.daemon.iroh(), None)
         } else {
             match self.daemon.authorize_peer(device, peer) {
@@ -485,15 +485,22 @@ impl Host<'_> {
             }
         };
         let until = Instant::now() + IROH_RECOVERY;
-        let mut saved = false;
+        let (mut saved, mut again) = (false, false);
         loop {
-            if let Ok(status) = status {
-                let serving = status.running;
-                saved = named_peers(status).iter().any(|p| p.id == peer);
+            if let Ok(now) = status {
+                let serving = now.running;
+                saved = named_peers(now).iter().any(|p| p.id == peer);
                 if serving && saved {
-                    // Serving it does not mean that it is safely on disk. Saving it again tells.
-                    let error = error.and_then(|_| self.daemon.authorize_peer(device, peer).err());
-                    return (true, true, error);
+                    if error.is_none() || again {
+                        return (true, true, error);
+                    }
+                    // Serving it does not mean that it is safely on disk. Saving it again tells, and
+                    // can stop the listener.
+                    again = true;
+                    let retried = self.daemon.authorize_peer(device, peer);
+                    error = retried.as_ref().err().cloned();
+                    status = retried.or_else(|_| self.daemon.iroh());
+                    continue;
                 }
             }
             if !saved || Instant::now() >= until {
