@@ -889,6 +889,32 @@ fn replace_covers_routes_that_are_not_in_the_code() {
     assert_eq!(*daemon.peers.lock(), [phone.peer("iPhone")]);
 }
 
+/// Iroh went away while the question was open, and this phone sent no SSH key.
+#[test]
+fn a_phone_without_a_route_left_does_not_cost_the_other_one_its_access() {
+    let home = Home::new();
+    let key = key_line(&device_key(), "iPhone");
+    write_keys(&home.0, &key);
+    let daemon = FakeDaemon::default();
+    let other = ("iPhone".to_owned(), "cd".repeat(32));
+    daemon.peers.lock().push(other.clone());
+    let registration = Registration {
+        device: "iPhone".into(),
+        key: None,
+        peer: Some("ab".repeat(32)),
+    };
+    let host = Host {
+        iroh: false,
+        ..home.host(&daemon)
+    };
+    let outcome = host.admit(&registration, true);
+    assert_eq!(outcome.state, HostState::Failed);
+    assert!(outcome.message.is_some());
+    assert_eq!(home.keys(), key);
+    assert_eq!(*daemon.peers.lock(), [other]);
+    assert!(daemon.revoked.lock().is_empty());
+}
+
 /// Removing takes back what the pairing added, and nothing the phone or another one had.
 #[test]
 fn removing_keeps_earlier_access() {

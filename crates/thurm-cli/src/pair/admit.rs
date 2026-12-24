@@ -335,6 +335,16 @@ impl Host<'_> {
             out.notes.push(why);
             out
         };
+        // A route can go away while the question is open. Without one for this phone, replacing the
+        // other device would only take that one off.
+        if !self.usable(registration) {
+            return refuse(
+                out,
+                format!(
+                    "{device} has no way to reach this host right now, so nothing was changed. Pair again."
+                ),
+            );
+        }
         let (taken, before) = match (self.taken(registration), self.peers()) {
             (Ok(taken), Ok(before)) => (taken, before),
             (Err(e), _) | (_, Err(e)) => {
