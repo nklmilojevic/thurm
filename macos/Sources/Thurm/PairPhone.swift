@@ -1090,6 +1090,8 @@ enum PhonePairing {
         case added(replaced: Bool)
         /// authorized_keys is managed elsewhere and was not changed: the line to add there.
         case manual(String, text: String)
+        /// The key is there, but the phone it replaced still has the rest of its access.
+        case cleanupPending(String)
         case failed(String)
     }
 
@@ -1245,7 +1247,7 @@ enum PhonePairing {
                 pendingStore.remove(device)
                 completion(.added(replaced: true))
             case .failure(let why):
-                completion(.failed("Replaced \(device)'s key on this Mac, but could not revoke the previous phone's notifications (\(why)). Pair it again to finish."))
+                completion(.cleanupPending("Replaced \(device)'s key on this Mac, but could not revoke the previous phone's notifications (\(why)). Pair it again to finish."))
             }
         }
     }
@@ -2286,12 +2288,13 @@ enum PhonePairing {
 
         func routes(_ routes: Routes) -> Routes {
             var routes = routes
-            if self == .addSSHKey {
-                routes.hasSSH = true
-                routes.hasIroh = false
-                routes.trustSync = false
-                routes.remotes = []
-            }
+            guard self != .addDevice else { return routes }
+            routes.hasSSH = self == .addSSHKey
+            // The local daemon keeps the list of hosts, whether or not the phone can reach this Mac.
+            routes.hasTailnet = routes.hasTailnet || self == .syncHosts
+            routes.hasIroh = false
+            routes.trustSync = self == .syncHosts
+            routes.remotes = []
             return routes
         }
     }
@@ -2410,6 +2413,40 @@ enum PhonePairing {
         return (held, conflict)
     }
 
+    /// The phone may have its name on a host.
+    struct SettledName: Equatable, Sendable {
+        /// What it already has there.
+        var held: Access = []
+        /// Writing its SSH key replaces another one, and only then revokes the other phone.
+        var replacesKey = false
+    }
+
+    /// Settles who has the phone's name on a host before anything is written there. The devices may
+    /// have changed since the user was asked, so they are read again.
+    @MainActor
+    static func settleName(
+        for approval: PairingApproval, at place: Place, hostName: String,
+        read: () async -> KnownDevices, letGo: () async -> String?
+    ) async -> Result<SettledName, RemoteCallError> {
+        let writes = approval.routes.writes(approval.registration)
+        let known = await read()
+        guard !unread(writes, in: known).contains(place) else {
+            return .failure(RemoteCallError("The devices paired with \(hostName) could not be read."))
+        }
+        let (held, conflict) = standing(of: approval.registration, at: place, in: known)
+        guard conflict else { return .success(SettledName(held: held)) }
+        guard approval.mayReplace(place) else {
+            return .failure(RemoteCallError(nameTaken(approval.device, on: hostName)))
+        }
+        let key = parseDeviceRegistration(approval.registration)?.sshKey
+        let replacesKey = writes[place]?.contains(.ssh) == true && known.devices.contains {
+            guard case .ssh(let other) = $0.credential else { return false }
+            return $0.place == place && $0.name == approval.device && other != key
+        }
+        if !replacesKey, let failure = await letGo() { return .failure(RemoteCallError(failure)) }
+        return .success(SettledName(held: held, replacesKey: replacesKey))
+    }
+
     static func nameTaken(_ device: String, on host: String) -> String {
         "Another device named \(device) is already on \(host). Pair again to use a new name or to replace it."
     }
@@ -2521,6 +2558,11 @@ enum PhonePairing {
             return nil
         }
 
+        var syncFailed: Bool {
+            if case .failed = sync { return true }
+            return false
+        }
+
         /// Nothing more happens here: what had not finished failed for `why`.
         mutating func stop(_ why: String) {
             func stopped(_ result: TransportAuthResult?) -> TransportAuthResult? {
@@ -2584,7 +2626,7 @@ enum PhonePairing {
         localSSHOff: Bool = false,
         remotes: [RemoteHost],
         shouldTrustSync: Bool,
-        prepare: @escaping (_ host: RemoteHost?, _ done: @escaping @MainActor @Sendable (Result<Access, RemoteCallError>) -> Void) -> Void = { _, done in done(.success([])) },
+        prepare: @escaping (_ host: RemoteHost?, _ done: @escaping @MainActor @Sendable (Result<SettledName, RemoteCallError>) -> Void) -> Void = { _, done in done(.success(.init())) },
         addLocalSSH: @escaping (_ key: String, _ device: String, _ done: @escaping @MainActor @Sendable (LocalKeyAddResult) -> Void) -> Void,
         trustLocalSync: @escaping (_ device: String, _ sec1Base64: String, _ done: @escaping @MainActor @Sendable (CleanupResult) -> Void) -> Void,
         authorizeLocalIroh: @escaping (_ device: String, _ endpointId: String, _ done: @escaping @MainActor @Sendable (String?) -> Void) -> Void,
@@ -2646,7 +2688,9 @@ enum PhonePairing {
                 board.update(h.name) { $0.iroh = err.map { .failed($0) } ?? .added }
             }
         }
-        let addRemote: @MainActor (RemoteHost) -> Void = { h in
+        // The other phone keeps all it has until its key is replaced by hand.
+        let keyComesFirst = "Pair again once the key is replaced."
+        let addRemote: @MainActor (RemoteHost, _ replacesKey: Bool) -> Void = { h, replacesKey in
             guard h.phoneSSH, let key = parsed.sshKey else {
                 addRemoteIroh(h)
                 return
@@ -2657,9 +2701,9 @@ enum PhonePairing {
                     board.update(h.name) { $0.ssh = .added }
                     addRemoteIroh(h)
                 case .manual(let why, let snippet):
-                    // Nothing was edited there, so no cleanup can undo Iroh.
                     board.update(h.name) { $0.ssh = .manual(why, text: snippet) }
-                    addRemoteIroh(h)
+                    // Nothing was edited there, so no cleanup can undo Iroh.
+                    if replacesKey { board.update(h.name) { $0.stop(keyComesFirst) } } else { addRemoteIroh(h) }
                 case .cleanupPending(let warning):
                     board.update(h.name) {
                         $0.ssh = .addedWithWarning(warning)
@@ -2678,9 +2722,9 @@ enum PhonePairing {
                 guard (h.phoneSSH && parsed.sshKey != nil) || (h.canPairIroh && parsed.irohEndpointId != nil) else { continue }
                 prepare(h) { result in
                     switch result {
-                    case .success(let held):
-                        board.update(h.name) { $0.held = held }
-                        addRemote(h)
+                    case .success(let name):
+                        board.update(h.name) { $0.held = name.held }
+                        addRemote(h, name.replacesKey)
                     case .failure(let err): board.update(h.name) { $0.stop(err.message) }
                     }
                 }
@@ -2713,7 +2757,7 @@ enum PhonePairing {
                 after(err)
             }
         }
-        let addMac: @MainActor () -> Void = {
+        let addMac: @MainActor (_ replacesKey: Bool) -> Void = { replacesKey in
             guard let macKey else {
                 addMacIroh { err in
                     if let err, !localHasTailnet { return stopAtMac(err) }
@@ -2727,22 +2771,30 @@ enum PhonePairing {
                 case .failed(let why):
                     stopAtMac(why)
                     return
+                case .cleanupPending(let why):
+                    board.update("", mac: true) { $0.ssh = .addedWithWarning(why) }
+                    stopAtMac("Waiting for SSH cleanup to finish. Pair again to retry.")
+                    return
                 case .added:
                     board.update("", mac: true) { $0.ssh = .added }
                 case .manual(let why, let text):
                     board.update("", mac: true) { $0.ssh = .manual(why, text: text) }
+                    if replacesKey {
+                        board.update("", mac: true) { $0.stop(keyComesFirst) }
+                        return addRemotes()
+                    }
                 }
                 trustSync()
                 addMacIroh { _ in }
                 addRemotes()
             }
         }
-        guard macKey != nil || macIrohId != nil || syncKey != nil else { return addMac() }
+        guard macKey != nil || macIrohId != nil || syncKey != nil else { return addMac(false) }
         prepare(nil) { result in
             switch result {
-            case .success(let held):
-                board.update("", mac: true) { $0.held = held }
-                addMac()
+            case .success(let name):
+                board.update("", mac: true) { $0.held = name.held }
+                addMac(name.replacesKey)
             case .failure(let err): stopAtMac(err.message)
             }
         }
@@ -2868,6 +2920,8 @@ struct PairPhoneLoader: Sendable {
     let loadRemoteHosts: @Sendable () -> [PhonePairing.RemoteHost]
     /// Reads from a remote host (`thurm_remote_call`). Blocks.
     let remoteCall: @Sendable (String) -> String?
+    /// Whether something answers on this Mac's port.
+    let answers: @Sendable (UInt16) async -> Bool
     let renderQR: @Sendable (PairPhoneQRKey) -> CGImage?
 
     init(
@@ -2875,6 +2929,7 @@ struct PairPhoneLoader: Sendable {
         loadDefaultHostName: @escaping @Sendable () -> String,
         loadRemoteHosts: @escaping @Sendable () -> [PhonePairing.RemoteHost] = { [] },
         remoteCall: @escaping @Sendable (String) -> String? = { _ in nil },
+        answers: @escaping @Sendable (UInt16) async -> Bool = { _ in false },
         renderQR: @escaping @Sendable (PairPhoneQRKey) -> CGImage? = { key in
             PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
         }
@@ -2883,6 +2938,7 @@ struct PairPhoneLoader: Sendable {
         self.loadDefaultHostName = loadDefaultHostName
         self.loadRemoteHosts = loadRemoteHosts
         self.remoteCall = remoteCall
+        self.answers = answers
         self.renderQR = renderQR
     }
 
@@ -2901,7 +2957,25 @@ struct PairPhoneLoader: Sendable {
             (Core.shared.remoteCall(["op": "pairing_hosts"]) as? [Any] ?? [])
                 .compactMap(PhonePairing.RemoteHost.init(json:))
         },
-        remoteCall: { Core.shared.remoteCallRaw($0) }
+        remoteCall: { Core.shared.remoteCallRaw($0) },
+        answers: { port in
+            guard let port = NWEndpoint.Port(rawValue: port) else { return false }
+            let conn = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+            return await withCheckedContinuation { answer in
+                conn.stateUpdateHandler = { state in
+                    let ready: Bool
+                    switch state {
+                    case .ready: ready = true
+                    case .failed, .waiting, .cancelled: ready = false
+                    default: return
+                    }
+                    conn.stateUpdateHandler = nil
+                    conn.cancel()
+                    answer.resume(returning: ready)
+                }
+                conn.start(queue: DispatchQueue(label: "thurm.pairing.ssh-probe"))
+            }
+        }
     )
 }
 
@@ -2912,6 +2986,8 @@ struct PairPhoneSheet: View {
     var runAppearanceTasks: Bool = true
     /// How long to wait before asking a remote host again that did not answer.
     var remoteRetry: Duration = .seconds(20)
+    /// How long to wait before looking again whether Remote Login was turned on.
+    var remoteLoginRetry: Duration = .seconds(3)
     /// `iroh.listen.relay_url`, which pairing goes through too.
     var relayURL: String?
     /// `iroh.listen.discovery`: phones find this Mac's endpoint without knowing its relay.
@@ -2939,7 +3015,6 @@ struct PairPhoneSheet: View {
     /// How the last revocation went.
     @State private var message: String?
     @State private var remoteLogin: Bool?
-    @State private var remoteLoginProbe: NWConnection?
     @State private var remoteLoginGeneration = 0
     /// Whether this Mac's `thurm` is found, and speaks our protocol, where sshd logins look.
     @State private var cliReady: Bool?
@@ -3052,7 +3127,7 @@ struct PairPhoneSheet: View {
     static let noRelay = "Iroh has no relay connection, and your phone needs one because discovery is off. Check the relay, or turn on discovery in Settings \u{203A} Remotes."
 
     private var irohError: String? {
-        iroh.failure ?? iroh.status?.error ?? (missingRelay ? Self.noRelay : nil)
+        iroh.failure ?? iroh.statusError ?? iroh.status?.error ?? (missingRelay ? Self.noRelay : nil)
     }
 
     private var reach: PairingReach {
@@ -3060,22 +3135,29 @@ struct PairPhoneSheet: View {
             hasTailnet: localHasTailnet, hasIroh: localHasIroh, hasSSH: localHasSSH,
             remoteLogin: remoteLogin, cliReady: cliReady, customAddress: customAddress,
             awaitingRelay: missingRelay && !relayOverdue,
-            loading: loadingLocalData || loadingHost || (iroh.status == nil && iroh.unavailable == nil && iroh.failure == nil)
+            loading: loadingLocalData || loadingHost || (iroh.status == nil && iroh.unavailable == nil && iroh.statusError == nil && iroh.failure == nil)
                 || (tailscale.status == nil && tailscale.unavailable == nil && tailscale.failure == nil))
+    }
+
+    /// Remote Login would give the phone its way in to this Mac.
+    private var waitsForRemoteLogin: Bool {
+        guard session.phase.showsCode, localHasSSH, remoteLogin != true else { return false }
+        return reach != .reachable && reach != .needsCLI
     }
 
     private var code: PairingCodeImage {
         if reach == .unreachable && PhonePairing.inCode(remoteHosts).isEmpty { return .unreachable }
         if session.offerRefused && session.phase.ticket != nil { return .failed }
-        return Self.image(of: qrPayloadKey, in: qrCache)
+        return Self.image(of: qrPayloadKey, in: qrCache, renewing: session.phase != .offline)
     }
 
-    private static func image(of key: PairPhoneQRKey?, in cache: PairPhoneQRCache) -> PairingCodeImage {
+    /// `renewing`: a renewed short code, whose predecessor still works while the next one is drawn.
+    /// The last full code has the old options.
+    static func image(of key: PairPhoneQRKey?, in cache: PairPhoneQRCache, renewing: Bool = false) -> PairingCodeImage {
         guard let key else { return .loading }
         switch cache.displayState(for: key) {
         case .ready(let image): return .image(image)
-        // A renewed code's predecessor still works while the next one is drawn; a spent one is gone.
-        case .pending: return cache.image.map { .image($0) } ?? .loading
+        case .pending: return renewing ? cache.image.map { .image($0) } ?? .loading : .loading
         case .failed: return .failed
         }
     }
@@ -3210,6 +3292,12 @@ struct PairPhoneSheet: View {
                 }
             }
         }
+        .task(id: waitsForRemoteLogin) {
+            while waitsForRemoteLogin && !Task.isCancelled {
+                try? await Task.sleep(for: remoteLoginRetry)
+                if !Task.isCancelled { checkRemoteLogin() }
+            }
+        }
         .task(id: missingRelay) {
             relayOverdue = false
             guard missingRelay else { return }
@@ -3261,8 +3349,6 @@ struct PairPhoneSheet: View {
         .onDisappear {
             session.close()
             remoteLoginGeneration &+= 1
-            remoteLoginProbe?.cancel()
-            remoteLoginProbe = nil
         }
     }
 
@@ -3360,7 +3446,7 @@ struct PairPhoneSheet: View {
     /// The whole payload, which every version of the app reads.
     private func copyLink() {
         guard hasPayload else { return }
-        PasteboardCache.shared.writeString(PhonePairing.link(payload(pair: session.phase.ticket)))
+        PasteboardCache.shared.writeString(PhonePairing.link(payload(pair: session.linkTicket)))
     }
 
     private func optionLabel(_ text: String) -> some View {
@@ -3752,7 +3838,8 @@ struct PairPhoneSheet: View {
             let place = PhonePairing.Place.remote(h.name)
             if let list = remoteDevices[h.name] {
                 known.devices += list.map { .init(place: place, name: $0.device, credential: .ssh($0.key)) }
-            } else {
+            }
+            if remoteDevices[h.name] == nil || failedDeviceReads.contains(h.name) {
                 known.unread[place, default: []].insert(.ssh)
             }
             add(remoteIrohSnapshots[h.name]?.peers, at: place)
@@ -3770,41 +3857,31 @@ struct PairPhoneSheet: View {
         }, onHost: onHost, completion: completion)
     }
 
-    /// Settles who has the phone's name on a host before anything is written there.
     private func prepare(
         _ remote: PhonePairing.RemoteHost?, for approval: PairingApproval
-    ) async -> Result<PhonePairing.Access, RemoteCallError> {
+    ) async -> Result<PhonePairing.SettledName, RemoteCallError> {
         let place = remote.map { PhonePairing.Place.remote($0.name) } ?? .mac
-        let hostName = remote?.name ?? approval.routes.macName
-        var held = approval.held[place] ?? []
-        var conflict = approval.replaces.contains(place)
-        if approval.unread.contains(place) {
-            // The user allowed the phone without knowing the devices there: look again.
-            if let remote {
-                await withCheckedContinuation { read in loadDevices(on: remote.name) { read.resume() } }
-                if remoteDevices[remote.name] != nil {
-                    await withCheckedContinuation { read in loadIroh(on: remote) { read.resume() } }
-                }
-            } else {
-                refreshDevices()
+        return await PhonePairing.settleName(for: approval, at: place, hostName: remote?.name ?? "this Mac", read: {
+            await rereadDevices(on: remote)
+            return await knownDevices(for: approval.registration, routes: approval.routes)
+        }, letGo: {
+            let replacesSSH = approval.routes.writes(approval.registration)[place]?.contains(.ssh) == true
+            return await withCheckedContinuation { answer in
+                revokeNamesake(approval.device, on: remote, replacesSSH: replacesSSH) { answer.resume(returning: $0) }
             }
-            let known = await knownDevices(for: approval.registration, routes: approval.routes)
-            guard !PhonePairing.unread(approval.routes.writes(approval.registration), in: known).contains(place) else {
-                return .failure(RemoteCallError("The devices paired with \(hostName) could not be read."))
-            }
-            (held, conflict) = PhonePairing.standing(of: approval.registration, at: place, in: known)
-            if conflict && !approval.mayReplace(place) {
-                return .failure(RemoteCallError(PhonePairing.nameTaken(approval.device, on: hostName)))
-            }
+        })
+    }
+
+    private func rereadDevices(on remote: PhonePairing.RemoteHost?) async {
+        if let remote {
+            let keys = Task { await withCheckedContinuation { read in loadDevices(on: remote.name) { read.resume() } } }
+            await withCheckedContinuation { read in loadIroh(on: remote) { read.resume() } }
+            await keys.value
+        } else {
+            let writers = Task { await withCheckedContinuation { read in loadTrustedSyncWriters { read.resume() } } }
+            await withCheckedContinuation { read in iroh.refreshStatus { read.resume() } }
+            await writers.value
         }
-        guard conflict else { return .success(held) }
-        let failure = await withCheckedContinuation { answer in
-            revokeNamesake(approval.device, on: remote,
-                           replacesSSH: approval.routes.writes(approval.registration)[place]?.contains(.ssh) == true) {
-                answer.resume(returning: $0)
-            }
-        }
-        return failure.map { .failure(RemoteCallError($0)) } ?? .success(held)
     }
 
     private func addPasted(_ action: PhonePairing.PasteAction) {
@@ -3820,7 +3897,7 @@ struct PairPhoneSheet: View {
         }, completion: { reports in
             addingPasted = false
             pastedHosts = reports
-            if !reports.contains(where: { $0.state == .failed }) { deviceKey = "" }
+            if !reports.contains(where: { $0.state == .failed || $0.syncFailed }) { deviceKey = "" }
         })
     }
 
@@ -3947,12 +4024,13 @@ struct PairPhoneSheet: View {
         }
     }
 
-    private func loadTrustedSyncWriters() {
+    private func loadTrustedSyncWriters(then done: @escaping @MainActor @Sendable () -> Void = {}) {
         PhonePairing.requestTrustedSyncWriters(on: localHost) { result in
             if case .success(let writers) = result {
                 trustedSyncWriters = writers
                 readSyncWriters = true
             }
+            done()
         }
     }
 
@@ -3988,7 +4066,7 @@ struct PairPhoneSheet: View {
         _ registration: String,
         routes: PhonePairing.Routes,
         mayReplace: @escaping (PhonePairing.Place) -> Bool = { _ in true },
-        prepare: @escaping (PhonePairing.RemoteHost?, @escaping @MainActor @Sendable (Result<PhonePairing.Access, RemoteCallError>) -> Void) -> Void = { _, done in done(.success([])) },
+        prepare: @escaping (PhonePairing.RemoteHost?, @escaping @MainActor @Sendable (Result<PhonePairing.SettledName, RemoteCallError>) -> Void) -> Void = { _, done in done(.success(.init())) },
         onHost: @escaping @MainActor (PhonePairing.HostReport) -> Void,
         completion: @escaping @MainActor ([PhonePairing.HostReport]) -> Void
     ) {
@@ -4281,43 +4359,19 @@ struct PairPhoneSheet: View {
         }
     }
 
-    /// Whether sshd answers on this Mac (Remote Login). Cancels any earlier probe so superseded
-    /// port checks cannot overwrite `remoteLogin` out of order.
+    /// Whether sshd answers on this Mac (Remote Login). A superseded check cannot overwrite
+    /// `remoteLogin`.
     private func checkRemoteLogin() {
-        remoteLoginProbe?.cancel()
-        remoteLoginProbe = nil
         remoteLoginGeneration &+= 1
         let gen = remoteLoginGeneration
-        guard validPort, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+        guard validPort else {
             remoteLogin = nil
             return
         }
-        let conn = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
-        remoteLoginProbe = conn
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                conn.cancel()
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard remoteLoginGeneration == gen else { return }
-                        remoteLogin = true
-                        remoteLoginProbe = nil
-                    }
-                }
-            case .failed, .waiting:
-                conn.cancel()
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard remoteLoginGeneration == gen else { return }
-                        remoteLogin = false
-                        remoteLoginProbe = nil
-                    }
-                }
-            default:
-                break
-            }
+        let (answers, port) = (loader.answers, UInt16(port))
+        Task {
+            let ready = await answers(port)
+            if remoteLoginGeneration == gen { remoteLogin = ready }
         }
-        conn.start(queue: .global())
     }
 }

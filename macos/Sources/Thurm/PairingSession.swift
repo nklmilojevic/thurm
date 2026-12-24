@@ -415,6 +415,9 @@ final class PairingSession: ObservableObject {
         sendOffer()
     }
 
+    /// `pair` for a link. An endpoint that refused the payload would send the phone an older one.
+    var linkTicket: PairingTicket? { offerRefused ? nil : phase.ticket }
+
     /// No route is left. The endpoint still has the payload, so a phone that gets it from now on is
     /// refused; one that connected before keeps the routes it was sent.
     func withdrawOffer() {
@@ -473,8 +476,8 @@ final class PairingSession: ObservableObject {
             switch PhonePairing.review(asked, routes: routes, known: known) {
             case .ask(let approval):
                 send(.ask(asked.id)) { [self] ok in
-                    guard ok, request == asked.id, !closed else { return }
-                    phase = .approval(approval)
+                    guard request == asked.id, !closed else { return }
+                    if ok { phase = .approval(approval) } else { awaitReturn() }
                 }
             case .nameTaken(let device, let suggested):
                 request = nil

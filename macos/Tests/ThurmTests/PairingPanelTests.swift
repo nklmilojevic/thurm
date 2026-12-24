@@ -131,12 +131,13 @@ final class PairingPanelTests: XCTestCase {
         }
     }
 
-    func testReturnNeverAllowsAPhoneOrLeavesARemoval() throws {
-        func pressReturn(_ phase: PairingPhase, removing: Bool = false) throws -> [String] {
+    func testReturnNeverAllowsOrRemovesAPhoneAndNoKeyLeavesARemoval() throws {
+        func press(_ phase: PairingPhase, removing: Bool = false, key: String = "\r") throws -> [String] {
             var pressed: [String] = []
             let panel = PairingPanel(phase: phase, removing: removing, actions: .init(
                 allow: { pressed.append("allow") }, decline: { pressed.append("decline") },
                 restart: { pressed.append("new code") },
+                remove: { pressed.append("remove") },
                 close: { pressed.append("close") })) { _ in EmptyView() }
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: PairingPanel<EmptyView>.size),
                                   styleMask: .titled, backing: .buffered, defer: false)
@@ -146,16 +147,20 @@ final class PairingPanelTests: XCTestCase {
             window.layoutIfNeeded()
             let event = try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+                context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: key == "\r" ? 36 : 53))
             _ = window.performKeyEquivalent(with: event)
             return pressed
         }
-        XCTAssertEqual(try pressReturn(.joined(device: "iPhone", hosts: [mac])), ["close"], "Return does press a default button")
-        XCTAssertEqual(try pressReturn(approval()), [])
+        let joined = PairingPhase.joined(device: "iPhone", hosts: [mac])
+        XCTAssertEqual(try press(joined), ["close"], "Return does press a default button")
+        XCTAssertEqual(try press(joined, removing: true), [])
+        XCTAssertEqual(try press(approval()), [])
         let stored = PairingPhase.problem(.notAdded(device: "iPhone", hosts: [
             .init(name: "MacBook Pro", isMac: true, ssh: .added, sshOff: true)]))
-        XCTAssertEqual(try pressReturn(stored), ["new code"])
-        XCTAssertEqual(try pressReturn(stored, removing: true), [], "the result is still to come")
+        XCTAssertEqual(try press(stored), ["new code"])
+        XCTAssertEqual(try press(stored, key: "\u{1b}"), ["close"])
+        XCTAssertEqual(try press(stored, removing: true, key: "\u{1b}"), [])
+        XCTAssertEqual(try press(stored, removing: true), [], "the result is still to come")
     }
 
     /// A code as the sheet draws it on a Retina display, `side` points wide, read back.

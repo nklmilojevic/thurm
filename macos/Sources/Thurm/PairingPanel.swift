@@ -142,7 +142,9 @@ extension PairingApproval {
         if !routes.hasMac { lines.append("These are \(remotes.formatted(.list(type: .and))).") }
         if routes.trustSync { lines.append("It syncs your list of hosts.") }
         if !replace && !unread.isEmpty {
-            lines.append("\(names(unread)) did not list its devices yet. If another \(device) is there, this one is not added.")
+            // This Mac comes first, and here starts the sentence.
+            let hosts = unread.contains(.mac) ? "T" + names(unread).dropFirst() : names(unread)
+            lines.append("\(hosts) did not list its devices yet. If another \(device) is there, this one is not added.")
         }
         return lines
     }
@@ -156,7 +158,7 @@ extension PairingApproval {
     }
 
     private func names(_ places: Set<PhonePairing.Place>) -> String {
-        ((places.contains(.mac) ? [routes.macName] : [])
+        ((places.contains(.mac) ? ["this Mac"] : [])
             + routes.remoteNames.filter { places.contains(.remote($0)) }).formatted(.list(type: .and))
     }
 }
@@ -408,6 +410,7 @@ struct PairingPanel<Extras: View>: View {
                 Spacer()
                 Button("Done", action: actions.close)
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                    .disabled(removing)
                     .keyboardShortcut(.defaultAction)
             case .problem, .removed:
                 if case .removed = phase { removeButton("Remove Again") } else { removeButton("Remove") }
@@ -442,6 +445,7 @@ struct PairingPanel<Extras: View>: View {
     private var closeButton: some View {
         Button("Close", action: actions.close)
             .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+            .disabled(removing)
             .keyboardShortcut(.cancelAction)
     }
 }

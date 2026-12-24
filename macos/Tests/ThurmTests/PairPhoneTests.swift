@@ -483,7 +483,7 @@ final class PairPhoneTests: XCTestCase {
             XCTAssertEqual(try? store.contains(name), true, "recorded before the key file changed")
             done(.failure("timeout"))
         }
-        guard case .failed(let msg) = failed else { return XCTFail("\(String(describing: failed))") }
+        guard case .cleanupPending(let msg) = failed else { return XCTFail("\(String(describing: failed))") }
         XCTAssertTrue(msg.contains("timeout"), msg)
         XCTAssertEqual(PhonePairing.devices(in: file).map(\.line), [line(key2)])
         XCTAssertTrue(try store.contains(device))
