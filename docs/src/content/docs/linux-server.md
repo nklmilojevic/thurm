@@ -77,17 +77,51 @@ turn notifications off.
 You can pair the phone over Tailscale, SSH, or Iroh, and it can use any
 combination of them.
 
-**Over Tailscale, from the host.** When the host is on your tailnet and serves
-over Tailscale (see [Remote](/remote/#serve-over-tailscale)), run:
+**From the host.** Run this in a terminal on the host:
 
 ```sh
 thurm pair
 ```
 
-It prints a QR code and the same link as text. Scan the code in the Thurm app
-with **+**. The phone connects over Tailscale alone, with no ssh fallback. A
-self-hosted Tailscale-compatible control server also works. The
-[Remote](/remote/) page covers it.
+1. Scan the QR code in the Thurm app with **+**.
+2. Confirm on the phone.
+3. Answer `y` when the terminal asks to allow the phone.
+
+After the scan, the app gets every route the host has, and one is enough:
+
+- **Tailscale**, when the daemon [serves over Tailscale](/remote/#serve-over-tailscale).
+  A self-hosted Tailscale-compatible control server also works.
+- **Iroh**, when the [Iroh listener](#iroh-listener) is on.
+- **SSH**, when an SSH server answers on this machine and Thurm can read one of
+  its public host keys (Ed25519, ECDSA or RSA) in `/etc/ssh`. The phone uses the
+  machine's address on its default network and port 22. Give another one with
+  `thurm pair --address HOST[:PORT]`.
+
+When you allow the phone, Thurm adds its SSH key to `~/.ssh/authorized_keys` and
+authorizes its Iroh identity, for the routes the host has. Nothing is written
+before that. The SSH key lets the phone reach the daemon, but not open an SSH
+terminal. If another device has the same name, the phone asks whether to use a
+new name or replace that device.
+
+If Thurm cannot write `authorized_keys`, as on NixOS systems that manage it, it
+prints what to add by hand.
+
+If the window is too small for the QR code, the command shows a link instead.
+Open it on the phone while `thurm pair` still runs, and keep it private: it
+contains the live code. Or enlarge the window or make its text smaller, and the
+QR code is drawn when it fits.
+
+Pairing itself goes through an Iroh relay: `iroh.listen.relay_url` when set,
+otherwise n0's public relays. When no relay answers, `thurm pair` prints a code
+without live pairing and says what to add by hand. A relay that admits only
+known peers refuses live pairing, which uses a new identity each time.
+
+For such a relay, or an older version of the app, open the link that
+`thurm pair --link` prints. Then add what the app shows on the host:
+
+- **SSH:** add the key line to `~/.ssh/authorized_keys`, with
+  `restrict,port-forwarding ` in front.
+- **Iroh:** for the line `thurm-iroh:ID NAME`, run `thurm iroh authorize NAME ID`.
 
 **Over ssh, through a Mac.** You can pair a host without Thurm's tools from the
 Mac. When you [pair the phone](/remote/#pair-an-iphone-or-ipad) with the host

@@ -18,6 +18,7 @@ thurm-term.workspace = true
 thurm-acp = { path = "../thurm-acp" }
 signal-hook.workspace = true
 thurm-remote.workspace = true
+thurm-iroh.workspace = true
 thurm-direct.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -28,6 +29,8 @@ toml.workspace = true
 toml_edit.workspace = true
 dirs.workspace = true
 base64.workspace = true
+crossbeam-channel.workspace = true
+sha2 = "0.11"
 qrcode.workspace = true
 rustls.workspace = true
 webpki-roots = "1"
