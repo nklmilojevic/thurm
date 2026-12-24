@@ -2343,6 +2343,23 @@ enum PhonePairing {
         var unread: [Place: Access] = [:]
     }
 
+    /// The devices this Mac syncs its list of hosts with, as last read.
+    struct SyncWriters: Equatable, Sendable {
+        var list: [TrustedSyncWriter] = []
+        /// Whether the last read worked. An older list is only for display.
+        private(set) var isRead = false
+
+        mutating func take(_ answer: Result<[TrustedSyncWriter], RemoteCallError>) {
+            if case .success(let writers) = answer { list = writers }
+            isRead = (try? answer.get()) != nil
+        }
+
+        func add(to known: inout KnownDevices) {
+            known.devices += list.map { .init(name: $0.name, credential: .sync($0.pubkey)) }
+            if !isRead { known.unread[.mac, default: []].insert(.sync) }
+        }
+    }
+
     /// A device with an SSH key on a remote host (`paired_devices`).
     struct RemoteKey: Equatable, Sendable {
         var device: String
@@ -2558,9 +2575,11 @@ enum PhonePairing {
             return nil
         }
 
-        var syncFailed: Bool {
+        /// Adding the same key again can finish what is left.
+        var needsAnotherTry: Bool {
             if case .failed = sync { return true }
-            return false
+            if case .addedWithWarning = ssh { return true }
+            return state == .failed
         }
 
         /// Nothing more happens here: what had not finished failed for `why`.
@@ -3035,8 +3054,7 @@ struct PairPhoneSheet: View {
     @State private var localSyncKey: String?
     @State private var localDaemonID: String?
     @State private var trustForHostBookSync = true
-    @State private var trustedSyncWriters: [PhonePairing.TrustedSyncWriter] = []
-    @State private var readSyncWriters = false
+    @State private var syncWriters = PhonePairing.SyncWriters()
     @State private var hostKeys: [String] = []
     @State private var loadingLocalData = true
     @State private var localDisplayName: String?
@@ -3056,6 +3074,11 @@ struct PairPhoneSheet: View {
     }
 
     private var macName: String { localDisplayName ?? host }
+
+    private var trustedSyncWriters: [PhonePairing.TrustedSyncWriter] {
+        get { syncWriters.list }
+        nonmutating set { syncWriters.list = newValue }
+    }
 
     private func payload(pair: PairingTicket? = nil) -> [String: Any] {
         let irohRoute = irohRoute
@@ -3831,8 +3854,7 @@ struct PairPhoneSheet: View {
                 return .init(place: place, name: name, credential: .iroh(peer.endpointId))
             }
         }
-        known.devices += trustedSyncWriters.map { .init(name: $0.name, credential: .sync($0.pubkey)) }
-        if !readSyncWriters { known.unread[.mac, default: []].insert(.sync) }
+        syncWriters.add(to: &known)
         add(iroh.status?.pairedPeers, at: .mac)
         for h in remoteHosts {
             let place = PhonePairing.Place.remote(h.name)
@@ -3897,7 +3919,7 @@ struct PairPhoneSheet: View {
         }, completion: { reports in
             addingPasted = false
             pastedHosts = reports
-            if !reports.contains(where: { $0.state == .failed || $0.syncFailed }) { deviceKey = "" }
+            if !reports.contains(where: \.needsAnotherTry) { deviceKey = "" }
         })
     }
 
@@ -4026,10 +4048,7 @@ struct PairPhoneSheet: View {
 
     private func loadTrustedSyncWriters(then done: @escaping @MainActor @Sendable () -> Void = {}) {
         PhonePairing.requestTrustedSyncWriters(on: localHost) { result in
-            if case .success(let writers) = result {
-                trustedSyncWriters = writers
-                readSyncWriters = true
-            }
+            syncWriters.take(result)
             done()
         }
     }

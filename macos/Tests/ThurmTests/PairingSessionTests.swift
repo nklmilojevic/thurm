@@ -861,6 +861,8 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(steps, ["namesake mac", "ssh mac"], "the cleanup would undo the rest")
         XCTAssertEqual(reports?.first?.added, .ssh)
         XCTAssertEqual(reports?.map(\.canRemove), [true, false])
+        XCTAssertEqual(reports?.first?.needsAnotherTry, true, "a pasted key stays, to finish the cleanup")
+        XCTAssertEqual(submit(remotes: [])?.first?.needsAnotherTry, false)
     }
 
     private func settle(
@@ -890,6 +892,24 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(removals, 1)
         let kept = await settle(request(replace: true), now: other) { "still there" }
         XCTAssertEqual(kept, .failure(RemoteCallError("still there")))
+    }
+
+    func testAFailedReadOfTheSyncDevicesIsNotAnswerEnough() async {
+        routes.trustSync = true
+        var writers = PhonePairing.SyncWriters()
+        func reread() async -> Result<PhonePairing.SettledName, RemoteCallError>? {
+            var now = PhonePairing.KnownDevices()
+            writers.add(to: &now)
+            return await settle(request(), now: now)
+        }
+        let iPad = PhonePairing.TrustedSyncWriter(name: "iPad", pubkey: keyLine("iPad").sec1)
+        writers.take(.success([iPad]))
+        let fresh = await reread()
+        XCTAssertEqual(fresh, .success(.init()))
+        writers.take(.failure(RemoteCallError("no answer")))
+        XCTAssertEqual(writers.list, [iPad], "still shown")
+        let failed = await reread()
+        XCTAssertEqual(failed, .failure(RemoteCallError("The devices paired with this Mac could not be read.")))
     }
 
     func testAPhoneWithAKeyIsRevokedOnlyOnceItsKeyIsReplaced() async {
