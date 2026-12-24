@@ -2543,6 +2543,26 @@ enum PhonePairing {
         case failed(String)
     }
 
+    /// `authorize_device`. Another key under the name goes only when the user agreed to that.
+    static func remoteSSHRequest(line: String, on host: String, mayReplace: Bool) -> String {
+        JSON.encode(["op": "authorize_device", "name": host, "key": line, "replace": mayReplace])
+    }
+
+    /// `replaces`: another key there has the name, and the user agreed to replace it.
+    static func remoteSSHOutcome(_ answer: Any?, line: String, on host: String, replaces: Bool) -> RemoteSSHAuthOutcome {
+        guard let r = answer as? [String: Any] else { return .failed("no answer") }
+        guard let error = r["error"] else { return jsonString(r["warning"]).map { .cleanupPending($0) } ?? .added }
+        if jsonBool(r["would_replace"]) == true, let device = parseDeviceKey(line)?.device {
+            return .failed(nameTaken(device, on: host))
+        }
+        guard jsonBool(r["not_writable"]) == true else { return .failed(jsonString(error) ?? "no answer") }
+        let step = replaces ? "Replace the key that has this name with it." : "Add the key there."
+        if let nix = jsonString(r["nixos"]) {
+            return .manual("Its keys are managed by its NixOS configuration. \(step)", text: nix)
+        }
+        return .manual("Its authorized_keys is read-only. \(step)", text: jsonString(r["line"]) ?? line)
+    }
+
     /// Adds a phone on this Mac and on the remote hosts of its code:
     /// - Writes local `authorized_keys` only when `localHasSSH`, and authorizes the local Iroh peer
     ///   only when `localHasIroh`, after any cleanup of a replaced SSH key.
@@ -2887,6 +2907,8 @@ struct PairPhoneSheet: View {
     var runAppearanceTasks: Bool = true
     /// `iroh.listen.relay_url`, which pairing goes through too.
     var relayURL: String?
+    /// `iroh.listen.discovery`: phones find this Mac's endpoint without knowing its relay.
+    var irohDiscovery = true
     /// Turns `iroh.listen.enabled` on.
     var enableIroh: () -> Void = {}
     @StateObject var session = PairingSession()
@@ -2903,6 +2925,8 @@ struct PairPhoneSheet: View {
     @State private var addingPasted = false
     @State private var pastedHosts: [PhonePairing.HostReport] = []
     @State private var turningOnIroh = false
+    /// The relay a phone needs did not come in time.
+    @State private var relayOverdue = false
     @State private var removing = false
     @State private var devices: [PhonePairing.Device] = []
     /// How the last revocation went.
@@ -2949,7 +2973,7 @@ struct PairPhoneSheet: View {
     private var macName: String { localDisplayName ?? host }
 
     private func payload(pair: PairingTicket? = nil) -> [String: Any] {
-        let irohRoute = iroh.status?.pairingRoute
+        let irohRoute = irohRoute
         return PhonePairing.payloadObject(
             name: macName, host: host, port: port,
             user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
@@ -3003,14 +3027,29 @@ struct PairPhoneSheet: View {
             hostKeys: hostKeys,
             tailnet: tailscale.status?.pairingURL,
             plain: tailscale.status?.pairingPlain ?? [],
-            irohEndpointId: iroh.status?.pairingRoute?.endpointId
+            irohEndpointId: irohRoute?.endpointId
         )
+    }
+
+    private var irohRoute: (endpointId: String, relayUrl: String?)? {
+        iroh.status?.pairingRoute(discovery: irohDiscovery)
+    }
+
+    private var missingRelay: Bool {
+        iroh.status?.pairingRoute != nil && irohRoute == nil
+    }
+
+    static let noRelay = "Iroh has no relay connection, and your phone needs one because discovery is off. Check the relay, or turn on discovery in Settings \u{203A} Remotes."
+
+    private var irohError: String? {
+        iroh.failure ?? iroh.status?.error ?? (missingRelay ? Self.noRelay : nil)
     }
 
     private var reach: PairingReach {
         PairingReach.evaluate(
             hasTailnet: localHasTailnet, hasIroh: localHasIroh, hasSSH: localHasSSH,
             remoteLogin: remoteLogin, cliReady: cliReady, customAddress: customAddress,
+            awaitingRelay: missingRelay && !relayOverdue,
             loading: loadingLocalData || loadingHost || (iroh.status == nil && iroh.unavailable == nil && iroh.failure == nil)
                 || (tailscale.status == nil && tailscale.unavailable == nil && tailscale.failure == nil))
     }
@@ -3051,10 +3090,16 @@ struct PairPhoneSheet: View {
         )
     }
 
+    /// What the phone is sent, with the routes it was made from.
+    private struct Offer: Equatable {
+        var payload: String
+        var routes: PhonePairing.Routes
+    }
+
     var body: some View {
         let currentQRKey = qrPayloadKey
         let manualKey = manualCodeKey
-        let offer = hasPayload ? JSON.encode(payload(), sorted: true) : nil
+        let offer = hasPayload ? Offer(payload: JSON.encode(payload(), sorted: true), routes: routes) : nil
         PairingPanel(
             phase: session.phase,
             code: code,
@@ -3062,7 +3107,7 @@ struct PairPhoneSheet: View {
             relay: relayURL.flatMap { URL(string: $0)?.host() },
             canTurnOnIroh: canTurnOnIroh,
             turningOnIroh: turningOnIroh,
-            irohError: iroh.failure ?? iroh.status?.error,
+            irohError: irohError,
             secondDevice: session.secondDevice,
             removing: removing,
             actions: .init(
@@ -3084,7 +3129,7 @@ struct PairPhoneSheet: View {
             announce(session.phase.announcement(secondDevice: session.secondDevice))
         }
         .onChange(of: offer, initial: true) { _, offer in
-            if let offer { session.offer(offer) }
+            if let offer { session.offer(offer.payload, routes: offer.routes) }
         }
         .onChange(of: session.secondDevice) { _, second in
             if second, let warning = session.phase.secondDeviceWarning { announce(warning) }
@@ -3136,6 +3181,19 @@ struct PairPhoneSheet: View {
             guard !Task.isCancelled else { return }
             fullQRCache.apply(outcome)
         }
+        .task {
+            guard runAppearanceTasks else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { iroh.pollStatus() }
+            }
+        }
+        .task(id: missingRelay) {
+            relayOverdue = false
+            guard missingRelay else { return }
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled { relayOverdue = true }
+        }
         .task(id: turningOnIroh) {
             guard turningOnIroh else { return }
             for _ in 0..<20 where !localHasIroh {
@@ -3148,7 +3206,7 @@ struct PairPhoneSheet: View {
         .onAppear {
             guard runAppearanceTasks else { return }
             session.start(relayURL: relayURL, host: .init(
-                routes: { routes }, known: knownDevices(for:routes:), register: register))
+                known: knownDevices(for:routes:), register: register))
             checkRemoteLogin()
             checkCLI()
             loadLocalSyncIdentity()
@@ -3220,7 +3278,7 @@ struct PairPhoneSheet: View {
     }
 
     private var localHasIroh: Bool {
-        iroh.status?.pairingRoute != nil
+        irohRoute != nil
     }
 
     // MARK: Sections under the code
@@ -4001,31 +4059,20 @@ struct PairPhoneSheet: View {
         mayReplace: Bool,
         completion: @escaping @MainActor @Sendable (PhonePairing.RemoteSSHAuthOutcome) -> Void
     ) {
-        let requestJSON = JSON.encode(["op": "authorize_device", "name": host.name, "key": line])
+        let requestJSON = PhonePairing.remoteSSHRequest(line: line, on: host.name, mayReplace: mayReplace)
         DispatchQueue.global(qos: .userInitiated).async {
             let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
-                    if let r, r["error"] == nil {
-                        loadDevices(on: host.name)
-                        if let warning = jsonString(r["warning"]) {
-                            completion(.cleanupPending(warning))
-                        } else {
-                            completion(.added)
-                        }
-                    } else if let r, jsonBool(r["not_writable"]) == true {
-                        let device = PhonePairing.parseDeviceKey(line)?.device
-                        let replaces = mayReplace && remoteDevices[host.name]?.contains { $0.device == device } == true
-                        let step = replaces ? "Replace the key that has this name with it." : "Add the key there."
-                        if let nix = jsonString(r["nixos"]) {
-                            completion(.manual("Its keys are managed by its NixOS configuration. \(step)", text: nix))
-                        } else {
-                            completion(.manual("Its authorized_keys is read-only. \(step)", text: jsonString(r["line"]) ?? line))
-                        }
-                    } else {
-                        completion(.failed(jsonString(r?["error"]) ?? "no answer"))
+                    let device = PhonePairing.parseDeviceKey(line)?.device
+                    let outcome = PhonePairing.remoteSSHOutcome(
+                        responseJSON.flatMap(JSON.decode), line: line, on: host.name,
+                        replaces: mayReplace && remoteDevices[host.name]?.contains { $0.device == device } == true)
+                    switch outcome {
+                    case .added, .cleanupPending: loadDevices(on: host.name)
+                    case .manual, .failed: break
                     }
+                    completion(outcome)
                 }
             }
         }

@@ -428,6 +428,7 @@ private struct RemoteHostSheets: ViewModifier {
                         remotes: remotes,
                         relayURL: (store.setting("iroh.listen.relay_url")?.value as? String)
                             .flatMap(PhonePairing.validIrohRelayURL),
+                        irohDiscovery: store.setting("iroh.listen.discovery")?.value as? Bool ?? true,
                         enableIroh: { store.commit("iroh.listen.enabled", true) }
                     )
                 }

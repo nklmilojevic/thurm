@@ -12,7 +12,9 @@ enum PairingReach: Equatable, Sendable {
     case unreachable
 
     static func evaluate(hasTailnet: Bool, hasIroh: Bool, hasSSH: Bool, remoteLogin: Bool?, cliReady: Bool?,
-                         customAddress: Bool = false, loading: Bool) -> PairingReach {
+                         customAddress: Bool = false, awaitingRelay: Bool = false, loading: Bool) -> PairingReach {
+        // A phone added now would never learn of the Iroh route.
+        if awaitingRelay { return .checking }
         if hasTailnet || hasIroh { return .reachable }
         if hasSSH && remoteLogin == true { return cliReady == false ? .needsCLI : .reachable }
         if hasSSH && remoteLogin == false && customAddress { return .unconfirmed }
@@ -45,8 +47,7 @@ extension PairingPhase {
 
     var title: String {
         switch self {
-        // In place of the usual line, so the code does not move.
-        case .preparing(.phoneLeft), .ready(_, _, _, notice: .phoneLeft): return "The phone disconnected. Scan again."
+        case .preparing(.phoneLeft), .ready(_, _, _, notice: .phoneLeft): return "The phone disconnected"
         case .preparing, .ready: return "Scan with Thurm on your iPhone or iPad"
         case .offline: return "Scan, then paste the key the app shows"
         case .connected(nil), .reconnecting: return "Continue on your iPhone or iPad"
@@ -73,6 +74,8 @@ extension PairingPhase {
 
     var detail: [String] {
         switch self {
+        case .preparing(.phoneLeft), .ready(_, _, _, notice: .phoneLeft):
+            return ["Return to Thurm on it to continue, or scan again."]
         case .preparing, .ready, .connected(nil), .reconnecting, .adding: return []
         case .offline: return ["The pairing relay could not be reached."]
         case .connected(let taken?): return ["Another device here is already named \(taken)."]

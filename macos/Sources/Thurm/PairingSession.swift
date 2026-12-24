@@ -31,7 +31,8 @@ enum PairingEvent: Equatable, Sendable {
     enum End: String, Sendable { case offline, twoDevices = "two_devices", broken }
 
     case code(PairingTicket, shownFor: TimeInterval)
-    case connected
+    /// A phone presented the code. `offer` is the id of the payload it was sent.
+    case connected(offer: UInt64?)
     case request(PairingRequest)
     /// It left before approval. `connected` (it is back) or a new code follows.
     case disconnected
@@ -45,7 +46,7 @@ enum PairingEvent: Equatable, Sendable {
         case "code":
             guard let ticket = PairingTicket(json: d["pair"]) else { return nil }
             self = .code(ticket, shownFor: TimeInterval(jsonInt(d["shown_for"]) ?? 240))
-        case "connected": self = .connected
+        case "connected": self = .connected(offer: (d["offer"] as? NSNumber)?.uint64Value)
         case "request":
             guard let id = (d["request"] as? NSNumber)?.uint64Value,
                   let registration = jsonString(d["registration"]),
@@ -74,7 +75,7 @@ struct PairingRequest: Equatable, Sendable {
 enum PairingCommand: Equatable, Sendable {
     case newCode
     /// The payload (a JSON object) that the phone gets when it connects.
-    case offer(String)
+    case offer(UInt64, String)
     case ask(UInt64)
     case nameTaken(UInt64, suggested: String)
     case approve(UInt64)
@@ -91,7 +92,7 @@ enum PairingCommand: Equatable, Sendable {
         }
         switch self {
         case .newCode: return JSON.encode(["cmd": "new_code"])
-        case .offer(let payload): return #"{"cmd":"offer","payload":\#(payload)}"#
+        case .offer(let id, let payload): return #"{"cmd":"offer","id":\#(id),"payload":\#(payload)}"#
         case .ask(let id): return JSON.encode(["cmd": "ask", "request": id])
         case .nameTaken(let id, let suggested):
             return JSON.encode(["cmd": "name_taken", "request": id, "suggested": suggested])
@@ -303,8 +304,6 @@ enum PairingPhase: Equatable, Sendable {
 final class PairingSession: ObservableObject {
     /// What the sheet does for the session.
     struct Host {
-        /// The hosts and routes in the code on screen.
-        var routes: @MainActor () -> PhonePairing.Routes
         /// Devices the user already paired with the hosts of these routes.
         var known: @MainActor (_ registration: String, PhonePairing.Routes) async -> PhonePairing.KnownDevices
         var register: @MainActor (
@@ -321,7 +320,9 @@ final class PairingSession: ObservableObject {
     @Published private(set) var hasOffer = false
     /// The payload is too long for the endpoint; only a link can carry it.
     @Published private(set) var offerRefused = false
-    private var offered: String?
+    private var offered: Offer?
+    /// The routes in every payload a phone may have been sent, by offer id.
+    private var offers: [UInt64: PhonePairing.Routes] = [:]
     /// How long a phone that dropped off may take to be back, or its new code to come.
     private let patience: Duration
     private let open: PairingChannelOpener
@@ -329,12 +330,18 @@ final class PairingSession: ObservableObject {
     private let channel = ChannelBox()
     private var host: Host?
     private var relayURL: String?
-    /// The code's routes when the phone connected: what it scanned, and what a yes grants.
+    /// The routes in the payload the phone was sent: what it confirmed, and what a yes grants.
     private var routes: PhonePairing.Routes?
     private var request: UInt64?
     /// Events of an endpoint that was replaced are ignored.
     private var generation = 0
     private var closed = false
+
+    private struct Offer {
+        var id: UInt64
+        var payload: String
+        var routes: PhonePairing.Routes
+    }
 
     /// Set and read on `queue` only.
     private final class ChannelBox: @unchecked Sendable { var channel: PairingChannel? }
@@ -383,17 +390,19 @@ final class PairingSession: ObservableObject {
         sendOffer()
     }
 
-    /// Sets what a phone learns about the hosts when it connects.
-    func offer(_ payload: String) {
-        guard payload != offered, !closed else { return }
-        offered = payload
+    /// Sets what a phone learns about the hosts when it connects, and the routes that stands for.
+    func offer(_ payload: String, routes: PhonePairing.Routes) {
+        guard payload != offered?.payload || routes != offered?.routes, !closed else { return }
+        let offer = Offer(id: (offered?.id ?? 0) + 1, payload: payload, routes: routes)
+        offers[offer.id] = routes
+        offered = offer
         sendOffer()
     }
 
     private func sendOffer() {
         guard let offered, host != nil else { return }
-        send(.offer(offered)) { [weak self] ok in
-            guard let self, self.offered == offered else { return }
+        send(.offer(offered.id, offered.payload)) { [weak self] ok in
+            guard let self, self.offered?.id == offered.id else { return }
             self.hasOffer = ok
             self.offerRefused = !ok
         }
@@ -412,9 +421,10 @@ final class PairingSession: ObservableObject {
         guard !closed else { return }
         phase = phase.after(event)
         switch event {
-        case .connected:
+        case .connected(let offer):
             request = nil
-            routes = host?.routes()
+            // Without an offer it went by a link, which carries the payload itself.
+            if let offer { routes = offers[offer] } else { routes = offered?.routes }
         case .request(let request): review(request)
         case .code, .disconnected, .ended: request = nil
         case .secondDevice: secondDevice = true
@@ -425,7 +435,13 @@ final class PairingSession: ObservableObject {
         guard case .connected = phase else { return }
         phase = .connected()
         request = asked.id
-        guard let host, let routes else { return }
+        guard let host else { return }
+        guard let routes else {
+            request = nil
+            let why = "This Mac lost track of the hosts it offered. Try again with a new code."
+            phase = .problem(.refused(why))
+            return send(.fail(asked.id, why))
+        }
         Task {
             let known = await host.known(asked.registration, routes)
             guard request == asked.id, !closed else { return }

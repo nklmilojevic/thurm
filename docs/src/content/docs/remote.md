@@ -201,7 +201,10 @@ change access that your tailnet policy gives.
 - If another device already has the phone's name, choose on the phone to use a
   new name or to replace the other device. Replacing revokes the other device.
 - A new code works for up to five minutes, and the sheet renews it while it is
-  open. A phone that loses its connection can use its code again.
+  open. If the phone disconnects before you answer, return to Thurm on the phone to
+  continue, or scan again.
+- If `iroh.listen.discovery` is off, the sheet offers Iroh only after `thurmd`
+  connects to a relay.
 - If two devices use the same code before you click **Allow**, neither is added.
   If the second one comes later, your phone is still added and the sheet warns
   you. If that phone is not yours, click **Remove**.

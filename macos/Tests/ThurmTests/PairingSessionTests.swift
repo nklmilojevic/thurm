@@ -1,4 +1,5 @@
 import CryptoKit
+import SwiftUI
 import XCTest
 @testable import Thurm
 
@@ -21,7 +22,15 @@ private final class FakeChannel: PairingChannel, @unchecked Sendable {
         return body()
     }
 
-    var commands: [PairingCommand] { locked { sent } }
+    /// Without the offers.
+    var commands: [PairingCommand] {
+        locked { sent.filter { if case .offer = $0 { return false } else { return true } } }
+    }
+
+    var offers: [PairingCommand] {
+        locked { sent.filter { if case .offer = $0 { return true } else { return false } } }
+    }
+
     var stopCount: Int { locked { stops } }
     var openCount: Int { locked { opened } }
     var ranOnMain: Bool { locked { calledOnMain } }
@@ -116,12 +125,13 @@ final class PairingSessionTests: XCTestCase {
     private func session(_ channel: FakeChannel) -> PairingSession {
         let session = PairingSession(patience: .milliseconds(50), open: channel.opener())
         session.start(relayURL: nil, host: .init(
-            routes: { self.routes }, known: { _, _ in self.known },
+            known: { _, _ in self.known },
             register: { approval, onHost, onDone in
                 self.registered.append(approval)
                 self.onHost = onHost
                 self.onDone = onDone
             }))
+        session.offer("{}", routes: routes)
         return session
     }
 
@@ -139,7 +149,7 @@ final class PairingSessionTests: XCTestCase {
                             _ request: PairingRequest? = nil) async -> PairingApproval? {
         await wait("the endpoint", until: { channel.openCount > 0 })
         channel.emit(.code(ticket(), shownFor: 240))
-        channel.emit(.connected)
+        channel.emit(.connected(offer: 1))
         channel.emit(.request(request ?? self.request()))
         await wait("approval") { if case .approval = session.phase { return true } else { return false } }
         guard case .approval(let approval, _) = session.phase else { return nil }
@@ -158,7 +168,7 @@ final class PairingSessionTests: XCTestCase {
 
         for open in [.preparing(), ready, .connected(), .reconnecting, approval] as [PairingPhase] {
             XCTAssertEqual(open.after(.code(next, shownFor: 200), now: now), open == .reconnecting ? left : renewed)
-            XCTAssertEqual(open.after(.connected), .connected())
+            XCTAssertEqual(open.after(.connected(offer: 1)), .connected())
             XCTAssertEqual(open.after(.disconnected), .reconnecting)
             XCTAssertEqual(open.after(.secondDevice), open)
             XCTAssertEqual(open.after(.ended(.offline)), .offline)
@@ -172,7 +182,7 @@ final class PairingSessionTests: XCTestCase {
             .removed(PairingRemoval(device: "iPhone")), .problem(.twoDevices),
         ]
         for phase in settled {
-            for event in [.code(next, shownFor: 200), .connected, .disconnected, .ended(.offline)] as [PairingEvent] {
+            for event in [.code(next, shownFor: 200), .connected(offer: 1), .disconnected, .ended(.offline)] as [PairingEvent] {
                 XCTAssertEqual(phase.after(event, now: now), phase)
             }
         }
@@ -186,7 +196,8 @@ final class PairingSessionTests: XCTestCase {
         guard case .code(let ticket, 240)? = PairingEvent(json: code) else { return XCTFail("no code") }
         XCTAssertEqual(ticket.json as? [String: String], ["id": phoneId, "relay": "https://r.example/", "secret": secret])
         XCTAssertFalse("\(ticket)".contains(secret))
-        XCTAssertEqual(PairingEvent(json: #"{"event":"connected"}"#), .connected)
+        XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":3}"#), .connected(offer: 3))
+        XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":null}"#), .connected(offer: nil))
         XCTAssertEqual(PairingEvent(json: #"{"event":"disconnected"}"#), .disconnected)
         XCTAssertEqual(PairingEvent(json: #"{"event":"second_device"}"#), .secondDevice)
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"two_devices"}"#), .ended(.twoDevices))
@@ -202,7 +213,7 @@ final class PairingSessionTests: XCTestCase {
     func testCommandsEncodeAsDocumented() {
         func decoded(_ command: PairingCommand) -> NSDictionary? { JSON.decode(command.json) as? NSDictionary }
         XCTAssertEqual(decoded(.newCode), ["cmd": "new_code"])
-        XCTAssertEqual(decoded(.offer(#"{"v":1}"#)), ["cmd": "offer", "payload": ["v": 1]])
+        XCTAssertEqual(decoded(.offer(3, #"{"v":1}"#)), ["cmd": "offer", "id": 3, "payload": ["v": 1]])
         XCTAssertEqual(decoded(.ask(7)), ["cmd": "ask", "request": 7])
         XCTAssertEqual(decoded(.approve(7)), ["cmd": "approve", "request": 7])
         XCTAssertEqual(decoded(.decline(7)), ["cmd": "decline", "request": 7])
@@ -237,20 +248,20 @@ final class PairingSessionTests: XCTestCase {
     func testTheOfferReachesEveryEndpointBeforeACodeCanShow() async {
         let channel = FakeChannel()
         let session = PairingSession(open: channel.opener())
-        session.offer(#"{"v":1}"#)
+        session.offer(#"{"v":1}"#, routes: routes)
         XCTAssertFalse(session.hasOffer)
-        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { _, _ in .init() }, register: { _, _, _ in }))
+        session.start(relayURL: nil, host: .init(known: { _, _ in .init() }, register: { _, _, _ in }))
         await wait("the offer") { session.hasOffer }
-        session.offer(#"{"v":1}"#)
-        session.offer(#"{"v":1,"name":"Mac"}"#)
-        await wait("the change") { channel.commands.count == 2 }
-        XCTAssertEqual(channel.commands, [.offer(#"{"v":1}"#), .offer(#"{"v":1,"name":"Mac"}"#)])
+        session.offer(#"{"v":1}"#, routes: routes)
+        session.offer(#"{"v":1,"name":"Mac"}"#, routes: routes)
+        await wait("the change") { channel.offers.count == 2 }
+        XCTAssertEqual(channel.offers, [.offer(1, #"{"v":1}"#), .offer(2, #"{"v":1,"name":"Mac"}"#)])
         channel.hold { if case .offer = $0 { return true } else { return false } }
         channel.emit(.ended(.offline))
         await wait("offline") { session.phase == .offline }
         session.restart()
-        await wait("the offer again") { channel.commands.count == 3 }
-        XCTAssertEqual(channel.commands.last, .offer(#"{"v":1,"name":"Mac"}"#))
+        await wait("the offer again") { channel.offers.count == 3 }
+        XCTAssertEqual(channel.offers.last, .offer(2, #"{"v":1,"name":"Mac"}"#))
         channel.emit(.code(ticket(), shownFor: 240))
         await wait("the code") { session.phase.ticket != nil }
         XCTAssertFalse(session.hasOffer, "the new endpoint has not taken it yet")
@@ -262,7 +273,6 @@ final class PairingSessionTests: XCTestCase {
         let channel = FakeChannel()
         channel.refuseOffers()
         let session = session(channel)
-        session.offer(#"{"v":1}"#)
         await wait("the refusal") { session.offerRefused }
         channel.emit(.code(ticket(), shownFor: 240))
         await wait("the code") { session.phase.ticket != nil }
@@ -323,7 +333,7 @@ final class PairingSessionTests: XCTestCase {
         channel.emit(.disconnected)
         channel.emit(.code(next, shownFor: 240))
         await wait("the code to return") { session.phase.ticket == next }
-        XCTAssertEqual(session.phase.title, "The phone disconnected. Scan again.")
+        XCTAssertEqual(session.phase.title, "The phone disconnected")
         XCTAssertTrue(registered.isEmpty)
     }
 
@@ -438,7 +448,7 @@ final class PairingSessionTests: XCTestCase {
         _ = await toApproval(session, channel)
         channel.emit(.disconnected)
         await wait("the drop") { session.phase == .reconnecting }
-        channel.emit(.connected)
+        channel.emit(.connected(offer: 1))
         channel.emit(.request(request(8, device: "iPhone-2")))
         await wait("the new question") {
             if case .approval(let approval, _) = session.phase { return approval.request == 8 } else { return false }
@@ -448,20 +458,66 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(registered.map(\.device), ["iPhone-2"])
     }
 
-    func testAYesGrantsWhatTheCodeHeldWhenThePhoneConnected() async {
+    /// The hosts a yes adds the phone to, when the hosts change before the session hears that a
+    /// phone connected with `offer`.
+    private func granted(offer: UInt64?) async -> [String]? {
+        registered = []
         routes.remotes = [remote("devbox")]
         let channel = FakeChannel()
         let session = session(channel)
-        await wait("the endpoint") { channel.openCount > 0 }
-        channel.emit(.code(ticket(), shownFor: 240))
-        channel.emit(.connected)
-        await wait("the phone") { session.phase == .connected() }
         routes.remotes.append(remote("late"))
+        session.offer("{}", routes: routes)
+        await wait("both offers") { channel.offers.count == 2 }
+        channel.emit(.code(ticket(), shownFor: 240))
+        channel.emit(.connected(offer: offer))
+        await wait("the phone") { session.phase == .connected() }
+        routes.remotes.append(remote("later"))
+        session.offer("{}", routes: routes)
         channel.emit(.request(request()))
         await wait("approval") { if case .approval = session.phase { return true } else { return false } }
         session.allow()
         await wait("registration") { !registered.isEmpty }
-        XCTAssertEqual(registered.first?.routes.remoteNames, ["devbox"])
+        return registered.first?.routes.remoteNames
+    }
+
+    func testAYesGrantsWhatThePhoneWasSent() async {
+        let first = await granted(offer: 1), second = await granted(offer: 2), link = await granted(offer: nil)
+        XCTAssertEqual(first, ["devbox"], "sent before the change")
+        XCTAssertEqual(second, ["devbox", "late"])
+        XCTAssertEqual(link, ["devbox", "late"], "it went by a link")
+    }
+
+    func testAnUnknownOfferGrantsNothing() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        await wait("the endpoint") { channel.openCount > 0 }
+        channel.emit(.connected(offer: 9))
+        channel.emit(.request(request()))
+        await wait("the failure") { channel.commands.count == 1 }
+        guard case .problem(.refused(let why)) = session.phase else { return XCTFail("\(session.phase)") }
+        XCTAssertEqual(channel.commands, [.fail(7, why)])
+    }
+
+    func testARemoteKeyIsReplacedOnlyWhenTheUserAgreed() throws {
+        let line = keyLine("iPhone").line
+        for agreed in [true, false] {
+            let request = JSON.decode(PhonePairing.remoteSSHRequest(line: line, on: "devbox", mayReplace: agreed))
+            XCTAssertEqual(request as? NSDictionary,
+                           ["op": "authorize_device", "name": "devbox", "key": line, "replace": agreed])
+        }
+        func outcome(_ json: String?, replaces: Bool = false) -> PhonePairing.RemoteSSHAuthOutcome {
+            PhonePairing.remoteSSHOutcome(json.flatMap(JSON.decode), line: line, on: "devbox", replaces: replaces)
+        }
+        XCTAssertEqual(outcome(#"{"error":"another key has the name","would_replace":true}"#),
+                       .failed(PhonePairing.nameTaken("iPhone", on: "devbox")))
+        XCTAssertEqual(outcome(#"{"device":"iPhone","replaced":false}"#), .added)
+        XCTAssertEqual(outcome(#"{"device":"iPhone","warning":"later"}"#), .cleanupPending("later"))
+        XCTAssertEqual(outcome(#"{"error":"no route"}"#), .failed("no route"))
+        XCTAssertEqual(outcome(nil), .failed("no answer"))
+        XCTAssertEqual(outcome(#"{"error":"read-only","not_writable":true,"line":"L","nixos":null}"#, replaces: true),
+                       .manual("Its authorized_keys is read-only. Replace the key that has this name with it.", text: "L"))
+        XCTAssertEqual(outcome(#"{"error":"read-only","not_writable":true,"line":"L","nixos":"N"}"#),
+                       .manual("Its keys are managed by its NixOS configuration. Add the key there.", text: "N"))
     }
 
     func testATakenNameIsSettledOnThePhone() async {
@@ -469,7 +525,7 @@ final class PairingSessionTests: XCTestCase {
         let channel = FakeChannel()
         let session = session(channel)
         await wait("the endpoint") { channel.openCount > 0 }
-        channel.emit(.connected)
+        channel.emit(.connected(offer: 1))
         channel.emit(.request(request()))
         await wait("the name") { session.phase == .connected(nameTaken: "iPhone") }
         await wait("the suggestion") { !channel.commands.isEmpty }
@@ -484,7 +540,7 @@ final class PairingSessionTests: XCTestCase {
         let channel = FakeChannel()
         let session = session(channel)
         await wait("the endpoint") { channel.openCount > 0 }
-        channel.emit(.connected)
+        channel.emit(.connected(offer: 1))
         channel.emit(.request(PairingRequest(id: 7, registration: "ssh-rsa AAAA me", replace: false, endpointId: phoneId)))
         await wait("the failure") { channel.commands.count == 1 }
         guard case .problem(.refused(let why)) = session.phase else { return XCTFail("\(session.phase)") }
@@ -493,7 +549,7 @@ final class PairingSessionTests: XCTestCase {
 
     func testWithoutAnEndpointTheOldCodeShows() async {
         let session = PairingSession(open: { _, _ in nil })
-        session.start(relayURL: nil, host: .init(routes: { self.routes }, known: { _, _ in .init() }, register: { _, _, _ in }))
+        session.start(relayURL: nil, host: .init(known: { _, _ in .init() }, register: { _, _, _ in }))
         await wait("the fallback") { session.phase == .offline }
         XCTAssertNil(session.phase.ticket)
     }
@@ -517,7 +573,7 @@ final class PairingSessionTests: XCTestCase {
         session.close()
         await wait("stop") { channel.stopCount == 1 }
         let shown = session.phase
-        channel.emit(.connected)
+        channel.emit(.connected(offer: 1))
         await drainMain()
         XCTAssertEqual(session.phase, shown)
         XCTAssertTrue(registered.isEmpty)
@@ -848,6 +904,75 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(reach(tailnet: true, ssh: false, login: false), .reachable)
         XCTAssertEqual(PairingReach.evaluate(hasTailnet: false, hasIroh: false, hasSSH: true, remoteLogin: false,
                                              cliReady: true, customAddress: true, loading: false), .unconfirmed)
+        XCTAssertEqual(PairingReach.evaluate(hasTailnet: true, hasIroh: false, hasSSH: true, remoteLogin: true,
+                                             cliReady: true, awaitingRelay: true, loading: false), .checking)
+    }
+
+    func testWithoutDiscoveryIrohIsOfferedOnlyWithItsRelay() {
+        var status = IrohStatusModel(enabled: true, running: true, endpointId: phoneId)
+        XCTAssertNotNil(status.pairingRoute(discovery: true))
+        XCTAssertNil(status.pairingRoute(discovery: false))
+        status.relayUrl = "https://relay.example.com/"
+        XCTAssertEqual(status.pairingRoute(discovery: false)?.relayUrl, "https://relay.example.com/")
+    }
+
+    func testTheSheetOffersIrohAgainWhenItsRelayAppearsOrMoves() async {
+        var relay: String?
+        let iroh = IrohService(isConnected: { _ in true }, connectionEpoch: { _ in 1 }, sendRequest: { _, _, _, done in
+            done(["IrohStatus": ["enabled": true, "running": true, "endpoint_id": self.phoneId, "relay_url": relay ?? NSNull()] as [String: Any]])
+        }, loadClientEndpointId: { .failure(RemoteCallError("none")) })
+        iroh.refreshStatus()
+        let channel = FakeChannel()
+        let session = PairingSession(open: channel.opener())
+        session.start(relayURL: nil, host: .init(known: { _, _ in .init() }, register: { _, _, _ in }))
+        let loader = PairPhoneLoader(
+            loadLocalData: { .init(devices: [], hostKeys: ["SHA256:k"], localizedName: "MacBook") },
+            loadDefaultHostName: { "macbook.example.com" }, loadRemoteHosts: { [] })
+        let view = NSHostingView(rootView: PairPhoneSheet(
+            remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false, irohDiscovery: false, session: session, iroh: iroh))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .titled,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil }
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(channel.offers, [], "a phone could not find the endpoint")
+
+        func offered(_ url: String) -> UInt64? {
+            guard case .offer(let id, let payload)? = channel.offers.last,
+                  payload.replacingOccurrences(of: "\\/", with: "/").contains(url) else { return nil }
+            return id
+        }
+        relay = "https://one.example.com/"
+        iroh.pollStatus()
+        await wait("the relay") { offered("one.example.com") != nil }
+        let first = offered("one.example.com")
+        relay = "https://two.example.com/"
+        iroh.pollStatus()
+        await wait("the move") { offered("two.example.com") != nil }
+        XCTAssertNotEqual(offered("two.example.com"), first)
+    }
+
+    func testPollingFollowsTheRelayAndKeepsAFailureOnDisplay() {
+        var answers: [@MainActor @Sendable (Any?) -> Void] = []
+        let iroh = IrohService(isConnected: { _ in true }, connectionEpoch: { _ in 1 },
+                               sendRequest: { _, _, _, done in answers.append(done) },
+                               loadClientEndpointId: { .failure(RemoteCallError("none")) })
+        func answer(relay: String) {
+            answers.last?(["IrohStatus": ["enabled": true, "running": true, "endpoint_id": phoneId, "relay_url": relay]])
+        }
+        iroh.refreshStatus()
+        iroh.pollStatus()
+        XCTAssertEqual(answers.count, 1, "a slow answer is not given up for a newer question")
+        answer(relay: "https://one.example.com/")
+        iroh.failure = "Could not revoke iPhone."
+        iroh.pollStatus()
+        answer(relay: "https://two.example.com/")
+        XCTAssertEqual(iroh.status?.relayUrl, "https://two.example.com/")
+        XCTAssertEqual(iroh.failure, "Could not revoke iPhone.")
+        iroh.refreshStatus()
+        answer(relay: "https://two.example.com/")
+        XCTAssertNil(iroh.failure)
     }
 
     func testACodeNeedsOneWayInAnywhere() {

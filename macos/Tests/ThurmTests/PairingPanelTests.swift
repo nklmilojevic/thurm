@@ -84,6 +84,8 @@ final class PairingPanelTests: XCTestCase {
                                                    canTurnOnIroh: true) { _ in EmptyView() })),
             ("09-turning-on-iroh", AnyView(PairingPanel(phase: ready(), code: .unreachable, reach: .unreachable,
                                                        turningOnIroh: true) { _ in EmptyView() })),
+            ("09-no-relay", AnyView(PairingPanel(phase: ready(), code: .unreachable, reach: .unreachable,
+                                                irohError: PairPhoneSheet.noRelay) { _ in EmptyView() })),
             ("10-needs-cli", AnyView(PairingPanel(phase: ready(), code: .image(qr()), reach: .needsCLI) { _ in EmptyView() })),
             ("10-unconfirmed", AnyView(PairingPanel(phase: ready(), code: .image(qr()), reach: .unconfirmed) { _ in EmptyView() })),
             ("11-connected", AnyView(sheet(.connected()))),

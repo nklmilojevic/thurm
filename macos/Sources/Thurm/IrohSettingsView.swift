@@ -181,6 +181,11 @@ struct IrohStatusModel: Equatable, Sendable {
         guard running, let endpointId else { return nil }
         return (endpointId, relayUrl)
     }
+
+    /// The route to put in a pairing payload. Without discovery only a relay leads to the endpoint.
+    func pairingRoute(discovery: Bool) -> (endpointId: String, relayUrl: String?)? {
+        pairingRoute.flatMap { discovery || $0.relayUrl != nil ? $0 : nil }
+    }
 }
 
 /// Manages the local daemon's Iroh peer-to-peer QUIC status (`Request::IrohStatus`), peer
@@ -201,6 +206,8 @@ final class IrohService: ObservableObject {
     private let sendRequest: @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void
     private let loadClientEndpointId: @Sendable () -> Result<String, RemoteCallError>
     private var statusRequestGeneration: UInt64 = 0
+    /// The status request still to be answered.
+    private var pendingStatus: UInt64?
     private var clientIdGeneration: UInt64 = 0
 
     init(
@@ -235,6 +242,17 @@ final class IrohService: ObservableObject {
 
     /// Refreshes daemon Iroh status without repeating desktop client key lookup.
     func refreshStatus() {
+        requestStatus(keepsFailure: false)
+    }
+
+    /// Follows the listener, whose relay can appear or change at any time. Leaves alone an answer
+    /// that is still due, and a failure on display.
+    func pollStatus() {
+        guard pendingStatus == nil, isConnected(localHost) else { return }
+        requestStatus(keepsFailure: true)
+    }
+
+    private func requestStatus(keepsFailure: Bool) {
         statusRequestGeneration &+= 1
         let gen = statusRequestGeneration
         guard isConnected(localHost) else {
@@ -244,8 +262,11 @@ final class IrohService: ObservableObject {
             return
         }
         let epoch = connectionEpoch(localHost)
+        pendingStatus = gen
         sendRequest("IrohStatus", localHost, 10) { [weak self] resp in
-            self?.answered(resp, epoch: epoch, generation: gen)
+            guard let self else { return }
+            if self.pendingStatus == gen { self.pendingStatus = nil }
+            self.answered(resp, epoch: epoch, generation: gen, keepsFailure: keepsFailure)
         }
     }
 
@@ -423,7 +444,7 @@ final class IrohService: ObservableObject {
         }
     }
 
-    private func answered(_ resp: Any?, epoch: Int, generation: UInt64) {
+    private func answered(_ resp: Any?, epoch: Int, generation: UInt64, keepsFailure: Bool) {
         guard connectionEpoch(localHost) == epoch, isConnected(localHost) else {
             if !isConnected(localHost) {
                 status = nil
@@ -457,9 +478,9 @@ final class IrohService: ObservableObject {
             failure = "The daemon returned an unreadable Iroh status."
             return
         }
-        unavailable = nil
-        failure = nil
-        status = parsed
+        if unavailable != nil { unavailable = nil }
+        if failure != nil && !keepsFailure { failure = nil }
+        if status != parsed { status = parsed }
     }
 }
 
