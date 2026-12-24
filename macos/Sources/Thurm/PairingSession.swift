@@ -335,7 +335,8 @@ final class PairingSession: ObservableObject {
     /// The payload is too long for the endpoint; only a link can carry it.
     @Published private(set) var offerRefused = false
     private var offered: Offer?
-    /// The routes in every payload a phone may have been sent, by offer id.
+    private var lastOffer: UInt64 = 0
+    /// The routes in every payload a phone may have been sent, by offer id. Not the withdrawn ones.
     private var offers: [UInt64: PhonePairing.Routes] = [:]
     /// How long a phone that dropped off may take to be back, or its new code to come.
     private let patience: Duration
@@ -407,10 +408,20 @@ final class PairingSession: ObservableObject {
     /// Sets what a phone learns about the hosts when it connects, and the routes that stands for.
     func offer(_ payload: String, routes: PhonePairing.Routes) {
         guard payload != offered?.payload || routes != offered?.routes, !closed else { return }
-        let offer = Offer(id: (offered?.id ?? 0) + 1, payload: payload, routes: routes)
+        lastOffer += 1
+        let offer = Offer(id: lastOffer, payload: payload, routes: routes)
         offers[offer.id] = routes
         offered = offer
         sendOffer()
+    }
+
+    /// No route is left. The endpoint still has the payload, so a phone that gets it from now on is
+    /// refused; one that connected before keeps the routes it was sent.
+    func withdrawOffer() {
+        offered = nil
+        offers = [:]
+        hasOffer = false
+        offerRefused = false
     }
 
     private func sendOffer() {
@@ -452,7 +463,7 @@ final class PairingSession: ObservableObject {
         guard let host else { return }
         guard let routes else {
             request = nil
-            let why = "This Mac lost track of the hosts it offered. Try again with a new code."
+            let why = "The phone has no way to reach this Mac or its hosts right now. Try again with a new code."
             phase = .problem(.refused(why))
             return send(.fail(asked.id, why))
         }

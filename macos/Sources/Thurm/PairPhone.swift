@@ -3129,7 +3129,7 @@ struct PairPhoneSheet: View {
             announce(session.phase.announcement(secondDevice: session.secondDevice))
         }
         .onChange(of: offer, initial: true) { _, offer in
-            if let offer { session.offer(offer.payload, routes: offer.routes) }
+            if let offer { session.offer(offer.payload, routes: offer.routes) } else { session.withdrawOffer() }
         }
         .onChange(of: session.secondDevice) { _, second in
             if second, let warning = session.phase.secondDeviceWarning { announce(warning) }

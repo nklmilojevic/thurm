@@ -506,15 +506,28 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(link, ["devbox", "late"], "it went by a link")
     }
 
-    func testAnUnknownOfferGrantsNothing() async {
+    func testAWithdrawnOrUnknownOfferGrantsNothing() async {
+        for offer in [1, 9, nil] as [UInt64?] {
+            let channel = FakeChannel()
+            let session = session(channel)
+            await wait("the offer") { session.hasOffer }
+            if offer != 9 { session.withdrawOffer() }
+            channel.emit(.connected(offer: offer))
+            channel.emit(.request(request()))
+            await wait("the failure") { channel.commands.count == 1 }
+            guard case .problem(.refused(let why)) = session.phase else { return XCTFail("\(session.phase)") }
+            XCTAssertEqual(channel.commands, [.fail(7, why)])
+        }
+    }
+
+    func testAPhoneUnderReviewKeepsWhatItWasSentWhenTheOfferIsWithdrawn() async {
         let channel = FakeChannel()
         let session = session(channel)
-        await wait("the endpoint") { channel.openCount > 0 }
-        channel.emit(.connected(offer: 9))
-        channel.emit(.request(request()))
-        await wait("the failure") { channel.commands.count == 1 }
-        guard case .problem(.refused(let why)) = session.phase else { return XCTFail("\(session.phase)") }
-        XCTAssertEqual(channel.commands, [.fail(7, why)])
+        let approval = await toApproval(session, channel)
+        session.withdrawOffer()
+        session.allow()
+        await wait("registration") { !registered.isEmpty }
+        XCTAssertEqual(registered, [approval].compactMap { $0 })
     }
 
     func testARemoteKeyIsReplacedOnlyWhenTheUserAgreed() throws {
@@ -981,7 +994,17 @@ final class PairingSessionTests: XCTestCase {
         relay = "https://two.example.com/"
         iroh.pollStatus()
         await wait("the move") { offered("two.example.com") != nil }
-        XCTAssertNotEqual(offered("two.example.com"), first)
+        let second = offered("two.example.com")
+        XCTAssertNotEqual(second, first)
+
+        await wait("the endpoint to take it") { session.hasOffer }
+        relay = nil
+        iroh.pollStatus()
+        await wait("the withdrawal") { !session.hasOffer }
+        relay = "https://two.example.com/"
+        iroh.pollStatus()
+        await wait("the return") { session.hasOffer }
+        XCTAssertNotEqual(offered("two.example.com"), second, "a new offer, not the withdrawn one")
     }
 
     func testPollingFollowsTheRelayAndKeepsAFailureOnDisplay() {
