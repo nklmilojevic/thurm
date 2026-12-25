@@ -109,7 +109,8 @@ prints what to add by hand.
 If the window is too small for the QR code, the command shows a link instead.
 Open it on the phone while `thurm pair` still runs, and keep it private: it
 contains the live code. Or enlarge the window or make its text smaller, and the
-QR code is drawn when it fits.
+QR code is drawn when it fits. Older app versions that cannot read the compact
+code can use `thurm pair --link` instead.
 
 Pairing itself goes through an Iroh relay: `iroh.listen.relay_url` when set,
 otherwise n0's public relays. When no relay answers, `thurm pair` prints a code

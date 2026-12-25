@@ -97,7 +97,12 @@ final class PairingSessionTests: XCTestCase {
     // MARK: Helpers
 
     private func ticket() -> PairingTicket {
-        PairingTicket(json: ["id": phoneId, "secret": UUID().uuidString])!
+        let secret = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return PairingTicket(json: ["id": phoneId, "secret": secret])!
     }
 
     private func keyLine(_ device: String) -> (key: String, line: String, sec1: String) {
@@ -244,10 +249,17 @@ final class PairingSessionTests: XCTestCase {
     }
 
     func testTheShortCodeSaysOnlyWhereToPair() throws {
-        let ticket = ticket()
-        let link = PhonePairing.shortCode(name: "MacBook", pair: ticket)
-        XCTAssertEqual(try decode(link) as NSDictionary,
-                       ["v": 2, "name": "MacBook", "pair": ["id": ticket.id, "secret": ticket.secret]])
+        let fixed = try XCTUnwrap(PairingTicket(json: [
+            "id": "030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122",
+            "relay": "https://euw1-1.relay.n0.iroh.link./",
+            "secret": "oKGio6SlpqeoqaqrrK2urw",
+        ]))
+        XCTAssertEqual(
+            fixed.shortCode(name: "studio"),
+            "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXQ"
+        )
+        let bad = try XCTUnwrap(PairingTicket(json: ["id": "not-an-id", "secret": "bad"]))
+        XCTAssertNil(bad.shortCode(name: "studio"))
     }
 
     func testTheOfferReachesEveryEndpointBeforeACodeCanShow() async {
@@ -1358,7 +1370,33 @@ final class PairingSessionTests: XCTestCase {
         XCTAssertEqual(drawn.value, [])
         channel.release()
         await wait("the image") { !drawn.value.isEmpty }
-        XCTAssertEqual(drawn.value, [PhonePairing.shortCode(name: "MacBook", pair: ticket)])
+        XCTAssertEqual(drawn.value, [try XCTUnwrap(ticket.shortCode(name: "MacBook"))])
+    }
+
+    func testAnUnencodableTicketFallsBackToTheFullCode() async throws {
+        let channel = FakeChannel()
+        let session = PairingSession(open: channel.opener())
+        session.start(relayURL: nil, host: .init(known: { _, _ in .init() }, register: { _, _, _ in }))
+        let drawn = Box<[String]>([])
+        let loader = PairPhoneLoader(
+            loadLocalData: { .init(devices: [], hostKeys: ["SHA256:k"], localizedName: "MacBook") },
+            loadDefaultHostName: { "macbook.example.com" },
+            renderQR: { key in
+                drawn.change { $0.append(key.payload) }
+                return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+            })
+        let window = show(PairPhoneSheet(
+            remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false, session: session, iroh: irohService(on: true)))
+        defer { window.contentView = nil }
+        await wait("the offer") { !channel.offers.isEmpty }
+        let bad = try XCTUnwrap(PairingTicket(json: ["id": "not-an-id", "secret": "bad"]))
+        channel.emit(.code(bad, shownFor: 240))
+        await wait("the fallback image") { !drawn.value.isEmpty }
+        let payload = try decode(XCTUnwrap(drawn.value.first))
+        XCTAssertEqual(payload["v"] as? Int, 1)
+        XCTAssertEqual(payload["name"] as? String, "MacBook")
+        XCTAssertEqual(payload["host"] as? String, "macbook.example.com")
+        XCTAssertNil(payload["pair"])
     }
 
     func testPollingFollowsTheRelayAndKeepsAFailureOnDisplay() {

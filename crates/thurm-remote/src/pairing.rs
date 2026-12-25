@@ -231,7 +231,14 @@ pub struct ShortCode {
 }
 
 impl ShortCode {
+    /// JSON short-code version used when a relay does not fit in one length byte.
     pub const VERSION: u32 = 2;
+    /// Prefix for compact binary short codes (QR alphanumeric mode).
+    pub const COMPACT_PREFIX: &'static str = "THURM://PAIR/";
+    /// Binary format version byte inside [`Self::COMPACT_PREFIX`] codes.
+    pub const COMPACT_VERSION: u8 = 3;
+    /// Maximum UTF-8 byte length of the host name inside a compact code.
+    pub const MAX_COMPACT_NAME_BYTES: usize = 512;
 
     pub fn new(name: impl Into<String>, pair: thurm_iroh::pair::PairTicket) -> Self {
         Self {
@@ -241,8 +248,47 @@ impl ShortCode {
         }
     }
 
+    /// Encodes the compact `THURM://PAIR/<base32>` link when the relay fits in one byte (or is
+    /// absent) and the name is non-empty (after trimming) and fits in
+    /// [`Self::MAX_COMPACT_NAME_BYTES`], and falls back to the v2 JSON `thurm://pair?d=` link
+    /// otherwise.
     pub fn to_link(&self) -> Result<String, String> {
         self.pair.validate()?;
+        if self.name.trim().is_empty() || self.name.len() > Self::MAX_COMPACT_NAME_BYTES {
+            return self.to_v2_link();
+        }
+        let relay = match self.pair.relay_url.as_deref() {
+            None => "",
+            Some(url) => {
+                let Some(stripped) = url.strip_prefix("https://") else {
+                    return self.to_v2_link();
+                };
+                match stripped.strip_suffix('/') {
+                    Some(host) if !host.contains('/') => host,
+                    _ => stripped,
+                }
+            }
+        };
+        let Ok(relay_len) = u8::try_from(relay.len()) else {
+            return self.to_v2_link();
+        };
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
+            1 + 32 + 16 + 1 + relay.len() + self.name.len(),
+        ));
+        bytes.push(Self::COMPACT_VERSION);
+        bytes.extend_from_slice(self.pair.endpoint_id.as_bytes());
+        bytes.extend_from_slice(self.pair.secret.as_bytes());
+        bytes.push(relay_len);
+        bytes.extend_from_slice(relay.as_bytes());
+        bytes.extend_from_slice(self.name.as_bytes());
+        Ok(format!(
+            "{}{}",
+            Self::COMPACT_PREFIX,
+            encode_base32_no_pad(&bytes)
+        ))
+    }
+
+    fn to_v2_link(&self) -> Result<String, String> {
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(format!(
             "{}{}",
@@ -250,6 +296,26 @@ impl ShortCode {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
         ))
     }
+}
+
+/// RFC 4648 base32 encoding, uppercase, without padding.
+fn encode_base32_no_pad(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in data {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
 }
 
 /// What `ssh -G` says about a host, as far as pairing cares.
@@ -2758,18 +2824,115 @@ mod tests {
         // The short code says only where to pair, whatever else the host offers.
         let pair = modern.pair.clone().unwrap();
         let short = ShortCode::new("studio", pair.clone()).to_link().unwrap();
-        assert!(short.len() < 300, "{}", short.len());
-        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(short.strip_prefix(PairingPayload::URL_PREFIX).unwrap())
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
-            serde_json::json!({"v": 2, "name": "studio", "pair": pair})
-        );
+        assert!(short.starts_with(ShortCode::COMPACT_PREFIX), "{short}");
+        assert!(short.len() < 160, "{}", short.len());
 
         let mut insecure = modern;
         insecure.pair.as_mut().unwrap().relay_url = Some("http://relay.example.com".into());
         assert!(insecure.to_link().is_err());
+    }
+
+    #[test]
+    fn compact_short_code_vectors_and_v2_fallback() {
+        // Shared with Swift tests in thurm-ios ThurmTests/PairingFlowTests.swift.
+        let ep_id = "030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122"
+            .parse()
+            .unwrap();
+        let secret = thurm_iroh::pair::PairSecret::decode("oKGio6SlpqeoqaqrrK2urw").unwrap();
+        let ticket = |relay: Option<&str>| thurm_iroh::pair::PairTicket {
+            endpoint_id: ep_id,
+            relay_url: relay.map(str::to_owned),
+            secret: secret.clone(),
+        };
+
+        let cases = [
+            (
+                "n0 relay",
+                "studio",
+                Some("https://euw1-1.relay.n0.iroh.link./"),
+                "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXQ",
+            ),
+            (
+                "no relay",
+                "mac",
+                None,
+                "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LYANVQWG",
+            ),
+            (
+                "relay with path",
+                "box",
+                Some("https://relay.example.com/iroh"),
+                "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LYWOJSWYYLZFZSXQYLNOBWGKLTDN5WS62LSN5UGE33Y",
+            ),
+            (
+                "relay with path and trailing slash",
+                "box",
+                Some("https://relay.example.com/iroh/"),
+                "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LYXOJSWYYLZFZSXQYLNOBWGKLTDN5WS62LSN5UC6YTPPA",
+            ),
+            (
+                "non-ASCII name",
+                "café",
+                Some("https://relay.example.com/"),
+                "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LYROJSWYYLZFZSXQYLNOBWGKLTDN5WWGYLGYOUQ",
+            ),
+        ];
+        for (label, name, relay, expected) in cases {
+            let link = ShortCode::new(name, ticket(relay)).to_link().unwrap();
+            assert_eq!(link, expected, "{label}");
+        }
+
+        // Exactly 255 bytes after stripping "https://" fits in one length byte (compact v3).
+        let base = "https://relay.example.com/";
+        let max_relay = format!("{base}{}", "a".repeat(255 - (base.len() - "https://".len())));
+        let compact = ShortCode::new("box", ticket(Some(&max_relay)))
+            .to_link()
+            .unwrap();
+        assert!(compact.starts_with(ShortCode::COMPACT_PREFIX));
+
+        // 256 bytes after stripping "https://" falls back to the v2 JSON code.
+        let long_relay = format!("{base}{}", "a".repeat(256 - (base.len() - "https://".len())));
+        let long_ticket = ticket(Some(&long_relay));
+        let fallback = ShortCode::new("box", long_ticket.clone()).to_link().unwrap();
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(fallback.strip_prefix(PairingPayload::URL_PREFIX).unwrap())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"v": 2, "name": "box", "pair": long_ticket})
+        );
+
+        // Exactly 512 UTF-8 bytes fits in compact v3; 513 bytes falls back to v2.
+        let max_name = "🇺🇸".repeat(64);
+        assert_eq!(max_name.len(), ShortCode::MAX_COMPACT_NAME_BYTES);
+        assert!(
+            ShortCode::new(&max_name, ticket(None))
+                .to_link()
+                .unwrap()
+                .starts_with(ShortCode::COMPACT_PREFIX)
+        );
+        let over_name = format!("{max_name}a");
+        assert!(
+            ShortCode::new(&over_name, ticket(None))
+                .to_link()
+                .unwrap()
+                .starts_with(PairingPayload::URL_PREFIX)
+        );
+
+        // Empty or whitespace-only names fall back to v2 and preserve the original name.
+        for empty in ["", "   "] {
+            let empty_ticket = ticket(None);
+            let link = ShortCode::new(empty, empty_ticket.clone())
+                .to_link()
+                .unwrap();
+            let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(link.strip_prefix(PairingPayload::URL_PREFIX).unwrap())
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!({"v": 2, "name": empty, "pair": empty_ticket})
+            );
+        }
     }
 
     #[test]

@@ -192,9 +192,15 @@ final class PairingPanelTests: XCTestCase {
     }
 
     func testCodesReadFromTheScreen() throws {
-        let ticket = try XCTUnwrap(PairingTicket(json: [
-            "id": endpoint, "secret": Data(SHA256.hash(data: Data("ticket".utf8))).base64EncodedString()]))
-        XCTAssertEqual(try reads(PhonePairing.shortCode(name: "MacBook Pro", pair: ticket)), true)
+        let secret = Data(SHA256.hash(data: Data("ticket".utf8))).prefix(16)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let ticket = try XCTUnwrap(PairingTicket(json: ["id": endpoint, "secret": secret]))
+        let short = try XCTUnwrap(ticket.shortCode(name: "MacBook Pro"))
+        XCTAssertTrue(short.hasPrefix("THURM://PAIR/"))
+        XCTAssertEqual(try reads(short), true)
         for (count, iroh) in [(0, false), (3, true), (4, true), (6, false)] {
             let remotes = (1..<(count + 1)).map {
                 PhonePairing.RemoteHost(name: "host-\($0)", address: "host-\($0).example.com", user: "someone", hostKeys: keys($0),

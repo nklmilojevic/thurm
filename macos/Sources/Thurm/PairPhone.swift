@@ -537,12 +537,6 @@ enum PhonePairing {
         return d
     }
 
-    /// The code to scan while the pairing endpoint is up. It says only how to reach that; the phone
-    /// gets `payload` from there, so the code stays as small with ten remote hosts as with none.
-    static func shortCode(name: String, pair: PairingTicket) -> String {
-        link(["v": 2, "name": name, "pair": pair.json])
-    }
-
     static func link(_ object: [String: Any]) -> String {
         let json = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
         let b64 = json.base64EncodedString()
@@ -3117,7 +3111,8 @@ struct PairPhoneSheet: View {
     private var qrPayloadKey: PairPhoneQRKey? {
         if session.phase == .offline { return fullCodeKey }
         guard let ticket = session.phase.ticket, hasPayload, session.hasOffer else { return nil }
-        return PairPhoneQRKey(payload: PhonePairing.shortCode(name: macName, pair: ticket), remoteCount: 0, endpoint: ticket.id)
+        guard let code = ticket.shortCode(name: macName) else { return fullCodeKey }
+        return PairPhoneQRKey(payload: code, remoteCount: 0, endpoint: ticket.id)
     }
 
     private var manualCodeKey: PairPhoneQRKey? {

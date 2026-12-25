@@ -290,6 +290,31 @@ pub struct thurm_pair_phone {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pair_short_code(
+    name: *const c_char,
+    pair_json: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    if !err.is_null() {
+        unsafe { *err = std::ptr::null_mut() };
+    }
+    let make = || {
+        let name = unsafe { opt_str(name) }.ok_or("no pairing host name")?;
+        let ticket: PairTicket = parse(unsafe { opt_str(pair_json) }, "pairing code")?;
+        thurm_remote::pairing::ShortCode::new(name, ticket).to_link()
+    };
+    match make() {
+        Ok(link) => into_c(link),
+        Err(e) => {
+            if !err.is_null() {
+                unsafe { *err = into_c(e) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_pair_phone_connect(
     pair_json: *const c_char,
     cb: thurm_pair_cb,
@@ -443,6 +468,30 @@ mod tests {
             ));
             thurm_pair_host_stop(std::ptr::null_mut());
             thurm_pair_phone_close(std::ptr::null_mut());
+            let mut err = std::ptr::null_mut();
+            assert!(thurm_pair_short_code(std::ptr::null(), empty.as_ptr(), &mut err).is_null());
+            assert!(!err.is_null());
+            crate::thurm_string_free(err);
+            assert!(thurm_pair_short_code(c("studio").as_ptr(), empty.as_ptr(), &mut err).is_null());
+            assert!(!err.is_null());
+            crate::thurm_string_free(err);
         }
+    }
+
+    #[test]
+    fn short_code_encodes_compact_link_and_matches_vector() {
+        let name = c("studio");
+        let pair = c(
+            r#"{"id":"030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122","relay":"https://euw1-1.relay.n0.iroh.link./","secret":"oKGio6SlpqeoqaqrrK2urw"}"#,
+        );
+        let mut err = std::ptr::null_mut();
+        let raw = unsafe { thurm_pair_short_code(name.as_ptr(), pair.as_ptr(), &mut err) };
+        assert!(!raw.is_null() && err.is_null());
+        let link = unsafe { opt_str(raw) }.unwrap().to_owned();
+        unsafe { crate::thurm_string_free(raw) };
+        assert_eq!(
+            link,
+            "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXQ"
+        );
     }
 }
