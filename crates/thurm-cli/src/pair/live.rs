@@ -388,7 +388,7 @@ impl Live<'_> {
                 let code = ShortCode::new(&self.payload.name, ticket.clone()).to_link()?;
                 let qr = Qr::new(&code, self.color)?;
                 let mut lines = vec![
-                    "Scan this with the Thurm app on your iPhone or iPad.".to_owned(),
+                    "Scan this with the Thurm app (older app: `thurm pair --link`).".to_owned(),
                     (self.reach)(self.payload.iroh.is_some()),
                 ];
                 if self.relay_refused {

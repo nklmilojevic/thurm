@@ -294,14 +294,30 @@ mod tests {
 
     #[test]
     fn compact_codes_use_alphanumeric_qr_mode() {
-        // 7-char name with n0 relay: 145 chars -> version 5 (37 modules + 8 quiet = 45x23).
-        let short_name = "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXQ";
-        let qr = Qr::new(short_name, true).unwrap();
+        let ep_id = "030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122"
+            .parse()
+            .unwrap();
+        let secret = thurm_iroh::pair::PairSecret::decode("oKGio6SlpqeoqaqrrK2urw").unwrap();
+        let ticket = thurm_iroh::pair::PairTicket {
+            endpoint_id: ep_id,
+            relay_url: Some("https://euw1-1.relay.n0.iroh.link./".into()),
+            secret,
+        };
+
+        // 7-char name with n0 relay: 146 chars -> version 5 (37 modules + 8 quiet = 45x23).
+        let short_name = thurm_remote::pairing::ShortCode::new("studios", ticket.clone())
+            .to_link()
+            .unwrap();
+        assert_eq!(short_name.len(), 146);
+        let qr = Qr::new(&short_name, true).unwrap();
         assert_eq!((qr.cols, qr.rows), (45, 23));
 
-        // 20-char name with n0 relay: 166 chars -> version 6 (41 modules + 8 quiet = 49x25).
-        let long_name = "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXS253POJWWG5DBORUW63RNFUZA";
-        let qr = Qr::new(long_name, true).unwrap();
+        // 20-char name with n0 relay: 167 chars -> version 6 (41 modules + 8 quiet = 49x25).
+        let long_name = thurm_remote::pairing::ShortCode::new("studio-workstation-1", ticket)
+            .to_link()
+            .unwrap();
+        assert_eq!(long_name.len(), 167);
+        let qr = Qr::new(&long_name, true).unwrap();
         assert_eq!((qr.cols, qr.rows), (49, 25));
     }
 }

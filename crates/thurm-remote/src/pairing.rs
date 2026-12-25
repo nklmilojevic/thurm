@@ -249,11 +249,12 @@ impl ShortCode {
     }
 
     /// Encodes the compact `THURM://PAIR/<base32>` link when the relay fits in one byte (or is
-    /// absent) and the name fits in [`Self::MAX_COMPACT_NAME_BYTES`], and falls back to the v2
-    /// JSON `thurm://pair?d=` link otherwise.
+    /// absent) and the name is non-empty (after trimming) and fits in
+    /// [`Self::MAX_COMPACT_NAME_BYTES`], and falls back to the v2 JSON `thurm://pair?d=` link
+    /// otherwise.
     pub fn to_link(&self) -> Result<String, String> {
         self.pair.validate()?;
-        if self.name.len() > Self::MAX_COMPACT_NAME_BYTES {
+        if self.name.trim().is_empty() || self.name.len() > Self::MAX_COMPACT_NAME_BYTES {
             return self.to_v2_link();
         }
         let relay = match self.pair.relay_url.as_deref() {
@@ -2917,6 +2918,21 @@ mod tests {
                 .unwrap()
                 .starts_with(PairingPayload::URL_PREFIX)
         );
+
+        // Empty or whitespace-only names fall back to v2 and preserve the original name.
+        for empty in ["", "   "] {
+            let empty_ticket = ticket(None);
+            let link = ShortCode::new(empty, empty_ticket.clone())
+                .to_link()
+                .unwrap();
+            let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(link.strip_prefix(PairingPayload::URL_PREFIX).unwrap())
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!({"v": 2, "name": empty, "pair": empty_ticket})
+            );
+        }
     }
 
     #[test]
