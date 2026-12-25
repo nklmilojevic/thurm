@@ -194,15 +194,19 @@ final class PairingSessionTests: XCTestCase {
         let secret = UUID().uuidString
         let code = JSON.encode(["event": "code", "pair": ["id": phoneId, "relay": "https://r.example/", "secret": secret],
                                 "shown_for": 240])
-        guard case .code(let ticket, 240)? = PairingEvent(json: code) else { return XCTFail("no code") }
+        guard case .code(let ticket, 240, relayRefused: false)? = PairingEvent(json: code) else { return XCTFail("no code") }
         XCTAssertEqual(ticket.json as? [String: String], ["id": phoneId, "relay": "https://r.example/", "secret": secret])
         XCTAssertFalse("\(ticket)".contains(secret))
         XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":3}"#), .connected(offer: 3))
         XCTAssertEqual(PairingEvent(json: #"{"event":"connected","offer":null}"#), .connected(offer: nil))
         XCTAssertEqual(PairingEvent(json: #"{"event":"disconnected"}"#), .disconnected)
+        XCTAssertEqual(PairingEvent(json: #"{"event":"withdrawn"}"#), .withdrawn)
         XCTAssertEqual(PairingEvent(json: #"{"event":"second_device"}"#), .secondDevice)
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"two_devices"}"#), .ended(.twoDevices))
         XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"offline"}"#), .ended(.offline))
+        XCTAssertEqual(PairingEvent(json: #"{"event":"ended","reason":"refused"}"#), .ended(.refused))
+        let refused = JSON.encode(["event": "code", "pair": ["id": phoneId, "secret": secret], "relay_refused": true])
+        guard case .code(_, _, relayRefused: true)? = PairingEvent(json: refused) else { return XCTFail("not refused") }
         XCTAssertEqual(
             PairingEvent(json: JSON.encode(["event": "request", "request": 7, "registration": "r", "replace": true,
                                             "endpoint_id": phoneId])),
@@ -270,6 +274,57 @@ final class PairingSessionTests: XCTestCase {
         await wait("the new endpoint's answer") { session.hasOffer }
     }
 
+    func testARefusingRelayIsToldAndThePhoneIsNamedForItsAllowlist() async {
+        for refused in [true, false] {
+            let channel = FakeChannel()
+            let session = session(channel)
+            session.offer(#"{"v":1}"#, routes: routes)
+            channel.emit(.code(ticket(), shownFor: 240, relayRefused: refused))
+            await wait("the code") { session.phase.ticket != nil && session.hasOffer }
+            XCTAssertEqual(session.relayRefused, refused)
+            channel.emit(.connected(offer: 1))
+            channel.emit(.request(request()))
+            await wait("the question") { if case .approval = session.phase { return true } else { return false } }
+            onDone = nil
+            session.allow()
+            await wait("adding") { self.onDone != nil }
+            XCTAssertNil(session.phoneToList, "not added yet")
+            onDone?([.init(name: "MacBook", isMac: true, ssh: .added, iroh: .added)])
+            XCTAssertEqual(session.phoneToList, refused ? phoneId : nil)
+            session.restart()
+            XCTAssertNil(session.phoneToList)
+        }
+    }
+
+    func testAWithdrawnCodeIsGoneBeforeTheNextOneCame() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        channel.emit(.code(ticket(), shownFor: 240))
+        await wait("the code") { session.phase.ticket != nil }
+        channel.emit(.withdrawn)
+        await wait("no code") { session.phase == .preparing() }
+        XCTAssertNil(session.linkTicket)
+        channel.emit(.code(ticket(), shownFor: 240, relayRefused: true))
+        await wait("the next code") { session.phase.ticket != nil }
+    }
+
+    func testARefusingRelayWithoutPublicOnesFallsBackToPasting() async {
+        let channel = FakeChannel()
+        let session = session(channel)
+        await wait("the endpoint") { channel.openCount == 1 }
+        channel.emit(.ended(.refused))
+        await wait("offline") { session.phase == .offline }
+        XCTAssertTrue(session.relayRefused)
+        XCTAssertTrue(session.phase.announcement(secondDevice: false, relayRefused: true).contains("does not let pairing in"))
+        XCTAssertFalse(session.phase.announcement(secondDevice: false, relayRefused: true).contains("The pairing relay could not"))
+        session.restart()
+        XCTAssertFalse(session.relayRefused, "the next attempt tries the user's relay again")
+        channel.emit(.code(ticket(), shownFor: 240, relayRefused: true))
+        await wait("the code") { session.phase.ticket != nil }
+        XCTAssertTrue(session.phase.announcement(secondDevice: false, relayRefused: true).contains(PairingPhase.publicRelays))
+        XCTAssertFalse(session.phase.announcement(secondDevice: false).contains(PairingPhase.publicRelays))
+    }
+
     func testARefusedOfferIsKnownOnceTheCodeArrives() async {
         let channel = FakeChannel()
         channel.refuseOffers()
@@ -296,10 +351,14 @@ final class PairingSessionTests: XCTestCase {
 
     func testOnlyARenewedShortCodeKeepsTheLastImage() {
         var cache = PairPhoneQRCache()
-        cache.store(NSImage(size: NSSize(width: 1, height: 1)), for: PairPhoneQRKey(payload: "old", remoteCount: 0))
-        let next = PairPhoneQRKey(payload: "new", remoteCount: 0)
+        cache.store(NSImage(size: NSSize(width: 1, height: 1)), for: PairPhoneQRKey(payload: "old", remoteCount: 0, endpoint: phoneId))
+        let next = PairPhoneQRKey(payload: "new", remoteCount: 0, endpoint: phoneId)
         guard case .loading = PairPhoneSheet.image(of: next, in: cache) else { return XCTFail("shows the old options") }
         guard case .image = PairPhoneSheet.image(of: next, in: cache, renewing: true) else { return XCTFail("flashes") }
+        let moved = PairPhoneQRKey(payload: "new", remoteCount: 0, endpoint: otherId)
+        guard case .loading = PairPhoneSheet.image(of: moved, in: cache, renewing: true) else {
+            return XCTFail("shows a code whose endpoint is gone")
+        }
     }
 
     func testTheLinkCarriesPairOnlyWhenAskedTo() throws {

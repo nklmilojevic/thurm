@@ -28,9 +28,12 @@ struct PairingTicket: Equatable, Sendable, CustomStringConvertible {
 
 /// What the pairing endpoint reports (`thurm_pair_host_start` in `thurm.h`).
 enum PairingEvent: Equatable, Sendable {
-    enum End: String, Sendable { case offline, twoDevices = "two_devices", broken }
+    enum End: String, Sendable { case offline, refused, twoDevices = "two_devices", broken }
 
-    case code(PairingTicket, shownFor: TimeInterval)
+    /// `relayRefused`: the user's relay did not let the endpoint in, so this code uses n0's.
+    case code(PairingTicket, shownFor: TimeInterval, relayRefused: Bool = false)
+    /// The code shown stopped working before its time. Another one or `ended` follows.
+    case withdrawn
     /// A phone presented the code. `offer` is the id of the payload it was sent.
     case connected(offer: UInt64?)
     case request(PairingRequest)
@@ -45,7 +48,9 @@ enum PairingEvent: Equatable, Sendable {
         switch jsonString(d["event"]) {
         case "code":
             guard let ticket = PairingTicket(json: d["pair"]) else { return nil }
-            self = .code(ticket, shownFor: TimeInterval(jsonInt(d["shown_for"]) ?? 240))
+            self = .code(ticket, shownFor: TimeInterval(jsonInt(d["shown_for"]) ?? 240),
+                         relayRefused: jsonBool(d["relay_refused"]) ?? false)
+        case "withdrawn": self = .withdrawn
         case "connected": self = .connected(offer: (d["offer"] as? NSNumber)?.uint64Value)
         case "request":
             guard let id = (d["request"] as? NSNumber)?.uint64Value,
@@ -242,7 +247,7 @@ enum PairingPhase: Equatable, Sendable {
         case .preparing, .ready, .connected, .reconnecting, .approval: break
         }
         switch event {
-        case .code(let ticket, let shownFor):
+        case .code(let ticket, let shownFor, _):
             var notice: Notice?
             switch self {
             case .preparing(let n), .ready(_, _, _, let n): notice = n
@@ -250,10 +255,13 @@ enum PairingPhase: Equatable, Sendable {
             default: break
             }
             return .ready(ticket, until: now.addingTimeInterval(shownFor), shownFor: shownFor, notice: notice)
+        case .withdrawn:
+            if case .ready(_, _, _, let notice) = self { return .preparing(notice) }
+            return self
         case .connected: return .connected()
         case .request, .secondDevice: return self
         case .disconnected: return .reconnecting
-        case .ended(.offline): return .offline
+        case .ended(.offline), .ended(.refused): return .offline
         case .ended(.twoDevices): return .problem(.twoDevices)
         case .ended(.broken): return .problem(.broken)
         }
@@ -334,6 +342,10 @@ final class PairingSession: ObservableObject {
     @Published private(set) var hasOffer = false
     /// The payload is too long for the endpoint; only a link can carry it.
     @Published private(set) var offerRefused = false
+    /// The user's relay does not let pairing in, so it goes through n0's.
+    @Published private(set) var relayRefused: Bool
+    /// The Iroh id of the phone just allowed, which that relay may not know either.
+    @Published private(set) var phoneToList: String?
     private var offered: Offer?
     private var lastOffer: UInt64 = 0
     /// The routes in every payload a phone may have been sent, by offer id. Not the withdrawn ones.
@@ -361,11 +373,14 @@ final class PairingSession: ObservableObject {
     /// Set and read on `queue` only.
     private final class ChannelBox: @unchecked Sendable { var channel: PairingChannel? }
 
-    init(phase: PairingPhase = .preparing(), secondDevice: Bool = false, hasOffer: Bool = false, patience: Duration = .seconds(3),
+    init(phase: PairingPhase = .preparing(), secondDevice: Bool = false, hasOffer: Bool = false,
+         relayRefused: Bool = false, phoneToList: String? = nil, patience: Duration = .seconds(3),
          open: @escaping PairingChannelOpener = { FFIPairingChannel(relayURL: $0, onEvent: $1) }) {
         self.phase = phase
         self.secondDevice = secondDevice
         self.hasOffer = hasOffer
+        self.relayRefused = relayRefused
+        self.phoneToList = phoneToList
         self.patience = patience
         self.open = open
     }
@@ -447,6 +462,11 @@ final class PairingSession: ObservableObject {
 
     private func handle(_ event: PairingEvent) {
         guard !closed else { return }
+        switch event {
+        case .code(_, _, let refused): relayRefused = refused
+        case .ended(let end): relayRefused = end == .refused
+        default: break
+        }
         phase = phase.after(event)
         switch event {
         case .connected(let offer):
@@ -454,7 +474,7 @@ final class PairingSession: ObservableObject {
             // Without an offer it went by a link, which carries the payload itself.
             if let offer { routes = offers[offer] } else { routes = offered?.routes }
         case .request(let request): review(request)
-        case .code, .disconnected, .ended: request = nil
+        case .code, .withdrawn, .disconnected, .ended: request = nil
         case .secondDevice: secondDevice = true
         }
     }
@@ -514,6 +534,9 @@ final class PairingSession: ObservableObject {
                 self.phase = .adding(device: device, hosts: hosts)
                 self.send(.progress(approval.request, report))
             }, { [self] hosts in
+                if self.relayRefused, hosts.contains(where: { $0.isMac && $0.iroh?.isAdded == true }) {
+                    self.phoneToList = PhonePairing.parseDeviceRegistration(approval.registration)?.irohEndpointId
+                }
                 self.phase = .finished(device: approval.device, hosts: hosts)
                 self.send(.done(approval.request, hosts))
                 if self.closed { self.stopChannel() }
@@ -548,6 +571,8 @@ final class PairingSession: ObservableObject {
         let reopen = phase == .offline || phase == .problem(.broken)
         request = nil
         secondDevice = false
+        phoneToList = nil
+        relayRefused = false
         phase = .preparing(notice)
         if reopen { openChannel() } else { send(.newCode) }
     }

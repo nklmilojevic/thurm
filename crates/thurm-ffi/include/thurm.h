@@ -1425,10 +1425,14 @@ typedef struct thurm_pair_phone thurm_pair_phone;
 /* Start the host's side. `config_json`: {"relay_url"?: "https://...", "offline"?: false}
  * (`offline` skips relays, for tests). Returns at once, or NULL with `*err` set (free with
  * `thurm_string_free()`). Events:
- *   {"event":"code","pair":{"id","relay"?,"secret"},"shown_for":240}
+ *   {"event":"code","pair":{"id","relay"?,"secret"},"shown_for":240,"relay_refused":false}
  *       show it as a short code, `thurm://pair?d=` and base64url of {"v":2,"name","pair"}; it
  *       replaces any earlier code. Links to copy carry the whole payload instead, "v":1 with
- *       `pair`, which apps that only know "v":1 can use without it.
+ *       `pair`, which apps that only know "v":1 can use without it. `relay_refused`: the relay
+ *       at `relay_url` refused the pairing endpoint, whose id is new each time, so the code uses
+ *       n0's relays. Tell the user. It does not say whether that relay lets the phone in
+ *   {"event":"withdrawn"}   the code shown stopped working before its time: hide it. Another
+ *       "code" or "ended" follows
  *   {"event":"connected","offer":3|null}
  *       a phone presented the code. `offer` is the id of the payload being sent to it, null
  *       without one; it does not mean the phone has read it
@@ -1438,8 +1442,8 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  *       "connected" (it is back) or a new code follows
  *   {"event":"second_device"}  another device presented the code after a phone was approved
  *       with it, reported once: warn the user, who may have approved the wrong one
- *   {"event":"ended","reason":"offline"|"two_devices"|"broken"}
- *       no code works until "new_code" */
+ *   {"event":"ended","reason":"offline"|"refused"|"two_devices"|"broken"}
+ *       no code works until "new_code". "refused": `relay_url` refused, and n0's did not answer */
 thurm_pair_host *thurm_pair_host_start(const char *config_json, thurm_pair_cb cb, void *ctx,
                                        char **err);
 

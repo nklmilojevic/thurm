@@ -166,9 +166,17 @@ enum HostCommand {
 
 fn host_event(event: &PairHostEvent) -> Value {
     match event {
-        PairHostEvent::Code { ticket, shown_for } => {
-            json!({"event": "code", "pair": ticket, "shown_for": shown_for.as_secs()})
-        }
+        PairHostEvent::Code {
+            ticket,
+            shown_for,
+            relay_refused,
+        } => json!({
+            "event": "code",
+            "pair": ticket,
+            "shown_for": shown_for.as_secs(),
+            "relay_refused": relay_refused,
+        }),
+        PairHostEvent::Withdrawn => json!({"event": "withdrawn"}),
         PairHostEvent::Connected { offer } => json!({"event": "connected", "offer": offer}),
         PairHostEvent::Request(request) => json!({
             "event": "request",
@@ -182,6 +190,7 @@ fn host_event(event: &PairHostEvent) -> Value {
         PairHostEvent::Ended(end) => {
             let reason = match end {
                 PairEnd::Offline => "offline",
+                PairEnd::Refused => "refused",
                 PairEnd::TwoDevices => "two_devices",
                 PairEnd::Broken => "broken",
             };

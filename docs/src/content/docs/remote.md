@@ -212,7 +212,10 @@ on the host itself.
 
 The phone sends its keys to the Mac over a short-lived Iroh connection, even when
 `[iroh.listen]` is off. It uses n0's relay, or `iroh.listen.relay_url` when that
-is set. The code has the pairing endpoint and a temporary secret. The phone gets
+is set. If your relay has an allowlist and refuses this connection, the sheet uses
+n0's relays for pairing only, and then shows the phone's Iroh ID for you to add to
+the allowlist. Pairing traffic is encrypted, but n0's relays see the IP addresses
+and Iroh IDs of both devices. The code has the pairing endpoint and a temporary secret. The phone gets
 the list of hosts from the Mac before you approve it, so keep the code and a copied
 pairing link private.
 

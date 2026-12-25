@@ -113,10 +113,16 @@ QR code is drawn when it fits.
 
 Pairing itself goes through an Iroh relay: `iroh.listen.relay_url` when set,
 otherwise n0's public relays. When no relay answers, `thurm pair` prints a code
-without live pairing and says what to add by hand. A relay that admits only
-known peers refuses live pairing, which uses a new identity each time.
+without live pairing and says what to add by hand.
 
-For such a relay, or an older version of the app, open the link that
+Pairing uses a new Iroh identity each time, so a relay with an allowlist refuses
+it. `thurm pair` then uses n0's public relays for this step only and says so. The
+connection is encrypted, but these relays see the IP addresses and Iroh IDs of
+both devices. A relay that does not answer is not replaced. If the phone was added
+over Iroh, `thurm pair` then prints its Iroh ID. Add it to the relay's allowlist,
+because the phone connects through your relay from then on.
+
+For an older version of the app, open the link that
 `thurm pair --link` prints. Then add what the app shows on the host:
 
 - **SSH:** add the key line to `~/.ssh/authorized_keys`, with

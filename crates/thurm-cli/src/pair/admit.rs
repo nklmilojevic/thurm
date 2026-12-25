@@ -165,6 +165,8 @@ pub struct Outcome {
     /// For the user of this host.
     pub notes: Vec<String>,
     pub added: Added,
+    /// The daemon allows the phone's Iroh id, whether it serves now or not.
+    pub iroh_saved: bool,
 }
 
 /// The credentials a pairing put on this host, which is all that removing the phone takes back.
@@ -325,6 +327,7 @@ impl Host<'_> {
             message: None,
             notes: Vec::new(),
             added: Added::default(),
+            iroh_saved: false,
         };
         if self.tailnet {
             out.routes.push("Tailscale");
@@ -431,6 +434,7 @@ impl Host<'_> {
             (Some(peer), Ok(())) if self.iroh => {
                 let fixed = before.iter().any(|p| p.fixed && p.id == *peer);
                 let (saved, serving, error) = self.authorize_peer(device, peer, fixed);
+                out.iroh_saved = saved;
                 if saved && !had_peer(peer) {
                     out.added.peer = Some(peer.clone());
                 }

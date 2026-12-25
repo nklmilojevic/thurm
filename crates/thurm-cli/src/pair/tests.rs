@@ -291,6 +291,18 @@ impl Session {
         ssh: bool,
         prepare: impl FnOnce(&Path, &FakeDaemon),
     ) -> Self {
+        Self::through(false, config, (cols, rows), payload, ssh, prepare)
+    }
+
+    /// With `relay_refused`, as when the user's relay did not let the pairing endpoint in.
+    fn through(
+        relay_refused: bool,
+        config: PairHostConfig,
+        (cols, rows): (u16, u16),
+        payload: PairingPayload,
+        ssh: bool,
+        prepare: impl FnOnce(&Path, &FakeDaemon),
+    ) -> Self {
         let home = Home::new();
         let daemon = Arc::new(FakeDaemon::default());
         prepare(&home.0, &daemon);
@@ -302,6 +314,22 @@ impl Session {
             ..config
         })
         .unwrap();
+        let events = if relay_refused {
+            let (said, heard) = crossbeam_channel::unbounded();
+            std::thread::spawn(move || {
+                for mut event in events {
+                    if let PairHostEvent::Code { relay_refused, .. } = &mut event {
+                        *relay_refused = true;
+                    }
+                    if said.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
+            heard
+        } else {
+            events
+        };
         let pairing = Arc::new(pairing);
         let stop = Arc::new(AtomicBool::new(false));
         let (moved, changes) = crossbeam_channel::unbounded();
@@ -330,6 +358,7 @@ impl Session {
                     },
                     stop: &stop,
                     color: true,
+                    relay_refused: false,
                 }
                 .run(tty.as_fd(), tty.as_fd())
                 .unwrap();
@@ -768,6 +797,38 @@ fn ctrl_c_cancels_in_every_phase() {
 }
 
 #[test]
+fn a_relay_that_refuses_pairing_is_told_with_the_id_it_needs() {
+    // Also when the daemon has the phone but does not serve it yet.
+    for down in [false, true] {
+        let mut session = Session::through(
+            true,
+            PairHostConfig::default(),
+            (80, 24),
+            payload(),
+            true,
+            |_, daemon| daemon.down.store(down, Ordering::Relaxed),
+        );
+        session.sees("Your relay does not let pairing in");
+        let phone = Phone::new();
+        let link = phone.scan(&session, &session.ticket(0));
+        link.asks(phone.registration("iPhone"), false);
+        session.sees("[y/N] ");
+        session.types("y\n");
+        let told = link.done().message.unwrap_or_default();
+        assert!(!told.contains("allowlist"), "it is for this host's user");
+        let (_, outcome) = allowed(session.ends());
+        assert_eq!(outcome.routes.contains(&"Iroh"), !down);
+        let notes = outcome.notes.join("\n");
+        assert!(notes.contains("allowlist"), "{notes}");
+        let id = phone.client.endpoint_id().to_string();
+        assert!(
+            notes.lines().any(|l| l == id),
+            "copies as one line: {notes}"
+        );
+    }
+}
+
+#[test]
 fn a_renewed_code_replaces_the_one_shown() {
     let session = Session::with(
         PairHostConfig {
@@ -1018,6 +1079,7 @@ fn phone_leaves(declined: bool) {
                 reach: &|_| String::new(),
                 stop: &stop,
                 color: true,
+                relay_refused: false,
             }
             .run(pty.slave.as_fd(), pty.slave.as_fd())
             .unwrap()
@@ -1038,6 +1100,47 @@ fn phone_leaves(declined: bool) {
         }
         events.send(PairHostEvent::Disconnected).unwrap();
         sees("The phone left before it was added.");
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(live.join().unwrap(), End::Cancelled);
+    });
+}
+
+#[test]
+fn a_withdrawn_code_leaves_the_screen_at_once() {
+    let pty = Pty::new(80, 24);
+    let (pairing, real) = PairHost::start(PairHostConfig {
+        disable_relay: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (events, receiver) = crossbeam_channel::unbounded();
+    let stop = AtomicBool::new(false);
+    let daemon = FakeDaemon::default();
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        let live = scope.spawn(|| {
+            Live {
+                pairing: &pairing,
+                events: &receiver,
+                host: bare_host(&daemon, false),
+                payload: payload(),
+                moved: &crossbeam_channel::never(),
+                reach: &|_| String::new(),
+                stop: &stop,
+                color: true,
+                relay_refused: false,
+            }
+            .run(pty.slave.as_fd(), pty.slave.as_fd())
+            .unwrap()
+        });
+        let shown = || pty.text().rsplit(CLEAR).next().unwrap().to_owned();
+        events.send(real.recv_timeout(WAIT).unwrap()).unwrap();
+        until("the code", || shown().contains("thurm://").then_some(()));
+        events.send(PairHostEvent::Withdrawn).unwrap();
+        until("no code", || {
+            shown().contains("Preparing a code").then_some(())
+        });
+        assert!(!shown().contains("thurm://"));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(live.join().unwrap(), End::Cancelled);
     });

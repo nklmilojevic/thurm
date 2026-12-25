@@ -2854,6 +2854,8 @@ enum PhonePairing {
 struct PairPhoneQRKey: Equatable, Sendable {
     let payload: String
     let remoteCount: Int
+    /// The pairing endpoint a short code leads to.
+    var endpoint: String?
 }
 
 /// Holds the most recently generated QR image keyed by `PairPhoneQRKey`.
@@ -3115,7 +3117,7 @@ struct PairPhoneSheet: View {
     private var qrPayloadKey: PairPhoneQRKey? {
         if session.phase == .offline { return fullCodeKey }
         guard let ticket = session.phase.ticket, hasPayload, session.hasOffer else { return nil }
-        return PairPhoneQRKey(payload: PhonePairing.shortCode(name: macName, pair: ticket), remoteCount: 0)
+        return PairPhoneQRKey(payload: PhonePairing.shortCode(name: macName, pair: ticket), remoteCount: 0, endpoint: ticket.id)
     }
 
     private var manualCodeKey: PairPhoneQRKey? {
@@ -3174,13 +3176,13 @@ struct PairPhoneSheet: View {
         return Self.image(of: qrPayloadKey, in: qrCache, renewing: session.phase != .offline)
     }
 
-    /// `renewing`: a renewed short code, whose predecessor still works while the next one is drawn.
-    /// The last full code has the old options.
+    /// `renewing`: a renewed short code, whose predecessor still works while the next one is drawn,
+    /// unless it leads to an endpoint that is gone. The last full code has the old options.
     static func image(of key: PairPhoneQRKey?, in cache: PairPhoneQRCache, renewing: Bool = false) -> PairingCodeImage {
         guard let key else { return .loading }
         switch cache.displayState(for: key) {
         case .ready(let image): return .image(image)
-        case .pending: return renewing ? cache.image.map { .image($0) } ?? .loading : .loading
+        case .pending: return renewing && key.endpoint != nil && key.endpoint == cache.key?.endpoint ? cache.image.map { .image($0) } ?? .loading : .loading
         case .failed: return .failed
         }
     }
@@ -3223,6 +3225,8 @@ struct PairPhoneSheet: View {
             canTurnOnIroh: canTurnOnIroh,
             turningOnIroh: turningOnIroh,
             irohError: irohError,
+            relayRefused: session.relayRefused,
+            phoneToList: session.phoneToList,
             secondDevice: session.secondDevice,
             removing: removing,
             actions: .init(
@@ -3241,13 +3245,18 @@ struct PairPhoneSheet: View {
         .onChange(of: session.phase.screen) { _, _ in
             if session.phase == .offline { showManual = true }
             if case .joined = session.phase { refreshDevices() }
-            announce(session.phase.announcement(secondDevice: session.secondDevice))
+            announce(session.phase.announcement(secondDevice: session.secondDevice, relayRefused: session.relayRefused,
+                                                phoneToList: session.phoneToList != nil))
         }
         .onChange(of: offer, initial: true) { _, offer in
             if let offer { session.offer(offer.payload, routes: offer.routes) } else { session.withdrawOffer() }
         }
         .onChange(of: session.secondDevice) { _, second in
             if second, let warning = session.phase.secondDeviceWarning { announce(warning) }
+        }
+        .onChange(of: session.relayRefused) { _, refused in
+            // A renewed code can move to other relays without a new screen.
+            if refused, case .ready = session.phase { announce(PairingPhase.publicRelays) }
         }
         .onChange(of: port) { _, _ in
             checkRemoteLogin()
