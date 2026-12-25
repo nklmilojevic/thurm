@@ -1426,11 +1426,12 @@ typedef struct thurm_pair_phone thurm_pair_phone;
  * (`offline` skips relays, for tests). Returns at once, or NULL with `*err` set (free with
  * `thurm_string_free()`). Events:
  *   {"event":"code","pair":{"id","relay"?,"secret"},"shown_for":240,"relay_refused":false}
- *       show it as a short code, `thurm://pair?d=` and base64url of {"v":2,"name","pair"}; it
- *       replaces any earlier code. Links to copy carry the whole payload instead, "v":1 with
- *       `pair`, which apps that only know "v":1 can use without it. `relay_refused`: the relay
- *       at `relay_url` refused the pairing endpoint, whose id is new each time, so the code uses
- *       n0's relays. Tell the user. It does not say whether that relay lets the phone in
+ *       show it as a short code via `thurm_pair_short_code()` (`THURM://PAIR/<base32>`, or the v2
+ *       JSON link when the relay does not fit in one length byte); it replaces any earlier code.
+ *       Links to copy carry the whole payload instead, "v":1 with `pair`, which apps that only
+ *       know "v":1 can use without it. `relay_refused`: the relay at `relay_url` refused the
+ *       pairing endpoint, whose id is new each time, so the code uses n0's relays. Tell the user.
+ *       It does not say whether that relay lets the phone in
  *   {"event":"withdrawn"}   the code shown stopped working before its time: hide it. Another
  *       "code" or "ended" follows
  *   {"event":"connected","offer":3|null}
@@ -1467,6 +1468,12 @@ bool thurm_pair_host_command(const thurm_pair_host *host, const char *command_js
  * reaches the phone. No callback runs after this returns. Can
  * block for a few seconds: call off the main thread. */
 void thurm_pair_host_stop(thurm_pair_host *host);
+
+/* Encodes a short pairing code (`THURM://PAIR/<base32>`, or the v2 JSON link when the relay
+ * does not fit in one length byte) from the host's display name and a `code` event's `pair`
+ * JSON object. Returns a heap string (free with `thurm_string_free()`), or NULL with `*err`
+ * set on invalid input. */
+char *thurm_pair_short_code(const char *name, const char *pair_json, char **err);
 
 /* Connect to the host of a scanned code with the identity given to `thurm_iroh_init`.
  * `pair_json` is the payload's `pair` object. Returns at once, or NULL with `*err` set. Events:

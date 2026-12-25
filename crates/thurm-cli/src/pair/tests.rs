@@ -272,7 +272,7 @@ struct Session {
 
 impl Session {
     fn start(prepare: impl FnOnce(&Path, &FakeDaemon)) -> Self {
-        Self::with(PairHostConfig::default(), (80, 24), prepare)
+        Self::with(PairHostConfig::default(), (80, 20), prepare)
     }
 
     fn with(
@@ -386,7 +386,7 @@ impl Session {
     fn links(&self) -> Vec<String> {
         let text = self.pty.text();
         let mut links: Vec<String> = text
-            .match_indices(PairingPayload::URL_PREFIX)
+            .match_indices(ShortCode::COMPACT_PREFIX)
             .map(|(at, _)| text[at..].split(['\r', '\x1b']).next().unwrap().to_owned())
             // The last one may still be arriving.
             .filter(|link| decode(link).is_some())
@@ -544,15 +544,59 @@ fn device_key() -> String {
     format!("ecdsa-sha2-nistp256 {}", STANDARD.encode(blob))
 }
 
-/// The ticket in a short code.
+/// The ticket in a compact short code.
 fn decode(link: &str) -> Option<PairTicket> {
-    let data = link.strip_prefix(PairingPayload::URL_PREFIX)?;
-    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(data)
-        .ok()?;
-    let code: ShortCode = serde_json::from_slice(&json).ok()?;
-    assert_eq!((code.v, code.name.as_str()), (ShortCode::VERSION, "box"));
-    Some(code.pair)
+    let data = link.strip_prefix(ShortCode::COMPACT_PREFIX)?;
+    let mut bytes = Vec::with_capacity((data.len() * 5) / 8);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for b in data.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'2'..=b'7' => u32::from(b - b'2' + 26),
+            _ => return None,
+        };
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (buffer & ((1 << bits) - 1)) != 0 || bytes.len() <= 50 {
+        return None;
+    }
+    if bytes[0] != ShortCode::COMPACT_VERSION {
+        return None;
+    }
+    let id = bytes[1..33]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[33..49]);
+    let relay_len = usize::from(bytes[49]);
+    let name_start = 50 + relay_len;
+    if name_start >= bytes.len() {
+        return None;
+    }
+    let relay = (relay_len > 0).then(|| {
+        let raw = std::str::from_utf8(&bytes[50..name_start]).ok()?;
+        Some(if raw.contains('/') {
+            format!("https://{raw}")
+        } else {
+            format!("https://{raw}/")
+        })
+    });
+    let relay = match relay {
+        Some(Some(url)) => Some(url),
+        Some(None) => return None,
+        None => None,
+    };
+    assert_eq!(std::str::from_utf8(&bytes[name_start..]).ok()?, "box");
+    Some(PairTicket {
+        endpoint_id: id.parse().ok()?,
+        relay_url: relay,
+        secret: thurm_iroh::pair::PairSecret::decode(&secret)?,
+    })
 }
 
 fn key_line(key: &str, name: &str) -> String {
@@ -803,7 +847,7 @@ fn a_relay_that_refuses_pairing_is_told_with_the_id_it_needs() {
         let mut session = Session::through(
             true,
             PairHostConfig::default(),
-            (80, 24),
+            (80, 20),
             payload(),
             true,
             |_, daemon| daemon.down.store(down, Ordering::Relaxed),
@@ -835,7 +879,7 @@ fn a_renewed_code_replaces_the_one_shown() {
             renew_after: Duration::from_secs(1),
             ..Default::default()
         },
-        (80, 24),
+        (80, 20),
         |_, _| {},
     );
     let (first, second) = (session.ticket(0), session.ticket(1));
@@ -843,7 +887,9 @@ fn a_renewed_code_replaces_the_one_shown() {
     let text = session.pty.text();
     let frames: Vec<&str> = text.split(CLEAR).skip(1).collect();
     assert!(
-        frames.iter().all(|f| f.matches("thurm://").count() <= 1),
+        frames
+            .iter()
+            .all(|f| f.matches(ShortCode::COMPACT_PREFIX).count() <= 1),
         "one code on the screen at a time"
     );
 }
@@ -857,13 +903,13 @@ fn a_common_window_shows_the_code_and_a_small_one_its_link() {
     assert!(text.contains("`thurm pair --link`"), "{text}");
     assert!(text.ends_with(&link), "nothing scrolls the link away");
 
-    session.pty.resize(120, 40);
+    session.pty.resize(80, 24);
     let qr = Qr::new(&link, true).unwrap();
     session.sees(&qr.text.replace('\n', "\r\n"));
     session.sees("It connects over Iroh and SSH.\r\nWaiting for your iPhone or iPad.");
     let text = session.pty.text();
     let frame = text.split(CLEAR).last().unwrap();
-    assert!(!frame.contains("thurm://"));
+    assert!(!frame.contains(ShortCode::COMPACT_PREFIX));
 }
 
 /// Until the daemon's listener is back, the phone has nothing to connect to, but its access is
@@ -1107,7 +1153,7 @@ fn phone_leaves(declined: bool) {
 
 #[test]
 fn a_withdrawn_code_leaves_the_screen_at_once() {
-    let pty = Pty::new(80, 24);
+    let pty = Pty::new(80, 20);
     let (pairing, real) = PairHost::start(PairHostConfig {
         disable_relay: true,
         ..Default::default()
@@ -1135,12 +1181,14 @@ fn a_withdrawn_code_leaves_the_screen_at_once() {
         });
         let shown = || pty.text().rsplit(CLEAR).next().unwrap().to_owned();
         events.send(real.recv_timeout(WAIT).unwrap()).unwrap();
-        until("the code", || shown().contains("thurm://").then_some(()));
+        until("the code", || {
+            shown().contains(ShortCode::COMPACT_PREFIX).then_some(())
+        });
         events.send(PairHostEvent::Withdrawn).unwrap();
         until("no code", || {
             shown().contains("Preparing a code").then_some(())
         });
-        assert!(!shown().contains("thurm://"));
+        assert!(!shown().contains(ShortCode::COMPACT_PREFIX));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(live.join().unwrap(), End::Cancelled);
     });
@@ -1248,7 +1296,7 @@ fn iroh_can_come_and_go_next_to_another_route() {
         } else {
             "It connects over SSH."
         });
-        session.pty.resize(80, 24);
+        session.pty.resize(80, 20);
         let phone = Phone::new();
         let link = phone.scan(&session, &session.ticket(0));
         let now = if comes { payload() } else { without() };
@@ -1280,7 +1328,7 @@ fn with_no_route_nobody_is_added_until_one_is_back() {
     for asked in [false, true] {
         let mut session = Session::on(
             PairHostConfig::default(),
-            (80, 24),
+            (80, 20),
             payload(),
             false,
             |_, _| {},

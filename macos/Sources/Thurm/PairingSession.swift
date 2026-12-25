@@ -16,6 +16,19 @@ struct PairingTicket: Equatable, Sendable, CustomStringConvertible {
 
     var description: String { "PairingTicket(\(id.prefix(8)))" }
 
+    /// Encodes the compact pairing link through the Rust core (`thurm_pair_short_code`).
+    func shortCode(name: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
+              let pairJSON = String(data: data, encoding: .utf8)
+        else { return nil }
+        var err: UnsafeMutablePointer<CChar>?
+        let raw = thurm_pair_short_code(name, pairJSON, &err)
+        defer { thurm_string_free(err) }
+        guard let raw else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
     init?(json: Any?) {
         guard let d = json as? [String: Any], let id = jsonString(d["id"]), !id.isEmpty,
               let secret = jsonString(d["secret"]), !secret.isEmpty

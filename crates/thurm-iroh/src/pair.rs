@@ -98,6 +98,11 @@ impl PairSecret {
         Some(Self(bytes.as_slice().try_into().ok()?))
     }
 
+    /// Raw 16-byte secret, for compact pairing code encoding.
+    pub fn as_bytes(&self) -> &[u8; SECRET_LEN] {
+        &self.0
+    }
+
     fn matches(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()
     }

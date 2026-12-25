@@ -291,4 +291,17 @@ mod tests {
             ["Allow", "it?", "[y/N] ", "", "abcdefgh", "ij"]
         );
     }
+
+    #[test]
+    fn compact_codes_use_alphanumeric_qr_mode() {
+        // 7-char name with n0 relay: 145 chars -> version 5 (37 modules + 8 quiet = 45x23).
+        let short_name = "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXQ";
+        let qr = Qr::new(short_name, true).unwrap();
+        assert_eq!((qr.cols, qr.rows), (45, 23));
+
+        // 20-char name with n0 relay: 166 chars -> version 6 (41 modules + 8 quiet = 49x25).
+        let long_name = "THURM://PAIR/AMBQIBIGA4EASCQLBQGQ4DYQCEJBGFAVCYLRQGI2DMOB2HQ7EAQSFIFBUKR2JJNGU6UKTKVLVSW25LY2MV2XOMJNGEXHEZLMMF4S43RQFZUXE33IFZWGS3TLFZZXI5LENFXS253POJWWG5DBORUW63RNFUZA";
+        let qr = Qr::new(long_name, true).unwrap();
+        assert_eq!((qr.cols, qr.rows), (49, 25));
+    }
 }
