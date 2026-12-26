@@ -21,6 +21,6 @@ iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-k
 js-sys = "0.3"
 ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"] }
 # Pin matches crates/thurm-web and the dev shell's wasm-bindgen-cli.
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = "=0.2.131"
 wasm-bindgen-futures = "0.4"
 zeroize = "1"
