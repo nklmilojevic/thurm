@@ -1036,6 +1036,7 @@ impl Forwards {
         if let Some(hook) = self.before_reuse.lock().as_ref() {
             hook();
         }
+        self.close_if_dead(host, remote_port, at);
         let first_reuse = {
             let mut g = self.inner.lock();
             if let Some(why) = g.refuses(host, since) {
@@ -1352,6 +1353,31 @@ impl Forwards {
             ));
         }
         Ok(())
+    }
+
+    /// Closes the forward a request would reuse if nothing answers on its port any more, so the
+    /// request opens it anew. iOS takes the listeners of an app in the background away without
+    /// an error on them, and such a forward would be handed out for good. Temporary forwards are
+    /// left alone: a connection counts as their callback.
+    fn close_if_dead(&self, host: &str, remote_port: u16, at: Loopback) {
+        let found = {
+            let g = self.inner.lock();
+            g.open
+                .values()
+                .find(|e| {
+                    e.temporary.is_none()
+                        && e.forward.host == host
+                        && e.forward.remote_port == remote_port
+                        && e.forward.at == at
+                })
+                .map(|e| e.forward.clone())
+        };
+        if let Some(f) = found
+            && !answers(&f)
+        {
+            log::info!("forward {host}:{remote_port}: nothing answers on it, opening it again");
+            self.close_why(f.id, "closed");
+        }
     }
 
     /// Reports what reusing a forward changed, outside the lock.
@@ -2756,6 +2782,25 @@ fn reserve(active: &AtomicUsize, max: usize) -> bool {
 /// How long an accept loop waits for a connection before looking whether its forward closed.
 const ACCEPT_TICK: Duration = Duration::from_millis(200);
 
+/// Whether every local address of `f` takes connections. Only a refusal or no answer says no: a
+/// connection that can't be made for lack of descriptors says nothing about the listener.
+fn answers(f: &Forward) -> bool {
+    let v4 = (std::net::Ipv4Addr::LOCALHOST, f.local).into();
+    let v6 = (std::net::Ipv6Addr::LOCALHOST, f.local).into();
+    [(f.listens_v4(), v4), (f.listens_v6(), v6)]
+        .into_iter()
+        .filter(|(listens, _)| *listens)
+        .all(|(_, addr)| {
+            !matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_millis(500)),
+                Err(e) if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                )
+            )
+        })
+}
+
 /// Waits until `listener` has a connection to accept, or `timeout`.
 fn wait_readable(listener: &TcpListener, timeout: Duration) {
     use std::os::fd::AsRawFd;
@@ -3665,6 +3710,42 @@ mod tests {
         f.close(fw.id).unwrap();
         // Both stop with it, by the time `close` returns.
         assert_free(fw.local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forward_whose_listeners_are_gone_is_opened_again() {
+        let dir = tempdir("dead");
+        let f = forwards(&dir);
+        let port = private_port();
+        let link = "http://localhost:7310/a";
+        let (fw, new) = f
+            .open_for("devbox", 7310, Some(port), Some(link))
+            .unwrap();
+        assert!(new);
+        let (same, new) = f.open("devbox", 7310, None).unwrap();
+        assert_eq!((same.id, new), (fw.id, false), "a live one is reused");
+
+        // The listeners go and the forward stays, as after a while in the background on iOS.
+        let (stop, live) = {
+            let g = f.inner.lock();
+            let e = &g.open[&fw.id];
+            (e.stop.clone(), e.live.clone())
+        };
+        stop.store(true, Ordering::Release);
+        let (count, released) = &*live;
+        let mut left = count.lock();
+        while *left > 0 {
+            released.wait(&mut left);
+        }
+        drop(left);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+        let (again, new) = f.open("devbox", 7310, None).unwrap();
+        assert!(new && again.id != fw.id);
+        assert!(TcpStream::connect(("127.0.0.1", again.local)).is_ok());
+        assert_eq!(f.list().len(), 1);
+        f.close(again.id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
