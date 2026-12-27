@@ -175,15 +175,9 @@ struct Shared {
     active: Arc<AtomicUsize>,
     conns: Conns,
     live: Live,
-    probes: Probes,
     loops: Loops,
 }
 type Conns = Arc<Mutex<HashMap<u64, Conn>>>;
-/// Checks that a forward's accept loops still run, by the address each check connects from. The
-/// loop that takes such a connection answers here instead of carrying it. The lock is held while
-/// connecting, so a loop never sees the connection before it is listed.
-type Probes = Arc<Mutex<HashMap<std::net::SocketAddr, std::sync::mpsc::Sender<()>>>>;
-
 /// One accept loop, of `127.0.0.1` (the first of [`Loops`]) or `[::1]`.
 #[derive(Default)]
 struct Loop {
@@ -192,6 +186,10 @@ struct Loop {
     ended: AtomicBool,
     /// How often it looked and no connection waited.
     idle: std::sync::atomic::AtomicU64,
+    /// Checks that it still runs ([`still_listens`]), by the address each connects from. The loop
+    /// answers such a connection here instead of carrying it. The lock is held while connecting,
+    /// so the loop never sees the connection before it is listed.
+    probes: Mutex<HashMap<std::net::SocketAddr, std::sync::mpsc::Sender<()>>>,
 }
 type Loops = [Arc<Loop>; 2];
 
@@ -234,7 +232,6 @@ struct Entry {
     conns: Conns,
     /// Its accept loops still running, each holding a listening socket: closing waits for none.
     live: Live,
-    probes: Probes,
     loops: Loops,
     /// Held while its listeners are checked and bound again.
     reviving: Arc<Mutex<()>>,
@@ -660,6 +657,9 @@ pub struct Forwards {
     /// `inner` to commit the forward (tests).
     #[cfg(test)]
     before_commit: Arc<Mutex<Option<Hook>>>,
+    /// Runs in [`Forwards::revive`] with the listeners bound again and no loop on them (tests).
+    #[cfg(test)]
+    before_relisten: Arc<Mutex<Option<Hook>>>,
     /// Closing makes no connection to wake the accept loops, as when it can't be made (tests).
     #[cfg(test)]
     no_wake: Arc<AtomicBool>,
@@ -737,6 +737,8 @@ impl Forwards {
             before_reuse: Default::default(),
             #[cfg(test)]
             before_commit: Default::default(),
+            #[cfg(test)]
+            before_relisten: Default::default(),
             #[cfg(test)]
             no_wake: Default::default(),
         }
@@ -1128,7 +1130,6 @@ impl Forwards {
                 active: Arc<AtomicUsize>,
                 conns: Conns,
                 live: Live,
-                probes: Probes,
                 loops: Loops,
             },
         }
@@ -1169,7 +1170,6 @@ impl Forwards {
                     let active = Arc::new(AtomicUsize::new(0));
                     let conns: Conns = Default::default();
                     let live: Live = Default::default();
-                    let probes: Probes = Default::default();
                     let loops: Loops = Default::default();
                     let listed = g
                         .hosts
@@ -1191,7 +1191,6 @@ impl Forwards {
                             active: active.clone(),
                             conns: conns.clone(),
                             live: live.clone(),
-                            probes: probes.clone(),
                             loops: loops.clone(),
                             reviving: Default::default(),
                             listed,
@@ -1205,13 +1204,12 @@ impl Forwards {
                         active,
                         conns,
                         live,
-                        probes,
                         loops,
                     }
                 })
             }
         };
-        let (forward, stop, active, conns, live, probes, loops) = match committed {
+        let (forward, stop, active, conns, live, loops) = match committed {
             Ok(CommitOutcome::Reuse(reused)) => {
                 drop(listeners);
                 match reused? {
@@ -1231,9 +1229,8 @@ impl Forwards {
                 active,
                 conns,
                 live,
-                probes,
                 loops,
-            }) => (forward, stop, active, conns, live, probes, loops),
+            }) => (forward, stop, active, conns, live, loops),
             Err(e) => {
                 drop(listeners);
                 return Err(e);
@@ -1247,7 +1244,6 @@ impl Forwards {
                 active: active.clone(),
                 conns: conns.clone(),
                 live: live.clone(),
-                probes: probes.clone(),
                 loops: loops.clone(),
             };
             *live.0.lock() += 1;
@@ -1429,9 +1425,13 @@ impl Forwards {
             return Ok(());
         };
         let _one_at_a_time = reviving.lock();
-        let Some((forward, probes, loops)) = self.inner.lock().open.get(&id).map(|e| {
-            (e.forward.clone(), e.probes.clone(), e.loops.clone())
-        }) else {
+        let Some((forward, loops)) = self
+            .inner
+            .lock()
+            .open
+            .get(&id)
+            .map(|e| (e.forward.clone(), e.loops.clone()))
+        else {
             return Ok(());
         };
         #[cfg(test)]
@@ -1439,17 +1439,46 @@ impl Forwards {
         let lost: Vec<usize> = [forward.listens_v4(), forward.listens_v6()]
             .into_iter()
             .enumerate()
-            .filter(|&(i, listens)| listens && !still_listens(i, forward.local, &probes, &loops[i]))
+            .filter(|&(i, listens)| listens && !still_listens(i, forward.local, &loops[i]))
             .map(|(i, _)| i)
             .collect();
         if lost.is_empty() {
             return Ok(());
         }
         log::info!("forward {host}:{remote_port}: its listener is gone, listening again");
+        // Counted from before they are bound: a close meanwhile waits for them, too.
+        let (shared, fresh) = {
+            let mut g = self.inner.lock();
+            let Some(e) = g.open.get_mut(&id) else {
+                return Ok(());
+            };
+            let fresh: Vec<Arc<Loop>> = lost.iter().map(|_| Arc::default()).collect();
+            for (&i, new) in lost.iter().zip(&fresh) {
+                e.loops[i] = new.clone();
+            }
+            *e.live.0.lock() += lost.len();
+            let shared = Shared {
+                stop: e.stop.clone(),
+                active: e.active.clone(),
+                conns: e.conns.clone(),
+                live: e.live.clone(),
+                loops: e.loops.clone(),
+            };
+            (shared, fresh)
+        };
+        // Those that do not start are over, and no longer waited for.
+        let give_up = |not_started: &[Arc<Loop>]| {
+            for l in not_started {
+                l.ended.store(true, Ordering::Release);
+            }
+            let (count, released) = &*shared.live;
+            *count.lock() -= not_started.len();
+            released.notify_all();
+        };
         for &i in &lost {
             loops[i].retired.store(true, Ordering::Release);
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(1);
         while lost.iter().any(|&i| !loops[i].ended.load(Ordering::Acquire))
             && Instant::now() < deadline
         {
@@ -1464,34 +1493,19 @@ impl Forwards {
             .collect();
         let listeners = match bound {
             Ok(listeners) => listeners,
-            Err(e) if temporary => {
-                return Err(format!("cannot listen on localhost:{}: {e}", forward.local));
-            }
-            Err(_) => {
+            Err(e) => {
+                give_up(&fresh);
+                if temporary {
+                    return Err(format!("cannot listen on localhost:{}: {e}", forward.local));
+                }
                 self.close_why(id, "closed");
                 return Ok(());
             }
         };
-        let shared = {
-            let mut g = self.inner.lock();
-            // Closed meanwhile: the new listeners go with this.
-            let Some(e) = g.open.get_mut(&id) else {
-                return Ok(());
-            };
-            for &i in &lost {
-                e.loops[i] = Arc::default();
-            }
-            *e.live.0.lock() += listeners.len();
-            Shared {
-                stop: e.stop.clone(),
-                active: e.active.clone(),
-                conns: e.conns.clone(),
-                live: e.live.clone(),
-                probes: e.probes.clone(),
-                loops: e.loops.clone(),
-            }
-        };
-        let total = listeners.len();
+        #[cfg(test)]
+        if let Some(hook) = self.before_relisten.lock().as_ref() {
+            hook();
+        }
         for (started, listener) in listeners.into_iter().enumerate() {
             let me = self.clone();
             let (h, fwd) = (host.to_owned(), forward.clone());
@@ -1500,16 +1514,14 @@ impl Forwards {
                 active: shared.active.clone(),
                 conns: shared.conns.clone(),
                 live: shared.live.clone(),
-                probes: shared.probes.clone(),
                 loops: shared.loops.clone(),
             };
+            // One that starts for a forward closed meanwhile finds `stop` set and ends.
             let spawned = std::thread::Builder::new()
                 .name(format!("forward-{host}-{remote_port}"))
                 .spawn(move || me.accept_loop(listener, h, fwd, sh));
             if let Err(e) = spawned {
-                let (count, released) = &*shared.live;
-                *count.lock() -= total - started;
-                released.notify_all();
+                give_up(&fresh[started..]);
                 return Err(format!("cannot start the forward: {e}"));
             }
         }
@@ -1688,7 +1700,6 @@ impl Forwards {
                 active: e.active.clone(),
                 conns: e.conns.clone(),
                 live: e.live.clone(),
-                probes: e.probes.clone(),
                 loops: e.loops.clone(),
             };
             let accepting = e.forward.clone();
@@ -1707,7 +1718,6 @@ impl Forwards {
                 active: shared.active.clone(),
                 conns: shared.conns.clone(),
                 live: shared.live.clone(),
-                probes: shared.probes.clone(),
                 loops: shared.loops.clone(),
             };
             let spawned = std::thread::Builder::new()
@@ -2239,7 +2249,6 @@ impl Forwards {
             active,
             conns,
             live,
-            probes,
             loops,
         } = shared;
         /// Counts this loop out once its listener is closed (declared first, dropped last).
@@ -2276,7 +2285,7 @@ impl Forwards {
             let conn = match listener.accept() {
                 Ok((c, from)) => {
                     failing = false;
-                    if let Some(probe) = probes.lock().remove(&from) {
+                    if let Some(probe) = this.probes.lock().remove(&from) {
                         let _ = probe.send(());
                         continue;
                     }
@@ -2288,6 +2297,16 @@ impl Forwards {
                     this.idle.fetch_add(1, Ordering::AcqRel);
                     wait_readable(&listener, ACCEPT_TICK);
                     continue;
+                }
+                // No listener any more: the next request for this forward makes a new one.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EBADF | libc::ENOTSOCK | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    log::warn!("forward {host}:{}: {e}", forward.remote_port);
+                    return;
                 }
                 Err(e) => {
                     if !failing {
@@ -2943,14 +2962,14 @@ const ACCEPT_TICK: Duration = Duration::from_millis(200);
 /// `port`. It does not if the port refuses, or if a connection there was made and the loop looked
 /// twice since without finding one: another program took it. Anything else, such as a full
 /// backlog or a loop that gets no time to run, says nothing, and the listener counts as there.
-fn still_listens(which: usize, port: u16, probes: &Probes, this: &Loop) -> bool {
+fn still_listens(which: usize, port: u16, this: &Loop) -> bool {
     let addr: std::net::SocketAddr = match which {
         0 => (std::net::Ipv4Addr::LOCALHOST, port).into(),
         _ => (std::net::Ipv6Addr::LOCALHOST, port).into(),
     };
     let (answer, answered) = std::sync::mpsc::channel();
     let (_probe, from) = {
-        let mut waiting = probes.lock();
+        let mut waiting = this.probes.lock();
         let probe = match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
             Ok(probe) => probe,
             Err(e) => return e.kind() != std::io::ErrorKind::ConnectionRefused,
@@ -2971,7 +2990,7 @@ fn still_listens(which: usize, port: u16, probes: &Probes, this: &Loop) -> bool 
         if ended || this.idle.load(Ordering::Acquire) >= idle + 2 {
             // It may have been taken between the two looks here.
             let ours = answered.try_recv().is_ok();
-            probes.lock().remove(&from);
+            this.probes.lock().remove(&from);
             return ours;
         }
         if Instant::now() >= deadline {
@@ -3951,13 +3970,76 @@ mod tests {
 
     #[test]
     fn a_loop_that_gets_no_time_to_run_is_not_a_lost_listener() {
-        let probes: Probes = Default::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         // Its loop neither takes the connection nor says that it looked.
-        assert!(still_listens(0, port, &probes, &Loop::default()));
+        let this = Loop::default();
+        assert!(still_listens(0, port, &this));
         let (_, from) = listener.accept().unwrap();
-        assert!(probes.lock().contains_key(&from), "the loop drops it when it gets to it");
+        assert!(this.probes.lock().contains_key(&from), "the loop drops it when it gets to it");
+    }
+
+    #[test]
+    fn closing_waits_for_a_listener_being_bound_again() {
+        let dir = tempdir("close-relisten");
+        let f = forwards(&dir);
+        let port = private_port();
+        let (fw, _) = f.open("devbox", 7316, Some(port)).unwrap();
+        lose_listeners(&f, fw.id);
+        let (at_hook, reached) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        *f.before_relisten.lock() = Some(Box::new(move || {
+            at_hook.send(()).unwrap();
+            wait.lock().recv().unwrap();
+        }));
+        let opening = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                f.revive("devbox", 7316, Loopback::Any, f.epoch("devbox"), false, None)
+            })
+        };
+        reached.recv().unwrap();
+        let closing = {
+            let f = f.clone();
+            std::thread::spawn(move || f.close(fw.id).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!closing.is_finished(), "the port is still held");
+        go_on.send(()).unwrap();
+        closing.join().unwrap();
+        opening.join().unwrap().unwrap();
+        assert_free(port);
+        assert!(f.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loop_whose_socket_is_no_listener_ends() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let dir = tempdir("no-listener");
+        let f = forwards(&dir);
+        let (fw, _) = f.open("devbox", 7317, Some(0)).unwrap();
+        // Bound, and never told to listen.
+        let bound = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            TcpListener::from(OwnedFd::from_raw_fd(fd))
+        };
+        let live: Live = Arc::new((Mutex::new(1), Default::default()));
+        let loops: Loops = Default::default();
+        let shared = Shared {
+            stop: Default::default(),
+            active: Default::default(),
+            conns: Default::default(),
+            live: live.clone(),
+            loops: loops.clone(),
+        };
+        f.accept_loop(bound, "devbox".into(), fw.clone(), shared);
+        assert!(loops[0].ended.load(Ordering::Acquire));
+        assert_eq!(*live.0.lock(), 0);
+        f.close(fw.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
