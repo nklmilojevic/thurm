@@ -437,6 +437,20 @@ fn turning_installs_off_ends_a_running_download() {
 }
 
 #[test]
+fn a_stopped_server_takes_no_connection_it_had_already_accepted() {
+    let dir = Dir::new("late");
+    let builds = dir.open();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let stop = AtomicBool::new(false);
+    assert!(Connection::admit(&builds.shared, &accepted, &stop).is_some());
+    stop.store(true, Ordering::Release);
+    assert!(Connection::admit(&builds.shared, &accepted, &stop).is_none());
+    assert!(builds.shared.connections.lock().open.is_empty());
+}
+
+#[test]
 fn the_oldest_app_goes_when_there_are_too_many() {
     let dir = Dir::new("cap");
     let builds = dir.open();

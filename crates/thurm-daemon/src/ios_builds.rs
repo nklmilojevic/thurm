@@ -588,10 +588,11 @@ struct Connection {
 }
 
 impl Connection {
-    /// `None` when there are too many.
-    fn admit(shared: &Arc<Shared>, stream: &TcpStream) -> Option<Connection> {
+    /// `None` when there are too many, or the server has stopped: under this lock it either finds
+    /// the connection here to close it, or has already said so.
+    fn admit(shared: &Arc<Shared>, stream: &TcpStream, stop: &AtomicBool) -> Option<Connection> {
         let mut connections = shared.connections.lock();
-        if connections.open.len() >= MAX_CONNECTIONS {
+        if stop.load(Ordering::Acquire) || connections.open.len() >= MAX_CONNECTIONS {
             return None;
         }
         let stream = stream.try_clone().ok()?;
@@ -627,7 +628,7 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
                 continue;
             }
         };
-        let Some(connection) = Connection::admit(shared, &stream) else {
+        let Some(connection) = Connection::admit(shared, &stream, stop) else {
             continue;
         };
         let spawned = std::thread::Builder::new()
