@@ -588,7 +588,7 @@ impl Drop for Connection {
     }
 }
 
-fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
+fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &Arc<AtomicBool>) {
     loop {
         let accepted = listener.accept();
         if stop.load(Ordering::Acquire) {
@@ -607,11 +607,12 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
         let Some(connection) = Connection::admit(shared) else {
             continue;
         };
+        let stop = Arc::clone(stop);
         let spawned = std::thread::Builder::new()
             .name("ios-builds-http".into())
             .spawn(move || {
                 let mut stream = stream;
-                if let Err(e) = handle(&mut stream, &connection.0) {
+                if let Err(e) = handle(&mut stream, &connection.0, &stop) {
                     log::debug!("ios builds: {e}");
                 }
             });
@@ -724,7 +725,7 @@ fn route(path: &str) -> Option<Route<'_>> {
     }
 }
 
-fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+fn handle(stream: &mut TcpStream, shared: &Shared, stop: &AtomicBool) -> std::io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let Some(head) = read_head(stream)? else {
         return respond(stream, "400 Bad Request", TEXT, "", b"bad request\n", true);
@@ -756,7 +757,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
             None => gone(stream, body),
         },
         Some(Route::Ipa(token)) => match shared.build(token) {
-            Some(build) => send_ipa(stream, shared, &build, head.range.as_deref(), body),
+            Some(build) => send_ipa(stream, shared, stop, &build, head.range.as_deref(), body),
             None => gone(stream, body),
         },
         Some(Route::State(token)) => match shared.build(token) {
@@ -837,6 +838,7 @@ fn parse_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()>
 fn send_ipa(
     stream: &mut TcpStream,
     shared: &Shared,
+    stop: &AtomicBool,
     build: &Stored,
     range: Option<&str>,
     body: bool,
@@ -890,8 +892,9 @@ fn send_ipa(
         if n == 0 {
             return Ok(());
         }
-        if shared.manifest_url.lock().is_err() {
-            return Err(std::io::Error::other("installs were turned off"));
+        // Turning installs off ends this download, also when they are on again by now.
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("the server was stopped"));
         }
         stream.write_all(&chunk[..n])?;
         at += n as u64;

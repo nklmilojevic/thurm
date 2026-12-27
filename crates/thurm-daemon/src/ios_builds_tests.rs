@@ -422,7 +422,9 @@ fn turning_installs_off_ends_a_running_download() {
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(s, "GET {path}app.ipa HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     s.read_exact(&mut [0u8; 1000]).unwrap();
+    // Off and on again while the phone was not reading.
     builds.configure(&IosConfig::default());
+    builds.configure(&config());
     let mut rest = Vec::new();
     let _ = s.read_to_end(&mut rest);
     assert!(rest.len() < data.len() - 1000, "{}", rest.len());
