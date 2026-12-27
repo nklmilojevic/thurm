@@ -16,6 +16,7 @@ mod emit;
 mod events;
 mod ext;
 mod hook_pgrp;
+mod ios;
 mod iroh;
 mod layouts;
 mod mcp;
@@ -880,6 +881,11 @@ enum Cmd {
     },
     /// Create, list, revoke, or approve ephemeral pane/workspace share links.
     Share(share::ShareArgs),
+    /// Build iOS apps and install them on your phone from anywhere, through Thurm.
+    Ios {
+        #[command(subcommand)]
+        action: ios::IosCmd,
+    },
     /// Emit a fire-and-forget rich flow output card (`ESC _ thurm;flow;<json> ESC \`) to stdout.
     Emit(emit::EmitArgs),
     /// Start an ACP agent chat session (or translate typed CLI flags via `--typed`).
@@ -1435,6 +1441,7 @@ fn run(cli: Cli) -> R {
                 | Cmd::Wireguard { .. }
                 | Cmd::Cp { .. }
                 | Cmd::Pair { .. }
+                | Cmd::Ios { .. }
                 | Cmd::Theme { .. }
                 | Cmd::Set { .. }
                 | Cmd::Reload
@@ -3012,6 +3019,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Tailscale { action } => return tailscale::run(c, action, json),
         Cmd::Iroh { action } => return iroh::run_connected(c, action, json),
         Cmd::Share(args) => return share::run(c, args, json),
+        Cmd::Ios { action } => return ios::run(c, action, current_pane(None).ok(), json),
         Cmd::Whoami => return tailscale::whoami(c, json),
         Cmd::Pair {
             name,

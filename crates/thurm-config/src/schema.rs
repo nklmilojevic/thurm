@@ -1068,6 +1068,26 @@ pub struct PushConfig {
     pub code: String,
 }
 
+/// Installing iOS builds on a phone from anywhere (`thurm ios`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct IosConfig {
+    /// `https://` address that answers with an install manifest for the build in its query. iOS
+    /// refuses a manifest the phone serves itself, so it must be on another host. Empty: off.
+    pub manifest_url: String,
+    /// Loopback port of the install pages. Another free port is used while it is taken.
+    pub port: u16,
+}
+
+impl Default for IosConfig {
+    fn default() -> Self {
+        IosConfig {
+            manifest_url: String::new(),
+            port: 47811,
+        }
+    }
+}
+
 /// Serving the daemon over Tailscale through the `thurm-tailnet` helper: as an embedded node with
 /// its own name on the tailnet (`enabled`), and through this host's own Tailscale (`host_listen`,
 /// `serve_socket`). Every listener admits only callers Tailscale identifies; by default only the

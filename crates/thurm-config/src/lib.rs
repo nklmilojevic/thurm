@@ -92,11 +92,11 @@ pub use schema::{
     AI_PROVIDERS, AgentDefaultView, AgentsConfig, AiConfig, AiProvider, AnimationSpeed,
     AppIconVisibility, ColorConfig, CommandBlockGutter, CommandBlockStickyHeader, CommandConfig,
     ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode, EventHook,
-    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode, PluginsConfig,
-    ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen,
-    QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig,
-    TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig,
-    WindowMaterial,
+    FontConfig, HookEvent, IosConfig, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode,
+    PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition,
+    QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle,
+    TailscaleConfig, TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel,
+    UpdatesConfig, WindowConfig, WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 
@@ -167,6 +167,8 @@ pub struct Config {
     pub quick_terminal: QuickTerminalConfig,
     /// Agent notifications to paired phones, through a push relay (`[push]`).
     pub push: PushConfig,
+    /// Installing iOS builds on a phone (`[ios]`).
+    pub ios: IosConfig,
     /// Serving the daemon over Tailscale (`[tailscale]`).
     pub tailscale: TailscaleConfig,
     /// Named userspace WireGuard tunnel profiles (`[wireguard.<name>]`).
@@ -280,6 +282,7 @@ struct ConfigWire {
     updates: UpdatesConfig,
     quick_terminal: QuickTerminalConfig,
     push: PushConfig,
+    ios: IosConfig,
     tailscale: TailscaleConfig,
     wireguard: WireGuardSection,
     iroh: IrohSection,
@@ -309,6 +312,7 @@ struct ConfigWireRef<'a> {
     updates: &'a UpdatesConfig,
     quick_terminal: &'a QuickTerminalConfig,
     push: &'a PushConfig,
+    ios: &'a IosConfig,
     tailscale: &'a TailscaleConfig,
     wireguard: WireGuardSectionRef<'a>,
     iroh: IrohSectionRef<'a>,
@@ -339,6 +343,7 @@ impl Serialize for Config {
             updates: &self.updates,
             quick_terminal: &self.quick_terminal,
             push: &self.push,
+            ios: &self.ios,
             tailscale: &self.tailscale,
             wireguard: WireGuardSectionRef {
                 listen: &self.wireguard_listen,
@@ -378,6 +383,7 @@ impl<'de> Deserialize<'de> for Config {
             updates: w.updates,
             quick_terminal: w.quick_terminal,
             push: w.push,
+            ios: w.ios,
             tailscale: w.tailscale,
             wireguard: w.wireguard.profiles,
             wireguard_listen: w.wireguard.listen,

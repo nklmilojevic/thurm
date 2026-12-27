@@ -2924,6 +2924,8 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(32)
                     .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
+                // Every text in it is bounded when it is published.
+                Response::IosBuilds(list) => list.builds.len().saturating_mul(1024).max(256),
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -4447,6 +4449,8 @@ pub struct Daemon {
     /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
     /// joins its worker before `Daemon`'s `Arc<Pusher>` field drops).
     pub(super) push: Arc<crate::push::Pusher>,
+    /// iOS builds kept for phones to install (`thurm ios`).
+    pub(super) ios_builds: crate::ios_builds::IosBuilds,
     /// Serving over Tailscale.
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
@@ -4827,6 +4831,7 @@ impl Daemon {
             !config.push.relay.is_empty(),
         ));
         push.set_configured_relay(&config.push.relay);
+        let ios_builds = crate::ios_builds::IosBuilds::open(&state_dir, &config.ios);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let wireguard = Arc::new(crate::wireguard::WireGuardServer::new(Arc::clone(
@@ -4972,6 +4977,7 @@ impl Daemon {
             #[cfg(test)]
             persistent_keyring,
             push,
+            ios_builds,
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
@@ -6154,6 +6160,7 @@ impl Daemon {
         *self.program_defs.write() = cfg.program_defs();
         self.push.set_enabled(!cfg.push.relay.is_empty());
         self.push.set_configured_relay(&cfg.push.relay);
+        self.ios_builds.configure(&cfg.ios);
         self.tailnet.configure(&cfg.tailscale);
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;

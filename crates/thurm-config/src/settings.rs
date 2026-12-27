@@ -614,6 +614,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("programs.define", "Custom programs", Kind::Table),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
+    ("ios.manifest_url", "Install manifest address", Kind::Text),
+    ("ios.port", "Install page port", Kind::Int(Some((0.0, 65535.0)))),
     ("ssh_agent", "SSH agent", Kind::Enum(SSH_AGENT)),
     ("ssh_agent_socket", "Custom socket path", Kind::Text),
     ("tailscale.enabled", "Serve over Tailscale", Kind::Bool),
@@ -1310,7 +1312,7 @@ fn section_of(key: &str) -> &'static str {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
         Some(
-            "remote" | "push" | "tailscale" | "wireguard" | "iroh" | "ssh_agent"
+            "remote" | "push" | "ios" | "tailscale" | "wireguard" | "iroh" | "ssh_agent"
             | "ssh_agent_socket",
         ) => "remotes",
         Some(top) => SECTIONS

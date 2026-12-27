@@ -303,6 +303,7 @@ enum SettingGroups {
     private static let tables = [
         "remote": "Remote Hosts",
         "push": "Push Relay",
+        "ios": "iOS Builds",
         "wireguard": "WireGuard",
         "iroh": "Iroh",
         "colors": "Colors",
@@ -314,7 +315,7 @@ enum SettingGroups {
     private static let headingOrder = [
         "Theme", "Colors", "Cursor",
         "Permission Policy",
-        "Remote Hosts", "Push Relay", "WireGuard", "Iroh", "SSH Agent", "Tailscale",
+        "Remote Hosts", "Push Relay", "iOS Builds", "WireGuard", "Iroh", "SSH Agent", "Tailscale",
     ]
 
     static func heading(for item: SettingItem) -> String? {

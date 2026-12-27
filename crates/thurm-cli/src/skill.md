@@ -249,6 +249,21 @@ it through `thurm remote forward`, in a pane of its own (it stays in the foregro
 (through git, in its own worktree); committed results come back as
 `refs/remotes/thurm-devbox/agent/NAME`. It changes the user's git remotes, so ask first.
 
+## iOS builds on the user's phone
+
+To put an iOS app on the user's phone, also when the phone is away from this Mac, build and
+publish it from the project folder:
+
+```sh
+thurm ios run --scheme MyApp --note "What changed, in one line"   # xcodebuild flags go after --
+thurm ios publish path/to/MyApp.app                               # an app that is already built
+thurm ios list                                                    # kept builds and their links
+```
+
+It prints an `http://localhost:…` link. Give the user that link on a line of its own: they open it
+in Thurm on the phone and tap Install. Use the project's own recipe instead if it has one. If it
+says `manifest_url` is not set, tell the user; do not make up an address.
+
 ## Live todo checklist
 
 For multi-step tasks (3+ distinct steps, or when the user asks to see your plan or progress),

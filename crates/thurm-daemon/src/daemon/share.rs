@@ -996,6 +996,7 @@ impl Daemon {
             | Request::SetAppearance { .. }
             | Request::SetTheme { .. }
             | Request::RegisterPushDevice { .. }
+            | Request::IosBuilds(_)
             | Request::UnregisterPushDevice { .. }
             | Request::RevokePhone { .. }
             | Request::FollowAgent { .. }

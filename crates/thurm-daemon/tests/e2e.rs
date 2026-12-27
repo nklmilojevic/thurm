@@ -41,6 +41,9 @@ mod tailnet;
 #[path = "e2e/wireguard_listen.rs"]
 mod wireguard_listen;
 
+#[path = "e2e/ios_builds.rs"]
+mod ios_builds;
+
 #[path = "e2e/iroh_helper.rs"]
 mod iroh_helper;
 

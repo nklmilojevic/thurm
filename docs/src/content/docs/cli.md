@@ -124,6 +124,7 @@ Use `thurm COMMAND --help` for the full argument list.
 | `open TARGETS...` | Open URLs or file paths in the Thurm app showing this pane (`--pane ID`, `--leaf`, `-v`/`--verbose` prints detected OAuth callback ports to stderr); run as `thurm-open` for `$BROWSER=thurm-open` (supports `-v`/`--verbose` as well) |
 | `handoff` | Hand the repository to a remote agent; `--remote NAME`, `--preset`, `--branch agent/NAME`, `--list`, `--fetch ID`, `--cleanup ID` |
 | `share` | Create or manage temporary guest share links (`--pane ID\|--workspace ID_OR_NAME`, `--read-only\|--interactive`, `--ttl SECS`, `--label LABEL`; `list\|revoke\|approve\|deny`); see [Remote workspaces](/remote/#in-a-browser) |
+| `ios run\|publish\|list\|remove` | Build an iOS app and install it on your phone from anywhere: `run` (`--scheme`, `--project\|--workspace`, `--configuration`, `--note TEXT`, and xcodebuild flags after `--`), `publish APP.app [--note TEXT]`, `list`, `remove BUNDLE_ID`; see [iOS builds](#ios-builds) |
 | `mcp` | Run a scoped Model Context Protocol (MCP) server over stdio or loopback HTTP (`--workspace ID\|NAME`, `--pane ID`, `--allow-all-workspaces`, `--todo-list NAME`, `--http [ADDR]`, `--token-file PATH`); see [Model Context Protocol (MCP)](#model-context-protocol-mcp) |
 
 `--hold` keeps a pane open after its command exits. Use `--` before a command
@@ -166,6 +167,74 @@ Pass `--pane` with it. See [Remote workspaces](/remote/#the-cli).
 
 `--json` is global. Use it for structured results where the command returns
 data. A command that only performs an action may print nothing.
+
+## iOS builds
+
+`thurm ios run` builds the Xcode project in the current folder and prints a
+link. Open the link in Thurm on your phone, on any network, and tap **Install**.
+The app travels through the connection Thurm already has to this Mac.
+
+```sh
+thurm ios run --scheme MyApp --note "New onboarding screen"
+thurm ios publish build/Build/Products/Debug-iphoneos/MyApp.app
+thurm ios list
+```
+
+- The build must be signed for development or ad hoc, with your phone in its
+  provisioning profile. The phone needs Developer Mode for a development build.
+- Keep Thurm open on the phone until the download is done.
+- The daemon keeps the latest build of each app (16 apps, 8 GB in total). The
+  link works until a newer build of that app replaces it.
+
+iOS does not accept an install manifest from the phone itself, so one small file
+must come from an `https://` address elsewhere. Set it once:
+
+```toml
+[ios]
+manifest_url = "https://install.example.com/ios/manifest.plist"
+```
+
+That address gets the bundle ID, version, name, port and a random token in its
+query (`bundle`, `version`, `title`, `port`, `token`), never the app. It answers
+with a manifest that points the phone at `127.0.0.1`. This Caddy template does
+it. Save it as `/srv/install/ios/manifest.plist`:
+
+```text
+{{- $q := .Req.URL.Query -}}
+{{- $bundle := $q.Get "bundle" -}}{{- $version := $q.Get "version" -}}{{- $title := $q.Get "title" -}}{{- $port := $q.Get "port" -}}{{- $token := $q.Get "token" -}}
+{{- if not (and (regexMatch `\A[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){1,8}\z` $bundle) (regexMatch `\A[0-9]{1,9}(\.[0-9]{1,9}){0,3}\z` $version) (regexMatch `\A[1-9][0-9]{3,4}\z` $port) (le (atoi $port) 65535) (regexMatch `\A[0-9a-f]{32}\z` $token) (regexMatch `\A[^\x00-\x1f\x7f]{1,64}\z` $title)) -}}
+{{- httpError 400 -}}
+{{- end -}}
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>http://127.0.0.1:{{$port}}/b/{{$token}}/app.ipa</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>{{$bundle}}</string><key>bundle-version</key><string>{{$version}}</string><key>kind</key><string>software</string><key>title</key><string>{{html $title}}</string></dict>
+</dict></array></dict></plist>
+```
+
+And serve it:
+
+```text
+install.example.com {
+	root * /srv/install
+	handle /ios/manifest.plist {
+		header Content-Type "text/xml"
+		header Cache-Control "no-store"
+		templates {
+			mime text/xml
+		}
+		file_server
+	}
+	handle {
+		respond 404
+	}
+	handle_errors {
+		header -Content-Length
+		respond "{err.status_code}" {err.status_code}
+	}
+}
+```
 
 ## Model Context Protocol (MCP)
 

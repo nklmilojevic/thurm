@@ -185,6 +185,7 @@ impl Daemon {
                 | Request::RevokeShare { .. }
                 | Request::AnswerShareControl { .. }
                 | Request::AgentHookWithDecision { .. }
+                | Request::IosBuilds(_)
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err(Self::remote_not_allowed_error(client));
@@ -555,6 +556,8 @@ impl Daemon {
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }
             | Request::WriteTempFile { .. }
+            // Copies an IPA.
+            | Request::IosBuilds(_)
             | Request::ExportReplay { .. }) => {
                 let daemon = self.clone();
                 let c = client.clone();
@@ -3024,6 +3027,7 @@ impl Daemon {
                 self.answer_share_control(client, request_id, allow)
             }
             Request::ShareStatus => Ok(self.share_status(client)),
+            Request::IosBuilds(req) => self.ios_builds_request(req).map(Response::IosBuilds),
             Request::UpdatePresence { pane, col, row } => {
                 self.update_presence(client, pane, col, row)
             }
