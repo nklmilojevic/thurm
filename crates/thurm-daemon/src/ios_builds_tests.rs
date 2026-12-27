@@ -425,6 +425,12 @@ fn turning_installs_off_ends_a_running_download() {
     // Off and on again while the phone was not reading.
     builds.configure(&IosConfig::default());
     builds.configure(&config());
+    // The write that waits for the phone ends too, long before its own timeout.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !builds.shared.connections.lock().open.is_empty() {
+        assert!(Instant::now() < deadline, "the download still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut rest = Vec::new();
     let _ = s.read_to_end(&mut rest);
     assert!(rest.len() < data.len() - 1000, "{}", rest.len());

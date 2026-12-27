@@ -11,12 +11,12 @@
 use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -82,11 +82,19 @@ struct Shared {
     sent: Mutex<HashMap<String, Sent>>,
     /// The valid `[ios] manifest_url`, or why there is none. Nothing is served without it.
     manifest_url: Mutex<Result<String, String>>,
-    connections: AtomicUsize,
+    connections: Mutex<Connections>,
 }
 
-/// The running HTTP server. It stops when this is dropped.
+/// The open connections, by number, to close them from outside their threads.
+#[derive(Default)]
+struct Connections {
+    next: u64,
+    open: HashMap<u64, TcpStream>,
+}
+
+/// The running HTTP server. When this is dropped it stops, and its connections close.
 struct Server {
+    shared: Arc<Shared>,
     port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -99,6 +107,10 @@ impl Drop for Server {
         let woken = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).is_ok();
         if let Some(thread) = self.thread.take().filter(|_| woken) {
             let _ = thread.join();
+        }
+        // Also ends a write that waits for a slow phone. No connection joins them any more.
+        for stream in self.shared.connections.lock().open.values() {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -131,7 +143,7 @@ impl IosBuilds {
                 index: Mutex::default(),
                 sent: Mutex::default(),
                 manifest_url: Mutex::new(manifest_url(cfg)),
-                connections: AtomicUsize::new(0),
+                connections: Mutex::default(),
             }),
             changing: Mutex::new(()),
             wanted_port: Mutex::new(cfg.port),
@@ -336,6 +348,7 @@ impl IosBuilds {
             .map_err(|e| format!("cannot start the install page server: {e}"))?;
         *server = Some(Server {
             port: bound,
+            shared: Arc::clone(&self.shared),
             stop,
             thread: Some(thread),
         });
@@ -568,27 +581,37 @@ fn manifest_version(version: &str) -> &str {
 
 // The HTTP server.
 
-struct Connection(Arc<Shared>);
+/// A connection's place among the open ones, until its thread ends.
+struct Connection {
+    shared: Arc<Shared>,
+    id: u64,
+}
 
 impl Connection {
-    fn admit(shared: &Arc<Shared>) -> Option<Connection> {
-        shared
-            .connections
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONNECTIONS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Connection(Arc::clone(shared)))
+    /// `None` when there are too many.
+    fn admit(shared: &Arc<Shared>, stream: &TcpStream) -> Option<Connection> {
+        let mut connections = shared.connections.lock();
+        if connections.open.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let stream = stream.try_clone().ok()?;
+        let id = connections.next;
+        connections.next += 1;
+        connections.open.insert(id, stream);
+        Some(Connection {
+            shared: Arc::clone(shared),
+            id,
+        })
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+        self.shared.connections.lock().open.remove(&self.id);
     }
 }
 
-fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &Arc<AtomicBool>) {
+fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
     loop {
         let accepted = listener.accept();
         if stop.load(Ordering::Acquire) {
@@ -604,15 +627,14 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &Arc<AtomicBool>) 
                 continue;
             }
         };
-        let Some(connection) = Connection::admit(shared) else {
+        let Some(connection) = Connection::admit(shared, &stream) else {
             continue;
         };
-        let stop = Arc::clone(stop);
         let spawned = std::thread::Builder::new()
             .name("ios-builds-http".into())
             .spawn(move || {
                 let mut stream = stream;
-                if let Err(e) = handle(&mut stream, &connection.0, &stop) {
+                if let Err(e) = handle(&mut stream, &connection.shared) {
                     log::debug!("ios builds: {e}");
                 }
             });
@@ -725,7 +747,7 @@ fn route(path: &str) -> Option<Route<'_>> {
     }
 }
 
-fn handle(stream: &mut TcpStream, shared: &Shared, stop: &AtomicBool) -> std::io::Result<()> {
+fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let Some(head) = read_head(stream)? else {
         return respond(stream, "400 Bad Request", TEXT, "", b"bad request\n", true);
@@ -757,7 +779,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared, stop: &AtomicBool) -> std::io
             None => gone(stream, body),
         },
         Some(Route::Ipa(token)) => match shared.build(token) {
-            Some(build) => send_ipa(stream, shared, stop, &build, head.range.as_deref(), body),
+            Some(build) => send_ipa(stream, shared, &build, head.range.as_deref(), body),
             None => gone(stream, body),
         },
         Some(Route::State(token)) => match shared.build(token) {
@@ -838,7 +860,6 @@ fn parse_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()>
 fn send_ipa(
     stream: &mut TcpStream,
     shared: &Shared,
-    stop: &AtomicBool,
     build: &Stored,
     range: Option<&str>,
     body: bool,
@@ -891,10 +912,6 @@ fn send_ipa(
         let n = left.read(&mut chunk)?;
         if n == 0 {
             return Ok(());
-        }
-        // Turning installs off ends this download, also when they are on again by now.
-        if stop.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("the server was stopped"));
         }
         stream.write_all(&chunk[..n])?;
         at += n as u64;
