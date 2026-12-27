@@ -9,7 +9,7 @@
 //! [`GONE_GRACE`] and no connection is open. A forward to a port no pane ever listed (a
 //! container, a system service) closes only by hand.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -175,8 +175,13 @@ struct Shared {
     active: Arc<AtomicUsize>,
     conns: Conns,
     live: Live,
+    probes: Probes,
 }
 type Conns = Arc<Mutex<HashMap<u64, Conn>>>;
+/// Checks that a forward's accept loops still run, by the address each check connects from. The
+/// loop that takes such a connection answers here instead of carrying it. The lock is held while
+/// connecting, so a loop never sees the connection before it is listed.
+type Probes = Arc<Mutex<HashMap<std::net::SocketAddr, std::sync::mpsc::Sender<()>>>>;
 
 /// A connection a forward carries: the local socket, and once dialled, the socket of its stream
 /// to the daemon. Closing the forward shuts both, so neither direction outlives it.
@@ -217,6 +222,7 @@ struct Entry {
     conns: Conns,
     /// Its accept loops still running, each holding a listening socket: closing waits for none.
     live: Live,
+    probes: Probes,
     /// The port was in one of the host's lists at some point: it may close on its own.
     listed: bool,
     /// Since when every complete list of the host has lacked the port.
@@ -626,6 +632,8 @@ pub struct Forwards {
     temp_ttl: Duration,
     temp_expire_drain: Duration,
     max_connections: usize,
+    /// The forwards being opened again after their listeners were lost ([`key_at`]).
+    repairs: Repairs,
     /// Runs in [`Forwards::sweep`] between finding forwards due and closing them (tests).
     #[cfg(test)]
     before_close: Arc<Mutex<Option<Hook>>>,
@@ -705,6 +713,7 @@ impl Forwards {
             temp_ttl: TEMP_TTL,
             temp_expire_drain: TEMP_EXPIRE_DRAIN,
             max_connections: MAX_CONNECTIONS,
+            repairs: Default::default(),
             #[cfg(test)]
             before_close: Default::default(),
             #[cfg(test)]
@@ -1036,7 +1045,10 @@ impl Forwards {
         if let Some(hook) = self.before_reuse.lock().as_ref() {
             hook();
         }
-        self.close_if_dead(host, remote_port, at);
+        let repair = self.take_dead(host, remote_port, at, since, expected_epoch)?;
+        // What replaces a forward keeps its link, its port, and that it is not a temporary one.
+        let link = link.or(repair.as_ref().and_then(|r| r.link.as_deref()));
+        let temporary = temporary && repair.is_none();
         let first_reuse = {
             let mut g = self.inner.lock();
             if let Some(why) = g.refuses(host, since) {
@@ -1076,8 +1088,10 @@ impl Forwards {
                     .remembered()
                     .get(&key_at(host, remote_port, at))
                     .copied();
-                bind_once(remote_port)
-                    .ok()
+                repair
+                    .as_ref()
+                    .and_then(|r| bind(r.local).ok())
+                    .or_else(|| bind_once(remote_port).ok())
                     .or_else(|| {
                         remembered
                             .filter(|&p| p >= 1024 || p == remote_port)
@@ -1102,6 +1116,7 @@ impl Forwards {
                 active: Arc<AtomicUsize>,
                 conns: Conns,
                 live: Live,
+                probes: Probes,
             },
         }
         let committed = {
@@ -1141,6 +1156,7 @@ impl Forwards {
                     let active = Arc::new(AtomicUsize::new(0));
                     let conns: Conns = Default::default();
                     let live: Live = Default::default();
+                    let probes: Probes = Default::default();
                     let listed = g
                         .hosts
                         .get(host)
@@ -1161,6 +1177,7 @@ impl Forwards {
                             active: active.clone(),
                             conns: conns.clone(),
                             live: live.clone(),
+                            probes: probes.clone(),
                             listed,
                             missing_since: None,
                             temporary: temp_state,
@@ -1172,11 +1189,12 @@ impl Forwards {
                         active,
                         conns,
                         live,
+                        probes,
                     }
                 })
             }
         };
-        let (forward, stop, active, conns, live) = match committed {
+        let (forward, stop, active, conns, live, probes) = match committed {
             Ok(CommitOutcome::Reuse(reused)) => {
                 drop(listeners);
                 match reused? {
@@ -1196,7 +1214,8 @@ impl Forwards {
                 active,
                 conns,
                 live,
-            }) => (forward, stop, active, conns, live),
+                probes,
+            }) => (forward, stop, active, conns, live, probes),
             Err(e) => {
                 drop(listeners);
                 return Err(e);
@@ -1210,6 +1229,7 @@ impl Forwards {
                 active: active.clone(),
                 conns: conns.clone(),
                 live: live.clone(),
+                probes: probes.clone(),
             };
             *live.0.lock() += 1;
             let spawned = std::thread::Builder::new()
@@ -1355,28 +1375,73 @@ impl Forwards {
         Ok(())
     }
 
-    /// Closes the forward a request would reuse if nothing answers on its port any more, so the
-    /// request opens it anew. iOS takes the listeners of an app in the background away without
-    /// an error on them, and such a forward would be handed out for good. Temporary forwards are
-    /// left alone: a connection counts as their callback.
-    fn close_if_dead(&self, host: &str, remote_port: u16, at: Loopback) {
-        let found = {
-            let g = self.inner.lock();
-            g.open
-                .values()
-                .find(|e| {
-                    e.temporary.is_none()
-                        && e.forward.host == host
-                        && e.forward.remote_port == remote_port
-                        && e.forward.at == at
-                })
-                .map(|e| e.forward.clone())
-        };
-        if let Some(f) = found
-            && !answers(&f)
-        {
-            log::info!("forward {host}:{remote_port}: nothing answers on it, opening it again");
-            self.close_why(f.id, "closed");
+    /// Closes the forward a request would reuse if its listeners are gone, for the request to open
+    /// it again. iOS takes the listeners of an app in the background away without an error on
+    /// them, and such a forward would be handed out for good. Another request for it waits until
+    /// the one that got it here is done. Temporary forwards are left alone.
+    fn take_dead(
+        &self,
+        host: &str,
+        remote_port: u16,
+        at: Loopback,
+        since: u64,
+        expected_epoch: Option<u64>,
+    ) -> Result<Option<Repair>, String> {
+        let key = key_at(host, remote_port, at);
+        loop {
+            {
+                let (repairing, done) = &*self.repairs;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut g = repairing.lock();
+                while g.contains(&key) && !done.wait_until(&mut g, deadline).timed_out() {}
+            }
+            let found = {
+                let g = self.inner.lock();
+                if let Some(why) = g.refuses(host, since) {
+                    return Err(why);
+                }
+                self.run_with_epoch(host, expected_epoch, || {
+                    g.open
+                        .values()
+                        .find(|e| {
+                            e.temporary.is_none()
+                                && e.forward.host == host
+                                && e.forward.remote_port == remote_port
+                                && e.forward.at == at
+                        })
+                        .map(|e| (e.forward.clone(), e.probes.clone()))
+                })?
+            };
+            let Some((forward, probes)) = found else {
+                return Ok(None);
+            };
+            if still_listens(&forward, &probes) {
+                return Ok(None);
+            }
+            if !self.repairs.0.lock().insert(key.clone()) {
+                continue;
+            }
+            let repairing = Repairing {
+                key,
+                repairs: self.repairs.clone(),
+            };
+            let taken = {
+                let mut g = self.inner.lock();
+                if let Some(why) = g.refuses(host, since) {
+                    return Err(why);
+                }
+                self.run_with_epoch(host, expected_epoch, || g.open.remove(&forward.id))?
+            };
+            let Some(entry) = taken else {
+                return Ok(None);
+            };
+            log::info!("forward {host}:{remote_port}: its listeners are gone, opening it again");
+            let closed = self.closed(entry, "closed");
+            return Ok(Some(Repair {
+                link: closed.link,
+                local: closed.local,
+                _repairing: repairing,
+            }));
         }
     }
 
@@ -1552,6 +1617,7 @@ impl Forwards {
                 active: e.active.clone(),
                 conns: e.conns.clone(),
                 live: e.live.clone(),
+                probes: e.probes.clone(),
             };
             let accepting = e.forward.clone();
             *shared.live.0.lock() += list.len();
@@ -1569,6 +1635,7 @@ impl Forwards {
                 active: shared.active.clone(),
                 conns: shared.conns.clone(),
                 live: shared.live.clone(),
+                probes: shared.probes.clone(),
             };
             let spawned = std::thread::Builder::new()
                 .name(format!("forward-{}-{}", accepting.host, accepting.remote_port))
@@ -2099,6 +2166,7 @@ impl Forwards {
             active,
             conns,
             live,
+            probes,
         } = shared;
         /// Counts this loop out once its listener is closed (declared first, dropped last).
         struct Out(Live);
@@ -2122,8 +2190,12 @@ impl Forwards {
                 return;
             }
             let conn = match listener.accept() {
-                Ok((c, _)) => {
+                Ok((c, from)) => {
                     failing = false;
+                    if let Some(probe) = probes.lock().remove(&from) {
+                        let _ = probe.send(());
+                        continue;
+                    }
                     // Accepted sockets may inherit the listener's non-blocking mode (BSD).
                     let _ = c.set_nonblocking(false);
                     c
@@ -2375,6 +2447,29 @@ impl Forwards {
             log::info!("cannot remember the forward's port: {e}");
         }
     }
+}
+
+type Repairs = Arc<(Mutex<HashSet<String>>, parking_lot::Condvar)>;
+
+/// Marks a forward as being opened again until this is dropped.
+struct Repairing {
+    key: String,
+    repairs: Repairs,
+}
+
+impl Drop for Repairing {
+    fn drop(&mut self) {
+        let (repairing, done) = &*self.repairs;
+        repairing.lock().remove(&self.key);
+        done.notify_all();
+    }
+}
+
+/// A forward that lost its listeners and was closed for that: what its replacement takes over.
+struct Repair {
+    link: Option<String>,
+    local: u16,
+    _repairing: Repairing,
 }
 
 /// Typed result of relaying one forwarded TCP connection.
@@ -2782,22 +2877,32 @@ fn reserve(active: &AtomicUsize, max: usize) -> bool {
 /// How long an accept loop waits for a connection before looking whether its forward closed.
 const ACCEPT_TICK: Duration = Duration::from_millis(200);
 
-/// Whether every local address of `f` takes connections. Only a refusal or no answer says no: a
-/// connection that can't be made for lack of descriptors says nothing about the listener.
-fn answers(f: &Forward) -> bool {
-    let v4 = (std::net::Ipv4Addr::LOCALHOST, f.local).into();
-    let v6 = (std::net::Ipv6Addr::LOCALHOST, f.local).into();
+/// Whether the accept loops of `f` still take connections at each of its local addresses. An
+/// address nobody listens on refuses, and one another program has now does not answer the probe.
+/// A connection that can't be made for another reason, such as a full backlog, says nothing.
+fn still_listens(f: &Forward, probes: &Probes) -> bool {
+    let v4: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, f.local).into();
+    let v6: std::net::SocketAddr = (std::net::Ipv6Addr::LOCALHOST, f.local).into();
     [(f.listens_v4(), v4), (f.listens_v6(), v6)]
         .into_iter()
         .filter(|(listens, _)| *listens)
         .all(|(_, addr)| {
-            !matches!(
-                TcpStream::connect_timeout(&addr, Duration::from_millis(500)),
-                Err(e) if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
-                )
-            )
+            let (answer, answered) = std::sync::mpsc::channel();
+            let (_probe, from) = {
+                let mut waiting = probes.lock();
+                let probe = match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                    Ok(probe) => probe,
+                    Err(e) => return e.kind() != std::io::ErrorKind::ConnectionRefused,
+                };
+                let Ok(from) = probe.local_addr() else {
+                    return true;
+                };
+                waiting.insert(from, answer);
+                (probe, from)
+            };
+            let ours = answered.recv_timeout(Duration::from_secs(2)).is_ok();
+            probes.lock().remove(&from);
+            ours
         })
 }
 
@@ -3713,23 +3818,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_forward_whose_listeners_are_gone_is_opened_again() {
-        let dir = tempdir("dead");
-        let f = forwards(&dir);
-        let port = private_port();
-        let link = "http://localhost:7310/a";
-        let (fw, new) = f
-            .open_for("devbox", 7310, Some(port), Some(link))
-            .unwrap();
-        assert!(new);
-        let (same, new) = f.open("devbox", 7310, None).unwrap();
-        assert_eq!((same.id, new), (fw.id, false), "a live one is reused");
-
-        // The listeners go and the forward stays, as after a while in the background on iOS.
+    /// Takes the listeners of an open forward away and leaves it in the list, as iOS does to an
+    /// app that was in the background.
+    fn lose_listeners(f: &Forwards, id: u64) {
         let (stop, live) = {
             let g = f.inner.lock();
-            let e = &g.open[&fw.id];
+            let e = &g.open[&id];
             (e.stop.clone(), e.live.clone())
         };
         stop.store(true, Ordering::Release);
@@ -3738,14 +3832,129 @@ mod tests {
         while *left > 0 {
             released.wait(&mut left);
         }
-        drop(left);
+    }
+
+    #[test]
+    fn a_forward_whose_listeners_are_gone_is_opened_again() {
+        let dir = tempdir("dead");
+        let f = forwards(&dir);
+        let port = private_port();
+        let link = "https://localhost:7310/a";
+        let (fw, _) = f.open_for("devbox", 7310, Some(port), Some(link)).unwrap();
+        lose_listeners(&f, fw.id);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
         let (again, new) = f.open("devbox", 7310, None).unwrap();
         assert!(new && again.id != fw.id);
-        assert!(TcpStream::connect(("127.0.0.1", again.local)).is_ok());
+        assert_eq!(again.local, port, "links made with the port keep working");
+        assert_eq!(again.link.as_deref(), Some(link));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         assert_eq!(f.list().len(), 1);
         f.close(again.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_forward_is_reused_without_a_connection_to_the_host() {
+        let dir = tempdir("probe");
+        let dials = Arc::new(AtomicUsize::new(0));
+        let counted = dials.clone();
+        let f = Forwards::new(dir.join("forwards.json"), move |h| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            PathBuf::from(format!("/nonexistent/{h}.sock"))
+        });
+        let (fw, _) = f.open("devbox", 7311, Some(private_port())).unwrap();
+        let sign_in = private_port();
+        let (temp, _) = f
+            .open_temporary("devbox", sign_in, Some(sign_in))
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(f.open("devbox", 7311, None).unwrap().0.id, fw.id);
+            let again = f.open_temporary("devbox", sign_in, Some(sign_in)).unwrap();
+            assert_eq!(again.0.id, temp.id);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(dials.load(Ordering::SeqCst), 0);
+        {
+            let g = f.inner.lock();
+            let state = g.open[&temp.id].temporary.as_ref().unwrap();
+            assert!(state.served_at.is_none() && state.refused_since.is_none());
+        }
+        // A real client still gets through to the host.
+        let _client = TcpStream::connect(("127.0.0.1", fw.local)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dials.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the connection was not carried");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f.close(fw.id).unwrap();
+        f.close(temp.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_port_another_program_took_is_not_mistaken_for_the_forward() {
+        let dir = tempdir("taken-over");
+        let f = forwards(&dir);
+        let port = private_port();
+        let (fw, _) = f.open("devbox", 7313, Some(port)).unwrap();
+        lose_listeners(&f, fw.id);
+        let _other = listen_soon((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _other_v6 = ipv6_loopback()
+            .then(|| listen_soon((std::net::Ipv6Addr::LOCALHOST, port)).unwrap());
+
+        let (again, new) = f.open("devbox", 7313, None).unwrap();
+        assert!(new);
+        assert_ne!(again.local, port);
+        f.close(again.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requests_at_once_get_the_same_forward_opened_again() {
+        let dir = tempdir("dead-race");
+        let f = forwards(&dir);
+        let port = private_port();
+        let (fw, _) = f.open("devbox", 7314, Some(port)).unwrap();
+        lose_listeners(&f, fw.id);
+        let opened: Vec<_> = (0..8)
+            .map(|_| {
+                let f = f.clone();
+                std::thread::spawn(move || f.open("devbox", 7314, Some(port)).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(opened.iter().filter(|(_, new)| *new).count(), 1);
+        assert!(opened.iter().all(|(o, _)| o.id == opened[0].0.id && o.local == port));
+        f.close(opened[0].0.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_that_is_refused_leaves_a_dead_forward_alone() {
+        let dir = tempdir("dead-refused");
+        let f = Forwards::with_provider(
+            dir.join("forwards.json"),
+            Arc::new(ClientRegistryProvider::new()),
+        );
+        let port = private_port();
+        let (fw, _) = f.open("devbox", port, Some(port)).unwrap();
+        lose_listeners(&f, fw.id);
+        let e = f
+            .open_temporary_at_since_for_epoch(
+                "devbox",
+                port,
+                Some(port),
+                Loopback::Any,
+                None,
+                f.epoch("devbox"),
+                Some(99),
+            )
+            .unwrap_err();
+        assert_eq!(e, "not connected");
+        assert_eq!(f.list().iter().map(|f| f.id).collect::<Vec<_>>(), [fw.id]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
