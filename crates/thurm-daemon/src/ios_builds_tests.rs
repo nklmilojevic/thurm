@@ -269,7 +269,13 @@ fn a_link_outlives_a_restart_also_on_a_port_that_was_a_second_choice() {
     let builds = IosBuilds::open(&dir.0, &cfg);
     let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
     assert!(!url.contains(&format!(":{port}/")));
-    std::fs::write(dir.0.join("ios-builds/stray.ipa"), "left by a crash").unwrap();
+    std::fs::write(
+        dir.0
+            .join("ios-builds")
+            .join(format!("{}.ipa", "a".repeat(32))),
+        "left by a crash",
+    )
+    .unwrap();
     drop(builds);
     let (at, _) = split(&url);
     assert!(
@@ -301,9 +307,9 @@ fn turning_installs_off_stops_every_link_and_keeps_the_builds() {
     assert!(off.problem.unwrap().contains("manifest_url"));
     assert_eq!((off.url, off.builds.len()), (None, 1));
     assert_eq!(off.builds[0].url, None);
-    let restarted = IosBuilds::open(&dir.0, &IosConfig::default());
-    assert_eq!(restarted.list().builds[0].url, None);
-    drop(restarted);
+    drop(builds);
+    let builds = IosBuilds::open(&dir.0, &IosConfig::default());
+    assert_eq!(builds.list().builds[0].url, None);
 
     builds.configure(&config());
     assert_eq!(get(&link(&builds.list())).status, 200);
@@ -326,10 +332,10 @@ fn a_damaged_index_leaves_the_builds_alone() {
         (dir.kept(), std::fs::read(&index).unwrap()),
         (1, b"{".to_vec())
     );
-    drop(builds);
 
+    // Repaired, it works without a restart.
     std::fs::write(&index, good).unwrap();
-    assert_eq!(dir.open().list().builds.len(), 1);
+    assert_eq!(get(&link(&builds.list())).status, 200);
 }
 
 #[test]
@@ -337,11 +343,21 @@ fn a_restart_deletes_unfinished_copies_and_forgets_missing_files() {
     let dir = Dir::new("unfinished");
     let store = dir.0.join("ios-builds");
     std::fs::create_dir(&store).unwrap();
-    for name in ["a.partial", "a.ipa"] {
+    let token = "a".repeat(32);
+    for name in [
+        &format!("{token}.partial"),
+        &format!("{token}.ipa"),
+        "my-own.ipa",
+    ] {
         std::fs::write(store.join(name), "half").unwrap();
     }
     let builds = dir.open();
-    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    let mut left: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["lock", "my-own.ipa"]);
 
     let (ipa, _) = dir.ipa(100);
     let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
@@ -354,6 +370,62 @@ fn a_restart_deletes_unfinished_copies_and_forgets_missing_files() {
     drop(builds);
     std::fs::remove_file(store.join(format!("{token}.ipa"))).unwrap();
     assert!(dir.open().list().builds.is_empty());
+}
+
+#[test]
+fn a_link_to_another_folder_is_never_cleaned_up() {
+    let dir = Dir::new("symlink");
+    let archive = dir.0.join("archive");
+    std::fs::create_dir(&archive).unwrap();
+    let ipa = archive.join(format!("{}.ipa", "a".repeat(32)));
+    std::fs::write(&ipa, "mine").unwrap();
+    std::os::unix::fs::symlink(&archive, dir.0.join("ios-builds")).unwrap();
+
+    let builds = dir.open();
+    let (source, _) = dir.ipa(100);
+    assert!(builds.publish(&source, app("com.example.app")).is_err());
+    assert!(builds.list().problem.is_some());
+    assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 1);
+}
+
+#[test]
+fn a_second_daemon_leaves_the_builds_to_the_first() {
+    let dir = Dir::new("two");
+    let first = dir.open();
+    let (ipa, _) = dir.ipa(100);
+    let url = link(&first.publish(&ipa, app("com.example.app")).unwrap());
+
+    let second = dir.open();
+    assert!(
+        second
+            .list()
+            .problem
+            .unwrap()
+            .contains("another Thurm daemon")
+    );
+    assert!(second.publish(&ipa, app("com.example.other")).is_err());
+    assert_eq!((dir.kept(), get(&url).status), (1, 200));
+
+    drop(first);
+    assert_eq!(get(&link(&second.list())).status, 200);
+}
+
+#[test]
+fn turning_installs_off_ends_a_running_download() {
+    let dir = Dir::new("cut");
+    let builds = dir.open();
+    // More than the socket buffers hold.
+    let (ipa, data) = dir.ipa(30_000_000);
+    let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
+    let (at, path) = split(&url);
+    let mut s = TcpStream::connect(at).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET {path}app.ipa HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    s.read_exact(&mut [0u8; 1000]).unwrap();
+    builds.configure(&IosConfig::default());
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    assert!(rest.len() < data.len() - 1000, "{}", rest.len());
 }
 
 #[test]

@@ -387,10 +387,14 @@ fn publish(
     let app = app
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", app.display()))?;
-    let info = app.join("Info.plist");
-    let bundle_id = plist_value(&info, "CFBundleIdentifier")
-        .ok_or_else(|| format!("{} is not a built iOS app", app.display()))?;
+    if plist_value(&app.join("Info.plist"), "CFBundleIdentifier").is_none() {
+        return Err(format!("{} is not a built iOS app", app.display()).into());
+    }
     let scratch = Scratch::new()?;
+    // From here on only the copy counts: Xcode may build over the original meanwhile.
+    let app = stage(&app, &scratch.0)?;
+    let info = app.join("Info.plist");
+    let bundle_id = plist_value(&info, "CFBundleIdentifier").ok_or("the app has no bundle ID")?;
 
     let signed = app.join("embedded.mobileprovision");
     if !signed.is_file() {
@@ -426,7 +430,7 @@ fn publish(
     )?;
 
     eprintln!("Packaging…");
-    let ipa = package(&app, &scratch.0)?;
+    let ipa = pack(&scratch.0)?;
     let value = |key| plist_value(&info, key);
     let list = request(
         c,
@@ -461,25 +465,30 @@ fn publish(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Packs the app as an IPA: a zip with the app under `Payload`. `ditto` would store extended
-/// attributes as extra `._name` files, which break the signature on the phone.
-fn package(app: &Path, dir: &Path) -> Result<PathBuf, String> {
-    const PLAIN: [&str; 4] = ["--norsrc", "--noextattr", "--noqtn", "--noacl"];
-    let name = app.file_name().ok_or("the app has no name")?;
-    let payload = dir.join("Payload");
+/// `ditto` without extended attributes: it would store them as extra `._name` files, which break
+/// the signature on the phone.
+fn ditto() -> Command {
+    let mut cmd = Command::new("/usr/bin/ditto");
+    cmd.args(["--norsrc", "--noextattr", "--noqtn", "--noacl"]);
+    cmd
+}
+
+/// Copies the app to where an IPA has it, under `Payload`, and returns the copy.
+fn stage(app: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let copy = dir
+        .join("Payload")
+        .join(app.file_name().ok_or("the app has no name")?);
+    output(ditto().arg(app).arg(&copy), "copying the app")?;
+    Ok(copy)
+}
+
+/// Packs the staged app as an IPA, which is a zip of `Payload`.
+fn pack(dir: &Path) -> Result<PathBuf, String> {
     let ipa = dir.join("app.ipa");
     output(
-        Command::new("/usr/bin/ditto")
-            .args(PLAIN)
-            .arg(app)
-            .arg(payload.join(name)),
-        "copying the app",
-    )?;
-    output(
-        Command::new("/usr/bin/ditto")
+        ditto()
             .args(["-c", "-k", "--keepParent"])
-            .args(PLAIN)
-            .arg(&payload)
+            .arg(dir.join("Payload"))
             .arg(&ipa),
         "packing the app",
     )?;
@@ -612,7 +621,8 @@ mod tests {
             .unwrap();
         assert!(tagged.success());
 
-        let ipa = package(&app, &scratch.0).unwrap();
+        stage(&app, &scratch.0).unwrap();
+        let ipa = pack(&scratch.0).unwrap();
         let listed = output(Command::new("/usr/bin/unzip").arg("-Z1").arg(&ipa), "unzip").unwrap();
         let listed = String::from_utf8(listed).unwrap();
         let mut files: Vec<&str> = listed.lines().filter(|l| !l.ends_with('/')).collect();

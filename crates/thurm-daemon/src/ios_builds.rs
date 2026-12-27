@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,42 +109,26 @@ pub struct IosBuilds {
     changing: Mutex<()>,
     wanted_port: Mutex<u16>,
     server: Mutex<Option<Server>>,
-    /// Why the index on disk could not be read. The builds are then left as they are.
-    unreadable: Option<String>,
+    store: Mutex<Store>,
+}
+
+/// Whether this daemon has the builds on disk to itself.
+enum Store {
+    /// The lock on the folder, held as long as the daemon runs.
+    Owned { _lock: File },
+    /// Nothing was ever published, as far as this daemon knows.
+    Unused,
+    /// Why the builds are left as they are. The next request tries again.
+    Unusable(String),
 }
 
 impl IosBuilds {
     /// Reads the builds kept under `state_dir`, and serves them if installs are on.
     pub fn open(state_dir: &Path, cfg: &IosConfig) -> IosBuilds {
-        let dir = state_dir.join("ios-builds");
-        let path = dir.join("index.json");
-        let read = match std::fs::read(&path) {
-            Ok(data) => serde_json::from_slice::<Index>(&data).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Index::default()),
-            Err(e) => Err(e.to_string()),
-        };
-        let (mut index, unreadable) = match read {
-            Ok(index) => (index, None),
-            Err(e) => {
-                let why = format!(
-                    "cannot read the list of kept iOS builds ({e}); repair or delete {}, then \
-                     restart the daemon",
-                    path.display()
-                );
-                log::warn!("{why}");
-                (Index::default(), Some(why))
-            }
-        };
-        // A token becomes a file name. A file can be missing after a power loss.
-        index.builds.retain(|b| {
-            is_token(&b.token)
-                && std::fs::metadata(dir.join(format!("{}.ipa", b.token)))
-                    .is_ok_and(|m| m.is_file() && m.len() == b.size)
-        });
         let builds = IosBuilds {
             shared: Arc::new(Shared {
-                dir,
-                index: Mutex::new(index),
+                dir: state_dir.join("ios-builds"),
+                index: Mutex::default(),
                 sent: Mutex::default(),
                 manifest_url: Mutex::new(manifest_url(cfg)),
                 connections: AtomicUsize::new(0),
@@ -151,13 +136,34 @@ impl IosBuilds {
             changing: Mutex::new(()),
             wanted_port: Mutex::new(cfg.port),
             server: Mutex::new(None),
-            unreadable,
+            store: Mutex::new(Store::Unused),
         };
-        if builds.unreadable.is_none() {
-            builds.shared.remove_strays(true);
+        if builds.shared.dir.symlink_metadata().is_ok()
+            && let Err(e) = builds.own()
+        {
+            log::warn!("{e}");
         }
-        builds.serve_if_wanted();
         builds
+    }
+
+    /// Locks and reads the store unless that is done, and serves what it holds. Two daemons with
+    /// one state folder would otherwise delete each other's builds. Callers hold `changing`, or
+    /// have the only reference.
+    fn own(&self) -> Result<(), String> {
+        if matches!(*self.store.lock(), Store::Owned { .. }) {
+            return Ok(());
+        }
+        let (store, result) = match self.shared.load() {
+            Ok((lock, index)) => {
+                *self.shared.index.lock() = index;
+                self.shared.remove_strays(true);
+                (Store::Owned { _lock: lock }, Ok(()))
+            }
+            Err(e) => (Store::Unusable(e.clone()), Err(e)),
+        };
+        *self.store.lock() = store;
+        self.serve_if_wanted();
+        result
     }
 
     /// Takes a changed `[ios]` section.
@@ -180,27 +186,24 @@ impl IosBuilds {
         }
     }
 
-    /// Why nothing can be published now.
-    fn problem(&self) -> Option<String> {
-        self.unreadable
-            .clone()
-            .or_else(|| self.shared.manifest_url.lock().clone().err())
-    }
-
     /// Keeps a copy of `ipa` as the latest build of `app`.
     pub fn publish(&self, ipa: &Path, app: IosApp) -> Result<IosBuildList, String> {
-        if let Some(problem) = self.problem() {
-            return Err(problem);
+        {
+            let _changing = self.changing.lock();
+            self.installs_on()?;
+            make_private_dir(&self.shared.dir)
+                .map_err(|e| format!("cannot create {}: {e}", self.shared.dir.display()))?;
+            self.own()?;
         }
         let app = clean_app(app)?;
         let token = random_token()?;
-        make_private_dir(&self.shared.dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.shared.dir.display()))?;
         let partial = self.shared.dir.join(format!("{token}.partial"));
         let size = copy_ipa(ipa, &partial)?;
 
         let _changing = self.changing.lock();
         let result = (|| {
+            // They may have been turned off during the copy.
+            self.installs_on()?;
             std::fs::rename(&partial, self.shared.ipa(&token))
                 .map_err(|e| format!("cannot keep the build: {e}"))?;
             self.serve()?;
@@ -226,25 +229,41 @@ impl IosBuilds {
         // Whatever the index does not name goes: the replaced build, or this one if that failed.
         self.shared.remove_strays(false);
         result?;
-        Ok(self.list())
+        Ok(self.listed())
     }
 
     pub fn remove(&self, bundle_id: &str) -> Result<IosBuildList, String> {
-        if let Some(why) = &self.unreadable {
-            return Err(why.clone());
-        }
         let _changing = self.changing.lock();
+        if !matches!(*self.store.lock(), Store::Unused) {
+            self.own()?;
+        }
         let kept = |b: &Stored| b.app.bundle_id == bundle_id;
         if !self.shared.index.lock().builds.iter().any(kept) {
             return Err(format!("no build of {bundle_id} is kept"));
         }
         self.change(|index| index.builds.retain(|b| !kept(b)))?;
         self.shared.remove_strays(false);
-        Ok(self.list())
+        Ok(self.listed())
+    }
+
+    fn installs_on(&self) -> Result<(), String> {
+        self.shared.manifest_url.lock().clone().map(|_| ())
     }
 
     pub fn list(&self) -> IosBuildList {
-        let problem = self.problem();
+        let _changing = self.changing.lock();
+        if matches!(*self.store.lock(), Store::Unusable(_)) {
+            // It says so in the list if that still fails.
+            let _ = self.own();
+        }
+        self.listed()
+    }
+
+    fn listed(&self) -> IosBuildList {
+        let problem = match &*self.store.lock() {
+            Store::Unusable(why) => Some(why.clone()),
+            _ => self.installs_on().err(),
+        };
         let port = self.server.lock().as_ref().map(|s| s.port);
         let index = self.shared.index.lock();
         let link = |path: String| port.map(|port| format!("http://localhost:{port}/{path}/"));
@@ -331,6 +350,55 @@ impl IosBuilds {
 }
 
 impl Shared {
+    /// Takes the lock on the folder and reads the index.
+    fn load(&self) -> Result<(File, Index), String> {
+        let dir = &self.dir;
+        // Strays are deleted here, so it must be the folder itself and not a link to another.
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(format!("{} is not a folder; move it away", dir.display()));
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(dir.join("lock"))
+            .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(match std::io::Error::last_os_error() {
+                e if e.kind() == ErrorKind::WouldBlock => {
+                    format!(
+                        "another Thurm daemon uses the iOS builds in {}",
+                        dir.display()
+                    )
+                }
+                e => format!("cannot lock {}: {e}", dir.display()),
+            });
+        }
+        let path = dir.join("index.json");
+        let unreadable = |e: String| {
+            format!(
+                "cannot read the list of kept iOS builds ({e}); repair or delete {}",
+                path.display()
+            )
+        };
+        let mut index = match std::fs::read(&path) {
+            Ok(data) => {
+                serde_json::from_slice::<Index>(&data).map_err(|e| unreadable(e.to_string()))?
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Index::default(),
+            Err(e) => return Err(unreadable(e.to_string())),
+        };
+        // A token becomes a file name. A file can be missing after a power loss.
+        index.builds.retain(|b| {
+            is_token(&b.token)
+                && std::fs::metadata(self.ipa(&b.token))
+                    .is_ok_and(|m| m.is_file() && m.len() == b.size)
+        });
+        Ok((lock, index))
+    }
+
     fn ipa(&self, token: &str) -> PathBuf {
         self.dir.join(format!("{token}.ipa"))
     }
@@ -348,11 +416,16 @@ impl Shared {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            // Only names this store makes.
+            let Some(token) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|t| is_token(t))
+            else {
+                continue;
+            };
             let stray = match path.extension().and_then(|e| e.to_str()) {
-                Some("ipa") => path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_none_or(|token| self.build(token).is_none()),
+                Some("ipa") => self.build(token).is_none(),
                 Some("partial") => partial,
                 _ => false,
             };
@@ -817,6 +890,9 @@ fn send_ipa(
         if n == 0 {
             return Ok(());
         }
+        if shared.manifest_url.lock().is_err() {
+            return Err(std::io::Error::other("installs were turned off"));
+        }
         stream.write_all(&chunk[..n])?;
         at += n as u64;
         let mut sent = shared.sent.lock();
@@ -917,8 +993,9 @@ const query = Object.entries({
 button.href = "itms-services://?action=download-manifest&url=" +
   encodeURIComponent(d.manifest + "?" + query);
 const mb = bytes => (bytes / 1e6).toFixed(1) + " MB";
-let timer, before;
+let timer, before, taps = 0;
 const look = async () => {
+  const tap = taps;
   try {
     const reply = await fetch("state", { cache: "no-store" });
     if (reply.status === 404) {
@@ -928,6 +1005,8 @@ const look = async () => {
       return;
     }
     const s = await reply.json();
+    // An answer to a tap before this one.
+    if (tap !== taps) return;
     // The first answer after a tap says which downloads came before it.
     before ??= s.transfer;
     if (s.transfer === before) return;
@@ -943,6 +1022,7 @@ button.addEventListener("click", () => {
   status.textContent = "Confirm the install, then keep Thurm open.";
   clearInterval(timer);
   before = undefined;
+  taps++;
   look();
   timer = setInterval(look, 1000);
 });
