@@ -1506,7 +1506,8 @@ impl Forwards {
         if let Some(hook) = self.before_relisten.lock().as_ref() {
             hook();
         }
-        for (started, listener) in listeners.into_iter().enumerate() {
+        let mut listeners = listeners.into_iter().enumerate();
+        while let Some((started, listener)) = listeners.next() {
             let me = self.clone();
             let (h, fwd) = (host.to_owned(), forward.clone());
             let sh = Shared {
@@ -1521,6 +1522,8 @@ impl Forwards {
                 .name(format!("forward-{host}-{remote_port}"))
                 .spawn(move || me.accept_loop(listener, h, fwd, sh));
             if let Err(e) = spawned {
+                // Closed first: a close that waits for these takes the port to be free after.
+                drop(listeners);
                 give_up(&fresh[started..]);
                 return Err(format!("cannot start the forward: {e}"));
             }
