@@ -1093,6 +1093,46 @@ impl Daemon {
         }]
     }
 
+    /// Publishes, lists or removes iOS builds. A publish tells the pane it came from, and its
+    /// phones, like an agent that finished its turn there.
+    pub(super) fn ios_builds_request(
+        &self,
+        req: thurm_proto::IosBuildsRequest,
+    ) -> Result<thurm_proto::IosBuildList, String> {
+        use thurm_proto::IosBuildsRequest as Req;
+        let (ipa, app, pane) = match req {
+            Req::List => return Ok(self.ios_builds.list()),
+            Req::Remove { bundle_id } => return self.ios_builds.remove(&bundle_id),
+            Req::Publish { ipa, app, pane } => (ipa, app, pane),
+        };
+        let list = self.ios_builds.publish(Path::new(&ipa), app)?;
+        let notifications = self.config.read().notifications.clone();
+        let notice = notifications.notice(NoticeState::Finished);
+        let pane = pane.filter(|p| self.pane(*p).is_some());
+        if let (Some(pane), Some(build)) = (pane, list.builds.first())
+            && notifications.enabled
+            && notice.notify
+        {
+            self.broadcast_outgoing(
+                Outgoing {
+                    event: Event::Notify {
+                        pane,
+                        title: format!("{} is ready to install", build.app.name),
+                        body: build.app.note.clone().unwrap_or_default(),
+                        permission: None,
+                        sound: Some(notice.sound.clone()),
+                    },
+                    push_kind: push_notice_kind(NoticeState::Finished),
+                    shell_title: None,
+                    pane_uid: None,
+                    escalated: false,
+                },
+                true,
+            );
+        }
+        Ok(list)
+    }
+
     /// Reset `pane`'s `AgentStream` into live ACP mode and broadcast reset deltas.
     #[allow(dead_code)]
     pub(crate) fn reset_acp_stream(

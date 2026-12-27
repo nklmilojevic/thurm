@@ -614,6 +614,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("programs.define", "Custom programs", Kind::Table),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
+    ("ios.manifest_url", "Install manifest address", Kind::Text),
+    ("ios.port", "Install page port", Kind::Int(Some((0.0, 65535.0)))),
     ("ssh_agent", "SSH agent", Kind::Enum(SSH_AGENT)),
     ("ssh_agent_socket", "Custom socket path", Kind::Text),
     ("tailscale.enabled", "Serve over Tailscale", Kind::Bool),
@@ -1023,6 +1025,18 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
                 Some(toml_edit::Value::from(normalized.as_str()).to_string())
             }
         }
+        _ if key == "ios.manifest_url" => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| format!("{key}: expected text"))?;
+            // Empty turns installs off, also when config.toml has an address.
+            let url = if raw.trim().is_empty() {
+                String::new()
+            } else {
+                crate::validate_ios_manifest_url(raw).map_err(|e| format!("{key}: {e}"))?
+            };
+            Some(toml_edit::Value::from(url).to_string())
+        }
         _ if key == "window.pane_headers" && value.is_boolean() => {
             let mapped = if value.as_bool() == Some(true) {
                 "always"
@@ -1310,7 +1324,7 @@ fn section_of(key: &str) -> &'static str {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
         Some(
-            "remote" | "push" | "tailscale" | "wireguard" | "iroh" | "ssh_agent"
+            "remote" | "push" | "ios" | "tailscale" | "wireguard" | "iroh" | "ssh_agent"
             | "ssh_agent_socket",
         ) => "remotes",
         Some(top) => SECTIONS
@@ -1461,6 +1475,46 @@ mod tests {
                     out.insert(path);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn clearing_the_manifest_address_turns_installs_off_over_config_toml() {
+        let dir = std::env::temp_dir().join(format!("thurm-ios-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "[ios]\nmanifest_url = \"https://a.example/m\"\n").unwrap();
+        let shown = || {
+            let view = view_at(&config);
+            let rows = view["settings"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["key"] == "ios.manifest_url").unwrap();
+            row["value"].clone()
+        };
+        assert_eq!(shown(), "https://a.example/m");
+        set_at(&config, "ios.manifest_url", &Json::from("")).unwrap();
+        assert_eq!(shown(), "");
+        set_at(&config, "ios.manifest_url", &Json::Null).unwrap();
+        assert_eq!(shown(), "https://a.example/m");
+        assert!(set_at(&config, "ios.manifest_url", &Json::from("http://a.example/m")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_install_manifest_address_must_be_plain_https() {
+        let ok = crate::validate_ios_manifest_url;
+        assert!(ok("https://a.example:8443/m.plist").is_ok());
+        for bad in [
+            "http://a.example/m.plist",
+            "https://",
+            "https:///m",
+            "https://a.example:abc/m",
+            "https://a.example/m?x=1",
+            "https://a.example/m#x",
+            "https://user@a.example/m",
+            "https://a.example/m m",
+        ] {
+            let why = ok(bad).unwrap_err();
+            assert!(why.contains("manifest_url") && !why.contains("iroh"), "{bad}: {why}");
         }
     }
 

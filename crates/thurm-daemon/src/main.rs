@@ -13,6 +13,7 @@ mod complete;
 mod daemon;
 mod git;
 mod host_book;
+mod ios_builds;
 mod iroh;
 mod iroh_helper;
 mod path_search;

@@ -2924,6 +2924,23 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(32)
                     .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
+                Response::IosBuilds(list) => {
+                    let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+                    list.builds
+                        .iter()
+                        .map(|b| {
+                            128 + b.app.bundle_id.len()
+                                + b.app.name.len()
+                                + b.app.version.len()
+                                + b.app.build.len()
+                                + len(&b.app.note)
+                                + len(&b.app.source)
+                                + len(&b.url)
+                        })
+                        .sum::<usize>()
+                        .saturating_add(len(&list.problem) + len(&list.url))
+                        .max(256)
+                }
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -4434,6 +4451,8 @@ pub struct Daemon {
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
+    /// Copies of iOS builds, one at a time, away from the requests an app waits for.
+    pub(super) ios_pool: WorkerPool,
     pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
@@ -4447,6 +4466,8 @@ pub struct Daemon {
     /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
     /// joins its worker before `Daemon`'s `Arc<Pusher>` field drops).
     pub(super) push: Arc<crate::push::Pusher>,
+    /// iOS builds kept for phones to install (`thurm ios`).
+    pub(super) ios_builds: crate::ios_builds::IosBuilds,
     /// Serving over Tailscale.
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
@@ -4554,6 +4575,7 @@ impl Drop for Daemon {
         self.save_pool.shutdown();
         self.suspend_pool.shutdown();
         self.push_pool.shutdown();
+        self.ios_pool.shutdown();
         self.launcher_prompt_pool.shutdown();
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
@@ -4827,6 +4849,7 @@ impl Daemon {
             !config.push.relay.is_empty(),
         ));
         push.set_configured_relay(&config.push.relay);
+        let ios_builds = crate::ios_builds::IosBuilds::open(&state_dir, &config.ios);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let wireguard = Arc::new(crate::wireguard::WireGuardServer::new(Arc::clone(
@@ -4960,6 +4983,7 @@ impl Daemon {
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            ios_pool: WorkerPool::new("ios-builds-copy", 1, 16),
             launcher_prompt_pool: WorkerPool::with_idle_timeout(
                 "agent-launch-prompt",
                 16,
@@ -4972,6 +4996,7 @@ impl Daemon {
             #[cfg(test)]
             persistent_keyring,
             push,
+            ios_builds,
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
@@ -6154,6 +6179,7 @@ impl Daemon {
         *self.program_defs.write() = cfg.program_defs();
         self.push.set_enabled(!cfg.push.relay.is_empty());
         self.push.set_configured_relay(&cfg.push.relay);
+        self.ios_builds.configure(&cfg.ios);
         self.tailnet.configure(&cfg.tailscale);
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;

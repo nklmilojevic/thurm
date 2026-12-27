@@ -15219,6 +15219,15 @@ fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
             .unwrap_err(),
         "not allowed over wireguard"
     );
+    assert_eq!(
+        daemon
+            .dispatch(
+                &wg_client,
+                Request::IosBuilds(thurm_proto::IosBuildsRequest::List),
+            )
+            .unwrap_err(),
+        "not allowed over wireguard"
+    );
     assert!(!daemon.shutdown.load(Ordering::Acquire));
 
     // Extension APIs: SETTINGS_GET, ACTIONS_REGISTER, plugins.* mutations, and running local desktop actions fail closed.

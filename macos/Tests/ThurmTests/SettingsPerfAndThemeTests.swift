@@ -758,6 +758,8 @@ final class SettingsPerfAndThemeTests: XCTestCase {
              "value": [], "default": [], "source": "default", "doc": ""},
             {"key": "push.relay", "section": "remotes", "label": "Push relay", "kind": "text",
              "value": "", "default": "", "source": "default", "doc": ""},
+            {"key": "ios.manifest_url", "section": "remotes", "label": "Install manifest address", "kind": "text",
+             "value": "", "default": "", "source": "default", "doc": ""},
             {"key": "wireguard.enabled", "section": "remotes", "label": "WireGuard", "kind": "bool",
              "value": false, "default": false, "source": "default", "doc": ""},
             {"key": "ssh_agent", "section": "remotes", "label": "SSH agent", "kind": "enum",
@@ -830,7 +832,7 @@ final class SettingsPerfAndThemeTests: XCTestCase {
         let remoteGroups = doc.groups(forSection: "remotes")
         XCTAssertEqual(
             remoteGroups.map(\.heading),
-            ["Remote Hosts", "Push Relay", "WireGuard", "SSH Agent", "Tailscale"]
+            ["Remote Hosts", "Push Relay", "iOS Builds", "WireGuard", "SSH Agent", "Tailscale"]
         )
 
         // Daemon connection notification updates SettingsStore.isDaemonConnected

@@ -147,6 +147,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_LAUNCHER,
     CAP_TRANSFER_CWD,
     CAP_HOOK_DECISION,
+    CAP_IOS_BUILDS,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -670,6 +671,9 @@ pub const CAP_ACP_STOP_QUEUE: &str = "acp-stop-queue";
 /// Claude Code's `PermissionRequest`), letting the hook apply the decision natively without
 /// injecting PTY keystrokes before the prompt UI mounts.
 pub const CAP_HOOK_DECISION: &str = "hook-decision";
+
+/// The daemon keeps signed iOS builds and serves their install pages ([`Request::IosBuilds`]).
+pub const CAP_IOS_BUILDS: &str = "ios-builds";
 
 /// The client understands `plugin_block` layout nodes and floating plugin blocks.
 /// Clients without this capability receive a legacy projection without plugin block surfaces
@@ -1717,6 +1721,9 @@ pub enum Request {
         #[serde(default)]
         cwd: Option<String>,
     },
+    /// Publishes, lists or removes the signed iOS builds this daemon serves to phones. Answers
+    /// [`Response::IosBuilds`]. Local verified peers only. Requires [`CAP_IOS_BUILDS`].
+    IosBuilds(IosBuildsRequest),
 }
 
 /// Allowlisted execution mode for [`Request::LaunchAgentPane`], mapped strictly server-side to
@@ -2205,6 +2212,62 @@ pub enum Response {
     /// Pane list with status episode start timestamps, activity timestamps, preserved shell
     /// titles, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
     PanesWithStatus(Vec<PaneStatus>),
+    /// The kept iOS builds after a [`Request::IosBuilds`] ([`CAP_IOS_BUILDS`]).
+    IosBuilds(IosBuildList),
+}
+
+/// What to do with the iOS builds the daemon keeps ([`Request::IosBuilds`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum IosBuildsRequest {
+    /// Keeps a copy of the IPA at `ipa` as the latest build of its app, replacing the one before.
+    Publish {
+        /// Absolute path of the IPA on the daemon's machine.
+        ipa: String,
+        app: IosApp,
+        /// The pane to notify about the build.
+        pane: Option<PaneId>,
+    },
+    List,
+    Remove {
+        bundle_id: String,
+    },
+}
+
+/// An iOS app as its `Info.plist` and the person who built it describe it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosApp {
+    pub bundle_id: String,
+    pub name: String,
+    /// `CFBundleShortVersionString`.
+    pub version: String,
+    /// `CFBundleVersion`.
+    pub build: String,
+    /// What changed, in the words of whoever built it.
+    pub note: Option<String>,
+    /// The branch and commit it was built from.
+    pub source: Option<String>,
+}
+
+/// A build the daemon keeps and serves.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosBuild {
+    pub app: IosApp,
+    /// Size of the IPA in bytes.
+    pub size: u64,
+    /// Unix time in milliseconds.
+    pub published_ms: u64,
+    /// The install page, on the daemon's loopback; `None` while installs are off.
+    pub url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosBuildList {
+    /// Why nothing can be published now, such as a missing `[ios] manifest_url`.
+    pub problem: Option<String>,
+    /// The page that lists every build, on the daemon's loopback; `None` while there is none.
+    pub url: Option<String>,
+    /// Newest first.
+    pub builds: Vec<IosBuild>,
 }
 
 /// Native allow/deny decision returned by [`Request::AgentHookWithDecision`].
@@ -6745,6 +6808,56 @@ mod tests {
         assert!(!is_valid_pane_uid("bad/uid"));
         assert!(!is_valid_pane_uid("bad uid"));
         assert!(!is_valid_pane_uid(&"a".repeat(MAX_PANE_UID_BYTES + 1)));
+    }
+
+    #[test]
+    fn ios_builds_wire_tags_and_roundtrip() {
+        assert_eq!(CAP_IOS_BUILDS, "ios-builds");
+        assert!(CAPABILITIES.contains(&CAP_IOS_BUILDS));
+        let app = IosApp {
+            bundle_id: "com.example.app".into(),
+            name: "Example".into(),
+            version: "1.2".into(),
+            build: "7".into(),
+            note: Some("New button".into()),
+            source: None,
+        };
+        let publish = IosBuildsRequest::Publish {
+            ipa: "/tmp/app.ipa".into(),
+            app: app.clone(),
+            pane: Some(3),
+        };
+        let bytes = postcard::to_stdvec(&Request::IosBuilds(publish.clone())).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            143,
+            "Request::IosBuilds postcard tag must stay pinned"
+        );
+        let Request::IosBuilds(back) = postcard::from_bytes(&bytes).unwrap() else {
+            panic!("expected Request::IosBuilds");
+        };
+        assert_eq!(back, publish);
+
+        let list = IosBuildList {
+            problem: None,
+            url: Some("http://localhost:1/l/x/".into()),
+            builds: vec![IosBuild {
+                app,
+                size: 9,
+                published_ms: 1,
+                url: Some("http://localhost:1/b/y/".into()),
+            }],
+        };
+        let bytes = postcard::to_stdvec(&Response::IosBuilds(list.clone())).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            65,
+            "Response::IosBuilds postcard tag must stay pinned"
+        );
+        let Response::IosBuilds(back) = postcard::from_bytes(&bytes).unwrap() else {
+            panic!("expected Response::IosBuilds");
+        };
+        assert_eq!(back, list);
     }
 
     #[test]

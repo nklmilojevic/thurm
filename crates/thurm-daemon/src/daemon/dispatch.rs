@@ -185,6 +185,7 @@ impl Daemon {
                 | Request::RevokeShare { .. }
                 | Request::AnswerShareControl { .. }
                 | Request::AgentHookWithDecision { .. }
+                | Request::IosBuilds(_)
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err(Self::remote_not_allowed_error(client));
@@ -534,6 +535,18 @@ impl Daemon {
                 match submitted {
                     Ok(()) => return,
                     Err(e) => Err(e.to_string()),
+                }
+            }
+            change @ Request::IosBuilds(
+                thurm_proto::IosBuildsRequest::Publish { .. }
+                | thurm_proto::IosBuildsRequest::Remove { .. },
+            ) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                let run = move || daemon.dispatch(&c, change);
+                match self.spawn_pool_request(&self.ios_pool, client, id, run) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
                 }
             }
             // Slow queries must not block later requests, including the desktop client's reply.
@@ -3024,6 +3037,7 @@ impl Daemon {
                 self.answer_share_control(client, request_id, allow)
             }
             Request::ShareStatus => Ok(self.share_status(client)),
+            Request::IosBuilds(req) => self.ios_builds_request(req).map(Response::IosBuilds),
             Request::UpdatePresence { pane, col, row } => {
                 self.update_presence(client, pane, col, row)
             }
