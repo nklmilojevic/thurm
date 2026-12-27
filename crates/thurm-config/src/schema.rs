@@ -1079,6 +1079,13 @@ pub struct IosConfig {
     pub port: u16,
 }
 
+/// Checks `[ios] manifest_url`: an `https://` address without a query, since the install page
+/// adds its own.
+pub fn validate_ios_manifest_url(raw: &str) -> Result<String, String> {
+    crate::validate_iroh_relay_url(raw.trim())
+        .map_err(|e| e.replace("iroh relay_url", "manifest_url"))
+}
+
 impl Default for IosConfig {
     fn default() -> Self {
         IosConfig {

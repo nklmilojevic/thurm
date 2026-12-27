@@ -537,6 +537,18 @@ impl Daemon {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            change @ Request::IosBuilds(
+                thurm_proto::IosBuildsRequest::Publish { .. }
+                | thurm_proto::IosBuildsRequest::Remove { .. },
+            ) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                let run = move || daemon.dispatch(&c, change);
+                match self.spawn_pool_request(&self.ios_pool, client, id, run) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
             // Slow queries must not block later requests, including the desktop client's reply.
             // Responses carry their request ID.
             slow @ (Request::Complete { .. }
@@ -556,8 +568,6 @@ impl Daemon {
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }
             | Request::WriteTempFile { .. }
-            // Copies an IPA.
-            | Request::IosBuilds(_)
             | Request::ExportReplay { .. }) => {
                 let daemon = self.clone();
                 let c = client.clone();

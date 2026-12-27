@@ -55,7 +55,8 @@ fn a_build_is_announced_in_its_pane_and_served_again_after_a_restart() {
             pane: Some(pane),
         },
     );
-    assert_eq!(get(&format!("{}app.ipa", list.builds[0].url)), content);
+    let url = list.builds[0].url.clone().unwrap();
+    assert_eq!(get(&format!("{url}app.ipa")), content);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -82,5 +83,7 @@ fn a_build_is_announced_in_its_pane_and_served_again_after_a_restart() {
     let (client, _) = env.connect();
     let again = request(&client, IosBuildsRequest::List);
     assert_eq!(again.builds.len(), 1);
-    assert_eq!(get(&format!("{}app.ipa", again.builds[0].url)), content);
+    // The link the phone already has.
+    assert_eq!(again.builds[0].url.as_deref(), Some(url.as_str()));
+    assert_eq!(get(&format!("{url}app.ipa")), content);
 }

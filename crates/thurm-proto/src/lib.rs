@@ -2256,13 +2256,15 @@ pub struct IosBuild {
     pub size: u64,
     /// Unix time in milliseconds.
     pub published_ms: u64,
-    /// The install page, on the daemon's loopback.
-    pub url: String,
+    /// The install page, on the daemon's loopback; `None` while installs are off.
+    pub url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct IosBuildList {
-    /// The page that lists every build, on the daemon's loopback; `None` while there are none.
+    /// Why nothing can be published now, such as a missing `[ios] manifest_url`.
+    pub problem: Option<String>,
+    /// The page that lists every build, on the daemon's loopback; `None` while there is none.
     pub url: Option<String>,
     /// Newest first.
     pub builds: Vec<IosBuild>,
@@ -6837,12 +6839,13 @@ mod tests {
         assert_eq!(back, publish);
 
         let list = IosBuildList {
+            problem: None,
             url: Some("http://localhost:1/l/x/".into()),
             builds: vec![IosBuild {
                 app,
                 size: 9,
                 published_ms: 1,
-                url: "http://localhost:1/b/y/".into(),
+                url: Some("http://localhost:1/b/y/".into()),
             }],
         };
         let bytes = postcard::to_stdvec(&Response::IosBuilds(list.clone())).unwrap();

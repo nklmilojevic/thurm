@@ -15,7 +15,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -46,86 +47,162 @@ struct Stored {
     published_ms: u64,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct Index {
     /// The token of the page that lists every build.
     list_token: String,
+    /// The port the links were made with.
+    #[serde(default)]
+    port: Option<LinkPort>,
     /// Oldest first.
     builds: Vec<Stored>,
 }
 
-/// How much of a build's IPA the phone has been sent.
+/// The configured port, and the one that was free then. Links keep working across a restart only
+/// on the same port.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+struct LinkPort {
+    wanted: u16,
+    bound: u16,
+}
+
+/// What the phone has been sent of a build's IPA since the last request for its first byte.
 #[derive(Clone, Copy, Default)]
 struct Sent {
+    /// Counts those first requests, so a page can tell a new download from one before it.
+    transfer: u64,
+    /// The bytes sent without a gap from the start.
     bytes: u64,
-    done: bool,
 }
 
 struct Shared {
     dir: PathBuf,
     index: Mutex<Index>,
     sent: Mutex<HashMap<String, Sent>>,
-    manifest_url: Mutex<String>,
+    /// The valid `[ios] manifest_url`, or why there is none. Nothing is served without it.
+    manifest_url: Mutex<Result<String, String>>,
     connections: AtomicUsize,
+}
+
+/// The running HTTP server. It stops when this is dropped.
+struct Server {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wakes `accept`. If even that fails, the thread ends with the next connection.
+        let woken = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).is_ok();
+        if let Some(thread) = self.thread.take().filter(|_| woken) {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub struct IosBuilds {
     shared: Arc<Shared>,
-    /// One publish or removal at a time: they copy files outside the `index` lock.
+    /// Held while the index changes. Taken before `server`, and that before `index`.
     changing: Mutex<()>,
     wanted_port: Mutex<u16>,
-    /// The port of the running server.
-    port: Mutex<Option<u16>>,
+    server: Mutex<Option<Server>>,
+    /// Why the index on disk could not be read. The builds are then left as they are.
+    unreadable: Option<String>,
 }
 
 impl IosBuilds {
-    /// Reads the builds kept under `state_dir`, and serves them if there are any.
+    /// Reads the builds kept under `state_dir`, and serves them if installs are on.
     pub fn open(state_dir: &Path, cfg: &IosConfig) -> IosBuilds {
         let dir = state_dir.join("ios-builds");
-        let mut index: Index = std::fs::read(dir.join("index.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        // A token becomes a file name.
-        index.builds.retain(|b| is_token(&b.token));
+        let path = dir.join("index.json");
+        let read = match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice::<Index>(&data).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Index::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (mut index, unreadable) = match read {
+            Ok(index) => (index, None),
+            Err(e) => {
+                let why = format!(
+                    "cannot read the list of kept iOS builds ({e}); repair or delete {}, then \
+                     restart the daemon",
+                    path.display()
+                );
+                log::warn!("{why}");
+                (Index::default(), Some(why))
+            }
+        };
+        // A token becomes a file name. A file can be missing after a power loss.
+        index.builds.retain(|b| {
+            is_token(&b.token)
+                && std::fs::metadata(dir.join(format!("{}.ipa", b.token)))
+                    .is_ok_and(|m| m.is_file() && m.len() == b.size)
+        });
         let builds = IosBuilds {
             shared: Arc::new(Shared {
                 dir,
                 index: Mutex::new(index),
                 sent: Mutex::default(),
-                manifest_url: Mutex::new(cfg.manifest_url.trim().to_owned()),
+                manifest_url: Mutex::new(manifest_url(cfg)),
                 connections: AtomicUsize::new(0),
             }),
             changing: Mutex::new(()),
             wanted_port: Mutex::new(cfg.port),
-            port: Mutex::new(None),
+            server: Mutex::new(None),
+            unreadable,
         };
-        if !builds.shared.index.lock().builds.is_empty() {
-            builds.shared.remove_strays();
-            if let Err(e) = builds.serve() {
-                log::warn!("ios builds: {e}");
-            }
+        if builds.unreadable.is_none() {
+            builds.shared.remove_strays(true);
         }
+        builds.serve_if_wanted();
         builds
     }
 
-    /// Takes a changed `[ios]` section. A changed port counts from the next daemon start.
+    /// Takes a changed `[ios]` section.
     pub fn configure(&self, cfg: &IosConfig) {
-        *self.shared.manifest_url.lock() = cfg.manifest_url.trim().to_owned();
-        *self.wanted_port.lock() = cfg.port;
+        let _changing = self.changing.lock();
+        *self.shared.manifest_url.lock() = manifest_url(cfg);
+        let moved = std::mem::replace(&mut *self.wanted_port.lock(), cfg.port) != cfg.port;
+        if moved || self.shared.manifest_url.lock().is_err() {
+            let server = self.server.lock().take();
+            drop(server);
+        }
+        self.serve_if_wanted();
+    }
+
+    fn serve_if_wanted(&self) {
+        let wanted =
+            self.shared.manifest_url.lock().is_ok() && !self.shared.index.lock().builds.is_empty();
+        if wanted && let Err(e) = self.serve() {
+            log::warn!("ios builds: {e}");
+        }
+    }
+
+    /// Why nothing can be published now.
+    fn problem(&self) -> Option<String> {
+        self.unreadable
+            .clone()
+            .or_else(|| self.shared.manifest_url.lock().clone().err())
     }
 
     /// Keeps a copy of `ipa` as the latest build of `app`.
     pub fn publish(&self, ipa: &Path, app: IosApp) -> Result<IosBuildList, String> {
-        check_manifest_url(&self.shared.manifest_url.lock())?;
+        if let Some(problem) = self.problem() {
+            return Err(problem);
+        }
         let app = clean_app(app)?;
-        let _changing = self.changing.lock();
         let token = random_token()?;
         make_private_dir(&self.shared.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.shared.dir.display()))?;
-        let size = copy_ipa(ipa, &self.shared.ipa(&token))?;
+        let partial = self.shared.dir.join(format!("{token}.partial"));
+        let size = copy_ipa(ipa, &partial)?;
 
+        let _changing = self.changing.lock();
         let result = (|| {
+            std::fs::rename(&partial, self.shared.ipa(&token))
+                .map_err(|e| format!("cannot keep the build: {e}"))?;
             self.serve()?;
             self.change(|index| {
                 index.builds.retain(|b| b.app.bundle_id != app.bundle_id);
@@ -143,40 +220,37 @@ impl IosBuilds {
                 }
             })
         })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
         // Whatever the index does not name goes: the replaced build, or this one if that failed.
-        self.shared.remove_strays();
+        self.shared.remove_strays(false);
         result?;
         Ok(self.list())
     }
 
     pub fn remove(&self, bundle_id: &str) -> Result<IosBuildList, String> {
+        if let Some(why) = &self.unreadable {
+            return Err(why.clone());
+        }
         let _changing = self.changing.lock();
-        if !self
-            .shared
-            .index
-            .lock()
-            .builds
-            .iter()
-            .any(|b| b.app.bundle_id == bundle_id)
-        {
+        let kept = |b: &Stored| b.app.bundle_id == bundle_id;
+        if !self.shared.index.lock().builds.iter().any(kept) {
             return Err(format!("no build of {bundle_id} is kept"));
         }
-        self.change(|index| index.builds.retain(|b| b.app.bundle_id != bundle_id))?;
-        self.shared.remove_strays();
+        self.change(|index| index.builds.retain(|b| !kept(b)))?;
+        self.shared.remove_strays(false);
         Ok(self.list())
     }
 
     pub fn list(&self) -> IosBuildList {
-        let port = *self.port.lock();
+        let problem = self.problem();
+        let port = self.server.lock().as_ref().map(|s| s.port);
         let index = self.shared.index.lock();
-        let Some(port) = port.filter(|_| !index.builds.is_empty()) else {
-            return IosBuildList {
-                url: None,
-                builds: Vec::new(),
-            };
-        };
+        let link = |path: String| port.map(|port| format!("http://localhost:{port}/{path}/"));
         IosBuildList {
-            url: Some(format!("http://localhost:{port}/l/{}/", index.list_token)),
+            problem,
+            url: link(format!("l/{}", index.list_token)).filter(|_| !index.builds.is_empty()),
             builds: index
                 .builds
                 .iter()
@@ -185,7 +259,7 @@ impl IosBuilds {
                     app: b.app.clone(),
                     size: b.size,
                     published_ms: b.published_ms,
-                    url: format!("http://localhost:{port}/b/{}/", b.token),
+                    url: link(format!("b/{}", b.token)),
                 })
                 .collect(),
         }
@@ -194,20 +268,20 @@ impl IosBuilds {
     /// Applies `edit` to the index, on disk first: memory never names a build a restart forgets.
     /// Callers hold `changing`.
     fn change(&self, edit: impl FnOnce(&mut Index)) -> Result<(), String> {
-        let mut next = {
-            let index = self.shared.index.lock();
-            Index {
-                list_token: index.list_token.clone(),
-                builds: index.builds.clone(),
-            }
-        };
+        let mut next = self.shared.index.lock().clone();
         if !is_token(&next.list_token) {
             next.list_token = random_token()?;
         }
         edit(&mut next);
         let data = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-        crate::persist::write_atomic(&self.shared.dir.join("index.json"), &data)
-            .map_err(|e| format!("cannot save the list of builds: {e}"))?;
+        let path = self.shared.dir.join("index.json");
+        if let Err(e) = crate::persist::write_atomic(&path, &data) {
+            // It can fail after the new file is in place, and then that is the index.
+            if std::fs::read(&path).ok().as_deref() != Some(data.as_slice()) {
+                return Err(format!("cannot save the list of builds: {e}"));
+            }
+            log::warn!("ios builds: {}: {e}", path.display());
+        }
         self.shared
             .sent
             .lock()
@@ -216,23 +290,42 @@ impl IosBuilds {
         Ok(())
     }
 
-    /// Starts the server unless it runs.
+    /// Starts the server unless it runs, on the port of the links made before if it can. Callers
+    /// hold `changing`, or have the only reference.
     fn serve(&self) -> Result<(), String> {
-        let mut port = self.port.lock();
-        if port.is_some() {
+        let mut server = self.server.lock();
+        if server.is_some() {
             return Ok(());
         }
         let wanted = *self.wanted_port.lock();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, wanted))
-            .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
-            .map_err(|e| format!("cannot listen for install pages: {e}"))?;
+        let before = self.shared.index.lock().port;
+        let listener = before
+            .filter(|p| p.wanted == wanted)
+            .map(|p| p.bound)
+            .into_iter()
+            .chain([wanted, 0])
+            .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+            .ok_or("cannot listen for install pages: no free port")?;
         let bound = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let shared = Arc::clone(&self.shared);
-        std::thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::Builder::new()
             .name("ios-builds".into())
-            .spawn(move || accept(&listener, &shared))
+            .spawn({
+                let (shared, stop) = (Arc::clone(&self.shared), Arc::clone(&stop));
+                move || accept(&listener, &shared, &stop)
+            })
             .map_err(|e| format!("cannot start the install page server: {e}"))?;
-        *port = Some(bound);
+        *server = Some(Server {
+            port: bound,
+            stop,
+            thread: Some(thread),
+        });
+        let port = Some(LinkPort { wanted, bound });
+        if before != port
+            && let Err(e) = self.change(|index| index.port = port)
+        {
+            log::warn!("ios builds: {e}");
+        }
         Ok(())
     }
 }
@@ -247,18 +340,23 @@ impl Shared {
         index.builds.iter().find(|b| b.token == token).cloned()
     }
 
-    /// Deletes the IPAs the index does not name. A phone still downloading one keeps its open file.
-    fn remove_strays(&self) {
+    /// Deletes the IPAs the index does not name, and at the start of the daemon also `partial`
+    /// copies. A phone still downloading one keeps its open file.
+    fn remove_strays(&self, partial: bool) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let known = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|token| self.build(token).is_some());
-            if path.extension().is_some_and(|e| e == "ipa") && !known {
+            let stray = match path.extension().and_then(|e| e.to_str()) {
+                Some("ipa") => path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_none_or(|token| self.build(token).is_none()),
+                Some("partial") => partial,
+                _ => false,
+            };
+            if stray {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -325,8 +423,11 @@ fn copy_ipa(from: &Path, to: &Path) -> Result<u64, String> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(to)?;
-        // The file may still grow, so the limit counts here too.
-        let copied = std::io::copy(&mut (&mut source).take(MAX_IPA_BYTES), &mut target)?;
+        // The file may have grown since, and half of it is no IPA.
+        let copied = std::io::copy(&mut (&mut source).take(MAX_IPA_BYTES + 1), &mut target)?;
+        if copied > MAX_IPA_BYTES {
+            return Err(std::io::Error::other("it is larger than 2 GB"));
+        }
         target.sync_all()?;
         Ok::<u64, std::io::Error>(copied)
     })();
@@ -336,21 +437,16 @@ fn copy_ipa(from: &Path, to: &Path) -> Result<u64, String> {
     })
 }
 
-fn check_manifest_url(url: &str) -> Result<(), String> {
-    if url.is_empty() {
+fn manifest_url(cfg: &IosConfig) -> Result<String, String> {
+    if cfg.manifest_url.trim().is_empty() {
         return Err(
-            "set manifest_url under [ios] in config.toml first: iOS needs an https:// \
-                    address for the install manifest"
+            "installing iOS builds is off: set manifest_url under [ios] in config.toml \
+                    to an https:// address for the install manifest"
                 .into(),
         );
     }
-    let plain = url
-        .strip_prefix("https://")
-        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
-    if !plain || url.contains(['?', '#', '@']) || url.chars().any(|c| c.is_control() || c == ' ') {
-        return Err("manifest_url under [ios] must be an https:// address without a query".into());
-    }
-    Ok(())
+    thurm_config::validate_ios_manifest_url(&cfg.manifest_url)
+        .map_err(|e| format!("[ios] in config.toml: {e}"))
 }
 
 /// Checks the bundle ID, and cuts the texts to one bounded line.
@@ -375,7 +471,7 @@ fn clean_app(app: IosApp) -> Result<IosApp, String> {
     let name = line(&app.name, MAX_NAME_CHARS);
     Ok(IosApp {
         name: if name.is_empty() {
-            app.bundle_id.clone()
+            line(&app.bundle_id, MAX_NAME_CHARS)
         } else {
             name
         },
@@ -419,9 +515,13 @@ impl Drop for Connection {
     }
 }
 
-fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
+fn accept(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
     loop {
-        let stream = match listener.accept() {
+        let accepted = listener.accept();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -567,6 +667,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
     if !head.host.as_deref().is_some_and(is_loopback_host) {
         return respond(stream, "403 Forbidden", TEXT, "", b"forbidden\n", body);
     }
+    let Ok(manifest) = shared.manifest_url.lock().clone() else {
+        return gone(stream, body);
+    };
     match route(&head.path) {
         Some(Route::List(token)) if shared.index.lock().list_token == token => {
             let builds = shared.index.lock().builds.clone();
@@ -574,7 +677,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
         }
         Some(Route::Page(token)) => match shared.build(token) {
             Some(build) => {
-                let manifest = shared.manifest_url.lock().clone();
                 let html = build_html(&build, &manifest);
                 send_page(stream, "200 OK", &build.app.name, &html, PAGE_JS, body)
             }
@@ -588,8 +690,8 @@ fn handle(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
             Some(build) => {
                 let sent = shared.sent.lock().get(token).copied().unwrap_or_default();
                 let json = format!(
-                    r#"{{"sent":{},"size":{},"done":{}}}"#,
-                    sent.bytes, build.size, sent.done
+                    r#"{{"transfer":{},"sent":{},"size":{}}}"#,
+                    sent.transfer, sent.bytes, build.size
                 );
                 respond(
                     stream,
@@ -630,7 +732,7 @@ fn respond(
 }
 
 fn gone(stream: &mut TcpStream, body: bool) -> std::io::Result<()> {
-    let html = "<h1>Build not found</h1><p>A newer build replaced it, or it was removed. \
+    let html = "<h1>Build not found</h1><p>A newer build replaced it, it was removed, or installs are off. \
                 Ask for the new link, or run <code>thurm ios list</code> on the computer.</p>";
     send_page(stream, "404 Not Found", "Build not found", html, "", body)
 }
@@ -702,10 +804,10 @@ fn send_ipa(
     }
     file.seek(SeekFrom::Start(start))?;
     if start == 0 {
-        shared
-            .sent
-            .lock()
-            .insert(build.token.clone(), Sent::default());
+        let mut sent = shared.sent.lock();
+        let entry = sent.entry(build.token.clone()).or_default();
+        entry.transfer += 1;
+        entry.bytes = 0;
     }
     let mut left = file.take(length);
     let mut at = start;
@@ -719,8 +821,10 @@ fn send_ipa(
         at += n as u64;
         let mut sent = shared.sent.lock();
         let entry = sent.entry(build.token.clone()).or_default();
-        entry.bytes = at;
-        entry.done |= at >= size;
+        // A part from further on does not follow what was sent.
+        if start <= entry.bytes {
+            entry.bytes = entry.bytes.max(at);
+        }
     }
 }
 
@@ -788,20 +892,14 @@ fn build_html(build: &Stored, manifest_url: &str) -> String {
     }
     fact("Size", &size_text(build.size));
     fact("Bundle ID", &app.bundle_id);
-    let install = if check_manifest_url(manifest_url).is_ok() {
-        format!(
-            r#"<a id="install" class="button" data-manifest="{}" data-bundle="{}" data-version="{}" data-title="{}" data-token="{}">Install</a><p id="status" role="status">Keep Thurm open until the download is done.</p>"#,
-            escape(manifest_url),
-            escape(&app.bundle_id),
-            escape(manifest_version(&app.version)),
-            escape(&app.name),
-            build.token,
-        )
-    } else {
-        "<p>Set <code>manifest_url</code> under <code>[ios]</code> in config.toml to install \
-         this build.</p>"
-            .to_owned()
-    };
+    let install = format!(
+        r#"<a id="install" class="button" data-manifest="{}" data-bundle="{}" data-version="{}" data-title="{}" data-token="{}">Install</a><p id="status" role="status">Keep Thurm open until the download is done.</p>"#,
+        escape(manifest_url),
+        escape(&app.bundle_id),
+        escape(manifest_version(&app.version)),
+        escape(&app.name),
+        build.token,
+    );
     format!(
         "<h1>{}</h1><p>Version {}</p>{install}<dl>{facts}</dl>",
         escape(&app.name),
@@ -811,41 +909,43 @@ fn build_html(build: &Stored, manifest_url: &str) -> String {
 
 const PAGE_JS: &str = r#"
 const button = document.getElementById("install");
-if (button) {
-  const status = document.getElementById("status");
-  const d = button.dataset;
-  const query = Object.entries({
-    bundle: d.bundle, version: d.version, title: d.title, port: location.port, token: d.token,
-  }).map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&");
-  button.href = "itms-services://?action=download-manifest&url=" +
-    encodeURIComponent(d.manifest + "?" + query);
-  const mb = bytes => (bytes / 1e6).toFixed(1) + " MB";
-  let timer;
-  const look = async () => {
-    try {
-      const reply = await fetch("state", { cache: "no-store" });
-      if (reply.status === 404) {
-        clearInterval(timer);
-        button.remove();
-        status.textContent = "A newer build replaced this one. Ask for the new link.";
-        return;
-      }
-      const s = await reply.json();
-      if (s.done) {
-        clearInterval(timer);
-        status.textContent = "Downloaded. iOS is installing it; look on your Home Screen.";
-      } else if (s.sent) {
-        status.textContent = "Downloading " + mb(s.sent) + " of " + mb(s.size) +
-          ". Keep Thurm open.";
-      }
-    } catch {}
-  };
-  button.addEventListener("click", () => {
-    status.textContent = "Confirm the install, then keep Thurm open.";
-    clearInterval(timer);
-    timer = setInterval(look, 1000);
-  });
-}
+const status = document.getElementById("status");
+const d = button.dataset;
+const query = Object.entries({
+  bundle: d.bundle, version: d.version, title: d.title, port: location.port, token: d.token,
+}).map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&");
+button.href = "itms-services://?action=download-manifest&url=" +
+  encodeURIComponent(d.manifest + "?" + query);
+const mb = bytes => (bytes / 1e6).toFixed(1) + " MB";
+let timer, before;
+const look = async () => {
+  try {
+    const reply = await fetch("state", { cache: "no-store" });
+    if (reply.status === 404) {
+      clearInterval(timer);
+      button.remove();
+      status.textContent = "This build was replaced or removed. Ask for the new link.";
+      return;
+    }
+    const s = await reply.json();
+    // The first answer after a tap says which downloads came before it.
+    before ??= s.transfer;
+    if (s.transfer === before) return;
+    if (s.sent === s.size) {
+      clearInterval(timer);
+      status.textContent = "Downloaded. iOS is installing it; look on your Home Screen.";
+    } else {
+      status.textContent = "Downloading " + mb(s.sent) + " of " + mb(s.size) + ". Keep Thurm open.";
+    }
+  } catch {}
+};
+button.addEventListener("click", () => {
+  status.textContent = "Confirm the install, then keep Thurm open.";
+  clearInterval(timer);
+  before = undefined;
+  look();
+  timer = setInterval(look, 1000);
+});
 "#;
 
 const PAGE_CSS: &str = r#"

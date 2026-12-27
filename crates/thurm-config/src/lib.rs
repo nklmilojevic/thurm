@@ -96,7 +96,7 @@ pub use schema::{
     PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition,
     QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle,
     TailscaleConfig, TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel,
-    UpdatesConfig, WindowConfig, WindowMaterial,
+    UpdatesConfig, WindowConfig, WindowMaterial, validate_ios_manifest_url,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 

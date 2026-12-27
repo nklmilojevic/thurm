@@ -28,6 +28,9 @@ const NIX_COMPILER_VARS: &[&str] = &[
 #[derive(Subcommand, Debug)]
 pub enum IosCmd {
     /// Build the Xcode project in this folder and publish the app for your phone to install.
+    ///
+    /// Xcode may create or update signing certificates and profiles in your developer account, as
+    /// it does when you run an app from its window.
     Run(RunArgs),
     /// Publish an app that is already built and signed (`Some.app`).
     Publish {
@@ -68,11 +71,13 @@ pub fn run(c: &Client, cmd: IosCmd, pane: Option<PaneId>, json: bool) -> super::
     match cmd {
         IosCmd::Run(args) => {
             needs_mac()?;
+            can_publish(c)?;
             let app = build(&args)?;
             publish(c, &app, args.note, pane, json)
         }
         IosCmd::Publish { app, note } => {
             needs_mac()?;
+            can_publish(c)?;
             publish(c, &app, note, pane, json)
         }
         IosCmd::List => {
@@ -81,20 +86,24 @@ pub fn run(c: &Client, cmd: IosCmd, pane: Option<PaneId>, json: bool) -> super::
                 println!("{}", serde_json::to_string_pretty(&list)?);
                 return Ok(ExitCode::SUCCESS);
             }
-            let Some(url) = &list.url else {
+            if let Some(problem) = &list.problem {
+                eprintln!("{problem}");
+            }
+            if list.builds.is_empty() {
                 println!("no builds");
-                return Ok(ExitCode::SUCCESS);
-            };
+            }
             for b in &list.builds {
                 println!(
                     "{}  {}  {}\n  {}",
                     super::sanitize(&b.app.name),
                     super::sanitize(&b.app.version),
                     super::sanitize(&b.app.bundle_id),
-                    b.url
+                    b.url.as_deref().unwrap_or("not served now")
                 );
             }
-            println!("\nAll builds:\n{url}");
+            if let Some(url) = &list.url {
+                println!("\nAll builds:\n{url}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         IosCmd::Remove { bundle_id } => {
@@ -119,6 +128,14 @@ fn request(c: &Client, req: IosBuildsRequest) -> Result<IosBuildList, Box<dyn st
     match c.request(Request::IosBuilds(req))? {
         Response::IosBuilds(list) => Ok(list),
         _ => Err("unexpected response".into()),
+    }
+}
+
+/// Fails before a long build when the daemon would refuse it.
+fn can_publish(c: &Client) -> Result<(), Box<dyn std::error::Error>> {
+    match request(c, IosBuildsRequest::List)?.problem {
+        Some(problem) => Err(problem.into()),
+        None => Ok(()),
     }
 }
 
@@ -246,18 +263,31 @@ fn only_scheme(list: &[u8]) -> Result<String, String> {
 fn app_path(settings: &[u8]) -> Result<PathBuf, String> {
     let targets: Vec<Value> = serde_json::from_slice(settings)
         .map_err(|e| format!("xcodebuild -showBuildSettings gave an unknown answer: {e}"))?;
-    targets
+    let mut apps: Vec<PathBuf> = targets
         .iter()
         .map(|t| &t["buildSettings"])
-        .find(|s| {
+        .filter(|s| {
             s["PRODUCT_TYPE"] == "com.apple.product-type.application"
                 && s["PLATFORM_NAME"] == "iphoneos"
         })
-        .and_then(|s| {
+        .filter_map(|s| {
             let dir = s["TARGET_BUILD_DIR"].as_str()?;
             Some(Path::new(dir).join(s["FULL_PRODUCT_NAME"].as_str()?))
         })
-        .ok_or_else(|| "this scheme does not build an iOS app".into())
+        .collect();
+    apps.sort();
+    apps.dedup();
+    match apps.as_slice() {
+        [] => Err("this scheme does not build an iOS app".into()),
+        [app] => Ok(app.clone()),
+        many => {
+            let list: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+            Err(format!(
+                "this scheme builds several iOS apps; publish one with `thurm ios publish`:\n{}",
+                list.join("\n")
+            ))
+        }
+    }
 }
 
 /// A key of a property list, as text; `None` when it is missing.
@@ -290,18 +320,54 @@ fn check_profile(expires: Option<&str>, installs_directly: bool, now: &str) -> R
     }
 }
 
-/// A private folder that is deleted with this value.
+/// A private folder that is deleted with this value. A command that was interrupted leaves its
+/// folder behind, and the next one deletes it.
 struct Scratch(PathBuf);
+
+const SCRATCH: &str = "thurm-ios-";
 
 impl Scratch {
     fn new() -> std::io::Result<Scratch> {
+        Scratch::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(parent: &Path) -> std::io::Result<Scratch> {
         use std::os::unix::fs::DirBuilderExt;
+        remove_abandoned(parent);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("thurm-ios-{}-{nanos}", std::process::id()));
+        let dir = parent.join(format!("{SCRATCH}{}-{nanos}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Scratch(dir))
+    }
+}
+
+/// Deletes the user's scratch folders in `parent` whose process is gone.
+fn remove_abandoned(parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some((pid, nanos)) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(SCRATCH))
+            .and_then(|n| n.split_once('-'))
+        else {
+            continue;
+        };
+        let Some(pid) = pid.parse::<i32>().ok().filter(|p| *p > 0) else {
+            continue;
+        };
+        let ours = !nanos.is_empty()
+            && nanos.bytes().all(|b| b.is_ascii_digit())
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() });
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if ours && gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -351,6 +417,14 @@ fn publish(
         String::from_utf8_lossy(&now).trim(),
     )?;
 
+    // Publishing replaces the build before, so one that iOS would refuse must not get there.
+    output(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app),
+        "checking the app's signature",
+    )?;
+
     eprintln!("Packaging…");
     let ipa = package(&app, &scratch.0)?;
     let value = |key| plist_value(&info, key);
@@ -375,11 +449,13 @@ fn publish(
     if json {
         println!("{}", serde_json::to_string_pretty(build)?);
     } else {
+        let url = build
+            .url
+            .as_deref()
+            .ok_or("the daemon does not serve the build")?;
         println!(
-            "{} is ready ({:.1} MB). Open this in Thurm on your phone and tap Install:\n{}",
+            "{} is ready. Open this in Thurm on your phone and tap Install:\n{url}",
             super::sanitize(&build.app.name),
-            build.size as f64 / 1e6,
-            build.url
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -475,6 +551,15 @@ mod tests {
         let mac = br#"[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application",
             "PLATFORM_NAME":"macosx","TARGET_BUILD_DIR":"/b","FULL_PRODUCT_NAME":"App.app"}}]"#;
         assert!(app_path(mac).is_err());
+
+        let two = String::from_utf8(settings.to_vec())
+            .unwrap()
+            .replace("app-extension", "application");
+        let refused = app_path(two.as_bytes()).unwrap_err();
+        assert!(
+            refused.contains("/b/App.app") && refused.contains("/b/W.appex"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -492,6 +577,25 @@ mod tests {
                 .contains("App Store")
         );
         assert!(check_profile(None, true, now).is_err());
+    }
+
+    #[test]
+    fn the_next_run_deletes_what_an_interrupted_one_left() {
+        let parent = Scratch::new().unwrap();
+        // A process that has ended.
+        let mut child = Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let left = parent.0.join(format!("{SCRATCH}{ended}-1"));
+        let running = parent.0.join(format!("{SCRATCH}{}-1", std::process::id()));
+        let other = parent.0.join(format!("{SCRATCH}{ended}-notes"));
+        for dir in [&left, &running, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("app.ipa"), "x").unwrap();
+        }
+        let _new = Scratch::new_in(&parent.0).unwrap();
+        assert!(!left.exists());
+        assert!(running.exists() && other.exists());
     }
 
     #[cfg(target_os = "macos")]

@@ -172,7 +172,19 @@ data. A command that only performs an action may print nothing.
 
 `thurm ios run` builds the Xcode project in the current folder and prints a
 link. Open the link in Thurm on your phone, on any network, and tap **Install**.
-The app travels through the connection Thurm already has to this Mac.
+First [pair your phone with this Mac](/remote/#pair-an-iphone-or-ipad): the app
+travels through that connection.
+
+iOS does not accept an install manifest from the phone itself, so one small file
+must come from an `https://` address elsewhere. Before the first build, add this
+to [the Mac's `config.toml`](/configuration/) and run `thurm reload`:
+
+```toml
+[ios]
+manifest_url = "https://install.example.com/ios/manifest.plist"
+```
+
+Then build:
 
 ```sh
 thurm ios run --scheme MyApp --note "New onboarding screen"
@@ -182,22 +194,21 @@ thurm ios list
 
 - The build must be signed for development or ad hoc, with your phone in its
   provisioning profile. The phone needs Developer Mode for a development build.
+- `thurm ios run` lets Xcode create or update signing certificates and profiles in
+  your developer account, as it does when you run an app from its window. To
+  avoid that, build the app yourself and use `thurm ios publish`.
 - Keep Thurm open on the phone until the download is done.
-- The daemon keeps the latest build of each app (16 apps, 8 GB in total). The
-  link works until a newer build of that app replaces it.
+- The daemon keeps the latest build of each app, up to 16 apps and 8 GB in total,
+  and drops the oldest first. A link stops working when its build is replaced,
+  dropped, or removed with `thurm ios remove`, and while `manifest_url` is empty.
 
-iOS does not accept an install manifest from the phone itself, so one small file
-must come from an `https://` address elsewhere. Set it once:
+### Host the manifest
 
-```toml
-[ios]
-manifest_url = "https://install.example.com/ios/manifest.plist"
-```
-
-That address gets the bundle ID, version, name, port and a random token in its
+The address gets the bundle ID, version, name, port and a random token in its
 query (`bundle`, `version`, `title`, `port`, `token`), never the app. It answers
-with a manifest that points the phone at `127.0.0.1`. This Caddy template does
-it. Save it as `/srv/install/ios/manifest.plist`:
+with a manifest that points the phone at `127.0.0.1`. The token lets anyone who
+can reach this Mac's loopback download that build, so keep query strings of this
+address out of access logs. This Caddy template does it. Save it as `/srv/install/ios/manifest.plist`:
 
 ```text
 {{- $q := .Req.URL.Query -}}
@@ -221,6 +232,13 @@ install.example.com {
 	handle /ios/manifest.plist {
 		header Content-Type "text/xml"
 		header Cache-Control "no-store"
+		# These would apply to the template file, not to the manifest made from it.
+		request_header -Range
+		request_header -If-Range
+		request_header -If-Match
+		request_header -If-None-Match
+		request_header -If-Modified-Since
+		request_header -If-Unmodified-Since
 		templates {
 			mime text/xml
 		}

@@ -87,6 +87,11 @@ fn send(url: &str, method: &str, host: &str, extra: &str) -> Reply {
     }
 }
 
+/// The install page of the newest build.
+fn link(list: &IosBuildList) -> String {
+    list.builds[0].url.clone().unwrap()
+}
+
 fn get(url: &str) -> Reply {
     send(url, "GET", "localhost", "")
 }
@@ -101,7 +106,7 @@ fn a_published_build_is_served_whole_and_in_parts() {
     let builds = dir.open();
     let (ipa, data) = dir.ipa(200_000);
     let list = builds.publish(&ipa, app("com.example.app")).unwrap();
-    let url = &list.builds[0].url;
+    let url = &link(&list);
     assert_eq!(list.builds[0].size, data.len() as u64);
 
     let page = get(url);
@@ -123,9 +128,30 @@ fn a_published_build_is_served_whole_and_in_parts() {
 
     let state = format!("{url}state");
     assert!(text(&get(&state)).contains(r#""sent":0"#));
+    // The end alone is not the app.
+    send(&file, "GET", "localhost", "Range: bytes=-1000\r\n");
+    assert_eq!(
+        text(&get(&state)),
+        r#"{"transfer":0,"sent":0,"size":200000}"#
+    );
+    // Two parts that meet are.
+    send(&file, "GET", "localhost", "Range: bytes=0-99999\r\n");
+    assert_eq!(
+        text(&get(&state)),
+        r#"{"transfer":1,"sent":100000,"size":200000}"#
+    );
+    send(&file, "GET", "localhost", "Range: bytes=100000-\r\n");
+    assert_eq!(
+        text(&get(&state)),
+        r#"{"transfer":1,"sent":200000,"size":200000}"#
+    );
+    // A second install counts as a new one.
     let whole = get(&file);
     assert_eq!(whole.body, data);
-    assert!(text(&get(&state)).contains(r#""done":true"#));
+    assert_eq!(
+        text(&get(&state)),
+        r#"{"transfer":2,"sent":200000,"size":200000}"#
+    );
 
     let part = send(&file, "GET", "localhost", "Range: bytes=1000-1999\r\n");
     assert_eq!(part.status, 206);
@@ -163,7 +189,7 @@ fn only_a_loopback_host_with_the_right_token_gets_an_answer() {
     let builds = dir.open();
     let (ipa, _) = dir.ipa(100);
     let list = builds.publish(&ipa, app("com.example.app")).unwrap();
-    let url = &list.builds[0].url;
+    let url = &link(&list);
 
     // A name that a web page made resolve to 127.0.0.1.
     for host in [
@@ -218,7 +244,7 @@ fn a_new_build_replaces_the_old_one_of_the_same_app_only() {
         "newest first"
     );
     assert_eq!(dir.kept(), 2);
-    let old = &first.builds[0].url;
+    let old = &link(&first);
     assert_eq!(get(old).status, 404);
     assert_eq!(get(&format!("{old}app.ipa")).status, 404);
 
@@ -233,17 +259,101 @@ fn a_new_build_replaces_the_old_one_of_the_same_app_only() {
 }
 
 #[test]
-fn builds_and_their_tokens_outlive_a_restart() {
+fn a_link_outlives_a_restart_also_on_a_port_that_was_a_second_choice() {
     let dir = Dir::new("restart");
     let (ipa, data) = dir.ipa(5000);
-    let path_of = |list: &IosBuildList| split(&list.builds[0].url).1;
-    let before = dir.open().publish(&ipa, app("com.example.app")).unwrap();
-    std::fs::write(dir.0.join("ios-builds/stray.ipa"), "left by a crash").unwrap();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let cfg = IosConfig { port, ..config() };
 
-    let after = dir.open().list();
-    assert_eq!(path_of(&after), path_of(&before));
-    assert_eq!(get(&format!("{}app.ipa", after.builds[0].url)).body, data);
+    let builds = IosBuilds::open(&dir.0, &cfg);
+    let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
+    assert!(!url.contains(&format!(":{port}/")));
+    std::fs::write(dir.0.join("ios-builds/stray.ipa"), "left by a crash").unwrap();
+    drop(builds);
+    let (at, _) = split(&url);
+    assert!(
+        TcpStream::connect(&at).is_err(),
+        "the server stops with its store"
+    );
+
+    drop(taken);
+    let builds = IosBuilds::open(&dir.0, &cfg);
+    assert_eq!(get(&format!("{url}app.ipa")).body, data);
     assert_eq!(dir.kept(), 1);
+
+    // Another port in the config is a wish for other links.
+    builds.configure(&config());
+    assert!(TcpStream::connect(&at).is_err());
+    assert_eq!(get(&link(&builds.list())).status, 200);
+}
+
+#[test]
+fn turning_installs_off_stops_every_link_and_keeps_the_builds() {
+    let dir = Dir::new("off");
+    let builds = dir.open();
+    let (ipa, _) = dir.ipa(100);
+    let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
+
+    builds.configure(&IosConfig::default());
+    assert!(TcpStream::connect(split(&url).0).is_err());
+    let off = builds.list();
+    assert!(off.problem.unwrap().contains("manifest_url"));
+    assert_eq!((off.url, off.builds.len()), (None, 1));
+    assert_eq!(off.builds[0].url, None);
+    let restarted = IosBuilds::open(&dir.0, &IosConfig::default());
+    assert_eq!(restarted.list().builds[0].url, None);
+    drop(restarted);
+
+    builds.configure(&config());
+    assert_eq!(get(&link(&builds.list())).status, 200);
+}
+
+#[test]
+fn a_damaged_index_leaves_the_builds_alone() {
+    let dir = Dir::new("damaged");
+    let (ipa, _) = dir.ipa(100);
+    dir.open().publish(&ipa, app("com.example.app")).unwrap();
+    let index = dir.0.join("ios-builds/index.json");
+    let good = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "{").unwrap();
+
+    let builds = dir.open();
+    assert!(builds.list().problem.unwrap().contains("index.json"));
+    assert!(builds.publish(&ipa, app("com.example.other")).is_err());
+    assert!(builds.remove("com.example.app").is_err());
+    assert_eq!(
+        (dir.kept(), std::fs::read(&index).unwrap()),
+        (1, b"{".to_vec())
+    );
+    drop(builds);
+
+    std::fs::write(&index, good).unwrap();
+    assert_eq!(dir.open().list().builds.len(), 1);
+}
+
+#[test]
+fn a_restart_deletes_unfinished_copies_and_forgets_missing_files() {
+    let dir = Dir::new("unfinished");
+    let store = dir.0.join("ios-builds");
+    std::fs::create_dir(&store).unwrap();
+    for name in ["a.partial", "a.ipa"] {
+        std::fs::write(store.join(name), "half").unwrap();
+    }
+    let builds = dir.open();
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+
+    let (ipa, _) = dir.ipa(100);
+    let url = link(&builds.publish(&ipa, app("com.example.app")).unwrap());
+    let token = url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    drop(builds);
+    std::fs::remove_file(store.join(format!("{token}.ipa"))).unwrap();
+    assert!(dir.open().list().builds.is_empty());
 }
 
 #[test]
@@ -299,23 +409,6 @@ fn a_publish_that_cannot_work_is_refused_and_leaves_nothing() {
 }
 
 #[test]
-fn the_manifest_address_must_be_plain_https() {
-    assert!(check_manifest_url("https://a.example:8443/m.plist").is_ok());
-    for bad in [
-        "",
-        "http://a.example/m.plist",
-        "https://",
-        "https:///m",
-        "https://a.example/m?x=1",
-        "https://a.example/m#x",
-        "https://user@a.example/m",
-        "https://a.example/m m",
-    ] {
-        assert!(check_manifest_url(bad).is_err(), "{bad}");
-    }
-}
-
-#[test]
 fn text_from_an_app_cannot_become_markup() {
     let dir = Dir::new("escape");
     let builds = dir.open();
@@ -325,11 +418,11 @@ fn text_from_an_app_cannot_become_markup() {
     evil.version = "1.0-beta".into();
     evil.note = Some("<img src=x onerror=alert(1)>\n'".into());
     let list = builds.publish(&ipa, evil).unwrap();
-    for url in [&list.builds[0].url, list.url.as_ref().unwrap()] {
+    for url in [&link(&list), list.url.as_ref().unwrap()] {
         let page = get(url);
         assert!(!text(&page).contains("<script>alert"), "{url}");
         assert!(!text(&page).contains("<img"), "{url}");
     }
     // The manifest takes numbers only.
-    assert!(text(&get(&list.builds[0].url)).contains(r#"data-version="1.0""#));
+    assert!(text(&get(&link(&list))).contains(r#"data-version="1.0""#));
 }

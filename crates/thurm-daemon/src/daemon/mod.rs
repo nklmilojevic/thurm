@@ -2924,8 +2924,23 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(32)
                     .saturating_add(ps.shell_title.as_ref().map_or(0, String::len))
                     .saturating_add(ps.uid.as_ref().map_or(0, String::len)),
-                // Every text in it is bounded when it is published.
-                Response::IosBuilds(list) => list.builds.len().saturating_mul(1024).max(256),
+                Response::IosBuilds(list) => {
+                    let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+                    list.builds
+                        .iter()
+                        .map(|b| {
+                            128 + b.app.bundle_id.len()
+                                + b.app.name.len()
+                                + b.app.version.len()
+                                + b.app.build.len()
+                                + len(&b.app.note)
+                                + len(&b.app.source)
+                                + len(&b.url)
+                        })
+                        .sum::<usize>()
+                        .saturating_add(len(&list.problem) + len(&list.url))
+                        .max(256)
+                }
                 Response::Text(s) => s.len().max(256),
                 Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
@@ -4436,6 +4451,8 @@ pub struct Daemon {
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
+    /// Copies of iOS builds, one at a time, away from the requests an app waits for.
+    pub(super) ios_pool: WorkerPool,
     pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
@@ -4558,6 +4575,7 @@ impl Drop for Daemon {
         self.save_pool.shutdown();
         self.suspend_pool.shutdown();
         self.push_pool.shutdown();
+        self.ios_pool.shutdown();
         self.launcher_prompt_pool.shutdown();
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
@@ -4965,6 +4983,7 @@ impl Daemon {
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            ios_pool: WorkerPool::new("ios-builds-copy", 1, 16),
             launcher_prompt_pool: WorkerPool::with_idle_timeout(
                 "agent-launch-prompt",
                 16,

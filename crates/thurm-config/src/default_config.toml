@@ -453,7 +453,7 @@ code = ""
 # `thurm ios run` installs iOS builds on your phone from anywhere. iOS needs a small manifest from
 # an https:// address that is not the phone; see the docs for how to host one (empty: off).
 manifest_url = ""
-# Loopback port of the install pages.
+# Loopback port of the install pages (0: any free one). Another free port is used while it is taken.
 port = 47811
 
 [tailscale]
