@@ -980,10 +980,11 @@ final class AgentStreamStore: ObservableObject {
             } else if agent.permission == nil,
                       agent.status == .idle || agent.status == .done,
                       let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused {
-                // SessionStart can bind an ID before prompt-submit. A repeated ready status
-                // only signals new capacity if a permission cleared or another turn finished.
-                if let previousAgent, previousAgent.status == agent.status,
-                   previousAgent.permission == nil, agent.turns <= previousAgent.turns { return }
+                // SessionStart can bind an ID before prompt-submit. Acknowledging Done also
+                // returns to Idle without completing another turn.
+                if let previousAgent, previousAgent.permission == nil,
+                   previousAgent.status == .done || previousAgent.status == agent.status,
+                   agent.turns <= previousAgent.turns { return }
                 drainQueuedPromptIfReady(for: key)
             }
         }

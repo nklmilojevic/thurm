@@ -700,6 +700,76 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
     }
 
+    func testDoneAcknowledgementDoesNotDrainChatButCoalescedCompletionDoes() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        var info = try makePaneInfo(id: 9401, agentKind: "codex")
+        info.agent?.hooked = true
+        store.notePaneInfoUpdated(info)
+        for text in ["First", "Next", "Last"] {
+            XCTAssertTrue(store.queuePrompt(pane: pane, text: text, attachments: []))
+        }
+        info.agent?.status = .done
+        info.agent?.turns = 1
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 1)
+        store.setEditingQueuedPrompt(true, for: pane)
+        info.agent?.status = .idle
+        store.notePaneInfoUpdated(info)
+        store.setEditingQueuedPrompt(false, for: pane)
+        XCTAssertEqual(sends, 1)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Next")
+        info.agent?.turns = 2
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 2)
+        info.agent?.status = .done
+        info.agent?.turns = 3
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 3)
+    }
+
+    func testDiffQueueDistinguishesDoneAcknowledgementFromCoalescedCompletion() throws {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey(testHost, 9401)
+        var info = try makePaneInfo(id: 9401, agentKind: "codex")
+        info.agent?.hooked = true
+        queue.agentForPane = { _ in info.agent }
+        queue.isConnected = { _ in true }
+        var sent: [String] = []
+        queue.submitPrompt = { _, text, _, complete in
+            sent.append(text)
+            complete(.success(()))
+        }
+        for text in ["First", "Next", "Last", "Final"] {
+            queue.enqueueOrSend(pane: pane, locationLabel: "File", promptText: text, singleLineFallback: text)
+        }
+        info.agent?.status = .done
+        info.agent?.turns = 1
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First"])
+        info.agent?.status = .idle
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First"])
+        info.agent?.turns = 2
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next"])
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next"])
+        info.agent?.status = .done
+        info.agent?.turns = 3
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next", "Last"])
+        info.agent?.turns = 4
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next", "Last", "Final"])
+    }
+
     func testRepeatedReadyMetadataDrainsOnlyAfterAnotherTurnOrPermissionClear() throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9401)
