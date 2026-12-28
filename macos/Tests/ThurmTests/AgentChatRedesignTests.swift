@@ -583,9 +583,10 @@ final class AgentChatRedesignTests: XCTestCase {
                                            imageData: Data([1]), byteCount: 1)
         store.isConnected = { _ in true }
         store.connectionEpoch = { _ in 1 }
-        var sends = 0
-        store.requestAsync = { _, _, _, complete in
-            sends += 1
+        var methods: [String] = []
+        store.requestAsync = { request, _, _, complete in
+            let ext = (request as? [String: Any])?["Ext"] as? [String: Any]
+            methods.append(ext?["method"] as? String ?? "unexpected request")
             complete(["Text": "{}"])
         }
         func record(_ id: String, closed: Bool = false) {
@@ -618,7 +619,9 @@ final class AgentChatRedesignTests: XCTestCase {
                 XCTAssertEqual(store.acpState(for: pane)?.sessionId, next)
             }
         }
-        XCTAssertEqual(sends, 1)
+        // Each confirmed resume reads current controls. Only the final upload
+        // keeps its original session from preparation through submission.
+        XCTAssertEqual(methods, ["acp.state", "acp.state", "acp.steer"])
     }
 
     func testQueueMoveKeepsIdentityAttachmentsAndPause() throws {
