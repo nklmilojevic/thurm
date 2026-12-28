@@ -1997,6 +1997,8 @@ impl AgentStream {
                             }
                             _ => extract_tool_result_text(payload.get("output")),
                         };
+                        let is_error = matches!(name.as_deref(), Some("exec_command" | "write_stdin"))
+                            && codex_exec_failed(&raw);
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2004,7 +2006,7 @@ impl AgentStream {
                                 call_id,
                                 name,
                                 output,
-                                is_error: false,
+                                is_error,
                                 truncated,
                             },
                             result_images,
@@ -2804,6 +2806,20 @@ fn clean_user_prompt(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn codex_exec_failed(output: &str) -> bool {
+    let mut lines = output.lines();
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("Chunk ID: ") {
+        first = lines.next().unwrap_or_default();
+    }
+    first.starts_with("Wall time: ")
+        && lines
+            .next()
+            .and_then(|line| line.strip_prefix("Process exited with code "))
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code != 0)
 }
 
 fn clean_codex_user_text(raw: &str) -> Option<String> {
@@ -4570,6 +4586,18 @@ mod tests {
         assert!(!oldest.has_more);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codex_exit_status_comes_only_from_the_execution_header() {
+        assert!(codex_exec_failed(
+            "Wall time: 1.0000 seconds\nProcess exited with code 1\nOutput:"
+        ));
+        for status in ["Process exited with code 0", "Process running with session ID 42"] {
+            assert!(!codex_exec_failed(&format!(
+                "Wall time: 1.0000 seconds\n{status}\nOutput:\nProcess exited with code 1"
+            )));
+        }
     }
 
     #[test]
