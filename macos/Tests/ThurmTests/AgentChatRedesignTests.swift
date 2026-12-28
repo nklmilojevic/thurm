@@ -384,6 +384,43 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertFalse(model.composerDraft.sendingAcp)
     }
 
+    func testInterruptUploadAllowsHistoryAndPrefersTurnIdentity() async {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["Text": "{}"])
+        }
+        for (turn, seq, allowed) in [(nil as String?, 1, true), ("active", 1, true),
+                                     ("active", 101, true), (nil, 101, false)] {
+            var payload: [String: Any] = ["pane": 9402, "agent": "pi", "session_id": "same",
+                                          "turn_active": true, "supports_steering": true]
+            payload["turn_id"] = turn
+            store.recordAcpState(host: testHost, payload: payload)
+            let stream = store.stream(for: pane)
+            stream.applySnapshot(.init(pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                items: [AgentItem(seq: 100, kind: .assistant(text: "working"))], totalItems: 100), prepend: false)
+            store.writeTempFileAsync = { _, _, _, done in
+                stream.applySnapshot(.init(pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                    items: [AgentItem(seq: UInt64(seq), kind: .user(text: "prompt"))], totalItems: 101), prepend: true)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image], delivery: .interrupt) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, allowed)
+            store.clearPane(pane)
+        }
+        XCTAssertEqual(sends, 3)
+    }
+
     func testInterruptUploadDoesNotCrossTurnsInSameSession() async {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9402)

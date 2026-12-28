@@ -1780,7 +1780,7 @@ final class AgentStreamStore: ObservableObject {
         }
         let live = paneState(for: pane)
         let turn = live.acpTurnRevision
-        let userSeq = latestUserSequence(for: pane)
+        let tail = streams[pane]?.items.last?.seq
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
             guard let self else {
                 completion?("Cancelled")
@@ -1797,8 +1797,8 @@ final class AgentStreamStore: ObservableObject {
                 guard let current = self.acpState(for: pane),
                       current.matchesSession(expected),
                       current.pendingPermissionId == nil,
-                      delivery == .followUp || (self.paneStates[pane] === live && live.acpTurnRevision == turn &&
-                        self.latestUserSequence(for: pane) == userSeq &&
+                      delivery == .followUp || (self.paneStates[pane] === live &&
+                        (turnId != nil || (live.acpTurnRevision == turn && !self.hasNewPrompt(for: pane, after: tail))) &&
                         AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil &&
                         AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == AgentChatWorkspacePolicy.secondaryDelivery(acp: expected))
                 else {
@@ -1817,11 +1817,14 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    private func latestUserSequence(for pane: PaneKey) -> UInt64? {
-        streams[pane]?.displayItems.last {
-            if case .user = $0 { return true }
-            return false
-        }?.seq
+    private func hasNewPrompt(for pane: PaneKey, after tail: UInt64?) -> Bool {
+        // Loading history can reveal the original prompt below the captured transcript tail.
+        guard let stream = streams[pane] else { return false }
+        for item in stream.items.reversed() {
+            if let tail, item.seq <= tail { break }
+            if case .user = item.kind { return true }
+        }
+        return false
     }
 
     private func sendAcpSteerRequest(
