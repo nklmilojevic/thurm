@@ -995,16 +995,24 @@ final class AgentChatPaneViewModel: ObservableObject {
         return findMatches[activeFindMatchIndex]
     }
 
-    func updateFindMatches(in displayItems: [AgentChatDisplayItem]) {
+    func updateFindMatches(in displayItems: [AgentChatDisplayItem], navigate: Bool = true) {
         let matches = AgentChatSearchMatcher.matchingItemIDs(query: findQuery, in: displayItems)
+        guard navigate || matches != findMatches else { return }
+        let selected = activeFindMatchID
         findMatches = matches
-        if matches.isEmpty {
+        guard !matches.isEmpty else {
             activeFindMatchIndex = 0
             scrollToItemRequest = nil
+            return
+        }
+        if navigate {
+            activeFindMatchIndex = 0
+            scrollToItemRequest = (matches[0], (scrollToItemRequest?.token ?? 0) + 1)
+        } else if let selected, let index = matches.firstIndex(of: selected) {
+            activeFindMatchIndex = index
         } else {
             activeFindMatchIndex = min(activeFindMatchIndex, matches.count - 1)
-            let token = (scrollToItemRequest?.token ?? 0) + 1
-            scrollToItemRequest = (matches[activeFindMatchIndex], token)
+            scrollToItemRequest = nil
         }
     }
 
@@ -1541,9 +1549,9 @@ struct AgentChatPaneView: View {
                     onScrollToBottom: {
                         viewModel.scrollToBottomToken &+= 1
                     },
-                    onRefreshSearch: {
+                    onRefreshSearch: { initial in
                         if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
-                            viewModel.updateFindMatches(in: stream.displayItems)
+                            viewModel.updateFindMatches(in: stream.displayItems, navigate: initial && viewModel.findMatches.isEmpty)
                         }
                     },
                     onRefreshLauncherOptions: {
@@ -1707,7 +1715,7 @@ private struct AgentChatTimelineView: View {
     let onRunCommandInSplit: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
     let onScrollToBottom: () -> Void
-    let onRefreshSearch: () -> Void
+    let onRefreshSearch: (_ initial: Bool) -> Void
     let onRefreshLauncherOptions: () -> Void
 
     @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
@@ -1913,8 +1921,9 @@ private struct AgentChatTimelineView: View {
                         reading.latest(using: proxy)
                     }
                 }
-                .onChange(of: stream.displayItems.count, initial: true) { _, _ in
-                    onRefreshSearch()
+                // This revision covers live updates and prepended history, even when the row count is unchanged.
+                .onChange(of: stream.displayItemsRevision, initial: true) { old, new in
+                    onRefreshSearch(old == new)
                 }
                 .onChange(of: scrollToBottomToken) { _, _ in
                     scrollPin.userRequestedScrollToBottom()
