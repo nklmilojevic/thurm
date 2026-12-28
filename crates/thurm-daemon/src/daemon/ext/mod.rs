@@ -431,14 +431,7 @@ impl Daemon {
         }
     }
 
-    /// Answers one method of the extension API for `client`.
-    pub fn ext_call(
-        self: &Arc<Self>,
-        client: &Arc<Client>,
-        method: &str,
-        params_json: Value,
-    ) -> Result<Value, String> {
-        let p = params_json;
+    fn check_ext_access(client: &Client, method: &str) -> Result<(), String> {
         if client.gone.load(Ordering::SeqCst) {
             return Err("this client was disconnected".into());
         }
@@ -447,6 +440,36 @@ impl Daemon {
                 "{method} is for this machine's own clients, not over the tailnet or WireGuard"
             ));
         }
+        Ok(())
+    }
+
+    /// Socket callers may defer only the reply. Keep the permission checks
+    /// and parameter decoding identical to synchronous extension calls.
+    pub(super) fn submit_ext_steer(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        value: Value,
+    ) -> Result<crate::acp::SteerSubmission, String> {
+        Self::check_ext_access(client, method::ACP_STEER)?;
+        if !client_can_control_acp(client) {
+            return Err("acp.steer is not permitted for this client".into());
+        }
+        self.acp.submit_steer(self, params(value)?)
+    }
+
+    /// Answers one method of the extension API for `client`.
+    pub fn ext_call(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        method: &str,
+        params_json: Value,
+    ) -> Result<Value, String> {
+        let p = params_json;
+        if method == method::ACP_STEER {
+            let response = self.submit_ext_steer(client, p)?.finish()?;
+            return serde_json::to_value(response).map_err(|e| e.to_string());
+        }
+        Self::check_ext_access(client, method)?;
         match method {
             method::REQUEST => {
                 let invocation = opt_u64(&p, "invocation")?;
@@ -1628,14 +1651,6 @@ impl Daemon {
                 }
                 let req: ext::AcpStartRequest = params(p)?;
                 let resp = self.acp.start(self, req)?;
-                serde_json::to_value(resp).map_err(|e| e.to_string())
-            }
-            method::ACP_STEER => {
-                if !client_can_control_acp(client) {
-                    return Err("acp.steer is not permitted for this client".into());
-                }
-                let req: ext::AcpSteerRequest = params(p)?;
-                let resp = self.acp.steer(self, req)?;
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACP_PERMISSION => {

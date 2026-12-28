@@ -45,6 +45,17 @@ const DIFF_TRUNC_MARKER: &str = "\n… [diff truncated]";
 const MAX_STAGED_REPLAY_ITEMS: usize = 2000;
 const MAX_STAGED_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
+const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A restarted daemon may resume the same agent and reuse both counters.
+fn new_turn_scope() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|e| format!("no random source for ACP turn identity: {e}"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -376,6 +387,8 @@ impl AcpManager {
         cmd: std::process::Command,
         mut reservation: StartReservation<'_>,
     ) -> Result<AcpStartResponse, String> {
+        // Fail before allocating a pane or spawning a process. The reservation drops on error.
+        let turn_scope = new_turn_scope()?;
         // Ensure we have a pane to attach the ACP session to.
         let created_pane = req.pane.is_none();
         let pane_id = match req.pane {
@@ -430,6 +443,7 @@ impl AcpManager {
             pane_id,
             pane_ref,
             self.next_stream_gen(),
+            turn_scope,
             agent.id.clone(),
             agent.name.clone(),
             cwd,
@@ -556,11 +570,22 @@ impl AcpManager {
         })
     }
 
-    pub fn steer(
+    #[cfg(test)]
+    fn steer(
         &self,
         daemon: &Arc<Daemon>,
         req: AcpSteerRequest,
     ) -> Result<AcpSteerResponse, String> {
+        self.submit_steer(daemon, req)?.finish()
+    }
+
+    /// Claim the lane and write the RPC in connection order. Only a guarded
+    /// steer can leave a pending acknowledgement for a worker.
+    pub(crate) fn submit_steer(
+        &self,
+        daemon: &Arc<Daemon>,
+        req: AcpSteerRequest,
+    ) -> Result<SteerSubmission, String> {
         let prompt_text = format_steer_prompt(&req.text, &req.attachments)?;
         let delivery = match req.delivery.as_deref() {
             None | Some("interrupt") => Delivery::Interrupt,
@@ -571,13 +596,15 @@ impl AcpManager {
             .get(req.pane)
             .ok_or_else(|| format!("pane {} has no active ACP session", req.pane))?;
 
-        let _status_guard = session.status_lock.lock();
+        let status_guard = session.status_lock.lock();
+        let mut steer_ack = None;
         let (lane, action, queue_count, notice, prev_stopping, queued_interrupt) = {
             let mut st = session.state.lock();
             if st.rewinding {
                 return Err("ACP rewind is in progress; wait for it to finish".into());
             }
-            let lane = st.gate().lane(delivery);
+            // Revalidate under the same locks that claim the lane.
+            let lane = st.delivery_lane(delivery, req.expected_turn_id.as_deref())?;
             let prev_stopping = st.stopping;
             let mut queued_interrupt = false;
             let action = match lane {
@@ -597,15 +624,24 @@ impl AcpManager {
                         return Err(format!("ACP prompt queue is full (max {MAX_QUEUE_LEN})"));
                     }
                     let sid = st.session_id.clone();
-                    let before = thurm_acp::ext::ahead_count(&st.queue);
-                    st.steering_in_flight = true;
-                    st.discard_pending_steer_requeue = false;
-                    st.pending_steer = Some(PendingSteer {
-                        prompt: QueuedPrompt {
+                    st.pending_steer = Some(if req.expected_turn_id.is_some() {
+                        // Reserve before committing state or sending anything. Legacy
+                        // submissions and cancel-and-run-next never depend on this pool.
+                        let permit = daemon.wait_pool.try_reserve().map_err(|e| e.to_string())?;
+                        let (ack, rx) = crossbeam_channel::bounded(1);
+                        steer_ack = Some((permit, rx));
+                        InFlightSteer::Guarded {
                             text: prompt_text.clone(),
-                            delivery,
-                        },
-                        before,
+                            ack,
+                        }
+                    } else {
+                        InFlightSteer::Legacy(PendingSteer {
+                            prompt: QueuedPrompt {
+                                text: prompt_text.clone(),
+                                delivery,
+                            },
+                            before: thurm_acp::ext::ahead_count(&st.queue),
+                        })
                     });
                     SendAction::Steer {
                         sid,
@@ -707,12 +743,9 @@ impl AcpManager {
                     let can_requeue = matches!(err, RpcTransportError::QueueFull);
                     let (requeued, queue_count, notice) = {
                         let mut st = session.state.lock();
-                        st.steering_in_flight = false;
-                        let discard_requeue = std::mem::take(&mut st.discard_pending_steer_requeue);
                         let mut requeued = false;
-                        if let Some(p) = st.pending_steer.take()
+                        if let Some(InFlightSteer::Legacy(p)) = st.pending_steer.take()
                             && can_requeue
-                            && !discard_requeue
                             && st.queue.len() < MAX_QUEUE_LEN
                         {
                             p.requeue(&mut st.queue);
@@ -722,10 +755,10 @@ impl AcpManager {
                     };
                     broadcast_acp_notice(daemon, &notice);
                     if requeued {
-                        return Ok(AcpSteerResponse {
+                        return Ok(SteerSubmission::Ready(AcpSteerResponse {
                             lane: "queue".into(),
                             queue_count,
-                        });
+                        }));
                     }
                     return Err(format!("ACP steer failed: {err}"));
                 }
@@ -754,15 +787,20 @@ impl AcpManager {
             _ => {}
         }
 
+        drop(status_guard);
         let lane_name = match lane {
             Lane::Steer => "steer",
             Lane::Interrupt => "interrupt",
             Lane::Queue => "queue",
             Lane::Prompt => "prompt",
         };
-        Ok(AcpSteerResponse {
+        let response = AcpSteerResponse {
             lane: lane_name.into(),
             queue_count,
+        };
+        Ok(match steer_ack {
+            Some((permit, rx)) => SteerSubmission::Waiting(permit, SteerAck { rx, response }),
+            None => SteerSubmission::Ready(response),
         })
     }
 
@@ -934,7 +972,7 @@ impl AcpManager {
             if !st.supports_message_cut {
                 return Err("this ACP agent does not support message-cut rewind".into());
             }
-            if st.turn_active || st.steering_in_flight || st.stopping {
+            if st.turn_active || st.pending_steer.is_some() || st.stopping {
                 return Err(
                     "cannot rewind while a turn is active; cancel or wait for it to finish".into(),
                 );
@@ -1064,7 +1102,7 @@ impl AcpManager {
         let _status_guard = session.status_lock.lock();
         let notice = {
             let mut st = session.state.lock();
-            let should_send_cancel = st.turn_active || st.steering_in_flight;
+            let should_send_cancel = st.turn_active || st.pending_steer.is_some();
             if should_send_cancel && let Some(sid) = st.session_id.as_deref() {
                 session
                     .client
@@ -1081,8 +1119,9 @@ impl AcpManager {
                     st.queue.clear();
                     changed = true;
                 }
-                if st.pending_steer.is_some() {
-                    st.discard_pending_steer_requeue = true;
+                if let Some(InFlightSteer::Legacy(p)) = &mut st.pending_steer {
+                    st.pending_steer =
+                        Some(InFlightSteer::Cancelled(std::mem::take(&mut p.prompt.text)));
                 }
             }
             changed.then(|| st.to_notice(pane))
@@ -1246,6 +1285,38 @@ fn validate_start_request(req: &AcpStartRequest) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) enum SteerSubmission {
+    Ready(AcpSteerResponse),
+    Waiting(crate::worker_pool::PoolPermit, SteerAck),
+}
+
+impl SteerSubmission {
+    pub(crate) fn finish(self) -> Result<AcpSteerResponse, String> {
+        match self {
+            Self::Ready(response) => Ok(response),
+            Self::Waiting(_permit, ack) => ack.wait(),
+        }
+    }
+}
+
+pub(crate) struct SteerAck {
+    rx: crossbeam_channel::Receiver<bool>,
+    response: AcpSteerResponse,
+}
+
+impl SteerAck {
+    // Both clients recognize this as uncertain delivery and suppress automatic retry.
+    pub(crate) const UNCONFIRMED: &str = "The host did not answer in time";
+
+    pub(crate) fn wait(self) -> Result<AcpSteerResponse, String> {
+        match self.rx.recv_timeout(STEER_ACK_TIMEOUT) {
+            Ok(true) => Ok(self.response),
+            Ok(false) => Err("ACP agent rejected the steer. Review your draft.".into()),
+            Err(_) => Err(Self::UNCONFIRMED.into()),
+        }
+    }
+}
+
 enum SendAction {
     None,
     Prompt { sid: Option<String>, text: String },
@@ -1369,6 +1440,7 @@ impl AcpSession {
         pane: PaneId,
         pane_ref: Weak<Pane>,
         stream_gen: u64,
+        turn_scope: String,
         agent_id: String,
         agent_name: String,
         cwd: PathBuf,
@@ -1388,6 +1460,7 @@ impl AcpSession {
             state: Mutex::new(AcpSessionState {
                 agent_id,
                 session_id: None,
+                turn_scope,
                 supports_steering: false,
                 supports_fork: false,
                 supports_message_cut,
@@ -1395,9 +1468,7 @@ impl AcpSession {
                 turn_epoch: 0,
                 stopping: false,
                 rewinding: false,
-                steering_in_flight: false,
                 pending_steer: None,
-                discard_pending_steer_requeue: false,
                 queue: Vec::new(),
                 pending_permissions: VecDeque::new(),
                 in_flight_permission_id: None,
@@ -1432,6 +1503,7 @@ impl AcpSession {
         let mut notice = self.state.lock().to_notice(self.pane);
         notice.closed = true;
         notice.turn_active = false;
+        notice.turn_id = None;
         notice.stopping = false;
         notice.pending_permission_id = None;
         notice.pending_permission_title = None;
@@ -1446,6 +1518,7 @@ impl AcpSession {
             let mut st = self.state.lock();
             st.turn_active = false;
             st.stopping = false;
+            st.pending_steer = None;
             let perms: Vec<Value> = st
                 .pending_permissions
                 .drain(..)
@@ -1492,9 +1565,21 @@ impl StagedUserMessageId {
     }
 }
 
+/// Only legacy callers authorize retrying a rejected steer as a new prompt.
+/// Keep that decision attached to the pending request even after an ACK timeout.
+enum InFlightSteer {
+    Legacy(PendingSteer),
+    Cancelled(String),
+    Guarded {
+        text: String,
+        ack: crossbeam_channel::Sender<bool>,
+    },
+}
+
 struct AcpSessionState {
     agent_id: String,
     session_id: Option<String>,
+    turn_scope: String,
     supports_steering: bool,
     supports_fork: bool,
     supports_message_cut: bool,
@@ -1502,9 +1587,7 @@ struct AcpSessionState {
     turn_epoch: u64,
     stopping: bool,
     rewinding: bool,
-    steering_in_flight: bool,
-    pending_steer: Option<PendingSteer>,
-    discard_pending_steer_requeue: bool,
+    pending_steer: Option<InFlightSteer>,
     queue: Vec<QueuedPrompt>,
     pending_permissions: VecDeque<ActivePermission>,
     in_flight_permission_id: Option<u64>,
@@ -1526,12 +1609,34 @@ struct AcpSessionState {
 }
 
 impl AcpSessionState {
+    fn turn_id(&self) -> Option<String> {
+        self.turn_active
+            .then(|| format!("{}-{:x}", self.turn_scope, self.turn_epoch))
+    }
+
+    fn delivery_lane(&self, delivery: Delivery, expected: Option<&str>) -> Result<Lane, String> {
+        let lane = self.gate().lane(delivery);
+        // A late interrupt must never become a fresh prompt or a queued cancellation.
+        if let Some(expected) = expected {
+            if delivery != Delivery::Interrupt {
+                return Err("ACP turn IDs apply only to interrupt delivery.".into());
+            }
+            if self.turn_id().as_deref() != Some(expected) {
+                return Err("ACP turn changed. Review your draft before sending again.".into());
+            }
+            if !matches!(lane, Lane::Steer | Lane::Interrupt) {
+                return Err("ACP turn is busy. Wait for the current action to finish.".into());
+            }
+        }
+        Ok(lane)
+    }
+
     fn gate(&self) -> PromptGate {
         PromptGate {
             session: self.session_id.is_some(),
             turn: self.turn_active,
             stopping: self.stopping,
-            steering: self.steering_in_flight,
+            steering: self.pending_steer.is_some(),
             steers: self.supports_steering,
         }
     }
@@ -1622,6 +1727,7 @@ impl AcpSessionState {
             supports_fork: self.supports_fork,
             supports_message_cut: self.supports_message_cut,
             turn_active: self.turn_active,
+            turn_id: self.turn_id(),
             stopping: self.stopping,
             closed: false,
             queue_count: self.queue.len(),
@@ -1938,28 +2044,43 @@ fn run_session_loop(
                 broadcast_acp_notice(&daemon, &notice);
             }
             AcpEvent::SteerResult { outcome, error, .. } => {
+                // Publish the decision before another submission can claim the next lane.
+                let status_guard = session.status_lock.lock();
                 let accepted = outcome.is_some_and(SteerOutcome::accepted) && error.is_none();
                 let started_new_turn =
                     accepted && outcome == Some(SteerOutcome::StartedNewTurn);
-                let (accepted_text, should_drain, sid, notice) = {
+                let (accepted_text, ack, should_drain, sid, notice) = {
                     let mut st = session.state.lock();
-                    st.steering_in_flight = false;
-                    let discard_requeue = std::mem::take(&mut st.discard_pending_steer_requeue);
-                    let mut accepted_text = None;
-                    if let Some(pending) = st.pending_steer.take() {
-                        if accepted {
-                            accepted_text = Some(pending.prompt.text);
-                            if started_new_turn {
-                                st.turn_active = true;
-                                st.turn_epoch = st.turn_epoch.wrapping_add(1);
-                                st.stopping = false;
-                            }
-                        } else if !discard_requeue && st.queue.len() < MAX_QUEUE_LEN {
-                            pending.requeue(&mut st.queue);
+                    let (accepted_text, ack) = match st.pending_steer.take() {
+                        Some(InFlightSteer::Guarded { text, ack }) => {
+                            (accepted.then_some(text), Some(ack))
                         }
+                        Some(InFlightSteer::Legacy(pending)) => {
+                            if accepted {
+                                (Some(pending.prompt.text), None)
+                            } else {
+                                if st.queue.len() < MAX_QUEUE_LEN {
+                                    pending.requeue(&mut st.queue);
+                                }
+                                (None, None)
+                            }
+                        }
+                        Some(InFlightSteer::Cancelled(text)) => (accepted.then_some(text), None),
+                        None => continue,
+                    };
+                    if started_new_turn {
+                        st.turn_active = true;
+                        st.turn_epoch = st.turn_epoch.wrapping_add(1);
+                        st.stopping = false;
                     }
                     let should_drain = st.gate().drains() && !st.queue.is_empty();
-                    (accepted_text, should_drain, st.session_id.clone(), st.to_notice(session.pane))
+                    (
+                        accepted_text,
+                        ack,
+                        should_drain,
+                        st.session_id.clone(),
+                        st.to_notice(session.pane),
+                    )
                 };
                 if let Some(text) = accepted_text {
                     if let Some(seq) = push_stream_item(
@@ -1981,6 +2102,10 @@ fn run_session_loop(
                     }
                 }
                 broadcast_acp_notice(&daemon, &notice);
+                drop(status_guard);
+                if let Some(ack) = ack {
+                    let _ = ack.try_send(accepted);
+                }
                 if should_drain {
                     drain_next_queued(&daemon, &session);
                 }
@@ -2128,7 +2253,7 @@ fn finalize_session_exit(
         take_buffered_items(&mut st, &mut buffered);
         st.turn_active = false;
         st.stopping = false;
-        st.steering_in_flight = false;
+        st.pending_steer = None;
         let perms: Vec<Value> = st
             .pending_permissions
             .drain(..)
@@ -2997,9 +3122,7 @@ fn apply_rewind_event(
         st.turn_active = false;
         st.turn_epoch = st.turn_epoch.wrapping_add(1);
         st.stopping = false;
-        st.steering_in_flight = false;
         st.pending_steer = None;
-        st.discard_pending_steer_requeue = false;
         st.queue.clear();
         st.assistant_buf.clear();
         st.thinking_buf.clear();
@@ -3175,6 +3298,7 @@ pub(crate) mod tests {
     fn state_notice_projects_permission_options_and_rewind_ids() {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
+            turn_scope: "fixture".into(),
             session_id: Some("sess-1".into()),
             supports_steering: true,
             supports_fork: true,
@@ -3183,9 +3307,7 @@ pub(crate) mod tests {
             turn_epoch: 1,
             stopping: false,
             rewinding: false,
-            steering_in_flight: false,
             pending_steer: None,
-            discard_pending_steer_requeue: false,
             queue: vec![QueuedPrompt {
                 text: "next".into(),
                 delivery: Delivery::FollowUp,
@@ -3480,6 +3602,7 @@ pub(crate) mod tests {
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "two_perms".into(),
                     attachments: Vec::new(),
@@ -3505,6 +3628,7 @@ pub(crate) mod tests {
                 .steer(
                     &daemon,
                     AcpSteerRequest {
+                        expected_turn_id: None,
                         pane: pane_id,
                         text: format!("q-{i}"),
                         attachments: Vec::new(),
@@ -3519,6 +3643,7 @@ pub(crate) mod tests {
                 .steer(
                     &daemon,
                     AcpSteerRequest {
+                        expected_turn_id: None,
                         pane: pane_id,
                         text: "overflow".into(),
                         attachments: Vec::new(),
@@ -3532,6 +3657,7 @@ pub(crate) mod tests {
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "x".repeat(MAX_PROMPT_BYTES + 1),
                     attachments: Vec::new(),
@@ -3590,6 +3716,7 @@ pub(crate) mod tests {
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "crash".into(),
                     attachments: Vec::new(),
@@ -3815,6 +3942,7 @@ pub(crate) mod tests {
         // #18: queue capacity check reserves 1 slot for an unanswered pending_steer.
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
+            turn_scope: "fixture".into(),
             session_id: Some("s-1".into()),
             supports_steering: true,
             supports_fork: true,
@@ -3823,15 +3951,13 @@ pub(crate) mod tests {
             turn_epoch: 1,
             stopping: false,
             rewinding: false,
-            steering_in_flight: true,
-            pending_steer: Some(PendingSteer {
+            pending_steer: Some(InFlightSteer::Legacy(PendingSteer {
                 prompt: QueuedPrompt {
                     text: "steer-msg".into(),
                     delivery: Delivery::Interrupt,
                 },
                 before: 0,
-            }),
-            discard_pending_steer_requeue: false,
+            })),
             queue: (0..MAX_QUEUE_LEN - 1)
                 .map(|i| QueuedPrompt {
                     text: format!("q-{i}"),
@@ -3859,7 +3985,9 @@ pub(crate) mod tests {
         let reserved = usize::from(st.pending_steer.is_some());
         assert!(st.queue.len() + reserved >= MAX_QUEUE_LEN);
         // Requeueing the rejected steer always fits in MAX_QUEUE_LEN.
-        let p = st.pending_steer.take().unwrap();
+        let Some(InFlightSteer::Legacy(p)) = st.pending_steer.take() else {
+            panic!("missing legacy steer")
+        };
         p.requeue(&mut st.queue);
         assert_eq!(st.queue.len(), MAX_QUEUE_LEN);
     }
@@ -4335,6 +4463,7 @@ pub(crate) mod tests {
                 i,
                 Arc::downgrade(&pane),
                 i,
+                new_turn_scope().unwrap(),
                 "claude".into(),
                 "Claude".into(),
                 base.clone(),
@@ -4361,6 +4490,7 @@ pub(crate) mod tests {
             1,
             Arc::downgrade(&pane),
             999,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -4412,6 +4542,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -4436,6 +4567,7 @@ pub(crate) mod tests {
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "interrupt".into(),
                     delivery: Some("interrupt".into()),
@@ -4445,7 +4577,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(err.contains("full"), "unexpected error: {err}");
         assert!(sess.state.lock().pending_steer.is_none());
-        assert!(!sess.state.lock().steering_in_flight);
+        assert!(!sess.state.lock().gate().steering);
         sess.stop();
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&base);
@@ -4574,6 +4706,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -4656,6 +4789,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -4679,6 +4813,7 @@ pub(crate) mod tests {
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "recover me".into(),
                     delivery: Some("interrupt".into()),
@@ -4688,7 +4823,7 @@ pub(crate) mod tests {
             .expect_err("disconnected steer must return Err so caller can recover draft");
         assert!(err.contains("closed") || err.contains("failed"), "got: {err}");
         let st = sess.state.lock();
-        assert!(!st.steering_in_flight);
+        assert!(!st.gate().steering);
         assert!(st.pending_steer.is_none());
         assert!(st.queue.is_empty());
         drop(st);
@@ -4831,6 +4966,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -4898,6 +5034,7 @@ pub(crate) mod tests {
     fn staged_replay_fifo_evicts_oldest_and_marks_truncated() {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
+            turn_scope: "fixture".into(),
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -4906,9 +5043,7 @@ pub(crate) mod tests {
             turn_epoch: 0,
             stopping: false,
             rewinding: false,
-            steering_in_flight: false,
             pending_steer: None,
-            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -5000,6 +5135,7 @@ pub(crate) mod tests {
     fn staged_user_chunks_enforce_byte_limit_at_utf8_boundaries() {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
+            turn_scope: "fixture".into(),
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -5008,9 +5144,7 @@ pub(crate) mod tests {
             turn_epoch: 0,
             stopping: false,
             rewinding: false,
-            steering_in_flight: false,
             pending_steer: None,
-            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -5075,6 +5209,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5158,6 +5293,7 @@ pub(crate) mod tests {
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5233,6 +5369,7 @@ pub(crate) mod tests {
     fn test_acp_session_state() -> AcpSessionState {
         AcpSessionState {
             agent_id: "claude".into(),
+            turn_scope: "fixture".into(),
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -5241,9 +5378,7 @@ pub(crate) mod tests {
             turn_epoch: 0,
             stopping: false,
             rewinding: false,
-            steering_in_flight: false,
             pending_steer: None,
-            discard_pending_steer_requeue: false,
             queue: Vec::new(),
             pending_permissions: VecDeque::new(),
             in_flight_permission_id: None,
@@ -5263,6 +5398,50 @@ pub(crate) mod tests {
             staged_replay_bytes: 0,
             staged_replay_truncated: false,
         }
+    }
+
+    #[test]
+    fn guarded_interrupt_is_only_valid_for_the_same_active_turn() {
+        let mut state = test_acp_session_state();
+        assert!(state.to_notice(1).turn_id.is_none());
+        state.turn_active = true;
+        state.turn_epoch = 1;
+        let turn = state.to_notice(1).turn_id.unwrap();
+        let interrupt = |st: &AcpSessionState| st.delivery_lane(Delivery::Interrupt, Some(&turn));
+        assert_eq!(interrupt(&state).unwrap(), Lane::Interrupt);
+        state.supports_steering = true;
+        assert_eq!(interrupt(&state).unwrap(), Lane::Steer);
+        assert!(
+            state
+                .delivery_lane(Delivery::FollowUp, Some(&turn))
+                .unwrap_err()
+                .contains("interrupt")
+        );
+        state.stopping = true;
+        assert!(interrupt(&state).unwrap_err().contains("busy"));
+        assert_eq!(
+            state.delivery_lane(Delivery::Interrupt, None).unwrap(),
+            Lane::Queue
+        );
+        state.stopping = false;
+        state.pending_steer = Some(InFlightSteer::Cancelled("earlier".into()));
+        assert!(interrupt(&state).unwrap_err().contains("busy"));
+        state.pending_steer = None;
+        state.turn_active = false;
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
+        assert_eq!(
+            state.delivery_lane(Delivery::Interrupt, None).unwrap(),
+            Lane::Prompt
+        );
+        state.turn_active = true;
+        state.turn_epoch += 1;
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
+        state.turn_epoch = 1;
+        let previous = new_turn_scope().unwrap();
+        state.turn_scope = new_turn_scope().unwrap();
+        assert_eq!(state.turn_scope.len(), 32);
+        assert_ne!(previous, state.turn_scope);
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
     }
 
     #[test]
@@ -5299,6 +5478,7 @@ pub(crate) mod tests {
                 p,
                 Arc::downgrade(&pane),
                 p,
+                new_turn_scope().unwrap(),
                 "claude".into(),
                 "Claude".into(),
                 base.clone(),
@@ -5422,6 +5602,7 @@ for line in sys.stdin:
                     .steer(
                         &daemon_racer,
                         AcpSteerRequest {
+                            expected_turn_id: None,
                             pane: pane_id,
                             text: "first-live-prompt".into(),
                             attachments: vec![],
@@ -5458,6 +5639,7 @@ for line in sys.stdin:
                 .steer(
                     &daemon,
                     AcpSteerRequest {
+                        expected_turn_id: None,
                         pane: pane_id,
                         text: "first-live-prompt".into(),
                         attachments: vec![],
@@ -5566,6 +5748,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5649,6 +5832,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5740,6 +5924,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5866,6 +6051,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -5881,6 +6067,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             2,
+            new_turn_scope().unwrap(),
             "claude".into(),
             "Claude".into(),
             base.clone(),
@@ -6023,7 +6210,17 @@ for line in sys.stdin:
             pending_prompt_id = None
             pending_prompt_text = None
     elif m == "_session/steering":
-        pending_steer_id = rid
+        text = msg["params"]["prompt"][0]["text"]
+        if text == "guard-late":
+            send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
+            pending_prompt_id = None
+            send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": "promptRequired"}})
+        elif text == "guard-ok":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": "injected"}})
+        elif text == "guard-rejected":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "rejected"}})
+        else:
+            pending_steer_id = rid
     elif m == "session/cancel":
         if pending_prompt_id is not None:
             send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "cancelled"}})
@@ -6116,6 +6313,16 @@ for line in sys.stdin:
         let mut notices = Vec::new();
         wait_for_prompts(&["first"]);
         wait_for_turn(true, &mut notices);
+        let current_turn = || {
+            daemon
+                .acp
+                .get(pane_id)
+                .unwrap()
+                .snapshot_notice()
+                .turn_id
+                .expect("active ACP turn needs an identity")
+        };
+        let first_turn = current_turn();
 
         // Non-boolean pause_queue is rejected.
         let bad = daemon.ext_call(
@@ -6131,6 +6338,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "queued-follow-up".into(),
                     delivery: Some("follow_up".into()),
@@ -6140,6 +6348,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(queued.lane, "queue");
         assert_eq!(queued.queue_count, 1);
+        assert_eq!(current_turn(), first_turn);
 
         // Drain prior notices so we assert the exact notices emitted by cancel + PromptCompleted.
         notices.clear();
@@ -6158,7 +6367,7 @@ for line in sys.stdin:
         loop {
             let done = daemon.acp.get(pane_id).is_some_and(|s| {
                 let st = s.state.lock();
-                !st.turn_active && !st.steering_in_flight
+                !st.turn_active && !st.gate().steering
             });
             if done {
                 break;
@@ -6201,6 +6410,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "second".into(),
                     delivery: Some("follow_up".into()),
@@ -6210,11 +6420,61 @@ for line in sys.stdin:
             .unwrap();
         wait_for_prompts(&["first", "second"]);
         wait_for_turn(true, &mut notices);
+        let second_turn = current_turn();
+        assert_ne!(first_turn, second_turn);
+        // An upload started during the first prompt and finished after the next one started.
+        let stale = daemon.ext_call(
+            &ui,
+            thurm_proto::ext::method::ACP_STEER,
+            json!({
+                "pane": pane_id, "text": "late", "attachments": ["attachment.png"],
+                "delivery": "interrupt", "expected_turn_id": first_turn
+            }),
+        );
+        assert!(stale.unwrap_err().contains("turn changed"));
+        {
+            let session = daemon.acp.get(pane_id).unwrap();
+            let st = session.state.lock();
+            assert!(st.queue.is_empty() && st.pending_steer.is_none());
+            assert!(!st.stopping && !st.gate().steering);
+        }
+        let guarded = |text: &str, turn_id: &str| {
+            daemon.acp.steer(
+                &daemon,
+                AcpSteerRequest {
+                    expected_turn_id: Some(turn_id.into()),
+                    pane: pane_id,
+                    text: text.into(),
+                    delivery: Some("interrupt".into()),
+                    attachments: Vec::new(),
+                },
+            )
+        };
+        assert!(
+            guarded("guard-rejected", &second_turn)
+                .unwrap_err()
+                .contains("rejected")
+        );
+        assert_eq!(guarded("guard-ok", &second_turn).unwrap().lane, "steer");
+        assert_eq!(current_turn(), second_turn);
+        assert!(
+            daemon
+                .acp
+                .get(pane_id)
+                .unwrap()
+                .state
+                .lock()
+                .queue
+                .is_empty()
+        );
+
+        // An older caller gets immediate acknowledgement and can still cancel an in-flight steer.
         let steer_resp = daemon
             .acp
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "in-flight-steer".into(),
                     delivery: Some("interrupt".into()),
@@ -6234,7 +6494,7 @@ for line in sys.stdin:
         loop {
             let done = daemon.acp.get(pane_id).is_some_and(|s| {
                 let st = s.state.lock();
-                !st.turn_active && !st.steering_in_flight
+                !st.turn_active && !st.gate().steering
             });
             if done {
                 break;
@@ -6263,6 +6523,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "third".into(),
                     delivery: Some("follow_up".into()),
@@ -6277,6 +6538,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "drain-me".into(),
                     delivery: Some("follow_up".into()),
@@ -6285,6 +6547,9 @@ for line in sys.stdin:
             )
             .unwrap();
         assert_eq!(queued2.queue_count, 1);
+        let before_drain = current_turn();
+        collect_notices(&ui_rx, &mut notices);
+        notices.clear();
 
         daemon
             .ext_call(
@@ -6295,6 +6560,15 @@ for line in sys.stdin:
             .unwrap();
         wait_for_prompts(&["first", "second", "third", "drain-me"]);
         wait_for_turn(false, &mut notices);
+        assert!(
+            notices.iter().any(|n| {
+                n.turn_active
+                    && !n.stopping
+                    && n.queue_count == 0
+                    && n.turn_id.as_ref().is_some_and(|id| id != &before_drain)
+            }),
+            "a queued prompt must get a fresh turn identity"
+        );
 
         // Also confirm explicit pause_queue: false parses cleanly and keeps drain behavior.
         daemon
@@ -6302,6 +6576,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "fourth".into(),
                     delivery: Some("follow_up".into()),
@@ -6316,6 +6591,7 @@ for line in sys.stdin:
             .steer(
                 &daemon,
                 AcpSteerRequest {
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "drain-me".into(),
                     delivery: Some("follow_up".into()),
@@ -6332,6 +6608,56 @@ for line in sys.stdin:
             )
             .unwrap();
         wait_for_prompts(&["first", "second", "third", "drain-me", "fourth", "drain-me"]);
+        wait_for_turn(false, &mut notices);
+
+        // Complete the target turn before the agent answers the steer. Only the separate
+        // follow-up is allowed to run as a fresh prompt after the rejection.
+        let follow_up = |text: &str| {
+            daemon
+                .acp
+                .steer(
+                    &daemon,
+                    AcpSteerRequest {
+                        pane: pane_id,
+                        text: text.into(),
+                        delivery: Some("follow_up".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(follow_up("fifth").lane, "prompt");
+        assert_eq!(follow_up("drain-me").lane, "queue");
+        assert!(
+            guarded("guard-late", &current_turn())
+                .unwrap_err()
+                .contains("rejected")
+        );
+        wait_for_prompts(&[
+            "first", "second", "third", "drain-me", "fourth", "drain-me", "fifth", "drain-me",
+        ]);
+        wait_for_turn(false, &mut notices);
+        let session = daemon.acp.get(pane_id).unwrap();
+        let st = session.state.lock();
+        assert!(st.pending_steer.is_none() && st.queue.is_empty());
+        drop(st);
+
+        // An unanswered steer is uncertain. Cancelling the turn after the caller times
+        // out still cannot convert the late rejection into a new prompt.
+        assert_eq!(follow_up("sixth").lane, "prompt");
+        assert_eq!(follow_up("drain-me").lane, "queue");
+        let timeout = guarded("guard-timeout", &current_turn()).unwrap_err();
+        assert_eq!(timeout, "The host did not answer in time");
+        assert!(
+            guarded("guard-ok", &current_turn())
+                .unwrap_err()
+                .contains("busy")
+        );
+        daemon.acp.cancel(&daemon, pane_id, false).unwrap();
+        wait_for_prompts(&[
+            "first", "second", "third", "drain-me", "fourth", "drain-me", "fifth", "drain-me",
+            "sixth", "drain-me",
+        ]);
         wait_for_turn(false, &mut notices);
 
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
@@ -6385,6 +6711,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "mock".into(),
             "Mock".into(),
             base.clone(),
@@ -6397,14 +6724,13 @@ for line in sys.stdin:
             st.supports_steering = true;
             st.turn_active = true;
             st.stopping = false;
-            st.discard_pending_steer_requeue = false;
-            st.pending_steer = Some(PendingSteer {
+            st.pending_steer = Some(InFlightSteer::Legacy(PendingSteer {
                 prompt: QueuedPrompt {
                     text: "in-flight".into(),
                     delivery: Delivery::Interrupt,
                 },
                 before: 0,
-            });
+            }));
             st.queue.push(QueuedPrompt {
                 text: "keep-me".into(),
                 delivery: Delivery::FollowUp,
@@ -6447,8 +6773,8 @@ for line in sys.stdin:
             assert_eq!(st.queue.len(), 1, "queued prompt must be preserved");
             assert_eq!(st.queue[0].text, "keep-me");
             assert!(
-                !st.discard_pending_steer_requeue,
-                "discard_pending_steer_requeue must remain false on failed cancel"
+                matches!(st.pending_steer, Some(InFlightSteer::Legacy(_))),
+                "failed cancel must preserve requeue behavior"
             );
             assert!(
                 !st.stopping,
@@ -6474,9 +6800,203 @@ for line in sys.stdin:
             "failed cancel must not broadcast a stopping notice"
         );
 
+        // Use the same saturated transport. A guarded steer cannot turn into a new prompt.
+        let turn = {
+            let mut st = sess.state.lock();
+            st.pending_steer = None;
+            st.turn_id().unwrap()
+        };
+        let steer = |expected_turn_id| {
+            daemon.acp.steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "steer".into(),
+                    delivery: Some("interrupt".into()),
+                    attachments: Vec::new(),
+                    expected_turn_id,
+                },
+            )
+        };
+        assert!(
+            steer(Some(turn))
+                .unwrap_err()
+                .contains("outbound queue full")
+        );
+        {
+            let st = sess.state.lock();
+            assert!(st.pending_steer.is_none() && !st.gate().steering);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queue[0].text, "keep-me");
+        }
+        assert_eq!(steer(None).unwrap().lane, "queue");
+        assert_eq!(sess.state.lock().queue.len(), 2);
+
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn acp_socket_dispatch_orders_stop_and_keeps_legacy_prompts_out_of_the_wait_pool() {
+        use thurm_proto::{
+            Principal, PrincipalKind, Request, Response, ServerMessage, ext::method,
+        };
+
+        let base =
+            std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
+        std::fs::create_dir(&base).unwrap();
+        let wire = base.join("requests.jsonl");
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (ui, rx) = daemon.add_client();
+        *ui.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        ui.ui.store(true, Ordering::Relaxed);
+        ui.ext_ui.store(true, Ordering::Relaxed);
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", r#"exec cat > "$WIRE""#]).env("WIRE", &wire);
+        let session = Arc::new(AcpSession::new(
+            pane,
+            Arc::downgrade(&daemon.pane(pane).unwrap()),
+            1,
+            new_turn_scope().unwrap(),
+            "mock".into(),
+            "Mock".into(),
+            base.to_owned(),
+            false,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        {
+            let mut st = session.state.lock();
+            st.session_id = Some("socket".into());
+            st.supports_steering = true;
+        }
+        daemon
+            .acp
+            .state
+            .lock()
+            .sessions
+            .insert(pane, Arc::clone(&session));
+        let send = |id, method: &str, params: Value| {
+            daemon.handle(
+                &ui,
+                id,
+                Request::Ext {
+                    method: method.into(),
+                    params: params.to_string(),
+                },
+            );
+        };
+        let read = |target| loop {
+            if let ServerMessage::Response { id, result } =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(id, target);
+                break result.map(|response| {
+                    let Response::Text(json) = response else {
+                        panic!("expected JSON")
+                    };
+                    serde_json::from_str::<Value>(&json).unwrap()
+                });
+            }
+        };
+        let permits: Vec<_> = std::iter::from_fn(|| daemon.wait_pool.try_reserve().ok()).collect();
+        assert_eq!(permits.len(), daemon.wait_pool.capacity());
+        send(
+            1,
+            method::ACP_STEER,
+            json!({"pane":pane,"text":"first","delivery":"follow_up"}),
+        );
+        send(
+            2,
+            method::ACP_STEER,
+            json!({"pane":pane,"text":"queued","delivery":"follow_up"}),
+        );
+        let guard = json!({
+            "pane":pane,"text":"intervene","delivery":"interrupt",
+            "expected_turn_id":session.snapshot_notice().turn_id
+        });
+        send(3, method::ACP_STEER, guard.clone());
+        // No reply has been read. Only the acknowledgement wait can require a worker.
+        send(
+            4,
+            method::ACP_CANCEL,
+            json!({"pane":pane,"pause_queue":true}),
+        );
+        assert_eq!(read(1).unwrap()["lane"], "prompt");
+        assert_eq!(read(2).unwrap()["lane"], "queue");
+        assert!(read(3).unwrap_err().contains("pool"));
+        assert_eq!(read(4).unwrap()["ok"], true);
+        let state = session.snapshot_notice();
+        assert!(state.stopping && state.queue_count == 0);
+        assert!(session.state.lock().pending_steer.is_none());
+        drop(permits);
+
+        // The mock does not reply. Simulate its next turn, start a guarded steer, then
+        // deliver Stop over the same connection while the reply is still outstanding.
+        session.state.lock().stopping = false;
+        send(5, method::ACP_STEER, guard);
+        assert!(session.state.lock().pending_steer.is_some());
+        send(
+            6,
+            method::ACP_CANCEL,
+            json!({"pane":pane,"pause_queue":true}),
+        );
+        assert_eq!(read(6).unwrap()["ok"], true);
+        let Some(InFlightSteer::Guarded { ack, .. }) = session.state.lock().pending_steer.take()
+        else {
+            panic!("Stop must retain the guarded reply");
+        };
+        ack.try_send(false).unwrap();
+        assert!(read(5).unwrap_err().contains("rejected"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let methods = loop {
+            let sent: Vec<_> = std::fs::read_to_string(&wire)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .map(|message| message["method"].as_str().unwrap().to_owned())
+                .collect();
+            if sent.len() >= 4 {
+                break sent;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wire messages: {sent:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            methods,
+            [
+                "session/prompt",
+                "session/cancel",
+                "_session/steering",
+                "session/cancel"
+            ]
+        );
+        daemon.acp.close_pane_and_notify(&daemon, pane);
+        let _ = daemon.close_pane(pane);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -6533,6 +7053,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "mock".into(),
             "Mock".into(),
             base.clone(),
@@ -6675,6 +7196,7 @@ for line in sys.stdin:
             pane_id,
             Arc::downgrade(&pane),
             1,
+            new_turn_scope().unwrap(),
             "mock".into(),
             "Mock".into(),
             base.clone(),
@@ -6898,15 +7420,13 @@ for line in sys.stdin:
             let mut st = sess.state.lock();
             st.turn_active = false;
             st.stopping = false;
-            st.steering_in_flight = true;
-            st.discard_pending_steer_requeue = false;
-            st.pending_steer = Some(PendingSteer {
+            st.pending_steer = Some(InFlightSteer::Legacy(PendingSteer {
                 prompt: QueuedPrompt {
                     text: "late-steer".into(),
                     delivery: Delivery::Interrupt,
                 },
                 before: 0,
-            });
+            }));
             st.queue.push(QueuedPrompt {
                 text: "clear-me".into(),
                 delivery: Delivery::FollowUp,
@@ -6916,7 +7436,10 @@ for line in sys.stdin:
         {
             let st = sess.state.lock();
             assert!(st.queue.is_empty());
-            assert!(st.discard_pending_steer_requeue);
+            assert!(matches!(
+                st.pending_steer,
+                Some(InFlightSteer::Cancelled(_))
+            ));
             assert!(
                 !st.stopping,
                 "stopping must stay false when !turn_active && steering_in_flight"
