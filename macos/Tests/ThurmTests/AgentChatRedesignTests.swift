@@ -564,6 +564,118 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["A", "B"])
     }
 
+    func testCodexFirstSessionBindingDoesNotDrainBeforePromptSubmit() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var requests: [String] = []
+        var pending = false
+        store.requestAsync = { object, _, _, complete in
+            let request = (object as? [String: Any])?["AgentPrompt"] as? [String: Any]
+            XCTAssertEqual(request?["wait"] as? Bool, false)
+            requests.append(request?["text"] as? String ?? "")
+            if pending {
+                complete(["error": "a prompt is already pending"])
+            } else {
+                pending = true
+                complete(["AgentPrompt": "Submitted"])
+            }
+        }
+
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "First", attachments: []))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Next", attachments: []))
+        let next = try XCTUnwrap(store.promptQueue(for: pane).items.last)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil))
+        XCTAssertEqual(requests, ["First"])
+
+        var bound = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: "first")
+        bound.agent?.hooked = true
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(store.promptQueue(for: pane).boundSessionId, "first")
+        bound.agent?.topic = "New session"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First"])
+        XCTAssertEqual(store.promptQueue(for: pane).items, [next])
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused)
+
+        bound.agent?.status = .working
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First"])
+        pending = false
+        bound.agent?.status = .idle
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First", "Next"])
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+    }
+
+    func testCodexFirstBindingStillRejectsReplacementAndAllowsUnhookedCompletion() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        let idle = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil)
+        store.notePaneInfoUpdated(idle)
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Original", attachments: []))
+        store.reconcileQueueSession(for: pane, agentKind: "codex", sessionId: "first")
+        var bound = idle
+        bound.agent?.hooked = true
+        bound.agent?.sessionId = "first"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Original")
+        bound.agent?.sessionId = "replacement"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+        XCTAssertEqual(sends, 0)
+
+        store.clearPane(pane)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "No hooks", attachments: []))
+        store.notePaneInfoUpdated(idle)
+        XCTAssertEqual(sends, 1)
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+    }
+
+    func testRepeatedReadyMetadataDrainsOnlyAfterAnotherTurnOrPermissionClear() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        for status in ["Idle", "Done"] {
+            store.clearPane(pane)
+            sends = 0
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex"))
+            for text in ["A", "B", "C"] {
+                XCTAssertTrue(store.queuePrompt(pane: pane, text: text, attachments: []))
+            }
+            var ready = try makePaneInfo(id: 9401, agentKind: "codex", status: status)
+            ready.agent?.hooked = true
+            ready.agent?.turns = 1
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 1)
+            ready.agent?.topic = "Updated topic"
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 1, status)
+            ready.agent?.turns = 2
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 2, status)
+            ready.agent?.permission = 77
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 2, status)
+            ready.agent?.permission = nil
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 3, status)
+        }
+    }
+
     func testMultiItemQueueEnforcesFIFOAndCapAt8() throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9401)

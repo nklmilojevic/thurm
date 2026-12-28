@@ -933,7 +933,7 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
-        let previousStatus = lastKnownPaneInfo[key]?.agent?.status
+        let previousAgent = lastKnownPaneInfo[key]?.agent
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {
@@ -973,13 +973,17 @@ final class AgentStreamStore: ObservableObject {
         if let agent = info.agent {
             reconcileQueueSession(for: key, agentKind: agent.kind, sessionId: agent.sessionId)
             if agent.status == .error {
-                if previousStatus != .error {
+                if previousAgent?.status != .error {
                     pauseQueue(for: key, reason: .turnError)
                 }
             } else if agent.permission == nil,
                       agent.status == .idle || agent.status == .done,
                       let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused,
                       !editingQueuePanes.contains(key) {
+                // SessionStart can bind an ID before prompt-submit. A repeated ready status
+                // only signals new capacity if a permission cleared or another turn finished.
+                if let previousAgent, previousAgent.status == agent.status,
+                   previousAgent.permission == nil, agent.turns <= previousAgent.turns { return }
                 drainQueuedPromptIfReady(for: key)
             }
         }
