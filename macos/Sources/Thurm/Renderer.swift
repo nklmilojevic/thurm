@@ -1695,6 +1695,12 @@ struct RenderParams: MacOSMainActor {
     var commandBlocksBadges: Bool = true
     /// Optional single-row predictive local echo overlay (iOS).
     var localEcho: LocalEchoOverlay? = nil
+    /// Optional pixel-space `(x, y, w, h)` override for smooth cursor glide.
+    var cursorRectOverride: SIMD4<Float>? = nil
+    /// Optional Metal render pipeline for an in-pass cursor trail shader.
+    var cursorTrailPipeline: MTLRenderPipelineState? = nil
+    /// Optional uniforms paired with `cursorTrailPipeline`.
+    var cursorTrailUniforms: CursorShaderUniforms? = nil
 }
 
 /// Pure, platform-agnostic geometry & layout helpers for non-invasive command block rendering.
@@ -3062,9 +3068,38 @@ final class TerminalRenderer: MacOSMainActor {
                     if let base = raw.baseAddress { buffer.contents().copyMemory(from: base, byteCount: raw.count) }
                 }
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-                var activePipeline: MTLRenderPipelineState = ctx.pipeline
+                var activePipeline: MTLRenderPipelineState? = ctx.pipeline
                 var uniformsInBand = false
+                func encodeCursorTrailIfNeeded(restoreForOverlay: Bool) {
+                    guard useRingBuffer,
+                          let trailPipeline = p.cursorTrailPipeline,
+                          var trailUniforms = p.cursorTrailUniforms,
+                          trailUniforms.iResolution.x.rounded() == Float(targetWidth),
+                          trailUniforms.iResolution.y.rounded() == Float(targetHeight),
+                          rects.clip.width > 0, rects.clip.height > 0 else {
+                        return
+                    }
+                    encoder.setScissorRect(rects.clip)
+                    encoder.setRenderPipelineState(trailPipeline)
+                    encoder.setFragmentBytes(&trailUniforms,
+                                             length: MemoryLayout<CursorShaderUniforms>.stride,
+                                             index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    activePipeline = nil
+                    if restoreForOverlay {
+                        if activeCursorInBand && uniformsInBand {
+                            uniforms.cursorRect = nonBandCursorRect
+                            uniformsInBand = false
+                        }
+                        encoder.setFragmentBytes(&uniforms,
+                                                 length: MemoryLayout<ShaderUniforms>.stride,
+                                                 index: 0)
+                    }
+                }
                 for (i, seg) in segments.enumerated() {
+                    if i == overlayStart {
+                        encodeCursorTrailIfNeeded(restoreForOverlay: true)
+                    }
                     if activeCursorInBand {
                         let wantBand = (seg.clip == .band)
                         if wantBand != uniformsInBand {
@@ -3097,6 +3132,9 @@ final class TerminalRenderer: MacOSMainActor {
                     encoder.setFragmentTexture(seg.texture ?? ctx.emptyTexture, index: 2)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
                                            instanceCount: seg.count)
+                }
+                if overlayStart == segments.count {
+                    encodeCursorTrailIfNeeded(restoreForOverlay: false)
                 }
             }
         }
@@ -3459,6 +3497,9 @@ final class TerminalRenderer: MacOSMainActor {
         saved.onSubmit = nil
         saved.bandScroll = nil
         saved.localEcho = nil
+        saved.cursorRectOverride = nil
+        saved.cursorTrailPipeline = nil
+        saved.cursorTrailUniforms = nil
         saved.smoothResizeProgress = -1
         lastDrawParams = saved
     }
@@ -4194,31 +4235,41 @@ final class TerminalRenderer: MacOSMainActor {
             let y = padY + Float(cursorRow) * fch + scrollY + anchorY + (cursorInBand ? (activeBand?.offsetY ?? 0) : 0)
             let w = cursorWide ? fcw * 2 : fcw
             let t = Float(max(1, p.cursorThickness))
+            let overrideRect: SIMD4<Float>? = {
+                guard let rect = p.cursorRectOverride,
+                      rect.x.isFinite, rect.y.isFinite, rect.z.isFinite, rect.w.isFinite,
+                      rect.z > 0, rect.w > 0 else { return nil }
+                return rect
+            }()
             switch shape {
             case CursorShapeCode.block:
                 let cursorTextRGB = (info.cursor_text_color & kNoColor) != 0
                     ? info.background
                     : info.cursor_text_color
-                activeCursorRect = SIMD4<Float>(x, y, w, fch)
+                activeCursorRect = overrideRect ?? SIMD4<Float>(x, y, w, fch)
                 activeCursorInBand = cursorInBand
                 activeCursorTextColor = rgba(cursorTextRGB)
                 let quad = QuadInstance(rect: activeCursorRect, color: color, kind: QuadKind.solid)
                 if cursorInBand { bandCursorUnder.append(quad) } else { cursorUnder.append(quad) }
             case CursorShapeCode.beam:
-                let quad = QuadInstance(rect: SIMD4<Float>(x, y, t, fch), color: color, kind: QuadKind.solid)
+                let rect = overrideRect ?? SIMD4<Float>(x, y, t, fch)
+                let quad = QuadInstance(rect: rect, color: color, kind: QuadKind.solid)
                 if cursorInBand { bandCursorOver.append(quad) } else { cursorOver.append(quad) }
             case CursorShapeCode.underline:
-                let quad = QuadInstance(rect: SIMD4<Float>(x, y + fch - t, w, t), color: color,
-                                        kind: QuadKind.solid)
+                let rect = overrideRect ?? SIMD4<Float>(x, y + fch - t, w, t)
+                let quad = QuadInstance(rect: rect, color: color, kind: QuadKind.solid)
                 if cursorInBand { bandCursorOver.append(quad) } else { cursorOver.append(quad) }
             default:
-                let b = max(1, (t / 2).rounded())
+                let rect = overrideRect ?? SIMD4<Float>(x, y, w, fch)
+                let b: Float = overrideRect != nil
+                    ? min(max(1, (t / 2).rounded()), min(rect.z, rect.w) * 0.5)
+                    : max(1, (t / 2).rounded())
                 let quads = [
-                    QuadInstance(rect: SIMD4<Float>(x, y, w, b), color: color, kind: QuadKind.solid),
-                    QuadInstance(rect: SIMD4<Float>(x, y + fch - b, w, b), color: color,
+                    QuadInstance(rect: SIMD4<Float>(rect.x, rect.y, rect.z, b), color: color, kind: QuadKind.solid),
+                    QuadInstance(rect: SIMD4<Float>(rect.x, rect.y + rect.w - b, rect.z, b), color: color,
                                  kind: QuadKind.solid),
-                    QuadInstance(rect: SIMD4<Float>(x, y, b, fch), color: color, kind: QuadKind.solid),
-                    QuadInstance(rect: SIMD4<Float>(x + w - b, y, b, fch), color: color,
+                    QuadInstance(rect: SIMD4<Float>(rect.x, rect.y, b, rect.w), color: color, kind: QuadKind.solid),
+                    QuadInstance(rect: SIMD4<Float>(rect.x + rect.z - b, rect.y, b, rect.w), color: color,
                                  kind: QuadKind.solid),
                 ]
                 if cursorInBand {

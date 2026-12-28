@@ -1384,7 +1384,200 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(router.hasActivePipeline)
     }
 
-    // MARK: - 6. Shared-Source Safety Check (Renderer.swift -> thurm-ios)
+    // MARK: - 6. Shared-Source Safety Check & In-Pass Cursor Glide / Trail Hooks
+
+    func testCursorShaderFileLoaderExpandPath() {
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("~"), NSHomeDirectory())
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("~/shader.glsl"), NSHomeDirectory() + "/shader.glsl")
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("  /tmp/custom.glsl  "), "/tmp/custom.glsl")
+        XCTAssertNil(CursorShaderFileLoader.expandPath("   "))
+        XCTAssertNil(CursorShaderFileLoader.expandPath("bad\0path"))
+    }
+
+    func testRendererCursorRectOverrideAllShapes() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 240, height: 120)
+
+        var info = thurm_grid_info()
+        info.cols = 12
+        info.rows = 3
+        info.foreground = 0xFFFFFF
+        info.background = 0x000000
+        info.cursor_color = 0x00FF00
+        info.cursor_text_color = 0x000000
+        info.cursor_col = 0
+        info.cursor_row = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+        let cells = makeGridCells(lines: ["            ", "            ", "            "], cols: 12, fg: 0xFFFFFF, bg: 0x000000)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 4,
+            padY: 4,
+            viewportWidth: 240,
+            viewportHeight: 120,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 4,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x000000,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        // Default snapped cursor at (4, 4).
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let snapped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(snapped.bgra(x: 6, y: 6).g, 255)
+        XCTAssertEqual(snapped.bgra(x: 140, y: 62).g, 0)
+
+        // Block override moves cursor quad to (130, 50, 20, 24).
+        params.cursorShapeOverride = CursorShapeCode.block
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 20, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let blockBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(blockBuf.bgra(x: 6, y: 6).g, 0)
+        XCTAssertEqual(blockBuf.bgra(x: 140, y: 62).g, 255)
+
+        // Beam override draws exact rect (130, 50, 4, 24).
+        params.cursorShapeOverride = CursorShapeCode.beam
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 4, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let beamBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(beamBuf.bgra(x: 132, y: 62).g, 255)
+        XCTAssertEqual(beamBuf.bgra(x: 140, y: 62).g, 0)
+
+        // Underline override draws exact rect (130, 70, 20, 4).
+        params.cursorShapeOverride = CursorShapeCode.underline
+        params.cursorRectOverride = SIMD4<Float>(130, 70, 20, 4)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let ulBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(ulBuf.bgra(x: 140, y: 72).g, 255)
+        XCTAssertEqual(ulBuf.bgra(x: 140, y: 58).g, 0)
+
+        // Unfocused hollow block override draws 4 borders around (130, 50, 20, 24) with hollow interior.
+        params.focused = false
+        params.cursorShapeOverride = nil
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 20, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let hollowBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 50).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 73).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 130, y: 62).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 149, y: 62).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 62).g, 0)
+
+        // Tiny hollow block clamps border thickness to half of min(w, h) without overflowing bounds.
+        params.cursorThickness = 20
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 2, 2)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let tinyHollowBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 130, y: 50).g, 255)
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 129, y: 50).g, 0)
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 132, y: 50).g, 0)
+    }
+
+    func testRendererInPassCursorTrailEmptyAndNonEmptyOverlay() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        let trailPipeline = try XCTUnwrap(cache.pipeline(for: .preset(.blaze)))
+
+        let w = 256
+        let h = 128
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: w, height: h)
+        renderer.snapshot.show(lines: ["hello world", "           ", "           "], cols: 20, fg: 0xFFFFFF, bg: 0x0E1116)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 8,
+            padY: 8,
+            viewportWidth: w,
+            viewportHeight: h,
+            focused: true,
+            cursorOn: false,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x0E1116,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        let activeUniforms = CursorShaderUniforms(
+            iResolution: SIMD3<Float>(Float(w), Float(h), 1.0),
+            iCurrentCursor: SIMD4<Float>(200, 72, 12, 24),
+            iPreviousCursor: SIMD4<Float>(20, 72, 12, 24),
+            iCurrentCursorColor: SIMD4<Float>(1.0, 0.8, 0.3, 1.0),
+            iPreviousCursorColor: SIMD4<Float>(1.0, 0.5, 0.1, 1.0),
+            iTime: 0.12,
+            iTimeDelta: 0.016,
+            iTimeCursorChange: 0.0,
+            duration: 0.45,
+            iFrame: 4,
+            displayP3: 0
+        )
+
+        // Baseline without trail and without overlay.
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let baseline = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // 1. Empty overlay (`dim == 0 && flash == 0`): trail renders in-pass after grid quads.
+        params.cursorTrailPipeline = trailPipeline
+        params.cursorTrailUniforms = activeUniforms
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let trailOnly = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(trailOnly.differs(from: baseline))
+        XCTAssertGreaterThan(trailOnly.bgra(x: 110, y: 68).r, baseline.bgra(x: 110, y: 68).r)
+
+        // 2. Non-empty overlay (`flash > 0`): trail renders before overlay, and overlay restores
+        // `ShaderUniforms` + `coverPipeline` cleanly so flash shades both background and trail.
+        params.flash = 1.0
+        params.cursorTrailPipeline = nil
+        params.cursorTrailUniforms = nil
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let flashOnly = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertGreaterThan(flashOnly.bgra(x: 245, y: 10).r, baseline.bgra(x: 245, y: 10).r)
+
+        params.cursorTrailPipeline = trailPipeline
+        params.cursorTrailUniforms = activeUniforms
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let flashAndTrail = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(flashAndTrail.differs(from: flashOnly), "trail must render when overlay is non-empty")
+        XCTAssertTrue(flashAndTrail.differs(from: trailOnly), "flash overlay must render over trail")
+        let awayFlash = flashOnly.bgra(x: 245, y: 10)
+        let awayBoth = flashAndTrail.bgra(x: 245, y: 10)
+        XCTAssertEqual(awayBoth.r, awayFlash.r)
+        XCTAssertEqual(awayBoth.g, awayFlash.g)
+        XCTAssertEqual(awayBoth.b, awayFlash.b)
+
+        // 3. Mismatched resolution skips trail cleanly.
+        params.flash = 0
+        var wrongRes = activeUniforms
+        wrongRes.iResolution = SIMD3<Float>(128, 64, 1.0)
+        params.cursorTrailUniforms = wrongRes
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let skipped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertFalse(skipped.differs(from: baseline))
+    }
 
     func testSharedRendererAndShaderSourceHaveNoAppKitReferences() throws {
         let root = URL(fileURLWithPath: #filePath)

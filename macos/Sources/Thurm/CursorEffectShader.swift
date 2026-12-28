@@ -257,10 +257,10 @@ enum CursorShaderFileLoader {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { return nil }
         if trimmed == "~" {
-            return FileManager.default.homeDirectoryForCurrentUser.path
+            return NSHomeDirectory()
         }
         if trimmed.hasPrefix("~/") {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let home = NSHomeDirectory()
             return home + String(trimmed.dropFirst(1))
         }
         return trimmed
