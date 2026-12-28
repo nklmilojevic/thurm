@@ -1549,9 +1549,9 @@ struct AgentChatPaneView: View {
                     onScrollToBottom: {
                         viewModel.scrollToBottomToken &+= 1
                     },
-                    onRefreshSearch: { initial in
+                    onRefreshSearch: {
                         if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
-                            viewModel.updateFindMatches(in: stream.displayItems, navigate: initial && viewModel.findMatches.isEmpty)
+                            viewModel.updateFindMatches(in: stream.displayItems, navigate: viewModel.findMatches.isEmpty)
                         }
                     },
                     onRefreshLauncherOptions: {
@@ -1715,7 +1715,7 @@ private struct AgentChatTimelineView: View {
     let onRunCommandInSplit: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
     let onScrollToBottom: () -> Void
-    let onRefreshSearch: (_ initial: Bool) -> Void
+    let onRefreshSearch: () -> Void
     let onRefreshLauncherOptions: () -> Void
 
     @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
@@ -1922,20 +1922,17 @@ private struct AgentChatTimelineView: View {
                     }
                 }
                 // This revision covers live updates and prepended history, even when the row count is unchanged.
-                .onChange(of: stream.displayItemsRevision, initial: true) { old, new in
-                    onRefreshSearch(old == new)
+                .onChange(of: stream.displayItemsRevision, initial: true) {
+                    onRefreshSearch()
                 }
                 .onChange(of: scrollToBottomToken) { _, _ in
                     scrollPin.userRequestedScrollToBottom()
                     reading.latest(using: proxy, explicit: true)
                 }
                 .onChange(of: scrollToItemRequest?.token) { _, _ in
-                    if let req = scrollToItemRequest {
-                        reading.cancel()
+                    if let req = scrollToItemRequest, let item = stream.displayItems.first(where: { $0.id == req.id }) {
                         scrollPin.userScrolledToSearchMatch()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(req.id, anchor: .center)
-                        }
+                        reading.showMatch(item, using: proxy)
                     }
                 }
                 .onAppear {
@@ -2982,6 +2979,19 @@ private struct AgentMacUserTurnView: View {
 // MARK: - Assistant Turn View & SelectableProseTextView
 
 private struct AgentMacAssistantTurnView: View {
+    @Environment(\.chatTranscript) private var transcript
+
+    @ViewBuilder
+    private func blockFrame(_ segment: String) -> some View {
+        if let transcript {
+            GeometryReader { block in
+                Color.clear.preference(key: ChatVisibleRows.self, value: [
+                    .block(row: transcript.rowID, segment: segment): block.frame(in: .named(transcript.space))
+                ])
+            }
+        }
+    }
+
     let pane: PaneKey
     let text: String
     let attachments: [AgentMediaRef]
@@ -3041,6 +3051,7 @@ private struct AgentMacAssistantTurnView: View {
                         typography: typography,
                         onRunInSplit: onRunCommandInSplit
                     )
+                    .background { blockFrame(seg.id) }
                 case .table(_, let headers, let alignments, let rows):
                     AgentMacTableCard(
                         headers: headers,
@@ -3049,6 +3060,7 @@ private struct AgentMacAssistantTurnView: View {
                         chrome: chrome,
                         typography: typography
                     )
+                    .background { blockFrame(seg.id) }
                 case .image(_, let alt, let source):
                     let ref = resolvedMediaRef(alt: alt, source: source)
                     AgentMacMediaGrid(

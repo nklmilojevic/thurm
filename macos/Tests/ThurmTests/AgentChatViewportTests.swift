@@ -176,6 +176,48 @@ final class AgentChatViewportTests: XCTestCase {
         XCTAssertNotNil(chat.control(diff))
     }
 
+    func testFindNavigatesToFirstIncomingMatch() async throws {
+        snapshot((101...150).map(row))
+        model.isFindVisible = true
+        model.findQuery = "Incoming"
+        try await settle()
+        XCTAssertTrue(model.findMatches.isEmpty)
+        snapshot([AgentItem(seq: 81, kind: .user(text: "Incoming one")),
+                  AgentItem(seq: 82, kind: .assistant(text: "Incoming two"))], prepend: true)
+        try await settle()
+        XCTAssertEqual(model.scrollToItemRequest?.id, "u-81")
+        XCTAssertEqual(model.activeFindMatchID, "u-81")
+        XCTAssertLessThan(try scrollView().contentView.bounds.minY, 100)
+        model.stepFind(forward: true)
+        XCTAssertEqual(model.scrollToItemRequest?.id, "a-82")
+    }
+
+    func testResizePreservesCodeAndTableBelowWrappingProse() async throws {
+        let prose = String(repeating: "Several words wrap as the pane gets narrower. ", count: 32)
+        let code = (1...20).map { "let value\($0) = \($0)" }.joined(separator: "\n")
+        let table = (1...20).map { "| Row | \($0) |" }.joined(separator: "\n")
+        let body = "\(prose)\n\n```swift\n\(code)\n```\n\n\(prose)\n\n| Name | N |\n| --- | --- |\n\(table)\n\n\(prose)"
+        snapshot([AgentItem(seq: 1, kind: .assistant(text: body))])
+        try await settle()
+        let scroll = try scrollView()
+        func blockY(_ index: Int) throws -> CGFloat {
+            let clip = scroll.contentView
+            let blocks = descendants(scroll).compactMap { $0 as? NSScrollView }
+                .filter { $0 !== scroll && $0.bounds.height > 200 }
+                .map { clip.convert($0.bounds, from: $0).minY - clip.bounds.minY }.sorted()
+            XCTAssertEqual(blocks.count, 2)
+            return try XCTUnwrap(blocks.dropFirst(index).first)
+        }
+        for i in 0...1 {
+            move(scroll, by: try blockY(i) + 90)
+            try await settle()
+            XCTAssertEqual(try blockY(i), -90, accuracy: 3)
+            window.setContentSize(NSSize(width: i == 0 ? 360 : 720, height: 700))
+            try await settle()
+            XCTAssertEqual(try blockY(i), -90, accuracy: 3)
+        }
+    }
+
     func testResizeKeepsTheSameLineInUnevenProse() async throws {
         let short = (1...36).map { "Line \($0)" }
         let long = Array(repeating: "Several words that will wrap when the pane gets narrower. ", count: 90)
@@ -239,6 +281,7 @@ final class AgentChatViewportTests: XCTestCase {
         snapshot([AgentItem(seq: 1, kind: .user(text: "Needle")), row(2), call])
         try await settle()
         XCTAssertEqual(model.findMatches, ["u-1"])
+        XCTAssertEqual(model.scrollToItemRequest?.id, "u-1")
 
         func append(_ item: AgentItem) {
             stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",

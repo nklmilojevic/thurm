@@ -12,6 +12,7 @@ extension EnvironmentValues {
 
 enum ChatLocation: Hashable {
     case row(String)
+    case block(row: String, segment: String)
     case activity(UInt64)
     case step(UInt64)
 
@@ -25,7 +26,7 @@ enum ChatLocation: Hashable {
 
     func resolve(in items: [AgentChatDisplayItem]) -> (id: String, location: Self)? {
         switch self {
-        case .row(let id): return (id, self)
+        case .row(let id), .block(let id, _): return (id, self)
         case .activity(let seq), .step(let seq):
             for case .activity(let group) in items where group.steps.contains(where: { $0.seq == seq }) {
                 if case .step = self { return (group.id, self) }
@@ -97,6 +98,13 @@ final class AgentChatReadingPosition {
         }
         var passage: Passage?
         if case .row(let id) = row.key, row.value.minY < 0 {
+            if let block = frames.first(where: { key, frame in
+                guard case .block(let rowID, _) = key else { return false }
+                return rowID == id && frame.minY <= 0 && frame.maxY > 0
+            }) {
+                anchor = Anchor(location: block.key, y: block.value.minY, passage: nil)
+                return
+            }
             let clip = scrollView.contentView
             for text in prose.allObjects where text.rowID == id {
                 let top = text.convert(clip.bounds, from: clip).minY
@@ -131,6 +139,26 @@ final class AgentChatReadingPosition {
     func endScrolling() {
         scrolling = false
         observe(frames)
+    }
+
+    func showMatch(_ item: AgentChatDisplayItem, using proxy: ScrollViewProxy) {
+        cancel()
+        let location = ChatLocation(item)
+        let id = item.id
+        withAnimation(.easeInOut(duration: 0.2)) {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        // A newly prepended lazy row may not have a scroll target until the next layout.
+        restoration = Task { @MainActor [weak self] in
+            for delay in [220, 32, 32] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, let scrollView else { break }
+                if let frame = frames[location], frame.maxY > 0, frame.minY < scrollView.bounds.height { break }
+                proxy.scrollTo(id, anchor: .center)
+            }
+            self?.restoration = nil
+            self?.captureAnchor()
+        }
     }
 
     func latest(using proxy: ScrollViewProxy, explicit: Bool = false) {
