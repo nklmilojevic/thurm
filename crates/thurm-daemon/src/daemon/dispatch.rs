@@ -290,6 +290,52 @@ impl Daemon {
             .map_err(|e| e.to_string())
     }
 
+    /// Keep launches from one connection in wire order. Each queued request
+    /// consumes a pool permit, but only the head needs a worker.
+    fn enqueue_launch(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        id: u64,
+        req: Request,
+    ) -> Result<(), String> {
+        let permit = self.launch_pool.try_reserve().map_err(|e| e.to_string())?;
+        let mut pending = client.pending_launches.lock();
+        if let Some(queue) = pending.as_mut() {
+            queue.push_back((id, req, permit));
+            return Ok(());
+        }
+        let daemon = self.clone();
+        let c = client.clone();
+        self.launch_pool
+            .submit_with_permit(permit, move || {
+                let mut current = (id, req);
+                loop {
+                    let (id, req) = current;
+                    if c.disconnected_for_launch() {
+                        *c.pending_launches.lock() = None;
+                        return;
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        daemon.dispatch(&c, req)
+                    }))
+                    .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                    if id != 0 {
+                        c.send(ServerMessage::Response { id, result });
+                    }
+                    let mut pending = c.pending_launches.lock();
+                    let Some((id, req, _permit)) = pending.as_mut().and_then(VecDeque::pop_front)
+                    else {
+                        *pending = None;
+                        return;
+                    };
+                    current = (id, req);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        *pending = Some(VecDeque::new());
+        Ok(())
+    }
+
     pub fn handle(self: &Arc<Self>, client: &Arc<Client>, id: u64, req: Request) {
         *self.last_activity.lock() = Instant::now();
         if let Err(e) = self.authorize_share_request(client, &req) {
@@ -578,6 +624,12 @@ impl Daemon {
                 let c = client.clone();
                 let run = move || daemon.dispatch(&c, change);
                 match self.spawn_pool_request(&self.ios_pool, client, id, run) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            launch @ Request::LaunchAgentPane { .. } => {
+                match self.enqueue_launch(client, id, launch) {
                     Ok(()) => return,
                     Err(e) => Err(e),
                 }

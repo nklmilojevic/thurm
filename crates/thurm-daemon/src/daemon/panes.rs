@@ -183,7 +183,7 @@ impl Daemon {
                 req.cwd = cwd;
             }
         }
-        let command = self.resolve_command(&req);
+        let mut command = self.resolve_command(&req);
         let cwd = req.cwd.clone().or_else(|| {
             let from = self.pane(req.inherit_cwd_from?)?;
             let st = from.state.lock();
@@ -209,13 +209,13 @@ impl Daemon {
             spawn_command,
             resume_hook,
             title_override,
-            direct_exec,
+            launcher,
             direct_launcher_agent,
             direct_launcher_full_access,
         ) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None, false, None, false),
+            RestoreLaunch::Normal => (command.clone(), None, None, None, None, false),
             RestoreLaunch::Hook { exec, ticket } => {
-                (None, Some((exec, ticket)), None, false, None, false)
+                (None, Some((exec, ticket)), None, None, None, false)
             }
             RestoreLaunch::FirstProcess {
                 exec,
@@ -236,11 +236,13 @@ impl Daemon {
                 ),
                 None,
                 Some(title),
-                false,
+                None,
                 None,
                 false,
             ),
             RestoreLaunch::DirectCommand {
+                client,
+                builtin_codex,
                 title,
                 provider_kind,
                 full_access,
@@ -248,12 +250,12 @@ impl Daemon {
                 command.clone(),
                 None,
                 Some(title),
-                true,
+                Some((client, builtin_codex)),
                 Some(provider_kind),
                 full_access,
             ),
         };
-        let opts = if direct_exec {
+        let opts = if let Some((_, builtin_codex)) = launcher {
             let cmd = spawn_command
                 .filter(|c| !c.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
@@ -275,8 +277,18 @@ impl Daemon {
                 resume_token: resume_token.as_deref(),
                 resume_hook,
             };
-            shell::direct_spawn_options(pane_launch, program, args)
-                .map_err(|e| anyhow::anyhow!(e))?
+            let mut opts = shell::direct_spawn_options(pane_launch, program, args)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if builtin_codex
+                && let Some(path) = opts.native_path.as_deref()
+                && launcher::codex_supports_no_daemon(Path::new(&opts.program), path)
+            {
+                opts.args.insert(0, "--no-daemon".into());
+                if let Some(command) = &mut command {
+                    command.insert(1, "--no-daemon".into());
+                }
+            }
+            opts
         } else {
             shell::spawn_options(shell::PaneLaunch {
                 id,
@@ -301,7 +313,32 @@ impl Daemon {
                 cwd.as_deref().unwrap_or("~")
             ));
         }
-        let pty = Pty::spawn(opts)?;
+        // Wait for the client before pinning policy. Only the publication guard
+        // survives spawn, so shutdown never waits for a probe or a busy client.
+        let mut publication = None;
+        let pty = if let Some((client, _)) = launcher {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_launch_exit.lock().clone() {
+                hook(id);
+            }
+            let _exit = client.exit.lock();
+            if client.disconnected_for_launch() || client.is_share_or_pending() {
+                anyhow::bail!("agent launch cancelled");
+            }
+            let policy = direct_launcher_full_access.then(|| self.config.read());
+            if let Some(current) = &policy
+                && !self.full_access_allowed_for_client(current, client)
+            {
+                anyhow::bail!("full access is no longer allowed");
+            }
+            publication = self.launch_publication.try_read();
+            if publication.is_none() || self.launches_closed() {
+                anyhow::bail!("agent launch cancelled during shutdown");
+            }
+            Pty::spawn(opts)?
+        } else {
+            Pty::spawn(opts)?
+        };
         let pid = pty.pid();
         let info = PaneInfo {
             id,
@@ -319,6 +356,12 @@ impl Daemon {
             .as_ref()
             .and_then(|c| c.first().cloned())
             .or_else(|| Some(shell::interactive_shell(&cfg).0));
+        #[cfg(test)]
+        if launcher.is_some()
+            && let Some(hook) = self.test_before_launch_publish.lock().clone()
+        {
+            hook(id);
+        }
         self.install_pane(
             InstallPane {
                 term,
@@ -327,7 +370,7 @@ impl Daemon {
                 uid,
                 pending_uid,
                 command,
-                direct_launcher: direct_exec,
+                direct_launcher: launcher.is_some(),
                 direct_launcher_agent,
                 direct_launcher_full_access,
                 shell: resolved_shell,
@@ -344,6 +387,7 @@ impl Daemon {
             },
             true,
         )?;
+        drop(publication);
         log::info!("pane {id} created (pid {pid})");
         if restore.is_none()
             && let Some(p) = self.pane(id)
@@ -362,6 +406,7 @@ impl Daemon {
     /// when `read` is set: an exited pane has nothing left to read).
     pub(super) fn install_pane(self: &Arc<Self>, p: InstallPane, read: bool) -> anyhow::Result<()> {
         let id = p.info.id;
+        let direct_launcher = p.direct_launcher;
         let reader = p.pty.reader()?;
         let writer = p.pty.writer()?;
         pty::set_nonblocking(&writer)?;
@@ -468,7 +513,15 @@ impl Daemon {
                 nvim_owner: None,
             }),
         });
-        self.panes.lock().insert(id, pane.clone());
+        {
+            let mut panes = self.panes.lock();
+            // A timed-out publisher either precedes the snapshot's map read or
+            // drops its unpublished PTY here. Never insert after that read.
+            if direct_launcher && self.launch_drain_timed_out.load(Ordering::Acquire) {
+                anyhow::bail!("agent launch exceeded shutdown deadline");
+            }
+            panes.insert(id, pane.clone());
+        }
         self.session_dirty.store(true, Ordering::Relaxed);
         self.ports.poke();
 

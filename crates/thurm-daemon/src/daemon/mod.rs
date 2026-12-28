@@ -1409,6 +1409,8 @@ pub struct Client {
     pub opaque_layout_nodes: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
+    /// Some while a request worker drains this connection's agent launches in order.
+    pending_launches: Mutex<Option<VecDeque<(u64, Request, PoolPermit)>>>,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
     /// (`paste_for`): a client that went away never has paths typed after it left. Its own, so
     /// one client's paste holds up no other's leaving; reentrant, as what a paste sets off may
@@ -1528,6 +1530,7 @@ impl Client {
             plugin_block_layout: AtomicBool::new(false),
             opaque_layout_nodes: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            pending_launches: Mutex::new(None),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),
             deflate_v2: Arc::new(AtomicBool::new(false)),
@@ -4261,6 +4264,8 @@ pub(super) enum RestoreLaunch<'a> {
     /// Safe server-side agent launch: executes `req.command` directly via `exec` without running a
     /// login shell, using `title` as the initial pane title.
     DirectCommand {
+        client: &'a Client,
+        builtin_codex: bool,
         title: String,
         provider_kind: String,
         full_access: bool,
@@ -4447,12 +4452,23 @@ pub struct Daemon {
     #[cfg(test)]
     pub(super) test_before_prompt_write_hook: TestPaneHook,
     #[cfg(test)]
+    test_before_launch_exit: TestPaneHook,
+    #[cfg(test)]
+    test_before_launch_publish: TestPaneHook,
+    #[cfg(test)]
     pub(super) test_home_override: Mutex<Option<PathBuf>>,
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
     /// Copies of iOS builds, one at a time, away from the requests an app waits for.
     pub(super) ios_pool: WorkerPool,
+    launch_pool: WorkerPool,
+    /// Refuse launches before the final save while existing panes still record normal exits.
+    launch_admission_closed: AtomicBool,
+    /// Readers span admitted PTY spawn through pane registration. Shutdown drains
+    /// them before taking save_lock, without holding any client or config lock.
+    launch_publication: RwLock<()>,
+    launch_drain_timed_out: AtomicBool,
     pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
@@ -4472,6 +4488,8 @@ pub struct Daemon {
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
     test_ssh_peer_pids: Mutex<HashSet<u32>>,
+    #[cfg(test)]
+    launcher_tool_dirs: std::sync::OnceLock<Vec<PathBuf>>,
     #[cfg(test)]
     pub(super) fail_next_launcher_prompt_submit: AtomicBool,
     /// Shared count of connected Unix, WireGuard, and Iroh clients against `MAX_ACTIVE_CLIENTS`.
@@ -4516,7 +4534,7 @@ pub struct Daemon {
     /// lack the rest of them and the layout, so saves wait (the session stays dirty).
     pub(super) loading: AtomicBool,
     pub shutdown: AtomicBool,
-    /// `Request::Shutdown` arrived: session is saved, `pane_exited` / `monitor` stop mutating
+    /// Shutdown has started: `pane_exited` / `monitor` stop mutating
     /// panes or snapshots while client replies still flush (`main.rs` exits on `shutdown`).
     pub shutting_down: AtomicBool,
     /// SIGTERM/SIGINT arrived. Shells dying from here on are part of the teardown (quitting
@@ -4979,11 +4997,19 @@ impl Daemon {
             #[cfg(test)]
             test_before_prompt_write_hook: Mutex::new(None),
             #[cfg(test)]
+            test_before_launch_exit: Mutex::new(None),
+            #[cfg(test)]
+            test_before_launch_publish: Mutex::new(None),
+            #[cfg(test)]
             test_home_override: Mutex::new(None),
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
             ios_pool: WorkerPool::new("ios-builds-copy", 1, 16),
+            launch_pool: WorkerPool::new("agent-launch", 8, 24),
+            launch_admission_closed: AtomicBool::new(false),
+            launch_publication: RwLock::new(()),
+            launch_drain_timed_out: AtomicBool::new(false),
             launcher_prompt_pool: WorkerPool::with_idle_timeout(
                 "agent-launch-prompt",
                 16,
@@ -5000,6 +5026,8 @@ impl Daemon {
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            launcher_tool_dirs: Default::default(),
             #[cfg(test)]
             fail_next_launcher_prompt_submit: AtomicBool::new(false),
             active_clients,
@@ -5074,9 +5102,25 @@ impl Daemon {
         v
     }
 
+    fn close_launch_admission(&self) {
+        self.launch_admission_closed.store(true, Ordering::Release);
+        self.launch_pool.shutdown();
+        if !self.launch_drain_timed_out.load(Ordering::Acquire)
+            && self
+                .launch_publication
+                .try_write_for(Duration::from_secs(2))
+                .is_none()
+        {
+            // A stuck spawn must neither stall shutdown nor publish after the snapshot.
+            self.launch_drain_timed_out.store(true, Ordering::Release);
+            log::warn!("timed out draining agent launches during shutdown");
+        }
+    }
+
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.close_launch_admission();
         self.pty_wake_scheduler.shutdown();
         self.transcript_watcher.shutdown();
         self.wireguard.stop();

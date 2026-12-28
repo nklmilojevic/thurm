@@ -139,6 +139,8 @@ impl Daemon {
     /// Shutdown/SIGTERM session save: wakes any idle-suspended panes first so their full
     /// scrollback is captured and sealed before exit.
     pub fn save_session_for_shutdown(&self) -> std::io::Result<()> {
+        // Shared by the shutdown RPC, termination signals and loss of the socket.
+        self.close_launch_admission();
         self.save_session_inner(true, program_resume::is_root())
     }
 

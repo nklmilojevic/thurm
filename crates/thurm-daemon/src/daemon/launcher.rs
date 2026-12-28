@@ -243,6 +243,7 @@ struct CatalogEntry {
     preset: String,
     command: Vec<String>,
     supports_provider_modes: bool,
+    builtin: bool,
 }
 
 fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
@@ -266,6 +267,7 @@ fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
             spec,
             name: preset.name.clone(),
             preset: preset.name.clone(),
+            builtin: false,
             command: preset.command.clone(),
             supports_provider_modes,
         });
@@ -295,6 +297,7 @@ fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
             spec,
             name: def.name.clone(),
             preset: def.kind.clone(),
+            builtin: !cfg.agents.define.iter().any(|d| d.kind == def.kind),
             command: cmd,
             supports_provider_modes,
         });
@@ -336,6 +339,7 @@ pub(super) struct ResolvedLaunch {
     pub(super) title: String,
     pub(super) program: String,
     pub(super) args: Vec<String>,
+    builtin_codex: bool,
 }
 
 /// Pure server-side resolution of `ListAgentLaunchOptions` against `cfg`, `tool_dirs`, and
@@ -438,11 +442,85 @@ pub(super) fn resolve_launch(
     args.extend(mode_flags.iter().map(|&f| f.to_owned()));
 
     Ok(ResolvedLaunch {
+        builtin_codex: entry.builtin && entry.spec.kind == "codex" && entry.command == ["codex"],
         kind: entry.spec.kind.to_owned(),
         title: entry.name,
         program,
         args,
     })
+}
+
+/// Shared Codex servers lose the pane's hook environment. Older CLIs reject
+/// --no-daemon, so require a successful help listing from the resolved tool.
+/// Only called for an admitted launch, never discovery or idempotent replay.
+pub(super) fn codex_supports_no_daemon(program: &Path, path: &std::ffi::OsStr) -> bool {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if !program.is_absolute() || std::env::split_paths(path).any(|p| !p.is_absolute()) {
+        return false;
+    }
+    let mut cmd = Command::new(program);
+    cmd.arg("--help")
+        .current_dir("/")
+        .env_clear()
+        // Avoid Codex reading ~/.codex/.env or installing aliases during --help.
+        .env("CODEX_HOME", "/dev/null")
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = crate::pty::spawn_locked(&mut cmd) else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let pid = child.id() as libc::pid_t;
+    let mut output = Vec::new();
+    let mut complete = false;
+    if let Some(stdout) = child.stdout.take() {
+        let pipe = std::fs::File::from(OwnedFd::from(stdout));
+        if crate::pty::set_nonblocking(&pipe).is_ok() {
+            let mut reader = pipe.take(64 * 1024 + 1);
+            while Instant::now() < deadline {
+                match reader.read_to_end(&mut output) {
+                    Ok(_) if reader.limit() == 0 => break,
+                    Ok(_) if crate::user_exec::exited(pid) => {
+                        complete = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    // Even at EOF a wrapper may have left helpers with redirected stdout.
+    // WNOWAIT keeps the leader PID reserved until the whole group is signalled.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    if !complete {
+        let _ = child.kill();
+    }
+    let success = child.wait().is_ok_and(|status| status.success());
+    complete
+        && success
+        && String::from_utf8_lossy(&output)
+            .lines()
+            .any(|line| line.split_ascii_whitespace().next() == Some("--no-daemon"))
+}
+
+impl Client {
+    pub(super) fn disconnected_for_launch(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+            || self.evicted.load(Ordering::Acquire)
+            || self.revoked.load(Ordering::SeqCst)
+    }
 }
 
 impl Daemon {
@@ -541,12 +619,21 @@ impl Daemon {
         Ok(fallback_home)
     }
 
+    pub(super) fn launches_closed(&self) -> bool {
+        self.launch_admission_closed.load(Ordering::Acquire)
+            || self.shutting_down.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || self.stopping.load(Ordering::Acquire)
+    }
+
     pub(super) fn launch_agent_pane(
         self: &Arc<Self>,
         client: &Client,
         params: LaunchAgentPaneParams,
     ) -> Result<PaneId, String> {
         let tool_dirs = thurm_config::host_tool_dirs();
+        #[cfg(test)]
+        let tool_dirs = self.launcher_tool_dirs.get().cloned().unwrap_or(tool_dirs);
         self.launch_agent_pane_with_dirs(client, params, &tool_dirs)
     }
 
@@ -556,6 +643,9 @@ impl Daemon {
         params: LaunchAgentPaneParams,
         tool_dirs: &[PathBuf],
     ) -> Result<PaneId, String> {
+        if self.launches_closed() {
+            return Err("agent launch cancelled during shutdown".into());
+        }
         validate_preset_name(&params.preset)?;
         let cwd = validate_optional_cwd(params.cwd.as_deref())?;
         if let Some(ref m) = params.model {
@@ -627,6 +717,8 @@ impl Daemon {
                     create_req,
                     None,
                     RestoreLaunch::DirectCommand {
+                        client,
+                        builtin_codex: resolved.builtin_codex,
                         title: resolved.title,
                         provider_kind: resolved.kind,
                         full_access: mode == AgentLaunchMode::FullAccess,
@@ -707,10 +799,7 @@ impl Daemon {
                 return;
             }
             let seen = self.state_notify.snapshot();
-            if self.shutdown.load(Ordering::Acquire)
-                || self.shutting_down.load(Ordering::Acquire)
-                || self.stopping.load(Ordering::Acquire)
-            {
+            if self.launches_closed() {
                 return;
             }
             let Some(p) = self.pane(pane) else {
@@ -869,6 +958,545 @@ mod tests {
     }
 
     #[test]
+    fn managed_codex_uses_local_process_only_for_builtin_with_support() {
+        let dir = temp_bin_dir("codex-local");
+        let exe = make_fake_bin(&dir, "codex", true);
+        let dirs = [dir.clone()];
+        let probe = dir.join("codex.probed");
+        let launch = |mut cfg: Config, help: &str, expected: &[&str], should_probe: bool| {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::write(
+                &exe,
+                format!(
+                    r#"#!/bin/sh
+if [ "$1" = --help ]; then
+    echo yes > "$0.probed"
+    [ "$#" = 1 ] && [ "$PWD" = / ] && [ -z "$HOME$THURM_PANE_ID" ] || exit 1
+    {help}
+    exit 0
+fi
+exec /bin/sleep 30
+"#
+                ),
+            )
+            .unwrap();
+            cfg.agents.install_hooks = false;
+            cfg.session.persist = false;
+            assert!(
+                build_launch_options(&cfg, &dirs, false)
+                    .iter()
+                    .any(|o| o.preset == "codex")
+            );
+            assert!(!probe.exists());
+            let daemon = Daemon::new(
+                cfg,
+                dir.join("s.sock"),
+                dir.join("state"),
+                Arc::new(false.into()),
+            );
+            let client = add_local_client(&daemon);
+            let run = || {
+                daemon
+                    .launch_agent_pane_with_dirs(
+                        &client,
+                        LaunchAgentPaneParams {
+                            preset: "codex".into(),
+                            cwd: Some(dir.display().to_string()),
+                            inherit_cwd_from: None,
+                            size: PaneSize::default(),
+                            model: Some("test-model".into()),
+                            mode: AgentLaunchMode::Standard,
+                            initial_prompt: None,
+                            idempotency_key: Some("codex-live".into()),
+                        },
+                        &dirs,
+                    )
+                    .unwrap()
+            };
+            let pane = run();
+            assert_eq!(probe.exists(), should_probe);
+            if should_probe {
+                std::fs::remove_file(&probe).unwrap();
+            }
+            assert_eq!(run(), pane);
+            assert!(!probe.exists(), "a live replay ran --help again");
+            let handoff = daemon.handoff(-1, false, None);
+            assert!(daemon.close_pane(pane));
+            let command = handoff.panes[0].launcher_command.as_ref().unwrap();
+            assert_eq!(&command[1..], expected);
+        };
+        let help = "echo '      --no-daemon  Run locally'";
+        let plain = &["-m", "test-model"];
+        launch(
+            Config::default(),
+            help,
+            &["--no-daemon", "-m", "test-model"],
+            true,
+        );
+        launch(Config::default(), "echo '  --no-daemon-other'", plain, true);
+        launch(Config::default(), "echo --no-daemon; exit 1", plain, true);
+        let mut custom = Config::default();
+        custom.agents.presets.push(thurm_proto::AgentPreset {
+            name: "codex".into(),
+            command: vec!["codex".into()],
+        });
+        launch(custom.clone(), help, plain, false);
+        custom.agents.presets[0]
+            .command
+            .extend(["--remote".into(), "localhost".into()]);
+        launch(
+            custom,
+            help,
+            &["--remote", "localhost", "-m", "test-model"],
+            false,
+        );
+        let mut defined = Config::default();
+        let def = defined
+            .agent_defs()
+            .into_iter()
+            .find(|d| d.kind == "codex")
+            .unwrap();
+        defined.agents.define.push(def);
+        launch(defined, help, plain, false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_probe_uses_filtered_pane_path_for_interpreter() {
+        let dir = temp_bin_dir("codex-path");
+        let interpreter = dir.join("runtime");
+        std::fs::create_dir(&interpreter).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", interpreter.join("test-node")).unwrap();
+        let exe = make_fake_bin(&dir, "codex", true);
+        std::fs::write(
+            &exe,
+            r#"#!/usr/bin/env test-node
+if [ "$1" = --help ]; then
+    case ":$PATH:" in *:relative:*) exit 1;; esac
+    [ -z "$PANE_ONLY" ] || exit 1
+    echo --no-daemon
+    exit 0
+fi
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = false;
+        cfg.terminal
+            .env
+            .insert("PATH".into(), format!("relative:{}", interpreter.display()));
+        cfg.terminal.env.insert("PANE_ONLY".into(), "secret".into());
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(false.into()),
+        );
+        daemon.launcher_tool_dirs.set(vec![dir.clone()]).unwrap();
+        // A second, fast launch cannot overtake the first. Neither needs wait capacity.
+        daemon.wait_pool.shutdown();
+        let (client, rx) = daemon.add_client();
+        let mut invalid = codex_request();
+        if let thurm_proto::Request::LaunchAgentPane { preset, .. } = &mut invalid {
+            *preset = "unknown".into();
+        }
+        daemon.handle(&client, 1, codex_request());
+        daemon.handle(&client, 2, invalid);
+        for expected in [1, 2] {
+            loop {
+                if let thurm_proto::ServerMessage::Response { id, result } =
+                    rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                {
+                    assert_eq!(id, expected);
+                    assert_eq!(result.is_ok(), id == 1, "{result:?}");
+                    break;
+                }
+            }
+        }
+        let handoff = daemon.handoff(-1, false, None);
+        let cmd = handoff.panes[0].launcher_command.as_ref().unwrap();
+        daemon.close_pane(handoff.panes[0].id);
+        assert_eq!(&cmd[1..], ["--no-daemon"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn codex_request() -> thurm_proto::Request {
+        thurm_proto::Request::LaunchAgentPane {
+            preset: "codex".into(),
+            cwd: Some("/".into()),
+            inherit_cwd_from: None,
+            size: PaneSize::default(),
+            model: None,
+            mode: AgentLaunchMode::Standard,
+            initial_prompt: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn launch_race_daemon(dir: &Path) -> Arc<Daemon> {
+        let exe = make_fake_bin(dir, "codex", true);
+        std::fs::write(
+            exe,
+            r#"#!/bin/sh
+if [ "$1" = --help ]; then
+    echo started > "$0.started"
+    while [ -f "$0.block" ]; do /bin/sleep 0.01; done
+    echo --no-daemon
+    exit 0
+fi
+echo launched > "$0.launched"
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.agents.launcher_allow_full_access = true;
+        cfg.session.persist = true;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(false.into()),
+        );
+        daemon.launcher_tool_dirs.set(vec![dir.to_owned()]).unwrap();
+        daemon
+    }
+
+    fn wait_for_launch_condition(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "launcher did not reach expected state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn launch_queue_saturation_preserves_shared_request_capacity() {
+        let dir = temp_bin_dir("launch-budget");
+        let daemon = launch_race_daemon(&dir);
+        let (client, rx) = daemon.add_client();
+        let other = add_local_client(&daemon);
+        let exit = client.exit.lock();
+        std::fs::write(dir.join("codex.block"), "").unwrap();
+        daemon.handle(&client, 1, codex_request());
+        wait_for_launch_condition(|| dir.join("codex.started").exists());
+        let mut full = false;
+        for id in 2..=daemon.launch_pool.capacity() as u64 + 1 {
+            daemon.handle(&client, id, codex_request());
+            if let Ok(thurm_proto::ServerMessage::Response { result: Err(e), .. }) = rx.try_recv() {
+                assert!(e.contains("full"), "{e}");
+                full = true;
+                break;
+            }
+        }
+        let (tx, done) = crossbeam_channel::bounded(1);
+        let submitted = daemon.spawn_request(&other, 0, move || {
+            tx.send(()).unwrap();
+            Ok(thurm_proto::Response::Ok)
+        });
+        client.revoked.store(true, Ordering::SeqCst);
+        std::fs::remove_file(dir.join("codex.block")).unwrap();
+        drop(exit);
+        wait_for_launch_condition(|| client.pending_launches.lock().is_none());
+        assert!(full);
+        submitted.unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_access_rechecks_policy_after_client_exit_wait() {
+        let dir = temp_bin_dir("launch-policy");
+        let daemon = launch_race_daemon(&dir);
+        let client = add_local_desktop_app_client(&daemon);
+        let mut req = codex_request();
+        if let thurm_proto::Request::LaunchAgentPane { mode, .. } = &mut req {
+            *mode = AgentLaunchMode::FullAccess;
+        }
+        let (tx, ready) = crossbeam_channel::bounded(1);
+        *daemon.test_before_launch_exit.lock() = Some(Arc::new(move |_| tx.send(()).unwrap()));
+        let exit = client.exit.lock();
+        let d = daemon.clone();
+        let c = client.clone();
+        let launch = std::thread::spawn(move || d.dispatch(&c, req));
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut cfg = daemon.config.read().clone();
+        cfg.agents.launcher_allow_full_access = false;
+        daemon.apply_config(cfg);
+        drop(exit);
+        let result = launch.join().unwrap();
+        assert_eq!(result.unwrap_err(), "full access is no longer allowed");
+        assert!(daemon.all_panes().is_empty());
+        assert!(!dir.join("codex.launched").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rpc_shutdown_records_normal_exit_while_final_save_is_blocked() {
+        let dir = temp_bin_dir("shutdown-exit");
+        let daemon = launch_race_daemon(&dir);
+        let client = add_local_client(&daemon);
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(dir.display().to_string()),
+                    command: Some(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        ": > ready; while [ ! -f finish ]; do /bin/sleep 0.01; done".into(),
+                    ]),
+                    hold: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        wait_for_launch_condition(|| dir.join("ready").exists());
+        daemon.save_session().unwrap();
+        let store = daemon.store.as_ref().unwrap();
+        assert!(store.load().unwrap().panes.iter().any(|p| p.id == pane));
+
+        let saving = daemon.save_lock.lock();
+        let d = daemon.clone();
+        let c = client.clone();
+        let shutdown = std::thread::spawn(move || {
+            d.handle(&c, 1, thurm_proto::Request::Shutdown { kill_panes: false })
+        });
+        wait_for_launch_condition(|| daemon.launches_closed());
+        assert!(daemon.dispatch(&client, codex_request()).is_err());
+        assert!(!dir.join("codex.started").exists());
+        std::fs::write(dir.join("finish"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while daemon.pane(pane).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let removed_before_save = daemon.pane(pane).is_none();
+        let teardown_before_save = daemon.shutting_down.load(Ordering::Acquire);
+        drop(saving);
+        shutdown.join().unwrap();
+        assert!(
+            !store.load().unwrap().panes.iter().any(|p| p.id == pane),
+            "final snapshot retained a normally exited pane"
+        );
+        assert!(removed_before_save);
+        assert!(!teardown_before_save);
+        assert!(daemon.shutting_down.load(Ordering::Acquire));
+        assert!(daemon.shutdown.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_rejects_same_client_launch_still_probing() {
+        let dir = temp_bin_dir("launch-shutdown");
+        let daemon = launch_race_daemon(&dir);
+        let client = add_local_client(&daemon);
+        std::fs::write(dir.join("codex.block"), "").unwrap();
+        daemon.handle(&client, 1, codex_request());
+        wait_for_launch_condition(|| dir.join("codex.started").exists());
+        assert!(
+            daemon.launch_publication.try_write().is_some(),
+            "probe held publication lock"
+        );
+        // Hold the final save open so handle cannot set the reply-complete shutdown flag.
+        let saving = daemon.save_lock.lock();
+        let d = daemon.clone();
+        let c = client.clone();
+        let shutdown = std::thread::spawn(move || {
+            d.handle(&c, 2, thurm_proto::Request::Shutdown { kill_panes: false })
+        });
+        wait_for_launch_condition(|| daemon.launches_closed());
+        std::fs::remove_file(dir.join("codex.block")).unwrap();
+        wait_for_launch_condition(|| client.pending_launches.lock().is_none());
+        drop(saving);
+        shutdown.join().unwrap();
+        assert!(
+            daemon.all_panes().is_empty(),
+            "probe published during shutdown"
+        );
+        assert!(daemon.launch_pool.try_reserve().is_err());
+        assert!(!dir.join("codex.launched").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn final_snapshot_includes_spawn_waiting_for_publication() {
+        shutdown_during_publication(false);
+    }
+
+    #[test]
+    fn shutdown_timeout_prevents_late_publication() {
+        shutdown_during_publication(true);
+    }
+
+    fn shutdown_during_publication(stall: bool) {
+        let dir = temp_bin_dir("launch-publication");
+        let daemon = launch_race_daemon(&dir);
+        let client = add_local_client(&daemon);
+        let (tx, ready) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        *daemon.test_before_launch_publish.lock() = Some(Arc::new(move |id| {
+            tx.send(id).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        daemon.handle(&client, 1, codex_request());
+        let pane = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (tx, done) = crossbeam_channel::bounded(1);
+        let d = daemon.clone();
+        let shutdown = std::thread::spawn(move || {
+            d.save_session_for_shutdown().unwrap();
+            tx.send(()).unwrap();
+        });
+        wait_for_launch_condition(|| daemon.launches_closed());
+        let timeout = if stall {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(150)
+        };
+        let saved_before_release = done.recv_timeout(timeout).is_ok();
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        wait_for_launch_condition(|| client.pending_launches.lock().is_none());
+        assert_eq!(saved_before_release, stall);
+        assert!(daemon.launches_closed());
+        assert!(!daemon.shutting_down.load(Ordering::Acquire));
+        assert_eq!(daemon.launch_drain_timed_out.load(Ordering::Acquire), stall);
+        if stall {
+            assert!(
+                daemon.pane(pane).is_none(),
+                "late publication after final save"
+            );
+        } else {
+            let saved = daemon.store.as_ref().unwrap().load().unwrap();
+            assert!(saved.panes.iter().any(|p| p.id == pane));
+            daemon.close_pane(pane);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_probe_reaps_group_after_early_eof() {
+        let dir = temp_bin_dir("codex-group");
+        let exe = make_fake_bin(&dir, "codex", true);
+        for status in [0, 1] {
+            std::fs::write(
+                &exe,
+                format!(
+                    r#"#!/bin/sh
+(/bin/sleep 0.3; echo leaked > "$0.leak") >/dev/null &
+echo --no-daemon
+exec 1>&-
+exit {status}
+"#
+                ),
+            )
+            .unwrap();
+            assert_eq!(codex_supports_no_daemon(&exe, dir.as_os_str()), status == 0);
+            std::thread::sleep(Duration::from_millis(450));
+            assert!(
+                !dir.join("codex.leak").exists(),
+                "probe helper survived EOF"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_probe_allows_same_connection_requests_and_cancels_on_disconnect() {
+        stalled_probe_disconnect(false);
+    }
+
+    #[test]
+    fn codex_probe_cancels_on_revocation_before_client_removal() {
+        stalled_probe_disconnect(true);
+    }
+
+    fn stalled_probe_disconnect(revoke: bool) {
+        use thurm_proto::{Request, ServerMessage};
+        let dir = temp_bin_dir("codex-dispatch");
+        let exe = make_fake_bin(&dir, "codex", true);
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+if [ "$1" = --help ]; then
+    echo started >> "$0.started"
+    exec /bin/sleep 30
+fi
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(false.into()),
+        );
+        daemon.launcher_tool_dirs.set(vec![dir.clone()]).unwrap();
+        let (client, rx) = daemon.add_client();
+        *client.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        daemon.handle(&client, 1, codex_request());
+        let started = dir.join("codex.started");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.exists());
+        daemon.handle(&client, 2, codex_request());
+        daemon.handle(&client, 3, Request::Whoami);
+        let first = loop {
+            if let ServerMessage::Response { id, result } =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                result.unwrap();
+                break id;
+            }
+        };
+        if revoke {
+            client.revoked.store(true, Ordering::SeqCst);
+        } else {
+            daemon.remove_client(client.id);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.pending_launches.lock().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.pending_launches.lock().is_none());
+        assert_eq!(first, 3, "probe blocked the reader");
+        assert!(
+            daemon.all_panes().is_empty(),
+            "disconnected launch created a pane"
+        );
+        assert_eq!(std::fs::read_to_string(started).unwrap(), "started\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_probe_rejects_oversized_or_stalled_help() {
+        let dir = temp_bin_dir("codex-probe");
+        let exe = make_fake_bin(&dir, "codex", true);
+        for action in ["printf '%70000s' x", "exec /bin/sleep 30"] {
+            std::fs::write(&exe, format!("#!/bin/sh\necho --no-daemon\n{action}\n")).unwrap();
+            let start = Instant::now();
+            assert!(!codex_supports_no_daemon(&exe, dir.as_os_str()));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn resolve_launch_maps_verified_flags_and_rejects_unsafe_inputs() {
         let dir = temp_bin_dir("flags");
         let claude = make_fake_bin(&dir, "claude", true);
@@ -946,6 +1574,7 @@ mod tests {
             )
             .unwrap(),
             ResolvedLaunch {
+                builtin_codex: false,
                 kind: "pi".into(),
                 title: "Pi".into(),
                 program: pi.display().to_string(),
@@ -1639,7 +2268,7 @@ mod tests {
         let fake_claude = bin_dir.join("claude");
         std::fs::write(
             &fake_claude,
-            format!("#!/bin/sh\nexec head -n 1 > '{}'\n", prompt_file.display()),
+            format!("#!/bin/sh\nexec /bin/cat > '{}'\n", prompt_file.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1673,7 +2302,7 @@ mod tests {
             )
             .unwrap();
 
-        // Wait until `head` is the foreground process and attach a session-start hook so the
+        // Wait until `cat` is the foreground process and attach a session-start hook so the
         // pane is genuinely ready to accept an agent prompt.
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < wait_deadline {
@@ -2560,7 +3189,7 @@ mod tests {
         let state_dir = dir.join("state");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let fake_codex = bin_dir.join("codex");
-        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::write(&fake_codex, "#!/bin/sh\n[ \"$1\" = --help ] || sleep 30\n").unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = Config::default();
@@ -2980,7 +3609,7 @@ mod tests {
         let state_dir = dir.join("state");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let fake_codex = bin_dir.join("codex");
-        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::write(&fake_codex, "#!/bin/sh\n[ \"$1\" = --help ] || sleep 30\n").unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = Config::default();
@@ -3420,7 +4049,7 @@ mod tests {
         let state_dir = dir.join("state");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let fake_codex = bin_dir.join("codex");
-        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::write(&fake_codex, "#!/bin/sh\n[ \"$1\" = --help ] || sleep 30\n").unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = Config::default();
