@@ -620,7 +620,8 @@ impl Daemon {
     }
 
     pub(super) fn launches_closed(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.launch_admission_closed.load(Ordering::Acquire)
+            || self.shutting_down.load(Ordering::Acquire)
             || self.shutdown.load(Ordering::Acquire)
             || self.stopping.load(Ordering::Acquire)
     }
@@ -798,10 +799,7 @@ impl Daemon {
                 return;
             }
             let seen = self.state_notify.snapshot();
-            if self.shutdown.load(Ordering::Acquire)
-                || self.shutting_down.load(Ordering::Acquire)
-                || self.stopping.load(Ordering::Acquire)
-            {
+            if self.launches_closed() {
                 return;
             }
             let Some(p) = self.pane(pane) else {
@@ -1240,6 +1238,60 @@ exec /bin/sleep 30
     }
 
     #[test]
+    fn rpc_shutdown_records_normal_exit_while_final_save_is_blocked() {
+        let dir = temp_bin_dir("shutdown-exit");
+        let daemon = launch_race_daemon(&dir);
+        let client = add_local_client(&daemon);
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(dir.display().to_string()),
+                    command: Some(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        ": > ready; while [ ! -f finish ]; do /bin/sleep 0.01; done".into(),
+                    ]),
+                    hold: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        wait_for_launch_condition(|| dir.join("ready").exists());
+        daemon.save_session().unwrap();
+        let store = daemon.store.as_ref().unwrap();
+        assert!(store.load().unwrap().panes.iter().any(|p| p.id == pane));
+
+        let saving = daemon.save_lock.lock();
+        let d = daemon.clone();
+        let c = client.clone();
+        let shutdown = std::thread::spawn(move || {
+            d.handle(&c, 1, thurm_proto::Request::Shutdown { kill_panes: false })
+        });
+        wait_for_launch_condition(|| daemon.launches_closed());
+        assert!(daemon.dispatch(&client, codex_request()).is_err());
+        assert!(!dir.join("codex.started").exists());
+        std::fs::write(dir.join("finish"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while daemon.pane(pane).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let removed_before_save = daemon.pane(pane).is_none();
+        let teardown_before_save = daemon.shutting_down.load(Ordering::Acquire);
+        drop(saving);
+        shutdown.join().unwrap();
+        assert!(
+            !store.load().unwrap().panes.iter().any(|p| p.id == pane),
+            "final snapshot retained a normally exited pane"
+        );
+        assert!(removed_before_save);
+        assert!(!teardown_before_save);
+        assert!(daemon.shutting_down.load(Ordering::Acquire));
+        assert!(daemon.shutdown.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn shutdown_rejects_same_client_launch_still_probing() {
         let dir = temp_bin_dir("launch-shutdown");
         let daemon = launch_race_daemon(&dir);
@@ -1258,7 +1310,7 @@ exec /bin/sleep 30
         let shutdown = std::thread::spawn(move || {
             d.handle(&c, 2, thurm_proto::Request::Shutdown { kill_panes: false })
         });
-        wait_for_launch_condition(|| daemon.shutting_down.load(Ordering::Acquire));
+        wait_for_launch_condition(|| daemon.launches_closed());
         std::fs::remove_file(dir.join("codex.block")).unwrap();
         wait_for_launch_condition(|| client.pending_launches.lock().is_none());
         drop(saving);
@@ -1300,7 +1352,7 @@ exec /bin/sleep 30
             d.save_session_for_shutdown().unwrap();
             tx.send(()).unwrap();
         });
-        wait_for_launch_condition(|| daemon.shutting_down.load(Ordering::Acquire));
+        wait_for_launch_condition(|| daemon.launches_closed());
         let timeout = if stall {
             Duration::from_secs(4)
         } else {
@@ -1311,6 +1363,8 @@ exec /bin/sleep 30
         shutdown.join().unwrap();
         wait_for_launch_condition(|| client.pending_launches.lock().is_none());
         assert_eq!(saved_before_release, stall);
+        assert!(daemon.launches_closed());
+        assert!(!daemon.shutting_down.load(Ordering::Acquire));
         assert_eq!(daemon.launch_drain_timed_out.load(Ordering::Acquire), stall);
         if stall {
             assert!(

@@ -4463,6 +4463,8 @@ pub struct Daemon {
     /// Copies of iOS builds, one at a time, away from the requests an app waits for.
     pub(super) ios_pool: WorkerPool,
     launch_pool: WorkerPool,
+    /// Refuse launches before the final save while existing panes still record normal exits.
+    launch_admission_closed: AtomicBool,
     /// Readers span admitted PTY spawn through pane registration. Shutdown drains
     /// them before taking save_lock, without holding any client or config lock.
     launch_publication: RwLock<()>,
@@ -5005,6 +5007,7 @@ impl Daemon {
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
             ios_pool: WorkerPool::new("ios-builds-copy", 1, 16),
             launch_pool: WorkerPool::new("agent-launch", 8, 24),
+            launch_admission_closed: AtomicBool::new(false),
             launch_publication: RwLock::new(()),
             launch_drain_timed_out: AtomicBool::new(false),
             launcher_prompt_pool: WorkerPool::with_idle_timeout(
@@ -5100,7 +5103,7 @@ impl Daemon {
     }
 
     fn close_launch_admission(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.launch_admission_closed.store(true, Ordering::Release);
         self.launch_pool.shutdown();
         if !self.launch_drain_timed_out.load(Ordering::Acquire)
             && self
@@ -5115,8 +5118,9 @@ impl Daemon {
     }
 
     pub fn notify_shutdown(&self) {
-        self.close_launch_admission();
         self.shutdown.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
+        self.close_launch_admission();
         self.pty_wake_scheduler.shutdown();
         self.transcript_watcher.shutdown();
         self.wireguard.stop();
