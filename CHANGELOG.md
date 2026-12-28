@@ -1,5 +1,68 @@
 # Changelog
 
+## v0.41.0 - 2026-12-28
+
+This release adds peer-to-peer phone and remote access, a native Agent Chat, and new terminal tools. It also fixes Codex, shell, and port forward problems.
+
+### New features
+
+- Iroh adds a peer-to-peer QUIC transport. Enable it with `[iroh.listen]` and manage it with `thurm iroh` commands.
+- `thurm remote add --iroh` adds a remote that connects over Iroh. The remote needs no SSH host.
+- `thurm-iroh-relay` runs a self-hosted relay with access control. Run `thurm iroh relay-check` to test it.
+- Pair an iPhone or iPad from the Mac with one scan and one click. The Mac asks before it allows access.
+- `thurm pair` pairs a phone from the terminal with one scan. It asks before it writes any key.
+- Pairing codes are short now. The phone gets the other setup details over the connection.
+- If your relay refuses a new code, the code uses public relays. Add the phone's Iroh ID to your relay allowlist afterward.
+- The browser client connects over Iroh when the URL has an `#iroh=` fragment.
+- Iroh uses the X25519MLKEM768 post-quantum key exchange when both peers support it.
+- `thurm ios run`, `publish`, `list`, and `remove` install iOS builds on a phone through Thurm. Set `[ios] manifest_url` to allow installs.
+- `thurm open` forwards OAuth callback ports from a remote host. Sign-in links work without manual forwards.
+- Drop files or folders on a pane to upload them to the shell directory. The pane header shows progress.
+- `thurm://session` links open a pane. Copy Session Link copies one.
+- Close Port Forward is available in the command palette.
+- Agent Chat opens first on capable hosts. It remembers the provider you choose for each host.
+- Codex Full Access is available when the host owner allows it. Standard access stays the default.
+- Agent Chat can start a new agent in a pane, optionally in a new Git worktree.
+- `thurm acp` and `thurm plain` start ACP agents. Opt-in shell wrappers provide the same commands.
+- Antigravity is found on the host and runs over ACP.
+- Chat and Terminal share one conversation per agent. `⌘J` shows a terminal drawer under Chat.
+- Follow-up prompts queue by default. You can reorder, pause, or steer them.
+- Agents that need input move to the middle of the window. `⇧⌘U` peeks at the agent that waited longest.
+- Floating panes sort by urgency. Permission requests appear first.
+- Claude Code permission prompts show the exact request. `[agents.policy]` rules can allow or deny it natively.
+- Plugin blocks are full-pane Lua views. They support tables, tabs, code, diffs, and inputs.
+- `thurm emit` writes rich cards into scrollback. Outside Thurm, it writes plain text.
+- Command lenses show a table or summary for finished commands. Raw output stays one click away.
+- Mobile clients show typed characters before the host echoes them.
+
+### Fixes
+
+- Port forwards open their listener again after iOS removes it.
+- Agent hooks stay in their pane when a nested terminal or fish runs them.
+- Codex hook installs keep trusted commands and do not ask for new trust at startup.
+- Codex started from Chat keeps its hooks in its own pane.
+- Clipboard shims stay first on PATH after prompt hooks reset it.
+- The first Codex prompt in a new pane no longer shows an error when it succeeds.
+- Codex completion previews no longer block the next prompt.
+- Codex exec activity shows the command, failed exit codes, and changed files.
+- Repeated Antigravity calls count as one turn.
+- Chat finds providers and SDKs under launchd.
+- Interrupts are rejected after the selected turn ends. Stop no longer reaches a new turn.
+- Handoff history keeps the first request and the latest turns.
+- Client response callbacks no longer deadlock when they take another lock.
+- Local Mac installs use Xcode linking.
+- Linux musl builds compile again.
+- Iroh drops a pooled connection when its hello fails, so reconnects are faster.
+- Chat controls return after a confirmed session resume.
+
+### Other changes
+
+- Agent transcripts stream within 50 ms of a write.
+- Git and process probes use less CPU on macOS.
+- Terminal parsing, search, and block tracking are faster.
+- Web terminal scrolling and chat rendering are faster.
+- Agent Chat trims old history without a full rebuild.
+
 ## Unreleased
 
 ### Breaking changes
