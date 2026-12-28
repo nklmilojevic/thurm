@@ -365,6 +365,17 @@ mod tests {
     }
 
     #[test]
+    fn hook_pgrp_stops_at_its_own_daemon_inside_an_outer_terminal() {
+        let chain = [
+            p(10, Some(PANE_TTY), Some(10), false),
+            agent(10, Some(PANE_TTY), Some(10)),
+            p(20, None, None, false),
+            agent(30, Some(200), Some(30)),
+        ];
+        assert_eq!(pick(&chain, 10), 10);
+    }
+
+    #[test]
     fn detached_hook_resolves_to_the_agent() {
         // thurm and `sh -c` in their own session, under claude (group 10) and its shell (5).
         let chain = vec![

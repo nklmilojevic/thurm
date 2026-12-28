@@ -1155,6 +1155,90 @@ mod tests {
         assert!(agent_for_command(&[]).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn command_hooks_survive_the_agent_shell_and_quoted_helper_directory() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("thurm hook '$ $(false) {}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        symlink("/bin/echo", dir.join("thurm")).unwrap();
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let path = std::env::join_paths(paths).unwrap();
+        for (shell, flags) in [
+            ("/bin/sh", &[][..]),
+            ("fish", &["--no-config"]),
+            ("zsh", &["-f"]),
+            ("bash", &["--noprofile", "--norc"]),
+        ] {
+            for (kind, event) in [("codex", "prompt-submit"), ("claude", "stop"), ("agy", "session-start")] {
+                for (pane, bin_dir) in [(true, true), (true, false), (false, true)] {
+                    let mut cmd = Command::new(shell);
+                    cmd.args(flags)
+                        .arg("-c")
+                        .arg(command(kind, event))
+                        .env_clear()
+                        .env("PATH", &path)
+                        .env("HOME", &dir);
+                    if pane {
+                        cmd.env("THURM_PANE_ID", "7");
+                    }
+                    if bin_dir {
+                        cmd.env("THURM_BIN_DIR", &dir);
+                    }
+                    let out = match cmd.output() {
+                        Ok(out) => out,
+                        Err(e) if shell != "/bin/sh" && e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(e) => panic!("cannot start {shell}: {e}"),
+                    };
+                    assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+                    let expected = if pane {
+                        format!("agent-hook {kind} {event}\n")
+                    } else {
+                        String::new()
+                    };
+                    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{shell}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_posix_hooks_are_upgraded_without_duplicating_or_removing_user_commands() {
+        let codex = &AGENTS[1];
+        let mut root = json!({"hooks":{}});
+        for (native, event) in codex.events {
+            let old = format!(
+                r#"[ -n "$THURM_PANE_ID" ] && "${{THURM_BIN_DIR:+$THURM_BIN_DIR/}}thurm" agent-hook codex {event}; true"#
+            );
+            root["hooks"][native] = json!([{"hooks":[{"type":"command","command":old,"timeout":5}]}]);
+        }
+        let unrelated = json!({"type":"command","command":"echo 'thurm agent-hook codex stop'"});
+        root["hooks"]["Stop"][0]["hooks"].as_array_mut().unwrap().push(unrelated.clone());
+        let path = std::env::temp_dir().join(format!("thurm-migrate-hooks-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let settings = path.join("hooks.json");
+        std::fs::write(&settings, root.to_string()).unwrap();
+        assert!(ensure_at(codex, &settings).unwrap());
+        assert!(!ensure_at(codex, &settings).unwrap());
+        let migrated = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(installed(codex, &migrated), codex.events.len());
+        let value: Value = serde_json::from_str(&migrated).unwrap();
+        for (native, event) in codex.events {
+            let hooks: Vec<&Value> = value["hooks"][native].as_array().unwrap().iter()
+                .flat_map(|v| v["hooks"].as_array().unwrap()).collect();
+            assert_eq!(hooks.len(), 1 + usize::from(*native == "Stop"));
+            assert!(hooks.iter().any(|hook| hook["command"] == command(codex.kind, event)));
+        }
+        let removed = apply(codex, &migrated, false).unwrap();
+        let after: Value = serde_json::from_str(&removed).unwrap();
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"], json!([unrelated]));
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
     #[test]
     fn command_is_guarded() {
         let c = command("claude", "stop");
