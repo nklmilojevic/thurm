@@ -171,6 +171,7 @@ fn over_tailnet(client: &Client, method: &str) -> bool {
         | method::PLUGINS_LIST
         | method::UI_WIDGETS_LIST
         | method::ACP_AGENTS => true,
+        method::ACP_STATE => client_can_read_acp_state(client),
         method::BLOCKS_TYPES | method::BLOCKS_LIST | method::LENSES_LIST | method::LENSES_GET => {
             !client.is_share_or_pending()
         }
@@ -227,6 +228,11 @@ fn is_isolated_web_or_mobile(c: &Client) -> bool {
         && (c.mobile_ext_ui.load(Ordering::Relaxed)
             || c.mobile.load(Ordering::Relaxed)
             || c.widget_actions.load(Ordering::Relaxed))
+}
+
+fn client_can_read_acp_state(client: &Client) -> bool {
+    Daemon::client_receives_acp_notices(client)
+        && (client.is_verified_local_peer() || client_is_remote(client))
 }
 
 fn client_can_manage_acp(client: &Client) -> bool {
@@ -1644,6 +1650,21 @@ impl Daemon {
                 let config = self.config.read().clone();
                 let agents = self.acp.list_agents(&config);
                 serde_json::to_value(agents).map_err(|e| e.to_string())
+            }
+            method::ACP_STATE => {
+                if !client_can_read_acp_state(client) {
+                    return Err("acp.state is not permitted for this client".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing pane")?;
+                let session_id = str_param(&p, "session_id")?;
+                if session_id.is_empty() {
+                    return Err("empty session_id".into());
+                }
+                let notice = self
+                    .acp
+                    .notice_for_session(pane, session_id)
+                    .ok_or("no matching active ACP session")?;
+                serde_json::to_value(notice).map_err(|e| e.to_string())
             }
             method::ACP_START => {
                 if !client_can_manage_acp(client) {
