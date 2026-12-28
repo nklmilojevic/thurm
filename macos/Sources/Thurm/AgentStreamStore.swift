@@ -278,6 +278,7 @@ final class AgentPaneLiveState {
     private(set) var isEditingQueuedPrompt: Bool = false
     private(set) var suppressedThroughToolSeq: UInt64 = 0
     private(set) var acpState: AcpSessionState? = nil
+    private(set) var acpTurnRevision: UInt64 = 0
 
     init(
         pane: PaneKey,
@@ -357,9 +358,14 @@ final class AgentPaneLiveState {
     }
 
     func setAcpState(_ state: AcpSessionState?) {
-        if acpState != state {
-            acpState = state
+        guard acpState != state else { return }
+        // A queued prompt can start before the client sees an idle notice.
+        if acpState?.turnActive != state?.turnActive || acpState?.sessionId != state?.sessionId ||
+            acpState?.agent != state?.agent || acpState?.stopping != state?.stopping ||
+            (state?.queueCount ?? 0) < (acpState?.queueCount ?? 0) {
+            acpTurnRevision &+= 1
         }
+        acpState = state
     }
 }
 
@@ -1769,6 +1775,9 @@ final class AgentStreamStore: ObservableObject {
             completion?("\(pane.host) is not connected")
             return
         }
+        let live = paneState(for: pane)
+        let turn = live.acpTurnRevision
+        let userSeq = latestUserSequence(for: pane)
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
             guard let self else {
                 completion?("Cancelled")
@@ -1785,7 +1794,9 @@ final class AgentStreamStore: ObservableObject {
                 guard let current = self.acpState(for: pane),
                       current.matchesSession(expected),
                       current.pendingPermissionId == nil,
-                      delivery == .followUp || (AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil &&
+                      delivery == .followUp || (self.paneStates[pane] === live && live.acpTurnRevision == turn &&
+                        self.latestUserSequence(for: pane) == userSeq &&
+                        AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil &&
                         AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == AgentChatWorkspacePolicy.secondaryDelivery(acp: expected))
                 else {
                     completion?("The session changed. Review your draft before sending.")
@@ -1800,6 +1811,13 @@ final class AgentStreamStore: ObservableObject {
                 )
             }
         }
+    }
+
+    private func latestUserSequence(for pane: PaneKey) -> UInt64? {
+        streams[pane]?.displayItems.last {
+            if case .user = $0 { return true }
+            return false
+        }?.seq
     }
 
     private func sendAcpSteerRequest(
