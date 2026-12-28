@@ -250,7 +250,9 @@ impl AgentTracker {
 
     pub fn check_prompt_program(&mut self, group: Option<u32>) {
         if let Some(program) = &self.program {
-            self.prompt.check_program(group, &program.kind);
+            let foreground = group.filter(|&g| Some(g) == self.fg_pgrp);
+            self.prompt
+                .check_program(foreground, &program.kind, program.status);
         }
     }
 

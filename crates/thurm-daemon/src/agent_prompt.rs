@@ -57,19 +57,28 @@ impl PromptTracker {
             && !id.trim().is_empty()
         {
             *session = Some(id.to_owned());
+            self.provisional_screen_turn = false;
             self.first_codex = Some(FirstCodex::AwaitSubmit);
             return true;
         }
         false
     }
 
-    pub fn check_program(&mut self, group: Option<u32>, kind: &str) {
-        if self.first_codex.is_some()
-            && !self.identity.as_ref().is_some_and(|(stored, provider, _)| {
-                group.is_some_and(|g| g > 0 && Some(g) == *stored) && kind == provider
-            })
-        {
+    pub fn check_program(&mut self, group: Option<u32>, kind: &str, status: AgentStatus) {
+        if self.first_codex.is_none() {
+            return;
+        }
+        if !self.identity.as_ref().is_some_and(|(stored, provider, _)| {
+            group.is_some_and(|g| g > 0 && Some(g) == *stored) && kind == provider
+        }) {
             self.interrupted();
+        } else if self.provisional_screen_turn
+            && self.awaiting_codex_session()
+            && status == AgentStatus::Done
+        {
+            // OSC 7501 marks the published state as hooked even without a lifecycle
+            // hook. Finish the screen turn here while the report's source is known.
+            self.started();
         }
     }
 
@@ -123,7 +132,7 @@ impl PromptTracker {
         // a hook takes over or a screen-only turn reaches its next non-working state.
         let screen_finished = self.provisional_screen_turn && screen_only && !working;
         let screen_started = screen_only && working && !self.working;
-        if !screen_only || !working {
+        if !working {
             self.provisional_screen_turn = false;
         } else if screen_started {
             self.provisional_screen_turn = self.awaiting_codex_session();

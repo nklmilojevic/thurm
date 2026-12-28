@@ -5117,6 +5117,118 @@ fn first_codex_prompt_rejects_conflicting_program_status() {
     }
 }
 
+fn codex_screen_working(daemon: &Daemon, p: &Pane) {
+    let defs = daemon.agent_defs.read().clone();
+    let mut st = p.state.lock();
+    let fg = st.info.foreground.clone().unwrap();
+    st.agent.update_without_transcript_io(
+        &defs,
+        Some(&fg),
+        "",
+        Duration::ZERO,
+        Duration::from_secs(1),
+    );
+    let agent = st.agent.state().unwrap();
+    assert_eq!(agent.status, AgentStatus::Working);
+    assert!(!agent.hooked && agent.session_id.is_none());
+    assert!(st.agent.prompt.is_pending());
+}
+
+#[test]
+fn first_codex_prompt_screen_working_then_program_done_releases_wait_and_latch() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for report_working in [false, true] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 2000).unwrap();
+        codex_screen_working(&daemon, &p);
+        if report_working {
+            codex_program(&daemon, &p, Some(fg), "codex", "working");
+            assert!(p.state.lock().agent.prompt.is_pending());
+        }
+        codex_program(&daemon, &p, Some(fg), "codex", "done");
+        {
+            let st = p.state.lock();
+            let agent = st.agent.state().unwrap();
+            assert!(agent.hooked && agent.session_id.is_none());
+            assert_eq!(agent.status, AgentStatus::Done);
+        }
+        assert_eq!(
+            daemon.wait_agent_prompt(client.id, pane, ticket),
+            Ok(thurm_proto::AgentPromptOutcome::Completed)
+        );
+        assert!(!p.state.lock().agent.prompt.is_pending());
+        assert!(daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn first_codex_prompt_program_done_requires_a_matching_unbound_screen_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for case in [
+        "no activity",
+        "bound",
+        "foreign group",
+        "unknown group",
+        "foreign program",
+        "interrupted",
+    ] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 2000).unwrap();
+        if case != "no activity" {
+            codex_screen_working(&daemon, &p);
+        }
+        if case == "bound" {
+            daemon
+                .dispatch(
+                    &client,
+                    cat_agent_hook(&daemon, pane, fg, "codex", "session-start"),
+                )
+                .unwrap();
+            assert!(p.state.lock().agent.state().unwrap().session_id.is_some());
+        }
+        if case == "interrupted" {
+            p.state.lock().agent.prompt.interrupted();
+        }
+        let group = match case {
+            "foreign group" => Some(fg + 1),
+            "unknown group" => None,
+            _ => Some(fg),
+        };
+        let app = if case == "foreign program" {
+            "pi"
+        } else {
+            "codex"
+        };
+        codex_program(&daemon, &p, group, app, "done");
+        assert!(p.state.lock().agent.prompt.is_pending(), "{case}");
+        assert!(
+            daemon.submit_agent_prompt(pane, "duplicate", 2000).is_err(),
+            "{case}"
+        );
+        if case == "bound" {
+            let mut submit = cat_agent_hook(&daemon, pane, fg, "codex", "prompt-submit");
+            if let Request::AgentHook { session_id, .. } = &mut submit {
+                *session_id = Some("other".into());
+            }
+            daemon.dispatch(&client, submit).unwrap();
+        }
+        if case != "no activity" {
+            assert!(
+                daemon.wait_agent_prompt(client.id, pane, ticket).is_err(),
+                "{case}"
+            );
+        }
+        daemon.close_pane(pane);
+    }
+}
+
 #[test]
 fn first_codex_prompt_blocked_after_masked_submit_needs_input() {
     let dir = tempfile::tempdir().unwrap();
