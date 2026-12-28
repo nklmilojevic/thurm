@@ -46,3 +46,4 @@ thurm-remote = { path = "../thurm-remote" }
 thurm-ffi = { path = "../thurm-ffi" }
 serde_json.workspace = true
 crossbeam-channel.workspace = true
+tempfile = "3"

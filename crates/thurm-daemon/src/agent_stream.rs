@@ -4633,8 +4633,8 @@ mod tests {
                 r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Tests failed."}]}}"#,
             ),
         ] {
-            let path =
-                std::env::temp_dir().join(format!("thurm-turn-{kind}-{}.jsonl", std::process::id()));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{kind}.jsonl"));
             let mut file = std::fs::File::create_new(&path).unwrap();
             let source = Some(TranscriptSource {
                 agent_kind: kind.into(),
@@ -4698,7 +4698,58 @@ mod tests {
                 [first.items, progress.items].concat(),
                 "{kind}"
             );
-            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn codex_exit_status_requires_a_builtin_call_even_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("session".into()),
+            path,
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        file.write_all(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}
+"#).unwrap();
+        assert!(stream.sync_v2(1, Some(source.clone()), None).unwrap().reset);
+        file.write_all(br#"{"type":"response_item","payload":{"type":"function_call","namespace":"","name":"exec_command","call_id":"start","arguments":{"cmd":"cargo test"}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"start","output":"Wall time: 0.1 seconds\nProcess running with session ID 42\nOutput:\n"}}
+{"type":"response_item","payload":{"type":"function_call","namespace":"functions","name":"write_stdin","call_id":"poll","arguments":{"session_id":42,"chars":""}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\ntest failed"}}
+{"type":"response_item","payload":{"type":"function_call","namespace":"client","name":"exec_command","call_id":"client"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"write_stdin","call_id":"custom"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"custom","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}
+"#).unwrap();
+        let live = stream.sync_v2(1, Some(source), None).unwrap();
+        assert_eq!(live.items.len(), 9);
+        for (i, (id, tool, failed)) in [
+            ("start", "exec_command", false),
+            ("poll", "write_stdin", true),
+            ("client", "exec_command", false),
+            ("custom", "write_stdin", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = &live.items[2 * i];
+            let result = &live.items[2 * i + 1];
+            assert!(
+                matches!(&call.kind, AgentItemKind::ToolCall { call_id, name, .. }
+                if call_id == id && name == tool)
+            );
+            assert!(
+                matches!(&result.kind, AgentItemKind::ToolResult { call_id, name: Some(name), is_error, .. }
+                if call_id == id && name == tool && *is_error == failed),
+                "{:?}",
+                result.kind
+            );
+            let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
+            assert_eq!(page.items, std::slice::from_ref(result));
         }
     }
 
