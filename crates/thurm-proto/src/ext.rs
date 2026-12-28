@@ -2973,6 +2973,10 @@ pub struct AcpSteerRequest {
     /// `"follow_up"` (queue until the active turn finishes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    /// Echo the active turn from `acp.state_changed` for an explicit interrupt.
+    /// When omitted, preserve the original delivery behavior for older clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_turn_id: Option<String>,
 }
 
 /// Response payload for [`method::ACP_STEER`].
@@ -3060,6 +3064,9 @@ pub struct AcpStateNotice {
     pub supports_fork: bool,
     pub supports_message_cut: bool,
     pub turn_active: bool,
+    /// Opaque identity of the active turn. Absent on idle sessions and older hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     pub stopping: bool,
     /// True when the ACP session has closed and clients should clear cached state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3084,6 +3091,28 @@ pub struct AcpStateNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_turn_guards_are_optional_on_both_sides() {
+        let legacy: AcpSteerRequest =
+            serde_json::from_str(r#"{"pane":7,"text":"help","delivery":"follow_up"}"#).unwrap();
+        assert_eq!(legacy.expected_turn_id, None);
+        let mut request = serde_json::to_value(legacy).unwrap();
+        assert!(request.get("expected_turn_id").is_none());
+        let notice: AcpStateNotice =
+            serde_json::from_str(r#"{"pane":7,"turn_active":true}"#).unwrap();
+        assert_eq!(notice.turn_id, None);
+        assert!(serde_json::to_value(&notice).unwrap().get("turn_id").is_none());
+
+        let active = AcpStateNotice {
+            turn_id: Some("stream-2".into()),
+            ..notice
+        };
+        request["delivery"] = "interrupt".into();
+        request["expected_turn_id"] = serde_json::to_value(&active).unwrap()["turn_id"].clone();
+        let guarded: AcpSteerRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(guarded.expected_turn_id.as_deref(), Some("stream-2"));
+    }
 
     #[test]
     fn missing_and_unknown_fields_are_tolerated() {
