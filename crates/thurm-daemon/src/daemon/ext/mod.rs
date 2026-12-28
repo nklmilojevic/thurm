@@ -442,6 +442,9 @@ impl Daemon {
             return Err("this client was disconnected".into());
         }
         if client_is_remote(client) && !over_tailnet(client, method) {
+            if method == method::ACP_STATE {
+                return Err("acp.state is not permitted for this client".into());
+            }
             return Err(format!(
                 "{method} is for this machine's own clients, not over the tailnet or WireGuard"
             ));
@@ -4034,6 +4037,7 @@ mod tests {
         plain.remote_ext_ui.store(false, Ordering::Relaxed);
         plain.mobile_ext_ui.store(false, Ordering::Relaxed);
         assert!(over_tailnet(&plain, method::ACP_AGENTS));
+        assert!(!over_tailnet(&plain, method::ACP_STATE));
         for m in [
             method::ACP_START,
             method::ACP_STEER,
