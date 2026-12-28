@@ -566,10 +566,28 @@ impl Daemon {
         let mut last_read = Instant::now();
         let mut reports = ReportScan::new(ReportScan::STATUS);
         let mut resumes = ReportScan::new(ReportScan::RESUME);
+        let mut notices = [
+            ReportScan::new(b"]9;"),
+            ReportScan::new(b"]99;"),
+            ReportScan::new(b"]777;"),
+        ];
         let mut cached_group: Option<u32> = None;
         let mut last_pgrp_at = Instant::now() - PGRP_THROTTLE;
         let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> (Option<u32>, bool) {
-            let has_report = reports.read(chunk) | resumes.read(chunk);
+            // A standalone notification needs the same fresh inner group as
+            // a report. Advance all scanners even when one marker matched.
+            let mut has_report = reports.read(chunk) | resumes.read(chunk);
+            // Skip the extra scans for ordinary output unless a marker,
+            // payload or ST terminator spans this read boundary.
+            if memchr::memchr(b']', chunk).is_some()
+                || notices
+                    .iter()
+                    .any(|n| n.open || n.esc_pending || n.tail.contains(&b']'))
+            {
+                for notice in &mut notices {
+                    has_report |= notice.read(chunk);
+                }
+            }
             let group = if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
                 let mut g = pty::foreground_of(reader);
                 cached_group = g;
@@ -1205,7 +1223,7 @@ impl Daemon {
                         let st = &mut **st;
                         st.agent.flag_attention(group, &title, &body);
                         st.agent
-                            .resolve_codex_preview(st.programs_pgrp, &st.info.programs);
+                            .resolve_codex_preview(st.agent.program_root_pgrp, &st.info.programs);
                         if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent

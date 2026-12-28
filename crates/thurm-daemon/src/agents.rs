@@ -35,6 +35,8 @@ pub struct AgentTracker {
     /// A generic OSC is an attention signal only for unstructured Codex.
     /// Keep it separate so a later turn report never clears a real request.
     codex_preview_pending: bool,
+    /// The writer of the root record, independent of named task updates.
+    pub(crate) program_root_pgrp: Option<u32>,
     since: Option<Instant>,
     hook: Option<HookState>,
     /// The pane's foreground process group, as last seen (monitor tick or hook event).
@@ -323,6 +325,11 @@ impl AgentTracker {
         let Some(plain) = &self.plain else {
             return agent.status;
         };
+        // A finished overlay can hide legacy attention from the displayed
+        // status. Keep it in the prompt gate without changing the cached screen.
+        if self.codex_preview_pending && agent.kind == "codex" && !plain.hooked {
+            return AgentStatus::NeedsInput;
+        }
         let status = if self.codex_child_leads(agent) {
             self.hidden_root
                 .as_ref()
@@ -3337,8 +3344,8 @@ mod tests {
         ] {
             let (mut t, _) = idle_codex_prompt();
             t.flag_attention(Some(1), title, body);
-            t.resolve_codex_preview(Some(1), &[codex_result()]);
             t.flag_attention(Some(1), "", "Agent turn complete");
+            t.resolve_codex_preview(Some(1), &[codex_result()]);
             t.update(
                 &thurm_config::builtin_agents(),
                 Some(&proc("codex")),

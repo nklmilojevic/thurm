@@ -5085,6 +5085,127 @@ fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state
     daemon.apply_programs(&mut st, records);
 }
 
+fn codex_quiet_status(daemon: &Daemon, pane: &Pane, fg: u32) -> AgentStatus {
+    let process = procinfo::process_info(fg).unwrap();
+    let mut st = pane.state.lock();
+    st.agent.update_without_transcript_io(
+        &daemon.agent_defs.read(),
+        Some(&process),
+        "› Ask Codex",
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    );
+    st.info.agent = st.agent.state().cloned();
+    st.info.agent.as_ref().unwrap().status
+}
+
+#[test]
+fn codex_legacy_attention_blocks_admission_under_finished_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    daemon.parse_output(&p, b"\x1b]9;Review pending\x07", Some(fg));
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=child");
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Done);
+    assert!(
+        matches!(daemon.submit_agent_prompt(pane, "must not write", 2000),
+        Err(e) if e.contains("needs input")),
+        "finished child admitted a legacy prompt"
+    );
+    assert!(!p.state.lock().agent.prompt.is_pending());
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn codex_legacy_attention_survives_a_previous_groups_seen_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    for notify_first in [true, false] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        codex_program(&daemon, &p, Some(fg + 1), "codex", "done");
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert!(p.state.lock().info.programs[0].seen);
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+        let notify = || daemon.parse_output(&p, b"\x1b]9;Review pending\x07", Some(fg));
+        if notify_first {
+            notify();
+        }
+        codex_program(&daemon, &p, Some(fg), "codex", "done:id=child");
+        if !notify_first {
+            notify();
+        }
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert_eq!(
+            codex_quiet_status(&daemon, &p, fg),
+            AgentStatus::NeedsInput,
+            "notify_first={notify_first}"
+        );
+        codex_program(&daemon, &p, Some(fg), "codex", "done");
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+        codex_program(&daemon, &p, Some(fg), "codex", "clear");
+        notify();
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::NeedsInput);
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn codex_standalone_preview_behind_pty_proxy_allows_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let inner = "stty raw -echo; exec /bin/cat";
+    #[cfg(target_os = "macos")]
+    let cmd = vec!["script", "-q", "/dev/null", "/bin/sh", "-c", inner];
+    #[cfg(not(target_os = "macos"))]
+    let cmd = vec!["script", "-q", "-c", inner, "/dev/null"];
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(cmd.into_iter().map(String::from).collect()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    let wait = |what: &str, ready: &dyn Fn(&mut PaneState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(&mut p.state.lock()) {
+            assert!(Instant::now() < deadline, "waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("inner cat", &|st| {
+        st.pty
+            .foreground_pgrp()
+            .and_then(procinfo::process_info)
+            .is_some_and(|p| p.name == "cat")
+    });
+    let fg = p.state.lock().pty.foreground_pgrp().unwrap();
+    assert_ne!(Some(fg), p.state.lock().pty.terminal_pgrp());
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    p.write(b"start\x1b]9".to_vec());
+    wait("split marker", &|st| {
+        st.term.screen_text().contains("start")
+    });
+    p.write(b";All checks passed.\x07preview".to_vec());
+    wait("standalone preview", &|st| {
+        st.term.screen_text().contains("preview")
+    });
+    p.write(b"\x1b]7501;state=done:app=codex\x07".to_vec());
+    wait("root", &|st| {
+        st.info.programs.iter().any(|r| r.id.is_empty())
+    });
+    daemon.acknowledge_programs(pane, &mut p.state.lock());
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    assert!(daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok());
+    daemon.close_pane(pane);
+}
+
 #[test]
 fn codex_completion_notification_survives_ack_and_allows_follow_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -5110,19 +5231,7 @@ fn codex_completion_notification_survives_ack_and_allows_follow_up() {
     ] {
         let (pane, fg) = setup_cat_pane(&daemon);
         let p = daemon.pane(pane).unwrap();
-        let process = procinfo::process_info(fg).unwrap();
-        let tick = || {
-            let mut st = p.state.lock();
-            st.agent.update_without_transcript_io(
-                &daemon.agent_defs.read(),
-                Some(&process),
-                "› Ask Codex",
-                Duration::from_secs(5),
-                Duration::from_secs(1),
-            );
-            st.info.agent = st.agent.state().cloned();
-            st.info.agent.as_ref().unwrap().status
-        };
+        let tick = || codex_quiet_status(&daemon, &p, fg);
         tick();
         if !order.contains(&"delay") {
             codex_program(&daemon, &p, Some(fg), "codex", "working");

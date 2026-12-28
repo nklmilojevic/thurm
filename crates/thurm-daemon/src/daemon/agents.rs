@@ -308,13 +308,17 @@ impl Daemon {
     /// Like [`Daemon::sync_programs`], without notifications. Returns whether the agent state
     /// changed.
     pub(super) fn apply_programs(&self, st: &mut PaneState, records: Vec<ProgramRecord>) -> bool {
-        // A child update can expose an old root result without reporting a new one.
-        let fresh_root = st.agent.prompt.tracking_first_codex()
-            && records
-                .iter()
-                .find(|r| r.id.is_empty() && !r.seen)
-                .is_some_and(|root| !st.info.programs.contains(root));
-        st.agent.resolve_codex_preview(st.programs_pgrp, &records);
+        // Reports are snapshots. A named task can expose an old root or
+        // outlive its writer. Acknowledging a result only changes its seen bit.
+        let root = records.iter().find(|r| r.id.is_empty());
+        let fresh_root = root.is_some_and(|r| !r.seen && !st.info.programs.contains(r));
+        if root.is_none() {
+            st.agent.program_root_pgrp = None;
+        } else if fresh_root {
+            st.agent.program_root_pgrp = st.programs_pgrp;
+        }
+        st.agent
+            .resolve_codex_preview(st.agent.program_root_pgrp, &records);
         st.info.programs = records;
         st.info.progress = st
             .osc_progress
