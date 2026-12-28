@@ -124,6 +124,64 @@ extension AgentChatRedesignTests {
         }
     }
 
+    func testEditingCannotRedirectACompletedTurnAfterAcknowledgement() throws {
+        enum Change: CaseIterable { case move, remove, reconnect, save, pause }
+        let store = AgentStreamStore.shared
+        store.isConnected = { _ in true }
+        for change in Change.allCases {
+            var info = try busyPane()
+            let pane = info.key
+            defer { store.clearPane(pane) }
+            var epoch = 1
+            store.connectionEpoch = { _ in epoch }
+            var sent: [String] = []
+            var reply: (@MainActor @Sendable (Any?) -> Void)?
+            store.requestAsync = { request, _, _, completion in
+                let payload = (request as? [String: Any])?["AgentPrompt"] as? [String: Any]
+                sent.append(payload?["text"] as? String ?? "")
+                reply = completion
+            }
+            store.notePaneInfoUpdated(info)
+            store.sendPrompt(pane: pane, text: "First", attachments: []) { _ in }
+            let ack = try XCTUnwrap(reply)
+            for text in ["A", "B", "C"] {
+                XCTAssertTrue(store.queuePrompt(pane: pane, text: text, attachments: []))
+            }
+            info.agent?.status = .done
+            store.notePaneInfoUpdated(info)
+            store.setEditingQueuedPrompt(true, for: pane)
+            ack(["AgentPrompt": "Submitted"])
+            XCTAssertEqual(sent, ["First"])
+            let items = store.promptQueue(for: pane).items
+            let head = try XCTUnwrap(items.first)
+            switch change {
+            case .move:
+                let last = try XCTUnwrap(items.last)
+                store.moveQueuedPrompt(id: last.id, direction: .up, for: pane)
+                store.moveQueuedPrompt(id: last.id, direction: .up, for: pane)
+                XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["C", "A", "B"])
+            case .remove:
+                store.removeQueuedPrompt(id: head.id, for: pane)
+            case .reconnect:
+                epoch += 1
+                store.notePaneInfoUpdated(info)
+            case .save:
+                XCTAssertTrue(store.updateQueuedPrompt(id: head.id, text: "Revised A", for: pane))
+            case .pause:
+                store.pauseQueue(for: pane)
+            }
+            store.setEditingQueuedPrompt(false, for: pane)
+            XCTAssertEqual(sent, change == .save ? ["First", "Revised A"] : ["First"], "\(change)")
+            if change == .move {
+                // A new completion can dispatch from the reordered queue exactly once.
+                info.agent?.turns = 2
+                store.notePaneInfoUpdated(info)
+                store.notePaneInfoUpdated(info)
+                XCTAssertEqual(sent, ["First", "C"])
+            }
+        }
+    }
+
     func testReviewDeferredReadinessCannotCrossSessionsOrReplaceTheWaitingItem() throws {
         enum Scenario: CaseIterable {
             case replacement, removedHead, permission, failedSend, disconnected

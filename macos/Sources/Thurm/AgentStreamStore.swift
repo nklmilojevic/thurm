@@ -665,8 +665,8 @@ final class AgentStreamStore: ObservableObject {
     private var activeSendTokens: [PaneKey: Set<UUID>] = [:]
     private var queueDrainGeneration: [PaneKey: UInt64] = [:]
     private var editingQueuePanes: Set<PaneKey> = []
-    private enum DeferredQueueDrain: Equatable {
-        case editing
+    private enum DeferredQueueDrain {
+        case editing(head: UUID, generation: UInt64, epoch: Int, allowErrorStatus: Bool)
         case awaitingReply(token: UUID, head: UUID)
     }
     private var deferredQueueDrains: [PaneKey: DeferredQueueDrain] = [:]
@@ -2112,24 +2112,29 @@ final class AgentStreamStore: ObservableObject {
         } else {
             let wasEditing = editingQueuePanes.remove(pane) != nil
             livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
-            if wasEditing, deferredQueueDrains[pane] == .editing {
+            if wasEditing, case let .editing(head, generation, epoch, allowError) = deferredQueueDrains[pane] {
                 deferredQueueDrains.removeValue(forKey: pane)
-                resumeDeferredDrain(for: pane, allowErrorStatus: true)
+                resumeDeferredDrain(for: pane, head: head, generation: generation,
+                                    epoch: epoch, allowErrorStatus: allowError)
             }
         }
     }
 
-    private func resumeDeferredDrain(for pane: PaneKey, allowErrorStatus: Bool = false) {
+    private func resumeDeferredDrain(
+        for pane: PaneKey, head: UUID, generation: UInt64, epoch: Int, allowErrorStatus: Bool = false
+    ) {
         guard isConnected(pane.host),
+              connectionEpoch(pane.host) == epoch,
+              (queueDrainGeneration[pane] ?? 0) == generation,
               let agent = resolvedPaneInfo(for: pane)?.agent,
               agent.permission == nil,
               agent.status == .idle || agent.status == .done || (allowErrorStatus && agent.status == .error),
-              let queue = promptQueues[pane], !queue.isEmpty, !queue.isPaused,
+              let queue = promptQueues[pane], queue.first?.id == head, !queue.isPaused,
               !Self.identitiesConflict(
                 boundKind: queue.boundAgentKind, boundSession: queue.boundSessionId,
                 incomingKind: agent.kind, incomingSession: Self.normalizedIdentity(agent.sessionId)
               ) else { return }
-        drainQueuedPromptIfReady(for: pane)
+        drainQueuedPromptIfReady(for: pane, allowErrorStatus: allowErrorStatus)
     }
 
     func canResumeQueue(for pane: PaneKey) -> Bool {
@@ -2291,7 +2296,7 @@ final class AgentStreamStore: ObservableObject {
         if let agent = freshInfo.agent,
            agent.permission == nil,
            agent.status == .idle || agent.status == .done || agent.status == .error {
-            drainQueuedPromptIfReady(for: pane)
+            drainQueuedPromptIfReady(for: pane, allowErrorStatus: true)
         }
     }
 
@@ -2478,10 +2483,15 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    private func drainQueuedPromptIfReady(for pane: PaneKey) {
-        // Finishing an edit can resume an actual drain, but cannot create one.
+    private func drainQueuedPromptIfReady(for pane: PaneKey, allowErrorStatus: Bool = false) {
+        // Finishing an edit can resume this head, never transfer a completed turn
+        // to a different item after a reorder, removal or reconnect.
         if editingQueuePanes.contains(pane) {
-            deferredQueueDrains[pane] = .editing
+            guard let head = promptQueues[pane]?.first?.id else { return }
+            deferredQueueDrains[pane] = .editing(
+                head: head, generation: queueDrainGeneration[pane] ?? 0,
+                epoch: connectionEpoch(pane.host), allowErrorStatus: allowErrorStatus
+            )
             return
         }
         guard isConnected(pane.host),
@@ -2641,11 +2651,8 @@ final class AgentStreamStore: ObservableObject {
                        let outcome = AgentPromptSubmitOutcome(rawValue: raw) {
                         // Release the queued item's reservation before looking at the next one.
                         completion(.success(outcome))
-                        if let readyHead, outcome == .submitted || outcome == .completed,
-                           self.connectionEpoch(pane.host) == epoch,
-                           (self.queueDrainGeneration[pane] ?? 0) == generation,
-                           self.promptQueues[pane]?.first?.id == readyHead {
-                            self.resumeDeferredDrain(for: pane)
+                        if let readyHead, outcome == .submitted || outcome == .completed {
+                            self.resumeDeferredDrain(for: pane, head: readyHead, generation: generation, epoch: epoch)
                         }
                     } else if resp == nil {
                         completion(.failure(AgentStoreError(
