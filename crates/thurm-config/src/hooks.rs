@@ -1191,17 +1191,20 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("thurm hook '$ $(false) {}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(dir.join("thurm"))
-            .unwrap()
-            .write_all(b"#!/bin/sh\nprintf '%s\\n' \"$*\"\ncat\n")
-            .unwrap();
+        let fallback = dir.join("bin");
+        std::fs::create_dir(&fallback).unwrap();
+        for (parent, marker) in [(&dir, "configured"), (&fallback, "path")] {
+            let mut helper = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(parent.join("thurm"))
+                .unwrap();
+            writeln!(helper, "#!/bin/sh\nprintf '{marker} %s\\n' \"$*\"\ncat").unwrap();
+        }
         let payload = dir.join("input");
         std::fs::write(&payload, r#"{"prompt":"$(false)"}"#).unwrap();
-        let mut paths = vec![dir.clone()];
+        let mut paths = vec![fallback];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
@@ -1235,7 +1238,10 @@ mod tests {
                     let out = match cmd.output() {
                         Ok(out) => out,
                         Err(e)
-                            if shell != "/bin/sh" && e.kind() == std::io::ErrorKind::NotFound =>
+                            if shell != "/bin/sh"
+                                && !(shell == "fish"
+                                    && std::env::var_os("THURM_TEST_REQUIRE_FISH").is_some())
+                                && e.kind() == std::io::ErrorKind::NotFound =>
                         {
                             break;
                         }
@@ -1247,7 +1253,8 @@ mod tests {
                         String::from_utf8_lossy(&out.stderr)
                     );
                     let expected = if pane {
-                        format!("agent-hook {kind} {event}\n{{\"prompt\":\"$(false)\"}}")
+                        let marker = if bin_dir { "configured" } else { "path" };
+                        format!("{marker} agent-hook {kind} {event}\n{{\"prompt\":\"$(false)\"}}")
                     } else {
                         String::new()
                     };
@@ -1256,6 +1263,60 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_install_fills_only_missing_codex_events() {
+        let codex = &AGENTS[1];
+        let path = std::env::temp_dir().join(format!("thurm-partial-hooks-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let settings = path.join("hooks.json");
+        let trusted = json!({
+            "type":"command", "command":posix_command("codex", "stop"), "timeout":17
+        });
+        let original = json!({"hooks":{"Stop":[{"hooks":[trusted.clone()]}]}});
+        std::fs::write(&settings, original.to_string()).unwrap();
+        assert!(ensure_at(codex, &settings).unwrap());
+        let updated = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(installed(codex, &updated), codex.events.len());
+        let value: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(value["hooks"]["Stop"], original["hooks"]["Stop"]);
+        assert!(!ensure_at(codex, &settings).unwrap());
+        assert_eq!(write_at(codex, &settings, true).unwrap(), Written::Changed);
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let stop = &value["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(stop["command"], command("codex", "stop"));
+        assert_eq!(stop["timeout"], 17);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn filtered_groups_cannot_satisfy_default_hook_installation() {
+        for agent in [&AGENTS[0], &AGENTS[1]] {
+            let mut root: Value = serde_json::from_str(&apply(agent, "", true).unwrap()).unwrap();
+            let start = &mut root["hooks"]["SessionStart"][0];
+            start["matcher"] = json!("resume");
+            let user = json!({"type":"command", "command":"echo hello"});
+            start["hooks"][0]["timeout"] = json!(11);
+            start["hooks"][0]["command"] = json!(posix_command(agent.kind, "session-start"));
+            start["hooks"].as_array_mut().unwrap().push(user.clone());
+            let filtered = root.to_string();
+            assert_eq!(installed(agent, &filtered), agent.events.len() - 1);
+            let installed_text = apply(agent, &filtered, true).unwrap();
+            let updated: Value = serde_json::from_str(&installed_text).unwrap();
+            let groups = updated["hooks"]["SessionStart"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0], json!({"matcher":"resume", "hooks":[user]}));
+            assert!(groups[1].get("matcher").is_none());
+            assert_eq!(groups[1]["hooks"][0]["timeout"], 11);
+            assert_eq!(
+                groups[1]["hooks"][0]["command"],
+                command(agent.kind, "session-start")
+            );
+            assert_eq!(installed(agent, &installed_text), agent.events.len());
+            assert_eq!(apply(agent, &installed_text, true).unwrap(), installed_text);
+        }
     }
 
     #[test]

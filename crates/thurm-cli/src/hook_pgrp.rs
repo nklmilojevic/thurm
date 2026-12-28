@@ -377,7 +377,8 @@ mod tests {
         let chain = [
             p(10, Some(PANE_TTY), Some(10), false),
             agent(10, Some(PANE_TTY), Some(10)),
-            p(20, None, None, false),
+            // PID 4 is the daemon itself, in the outer terminal.
+            p(30, Some(200), Some(30), false),
             agent(30, Some(200), Some(30)),
         ];
         let lookup = |pid: u32| {
