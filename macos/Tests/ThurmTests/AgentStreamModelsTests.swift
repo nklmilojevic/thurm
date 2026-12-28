@@ -518,6 +518,48 @@ final class AgentStreamModelsTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstRowReplacementExcludesCappedAppendsAndHistoryPages() {
+        let stream = PaneAgentStream(maxItems: 3)
+        func tool(_ seq: UInt64) -> AgentItem {
+            AgentItem(seq: seq, kind: .toolCall(callId: "t-\(seq)", name: "Bash", summary: "pwd", detail: nil, isDiff: false))
+        }
+        func delta(_ items: [AgentItem], reset: Bool = false) {
+            stream.applyDelta(AgentStreamDelta(
+                pane: 1, supported: true, agentKind: "codex", sessionId: "s", reset: reset,
+                items: items, hasMore: false, totalItems: items.last?.seq ?? 0
+            ))
+        }
+        func snapshot(_ items: [AgentItem], prepend: Bool = false) {
+            stream.applySnapshot(AgentStreamSnapshot(
+                pane: 1, supported: true, agentKind: "codex", sessionId: "s",
+                items: items, hasMore: false, totalItems: items.last?.seq ?? 0
+            ), prepend: prepend)
+        }
+
+        snapshot([AgentItem(seq: 1, kind: .assistant(text: "Earlier")), tool(2), tool(3)])
+        XCTAssertEqual(stream.displayItems.count, 2)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 0)
+        for seq in UInt64(4)...6 {
+            let first = stream.displayItems.first?.id
+            delta([tool(seq)])
+            XCTAssertEqual(stream.displayItems.count, 1)
+            XCTAssertNotEqual(stream.displayItems.first?.id, first)
+            XCTAssertEqual(stream.firstRowReplacementGeneration, 0)
+        }
+
+        snapshot([tool(10)])
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 1)
+        snapshot([tool(10), tool(11)])
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 1)
+        snapshot([tool(9)], prepend: true)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 1)
+        delta([tool(20)], reset: true)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 2)
+        delta([tool(20)], reset: true)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 2)
+    }
+
+    @MainActor
     func testApplySnapshotPreservesHigherSeqLiveDeltasWhileDetectingTrueTruncation() {
         // 1. Live deltas arriving before the initial snapshot must be preserved when the lagging
         //    snapshot has a smaller totalItems than the live delta's seq.

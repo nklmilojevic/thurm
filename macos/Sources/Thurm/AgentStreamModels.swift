@@ -2488,6 +2488,9 @@ final class PaneAgentStream: ObservableObject {
     private(set) var displayItemsRevision: UInt64 = 0
     /// Monotonic counter bumped only on full `rebuildDerivedViews` (snapshot, reset, or trim).
     private(set) var displayItemsRebuildGeneration: UInt64 = 0
+    /// Only a snapshot or reset delta that replaces an existing first row
+    /// invalidates its layout. Appending at the history cap can also move the head.
+    private(set) var firstRowReplacementGeneration: UInt64 = 0
 
     /// Returns the smallest `displayItems` index mutated strictly after `revision` within the
     /// current `displayItemsRebuildGeneration`, or `nil` if the caller must perform a full scan.
@@ -2761,7 +2764,7 @@ final class PaneAgentStream: ObservableObject {
         return minMutatedDisplayIdx
     }
 
-    private func rebuildDerivedViews(from nextItems: [AgentItem]) {
+    private func rebuildDerivedViews(from nextItems: [AgentItem], replacing: Bool) {
         var nextTimeline: [AgentTimelineEntry] = []
         nextTimeline.reserveCapacity(nextItems.count)
         var nextDisplay: [AgentChatDisplayItem] = []
@@ -2784,6 +2787,9 @@ final class PaneAgentStream: ObservableObject {
         derivedOpenTools = nextOpenTools
         attachmentsBySeq = nextAttachments
         timeline = nextTimeline
+        if replacing, let old = displayItems.first, let new = nextDisplay.first, old.id != new.id {
+            firstRowReplacementGeneration &+= 1
+        }
         displayItems = nextDisplay
         displayItemsRevision &+= 1
         displayItemsRebuildGeneration &+= 1
@@ -3015,7 +3021,7 @@ final class PaneAgentStream: ObservableObject {
         if items != nextItems {
             objectWillChange.send()
             items = nextItems
-            rebuildDerivedViews(from: nextItems)
+            rebuildDerivedViews(from: nextItems, replacing: !prepend)
             if !prepend {
                 liveUpdateRevision &+= 1
             }
@@ -3101,7 +3107,7 @@ final class PaneAgentStream: ObservableObject {
             if let fresh = incrementalAppended {
                 appendDerivedViews(fresh)
             } else {
-                rebuildDerivedViews(from: items)
+                rebuildDerivedViews(from: items, replacing: delta.reset)
             }
             liveUpdateRevision &+= 1
         }
