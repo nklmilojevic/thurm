@@ -1999,7 +1999,10 @@ final class AgentStreamStore: ObservableObject {
     private func setPromptQueue(_ queue: AgentPanePromptQueue, for pane: PaneKey) {
         var normalized = queue
         normalized.reservedInFlightCount = activeReservedInFlightCount(for: pane)
-        if normalized.isEmpty { deferredQueueDrains.removeValue(forKey: pane) }
+        // A reorder away and back must not revive an earlier completion.
+        if normalized.isEmpty || normalized.isPaused || normalized.first?.id != promptQueues[pane]?.first?.id {
+            deferredQueueDrains.removeValue(forKey: pane)
+        }
         if normalized.isEmpty && normalized.unconfirmedDeliveryMessage == nil && normalized.reservedInFlightCount == 0 {
             promptQueues.removeValue(forKey: pane)
             queuedPrompts.removeValue(forKey: pane)

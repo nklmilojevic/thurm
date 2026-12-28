@@ -125,7 +125,7 @@ extension AgentChatRedesignTests {
     }
 
     func testEditingCannotRedirectACompletedTurnAfterAcknowledgement() throws {
-        enum Change: CaseIterable { case move, remove, reconnect, save, pause }
+        enum Change: CaseIterable { case move, moveBack, moveBackBeforeReply, remove, reconnect, save, pause }
         let store = AgentStreamStore.shared
         store.isConnected = { _ in true }
         for change in Change.allCases {
@@ -150,16 +150,21 @@ extension AgentChatRedesignTests {
             info.agent?.status = .done
             store.notePaneInfoUpdated(info)
             store.setEditingQueuedPrompt(true, for: pane)
-            ack(["AgentPrompt": "Submitted"])
-            XCTAssertEqual(sent, ["First"])
             let items = store.promptQueue(for: pane).items
             let head = try XCTUnwrap(items.first)
+            if change != .moveBackBeforeReply { ack(["AgentPrompt": "Submitted"]) }
+            XCTAssertEqual(sent, ["First"])
             switch change {
-            case .move:
+            case .move, .moveBack, .moveBackBeforeReply:
                 let last = try XCTUnwrap(items.last)
                 store.moveQueuedPrompt(id: last.id, direction: .up, for: pane)
                 store.moveQueuedPrompt(id: last.id, direction: .up, for: pane)
                 XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["C", "A", "B"])
+                if change != .move {
+                    store.moveQueuedPrompt(id: last.id, direction: .down, for: pane)
+                    XCTAssertEqual(store.promptQueue(for: pane).first?.id, head.id)
+                    if change == .moveBackBeforeReply { ack(["AgentPrompt": "Submitted"]) }
+                }
             case .remove:
                 store.removeQueuedPrompt(id: head.id, for: pane)
             case .reconnect:
