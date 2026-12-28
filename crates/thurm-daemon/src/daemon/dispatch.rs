@@ -2001,9 +2001,9 @@ impl Daemon {
                     }
                     st.pending_osc52_read = None;
                     st.term.clipboard_reply(&text);
-                    Ok::<_, String>(st.term.drain_events())
+                    Ok::<_, String>(st.term.drain_events_with_root_writes())
                 })??;
-                if !events.is_empty() {
+                if !events.0.is_empty() {
                     let pane = self.pane(pane).ok_or("pane vanished")?;
                     let epoch = pane.lens_epoch.load(Ordering::Acquire);
                     self.handle_term_events(&pane, events, epoch);

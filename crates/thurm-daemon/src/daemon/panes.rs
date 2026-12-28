@@ -380,6 +380,7 @@ impl Daemon {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: ProgramResumeState::with_token(resume_token),
                 pending_input: None,
                 pending_waits: 0,
@@ -423,6 +424,8 @@ impl Daemon {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
         let initial_size = p.info.size;
+        let mut agent = AgentTracker::with_titles(self.config.read().agents.session_titles);
+        agent.program_root_pgrp = p.program_root_pgrp;
         let pane = Arc::new(Pane {
             id,
             agent_stream: Mutex::new(None),
@@ -477,7 +480,7 @@ impl Daemon {
                 size_held_by: None,
                 size_claimed_by: None,
                 size_requested_by: Vec::new(),
-                agent: AgentTracker::with_titles(self.config.read().agents.session_titles),
+                agent,
                 osc_cwd: p.osc_cwd,
                 command_started: None,
                 command_line: None,
@@ -566,10 +569,28 @@ impl Daemon {
         let mut last_read = Instant::now();
         let mut reports = ReportScan::new(ReportScan::STATUS);
         let mut resumes = ReportScan::new(ReportScan::RESUME);
+        let mut notices = [
+            ReportScan::new(b"]9;"),
+            ReportScan::new(b"]99;"),
+            ReportScan::new(b"]777;"),
+        ];
         let mut cached_group: Option<u32> = None;
         let mut last_pgrp_at = Instant::now() - PGRP_THROTTLE;
         let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> (Option<u32>, bool) {
-            let has_report = reports.read(chunk) | resumes.read(chunk);
+            // A standalone notification needs the same fresh inner group as
+            // a report. Advance all scanners even when one marker matched.
+            let mut has_report = reports.read(chunk) | resumes.read(chunk);
+            // Skip the extra scans for ordinary output unless a marker,
+            // payload or ST terminator spans this read boundary.
+            if memchr::memchr(b']', chunk).is_some()
+                || notices
+                    .iter()
+                    .any(|n| n.open || n.esc_pending || n.tail.contains(&b']'))
+            {
+                for notice in &mut notices {
+                    has_report |= notice.read(chunk);
+                }
+            }
             let group = if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
                 let mut g = pty::foreground_of(reader);
                 cached_group = g;
@@ -901,7 +922,7 @@ impl Daemon {
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
                 let snap_lens_epoch = pane.lens_epoch.load(Ordering::Acquire);
-                let mut events = st.term.drain_events();
+                let (mut events, writes) = st.term.drain_events_with_root_writes();
                 if let Some(ref surviving) = cleared_surviving_blocks {
                     events.retain(|ev| match ev {
                         TermEvent::CommandLensReady(snap) => surviving.contains(&snap.block_id),
@@ -909,7 +930,7 @@ impl Daemon {
                     });
                 }
                 (
-                    events,
+                    (events, writes),
                     pending_attach,
                     quiet,
                     has_agent_subs,
@@ -1099,9 +1120,10 @@ impl Daemon {
     pub(super) fn handle_term_events(
         &self,
         pane: &Arc<Pane>,
-        events: Vec<TermEvent>,
+        (events, root_writes): (Vec<TermEvent>, Vec<bool>),
         snap_lens_epoch: u64,
     ) {
+        let mut root_writes = root_writes.into_iter();
         if events.is_empty() {
             return;
         }
@@ -1201,7 +1223,11 @@ impl Daemon {
                     }
                     TermEvent::Notify { title, body } => {
                         let st = guard.get_or_insert_with(|| pane.state.lock());
-                        st.agent.flag_attention();
+                        let group = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
+                        let st = &mut **st;
+                        st.agent.flag_attention(group, &title, &body);
+                        st.agent
+                            .resolve_codex_preview(st.agent.program_root_pgrp, &st.info.programs);
                         if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent
@@ -1346,6 +1372,9 @@ impl Daemon {
                         let st = guard.get_or_insert_with(|| pane.state.lock());
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
+                        if root_writes.next() == Some(true) {
+                            st.agent.program_root_pgrp = st.programs_pgrp;
+                        }
                         if quiet {
                             self.apply_programs(st, records);
                         } else {

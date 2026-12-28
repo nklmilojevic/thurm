@@ -565,6 +565,8 @@ pub struct Terminal {
     sync_since: Option<Instant>,
     alt_screen: bool,
     events: Vec<TermEvent>,
+    // One entry per pending ProgramStatus event, in the same order.
+    program_root_writes: Vec<bool>,
     /// Selection selector of a pending OSC 52 clipboard read.
     clipboard_load: Option<char>,
     /// What programs reported about themselves (OSC 7501).
@@ -1419,6 +1421,7 @@ impl Terminal {
             sync_since: None,
             alt_screen: false,
             events: Vec::new(),
+            program_root_writes: Vec::new(),
             clipboard_load: None,
             programs: ProgramStatus::default(),
             size,
@@ -2531,7 +2534,18 @@ impl Terminal {
     }
 
     pub fn drain_events(&mut self) -> Vec<TermEvent> {
+        self.program_root_writes.clear();
         std::mem::take(&mut self.events)
+    }
+
+    /// Daemon-only attribution for OSC 7501. An identical root write and a
+    /// child-only update can produce indistinguishable record snapshots.
+    #[doc(hidden)]
+    pub fn drain_events_with_root_writes(&mut self) -> (Vec<TermEvent>, Vec<bool>) {
+        (
+            std::mem::take(&mut self.events),
+            std::mem::take(&mut self.program_root_writes),
+        )
     }
 
     fn collect_events(&mut self) {
@@ -2568,11 +2582,14 @@ impl Terminal {
             self.events.push(TermEvent::Progress(p));
         }
         let mut programs_changed = false;
+        let mut root_written = false;
         for report in programs {
+            root_written |=
+                matches!(&report, crate::program_status::Report::Set(r) if r.id.is_empty());
             programs_changed |= self.programs.apply(report);
         }
         if programs_changed {
-            self.program_status_changed();
+            self.program_status_changed(root_written);
         }
         for text in clipboard {
             self.events.push(TermEvent::ClipboardStore(text));
@@ -3056,7 +3073,7 @@ impl Terminal {
                 }
                 self.events.push(TermEvent::PromptStart);
                 if self.programs.prompt_started() {
-                    self.program_status_changed();
+                    self.program_status_changed(false);
                 }
             }
             OscEvent::InputStart => {
@@ -5301,7 +5318,8 @@ impl Terminal {
         });
     }
 
-    fn program_status_changed(&mut self) {
+    fn program_status_changed(&mut self, root_written: bool) {
+        self.program_root_writes.push(root_written);
         self.events
             .push(TermEvent::ProgramStatus(self.programs.records()));
     }
@@ -7586,7 +7604,7 @@ impl Terminal {
         let saved_mode_2031 = self.vt.mode(vt::mode(2031, false));
         let saved_mode_2027 = self.vt.mode(vt::mode(2027, false));
         let saved_mode_2026 = self.vt.mode(M_SYNC);
-        let saved_events = std::mem::take(&mut self.events);
+        let (saved_events, saved_writes) = self.drain_events_with_root_writes();
         let saved_filter = std::mem::take(&mut self.filter);
         let saved_osc = std::mem::take(&mut self.osc);
         let saved_scroll_hint = self.scroll_hint.take();
@@ -7740,6 +7758,7 @@ impl Terminal {
         self.title = saved_title;
         self.titles = saved_titles;
         self.events = saved_events;
+        self.program_root_writes = saved_writes;
 
         if !saved_pwd.is_empty() {
             let clean_pwd = saved_pwd.replace(['\x07', '\x1b'], "");

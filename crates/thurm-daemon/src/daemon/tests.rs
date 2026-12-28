@@ -5076,13 +5076,311 @@ fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state
         .advance(format!("\x1b]7501;state={state}:app={app}\x07").as_bytes());
     // Consume the synthetic report under the pane lock. Otherwise the PTY
     // reader can replay an older Idle event when cat echoes the prompt.
-    let mut events = st.term.drain_events();
+    let (mut events, writes) = st.term.drain_events_with_root_writes();
     assert_eq!(events.len(), 1);
     let Some(TermEvent::ProgramStatus(records)) = events.pop() else {
         panic!("expected an OSC 7501 program status event");
     };
     st.programs_pgrp = group;
+    if writes == [true] {
+        st.agent.program_root_pgrp = group;
+    }
     daemon.apply_programs(&mut st, records);
+}
+
+fn codex_quiet_status(daemon: &Daemon, pane: &Pane, fg: u32) -> AgentStatus {
+    let process = procinfo::process_info(fg).unwrap();
+    let mut st = pane.state.lock();
+    st.agent.update_without_transcript_io(
+        &daemon.agent_defs.read(),
+        Some(&process),
+        "› Ask Codex",
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    );
+    st.info.agent = st.agent.state().cloned();
+    st.info.agent.as_ref().unwrap().status
+}
+
+#[test]
+fn codex_identical_root_write_replaces_owner_but_preserves_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    for approval in [false, true] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let done = b"\x1b]7501;state=done:app=codex\x07";
+        codex_quiet_status(&daemon, &p, fg);
+        daemon.parse_output(&p, done, Some(fg + 1));
+        let old = p.state.lock().info.programs.clone();
+        if approval {
+            daemon.parse_output(&p, b"\x1b]9;Approval requested: run tests\x07", Some(fg));
+        }
+        daemon.parse_output(&p, done, Some(fg));
+        assert_eq!(p.state.lock().info.programs, old);
+        assert_eq!(p.state.lock().agent.program_root_pgrp, Some(fg));
+        if approval {
+            assert!(
+                matches!(daemon.submit_agent_prompt(pane, "must not write", 2000),
+                Err(e) if e.contains("needs input")),
+                "unseen root bypassed the approval"
+            );
+        }
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        daemon.parse_output(&p, b"\x1b]9;All checks passed.\x07", Some(fg));
+        let status = codex_quiet_status(&daemon, &p, fg);
+        assert_eq!(
+            status,
+            if approval {
+                AgentStatus::NeedsInput
+            } else {
+                AgentStatus::Idle
+            }
+        );
+        assert_eq!(
+            daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok(),
+            !approval
+        );
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn codex_root_handoff_preserves_writer_independently_of_last_child() {
+    let dir = tempfile::tempdir().unwrap();
+    for (legacy, seen) in [(false, true), (false, false), (true, true), (true, false)] {
+        let source = codex_cat_daemon(dir.path());
+        let (pane, fg) = setup_cat_pane(&source);
+        let p = source.pane(pane).unwrap();
+        source.parse_output(&p, b"\x1b]7501;state=done:app=codex\x07", Some(fg));
+        if seen {
+            source.acknowledge_programs(pane, &mut p.state.lock());
+        }
+        let child = if legacy { fg } else { fg + 1 };
+        source.parse_output(
+            &p,
+            b"\x1b]7501;state=done:app=codex:id=child\x07",
+            Some(child),
+        );
+        if seen {
+            source.acknowledge_programs(pane, &mut p.state.lock());
+        }
+        assert!(source.quiesce_readers(Duration::from_secs(2), Duration::from_secs(5)));
+        let mut json = serde_json::to_value(source.handoff(-1, false, None)).unwrap();
+        assert_eq!(json["panes"][0]["program_root_pgrp"], fg);
+        if legacy {
+            json["panes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("program_root_pgrp");
+        }
+        let mut handoff: crate::upgrade::Handoff = serde_json::from_value(json).unwrap();
+        // Give the adopter its own descriptor for the same isolated PTY.
+        let entry = &mut handoff.panes[0];
+        entry.fd = unsafe { libc::fcntl(entry.fd, libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(entry.fd >= 0);
+        let adopted = codex_cat_daemon(dir.path());
+        adopted.adopt(handoff);
+        let q = adopted.pane(pane).unwrap();
+        assert_eq!(q.state.lock().programs_pgrp, Some(child));
+        assert_eq!(
+            q.state.lock().agent.program_root_pgrp,
+            (!legacy).then_some(fg)
+        );
+        adopted.acknowledge_programs(pane, &mut q.state.lock());
+        assert_eq!(codex_quiet_status(&adopted, &q, fg), AgentStatus::Idle);
+        adopted.parse_output(&q, b"\x1b]9;All checks passed.\x07", Some(fg));
+        let status = codex_quiet_status(&adopted, &q, fg);
+        assert_eq!(
+            status,
+            if legacy {
+                AgentStatus::NeedsInput
+            } else {
+                AgentStatus::Idle
+            }
+        );
+        assert_eq!(
+            adopted.submit_agent_prompt(pane, "follow up", 2000).is_ok(),
+            !legacy
+        );
+        adopted.close_pane(pane);
+        source.resume_readers();
+        source.close_pane(pane);
+    }
+}
+
+#[test]
+fn codex_legacy_attention_blocks_admission_under_finished_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    daemon.parse_output(&p, b"\x1b]9;Review pending\x07", Some(fg));
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=child");
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Done);
+    assert!(
+        matches!(daemon.submit_agent_prompt(pane, "must not write", 2000),
+        Err(e) if e.contains("needs input")),
+        "finished child admitted a legacy prompt"
+    );
+    assert!(!p.state.lock().agent.prompt.is_pending());
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn codex_legacy_attention_survives_a_previous_groups_seen_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    for notify_first in [true, false] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        codex_program(&daemon, &p, Some(fg + 1), "codex", "done");
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert!(p.state.lock().info.programs[0].seen);
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+        let notify = || daemon.parse_output(&p, b"\x1b]9;Review pending\x07", Some(fg));
+        if notify_first {
+            notify();
+        }
+        codex_program(&daemon, &p, Some(fg), "codex", "done:id=child");
+        if !notify_first {
+            notify();
+        }
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert_eq!(
+            codex_quiet_status(&daemon, &p, fg),
+            AgentStatus::NeedsInput,
+            "notify_first={notify_first}"
+        );
+        codex_program(&daemon, &p, Some(fg), "codex", "done");
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+        codex_program(&daemon, &p, Some(fg), "codex", "clear");
+        notify();
+        assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::NeedsInput);
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn codex_standalone_preview_behind_pty_proxy_allows_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let inner = "stty raw -echo; exec /bin/cat";
+    #[cfg(target_os = "macos")]
+    let cmd = vec!["script", "-q", "/dev/null", "/bin/sh", "-c", inner];
+    #[cfg(not(target_os = "macos"))]
+    let cmd = vec!["script", "-q", "-c", inner, "/dev/null"];
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(cmd.into_iter().map(String::from).collect()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    let wait = |what: &str, ready: &dyn Fn(&mut PaneState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(&mut p.state.lock()) {
+            assert!(Instant::now() < deadline, "waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("inner cat", &|st| {
+        st.pty
+            .foreground_pgrp()
+            .and_then(procinfo::process_info)
+            .is_some_and(|p| p.name == "cat")
+    });
+    let fg = p.state.lock().pty.foreground_pgrp().unwrap();
+    assert_ne!(Some(fg), p.state.lock().pty.terminal_pgrp());
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    p.write(b"start\x1b]9".to_vec());
+    wait("split marker", &|st| {
+        st.term.screen_text().contains("start")
+    });
+    p.write(b";All checks passed.\x07preview".to_vec());
+    wait("standalone preview", &|st| {
+        st.term.screen_text().contains("preview")
+    });
+    p.write(b"\x1b]7501;state=done:app=codex\x07".to_vec());
+    wait("root", &|st| {
+        st.info.programs.iter().any(|r| r.id.is_empty())
+    });
+    daemon.acknowledge_programs(pane, &mut p.state.lock());
+    assert_eq!(codex_quiet_status(&daemon, &p, fg), AgentStatus::Idle);
+    assert!(daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok());
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn codex_completion_notification_survives_ack_and_allows_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    const PREVIEW: &str = "\x1b]9;All checks passed.\x07";
+    const DONE: &str = "\x1b]7501;state=done:app=codex\x1b\\";
+    let combined = format!("{PREVIEW}{DONE}");
+    for order in [
+        &[PREVIEW, "delay", DONE, "ack"][..],
+        &[PREVIEW, DONE, "ack", PREVIEW, DONE, "ack", PREVIEW],
+        &[PREVIEW, PREVIEW, DONE, "ack", PREVIEW],
+        &[DONE, "ack", PREVIEW, PREVIEW],
+        &[PREVIEW, DONE, "ack"],
+        &[DONE, "ack", "delay", PREVIEW, PREVIEW],
+        &[DONE, PREVIEW, "ack"],
+        &[DONE, "ack", PREVIEW],
+        &[combined.as_str(), "ack"],
+        &[
+            "\x1b]777;notify;Codex;All checks passed.\x1b\\",
+            DONE,
+            "ack",
+        ],
+    ] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let tick = || codex_quiet_status(&daemon, &p, fg);
+        tick();
+        if !order.contains(&"delay") {
+            codex_program(&daemon, &p, Some(fg), "codex", "working");
+        }
+        for &event in order {
+            if event == "delay" {
+                // Cross several monitor observations without relying on wall time.
+                for _ in 0..10 {
+                    tick();
+                }
+                continue;
+            }
+            if event == "ack" {
+                assert_eq!(tick(), AgentStatus::Done);
+                daemon.acknowledge_programs(pane, &mut p.state.lock());
+            } else {
+                let events = {
+                    let mut st = p.state.lock();
+                    st.term.advance(event.as_bytes());
+                    st.term.drain_events_with_root_writes()
+                };
+                if event.contains("All checks") {
+                    assert!(
+                        events
+                            .0
+                            .iter()
+                            .any(|e| matches!(e, TermEvent::Notify { title, body }
+                        if matches!(title.as_str(), "" | "Codex") && body == "All checks passed."))
+                    );
+                }
+                daemon.handle_term_events(&p, events, 0);
+            }
+            tick();
+        }
+        assert_eq!(tick(), AgentStatus::Idle, "{order:?}");
+        assert!(p.state.lock().agent.state().unwrap().permission.is_none());
+        assert!(daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok());
+        daemon.close_pane(pane);
+    }
 }
 
 #[test]
@@ -6729,6 +7027,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: crate::program_resume::ProgramResumeState::default(),
                 pending_input: None,
                 pending_waits: 0,
@@ -8467,6 +8766,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: ProgramResumeState::default(),
                 pending_input: None,
                 pending_waits: 0,

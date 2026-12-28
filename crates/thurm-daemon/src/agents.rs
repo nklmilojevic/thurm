@@ -2,7 +2,8 @@
 //!
 //! Agents run in plain PTYs; we look at the pane's foreground process to recognize them and
 //! at the screen / output activity to infer whether they are working, idle or waiting for the
-//! user. Programs' own notifications (OSC 9/99/777) also flag "needs input".
+//! user. Programs' own notifications (OSC 9/99/777) also flag "needs input",
+//! except for response previews from Codex with structured turn reporting.
 //!
 //! Agents with hooks installed (`thurm hooks install`) report their state directly through
 //! `thurm agent-hook`; while the hooked agent is in the foreground that state wins over the
@@ -31,6 +32,11 @@ pub struct AgentTracker {
     pub last_kind: Option<String>,
     /// Set by a program notification; cleared when the user types.
     attention_flag: bool,
+    /// A generic OSC is an attention signal only for unstructured Codex.
+    /// Keep it separate so a later turn report never clears a real request.
+    codex_preview_pending: bool,
+    /// The writer of the root record, independent of named task updates.
+    pub(crate) program_root_pgrp: Option<u32>,
     since: Option<Instant>,
     hook: Option<HookState>,
     /// The pane's foreground process group, as last seen (monitor tick or hook event).
@@ -214,10 +220,64 @@ impl AgentTracker {
         self.current.as_ref()
     }
 
-    /// The program asked for attention (OSC notification) — sticky until user input.
-    pub fn flag_attention(&mut self) {
-        if self.current.is_some() {
+    fn codex_foreground(&self, group: Option<u32>) -> bool {
+        group.is_some_and(|g| g > 0 && Some(g) == self.fg_pgrp)
+            && self.report_owner.is_none()
+            && !self.from_program
+            && self.current.as_ref().is_some_and(|a| a.kind == "codex")
+    }
+
+    /// OSC 9 has no event type. Codex sends arbitrary response text (or
+    /// "Agent turn complete") and uses distinct labels for interactive asks.
+    pub fn flag_attention(&mut self, group: Option<u32>, title: &str, body: &str) {
+        if self.current.is_none() {
+            return;
+        }
+        if self.codex_foreground(group)
+            && matches!(title, "" | "Codex")
+            && !body.is_empty()
+            && ![
+                "Approval requested:",
+                "Approval requested by ",
+                "Codex wants to edit ",
+                "Plan mode prompt:",
+                "Question:",
+            ]
+            .iter()
+            .any(|prefix| body.starts_with(prefix))
+        {
+            if !self
+                .hook
+                .as_ref()
+                .is_some_and(|h| h.kind == "codex" && h.pgrp == group)
+            {
+                self.codex_preview_pending = true;
+            }
+        } else {
             self.attention_flag = true;
+        }
+    }
+
+    /// Check both orderings, including a result already acknowledged (seen).
+    /// Named tasks and other process groups cannot speak for the root.
+    pub fn resolve_codex_preview(
+        &mut self,
+        group: Option<u32>,
+        records: &[thurm_proto::ProgramRecord],
+    ) {
+        use thurm_proto::ProgramState;
+        if self.codex_preview_pending
+            && self.codex_foreground(group)
+            && records.iter().any(|r| {
+                r.id.is_empty()
+                    && r.app.as_deref() == Some("codex")
+                    && matches!(
+                        r.state,
+                        ProgramState::Working | ProgramState::Done | ProgramState::Error
+                    )
+            })
+        {
+            self.codex_preview_pending = false;
         }
     }
 
@@ -265,6 +325,11 @@ impl AgentTracker {
         let Some(plain) = &self.plain else {
             return agent.status;
         };
+        // A finished overlay can hide legacy attention from the displayed
+        // status. Keep it in the prompt gate without changing the cached screen.
+        if self.codex_preview_pending && agent.kind == "codex" && !plain.hooked {
+            return AgentStatus::NeedsInput;
+        }
         let status = if self.codex_child_leads(agent) {
             self.hidden_root
                 .as_ref()
@@ -286,6 +351,17 @@ impl AgentTracker {
     }
 
     pub fn prompt_admission_status(&self, agent: &AgentState) -> AgentStatus {
+        // An unseen result can mask a real question. Root ownership only
+        // resolves generic previews, never the underlying input request.
+        if agent.kind == "codex"
+            && matches!(agent.status, AgentStatus::Done | AgentStatus::Error)
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+        {
+            return AgentStatus::NeedsInput;
+        }
         if agent.kind != "codex"
             || agent.turns != 0
             || self.report_owner.is_some()
@@ -344,6 +420,7 @@ impl AgentTracker {
 
     pub fn user_input(&mut self) {
         self.attention_flag = false;
+        self.codex_preview_pending = false;
         // Whatever the keys did (answered, moved off the default choice), the prompt the
         // notification names is not certain to be showing as it was.
         if let Some(h) = &mut self.hook {
@@ -842,6 +919,9 @@ impl AgentTracker {
     /// The pane's foreground process group now, for hooks that come between monitor ticks:
     /// an agent can start and finish before the next one.
     pub fn saw_foreground(&mut self, pgrp: Option<u32>) {
+        if self.fg_pgrp != pgrp {
+            self.codex_preview_pending = false;
+        }
         self.fg_pgrp = pgrp;
     }
 
@@ -915,6 +995,17 @@ impl AgentTracker {
         } else if event != "prompt-submit" && self.prompt.awaiting_codex_session() {
             // A hook arriving after admission is not a retained resume record.
             self.prompt.interrupted();
+        }
+        if self.codex_preview_pending
+            && kind == "codex"
+            && self.codex_foreground(foreground)
+            && !self.hook.as_ref().is_some_and(|h| {
+                h.kind == kind
+                    && h.pgrp == foreground
+                    && matches!((&h.session_id, &session_id), (Some(a), Some(b)) if a != b)
+            })
+        {
+            self.codex_preview_pending = false;
         }
         if event == "session-end" {
             self.hook = None;
@@ -1340,7 +1431,17 @@ impl AgentTracker {
 
     /// Make `plain`, with the program's report over it, the current state.
     fn set(&mut self, plain: Option<AgentState>) -> Option<Option<AgentState>> {
-        let mut next = plain.clone().map(|s| self.with_program(s));
+        // Keep legacy previews out of the cached screen state so acknowledging
+        // a subsequent root result restores the underlying status immediately.
+        let mut next = plain.clone().map(|mut s| {
+            if self.codex_preview_pending && s.kind != "codex" {
+                self.codex_preview_pending = false;
+            }
+            if self.codex_preview_pending && !s.hooked {
+                s.status = AgentStatus::NeedsInput;
+            }
+            self.with_program(s)
+        });
         if let Some(state) = &mut next {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1485,7 +1586,7 @@ impl AgentTracker {
         idle: Duration,
         idle_after: Duration,
     ) -> Option<Option<AgentState>> {
-        self.fg_pgrp = fg.map(|p| p.pid);
+        self.saw_foreground(fg.map(|p| p.pid));
         let def = fg.and_then(|p| defs.iter().find(|d| d.matches(&p.name, &p.argv)));
         // Hooked agent running under a process name we don't know (a wrapper, `node …`):
         // trust the hook while the process group that sent it is in the foreground.
@@ -1569,6 +1670,7 @@ impl AgentTracker {
         self.screen_seen = seen;
         if next.is_none() {
             self.attention_flag = false;
+            self.codex_preview_pending = false;
             self.title_spun = None;
             // The next agent here is a new session.
             if self.current.is_some() {
@@ -2362,7 +2464,7 @@ mod tests {
         );
         assert_eq!(s.unwrap().unwrap().status, AgentStatus::Idle);
         // Notification makes it sticky until input.
-        t.flag_attention();
+        t.flag_attention(Some(1), "", "notice");
         let s = t.update(
             &defs,
             Some(&proc("claude")),
@@ -3212,6 +3314,179 @@ mod tests {
     fn codex_hook(t: &mut AgentTracker, event: &str) {
         t.apply_hook(Some(1), "codex", "Codex", event, Some("first".into()), None);
         t.refresh();
+    }
+
+    #[test]
+    fn codex_completion_notification_crosses_queued_submit_without_counting_a_turn() {
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "session-start");
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        t.acknowledge();
+        t.refresh();
+        assert_eq!(t.state().unwrap().status, AgentStatus::Idle);
+        t.user_answer(b"\r");
+        codex_hook(&mut t, "prompt-submit");
+        t.flag_attention(Some(1), "", "First result");
+        t.flag_attention(Some(1), "", "First result");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.state().unwrap().turns, 1);
+        t.flag_attention(Some(1), "Codex", "Second result");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Done);
+        assert_eq!(t.state().unwrap().turns, 2);
+        assert!(!t.attention_flag && !t.codex_preview_pending);
+        t.acknowledge();
+        t.refresh();
+        t.flag_attention(Some(1), "", "Second result");
+        assert!(!t.attention_flag && !t.codex_preview_pending);
+        assert_eq!(t.state().unwrap().turns, 2);
+    }
+
+    #[test]
+    fn codex_completion_notification_keeps_real_requests_and_distinct_notices() {
+        for (title, body) in [
+            ("", "Approval requested: run tests"),
+            ("Codex", "Question: choose a target"),
+            ("", "Approval requested by server"),
+            ("Codex", "Codex wants to edit file"),
+            ("", "Plan mode prompt: proceed?"),
+            ("Build", "Review required"),
+        ] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), title, body);
+            t.flag_attention(Some(1), "", "Agent turn complete");
+            t.resolve_codex_preview(Some(1), &[codex_result()]);
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "› Ask Codex",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+        }
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "permission-prompt");
+        let id = t.permission_prompt().unwrap();
+        t.flag_attention(Some(1), "", "Result");
+        t.refresh();
+        assert_eq!(t.state().unwrap().permission, Some(id));
+        assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+    }
+
+    #[test]
+    fn codex_unmatched_notification_becomes_sticky_and_never_masks_a_screen_prompt() {
+        let (mut t, _) = idle_codex_prompt();
+        let defs = thurm_config::builtin_agents();
+        let tick = |t: &mut AgentTracker, screen| {
+            t.update(
+                &defs,
+                Some(&proc("codex")),
+                screen,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            t.state().unwrap().status
+        };
+        t.flag_attention(Some(1), "", "Review pending");
+        assert_eq!(
+            tick(&mut t, "Would you like to run the following command?"),
+            AgentStatus::NeedsInput
+        );
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::NeedsInput);
+        t.user_input();
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::Idle);
+    }
+
+    fn codex_result() -> thurm_proto::ProgramRecord {
+        thurm_proto::ProgramRecord {
+            id: String::new(),
+            app: Some("codex".into()),
+            state: thurm_proto::ProgramState::Done,
+            seen: true,
+            kind: None,
+            title: None,
+            message: None,
+            progress: None,
+        }
+    }
+
+    fn codex_idle_tick(t: &mut AgentTracker) -> AgentStatus {
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "› Ask Codex",
+            Duration::from_secs(3600),
+            Duration::from_secs(1),
+        );
+        t.state().unwrap().status
+    }
+
+    #[test]
+    fn codex_completion_notification_does_not_match_stale_results() {
+        let mut child = codex_result();
+        child.id = "task".into();
+        let mut foreign = codex_result();
+        foreign.app = Some("pi".into());
+        let mut idle = codex_result();
+        idle.state = thurm_proto::ProgramState::Idle;
+        let (mut tracker, _) = idle_codex_prompt();
+        tracker.flag_attention(Some(1), "", "Unrelated");
+        tracker.resolve_codex_preview(Some(1), &[child, foreign]);
+        tracker.resolve_codex_preview(Some(1), &[idle]);
+        assert_eq!(codex_idle_tick(&mut tracker), AgentStatus::NeedsInput);
+        tracker.saw_foreground(Some(2));
+        assert_eq!(codex_idle_tick(&mut tracker), AgentStatus::Idle);
+        for group in [None, Some(0), Some(2)] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), "", "Unrelated");
+            t.resolve_codex_preview(group, &[codex_result()]);
+            assert_eq!(codex_idle_tick(&mut t), AgentStatus::NeedsInput);
+        }
+    }
+
+    #[test]
+    fn codex_completion_notification_respects_work_and_screen_questions() {
+        let (mut t, _) = idle_codex_prompt();
+        let mut root = codex_result();
+        root.seen = false;
+        root.state = thurm_proto::ProgramState::Working;
+        t.flag_attention(Some(1), "", "Previous result");
+        t.resolve_codex_preview(Some(1), &[root]);
+        for (screen, expected) in [
+            ("Running (esc to interrupt)", AgentStatus::Working),
+            (
+                "Would you like to run the following command?",
+                AgentStatus::NeedsInput,
+            ),
+            ("› Ask Codex", AgentStatus::Idle),
+        ] {
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                screen,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(t.state().unwrap().status, expected);
+        }
+    }
+
+    #[test]
+    fn codex_completion_notification_late_stop_clears_only_generic_attention() {
+        for custom in [false, true] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), "", "First result");
+            if custom {
+                t.flag_attention(Some(1), "Build", "Review needed");
+            }
+            assert_eq!(codex_idle_tick(&mut t), AgentStatus::NeedsInput);
+            codex_hook(&mut t, "stop");
+            assert_eq!(t.state().unwrap().turns, 1);
+            assert_eq!(t.attention_flag, custom);
+            assert!(!t.codex_preview_pending);
+        }
     }
 
     #[test]
