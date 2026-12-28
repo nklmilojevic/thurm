@@ -3249,3 +3249,21 @@ struct AcpSessionState: Equatable, Sendable {
         rewindableMessageIds.last
     }
 }
+
+enum AgentChatWorkspacePolicy {
+    static func primaryDelivery(isWorking: Bool, acp: AcpSessionState?) -> AcpPromptLane {
+        if isWorking || acp?.promptGate.lane(delivery: .followUp) == .queue {
+            return .queue
+        }
+        return .prompt
+    }
+
+    static func secondaryDelivery(acp: AcpSessionState?) -> AcpPromptLane? {
+        guard let acp, !acp.closed, acp.turnActive else { return nil }
+        switch acp.promptGate.lane(delivery: .interrupt) {
+        case .steer: return .steer
+        case .interrupt: return .interrupt
+        case .prompt, .queue: return nil
+        }
+    }
+}

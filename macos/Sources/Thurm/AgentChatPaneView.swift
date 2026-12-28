@@ -192,27 +192,11 @@ enum AgentChatAcpPolicy: Sendable {
                 placeholder: "Select an agent above and type your first prompt…"
             )
         }
-        if let acp = acpState, acp.turnActive {
-            if acp.supportsSteering {
-                return (
-                    title: "Steer",
-                    symbol: "arrow.up",
-                    help: "Steer active agent turn (Enter)",
-                    placeholder: "Steer \(agentName) mid-turn…"
-                )
-            }
+        if AgentChatWorkspacePolicy.primaryDelivery(isWorking: isWorking, acp: acpState) == .queue {
             return (
-                title: "Interrupt & Send",
-                symbol: "arrow.up",
-                help: "Interrupt active turn and send prompt (Enter)",
-                placeholder: "Interrupt \(agentName) and send…"
-            )
-        }
-        if isWorking {
-            return (
-                title: "Queue",
+                title: "Queue next",
                 symbol: "text.append",
-                help: "Queue follow-up prompt (Enter)",
+                help: "Queue next without interrupting (Return or ⌘Return)",
                 placeholder: "Queue a follow-up for \(agentName)…"
             )
         }
@@ -418,7 +402,27 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
-    var unconfirmedPromptRecoveries: [UnconfirmedPromptRecovery] = []
+    var sendingAcp = false
+    static let recoveryLimit = 8
+    static let recoveryByteLimit = 64 * 1024 * 1024
+    private(set) var unconfirmedPromptRecoveries: [UnconfirmedPromptRecovery] = []
+
+    private static func recoveryBytes(_ prompt: String, _ attachments: [AgentPendingAttachment]) -> Int {
+        prompt.utf8.count + attachments.reduce(0) { $0 + ($1.imageData?.count ?? 0) }
+    }
+
+    var recoveryLimitMessage: String? {
+        guard canRecover(draftText, attachments) else {
+            return "Recovery limit (8 prompts or 64 MB). Review saved prompts or reduce attachments before sending."
+        }
+        return nil
+    }
+
+    private func canRecover(_ text: String, _ images: [AgentPendingAttachment]) -> Bool {
+        guard unconfirmedPromptRecoveries.count < Self.recoveryLimit else { return false }
+        let used = unconfirmedPromptRecoveries.reduce(0) { $0 + Self.recoveryBytes($1.prompt, $1.attachments) }
+        return Self.recoveryBytes(text, images) <= Self.recoveryByteLimit - used
+    }
     /// Monotonic generation bumped on send, clear, or replace so late async attachment decodes
     /// never bleed into a newer draft.
     @ObservationIgnored private(set) var generation: UInt64 = 0
@@ -430,18 +434,24 @@ final class ComposerDraftState {
     func clear() {
         generation &+= 1
         clearGeneration &+= 1
+        sendingAcp = false
         draftText = ""
         attachments = []
         composerBannerError = nil
         unconfirmedPromptRecoveries = []
     }
 
+    @discardableResult
     func appendUnconfirmedPromptRecovery(
         prompt: String,
         reason: String,
         allowLoadIntoDraft: Bool = true,
         attachments: [AgentPendingAttachment] = []
-    ) {
+    ) -> Bool {
+        guard canRecover(prompt, attachments) else {
+            composerBannerError = "Recovery is full. The latest unconfirmed prompt could not be saved. Check the transcript."
+            return false
+        }
         unconfirmedPromptRecoveries.append(
             UnconfirmedPromptRecovery(
                 prompt: prompt,
@@ -450,6 +460,7 @@ final class ComposerDraftState {
                 attachments: attachments
             )
         )
+        return true
     }
 
     func removeUnconfirmedPromptRecovery(id: UUID) {
@@ -497,6 +508,12 @@ final class ComposerDraftState {
                 attachments: attachments
             )
         }
+    }
+
+    func recordUncertainSend(text: String, attachments: [AgentPendingAttachment]) {
+        let message = "Delivery unconfirmed. Check the transcript before sending again."
+        composerBannerError = message
+        appendUnconfirmedPromptRecovery(prompt: text, reason: message, attachments: attachments)
     }
 
     func clearDraft() {
@@ -737,6 +754,11 @@ final class AgentChatPaneViewModel: ObservableObject {
         store: AgentStreamStore = .shared,
         onScrollToBottom: @MainActor () -> Void = {}
     ) -> Bool {
+        guard composerDraft.recoveryLimitMessage == nil,
+              let acp = paneState.acpState, !acp.closed, !composerDraft.sendingAcp,
+              acp.pendingPermissionId == nil, permissionState.prompt == nil,
+              delivery == .followUp || AgentChatWorkspacePolicy.secondaryDelivery(acp: acp) != nil
+        else { return false }
         let text = composerDraft.draftText
         let attachments = composerDraft.attachments
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -748,9 +770,15 @@ final class AgentChatPaneViewModel: ObservableObject {
         let generation = draftState.generation
         let clearGeneration = draftState.clearGeneration
         onScrollToBottom()
+        draftState.sendingAcp = true
         store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
             guard draftState.clearGeneration == clearGeneration else { return }
+            draftState.sendingAcp = false
             if let err {
+                if AgentStreamStore.isAmbiguousTransportErrorMessage(err) || err.hasSuffix(" is not connected") {
+                    draftState.recordUncertainSend(text: text, attachments: attachments)
+                    return
+                }
                 draftState.restoreOrRecoverFailedAcpSend(
                     text: text,
                     attachments: attachments,
@@ -768,18 +796,19 @@ final class AgentChatPaneViewModel: ObservableObject {
         store: AgentStreamStore = .shared,
         onScrollToBottom: @MainActor () -> Void = {}
     ) -> Bool {
-        guard paneState.hasAgent else { return false }
+        guard paneState.hasAgent, !paneState.isSending, permissionState.prompt == nil,
+              composerDraft.recoveryLimitMessage == nil else { return false }
         let text = composerDraft.draftText
         let attachments = composerDraft.attachments
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
         composerDraft.composerBannerError = nil
-        if let acp = paneState.acpState {
-            let delivery: AcpPromptDelivery = acp.turnActive ? .interrupt : .followUp
-            return submitAcpDraft(delivery: delivery, store: store, onScrollToBottom: onScrollToBottom)
+        let lane = AgentChatWorkspacePolicy.primaryDelivery(isWorking: paneState.isWorking, acp: paneState.acpState)
+        if paneState.acpState != nil {
+            return submitAcpDraft(delivery: .followUp, store: store, onScrollToBottom: onScrollToBottom)
         }
-        if paneState.isWorking {
+        if lane == .queue {
             let queued = store.queuePrompt(pane: pane, text: text, attachments: attachments)
             if !queued {
                 composerDraft.composerBannerError = "Queue is full (max \(AgentPanePromptQueue.maxItems) items)."
@@ -794,8 +823,14 @@ final class AgentChatPaneViewModel: ObservableObject {
         onScrollToBottom()
         let draftState = composerDraft
         let generation = draftState.generation
+        let clearGeneration = draftState.clearGeneration
         store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
+            guard draftState.clearGeneration == clearGeneration else { return }
             if case .failure(let err) = result {
+                if err.disposition == .uncertainDelivery {
+                    draftState.recordUncertainSend(text: text, attachments: attachments)
+                    return
+                }
                 draftState.restoreFailedSend(
                     text: text,
                     attachments: attachments,
@@ -809,7 +844,7 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     @discardableResult
     func launchAgentFromDraft(service: AgentLauncherService = .shared) -> Task<Void, Never>? {
-        guard !paneState.hasAgent, !launcherState.isLaunching else { return nil }
+        guard !paneState.hasAgent, !launcherState.isLaunching, composerDraft.recoveryLimitMessage == nil else { return nil }
         guard composerDraft.attachments.isEmpty else {
             let msg = "Remove attached images before starting a new agent, or launch first and attach them in the new chat."
             launcherState.errorMessage = msg
@@ -1341,7 +1376,24 @@ struct AgentChatPaneView: View {
     let onQuickLookPath: @MainActor (String) -> Void
     let onOpenFileDiff: (@MainActor (String) -> Void)?
 
+    @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
+    @State private var inspection: ChatInspection?
+    @State private var transcriptSession: String?
+    @State private var viewportGeneration = 0
+    private var needsInput: Bool {
+        paneState.agentStatus == .needsInput || paneState.acpState?.pendingPermissionId != nil ||
+            viewModel.permissionState.prompt != nil
+    }
+
+    private func resetWorkspace() {
+        inspection = nil
+        viewportGeneration &+= 1
+        viewModel.scrollToItemRequest = nil
+        viewModel.findMatches = []
+    }
+    @State private var connected = false
     @State private var isWide = false
+    private var showWorkspace: Bool { workspace && paneState.hasAgent }
     @State private var isDragTargeted = false
 
     private var themeState: AgentChatThemeState { store.themeState }
@@ -1356,7 +1408,7 @@ struct AgentChatPaneView: View {
     private var horizontalPad: CGFloat { isWide ? 24 : 16 }
 
     private var topScrollPadding: CGFloat {
-        switch (viewModel.showsFloatingTerminalPill, viewModel.isFindVisible) {
+        switch (!showWorkspace && viewModel.showsFloatingTerminalPill, viewModel.isFindVisible) {
         case (true, true):
             return 84
         case (true, false), (false, true):
@@ -1367,6 +1419,49 @@ struct AgentChatPaneView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if showWorkspace {
+                AgentChatWorkspaceBar(pane: pane, state: paneState, chrome: chrome, connected: connected,
+                                      inspection: Binding(
+                                        get: { inspection },
+                                        set: { inspection = needsInput && !isWide ? nil : $0 }
+                                      ), onTerminal: onSwitchToTerminal)
+            }
+            conversation
+                .padding(.trailing, showWorkspace && inspection != nil && isWide ? 318 : 0)
+                .disabled(showWorkspace && inspection != nil && !isWide)
+                .accessibilityHidden(showWorkspace && inspection != nil && !isWide)
+                .overlay(alignment: .trailing) {
+                    if showWorkspace, let inspection {
+                        AgentChatInspector(selection: inspection, pane: pane, stream: stream, state: paneState,
+                                           chrome: chrome, onQuickLook: onQuickLookPath, onDiff: onOpenFileDiff,
+                                           close: { self.inspection = nil })
+                            .frame(width: isWide ? 318 : nil)
+                    }
+                }
+        }
+        .onAppear { connected = store.isConnected(pane.host) }
+        .onChange(of: needsInput) { _, needed in
+            if needed { inspection = nil }
+        }
+        .onReceive(stream.$sessionId) { id in
+            guard transcriptSession != id else { return }
+            transcriptSession = id
+            resetWorkspace()
+        }
+        .onChange(of: paneState.acpState?.sessionId) { _, _ in resetWorkspace() }
+        .onChange(of: paneState.agentName) { _, _ in resetWorkspace() }
+        .onReceive(Core.shared.connectionDidChange) { host in
+            if host == pane.host { connected = store.isConnected(host) }
+        }
+        .onChange(of: viewModel.isFindVisible) { _, visible in
+            if visible && !isWide { inspection = nil }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width > 840 } action: { isWide = $0 }
+        .background(Color(nsColor: chrome.canvas))
+    }
+
+    private var conversation: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 AgentChatTimelineView(
@@ -1442,6 +1537,7 @@ struct AgentChatPaneView: View {
                         }
                     }
                 )
+                .id(viewportGeneration)
 
                 AgentChatBottomStackView(
                     pane: pane,
@@ -1467,6 +1563,7 @@ struct AgentChatPaneView: View {
             }
 
             AgentChatFloatingControlsView(
+                showTerminal: !showWorkspace,
                 viewModel: viewModel,
                 themeState: themeState,
                 onSwitchToTerminal: onSwitchToTerminal
@@ -1475,13 +1572,6 @@ struct AgentChatPaneView: View {
             .padding(.trailing, 14)
         }
         .background(Color(nsColor: chrome.canvas))
-        .onGeometryChange(for: Bool.self) { proxy in
-            proxy.size.width > 780
-        } action: { nextWide in
-            if isWide != nextWide {
-                isWide = nextWide
-            }
-        }
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
@@ -1603,11 +1693,14 @@ private struct AgentChatTimelineView: View {
     let onStreamItemsCountChanged: () -> Void
     let onRefreshLauncherOptions: () -> Void
 
+    @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
     @State private var expandedActivityGroups: Set<String> = []
     @State private var launcherConnectedEpoch: Int? = nil
     @State private var expandedThinking: Set<UInt64> = []
     @State private var expandedTools: Set<String> = []
     @State private var scrollPin = AgentChatScrollPinPolicy()
+    @State private var reading = AgentChatReadingPosition()
+    @Namespace private var transcriptSpace
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -1733,11 +1826,18 @@ private struct AgentChatTimelineView: View {
                                     onRunCommandInSplit: onRunCommandInSplit,
                                     onOpenFileDiff: onOpenFileDiff
                                 )
+                                .background {
+                                    GeometryReader { row in
+                                        Color.clear.preference(key: ChatVisibleRows.self, value: [
+                                            item.id: row.frame(in: .named(transcriptSpace))
+                                        ])
+                                    }
+                                }
                                 .id(item.id)
                             }
                         }
 
-                        if paneState.hasAgent {
+                        if paneState.hasAgent && !workspace {
                             AgentMacInlinePlanSection(
                                 pane: pane,
                                 cachedTranscriptPlan: stream.cachedTranscriptPlan,
@@ -1746,7 +1846,7 @@ private struct AgentChatTimelineView: View {
                             )
                         }
 
-                        if liveToolState.isLiveWorking {
+                        if liveToolState.isLiveWorking && activeActivityID == nil {
                             AgentMacLiveWorkingRow(
                                 activeToolLabel: liveToolState.activeToolLabel,
                                 paneState: paneState,
@@ -1758,31 +1858,68 @@ private struct AgentChatTimelineView: View {
                         Color.clear
                             .frame(height: 4)
                             .id("bottom-anchor")
-                            .onAppear { scrollPin.bottomAnchorAppeared() }
-                            .onDisappear { scrollPin.bottomAnchorDisappeared() }
                     }
                     .frame(maxWidth: 740, alignment: .leading)
                     .padding(.horizontal, horizontalPad)
                     .padding(.top, topScrollPadding)
                     .padding(.bottom, 16)
                     .frame(maxWidth: .infinity)
+                    .background(ChatScrollProbe(reading: reading))
+                }
+                .coordinateSpace(name: transcriptSpace)
+                .onDisappear { reading.cancel() }
+                .onPreferenceChange(ChatVisibleRows.self) { frames in
+                    reading.observe(frames)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) { event in
+                    guard let scroll = event.object as? NSScrollView, scroll === reading.scrollView else { return }
+                    reading.beginScrolling()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didEndLiveScrollNotification)) { event in
+                    guard let scroll = event.object as? NSScrollView, scroll === reading.scrollView else { return }
+                    reading.endScrolling()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSView.boundsDidChangeNotification)) { event in
+                    guard let clip = event.object as? NSClipView, let scroll = reading.scrollView,
+                          scroll.contentView === clip, !reading.isFollowing, let document = scroll.documentView else { return }
+                    let atEnd = document.bounds.maxY - scroll.documentVisibleRect.maxY < 12
+                    if atEnd != scrollPin.isPinnedToBottom {
+                        if atEnd { scrollPin.bottomAnchorAppeared() }
+                        else { scrollPin.bottomAnchorDisappeared() }
+                    }
+                }
+                .onChange(of: stream.earliestSeq) { old, new in
+                    guard let old, let new, new < old else { return }
+                    if scrollPin.isPinnedToBottom {
+                        reading.latest(using: proxy)
+                    } else {
+                        reading.restore(using: proxy, resized: false)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    guard width > 0, !reading.isFollowing else { return }
+                    if scrollPin.isPinnedToBottom {
+                        reading.latest(using: proxy)
+                    } else {
+                        reading.restore(using: proxy, resized: true)
+                    }
                 }
                 .onChange(of: stream.liveUpdateRevision) { _, _ in
-                    if scrollPin.shouldAutoScrollOnStreamUpdate(isPrepend: false) {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    if !reading.isFollowing && scrollPin.shouldAutoScrollOnStreamUpdate(isPrepend: false) {
+                        reading.latest(using: proxy)
                     }
                 }
                 .onChange(of: stream.displayItems.count) { _, _ in
                     onStreamItemsCountChanged()
                 }
                 .onChange(of: scrollToBottomToken) { _, _ in
+                    reading.cancel()
                     scrollPin.userRequestedScrollToBottom()
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
+                    reading.latest(using: proxy)
                 }
                 .onChange(of: scrollToItemRequest?.token) { _, _ in
                     if let req = scrollToItemRequest {
+                        reading.cancel()
                         scrollPin.userScrolledToSearchMatch()
                         withAnimation(.easeInOut(duration: 0.2)) {
                             proxy.scrollTo(req.id, anchor: .center)
@@ -1791,7 +1928,7 @@ private struct AgentChatTimelineView: View {
                 }
                 .onAppear {
                     if scrollPin.shouldScrollToBottomOnAppear() {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        reading.latest(using: proxy)
                     }
                     let nextEpoch: Int? = store.isConnected(pane.host) ? store.connectionEpoch(pane.host) : nil
                     if launcherConnectedEpoch != nextEpoch {
@@ -1831,7 +1968,7 @@ private struct AgentChatTimelineView: View {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text("Latest")
+                            Text("Jump to latest")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .foregroundStyle(Color(nsColor: currentChrome.contentPrimary))
@@ -1851,6 +1988,7 @@ private struct AgentChatTimelineView: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .keyboardShortcut(.downArrow, modifiers: .command)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -2105,6 +2243,12 @@ private struct AgentChatBottomStackView: View {
         return resolvedChatChromeColors()
     }
 
+    @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
+
+    private var awaitingInput: Bool {
+        permissionState.prompt != nil || paneState.acpState?.pendingPermissionId != nil || paneState.isNeedsUnstructuredInput
+    }
+
     private var needsInputTaskKey: String {
         "\(pane)/\(paneState.isNeedsUnstructuredInput)/\(paneState.statusDetail ?? "")"
     }
@@ -2114,69 +2258,50 @@ private struct AgentChatBottomStackView: View {
         let currentTypography = typography
 
         VStack(spacing: 8) {
-            if let prompt = permissionState.prompt {
-                if let acp = paneState.acpState,
-                   acp.pendingPermissionId == prompt.id
-                {
-                    let resolvedTitle = !prompt.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? prompt.title
-                        : (acp.pendingPermissionTitle ?? "Permission Required")
-                    let resolvedRequest = AgentChatAcpPolicy.resolvedPermissionRequest(
-                        promptRequest: prompt.verbatimRequest,
-                        acpRequest: acp.pendingPermissionRequest
-                    )
-                    AgentMacAcpPermissionDock(
-                        title: resolvedTitle,
-                        request: resolvedRequest,
-                        options: acp.permissionOptions,
-                        chrome: currentChrome,
-                        typography: currentTypography,
-                        onSelect: { optionId in
-                            draftState.composerBannerError = nil
-                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: optionId) { err in
-                                if let err {
-                                    draftState.composerBannerError = err
-                                }
-                            }
-                        },
-                        onCancel: {
-                            draftState.composerBannerError = nil
-                            store.answerAcpPermission(pane: pane, promptId: prompt.id, optionId: nil, cancelled: true) { err in
-                                if let err {
-                                    draftState.composerBannerError = err
-                                }
-                            }
+            if let acp = paneState.acpState, let id = acp.pendingPermissionId {
+                let prompt = permissionState.prompt.flatMap { $0.id == id ? $0 : nil }
+                let title = prompt?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                AgentMacAcpPermissionDock(
+                    title: title.isEmpty ? (acp.pendingPermissionTitle ?? "Permission Required") : title,
+                    request: AgentChatAcpPolicy.resolvedPermissionRequest(
+                        promptRequest: prompt?.verbatimRequest, acpRequest: acp.pendingPermissionRequest
+                    ),
+                    options: acp.permissionOptions,
+                    chrome: currentChrome,
+                    typography: currentTypography,
+                    onSelect: { answer(acp, prompt: prompt, option: $0) },
+                    onCancel: { answer(acp, prompt: prompt, option: nil) }
+                )
+                .disabled(!isHostConnected || acp.sessionId == nil || submittingPermission == id)
+            } else if let prompt = permissionState.prompt {
+                InlinePermissionDock(
+                    prompt: prompt,
+                    agentName: paneState.agentName,
+                    agentStatus: paneState.agentStatus,
+                    supportsPermissionActions: permissionState.supportsPermissionActions,
+                    supportsInterrupt: permissionState.supportsInterrupt,
+                    showWorkingInterruptPill: false,
+                    isSubmitting: permissionState.isSubmitting,
+                    isInterrupting: permissionState.isInterrupting,
+                    errorMessage: permissionState.errorMessage,
+                    chrome: chatChromeColors,
+                    dockState: $permissionDockState,
+                    onAction: { action in
+                        guard permissionState.prompt == prompt else { return }
+                        permissionState.answerPermission(promptId: prompt.id, action: action)
+                    },
+                    onInterrupt: {
+                        permissionState.interruptAgent()
+                    },
+                    onDismissError: {
+                        permissionState.clearError()
+                    },
+                    onFocusRequested: { wantsFocus in
+                        if !wantsFocus {
+                            onRequestComposerFocus()
                         }
-                    )
-                } else {
-                    InlinePermissionDock(
-                        prompt: prompt,
-                        agentName: paneState.agentName,
-                        agentStatus: paneState.agentStatus,
-                        supportsPermissionActions: permissionState.supportsPermissionActions,
-                        supportsInterrupt: permissionState.supportsInterrupt,
-                        showWorkingInterruptPill: false,
-                        isSubmitting: permissionState.isSubmitting,
-                        isInterrupting: permissionState.isInterrupting,
-                        errorMessage: permissionState.errorMessage,
-                        chrome: chatChromeColors,
-                        dockState: $permissionDockState,
-                        onAction: { action in
-                            permissionState.answerPermission(promptId: prompt.id, action: action)
-                        },
-                        onInterrupt: {
-                            permissionState.interruptAgent()
-                        },
-                        onDismissError: {
-                            permissionState.clearError()
-                        },
-                        onFocusRequested: { wantsFocus in
-                            if !wantsFocus {
-                                onRequestComposerFocus()
-                            }
-                        }
-                    )
-                }
+                    }
+                )
             } else if paneState.isNeedsUnstructuredInput {
                 AgentMacNeedsInputCard(
                     pane: pane,
@@ -2199,146 +2324,17 @@ private struct AgentChatBottomStackView: View {
                 typography: currentTypography
             )
 
-            if let acp = paneState.acpState, acp.turnActive {
-                let hasFollowUpDraft = !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !draftState.attachments.isEmpty
-                HStack(spacing: 8) {
-                    Text(acp.supportsSteering ? "Turn running — send steers mid-turn" : "Turn running — send interrupts and submits")
-                        .font(.system(size: typography.caption))
-                        .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
-                    Spacer()
-                    if hasFollowUpDraft {
-                        Button("Queue Follow-Up") {
-                            viewModel.submitAcpDraft(delivery: .followUp, store: store)
-                        }
-                        .font(.system(size: typography.caption, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color(nsColor: currentChrome.accent))
-                    }
-                }
-                .padding(.horizontal, 10)
+            if let count = paneState.acpState?.queueCount, count > 0 {
+                Label("\(count) queued with agent", systemImage: "clock")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
             }
 
-            VStack(spacing: 0) {
-                let _ = paneState.paneInfoRevision
-                let _ = paneState.isEditingQueuedPrompt
-                let hasTray = !paneState.promptQueue.isEmpty || paneState.promptQueue.unconfirmedDeliveryMessage != nil
-                let canSendNow = isHostConnected
-                    && permissionState.prompt == nil
-                    && store.canSendQueuedPromptNow(for: pane)
-                let canResume = isHostConnected && store.canResumeQueue(for: pane)
-                let canUseWorktree = viewModel.launcherState.canUseWorktree(for: pane, gitRoot: paneState.gitRoot)
-                let hasCurrentEpochOptions = viewModel.launcherState.hasOptionsForCurrentEpoch(hostConnectionEpoch)
-
-                if hasTray {
-                    AgentMacQueueTrayView(
-                        queue: paneState.promptQueue,
-                        isHostConnected: isHostConnected,
-                        canSendNow: canSendNow,
-                        canResume: canResume,
-                        chrome: currentChrome,
-                        typography: currentTypography,
-                        onPause: {
-                            store.pauseQueue(for: pane, reason: .user)
-                        },
-                        onResume: {
-                            guard store.canResumeQueue(for: pane) else { return }
-                            store.resumeQueue(for: pane)
-                        },
-                        onClear: {
-                            store.clearQueuedPrompts(for: pane)
-                        },
-                        onDismissUnconfirmed: {
-                            store.dismissUnconfirmedDeliveryNotice(for: pane)
-                        },
-                        onSendNow: { id in
-                            guard canSendNow, store.canSendQueuedPromptNow(for: pane) else { return }
-                            let generation = draftState.generation
-                            store.sendQueuedPromptNow(pane: pane, id: id) { result in
-                                guard draftState.generation == generation else { return }
-                                if case .failure(let err) = result {
-                                    draftState.composerBannerError = err.message
-                                }
-                            }
-                        },
-                        onSaveEdit: { id, newText in
-                            let saved = store.updateQueuedPrompt(id: id, text: newText, for: pane)
-                            if !saved {
-                                draftState.composerBannerError = "Queued prompt cannot be empty."
-                            }
-                            return saved
-                        },
-                        onEditingChanged: { isEditing in
-                            store.setEditingQueuedPrompt(isEditing, for: pane)
-                        },
-                        onRemove: { id in
-                            store.removeQueuedPrompt(id: id, for: pane)
-                        }
-                    )
-                }
-
-                AgentMacComposerView(
-                    pane: pane,
-                    agentName: paneState.agentName,
-                    isAgentAvailable: paneState.hasAgent,
-                    isWorking: paneState.isWorking,
-                    isSending: paneState.isSending,
-                    acpState: paneState.acpState,
-                    hasQueuedTrayDocked: hasTray,
-                    canUseWorktree: canUseWorktree,
-                    hasCurrentEpochOptions: hasCurrentEpochOptions,
-                    launcherState: viewModel.launcherState,
-                    chrome: currentChrome,
-                    chromeColors: chatChromeColors,
-                    typography: currentTypography,
-                    store: store,
-                    draftState: draftState,
-                    focusToken: composerFocusToken,
-                    onRegisterTextView: onRegisterComposerTextView,
-                    onFocusPane: onFocusPane,
-                    onError: ComposerDraftState.makeErrorReporter(for: draftState),
-                    onSend: handleSendOrQueue,
-                    onInterrupt: {
-                        let generation = draftState.generation
-                        if paneState.acpState != nil {
-                            store.cancelAcpTurn(pane: pane) { err in
-                                guard draftState.generation == generation else { return }
-                                if let err { draftState.composerBannerError = err }
-                            }
-                        } else {
-                            store.interruptAgent(pane: pane) { err in
-                                guard draftState.generation == generation else { return }
-                                if let err { draftState.composerBannerError = err }
-                            }
-                        }
-                    },
-                    onQuickSlashCommand: { cmd in
-                        if AgentChatQuickCommandPolicy.apply(
-                            command: cmd,
-                            to: draftState,
-                            confirmReplace: {
-                                let alert = NSAlert()
-                                alert.messageText = "Replace current draft with \(cmd)?"
-                                alert.informativeText = "Your unsent text and attached images will be replaced."
-                                alert.alertStyle = .warning
-                                alert.addButton(withTitle: "Replace")
-                                alert.addButton(withTitle: "Cancel")
-                                return alert.runModal() == .alertFirstButtonReturn
-                            }
-                        ) {
-                            onRequestComposerFocus()
-                        }
-                    },
-                    onQuickLookAttachment: { att in
-                        if let url = att.localURL {
-                            onQuickLookPath(url.path)
-                        } else if let data = att.imageData,
-                                  let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
-                            onQuickLookPath(temp.path)
-                        }
-                    }
-                )
-            }
+            composer
+                .frame(height: workspace && awaitingInput ? 0 : nil)
+                .clipped()
+                .disabled(awaitingInput)
+                .accessibilityHidden(workspace && awaitingInput)
         }
         .frame(maxWidth: 740)
         .padding(.horizontal, horizontalPad)
@@ -2387,6 +2383,161 @@ private struct AgentChatBottomStackView: View {
         }
     }
 
+    @State private var submittingPermission: UInt64?
+
+    private func answer(_ expected: AcpSessionState, prompt: PermissionPrompt?, option: String?) {
+        guard let id = expected.pendingPermissionId, submittingPermission == nil,
+              permissionState.prompt == prompt, let current = store.acpState(for: pane),
+              current.matchesSession(expected), current.pendingPermissionId == id,
+              current.pendingPermissionRequest == expected.pendingPermissionRequest,
+              current.permissionOptions == expected.permissionOptions else { return }
+        submittingPermission = id
+        draftState.composerBannerError = nil
+        store.answerAcpPermission(pane: pane, promptId: id, optionId: option, cancelled: option == nil) { error in
+            submittingPermission = nil
+            guard store.acpState(for: pane)?.matchesSession(expected) == true else { return }
+            if let error { draftState.composerBannerError = error }
+        }
+    }
+
+    private var composer: some View {
+        VStack(spacing: 0) {
+            let _ = paneState.paneInfoRevision
+            let _ = paneState.isEditingQueuedPrompt
+            let hasTray = !paneState.promptQueue.isEmpty || paneState.promptQueue.unconfirmedDeliveryMessage != nil
+            let canSendNow = isHostConnected
+                && permissionState.prompt == nil
+                && store.canSendQueuedPromptNow(for: pane)
+            let canResume = isHostConnected && store.canResumeQueue(for: pane)
+            let canUseWorktree = viewModel.launcherState.canUseWorktree(for: pane, gitRoot: paneState.gitRoot)
+            let hasCurrentEpochOptions = viewModel.launcherState.hasOptionsForCurrentEpoch(hostConnectionEpoch)
+
+            if hasTray {
+                AgentMacQueueTrayView(
+                    queue: paneState.promptQueue,
+                    isHostConnected: isHostConnected,
+                    canSendNow: canSendNow,
+                    canResume: canResume,
+                    chrome: chrome,
+                    typography: typography,
+                    onPause: {
+                        store.pauseQueue(for: pane, reason: .user)
+                    },
+                    onResume: {
+                        guard store.canResumeQueue(for: pane) else { return }
+                        store.resumeQueue(for: pane)
+                    },
+                    onClear: {
+                        store.clearQueuedPrompts(for: pane)
+                    },
+                    onDismissUnconfirmed: {
+                        store.dismissUnconfirmedDeliveryNotice(for: pane)
+                    },
+                    onSendNow: { id in
+                        guard canSendNow, store.canSendQueuedPromptNow(for: pane) else { return }
+                        let generation = draftState.generation
+                        store.sendQueuedPromptNow(pane: pane, id: id) { result in
+                            guard draftState.generation == generation else { return }
+                            if case .failure(let err) = result {
+                                draftState.composerBannerError = err.message
+                            }
+                        }
+                    },
+                    onSaveEdit: { id, newText in
+                        let saved = store.updateQueuedPrompt(id: id, text: newText, for: pane)
+                        if !saved {
+                            draftState.composerBannerError = "Queued prompt cannot be empty."
+                        }
+                        return saved
+                    },
+                    onEditingChanged: { isEditing in
+                        store.setEditingQueuedPrompt(isEditing, for: pane)
+                    },
+                    onMove: { id, direction in
+                        store.moveQueuedPrompt(id: id, direction: direction, for: pane)
+                    },
+                    onRemove: { id in
+                        store.removeQueuedPrompt(id: id, for: pane)
+                    }
+                )
+            }
+
+            AgentMacComposerView(
+                pane: pane,
+                agentName: paneState.agentName,
+                isAgentAvailable: paneState.hasAgent,
+                isWorking: paneState.isWorking,
+                isSending: paneState.isSending || draftState.sendingAcp,
+                blocked: !isHostConnected || awaitingInput,
+                supportsStop: paneState.acpState == nil ? permissionState.supportsInterrupt :
+                    AgentChatWorkspacePolicy.secondaryDelivery(acp: paneState.acpState) != nil,
+                acpState: paneState.acpState,
+                hasQueuedTrayDocked: hasTray,
+                canUseWorktree: canUseWorktree,
+                hasCurrentEpochOptions: hasCurrentEpochOptions,
+                launcherState: viewModel.launcherState,
+                chrome: chrome,
+                chromeColors: chatChromeColors,
+                typography: typography,
+                store: store,
+                draftState: draftState,
+                focusToken: composerFocusToken,
+                onRegisterTextView: onRegisterComposerTextView,
+                onFocusPane: onFocusPane,
+                onError: ComposerDraftState.makeErrorReporter(for: draftState),
+                onSend: handleSendOrQueue,
+                onSecondary: { expected, lane in
+                    guard let current = paneState.acpState, current.matchesSession(expected),
+                          AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == lane else { return }
+                    viewModel.submitAcpDraft(delivery: .interrupt, store: store, onScrollToBottom: onScrollToBottom)
+                },
+                onInterrupt: { [expected = paneState.acpState] in
+                    guard !awaitingInput, isHostConnected else { return }
+                    let generation = draftState.generation
+                    if let expected {
+                        guard let current = paneState.acpState, current.matchesSession(expected),
+                              AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil else { return }
+                        store.cancelAcpTurn(pane: pane) { err in
+                            guard draftState.generation == generation else { return }
+                            if let err { draftState.composerBannerError = err }
+                        }
+                    } else {
+                        guard permissionState.supportsInterrupt, paneState.acpState == nil, paneState.isWorking else { return }
+                        store.interruptAgent(pane: pane) { err in
+                            guard draftState.generation == generation else { return }
+                            if let err { draftState.composerBannerError = err }
+                        }
+                    }
+                },
+                onQuickSlashCommand: { cmd in
+                    if AgentChatQuickCommandPolicy.apply(
+                        command: cmd,
+                        to: draftState,
+                        confirmReplace: {
+                            let alert = NSAlert()
+                            alert.messageText = "Replace current draft with \(cmd)?"
+                            alert.informativeText = "Your unsent text and attached images will be replaced."
+                            alert.alertStyle = .warning
+                            alert.addButton(withTitle: "Replace")
+                            alert.addButton(withTitle: "Cancel")
+                            return alert.runModal() == .alertFirstButtonReturn
+                        }
+                    ) {
+                        onRequestComposerFocus()
+                    }
+                },
+                onQuickLookAttachment: { att in
+                    if let url = att.localURL {
+                        onQuickLookPath(url.path)
+                    } else if let data = att.imageData,
+                              let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
+                        onQuickLookPath(temp.path)
+                    }
+                }
+            )
+        }
+    }
+
     private func handleSendOrQueue() {
         if paneState.hasAgent {
             viewModel.submitDraftIfAllowed(store: store, onScrollToBottom: onScrollToBottom)
@@ -2414,7 +2565,7 @@ private struct AgentMacComposerBannerErrorView: View {
                         .foregroundStyle(Color(nsColor: chrome.warning))
                     Text(count == 1
                         ? "Delivery of \"\(latest?.prompt.prefix(40) ?? "")\" was not confirmed."
-                        : "\(count) unconfirmed initial prompts — check transcript before resending.")
+                        : "\(count) saved prompts. Check before resending.")
                         .font(.system(size: typography.caption))
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .lineLimit(1)
@@ -2442,6 +2593,12 @@ private struct AgentMacComposerBannerErrorView: View {
                 }
             }
 
+            if let limit = draftState.recoveryLimitMessage {
+                Text(limit)
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let err = draftState.composerBannerError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -2483,7 +2640,7 @@ private struct AgentMacComposerBannerErrorView: View {
     private var recoveryPopoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Unconfirmed Initial Prompts")
+                Text("Saved Prompts")
                     .font(.system(size: typography.metadata, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Spacer()
@@ -2565,6 +2722,7 @@ private struct AgentMacComposerBannerErrorView: View {
 }
 
 private struct AgentChatFloatingControlsView: View {
+    let showTerminal: Bool
     @ObservedObject var viewModel: AgentChatPaneViewModel
     let themeState: AgentChatThemeState
     let onSwitchToTerminal: @MainActor () -> Void
@@ -2587,7 +2745,7 @@ private struct AgentChatFloatingControlsView: View {
 
     private func controlsContent(chrome: ChromePalette) -> some View {
         VStack(alignment: .trailing, spacing: 8) {
-            if viewModel.showsFloatingTerminalPill {
+            if showTerminal && viewModel.showsFloatingTerminalPill {
                 Button(action: onSwitchToTerminal) {
                     HStack(spacing: 5) {
                         Image(systemName: "terminal")
@@ -2639,6 +2797,7 @@ private struct AgentChatFloatingControlsView: View {
 // MARK: - User Turn View
 
 private struct AgentMacUserTurnView: View {
+    @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
     let pane: PaneKey
     let text: String
     let attachments: [AgentMediaRef]
@@ -2705,7 +2864,7 @@ private struct AgentMacUserTurnView: View {
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .textSelection(.enabled)
                         .lineLimit(isCollapsible && !isExpanded ? AgentUserPasteCollapsePolicy.previewLines : nil)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: workspace ? nil : .infinity, alignment: .leading)
 
                     if isCollapsible {
                         Button {
@@ -2773,6 +2932,8 @@ private struct AgentMacUserTurnView: View {
             }
         }
         .onHover { isHovered = $0 }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, workspace ? 34 : 0)
         .contextMenu {
             Button("Copy Prompt") {
                 PasteboardCache.shared.writeString(text)
@@ -3032,11 +3193,11 @@ struct SelectableProseTextView: NSViewRepresentable {
         tv.drawsBackground = false
         tv.isRichText = true
         tv.importsGraphics = false
-        tv.isVerticallyResizable = true
+        tv.isVerticallyResizable = false
         tv.isHorizontallyResizable = false
         tv.textContainerInset = .zero
         tv.textContainer?.lineFragmentPadding = 0
-        tv.textContainer?.widthTracksTextView = true
+        tv.textContainer?.widthTracksTextView = false
         tv.linkTextAttributes = [
             .foregroundColor: chrome.accent,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -3080,7 +3241,8 @@ struct SelectableProseTextView: NSViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ProseNSTextView, context: Context) -> CGSize? {
         let width = max(120, proposal.width ?? 600)
         guard let tc = nsView.textContainer, let lm = nsView.layoutManager else { return nil }
-        tc.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        let proposed = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if tc.containerSize != proposed { tc.containerSize = proposed }
         lm.ensureLayout(for: tc)
         let used = lm.usedRect(for: tc)
         return CGSize(width: width, height: ceil(used.height))
@@ -3139,7 +3301,11 @@ struct SelectableProseTextView: NSViewRepresentable {
                 chrome: chrome,
                 typography: typography
             )
+            let selection = nsView.selectedRange()
+            let preserve = selection.length > 0 && NSMaxRange(selection) <= attr.length &&
+                (nsView.string as NSString).substring(with: selection) == (attr.string as NSString).substring(with: selection)
             nsView.textStorage?.setAttributedString(attr)
+            if preserve { nsView.setSelectedRange(selection) }
             nsView.invalidateIntrinsicContentSize()
             return true
         }
@@ -3514,7 +3680,7 @@ enum AgentMacFileMenuBuilder {
     }
 }
 
-private struct AgentMacFileActionRow: View {
+struct AgentMacFileActionRow: View {
     let pane: PaneKey
     let path: String
     let chrome: ChromePalette
@@ -3920,7 +4086,7 @@ private struct AgentMacTableCard: View {
 
 // MARK: - Quiet Vertical Timeline Rail
 
-private struct AgentMacActivityRailView: View {
+struct AgentMacActivityRailView: View {
     let pane: PaneKey
     let group: AgentChatActivityGroup
     let isLive: Bool
@@ -4091,25 +4257,12 @@ private struct AgentMacActivityRailView: View {
                 }
                 .buttonStyle(.plain)
 
-                if isEdit, let diffBody = compactDiffText(for: run) {
+                if open, isEdit, let diffBody = compactDiffText(for: run) {
                     compactDiffSnippet(diffBody)
                         .padding(.leading, 15)
-                } else if open, let detail = run.detail ?? run.output, !detail.isEmpty {
-                    Text(detail)
-                        .font(.system(size: typography.scaled(11.5), design: .monospaced))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                        .textSelection(.enabled)
-                        .lineLimit(18)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color(nsColor: chrome.surface))
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                        }
+                }
+                if open {
+                    AgentToolOutput(run: run, chrome: chrome, typography: typography)
                         .padding(.leading, 15)
                 }
             }
@@ -4941,6 +5094,7 @@ private struct AgentMacQueueTrayView: View {
     let onSendNow: (UUID) -> Void
     let onSaveEdit: (UUID, String) -> Bool
     let onEditingChanged: (Bool) -> Void
+    let onMove: (UUID, AgentQueueMove) -> Void
     let onRemove: (UUID) -> Void
 
     @State private var editingID: UUID? = nil
@@ -5007,11 +5161,15 @@ private struct AgentMacQueueTrayView: View {
                         .buttonStyle(.plain)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
-                        queuedRow(index: idx, item: item)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
+                            queuedRow(index: idx, item: item)
+                        }
                     }
                 }
+                .frame(height: min(132, CGFloat(queue.items.count) * max(36, typography.activity + 22)))
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .padding(.horizontal, 12)
@@ -5118,6 +5276,18 @@ private struct AgentMacQueueTrayView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                if queue.items.count > 1 {
+                    Menu {
+                        Button("Move up") { onMove(item.id, .up) }.disabled(index == 0)
+                        Button("Move down") { onMove(item.id, .down) }.disabled(index == queue.items.count - 1)
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("Reorder follow-up \(index + 1)")
+                }
                 Button("Send now") {
                     onSendNow(item.id)
                 }
@@ -5175,6 +5345,7 @@ struct AgentSkillHint: Identifiable, Equatable, Sendable {
 
 struct AgentChatHandoffMenu: View {
     let pane: PaneKey
+    var compact = false
 
     @State private var enabled = false
 
@@ -5221,11 +5392,13 @@ struct AgentChatHandoffMenu: View {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.system(size: 11, weight: .medium))
-                Text("Hand off")
-                    .font(.system(size: 11.5, weight: .medium))
+                if !compact {
+                    Text("Hand off").font(.system(size: 11.5, weight: .medium))
+                }
             }
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(compact ? .hidden : .visible)
         .fixedSize()
         .disabled(!enabled)
         .onReceive(availability()) { enabled = $0 }
@@ -5239,6 +5412,8 @@ private struct AgentMacComposerView: View {
     let isAgentAvailable: Bool
     let isWorking: Bool
     let isSending: Bool
+    let blocked: Bool
+    let supportsStop: Bool
     let acpState: AcpSessionState?
     let hasQueuedTrayDocked: Bool
     let canUseWorktree: Bool
@@ -5254,6 +5429,7 @@ private struct AgentMacComposerView: View {
     let onFocusPane: @MainActor () -> Void
     let onError: @MainActor (String) -> Void
     let onSend: @MainActor () -> Void
+    let onSecondary: @MainActor (AcpSessionState, AcpPromptLane) -> Void
     let onInterrupt: @MainActor () -> Void
     let onQuickSlashCommand: @MainActor (String) -> Void
     let onQuickLookAttachment: @MainActor (AgentPendingAttachment) -> Void
@@ -5321,8 +5497,9 @@ private struct AgentMacComposerView: View {
     }
 
     private var canSend: Bool {
+        guard draftState.recoveryLimitMessage == nil else { return false }
         if isAgentAvailable {
-            return !isSending && hasDraftContent
+            return !blocked && !isSending && hasDraftContent
         }
         return AgentChatLauncherEligibility.canStart(
             isLaunching: launcherState.isLaunching,
@@ -5436,7 +5613,17 @@ private struct AgentMacComposerView: View {
                     .fill(Color(nsColor: chrome.stroke).opacity(0.65))
                     .frame(height: 0.5)
 
-                composerFooterRow
+                if isAgentAvailable {
+                    GeometryReader { geometry in
+                        composerFooterRow(compact: geometry.size.width < 480,
+                                          iconsOnly: geometry.size.width < typography.scaled(246))
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .lineLimit(1)
+                    }
+                    .frame(height: max(28, typography.caption + 14))
+                } else {
+                    composerFooterRow(compact: false, iconsOnly: false)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -5450,8 +5637,8 @@ private struct AgentMacComposerView: View {
         }
     }
 
-    private var composerFooterRow: some View {
-        HStack(spacing: 8) {
+    private func composerFooterRow(compact: Bool, iconsOnly: Bool) -> some View {
+        HStack(spacing: compact ? 5 : 8) {
             Button {
                 pickImageFiles()
             } label: {
@@ -5470,23 +5657,36 @@ private struct AgentMacComposerView: View {
             .disabled(!isAgentAvailable)
             .help(isAgentAvailable ? "Attach image" : "Launch an agent to attach images")
 
-            agentAndModelPill
+            agentAndModelPill(compact: compact)
 
             if isAgentAvailable {
-                AgentChatHandoffMenu(pane: pane)
+                AgentChatHandoffMenu(pane: pane, compact: compact)
+                    .accessibilityLabel("Hand off")
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
             }
 
             Spacer(minLength: 4)
 
-            if isTurnRunning {
-                Button(action: onInterrupt) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Stop")
-                            .font(.system(size: typography.caption, weight: .semibold))
+            if let acpState, let lane = AgentChatWorkspacePolicy.secondaryDelivery(acp: acpState) {
+                Menu {
+                    Button(lane == .steer ? "Steer active turn" : "Interrupt and send") {
+                        onSecondary(acpState, lane)
                     }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(!canSend)
+                .accessibilityLabel("Other delivery options")
+                .help(lane == .steer ? "Steer active turn" : "Interrupt and send")
+            }
+
+            if isTurnRunning && supportsStop {
+                Button(action: onInterrupt) {
+                    Image(systemName: "stop.fill")
+                    .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(Color(nsColor: chrome.danger))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -5498,6 +5698,7 @@ private struct AgentMacComposerView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Stop active agent turn")
                 .help("Stop active agent turn")
             }
 
@@ -5509,13 +5710,16 @@ private struct AgentMacComposerView: View {
                         Image(systemName: sendButtonSymbol)
                             .font(.system(size: 11.5, weight: .semibold))
                     }
-                    Text(sendButtonTitle)
-                        .font(.system(size: typography.caption, weight: .semibold))
+                    if !iconsOnly {
+                        Text(isSending ? "Sending…" : sendButtonTitle)
+                            .font(.system(size: typography.caption, weight: .semibold))
+                            .fixedSize()
+                    }
                 }
                 .foregroundStyle(canSend
                     ? AgentChatComposerStyle.sendButtonForeground(accent: chrome.accent, chromeColors: chromeColors)
                     : Color(nsColor: chrome.contentDisabled))
-                .padding(.horizontal, 11)
+                .padding(.horizontal, iconsOnly ? 8 : 11)
                 .padding(.vertical, 5)
                 .background(
                     Capsule().fill(Color(nsColor: canSend ? chrome.accent : chrome.control))
@@ -5523,6 +5727,8 @@ private struct AgentMacComposerView: View {
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
+            .layoutPriority(1)
+            .accessibilityLabel(isSending ? "Sending" : sendButtonTitle)
             .help(sendButtonHelp)
         }
     }
@@ -5540,7 +5746,7 @@ private struct AgentMacComposerView: View {
     }
 
     @ViewBuilder
-    private var agentAndModelPill: some View {
+    private func agentAndModelPill(compact: Bool) -> some View {
         if isAgentAvailable {
             Menu {
                 Button("/model — Switch model") { onQuickSlashCommand("/model") }
@@ -5549,29 +5755,23 @@ private struct AgentMacComposerView: View {
                 Divider()
                 Button("/clear — Clear context") { onQuickSlashCommand("/clear") }
             } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color(nsColor: isTurnRunning ? chrome.accent : chrome.success))
-                        .frame(width: 6, height: 6)
-                    Text(agentName)
+                if compact {
+                    Image(systemName: "command")
+                        .frame(width: 20, height: 22)
+                } else {
+                    Label(agentName, systemImage: "chevron.down")
                         .font(.system(size: typography.caption, weight: .medium))
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule().fill(Color(nsColor: chrome.surfaceRaised))
-                )
-                .overlay {
-                    Capsule().strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: chrome.surfaceRaised), in: Capsule())
                 }
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
+            .accessibilityLabel("Quick agent commands")
             .help("Quick agent commands (/model, /plan, /compact)")
         } else {
             let labelText: String = {
@@ -6177,7 +6377,10 @@ struct AgentMacComposerTextView: NSViewRepresentable {
             context.coordinator.suppressTextChange = true
             tv.string = text
             context.coordinator.suppressTextChange = false
-            context.coordinator.updateHeight()
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.updateHeight()
+            }
         }
 
         if context.coordinator.lastFocusToken != focusToken {

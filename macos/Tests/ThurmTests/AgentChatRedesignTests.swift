@@ -115,6 +115,179 @@ final class AgentChatRedesignTests: XCTestCase {
 
     // MARK: - 1. Multi-Item Queue Tests
 
+    func testReturnSubmitsOnlyFollowUpAndExplicitActionUsesInterruptWireLane() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var deliveries: [String] = []
+        store.requestAsync = { object, _, _, complete in
+            if let ext = (object as? [String: Any])?["Ext"] as? [String: Any],
+               ext["method"] as? String == "acp.steer", let params = ext["params"] as? String,
+               let json = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any],
+               let lane = json["delivery"] as? String {
+                deliveries.append(lane)
+            }
+            complete(["Text": "{}"])
+        }
+        for provider in ["agy", "claude", "codex", "pi"] {
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: provider))
+            let vm = AgentChatPaneViewModel(pane: pane, store: store)
+            vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: provider, sessionId: "s",
+                                                   supportsSteering: true, turnActive: true))
+            deliveries.removeAll()
+            for modifier: NSEvent.ModifierFlags in [[], .command] {
+                XCTAssertEqual(AgentChatComposerKeyPolicy.action(keyCode: 0x24, modifiers: modifier,
+                               hasMarkedText: false, isAutocompleteOpen: false), .send)
+                vm.composerDraft.draftText = "Later"
+                XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+            }
+            vm.composerDraft.draftText = "Now"
+            XCTAssertTrue(vm.submitAcpDraft(delivery: .interrupt, store: store))
+            XCTAssertEqual(deliveries, ["follow_up", "follow_up", "interrupt"])
+            vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: provider, sessionId: "s",
+                                                   turnActive: true, stopping: true))
+            vm.composerDraft.draftText = "Keep"
+            XCTAssertFalse(vm.submitAcpDraft(delivery: .interrupt, store: store))
+            XCTAssertEqual(vm.composerDraft.draftText, "Keep")
+        }
+    }
+
+    func testRecoveryLimitKeepsExistingEntriesAndBlocksConsumptionOfDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        let draft = vm.composerDraft
+        for i in 0..<ComposerDraftState.recoveryLimit {
+            XCTAssertTrue(draft.appendUnconfirmedPromptRecovery(prompt: String(i), reason: "No acknowledgement"))
+        }
+        let saved = draft.unconfirmedPromptRecoveries
+        let image = AgentPendingAttachment(filename: "image.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        draft.replaceDraft(text: "Keep", attachments: [image])
+        XCTAssertNotNil(draft.recoveryLimitMessage)
+        XCTAssertFalse(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(draft.draftText, "Keep")
+        XCTAssertEqual(draft.attachments, [image])
+        XCTAssertFalse(draft.appendUnconfirmedPromptRecovery(prompt: "late", reason: "No acknowledgement"))
+        XCTAssertNotNil(draft.composerBannerError)
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries, saved)
+        draft.removeUnconfirmedPromptRecovery(id: saved[0].id)
+        XCTAssertNil(draft.recoveryLimitMessage)
+        XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(store.promptQueue(for: pane).first?.attachments, [image])
+    }
+
+    func testRecoveryBudgetIncludesRetainedAttachmentBytes() {
+        let draft = ComposerDraftState()
+        let data = Data(repeating: 0, count: 1024 * 1024)
+        let image = AgentPendingAttachment(filename: "image.png", mimeType: "image/png",
+                                           imageData: data, byteCount: UInt64(data.count))
+        draft.attachments = Array(repeating: image, count: 64)
+        XCTAssertTrue(draft.appendUnconfirmedPromptRecovery(prompt: "saved", reason: "No acknowledgement"))
+        XCTAssertNotNil(draft.recoveryLimitMessage)
+        draft.attachments.removeLast()
+        XCTAssertNil(draft.recoveryLimitMessage)
+    }
+
+    func testLostAcpAcknowledgementDoesNotResendOrOverwriteNextDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: "pi", sessionId: "s", turnActive: true))
+        let draft = vm.composerDraft
+        let image = AgentPendingAttachment(filename: "next.png", mimeType: "image/png", byteCount: 1)
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            draft.draftText = "Next"
+            draft.attachments = [image]
+            complete(["error": "connection to thurmd lost"])
+        }
+        draft.draftText = "Unconfirmed"
+        XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(sends, 1)
+        XCTAssertEqual(draft.draftText, "Next")
+        XCTAssertEqual(draft.attachments, [image])
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.first?.prompt, "Unconfirmed")
+        XCTAssertFalse(draft.sendingAcp)
+    }
+
+    func testPendingAcpPermissionBlocksBothRoutesAndKeepsDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9402))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        vm.paneState.setAcpState(AcpSessionState(
+            pane: 9402, agent: "claude", sessionId: "s", turnActive: true,
+            pendingPermissionId: 17, pendingPermissionRequest: "swift test"
+        ))
+        let image = AgentPendingAttachment(filename: "keep.png", mimeType: "image/png", byteCount: 1)
+        vm.composerDraft.replaceDraft(text: "Keep", attachments: [image])
+        XCTAssertFalse(vm.submitDraftIfAllowed(store: store))
+        XCTAssertFalse(vm.submitAcpDraft(delivery: .interrupt, store: store))
+        XCTAssertEqual(vm.composerDraft.draftText, "Keep")
+        XCTAssertEqual(vm.composerDraft.attachments, [image])
+    }
+
+    func testAcpUploadRequiresSameOpenSessionAtDispatch() async throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["Text": "{}"])
+        }
+        func record(_ id: String, closed: Bool = false) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": id, "closed": closed
+            ])
+        }
+        record("")
+        var rejected = false
+        store.steerAcpPrompt(pane: pane, text: "test", attachments: [image]) { rejected = $0 != nil }
+        XCTAssertTrue(rejected)
+        for (next, closed) in [("", false), ("other", false), ("same", true), ("same", false)] {
+            record("same")
+            store.writeTempFileAsync = { _, _, _, done in
+                record(next, closed: closed)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image]) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, next == "same" && !closed)
+        }
+        XCTAssertEqual(sends, 1)
+    }
+
+    func testQueueMoveKeepsIdentityAttachmentsAndPause() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9403)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9403))
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png", byteCount: 1)
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "A", attachments: []))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "B", attachments: [image]))
+        store.pauseQueue(for: pane, reason: .user)
+        let id = try XCTUnwrap(store.promptQueue(for: pane).items.last?.id)
+        store.moveQueuedPrompt(id: id, direction: .up, for: pane)
+        store.moveQueuedPrompt(id: id, direction: .up, for: pane)
+        store.moveQueuedPrompt(id: UUID(), direction: .down, for: pane)
+        XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["B", "A"])
+        XCTAssertEqual(store.promptQueue(for: pane).first?.attachments, [image])
+        XCTAssertTrue(store.promptQueue(for: pane).isPaused)
+        store.moveQueuedPrompt(id: id, direction: .down, for: pane)
+        XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["A", "B"])
+    }
+
     func testMultiItemQueueEnforcesFIFOAndCapAt8() throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9401)

@@ -562,10 +562,7 @@ final class AgentLauncherService {
                     )
                     draft.composerBannerError = "Agent started, but initial prompt was not delivered: \(errorMessage)"
                 case .unconfirmedDelivery(let errorMessage):
-                    draft.appendUnconfirmedPromptRecovery(
-                        prompt: prompt,
-                        reason: errorMessage
-                    )
+                    guard draft.appendUnconfirmedPromptRecovery(prompt: prompt, reason: errorMessage) else { return false }
                 case .connectionSuperseded:
                     return false
                 }

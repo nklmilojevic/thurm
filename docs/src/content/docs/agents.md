@@ -142,7 +142,28 @@ autocomplete, and images show as inline previews. You can open referenced files
 with Quick Look, in a Neovim split or tab, or in Leaf. The
 [Web Cockpit](/remote/#in-a-browser) also shows the transcript.
 
-On macOS only, use the composer’s **Hand Off → Continue…** to have another
+On Mac, open **Changes** to review edits in the loaded transcript, **Plan** to
+check progress, or **Activity** to inspect tool calls. In a narrow split, the
+inspector covers the conversation. Press Escape to close it. Select prose to
+copy it, use ⌘F to search, or choose **Jump to latest** (⌘↓) to follow new
+messages again.
+
+Return and ⌘Return send a message. Shift-Return adds a line. While the agent is
+working, **Queue next** waits for the next turn. Edit or reorder local follow-ups
+in the queue above the composer. An ACP agent manages its own queue and reports
+the count. When available, **Other delivery options** lets you explicitly steer
+the current turn or interrupt and send. If delivery is unconfirmed, check the
+transcript before resending. Each pane reserves space for up to eight recovery
+entries and 64 MiB of prompt text and in-memory image data. If a send would
+exceed either limit, the draft stays in the composer. Review saved prompts or
+remove attachments to make room.
+
+To restore the classic Mac layout, quit Thurm, run
+`defaults write com.thurm.terminal agentChatWorkspaceEnabled -bool false`, and
+reopen Thurm. Use `-bool true` to return to the default workspace. Both layouts
+use the same delivery controls.
+
+On Mac and iPhone, use the composer’s **Hand Off → Continue…** to have another
 agent pick up the work, or **Hand Off → Review…** to ask for a review.
 Choose a target preset in the sheet and confirm the handoff.
 

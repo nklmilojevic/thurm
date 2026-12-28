@@ -1751,12 +1751,17 @@ final class AgentStreamStore: ObservableObject {
         pane: PaneKey,
         text: String,
         attachments: [AgentPendingAttachment] = [],
-        delivery: AcpPromptDelivery = .interrupt,
+        delivery: AcpPromptDelivery = .followUp,
         completion: (@MainActor @Sendable (String?) -> Void)? = nil
     ) {
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
         guard !attachments.isEmpty else {
             sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery, completion: completion)
+            return
+        }
+        guard let expected = acpState(for: pane), !expected.closed,
+              let session = expected.sessionId, !session.isEmpty else {
+            completion?("Wait for the agent session before sending attachments.")
             return
         }
         let epoch = connectionEpoch(pane.host)
@@ -1777,6 +1782,15 @@ final class AgentStreamStore: ObservableObject {
             case .failure(let err):
                 completion?(err.message)
             case .success(let paths):
+                guard let current = self.acpState(for: pane),
+                      current.matchesSession(expected),
+                      current.pendingPermissionId == nil,
+                      delivery == .followUp || (AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil &&
+                        AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == AgentChatWorkspacePolicy.secondaryDelivery(acp: expected))
+                else {
+                    completion?("The session changed. Review your draft before sending.")
+                    return
+                }
                 self.sendAcpSteerRequest(
                     pane: pane,
                     text: text,
@@ -2124,6 +2138,15 @@ final class AgentStreamStore: ObservableObject {
         queue.items[idx].attachments = nextAttachments
         setPromptQueue(queue, for: pane)
         return true
+    }
+
+    func moveQueuedPrompt(id: UUID, direction: AgentQueueMove, for pane: PaneKey) {
+        guard var queue = promptQueues[pane],
+              let index = queue.items.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + direction.rawValue
+        guard queue.items.indices.contains(target) else { return }
+        queue.items.swapAt(index, target)
+        setPromptQueue(queue, for: pane)
     }
 
     func removeQueuedPrompt(id: UUID, for pane: PaneKey) {
@@ -3231,5 +3254,18 @@ final class AgentStreamStore: ObservableObject {
             cleanupQLTempFiles(for: key)
         }
         AgentMediaLoader.shared.cancelHost(host)
+    }
+}
+
+
+enum AgentQueueMove: Int {
+    case up = -1
+    case down = 1
+}
+
+extension AcpSessionState {
+    func matchesSession(_ expected: AcpSessionState) -> Bool {
+        guard !closed, !expected.closed, let id = sessionId, !id.isEmpty else { return false }
+        return id == expected.sessionId && agent == expected.agent && pane == expected.pane
     }
 }

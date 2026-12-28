@@ -199,6 +199,40 @@ final class AcpChatModelsTests: XCTestCase {
         ))
     }
 
+    func testWorkspaceDeliveryAcrossProviders() {
+        for agent in ["agy", "claude", "codex", "pi"] {
+            for working in [true, false] {
+                for active in [true, false] {
+                    for steers in [true, false] {
+                        let acp = AcpSessionState(
+                            pane: 1, agent: agent, sessionId: "session",
+                            supportsSteering: steers, turnActive: active
+                        )
+                        let lane = AgentChatWorkspacePolicy.primaryDelivery(isWorking: working, acp: acp)
+                        XCTAssertEqual(lane, working || active ? .queue : .prompt)
+                        XCTAssertEqual(AgentChatWorkspacePolicy.secondaryDelivery(acp: acp),
+                                       active ? (steers ? .steer : .interrupt) : nil)
+                        let copy = AgentChatAcpPolicy.composerSendCopy(
+                            isAgentAvailable: true, isLaunching: false, isWorking: working,
+                            acpState: acp, agentName: agent
+                        )
+                        XCTAssertEqual(copy.title, working || active ? "Queue next" : "Send")
+                    }
+                }
+                XCTAssertEqual(AgentChatWorkspacePolicy.primaryDelivery(isWorking: working, acp: nil),
+                               working ? .queue : .prompt)
+            }
+            for blocked in [
+                AcpSessionState(pane: 1, agent: agent),
+                AcpSessionState(pane: 1, agent: agent, turnActive: true),
+                AcpSessionState(pane: 1, agent: agent, sessionId: "s", turnActive: true, stopping: true)
+            ] {
+                XCTAssertEqual(AgentChatWorkspacePolicy.primaryDelivery(isWorking: false, acp: blocked), .queue)
+                XCTAssertNil(AgentChatWorkspacePolicy.secondaryDelivery(acp: blocked))
+            }
+        }
+    }
+
     func testAcpComposerCopyAndRewindAndPermissionPolicies() {
         let steering = AcpSessionState(pane: 1, agent: "claude", supportsSteering: true, turnActive: true)
         let steerCopy = AgentChatAcpPolicy.composerSendCopy(
@@ -208,8 +242,7 @@ final class AcpChatModelsTests: XCTestCase {
             acpState: steering,
             agentName: "Claude"
         )
-        XCTAssertEqual(steerCopy.title, "Steer")
-        XCTAssertNotEqual(steerCopy.title, "Queue")
+        XCTAssertEqual(steerCopy.title, "Queue next")
 
         let interrupting = AcpSessionState(pane: 1, agent: "claude", supportsSteering: false, turnActive: true)
         let interruptCopy = AgentChatAcpPolicy.composerSendCopy(
@@ -219,8 +252,7 @@ final class AcpChatModelsTests: XCTestCase {
             acpState: interrupting,
             agentName: "Claude"
         )
-        XCTAssertEqual(interruptCopy.title, "Interrupt & Send")
-        XCTAssertNotEqual(interruptCopy.title, "Queue")
+        XCTAssertEqual(interruptCopy.title, "Queue next")
 
         let nonAcpWorking = AgentChatAcpPolicy.composerSendCopy(
             isAgentAvailable: true,
@@ -229,7 +261,7 @@ final class AcpChatModelsTests: XCTestCase {
             acpState: nil,
             agentName: "Claude"
         )
-        XCTAssertEqual(nonAcpWorking.title, "Queue")
+        XCTAssertEqual(nonAcpWorking.title, "Queue next")
 
         let rewindable = AcpSessionState(
             pane: 1, agent: "claude", supportsFork: true, supportsMessageCut: true, rewindMessageIdsBySeq: [1: "m1"]
