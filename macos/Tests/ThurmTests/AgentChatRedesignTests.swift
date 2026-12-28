@@ -598,7 +598,10 @@ final class AgentChatRedesignTests: XCTestCase {
         store.steerAcpPrompt(pane: pane, text: "test", attachments: [image]) { rejected = $0 != nil }
         XCTAssertTrue(rejected)
         for (next, closed) in [("", false), ("other", false), ("same", true), ("same", false)] {
+            // Returning to an earlier session requires a real transition, not a replay.
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi", sessionId: "same"))
             record("same")
+            XCTAssertEqual(store.acpState(for: pane)?.sessionId, "same")
             store.writeTempFileAsync = { _, _, _, done in
                 record(next, closed: closed)
                 done(("/tmp/shot.png", nil))
@@ -609,6 +612,11 @@ final class AgentChatRedesignTests: XCTestCase {
                 }
             }
             XCTAssertEqual(error == nil, next == "same" && !closed)
+            if next == "other" {
+                store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi", sessionId: next))
+                record("same")
+                XCTAssertEqual(store.acpState(for: pane)?.sessionId, next)
+            }
         }
         XCTAssertEqual(sends, 1)
     }

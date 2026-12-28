@@ -3136,6 +3136,37 @@ struct AcpSubagentInfo: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// A subscription replay can arrive after a replacement broadcast. Remember recent
+/// sessions for this connection even after the transcript has caught up. A genuine
+/// return to a retired ID must first be observed in the pane or transcript.
+struct AcpNoticeHistory {
+    private var current: String?
+    private var retired: [String] = []
+
+    mutating func accept(_ notice: AcpSessionState) -> Bool {
+        guard let id = notice.sessionId else { return true }
+        guard !retired.contains(id) else { return false }
+        if !notice.closed { activate(id) }
+        return true
+    }
+
+    mutating func confirmChange(from previous: String?, to next: String?) {
+        // Unchanged or lagging pane metadata isn't evidence of a resume.
+        guard let previous, previous == current, let next, !next.isEmpty, next != previous else { return }
+        activate(next)
+    }
+
+    private mutating func activate(_ id: String) {
+        guard id != current else { return }
+        retired.removeAll { $0 == id }
+        if let current {
+            if retired.count == 16 { retired.removeFirst() }
+            retired.append(current)
+        }
+        current = id
+    }
+}
+
 /// Live ACP session metadata pushed via `Event::Ext` `"acp.state_changed"`.
 struct AcpSessionState: Equatable, Sendable {
     let pane: UInt64

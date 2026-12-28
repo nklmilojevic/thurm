@@ -649,6 +649,7 @@ final class AgentStreamStore: ObservableObject {
     @Published private(set) var streams: [PaneKey: PaneAgentStream] = [:]
     @Published private(set) var pendingPrompts: [PaneKey: AgentPromptDetails] = [:]
     @Published private(set) var acpStates: [PaneKey: AcpSessionState] = [:]
+    private var acpNoticeHistory: [PaneKey: AcpNoticeHistory] = [:]
     @Published private(set) var promptQueues: [PaneKey: AgentPanePromptQueue] = [:]
     @Published private(set) var queuedPrompts: [PaneKey: AgentQueuedPrompt] = [:]
     @Published private(set) var sendingPanes: Set<PaneKey> = []
@@ -944,6 +945,7 @@ final class AgentStreamStore: ObservableObject {
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         let previousAgent = lastKnownPaneInfo[key]?.agent
+        acpNoticeHistory[key]?.confirmChange(from: previousAgent?.sessionId, to: info.agent?.sessionId)
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {
@@ -1076,9 +1078,11 @@ final class AgentStreamStore: ObservableObject {
                 }
                 let sortedSnap = PaneAgentStream.dedupSorted(snap.items)
                 let snapLastSeq = sortedSnap.last?.seq
+                let previousSession = s.sessionId
                 let outcome = s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
                 switch outcome {
                 case .applied(let didReset):
+                    self.acpNoticeHistory[pane]?.confirmChange(from: previousSession, to: s.sessionId)
                     if didReset {
                         self.pendingResumeBackfills.removeValue(forKey: pane)
                         self.paneStates[pane]?.resetSuppressedToolSeq()
@@ -1477,7 +1481,9 @@ final class AgentStreamStore: ObservableObject {
         if pending.reset {
             paneStates[pane]?.resetSuppressedToolSeq()
         }
+        let previousSession = s.sessionId
         s.applyDelta(pending)
+        acpNoticeHistory[pane]?.confirmChange(from: previousSession, to: s.sessionId)
     }
 
     func cancelPendingDeltas(for pane: PaneKey) {
@@ -1600,6 +1606,7 @@ final class AgentStreamStore: ObservableObject {
     func recordAcpState(host: String, payload: [String: Any]) {
         guard let state = AcpSessionState(json: payload) else { return }
         let key = PaneKey(host, state.pane)
+        guard acpNoticeHistory[key, default: AcpNoticeHistory()].accept(state) else { return }
         if state.closed {
             acpStates.removeValue(forKey: key)
             paneStates[key]?.setAcpState(nil)
@@ -3166,6 +3173,7 @@ final class AgentStreamStore: ObservableObject {
         mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         acpStates.removeValue(forKey: pane)
+        acpNoticeHistory.removeValue(forKey: pane)
         pendingRewinds.removeValue(forKey: pane)
         promptQueues.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
@@ -3249,6 +3257,7 @@ final class AgentStreamStore: ObservableObject {
             .union(inFlightQueuedSends.keys)
             .union(pendingPrompts.keys)
             .union(acpStates.keys)
+            .union(acpNoticeHistory.keys)
             .union(promptQueues.keys)
             .union(queuedPrompts.keys)
             .union(activeSendTokens.keys)
@@ -3289,6 +3298,7 @@ final class AgentStreamStore: ObservableObject {
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
             acpStates.removeValue(forKey: key)
+            acpNoticeHistory.removeValue(forKey: key)
             pendingRewinds.removeValue(forKey: key)
             if var remainingQueue = promptQueues[key],
                !remainingQueue.isEmpty || remainingQueue.unconfirmedDeliveryMessage != nil {

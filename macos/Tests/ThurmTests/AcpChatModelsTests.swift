@@ -328,6 +328,45 @@ final class AcpChatModelsTests: XCTestCase {
     }
 
     @MainActor
+    func testLateAcpReplayCannotReplaceLiveControls() throws {
+        let store = AgentStreamStore.shared
+        let host = "acp-replay-\(UUID().uuidString)"
+        let pane = PaneKey(host, 77)
+        defer { store.clearHost(host) }
+        let live = store.paneState(for: pane)
+        func notice(_ id: String, closed: Bool = false) {
+            store.recordAcpState(host: host, payload: [
+                "pane": 77, "agent": "claude", "session_id": id,
+                "turn_active": true, "turn_id": "turn-\(id)", "closed": closed,
+            ])
+        }
+        func info(_ id: String) throws {
+            store.notePaneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+                "id": 77, "title": "Claude", "alive": true,
+                "agent": ["kind": "claude", "name": "Claude", "status": "Working", "session_id": id],
+            ], host: host)))
+        }
+        try info("old")
+        notice("old")
+        notice("new")
+        notice("old")
+        XCTAssertEqual(live.acpState?.turnId, "turn-new")
+        try info("new")
+        notice("old", closed: true)
+        XCTAssertEqual(store.acpState(for: pane)?.sessionId, "new")
+        XCTAssertTrue(live.acpState?.turnActive == true)
+
+        // A real resume is authoritative even if this ID was previously retired.
+        try info("old")
+        notice("old")
+        notice("new")
+        XCTAssertEqual(live.acpState?.turnId, "turn-old")
+        store.clearHost(host)
+        notice("new")
+        XCTAssertEqual(store.acpState(for: pane)?.sessionId, "new")
+    }
+
+    @MainActor
     func testAgentStreamStoreUpdatesClearsAndDisconnectsAcpState() {
         let store = AgentStreamStore.shared
         let host = "acp-test-host-\(UUID().uuidString)"
