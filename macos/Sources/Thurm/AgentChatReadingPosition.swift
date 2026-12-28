@@ -1,9 +1,45 @@
 import SwiftUI
 
-struct ChatVisibleRows: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
+struct ChatTranscriptContext {
+    let reading: AgentChatReadingPosition
+    let space: Namespace.ID
+    let rowID: String
+}
 
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+extension EnvironmentValues {
+    @Entry var chatTranscript: ChatTranscriptContext?
+}
+
+enum ChatLocation: Hashable {
+    case row(String)
+    case activity(UInt64)
+    case step(UInt64)
+
+    init(_ item: AgentChatDisplayItem) {
+        if case .activity(let group) = item {
+            self = .activity(group.firstSeq)
+        } else {
+            self = .row(item.id)
+        }
+    }
+
+    func resolve(in items: [AgentChatDisplayItem]) -> (id: String, location: Self)? {
+        switch self {
+        case .row(let id): return (id, self)
+        case .activity(let seq), .step(let seq):
+            for case .activity(let group) in items where group.steps.contains(where: { $0.seq == seq }) {
+                if case .step = self { return (group.id, self) }
+                return (group.id, .activity(group.firstSeq))
+            }
+            return nil
+        }
+    }
+}
+
+struct ChatVisibleRows: PreferenceKey {
+    static let defaultValue: [ChatLocation: CGRect] = [:]
+
+    static func reduce(value: inout [ChatLocation: CGRect], nextValue: () -> [ChatLocation: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
@@ -12,19 +48,22 @@ struct ChatVisibleRows: PreferenceKey {
 /// briefly report a completely different set of rows after inserting history.
 @MainActor
 final class AgentChatReadingPosition {
-    struct Anchor: Equatable {
-        let id: String
-        let y: CGFloat
-        let height: CGFloat
-
-        func targetY(height newHeight: CGFloat, resized: Bool) -> CGFloat {
-            guard resized, height > 0, y < 0 else { return y }
-            return y * newHeight / height
-        }
+    struct Passage {
+        let segment: String
+        let character: Int
+        let lineY: CGFloat
     }
 
+    struct Anchor {
+        let location: ChatLocation
+        let y: CGFloat
+        let passage: Passage?
+    }
+
+    typealias Prose = SelectableProseTextView.ProseNSTextView
+    let prose = NSHashTable<Prose>.weakObjects()
     weak var probe: NSView?
-    private var frames: [String: CGRect] = [:]
+    private var frames: [ChatLocation: CGRect] = [:]
     private(set) var anchor: Anchor?
     private var restoration: Task<Void, Never>?
     private var scrolling = false
@@ -33,7 +72,7 @@ final class AgentChatReadingPosition {
 
     var scrollView: NSScrollView? { probe?.enclosingScrollView }
 
-    func observe(_ rows: [String: CGRect]) {
+    func observe(_ rows: [ChatLocation: CGRect]) {
         frames = rows
         capture?.cancel()
         guard restoration == nil else { return }
@@ -48,7 +87,33 @@ final class AgentChatReadingPosition {
         guard let scrollView, scrollView.bounds.height > 0,
               let row = frames.filter({ $0.value.maxY > 0 && $0.value.minY < scrollView.bounds.height })
                 .min(by: { $0.value.minY < $1.value.minY }) else { return }
-        anchor = Anchor(id: row.key, y: row.value.minY, height: row.value.height)
+        if case .activity = row.key, row.value.minY < 0,
+           let step = frames.filter({ key, frame in
+               guard case .step = key else { return false }
+               return frame.maxY > 0 && frame.minY < min(row.value.maxY, scrollView.bounds.height)
+           }).min(by: { $0.value.minY < $1.value.minY }) {
+            anchor = Anchor(location: step.key, y: step.value.minY, passage: nil)
+            return
+        }
+        var passage: Passage?
+        if case .row(let id) = row.key, row.value.minY < 0 {
+            let clip = scrollView.contentView
+            for text in prose.allObjects where text.rowID == id {
+                let top = text.convert(clip.bounds, from: clip).minY
+                guard top >= 0, top < text.bounds.height,
+                      let layout = text.layoutManager, let container = text.textContainer,
+                      layout.numberOfGlyphs > 0 else { continue }
+                let point = CGPoint(x: 0, y: top - text.textContainerOrigin.y)
+                let glyph = layout.glyphIndex(for: point, in: container)
+                guard glyph < layout.numberOfGlyphs else { continue }
+                let character = layout.characterIndexForGlyph(at: glyph)
+                if let y = text.lineY(character: character, in: clip) {
+                    passage = Passage(segment: text.segmentID, character: character, lineY: y)
+                    break
+                }
+            }
+        }
+        anchor = Anchor(location: row.key, y: row.value.minY, passage: passage)
     }
 
     func cancel() {
@@ -68,7 +133,8 @@ final class AgentChatReadingPosition {
         observe(frames)
     }
 
-    func latest(using proxy: ScrollViewProxy) {
+    func latest(using proxy: ScrollViewProxy, explicit: Bool = false) {
+        if explicit { scrolling = false }
         guard !scrolling else { return }
         cancel()
         isFollowing = true
@@ -90,23 +156,28 @@ final class AgentChatReadingPosition {
         }
     }
 
-    func restore(using proxy: ScrollViewProxy, resized: Bool) {
-        guard !scrolling, let anchor else { return }
+    func restore(using proxy: ScrollViewProxy, items: [AgentChatDisplayItem]) {
+        guard !scrolling, let anchor, let (id, location) = anchor.location.resolve(in: items) else { return }
         cancel()
         restoration = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
-            if frames[anchor.id] == nil {
-                proxy.scrollTo(anchor.id, anchor: .top)
+            if frames[location] == nil {
+                proxy.scrollTo(id, anchor: .top)
             }
             // Wait for lazy row creation and any subsequent height correction.
             for _ in 0..<5 {
                 do { try await Task.sleep(for: .milliseconds(24)) } catch { return }
                 guard let scrollView else { break }
-                guard let frame = frames[anchor.id] else {
-                    proxy.scrollTo(anchor.id, anchor: .top)
+                guard let frame = frames[location] else {
+                    proxy.scrollTo(id, anchor: .top)
                     continue
                 }
-                let delta = frame.minY - anchor.targetY(height: frame.height, resized: resized)
+                var delta = frame.minY - anchor.y
+                if let passage = anchor.passage,
+                   let text = prose.allObjects.first(where: { $0.rowID == id && $0.segmentID == passage.segment }),
+                   let y = text.lineY(character: passage.character, in: scrollView.contentView) {
+                    delta = y - passage.lineY
+                }
                 if abs(delta) > 0.5 {
                     let clip = scrollView.contentView
                     clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + delta))
@@ -116,6 +187,15 @@ final class AgentChatReadingPosition {
             restoration = nil
             observe(frames)
         }
+    }
+}
+
+private extension SelectableProseTextView.ProseNSTextView {
+    func lineY(character: Int, in clip: NSClipView) -> CGFloat? {
+        guard let layout = layoutManager, character < (textStorage?.length ?? 0) else { return nil }
+        let glyph = layout.glyphIndexForCharacter(at: character)
+        let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        return clip.convert(rect, from: self).minY + textContainerOrigin.y - clip.bounds.minY
     }
 }
 

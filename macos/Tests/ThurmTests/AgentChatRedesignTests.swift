@@ -122,13 +122,61 @@ final class AgentChatRedesignTests: XCTestCase {
                                    truncated: false, completed: true)
             let group = AgentChatActivityGroup(firstSeq: 1, steps: [.tool(run)])
             XCTAssertTrue(group.editedFilePaths().isEmpty, name)
+            XCTAssertTrue(AgentChatChange.files(in: [group]).isEmpty, name)
         }
         XCTAssertEqual(AgentChatActivityGroup.category(for: "write_file"), .edit)
     }
 
+    func testChangesKeepFullPathsAndSplitRecordedDiffs() {
+        func edit(_ seq: UInt64, _ summary: String, _ detail: String?) -> AgentToolRun {
+            AgentToolRun(seq: seq, callId: String(seq), name: "Edit", summary: summary,
+                         detail: detail, isDiff: detail != nil, output: nil,
+                         isError: false, truncated: false, completed: true)
+        }
+        let runs = [
+            edit(1, "Sources/Client/Auth.swift", "-old\n+new"),
+            edit(2, "Tests/Client/Auth.swift", nil),
+            edit(3, "Edit a.rs", "--- crate/a.rs\n+++ crate/a.rs\n-old\n+new"),
+            edit(4, "Apply patch", "*** Update File: App/x\n+x\n*** Add File: App/y\n+y"),
+            edit(5, "Edit a.rs", nil),
+            edit(6, "source", "--- a/lib/z.swift\n+++ b/lib/z.swift\n+z"),
+        ]
+        let group = AgentChatActivityGroup(firstSeq: 1, steps: runs.map(AgentChatActivityGroup.Step.tool))
+        let files = AgentChatChange.files(in: [group])
+        XCTAssertEqual(files.map(\.path), ["App/x", "App/y", "Sources/Client/Auth.swift",
+                                         "Tests/Client/Auth.swift", "crate/a.rs", "lib/z.swift"])
+        XCTAssertEqual(files.first?.diff, "*** Update File: App/x\n+x")
+        XCTAssertEqual(files.last?.diff, "--- a/lib/z.swift\n+++ b/lib/z.swift\n+z")
+    }
+
+    func testLiveRailYieldsToStatusAfterCompletionAndOnNewTurn() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let state = store.paneState(for: pane)
+        let stream = store.stream(for: pane)
+        let call = AgentItem(seq: 1, kind: .toolCall(callId: "a", name: "read", summary: "file",
+                                                   detail: nil, isDiff: false))
+        func live(_ items: [AgentItem]) -> AgentChatActivityState {
+            stream.applySnapshot(.init(pane: 9401, supported: true, agentKind: "claude", sessionId: "sess-1",
+                                       items: items, totalItems: UInt64(items.count)), prepend: false)
+            return AgentChatActivityState(stream: stream, pane: state)
+        }
+        let active = live([call])
+        XCTAssertEqual(active.groupID, "activity-1")
+        XCTAssertFalse(active.showsWorkingRow)
+        let completed = live([call, AgentItem(seq: 2, kind: .toolResult(
+            callId: "a", name: nil, output: "done", isError: false, truncated: false))])
+        XCTAssertNil(completed.groupID)
+        XCTAssertTrue(completed.showsWorkingRow)
+        let next = live([call, AgentItem(seq: 3, kind: .user(text: "Next"))])
+        XCTAssertNil(next.groupID)
+        XCTAssertTrue(next.showsWorkingRow)
+    }
+
     // MARK: - 1. Multi-Item Queue Tests
 
-    func testReturnSubmitsOnlyFollowUpAndExplicitActionUsesInterruptWireLane() throws {
+    func testReturnSubmitsOnlyFollowUpAndExplicitActionUsesInterruptWireLane() async throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9401)
         store.isConnected = { _ in true }
@@ -147,12 +195,20 @@ final class AgentChatRedesignTests: XCTestCase {
             let vm = AgentChatPaneViewModel(pane: pane, store: store)
             vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: provider, sessionId: "s",
                                                    supportsSteering: true, turnActive: true))
+            let chat = MountedChat(vm)
+            defer { chat.window.close() }
             deliveries.removeAll()
             for modifier: NSEvent.ModifierFlags in [[], .command] {
-                XCTAssertEqual(AgentChatComposerKeyPolicy.action(keyCode: 0x24, modifiers: modifier,
-                               hasMarkedText: false, isAutocompleteOpen: false), .send)
                 vm.composerDraft.draftText = "Later"
-                XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+                try await Task.sleep(for: .milliseconds(150))
+                let editor = try XCTUnwrap(chat.editor)
+                XCTAssertEqual(editor.string, "Later")
+                let event = try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifier, timestamp: 0,
+                    windowNumber: chat.window.windowNumber, context: nil, characters: "\r",
+                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 0x24))
+                editor.keyDown(with: event)
+                XCTAssertTrue(vm.composerDraft.draftText.isEmpty)
             }
             vm.composerDraft.draftText = "Now"
             XCTAssertTrue(vm.submitAcpDraft(delivery: .interrupt, store: store))

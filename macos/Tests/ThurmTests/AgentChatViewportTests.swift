@@ -4,105 +4,326 @@ import XCTest
 @testable import Thurm
 
 @MainActor
-final class AgentChatViewportTests: XCTestCase {
-    func testReadingSurvivesStreamingPrependAndResizeUntilJumpToLatest() async throws {
-        try await replay(checkReflow: false)
-    }
+final class MountedChat {
+    let window: NSWindow
+    private(set) var view: NSHostingView<AnyView>!
+    weak var editor: NSTextView?
+    var preview: String?
 
-    func testConnectedDraftAndSelectableProseReflowInNarrowSplits() async throws {
-        try await replay(checkReflow: true)
-    }
-
-    private func replay(checkReflow: Bool) async throws {
+    init(_ model: AgentChatPaneViewModel) {
         _ = NSApplication.shared
+        let pane = model.pane
         let store = AgentStreamStore.shared
-        let pane = PaneKey("viewport-test", 900001)
-        let info = try XCTUnwrap(PaneInfo(json: [
-            "id": 900001, "title": "Test", "alive": true,
-            "agent": ["kind": "codex", "name": "Codex", "status": "Working", "session_id": "demo"]
-        ], host: pane.host))
-        store.notePaneInfoUpdated(info)
-        defer { store.clearPane(pane) }
-        let previous = store.isConnected
-        store.isConnected = { _ in true }
-        defer { store.isConnected = previous }
-        let permissions = PendingPermissionStore(isConnected: { _ in true }, supportsAgentInterrupt: { _ in true })
-        let model = AgentChatPaneViewModel(pane: pane, store: store, permissionStore: permissions)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         let root = AgentChatPaneView(
             pane: pane, store: store, viewModel: model, onSwitchToTerminal: {}, onFocusPane: {},
-            onRegisterComposerTextView: { _ in }, onQuickLookMedia: { _ in }, onQuickLookPath: { _ in },
-            onOpenFileDiff: { _ in }
+            onRegisterComposerTextView: { [weak self] in self?.editor = $0 }, onQuickLookMedia: { _ in },
+            onQuickLookPath: { [weak self] in self?.preview = $0 },
+            onOpenFileDiff: nil
         )
-        let view = NSHostingView(rootView: root)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 700),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+        view = NSHostingView(rootView: AnyView(root.environment(\.accessibilityEnabled, true)))
         window.isReleasedWhenClosed = false
         view.sizingOptions = []
         window.contentView = view
         window.setFrameOrigin(NSPoint(x: -8000, y: -8000))
         window.orderBack(nil)
-        defer { window.close() }
+    }
 
-        func descendants(_ node: NSView) -> [NSView] {
-            [node] + node.subviews.flatMap(descendants)
+    func control(_ name: String) -> AnyObject? {
+        var seen = Set<ObjectIdentifier>()
+        func find(_ node: AnyObject) -> AnyObject? {
+            guard seen.insert(ObjectIdentifier(node)).inserted, let object = node as? NSObject else { return nil }
+            for key in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
+                where object.responds(to: NSSelectorFromString(key)) {
+                let value = object.value(forKey: key)
+                let label = (value as? NSAttributedString)?.string ?? (value as? String)
+                if label == name { return node }
+            }
+            for child in node.accessibilityChildren?() ?? [] {
+                if let match = find(child as AnyObject) { return match }
+            }
+            return nil
         }
-        func visibleAnswers() -> [String: CGFloat] {
-            var positions: [String: CGFloat] = [:]
-            for case let text as NSTextView in descendants(view) where text.string.hasPrefix("Answer") {
+        if let match = find(window) { return match }
+        // A hosted NSScrollView can omit SwiftUI children from its AppKit tree.
+        for y in stride(from: 4, to: view.bounds.height, by: 8) {
+            for x in stride(from: 8, to: view.bounds.width, by: 16) {
+                let point = window.convertPoint(toScreen: view.convert(CGPoint(x: x, y: y), to: nil))
+                guard let node = view.accessibilityHitTest(point) else { continue }
+                if let match = find(node as AnyObject) { return match }
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+final class AgentChatViewportTests: XCTestCase {
+    private let pane = PaneKey("viewport-test", 900001)
+    private var store: AgentStreamStore { .shared }
+    private var previous: (@MainActor (HostId) -> Bool)!
+    private var model: AgentChatPaneViewModel!
+    private var chat: MountedChat!
+    private var window: NSWindow { chat.window }
+    private var view: NSView { chat.view }
+
+    override func setUp() async throws {
+        try await super.setUp()
+        _ = NSApplication.shared
+        let info = try XCTUnwrap(PaneInfo(json: [
+            "id": 900001, "title": "Test", "alive": true,
+            "agent": ["kind": "codex", "name": "Codex", "status": "Working", "session_id": "demo"]
+        ], host: pane.host))
+        store.notePaneInfoUpdated(info)
+        previous = store.isConnected
+        store.isConnected = { _ in true }
+        let permissions = PendingPermissionStore(isConnected: { _ in true }, supportsAgentInterrupt: { _ in false })
+        model = AgentChatPaneViewModel(pane: pane, store: store, permissionStore: permissions)
+        chat = MountedChat(model)
+    }
+
+    override func tearDown() async throws {
+        chat?.window.close()
+        chat = nil
+        model = nil
+        store.clearPane(pane)
+        if let previous { store.isConnected = previous }
+        try await super.tearDown()
+    }
+
+    private func descendants(_ node: NSView) -> [NSView] {
+        [node] + node.subviews.flatMap(descendants)
+    }
+
+    private func visibleAnswers() -> [String: CGFloat] {
+        var positions: [String: CGFloat] = [:]
+        for case let text as NSTextView in descendants(view) where text.string.hasPrefix("Answer") {
+            let rect = view.convert(text.bounds, from: text)
+            if rect.minY >= 40, rect.minY < 500 { positions[text.string] = rect.minY }
+        }
+        return positions
+    }
+
+    private func settle() async throws {
+        view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(400))
+        view.layoutSubtreeIfNeeded()
+    }
+
+    private func row(_ seq: Int) -> AgentItem {
+        let kind: AgentItemKind = seq.isMultiple(of: 2)
+            ? .assistant(text: "Answer \(seq). A long paragraph wraps as the pane resizes while more history loads.")
+            : .user(text: "Question \(seq)")
+        return AgentItem(seq: UInt64(seq), kind: kind)
+    }
+
+    private func snapshot(_ items: [AgentItem], session: String = "demo", prepend: Bool = false) {
+        model.stream.applySnapshot(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: session,
+                                         items: items, totalItems: 400), prepend: prepend)
+    }
+
+    private func scrollView() throws -> NSScrollView {
+        try XCTUnwrap(descendants(view).compactMap { $0 as? NSScrollView }.first { $0.bounds.height > 300 })
+    }
+
+    private func move(_ scroll: NSScrollView, by delta: CGFloat) {
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        let clip = scroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + delta))
+        scroll.reflectScrolledClipView(clip)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    }
+
+    private func press(_ name: String) async throws {
+        let control = try XCTUnwrap(chat.control(name), name)
+        XCTAssertTrue(control.accessibilityPerformPress(), name)
+        try await settle()
+    }
+
+    func testLegacyStopPausesTheQueue() async throws {
+        let saved = store.hasCapability
+        defer { store.hasCapability = saved }
+        store.hasCapability = { _, capability in capability == "agent-stream" }
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Later", attachments: []))
+        try await settle()
+        try await press("Stop active agent turn")
+        XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .interrupted)
+    }
+
+    func testChangesOpensRecordedDiffAndQuickLooksFullPath() async throws {
+        try await checkChanges(width: 1060)
+    }
+
+    func testNarrowChangesAllowsDiffReview() async throws {
+        try await checkChanges(width: 520)
+    }
+
+    private func checkChanges(width: CGFloat) async throws {
+        window.setContentSize(NSSize(width: width, height: 740))
+        let diff = "--- Sources/Client/Auth.swift\n+++ Sources/Client/Auth.swift\n-old\n+new"
+        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "write", name: "edit",
+            summary: "Edit Auth.swift", detail: diff, isDiff: true))])
+        try await settle()
+        try await press("Changes")
+        XCTAssertTrue(try XCTUnwrap(chat.control("Changes")).isAccessibilitySelected())
+        XCTAssertFalse(try XCTUnwrap(chat.control("Plan")).isAccessibilitySelected())
+        if width < 840 { XCTAssertNil(chat.control("Stop active agent turn")) }
+        try await press("Quick Look")
+        XCTAssertEqual(chat.preview, "Sources/Client/Auth.swift")
+        try await press("Review diff for Sources/Client/Auth.swift")
+        XCTAssertNotNil(chat.control(diff))
+    }
+
+    func testResizeKeepsTheSameLineInUnevenProse() async throws {
+        let short = (1...36).map { "Line \($0)" }
+        let long = Array(repeating: "Several words that will wrap when the pane gets narrower. ", count: 90)
+        let body = (short + ["Read here"] + long).joined(separator: "\n\n")
+        snapshot([AgentItem(seq: 1, kind: .assistant(text: body))])
+        try await settle()
+        let scroll = try scrollView()
+        func lineY() throws -> CGFloat {
+            let text = try XCTUnwrap(descendants(view).compactMap { $0 as? SelectableProseTextView.ProseNSTextView }
+                .first { $0.string.contains("Read here") })
+            let layout = try XCTUnwrap(text.layoutManager)
+            let index = (text.string as NSString).range(of: "Read here").location
+            let rect = layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: index), effectiveRange: nil)
+            return scroll.contentView.convert(rect, from: text).minY - scroll.contentView.bounds.minY
+        }
+        move(scroll, by: try lineY() + 3)
+        try await settle()
+        let before = try lineY()
+        XCTAssertEqual(before, -3, accuracy: 2)
+        window.setContentSize(NSSize(width: 340, height: 700))
+        try await settle()
+        XCTAssertEqual(try lineY(), before, accuracy: 3)
+    }
+
+    func testPrependExtendsExpandedActivityAboveVisibleStep() async throws {
+        func tool(_ seq: Int) -> AgentItem {
+            AgentItem(seq: UInt64(seq), kind: .toolCall(callId: "c\(seq)", name: "read",
+                summary: "file\(seq).swift", detail: nil, isDiff: false))
+        }
+        snapshot((101...145).map(tool) + [row(146)])
+        try await settle()
+        try await press("Reading file145.swift")
+        let scroll = try scrollView()
+        move(scroll, by: -scroll.contentView.bounds.minY)
+        try await settle()
+        let label = "Reading file117.swift"
+        func stepY() throws -> CGFloat {
+            let frame = try XCTUnwrap(chat.control(label), label).accessibilityFrame()
+            return window.convertToScreen(scroll.convert(scroll.bounds, to: nil)).maxY - frame.maxY
+        }
+        move(scroll, by: try stepY() + 2)
+        try await settle()
+        let before = try stepY()
+        XCTAssertEqual(before, -2, accuracy: 3)
+        snapshot((81...100).map(tool), prepend: true)
+        try await settle()
+        XCTAssertEqual(try stepY(), before, accuracy: 3)
+    }
+
+    func testFindReopensAndSearchesReplacementOfEqualSize() async throws {
+        snapshot((1...4).map(row))
+        model.isFindVisible = true
+        model.findQuery = "Answer"
+        try await settle()
+        try await press("Activity")
+        XCTAssertNotNil(chat.control("Close details"))
+        model.findFocusToken += 1
+        try await settle()
+        XCTAssertNil(chat.control("Close details"))
+        model.stepFind(forward: true)
+        XCTAssertEqual(model.activeFindMatchIndex, 1)
+        snapshot((11...14).map(row), session: "new")
+        try await settle()
+        XCTAssertEqual(model.findMatches, ["a-12", "a-14"])
+        XCTAssertEqual(model.activeFindMatchIndex, 0)
+        model.stepFind(forward: true)
+        XCTAssertEqual(model.scrollToItemRequest?.id, "a-14")
+    }
+
+    func testPermissionSurvivesNarrowingAndWaitsForPriorReply() async throws {
+        let saved = store.requestAsync
+        defer { store.requestAsync = saved }
+        var reply: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { object, _, _, complete in
+            if let ext = (object as? [String: Any])?["Ext"] as? [String: Any],
+               ext["method"] as? String == "acp.permission" { reply = complete }
+            else { complete(nil) }
+        }
+        func request(_ id: Int) {
+            store.recordAcpState(host: pane.host, payload: [
+                "pane": 900001, "agent": "codex", "session_id": "demo", "turn_active": true,
+                "pending_permission_id": id, "pending_permission_request": "Read file \(id)",
+                "permission_options": [["option_id": "allow", "name": "Allow \(id)", "kind": "allow_once"]]
+            ])
+        }
+        window.setContentSize(NSSize(width: 960, height: 740))
+        request(1)
+        try await settle()
+        try await press("Activity")
+        XCTAssertNotNil(chat.control("Close details"))
+        window.setContentSize(NSSize(width: 520, height: 740))
+        try await settle()
+        XCTAssertNil(chat.control("Close details"))
+        try await press("Allow 1")
+        let complete = try XCTUnwrap(reply)
+        request(2)
+        try await settle()
+        for name in ["Allow 2", "Cancel"] {
+            XCTAssertFalse(try XCTUnwrap(chat.control(name)).isAccessibilityEnabled())
+        }
+        complete(["Text": "{}"])
+        try await settle()
+        XCTAssertTrue(try XCTUnwrap(chat.control("Allow 2")).isAccessibilityEnabled())
+    }
+
+    func testConnectedDraftAndSelectableProseReflowInNarrowSplits() async throws {
+        model.composerDraft.draftText = "Test the empty query."
+        model.paneState.setAcpState(AcpSessionState(pane: 900001, agent: "codex", sessionId: "demo",
+                                                   supportsSteering: true, turnActive: true))
+        model.stream.applySnapshot(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                                         items: (1...4).map(row), totalItems: 4), prepend: false)
+        for width: CGFloat in [960, 380, 320, 260] {
+            window.setContentSize(NSSize(width: width, height: 740))
+            try await settle()
+            XCTAssertEqual(view.bounds.width, width)
+            let editor = try XCTUnwrap(chat.editor)
+            XCTAssertTrue(view.bounds.contains(view.convert(editor.bounds, from: editor)))
+            XCTAssertFalse(editor.visibleRect.isEmpty)
+            for name in ["Queue next", "Other delivery options"] {
+                let control = try XCTUnwrap(chat.control(name), name)
+                let rect = window.convertFromScreen(control.accessibilityFrame())
+                XCTAssertFalse(rect.isEmpty, name)
+                XCTAssertTrue(view.bounds.contains(rect), "\(name) \(rect) in \(view.bounds)")
+            }
+            let prose = descendants(view).compactMap { $0 as? SelectableProseTextView.ProseNSTextView }
+            XCTAssertEqual(prose.count, 2)
+            let rects = try prose.map { text in
                 let rect = view.convert(text.bounds, from: text)
-                if rect.minY >= 40, rect.minY < 500 { positions[text.string] = rect.minY }
+                XCTAssertGreaterThanOrEqual(rect.minX, 0)
+                XCTAssertLessThanOrEqual(rect.maxX, width)
+                let container = try XCTUnwrap(text.textContainer)
+                let layout = try XCTUnwrap(text.layoutManager)
+                layout.ensureLayout(for: container)
+                XCTAssertEqual(container.containerSize.width, rect.width, accuracy: 1)
+                XCTAssertGreaterThanOrEqual(rect.height + 1, layout.usedRect(for: container).height)
+                return rect
+            }.sorted { $0.minY < $1.minY }
+            if rects.count == 2 {
+                XCTAssertGreaterThan(rects[1].minY - rects[0].maxY, 40, "Leave room for the user turn")
             }
-            return positions
         }
-        func settle() async throws {
-            view.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(400))
-            view.layoutSubtreeIfNeeded()
-        }
-        func row(_ seq: Int) -> AgentItem {
-            let kind: AgentItemKind = seq.isMultiple(of: 2)
-                ? .assistant(text: "Answer \(seq). A long paragraph wraps as the pane resizes while more history loads.")
-                : .user(text: "Question \(seq)")
-            return AgentItem(seq: UInt64(seq), kind: kind)
-        }
-        if checkReflow {
-            model.composerDraft.draftText = "Test the empty query."
-            model.paneState.setAcpState(AcpSessionState(pane: 900001, agent: "codex", sessionId: "demo",
-                                                       supportsSteering: true, turnActive: true))
-            model.stream.applySnapshot(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
-                                             items: (1...4).map(row), totalItems: 4), prepend: false)
-            for width: CGFloat in [960, 380, 320, 260] {
-                window.setContentSize(NSSize(width: width, height: 740))
-                try await settle()
-                XCTAssertEqual(view.bounds.width, width)
-                let prose = descendants(view).compactMap { $0 as? SelectableProseTextView.ProseNSTextView }
-                XCTAssertEqual(prose.count, 2)
-                let rects = try prose.map { text in
-                    let rect = view.convert(text.bounds, from: text)
-                    XCTAssertGreaterThanOrEqual(rect.minX, 0)
-                    XCTAssertLessThanOrEqual(rect.maxX, width)
-                    let container = try XCTUnwrap(text.textContainer)
-                    let layout = try XCTUnwrap(text.layoutManager)
-                    layout.ensureLayout(for: container)
-                    XCTAssertEqual(container.containerSize.width, rect.width, accuracy: 1)
-                    XCTAssertGreaterThanOrEqual(rect.height + 1, layout.usedRect(for: container).height)
-                    return rect
-                }.sorted { $0.minY < $1.minY }
-                if rects.count == 2 {
-                    XCTAssertGreaterThan(rects[1].minY - rects[0].maxY, 40, "Leave room for the user turn")
-                }
-            }
-            return
-        }
+    }
+
+    func testReadingSurvivesStreamingPrependAndResizeUntilJumpToLatest() async throws {
         model.stream.applySnapshot(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
                                          items: (201...400).map(row), hasMore: true, totalItems: 400), prepend: false)
         try await settle()
-        let scroll = try XCTUnwrap(descendants(view).compactMap { $0 as? NSScrollView }.first { $0.bounds.height > 300 })
-        let clip = scroll.contentView
-        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
-        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY - 900))
-        scroll.reflectScrolledClipView(clip)
-        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        let scroll = try scrollView()
+        move(scroll, by: -900)
         try await settle()
         let passage = try XCTUnwrap(visibleAnswers().min { $0.value < $1.value })
         model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
@@ -116,7 +337,17 @@ final class AgentChatViewportTests: XCTestCase {
         window.setContentSize(NSSize(width: 430, height: 700))
         try await settle()
         XCTAssertNotNil(visibleAnswers()[passage.key])
-        model.scrollToBottomToken += 1
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        XCTAssertTrue(try XCTUnwrap(chat.control("Jump to latest")).accessibilityPerformPress())
+        try await settle()
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        try await settle()
+        let end = try XCTUnwrap(scroll.documentView).bounds.maxY
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, end, accuracy: 2)
+        model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                                      items: (407...430).map(row), hasMore: true, totalItems: 430))
+        try await settle()
+        XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).bounds.maxY, end + 100)
         try await settle()
         XCTAssertEqual(scroll.documentVisibleRect.maxY, try XCTUnwrap(scroll.documentView).bounds.maxY, accuracy: 2)
     }

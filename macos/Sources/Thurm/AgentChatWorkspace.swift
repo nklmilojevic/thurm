@@ -77,6 +77,7 @@ struct AgentChatWorkspaceBar: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel(detail.rawValue)
+                .accessibilityAddTraits(inspection == detail ? .isSelected : [])
                 .help(detail.rawValue)
                 .foregroundStyle(Color(nsColor: inspection == detail ? chrome.accent : chrome.contentSecondary))
             }
@@ -96,6 +97,105 @@ struct AgentChatWorkspaceBar: View {
     }
 }
 
+extension AgentChatActivityGroup {
+    func expansionKey(in expanded: Set<UInt64>) -> UInt64? {
+        guard !expanded.isEmpty else { return nil }
+        return steps.first(where: { expanded.contains($0.seq) })?.seq
+    }
+
+    func toggleExpansion(in expanded: inout Set<UInt64>) {
+        if let key = expansionKey(in: expanded) {
+            expanded.remove(key)
+        } else {
+            expanded.insert(firstSeq)
+        }
+    }
+}
+
+@MainActor
+struct AgentChatActivityState {
+    let tool: AgentLiveToolState
+    private(set) var groupID: String?
+    var showsWorkingRow: Bool { tool.isLiveWorking && groupID == nil }
+
+    init(stream: PaneAgentStream, pane: AgentPaneLiveState) {
+        let run = stream.activeToolRun
+        tool = AgentLiveToolState.resolve(
+            agentStatus: pane.agentStatus, activeToolRun: run,
+            suppressedThroughToolSeq: pane.suppressedThroughToolSeq,
+            gitRoot: pane.gitRoot, cwd: pane.cwd
+        )
+        guard tool.isLiveWorking else { return }
+        for item in stream.displayItems.reversed() {
+            if case .user = item { return }
+            guard case .activity(let group) = item else { continue }
+            if tool.activeToolLabel != nil {
+                if group.inFlightTool?.seq != run?.seq { continue }
+            } else {
+                guard stream.displayItems.last?.id == item.id, case .thinking = group.steps.last,
+                      !group.hasInFlightTool else { return }
+            }
+            groupID = group.id
+            return
+        }
+    }
+}
+
+struct AgentChatChange: Identifiable, Equatable {
+    let path: String
+    let diff: String?
+    var id: String { path }
+
+    static func files(in groups: [AgentChatActivityGroup]) -> [Self] {
+        var files: [String: Self] = [:]
+        for group in groups {
+            for run in group.toolRuns {
+                for change in changes(for: run) {
+                    files[change.path] = change
+                }
+            }
+        }
+        return files.values.sorted { $0.path < $1.path }
+    }
+
+    static func changes(for run: AgentToolRun) -> [Self] {
+        guard run.isDiff || AgentChatActivityGroup.category(for: run.name) == .edit else { return [] }
+        for text in [run.detail, run.output].compactMap({ $0 }) {
+            let sections = sections(in: text)
+            if !sections.isEmpty { return sections }
+        }
+        let path = run.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard NvimOpenPathValidator.isValidPath(path), !path.contains("://"), !path.hasSuffix("/"),
+              !["edit", "write", "patch", "apply_patch"].contains(path.lowercased()),
+              !path.prefix(while: { $0 != "/" }).contains(where: \.isWhitespace) else { return [] }
+        return [Self(path: path, diff: run.isDiff ? run.detail ?? run.output : nil)]
+    }
+
+    private static func sections(in text: String) -> [Self] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let prefixes = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+        var headers: [(index: Int, path: String)] = []
+        for (i, line) in lines.enumerated() {
+            if let prefix = prefixes.first(where: { line.hasPrefix($0) }) {
+                headers.append((i, String(line.dropFirst(prefix.count))))
+            } else if line.hasPrefix("--- "), i + 1 < lines.count, lines[i + 1].hasPrefix("+++ ") {
+                let old = line.dropFirst(4).prefix { $0 != "\t" }
+                let new = lines[i + 1].dropFirst(4).prefix { $0 != "\t" }
+                let git = (old.hasPrefix("a/") || old == "/dev/null") &&
+                    (new.hasPrefix("b/") || new == "/dev/null")
+                let path = new == "/dev/null" ? old : new
+                headers.append((i, String(path.dropFirst(git ? 2 : 0))))
+            }
+        }
+        return headers.indices.compactMap { i in
+            let header = headers[i]
+            guard NvimOpenPathValidator.isValidPath(header.path), header.path != "/dev/null" else { return nil }
+            let end = i + 1 < headers.count ? headers[i + 1].index : lines.endIndex
+            return Self(path: header.path, diff: lines[header.index..<end].joined(separator: "\n"))
+        }
+    }
+}
+
 struct AgentChatInspector: View {
     let selection: ChatInspection
     let pane: PaneKey
@@ -106,7 +206,7 @@ struct AgentChatInspector: View {
     let onDiff: ((String) -> Void)?
     let close: () -> Void
 
-    @State private var expanded: Set<String> = []
+    @State private var expanded: Set<UInt64> = []
     @State private var thinking: Set<UInt64> = []
     @State private var tools: Set<String> = []
 
@@ -147,15 +247,15 @@ struct AgentChatInspector: View {
                         }
                     case .activity:
                         let activity = groups
+                        let live = AgentChatActivityState(stream: stream, pane: state)
                         if activity.isEmpty { Text("No tool activity yet.") }
                         ForEach(activity) { group in
                             AgentMacActivityRailView(
-                                pane: pane, group: group, isLive: state.isWorking && activity.last?.id == group.id,
-                                isExpanded: expanded.contains(group.id), expandedThinking: $thinking, expandedTools: $tools,
+                                pane: pane, group: group, isLive: live.groupID == group.id,
+                                isExpanded: group.expansionKey(in: expanded) != nil,
+                                expandedThinking: $thinking, expandedTools: $tools,
                                 gitRoot: state.gitRoot, cwd: state.cwd, chrome: chrome, typography: typography,
-                                onToggleExpand: {
-                                    if !expanded.insert(group.id).inserted { expanded.remove(group.id) }
-                                },
+                                onToggleExpand: { group.toggleExpansion(in: &expanded) },
                                 onQuickLookPath: onQuickLook, onOpenFileDiff: onDiff
                             )
                         }
@@ -172,18 +272,27 @@ struct AgentChatInspector: View {
     }
 
     private var changes: some View {
-        let paths = Set(groups.flatMap { $0.editedFilePaths(gitRoot: state.gitRoot, cwd: state.cwd) }).sorted()
+        let files = AgentChatChange.files(in: groups)
         return VStack(alignment: .leading, spacing: 14) {
-            Text(paths.isEmpty ? "No edits in loaded history." : "Edited in loaded history")
+            Text(files.isEmpty ? "No edits in loaded history." : "Edited in loaded history")
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-            ForEach(paths, id: \.self) { path in
-                AgentMacFileActionRow(pane: pane, path: path, chrome: chrome,
-                                      onQuickLook: { onQuickLook(path) },
-                                      onOpenDiff: onDiff.map { open in { open(path) } })
+            ForEach(files) { file in
+                AgentMacFileActionRow(pane: pane, path: file.path, chrome: chrome,
+                                      onQuickLook: { onQuickLook(file.path) },
+                                      onOpenDiff: onDiff.map { open in { open(file.path) } })
                 if let onDiff {
-                    Button("Review diff") { onDiff(path) }
+                    Button("Review diff") { onDiff(file.path) }
                         .buttonStyle(.link)
-                        .accessibilityLabel("Review diff for \(path)")
+                        .accessibilityLabel("Review diff for \(file.path)")
+                } else if let diff = file.diff, !diff.isEmpty {
+                    DisclosureGroup("Review diff") {
+                        Text(verbatim: diff)
+                            .font(.system(size: typography.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityLabel("Review diff for \(file.path)")
                 }
                 Divider()
             }

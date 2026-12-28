@@ -1388,12 +1388,14 @@ struct AgentChatPaneView: View {
     private func resetWorkspace() {
         inspection = nil
         viewportGeneration &+= 1
+        viewModel.activeFindMatchIndex = 0
         viewModel.scrollToItemRequest = nil
         viewModel.findMatches = []
     }
     @State private var connected = false
     @State private var isWide = false
     private var showWorkspace: Bool { workspace && paneState.hasAgent }
+    private var covered: Bool { showWorkspace && inspection != nil && !isWide }
     @State private var isDragTargeted = false
 
     private var themeState: AgentChatThemeState { store.themeState }
@@ -1427,18 +1429,24 @@ struct AgentChatPaneView: View {
                                         set: { inspection = needsInput && !isWide ? nil : $0 }
                                       ), onTerminal: onSwitchToTerminal)
             }
-            conversation
-                .padding(.trailing, showWorkspace && inspection != nil && isWide ? 318 : 0)
-                .disabled(showWorkspace && inspection != nil && !isWide)
-                .accessibilityHidden(showWorkspace && inspection != nil && !isWide)
-                .overlay(alignment: .trailing) {
+            GeometryReader { paneFrame in
+                let width = paneFrame.size.width
+                let sidebar: CGFloat = showWorkspace && inspection != nil && isWide ? 318 : 0
+                HStack(spacing: 0) {
+                    conversation
+                        .frame(width: max(0, width - sidebar))
+                        .disabled(covered)
+                        .accessibilityHidden(covered)
                     if showWorkspace, let inspection {
                         AgentChatInspector(selection: inspection, pane: pane, stream: stream, state: paneState,
                                            chrome: chrome, onQuickLook: onQuickLookPath, onDiff: onOpenFileDiff,
                                            close: { self.inspection = nil })
-                            .frame(width: isWide ? 318 : nil)
+                            .frame(width: isWide ? sidebar : width)
                     }
                 }
+                .frame(width: width, height: paneFrame.size.height, alignment: .trailing)
+                .clipped()
+            }
         }
         .onAppear { connected = store.isConnected(pane.host) }
         .onChange(of: needsInput) { _, needed in
@@ -1457,7 +1465,13 @@ struct AgentChatPaneView: View {
         .onChange(of: viewModel.isFindVisible) { _, visible in
             if visible && !isWide { inspection = nil }
         }
-        .onGeometryChange(for: Bool.self) { $0.size.width > 840 } action: { isWide = $0 }
+        .onChange(of: viewModel.findFocusToken) { _, _ in
+            if !isWide { inspection = nil }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width > 840 } action: { wide in
+            isWide = wide
+            if !wide && needsInput { inspection = nil }
+        }
         .background(Color(nsColor: chrome.canvas))
     }
 
@@ -1526,7 +1540,7 @@ struct AgentChatPaneView: View {
                     onScrollToBottom: {
                         viewModel.scrollToBottomToken &+= 1
                     },
-                    onStreamItemsCountChanged: {
+                    onRefreshSearch: {
                         if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
                             viewModel.updateFindMatches(in: stream.displayItems)
                         }
@@ -1562,14 +1576,16 @@ struct AgentChatPaneView: View {
                 )
             }
 
-            AgentChatFloatingControlsView(
-                showTerminal: !showWorkspace,
-                viewModel: viewModel,
-                themeState: themeState,
-                onSwitchToTerminal: onSwitchToTerminal
-            )
-            .padding(.top, 10)
-            .padding(.trailing, 14)
+            if !covered {
+                AgentChatFloatingControlsView(
+                    showTerminal: !showWorkspace,
+                    viewModel: viewModel,
+                    themeState: themeState,
+                    onSwitchToTerminal: onSwitchToTerminal
+                )
+                .padding(.top, 10)
+                .padding(.trailing, 14)
+            }
         }
         .background(Color(nsColor: chrome.canvas))
         .overlay {
@@ -1690,11 +1706,11 @@ private struct AgentChatTimelineView: View {
     let onRunCommandInSplit: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
     let onScrollToBottom: () -> Void
-    let onStreamItemsCountChanged: () -> Void
+    let onRefreshSearch: () -> Void
     let onRefreshLauncherOptions: () -> Void
 
     @AppStorage("agentChatWorkspaceEnabled") private var workspace = true
-    @State private var expandedActivityGroups: Set<String> = []
+    @State private var expandedActivityGroups: Set<UInt64> = []
     @State private var launcherConnectedEpoch: Int? = nil
     @State private var expandedThinking: Set<UInt64> = []
     @State private var expandedTools: Set<String> = []
@@ -1717,14 +1733,6 @@ private struct AgentChatTimelineView: View {
         return AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
     }
 
-    private var lastActivityGroupID: String? {
-        for item in stream.displayItems.reversed() {
-            if case .activity(let group) = item { return group.id }
-            if case .user = item { break }
-        }
-        return nil
-    }
-
     var body: some View {
         let currentChrome = chrome
         let currentChromeColors = chromeColors
@@ -1738,14 +1746,7 @@ private struct AgentChatTimelineView: View {
             gitRoot: gitRoot,
             cwd: cwd
         )
-        let activeActivityID = lastActivityGroupID
-        let liveToolState = AgentLiveToolState.resolve(
-            agentStatus: paneState.agentStatus,
-            activeToolRun: stream.activeToolRun,
-            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq,
-            gitRoot: gitRoot,
-            cwd: cwd
-        )
+        let liveToolState = AgentChatActivityState(stream: stream, pane: paneState)
 
         ZStack(alignment: .bottom) {
             ScrollViewReader { proxy in
@@ -1807,8 +1808,7 @@ private struct AgentChatTimelineView: View {
                                     paneState: paneState,
                                     turnSummary: summaries[item.id],
                                     isSearchActiveMatch: activeFindMatchID == item.id,
-                                    isLiveWorking: liveToolState.isLiveWorking,
-                                    isLastActivityGroup: activeActivityID == item.id,
+                                    isLiveActivity: liveToolState.groupID == item.id,
                                     cwd: cwd,
                                     gitRoot: gitRoot,
                                     chrome: currentChrome,
@@ -1829,10 +1829,13 @@ private struct AgentChatTimelineView: View {
                                 .background {
                                     GeometryReader { row in
                                         Color.clear.preference(key: ChatVisibleRows.self, value: [
-                                            item.id: row.frame(in: .named(transcriptSpace))
+                                            ChatLocation(item): row.frame(in: .named(transcriptSpace))
                                         ])
                                     }
                                 }
+                                .environment(\.chatTranscript, ChatTranscriptContext(
+                                    reading: reading, space: transcriptSpace, rowID: item.id
+                                ))
                                 .id(item.id)
                             }
                         }
@@ -1846,9 +1849,9 @@ private struct AgentChatTimelineView: View {
                             )
                         }
 
-                        if liveToolState.isLiveWorking && activeActivityID == nil {
+                        if liveToolState.showsWorkingRow {
                             AgentMacLiveWorkingRow(
-                                activeToolLabel: liveToolState.activeToolLabel,
+                                activeToolLabel: liveToolState.tool.activeToolLabel,
                                 paneState: paneState,
                                 chrome: currentChrome,
                                 typography: currentTypography
@@ -1893,7 +1896,7 @@ private struct AgentChatTimelineView: View {
                     if scrollPin.isPinnedToBottom {
                         reading.latest(using: proxy)
                     } else {
-                        reading.restore(using: proxy, resized: false)
+                        reading.restore(using: proxy, items: stream.displayItems)
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
@@ -1901,7 +1904,7 @@ private struct AgentChatTimelineView: View {
                     if scrollPin.isPinnedToBottom {
                         reading.latest(using: proxy)
                     } else {
-                        reading.restore(using: proxy, resized: true)
+                        reading.restore(using: proxy, items: stream.displayItems)
                     }
                 }
                 .onChange(of: stream.liveUpdateRevision) { _, _ in
@@ -1909,13 +1912,12 @@ private struct AgentChatTimelineView: View {
                         reading.latest(using: proxy)
                     }
                 }
-                .onChange(of: stream.displayItems.count) { _, _ in
-                    onStreamItemsCountChanged()
+                .onChange(of: stream.displayItems.count, initial: true) { _, _ in
+                    onRefreshSearch()
                 }
                 .onChange(of: scrollToBottomToken) { _, _ in
-                    reading.cancel()
                     scrollPin.userRequestedScrollToBottom()
-                    reading.latest(using: proxy)
+                    reading.latest(using: proxy, explicit: true)
                 }
                 .onChange(of: scrollToItemRequest?.token) { _, _ in
                     if let req = scrollToItemRequest {
@@ -2068,14 +2070,13 @@ private struct AgentMacTimelineRowView: View {
     let paneState: AgentPaneLiveState
     let turnSummary: AgentTurnSummary?
     let isSearchActiveMatch: Bool
-    let isLiveWorking: Bool
-    let isLastActivityGroup: Bool
+    let isLiveActivity: Bool
     let cwd: String?
     let gitRoot: String?
     let chrome: ChromePalette
     let chromeColors: ChromeColors
     let typography: AgentChatTypography
-    @Binding var expandedActivityGroups: Set<String>
+    @Binding var expandedActivityGroups: Set<UInt64>
     @Binding var expandedThinking: Set<UInt64>
     @Binding var expandedTools: Set<String>
     let onResend: (String) -> Void
@@ -2134,8 +2135,8 @@ private struct AgentMacTimelineRowView: View {
                 AgentMacActivityRailView(
                     pane: pane,
                     group: group,
-                    isLive: isLiveWorking && isLastActivityGroup,
-                    isExpanded: expandedActivityGroups.contains(group.id),
+                    isLive: isLiveActivity,
+                    isExpanded: group.expansionKey(in: expandedActivityGroups) != nil,
                     expandedThinking: $expandedThinking,
                     expandedTools: $expandedTools,
                     gitRoot: gitRoot,
@@ -2144,11 +2145,7 @@ private struct AgentMacTimelineRowView: View {
                     typography: typography,
                     onToggleExpand: {
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            if expandedActivityGroups.contains(group.id) {
-                                expandedActivityGroups.remove(group.id)
-                            } else {
-                                expandedActivityGroups.insert(group.id)
-                            }
+                            group.toggleExpansion(in: &expandedActivityGroups)
                         }
                     },
                     onQuickLookPath: onQuickLookPath,
@@ -2272,7 +2269,8 @@ private struct AgentChatBottomStackView: View {
                     onSelect: { answer(acp, prompt: prompt, option: $0) },
                     onCancel: { answer(acp, prompt: prompt, option: nil) }
                 )
-                .disabled(!isHostConnected || acp.sessionId == nil || submittingPermission == id)
+                .disabled(!isHostConnected || acp.sessionId == nil || submittingPermission != nil ||
+                          permissionState.prompt != prompt)
             } else if let prompt = permissionState.prompt {
                 InlinePermissionDock(
                     prompt: prompt,
@@ -2386,9 +2384,11 @@ private struct AgentChatBottomStackView: View {
     @State private var submittingPermission: UInt64?
 
     private func answer(_ expected: AcpSessionState, prompt: PermissionPrompt?, option: String?) {
-        guard let id = expected.pendingPermissionId, submittingPermission == nil,
-              permissionState.prompt == prompt, let current = store.acpState(for: pane),
+        guard isHostConnected, let id = expected.pendingPermissionId, submittingPermission == nil,
+              permissionState.prompt == prompt,
+              let current = store.acpState(for: pane),
               current.matchesSession(expected), current.pendingPermissionId == id,
+              current.pendingPermissionTitle == expected.pendingPermissionTitle,
               current.pendingPermissionRequest == expected.pendingPermissionRequest,
               current.permissionOptions == expected.permissionOptions else { return }
         submittingPermission = id
@@ -2469,7 +2469,7 @@ private struct AgentChatBottomStackView: View {
                 isWorking: paneState.isWorking,
                 isSending: paneState.isSending || draftState.sendingAcp,
                 blocked: !isHostConnected || awaitingInput,
-                supportsStop: paneState.acpState == nil ? permissionState.supportsInterrupt :
+                supportsStop: paneState.acpState == nil ? paneState.isWorking :
                     AgentChatWorkspacePolicy.secondaryDelivery(acp: paneState.acpState) != nil,
                 acpState: paneState.acpState,
                 hasQueuedTrayDocked: hasTray,
@@ -2502,7 +2502,7 @@ private struct AgentChatBottomStackView: View {
                             if let err { draftState.composerBannerError = err }
                         }
                     } else {
-                        guard permissionState.supportsInterrupt, paneState.acpState == nil, paneState.isWorking else { return }
+                        guard paneState.acpState == nil, paneState.isWorking else { return }
                         store.interruptAgent(pane: pane) { err in
                             guard draftState.generation == generation else { return }
                             if let err { draftState.composerBannerError = err }
@@ -3011,8 +3011,9 @@ private struct AgentMacAssistantTurnView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(parsed.segments) { seg in
                 switch seg {
-                case .proseRun(_, let blocks):
+                case .proseRun(let segment, let blocks):
                     SelectableProseTextView(
+                        segmentID: segment,
                         pane: pane,
                         blocks: blocks,
                         chrome: chrome,
@@ -3159,6 +3160,8 @@ private struct AgentMacAssistantTurnView: View {
 /// AppKit `NSTextView` wrapper rendering contiguous assistant prose blocks with true cross-block
 /// drag selection, inline code styling, clickable URLs, and smart file pills with native AppKit menus.
 struct SelectableProseTextView: NSViewRepresentable {
+    @Environment(\.chatTranscript) private var transcript
+    let segmentID: String
     let pane: PaneKey
     let blocks: [MarkdownBlock]
     let chrome: ChromePalette
@@ -3167,6 +3170,7 @@ struct SelectableProseTextView: NSViewRepresentable {
     let onOpenFileDiff: ((String) -> Void)?
 
     init(
+        segmentID: String = "",
         pane: PaneKey,
         blocks: [MarkdownBlock],
         chrome: ChromePalette,
@@ -3174,6 +3178,7 @@ struct SelectableProseTextView: NSViewRepresentable {
         onQuickLookPath: @escaping (String) -> Void,
         onOpenFileDiff: ((String) -> Void)?
     ) {
+        self.segmentID = segmentID
         self.pane = pane
         self.blocks = blocks
         self.chrome = chrome
@@ -3232,6 +3237,9 @@ struct SelectableProseTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ProseNSTextView, context: Context) {
+        nsView.rowID = transcript?.rowID
+        nsView.segmentID = segmentID
+        transcript?.reading.prose.add(nsView)
         context.coordinator.pane = pane
         context.coordinator.onQuickLookPath = onQuickLookPath
         context.coordinator.onOpenFileDiff = onOpenFileDiff
@@ -3249,6 +3257,9 @@ struct SelectableProseTextView: NSViewRepresentable {
     }
 
     final class ProseNSTextView: NSTextView {
+        var rowID: String?
+        var segmentID = ""
+
         override var intrinsicContentSize: NSSize {
             guard let tc = textContainer, let lm = layoutManager else {
                 return super.intrinsicContentSize
@@ -4087,6 +4098,7 @@ private struct AgentMacTableCard: View {
 // MARK: - Quiet Vertical Timeline Rail
 
 struct AgentMacActivityRailView: View {
+    @Environment(\.chatTranscript) private var transcript
     let pane: PaneKey
     let group: AgentChatActivityGroup
     let isLive: Bool
@@ -4137,6 +4149,15 @@ struct AgentMacActivityRailView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(group.steps) { step in
                         stepRow(step)
+                            .background {
+                                if let transcript {
+                                    GeometryReader { row in
+                                        Color.clear.preference(key: ChatVisibleRows.self, value: [
+                                            .step(step.seq): row.frame(in: .named(transcript.space))
+                                        ])
+                                    }
+                                }
+                            }
                     }
                 }
                 .padding(.leading, 14)
@@ -4219,7 +4240,7 @@ struct AgentMacActivityRailView: View {
             let open = expandedTools.contains(run.id)
             let isEdit = run.isDiff || AgentChatActivityGroup.category(for: run.name) == .edit
             let nodeColor: NSColor = !run.completed
-                ? chrome.accent
+                ? (isLive ? chrome.accent : chrome.contentTertiary)
                 : (run.isError ? chrome.danger : chrome.success)
 
             VStack(alignment: .leading, spacing: 5) {
@@ -4228,23 +4249,23 @@ struct AgentMacActivityRailView: View {
                 } label: {
                     HStack(spacing: 8) {
                         timelineNode(color: nodeColor)
-                        Text(AgentChatActivityGroup.actionLabel(for: run, active: !run.completed, gitRoot: gitRoot, cwd: cwd))
+                        Text(AgentChatActivityGroup.actionLabel(for: run, active: isLive && !run.completed, gitRoot: gitRoot, cwd: cwd))
                             .font(.system(size: typography.activity, weight: .medium))
                             .foregroundStyle(Color(nsColor: run.isError ? chrome.danger : chrome.contentPrimary))
                             .lineLimit(1)
-                        if isEdit, !run.summary.isEmpty {
+                        if isEdit, let path = AgentChatChange.changes(for: run).first?.path {
                             Spacer(minLength: 4)
                             Menu {
-                                Button("Quick Look") { onQuickLookPath(run.summary) }
-                                if let leaf = LeafViewer.fileAction(path: run.summary, hasAction: {
+                                Button("Quick Look") { onQuickLookPath(path) }
+                                if let leaf = LeafViewer.fileAction(path: path, hasAction: {
                                     Extensions.shared.hasAction($0, on: pane.host)
                                 }) {
                                     Button("Open in Leaf") { SessionManager.shared.runLeafAction(leaf, on: pane) }
                                 }
                                 if let onOpenFileDiff {
-                                    Button("Open in Diff") { onOpenFileDiff(run.summary) }
+                                    Button("Open in Diff") { onOpenFileDiff(path) }
                                 }
-                                Button("Copy Path") { PasteboardCache.shared.writeString(run.summary) }
+                                Button("Copy Path") { PasteboardCache.shared.writeString(path) }
                             } label: {
                                 Text("Open File")
                                     .font(.system(size: typography.scaled(10.5), weight: .medium))
@@ -5674,6 +5695,7 @@ private struct AgentMacComposerView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("Other delivery options")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -5698,6 +5720,7 @@ private struct AgentMacComposerView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .disabled(blocked)
                 .accessibilityLabel("Stop active agent turn")
                 .help("Stop active agent turn")
             }
