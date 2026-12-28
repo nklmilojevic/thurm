@@ -316,9 +316,17 @@ impl AgentTracker {
                 self.hidden_root.as_ref()
             };
             let consistent = !root.is_some_and(|r| r.kind != program.kind);
-            let root_done = fresh_root && root.is_some_and(|r| r.status == AgentStatus::Done);
-            self.prompt
-                .check_program(foreground.filter(|_| consistent), &program.kind, root_done);
+            let fresh_result = fresh_root
+                && !self
+                    .plain
+                    .as_ref()
+                    .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+                && root.is_some_and(|r| matches!(r.status, AgentStatus::Done | AgentStatus::Error));
+            self.prompt.check_program(
+                foreground.filter(|_| consistent),
+                &program.kind,
+                fresh_result,
+            );
         }
     }
 
@@ -1403,7 +1411,10 @@ impl AgentTracker {
         self.plain = plain;
         let mut observed = next.as_ref();
         let mut turn;
-        if self.prompt.tracking_first_codex()
+        if self.prompt.has_root_result() {
+            // Keep following the same underlying activity across acknowledgments.
+            observed = self.plain.as_ref();
+        } else if self.prompt.tracking_first_codex()
             && let Some(shown) = observed
         {
             if self.codex_child_leads(shown) && self.hidden_root.is_none() {
