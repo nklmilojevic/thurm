@@ -5318,22 +5318,26 @@ pub(crate) mod tests {
         assert_eq!(interrupt(&state).unwrap(), Lane::Interrupt);
         state.supports_steering = true;
         assert_eq!(interrupt(&state).unwrap(), Lane::Steer);
+        assert!(
+            state.delivery_lane(Delivery::FollowUp, Some(&turn))
+                .unwrap_err().contains("interrupt")
+        );
         state.stopping = true;
-        assert!(interrupt(&state).is_err());
+        assert!(interrupt(&state).unwrap_err().contains("busy"));
         assert_eq!(state.delivery_lane(Delivery::Interrupt, None).unwrap(), Lane::Queue);
         state.stopping = false;
         state.steering_in_flight = true;
-        assert!(interrupt(&state).is_err());
+        assert!(interrupt(&state).unwrap_err().contains("busy"));
         state.steering_in_flight = false;
         state.turn_active = false;
-        assert!(interrupt(&state).is_err());
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
         assert_eq!(state.delivery_lane(Delivery::Interrupt, None).unwrap(), Lane::Prompt);
         state.turn_active = true;
         state.turn_epoch += 1;
-        assert!(interrupt(&state).is_err());
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
         state.turn_epoch = 1;
         state.turn_scope = "replacement".into();
-        assert!(interrupt(&state).is_err());
+        assert!(interrupt(&state).unwrap_err().contains("turn changed"));
     }
 
     #[test]
@@ -6096,7 +6100,17 @@ for line in sys.stdin:
             pending_prompt_id = None
             pending_prompt_text = None
     elif m == "_session/steering":
-        pending_steer_id = rid
+        text = msg["params"]["prompt"][0]["text"]
+        if text == "guard-late":
+            send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
+            pending_prompt_id = None
+            send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": "promptRequired"}})
+        elif text == "guard-ok":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": "injected"}})
+        elif text == "guard-rejected":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "rejected"}})
+        else:
+            pending_steer_id = rid
     elif m == "session/cancel":
         if pending_prompt_id is not None:
             send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "cancelled"}})
@@ -6309,12 +6323,30 @@ for line in sys.stdin:
             assert!(st.queue.is_empty() && st.pending_steer.is_none());
             assert!(!st.stopping && !st.steering_in_flight);
         }
+        let guarded = |text: &str, turn_id: &str| {
+            daemon.acp.steer(
+                &daemon,
+                AcpSteerRequest {
+                    expected_turn_id: Some(turn_id.into()),
+                    pane: pane_id,
+                    text: text.into(),
+                    delivery: Some("interrupt".into()),
+                    attachments: Vec::new(),
+                },
+            )
+        };
+        assert!(guarded("guard-rejected", &second_turn).unwrap_err().contains("rejected"));
+        assert_eq!(guarded("guard-ok", &second_turn).unwrap().lane, "steer");
+        assert_eq!(current_turn(), second_turn);
+        assert!(daemon.acp.get(pane_id).unwrap().state.lock().queue.is_empty());
+
+        // An older caller gets immediate acknowledgement and can still cancel an in-flight steer.
         let steer_resp = daemon
             .acp
             .steer(
                 &daemon,
                 AcpSteerRequest {
-                    expected_turn_id: Some(second_turn),
+                    expected_turn_id: None,
                     pane: pane_id,
                     text: "in-flight-steer".into(),
                     delivery: Some("interrupt".into()),
@@ -6444,6 +6476,31 @@ for line in sys.stdin:
             .unwrap();
         wait_for_prompts(&["first", "second", "third", "drain-me", "fourth", "drain-me"]);
         wait_for_turn(false, &mut notices);
+
+        // Complete the target turn before the agent answers the steer. Only the separate
+        // follow-up is allowed to run as a fresh prompt after the rejection.
+        for (text, lane) in [("fifth", "prompt"), ("drain-me", "queue")] {
+            let result = daemon.acp.steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: text.into(),
+                    delivery: Some("follow_up".into()),
+                    expected_turn_id: None,
+                    attachments: Vec::new(),
+                },
+            ).unwrap();
+            assert_eq!(result.lane, lane);
+        }
+        assert!(guarded("guard-late", &current_turn()).unwrap_err().contains("rejected"));
+        wait_for_prompts(&[
+            "first", "second", "third", "drain-me", "fourth", "drain-me", "fifth", "drain-me",
+        ]);
+        wait_for_turn(false, &mut notices);
+        let session = daemon.acp.get(pane_id).unwrap();
+        let st = session.state.lock();
+        assert!(st.pending_steer.is_none() && st.queue.is_empty());
+        drop(st);
 
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
@@ -6584,6 +6641,34 @@ for line in sys.stdin:
             notice_count, 0,
             "failed cancel must not broadcast a stopping notice"
         );
+
+        // Use the same saturated transport. A guarded steer cannot turn into a new prompt.
+        let turn = {
+            let mut st = sess.state.lock();
+            st.pending_steer = None;
+            st.turn_id().unwrap()
+        };
+        let steer = |expected_turn_id| {
+            daemon.acp.steer(
+                &daemon,
+                AcpSteerRequest {
+                    pane: pane_id,
+                    text: "steer".into(),
+                    delivery: Some("interrupt".into()),
+                    attachments: Vec::new(),
+                    expected_turn_id,
+                },
+            )
+        };
+        assert!(steer(Some(turn)).unwrap_err().contains("outbound queue full"));
+        {
+            let st = sess.state.lock();
+            assert!(st.pending_steer.is_none() && !st.gate().steering);
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queue[0].text, "keep-me");
+        }
+        assert_eq!(steer(None).unwrap().lane, "queue");
+        assert_eq!(sess.state.lock().queue.len(), 2);
 
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);

@@ -3352,6 +3352,7 @@ mod tests {
         assert!(!method_blocks(method::UI_WIDGETS_LIST));
         assert!(method_blocks(method::UI_PANEL_ACTION));
         assert!(method_blocks(method::ACP_START));
+        assert!(method_blocks(method::ACP_STEER));
         assert!(method_blocks(method::ACP_REWIND));
         assert!(method_blocks(method::ACP_FORK));
         assert!(method_blocks(method::ACP_CLOSE));
