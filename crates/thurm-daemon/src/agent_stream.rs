@@ -1992,9 +1992,11 @@ impl AgentStream {
                     }
                     return;
                 }
-                // A terminal header alone cannot confirm an operation.
-                // Only the first unconfirmed operation can own a script error.
-                if !failed && (envelope != ExecEnvelope::Bare || index > 0) || i > chunks.len() {
+                // The first command or poll is already visible. Close it with the
+                // raw preview, but never start a deferred patch or later operation.
+                let deferred = index > 0
+                    || (envelope != ExecEnvelope::Bare && matches!(call, ExecCall::Patch(_)));
+                if (deferred && !failed) || i > chunks.len() {
                     break;
                 }
             }
@@ -2026,7 +2028,9 @@ impl AgentStream {
                 } else {
                     raw
                 });
-            let (output, truncated) = truncate_str(preview.trim(), MAX_RESULT_BYTES);
+            let (output, clipped) = truncate_str(preview.trim(), MAX_RESULT_BYTES);
+            let truncated = clipped
+                || (chunk.is_none() && !complete && envelope != ExecEnvelope::Bare && !failed);
             let is_diff = files.is_some();
             let name = if is_diff { "apply_patch" } else { name };
             let rows = files
@@ -3600,9 +3604,9 @@ impl<'a> ExecOutput<'a> {
                 .map(std::slice::from_ref)
         });
         if let Some(objects) = objects {
-            if objects.len() > count + 1 {
-                return result;
-            }
+            // A split truncation notice can exceed one text block per call.
+            // Validate only a bounded prefix and never decode excess blocks.
+            let objects = &objects[..objects.len().min(count + 1)];
             if objects
                 .iter()
                 .all(|v| v.is_object() && v.get("type").is_none() && v.get("text").is_none())
@@ -3622,10 +3626,10 @@ impl<'a> ExecOutput<'a> {
                 return result;
             }
         }
-        if raw.len() > 512 * 1024 {
-            return result;
-        }
-        let mut body = raw.trim();
+        // Recognize the host status even if the body exceeds the decode
+        // budget. A terminal wait must retire its cursor in that case too.
+        let limit = raw.floor_char_boundary(512 * 1024);
+        let mut body = raw[..limit].trim();
         if body.starts_with("Script ") {
             let Some((status, rest)) = body.split_once("\nWall time ") else {
                 return result;
@@ -3666,6 +3670,9 @@ impl<'a> ExecOutput<'a> {
                     result.envelope = ExecEnvelope::Running(cell);
                 }
             }
+        }
+        if limit < raw.len() || blocks.is_some_and(|b| b.len() > count + 1) {
+            return result;
         }
         let mut chunks = Vec::new();
         let mut complete = true;
@@ -5734,6 +5741,76 @@ text(await tools.exec_command({cmd:"false"}))"#;
             matches!(&rows[6], AgentItemKind::ToolCall { is_diff: true, .. }),
             "{rows:?}"
         );
+    }
+
+    const EXEC_WARNING: &str = "Warning: truncated output (original token count: 100)\nTotal output lines: 2\n\n{\"exit_code\":2…90 tokens truncated…}\n{}";
+
+    #[test]
+    fn codex_wrapper_truncated_preview_closes_only_visible_call() {
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        for status in ["completed", "terminated", "running with cell ID 7"] {
+            let rows = wrapped_exec(&script, exec_blocks(status, &[EXEC_WARNING]));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult {
+                    call_id, name: Some(name), output, is_error: false, truncated: true
+                } if call_id == "outer" && name == "exec_command" && output.ends_with(EXEC_WARNING)),
+                "{rows:?}"
+            );
+            assert!(wrapped_exec(EXEC_PATCH, exec_blocks(status, &[EXEC_WARNING])).is_empty());
+        }
+        let rows = wrapped_exec(EXEC_COMMAND, exec_blocks("completed", &[]));
+        assert!(matches!(
+            rows.last(),
+            Some(AgentItemKind::ToolResult {
+                truncated: false,
+                is_error: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            wrapped_exec(EXEC_COMMAND, exec_blocks("running with cell ID 7", &[])).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_truncated_wait_does_not_shift_later_results() {
+        use serde_json::json;
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        let large = format!("{EXEC_WARNING}{}", "x".repeat(512 * 1024));
+        for (status, blocks) in [
+            ("completed", &[large.as_str()][..]),
+            ("terminated", &[r#"{"exit_code":2"#]),
+            ("running with cell ID 7", &[EXEC_WARNING]),
+            (
+                "completed",
+                &[
+                    EXEC_WARNING,
+                    "[Code Mode session output limit reached: omitted 4 text bytes]",
+                    "{}",
+                ],
+            ),
+        ] {
+            let rows = exec_wait_rows(
+                &script,
+                "7",
+                &[
+                    (json!({"cell_id":"7"}), exec_blocks(status, blocks)),
+                    (
+                        json!({"cell_id":"7"}),
+                        exec_blocks("completed", &[r#"{"exit_code":2}"#, "{}"]),
+                    ),
+                ],
+            );
+            assert_eq!(rows.len(), 6, "{status}");
+            assert!(
+                matches!(&rows[3], AgentItemKind::ToolResult {
+                    call_id, output, is_error: false, truncated: true, ..
+                } if call_id == "outer" && output.len() <= MAX_RESULT_BYTES && output.contains(&blocks[0][..10])),
+                "{status}"
+            );
+        }
     }
 
     #[test]
