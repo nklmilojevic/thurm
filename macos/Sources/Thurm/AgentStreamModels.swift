@@ -1233,7 +1233,8 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
         case "grep", "grep_search", "ripgrep", "rg", "search", "search_web",
              "websearch", "web_search", "webfetch", "read_url_content", "find":
             return .search
-        case "bash", "run_command", "shell", "exec", "command", "terminal", "execute":
+        case "bash", "run_command", "exec_command", "shell_command", "write_stdin",
+             "shell", "exec", "command", "terminal", "execute":
             return .command
         case "update_steps", "todo", "todowrite", "task":
             return .plan

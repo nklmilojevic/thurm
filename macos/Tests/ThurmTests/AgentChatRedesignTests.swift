@@ -113,6 +113,19 @@ final class AgentChatRedesignTests: XCTestCase {
         )
     }
 
+    func testCommandToolsNeverContributeEditedFiles() {
+        for name in ["write_stdin", "exec_command", "shell_command", "run_command",
+                     "Bash", "bash", "shell", "exec", "command", "terminal", "execute"] {
+            XCTAssertEqual(AgentChatActivityGroup.category(for: name), .command, name)
+            let run = AgentToolRun(seq: 1, callId: "cmd", name: name, summary: "scripts/test.sh",
+                                   detail: nil, isDiff: false, output: nil, isError: false,
+                                   truncated: false, completed: true)
+            let group = AgentChatActivityGroup(firstSeq: 1, steps: [.tool(run)])
+            XCTAssertTrue(group.editedFilePaths().isEmpty, name)
+        }
+        XCTAssertEqual(AgentChatActivityGroup.category(for: "write_file"), .edit)
+    }
+
     // MARK: - 1. Multi-Item Queue Tests
 
     func testReturnSubmitsOnlyFollowUpAndExplicitActionUsesInterruptWireLane() throws {
