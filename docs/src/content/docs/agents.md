@@ -163,8 +163,9 @@ To restore the classic Mac layout, quit Thurm, run
 reopen Thurm. Use `-bool true` to return to the default workspace. Both layouts
 use the same delivery controls.
 
-On Mac and iPhone, use the composer’s **Hand Off → Continue…** to have another
-agent pick up the work, or **Hand Off → Review…** to ask for a review.
+On Mac, iPad, and iPhone, choose **Hand Off** in the composer. On iPad and
+iPhone you can also find it in the chat header menu. Choose **Continue…** to
+have another agent pick up the work or **Review…** to ask for a review.
 Choose a target preset in the sheet and confirm the handoff.
 
 ### Upgrading from managed chat
