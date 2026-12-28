@@ -245,6 +245,50 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(vm.composerDraft.attachments, [image])
     }
 
+    func testInterruptUploadDoesNotCrossTurnsInSameSession() async {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["Text": "{}"])
+        }
+        func record(_ active: Bool, queued: Int = 0) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": "same", "turn_active": active,
+                "queue_count": queued, "supports_steering": true
+            ])
+        }
+        for (delivery, transition, allowed) in [(AcpPromptDelivery.interrupt, "idle", false),
+                                                 (.interrupt, "drain", false), (.interrupt, "user", false),
+                                                 (.interrupt, "same", true),
+                                                 (.followUp, "idle", true)] {
+            record(true, queued: 1)
+            store.writeTempFileAsync = { _, _, _, done in
+                if transition == "idle" { record(false) }
+                if transition == "user" {
+                    store.stream(for: pane).applySnapshot(.init(
+                        pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                        items: [AgentItem(seq: 6, kind: .user(text: "Queued"))], totalItems: 1
+                    ), prepend: false)
+                }
+                record(true, queued: transition == "drain" ? 0 : 1)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image], delivery: delivery) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, allowed, transition)
+        }
+        XCTAssertEqual(sends, 2)
+    }
+
     func testAcpUploadRequiresSameOpenSessionAtDispatch() async throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9402)
