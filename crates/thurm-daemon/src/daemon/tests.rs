@@ -4970,7 +4970,27 @@ fn wait_pool_caps_concurrency_and_agent_prompt_checks_before_submit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>) -> (PaneId, u32) {
+fn cat_agent_hook(daemon: &Daemon, pane: PaneId, fg: u32, agent: &str, event: &str) -> Request {
+    // Keep agy's root-session presence probe inside the test directory.
+    let transcript_path = (agent == "agy").then(|| {
+        daemon
+            .state_dir
+            .join("brain/s-condvar/session.pbtxt")
+            .to_string_lossy()
+            .into_owned()
+    });
+    Request::AgentHook {
+        pane,
+        agent: agent.into(),
+        event: event.into(),
+        session_id: Some("s-condvar".into()),
+        message: None,
+        transcript_path,
+        pgrp: Some(fg),
+    }
+}
+
+fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>, agent: &str) -> (PaneId, u32) {
     let pane = daemon
         .create_pane(
             CreatePane {
@@ -4984,7 +5004,7 @@ fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>) -> (PaneId,
     let deadline = Instant::now() + Duration::from_secs(2);
     let fg = loop {
         if let Some(fg) = p.state.lock().pty.foreground_pgrp()
-            && procinfo::process_info(fg).is_some_and(|info| !procinfo::is_shell(&info.name))
+            && procinfo::process_info(fg).is_some_and(|info| info.name == "cat")
         {
             break fg;
         }
@@ -4992,18 +5012,7 @@ fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>) -> (PaneId,
         std::thread::sleep(Duration::from_millis(5));
     };
     daemon
-        .dispatch(
-            client,
-            Request::AgentHook {
-                pane,
-                agent: "claude".into(),
-                event: "session-start".into(),
-                session_id: Some("s-condvar".into()),
-                message: None,
-                transcript_path: None,
-                pgrp: Some(fg),
-            },
-        )
+        .dispatch(client, cat_agent_hook(daemon, pane, fg, agent, "session-start"))
         .unwrap();
     (pane, fg)
 }
@@ -5037,6 +5046,61 @@ fn wait_for_state_waiter(daemon: &Daemon, rx: &ClientReceiver, min_waiters: usiz
 }
 
 #[test]
+fn provider_follow_up_prompts_reach_the_pty_and_complete() {
+    for agent in ["agy", "claude", "codex", "pi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.path().join("s.sock"),
+            dir.path().join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+        let (pane, fg) = setup_hooked_cat_pane(&daemon, &client, agent);
+        let p = daemon.pane(pane).unwrap();
+        let hook = |event: &str| {
+            daemon
+                .dispatch(&client, cat_agent_hook(&daemon, pane, fg, agent, event))
+                .unwrap();
+        };
+        for (id, text) in [(1, "first request"), (2, "follow up request")] {
+            daemon.handle(
+                &client,
+                id,
+                Request::AgentPrompt {
+                    pane,
+                    text: text.into(),
+                    wait: true,
+                    timeout_ms: 5000,
+                },
+            );
+            wait_for_state_waiter(&daemon, &rx, 1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !p.state.lock().term.screen_text().contains(text) {
+                assert!(Instant::now() < deadline, "{agent} PTY missing {text}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hook("prompt-submit");
+            if agent == "agy" {
+                hook("prompt-submit");
+            }
+            hook("stop");
+            let response = recv_response(&rx, id, Duration::from_secs(2));
+            assert!(
+                matches!(
+                    response,
+                    Ok(Response::AgentPrompt(
+                        thurm_proto::AgentPromptOutcome::Completed
+                    ))
+                ),
+                "{agent} {text}: {response:?}"
+            );
+        }
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
 fn wait_agent_prompt_wakes_immediately_via_condvar() {
     const CONDVAR_WAKE_BOUND: Duration = Duration::from_millis(1500);
     let dir = test_dir("condvar-prompt-wake");
@@ -5047,7 +5111,7 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
         Arc::new(AtomicBool::new(false)),
     );
     let (client, rx) = daemon.add_client();
-    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client);
+    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client, "claude");
 
     // 1) Wakeup on agent state change (prompt-submit -> stop).
     daemon.handle(
@@ -5274,7 +5338,7 @@ fn request_wait_wakes_immediately_via_condvar() {
         Arc::new(AtomicBool::new(false)),
     );
     let (client, rx) = daemon.add_client();
-    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client);
+    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client, "claude");
     let p = daemon.pane(pane).unwrap();
 
     // 1) Wakeup on WaitCondition::Match via parse_output.
