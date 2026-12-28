@@ -314,6 +314,7 @@ impl Daemon {
             .or_else(|| crate::agents::program::progress(&st.info.programs));
         st.agent
             .set_programs(&st.info.programs, &self.agent_defs.read());
+        st.agent.check_prompt_program(st.programs_pgrp);
         let Some(new) = st.agent.refresh() else {
             return false;
         };

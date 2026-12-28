@@ -4990,7 +4990,7 @@ fn cat_agent_hook(daemon: &Daemon, pane: PaneId, fg: u32, agent: &str, event: &s
     }
 }
 
-fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>, agent: &str) -> (PaneId, u32) {
+fn setup_cat_pane(daemon: &Arc<Daemon>) -> (PaneId, u32) {
     let pane = daemon
         .create_pane(
             CreatePane {
@@ -5011,8 +5011,16 @@ fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>, agent: &str
         assert!(Instant::now() < deadline, "cat foreground process missing");
         std::thread::sleep(Duration::from_millis(5));
     };
+    (pane, fg)
+}
+
+fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>, agent: &str) -> (PaneId, u32) {
+    let (pane, fg) = setup_cat_pane(daemon);
     daemon
-        .dispatch(client, cat_agent_hook(daemon, pane, fg, agent, "session-start"))
+        .dispatch(
+            client,
+            cat_agent_hook(daemon, pane, fg, agent, "session-start"),
+        )
         .unwrap();
     (pane, fg)
 }
@@ -5043,6 +5051,216 @@ fn wait_for_state_waiter(daemon: &Daemon, rx: &ClientReceiver, min_waiters: usiz
         assert!(Instant::now() < deadline, "waiter did not register in time");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn codex_cat_daemon(dir: &std::path::Path) -> Arc<Daemon> {
+    let mut cfg = Config::default();
+    cfg.agents.idle_after_ms = 0;
+    let mut codex = thurm_config::builtin_agents()
+        .into_iter()
+        .find(|a| a.kind == "codex")
+        .unwrap();
+    codex.processes = vec!["cat".into()];
+    cfg.agents.define.push(codex);
+    Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state: &str) {
+    let mut st = p.state.lock();
+    st.term
+        .advance(format!("\x1b]7501;state={state}:app={app}\x07").as_bytes());
+    let records = st.term.program_status();
+    st.programs_pgrp = group;
+    daemon.apply_programs(&mut st, records);
+}
+
+#[test]
+fn first_codex_prompt_rejects_conflicting_program_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for (app, wrong_group, after_write) in [
+        ("pi", false, false),
+        ("codex", true, false),
+        ("pi", false, true),
+        ("codex", true, true),
+    ] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let group = Some(if wrong_group { fg + 1 } else { fg });
+        if !after_write {
+            codex_program(&daemon, &p, group, app, "idle");
+        }
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+        if after_write {
+            codex_program(&daemon, &p, group, app, "idle");
+        }
+        daemon
+            .dispatch(
+                &client,
+                cat_agent_hook(&daemon, pane, fg, "codex", "session-start"),
+            )
+            .unwrap();
+        assert!(daemon.wait_agent_prompt(client.id, pane, ticket).is_err());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn first_codex_prompt_accepts_matching_program_status_before_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    // Fresh output makes the screen detector report Working. Codex's OSC 7501
+    // Idle wins, then becomes Working before SessionStart on the first send.
+    daemon.config.write().agents.idle_after_ms = 60_000;
+    for working_before_start in [true, false] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let program = |state: &str| codex_program(&daemon, &p, Some(fg), "codex", state);
+        let hook = |event| {
+            daemon
+                .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+                .unwrap()
+        };
+        program("idle");
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+        {
+            let st = p.state.lock();
+            let a = st.agent.state().unwrap();
+            assert!(a.hooked && a.session_id.is_none() && a.turns == 0);
+            assert_eq!(a.status, AgentStatus::Idle);
+        }
+        if working_before_start {
+            program("working");
+        }
+        hook("session-start");
+        assert!(
+            p.state.lock().agent.prompt.is_pending(),
+            "program status lost the reservation"
+        );
+        hook("prompt-submit");
+        if !working_before_start {
+            assert!(
+                p.state.lock().agent.prompt.is_pending(),
+                "OSC Idle masks Working"
+            );
+            program("working");
+        }
+        assert!(!p.state.lock().agent.prompt.is_pending());
+        hook("stop");
+        assert_eq!(
+            p.state.lock().agent.state().unwrap().status,
+            AgentStatus::Working
+        );
+        program("done");
+        assert_eq!(
+            daemon.wait_agent_prompt(client.id, pane, ticket),
+            Ok(thurm_proto::AgentPromptOutcome::Completed)
+        );
+        assert!(daemon.submit_agent_prompt(pane, "follow up", 5000).is_ok());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn first_codex_prompt_failed_write_and_cancelled_wait_cannot_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    p.pty_outbox.mu.lock().closed = true;
+    assert!(
+        matches!(daemon.submit_agent_prompt(pane, "failed", 5000), Err(e) if e.contains("closed"))
+    );
+    assert!(!p.state.lock().agent.prompt.is_pending());
+    p.pty_outbox.mu.lock().closed = false;
+
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+    assert_eq!(
+        daemon.wait_agent_prompt(u64::MAX, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::Timeout)
+    );
+    assert!(p.state.lock().agent.prompt.is_pending());
+    daemon
+        .dispatch(
+            &client,
+            cat_agent_hook(&daemon, pane, fg, "codex", "session-start"),
+        )
+        .unwrap();
+    assert!(!p.state.lock().agent.prompt.is_pending());
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_waits_through_lazy_session_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let hook = |event| {
+        daemon
+            .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+            .unwrap()
+    };
+    for turn in 0..2 {
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+        if turn == 0 {
+            let p = daemon.pane(pane).unwrap();
+            let st = p.state.lock();
+            let agent = st.agent.state().unwrap();
+            assert_eq!(agent.kind, "codex");
+            assert_eq!(agent.status, AgentStatus::Idle);
+            assert!(!agent.hooked && agent.session_id.is_none());
+            drop(st);
+            hook("session-start");
+            assert!(
+                p.state.lock().agent.prompt.is_pending(),
+                "session-start lost the pending first prompt"
+            );
+            assert!(daemon.submit_agent_prompt(pane, "duplicate", 5000).is_err());
+            let polled = Arc::new(AtomicBool::new(false));
+            let observed = polled.clone();
+            let polling_pane = p.clone();
+            daemon
+                .handle_agent_hook_inner(
+                    pane,
+                    "codex".into(),
+                    "prompt-submit".into(),
+                    Some("s-condvar".into()),
+                    None,
+                    Some(dir.path().join("session.jsonl").display().to_string()),
+                    Some(fg),
+                    None,
+                    false,
+                    Some(Box::new(move || {
+                        observed.store(true, Ordering::Relaxed);
+                        let st = polling_pane.state.lock();
+                        assert_eq!(st.agent.state().unwrap().status, AgentStatus::Idle);
+                        assert!(st.agent.prompt.is_pending());
+                    })),
+                )
+                .unwrap();
+            assert!(polled.load(Ordering::Relaxed));
+            let st = p.state.lock();
+            assert_eq!(st.agent.state().unwrap().status, AgentStatus::Working);
+            assert!(!st.agent.prompt.is_pending());
+        } else {
+            hook("prompt-submit");
+        }
+        hook("stop");
+        assert_eq!(
+            daemon.wait_agent_prompt(client.id, pane, ticket),
+            Ok(thurm_proto::AgentPromptOutcome::Completed)
+        );
+    }
+    daemon.close_pane(pane);
 }
 
 #[test]

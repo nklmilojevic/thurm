@@ -1,5 +1,7 @@
 //! State for prompt submission and completion checks.
 
+use std::time::Instant;
+
 use thurm_proto::{AgentPromptOutcome, AgentState, AgentStatus};
 
 #[derive(Default, Debug)]
@@ -9,6 +11,16 @@ pub struct PromptTracker {
     activity: u64,
     working: bool,
     pending: bool,
+    first_codex: Option<FirstCodex>,
+}
+
+// Only the pending reservation that wrote to Idle Codex before any hooks can acquire
+// its first session. A restored duplicate latch alone carries no such authority.
+#[derive(Debug)]
+enum FirstCodex {
+    AwaitSession(Instant),
+    AwaitSubmit,
+    Submitted,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -18,7 +30,76 @@ pub struct PromptToken {
 }
 
 impl PromptTracker {
+    pub fn expect_codex_session(&mut self, deadline: Instant) {
+        self.first_codex = Some(FirstCodex::AwaitSession(deadline));
+    }
+
+    pub fn cancel_session_binding(&mut self, token: PromptToken) {
+        if self.instance == token.instance
+            && self.activity == token.activity
+            && matches!(self.first_codex, Some(FirstCodex::AwaitSession(_)))
+        {
+            self.first_codex = None;
+        }
+    }
+
+    pub fn bind_codex_session(&mut self, group: u32, id: &str) -> bool {
+        if let Some(FirstCodex::AwaitSession(deadline)) = self.first_codex
+            && Instant::now() < deadline
+            && let Some((Some(stored), kind, session @ None)) = &mut self.identity
+            && *stored == group
+            && kind == "codex"
+            && !id.trim().is_empty()
+        {
+            *session = Some(id.to_owned());
+            self.first_codex = Some(FirstCodex::AwaitSubmit);
+            return true;
+        }
+        false
+    }
+
+    pub fn check_program(&mut self, group: Option<u32>, kind: &str) {
+        if self.first_codex.is_some()
+            && !self.identity.as_ref().is_some_and(|(stored, provider, _)| {
+                group.is_some_and(|g| g > 0 && Some(g) == *stored) && kind == provider
+            })
+        {
+            self.interrupted();
+        }
+    }
+
+    pub fn hook_turn(&mut self, event: &str, group: Option<u32>, kind: &str, id: Option<&str>) {
+        let Some(stage) = &self.first_codex else {
+            if event == "prompt-submit" {
+                self.started();
+            }
+            return;
+        };
+        if event == "stop" && !matches!(stage, FirstCodex::Submitted) {
+            return;
+        }
+        if let Some((Some(stored), provider, Some(session))) = &self.identity
+            && group == Some(*stored)
+            && kind == provider
+            && id == Some(session.as_str())
+        {
+            match (stage, event) {
+                // A matching stop may overtake the submit's off-lock transcript poll
+                // or arrive while OSC 7501 still masks the hook's Working status.
+                (FirstCodex::Submitted, "stop") => self.started(),
+                // Don't expose a counted turn alongside the pre-submit Idle state.
+                (FirstCodex::AwaitSubmit, "prompt-submit") => {
+                    self.first_codex = Some(FirstCodex::Submitted)
+                }
+                _ => self.interrupted(),
+            }
+        } else {
+            self.interrupted();
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.first_codex = None;
         self.instance = self.instance.wrapping_add(1);
         self.pending = false;
         self.working = false;
@@ -31,22 +112,28 @@ impl PromptTracker {
             self.identity = identity;
         }
         let working = state.is_some_and(|s| s.status == AgentStatus::Working);
-        if working && !self.working && state.is_some_and(|s| !s.hooked) {
+        if working
+            && (matches!(self.first_codex, Some(FirstCodex::Submitted))
+                || (!self.working && state.is_some_and(|s| !s.hooked)))
+        {
             self.started();
         }
         self.working = working;
     }
 
     pub fn interrupted(&mut self) {
+        self.first_codex = None;
         self.instance = self.instance.wrapping_add(1);
     }
 
     pub fn started(&mut self) {
+        self.first_codex = None;
         self.activity = self.activity.wrapping_add(1);
         self.pending = false;
     }
 
     pub fn restore_pending(&mut self) {
+        self.first_codex = None;
         self.pending = true;
     }
 

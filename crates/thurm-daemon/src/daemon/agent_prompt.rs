@@ -292,13 +292,19 @@ impl Daemon {
                         st.agent.prompt.reset();
                         return Err("the pane input channel is closed".into());
                     }
+                    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                    if launcher_deadline.is_none()
+                        && (!st.agent.program_reported() || st.programs_pgrp == Some(fg_pgrp))
+                    {
+                        st.agent.prompt_admitted(deadline);
+                    }
                     st.agent.user_input();
                     self.state_notify.notify();
                     Ok(Some(InnerSubmitOutcome::Submitted(PromptTicket {
                         token,
                         process,
                         birth,
-                        deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                        deadline,
                     })))
                 },
             )??;
@@ -323,6 +329,24 @@ impl Daemon {
     }
 
     pub(super) fn wait_agent_prompt(
+        &self,
+        client: u64,
+        pane: PaneId,
+        ticket: PromptTicket,
+    ) -> Result<AgentPromptOutcome, String> {
+        let token = ticket.token;
+        let outcome = self.wait_agent_prompt_inner(client, pane, ticket);
+        if !matches!(
+            outcome,
+            Ok(AgentPromptOutcome::Completed | AgentPromptOutcome::NeedsInput)
+        ) && let Some(p) = self.pane(pane)
+        {
+            p.state.lock().agent.prompt.cancel_session_binding(token);
+        }
+        outcome
+    }
+
+    fn wait_agent_prompt_inner(
         &self,
         client: u64,
         pane: PaneId,
