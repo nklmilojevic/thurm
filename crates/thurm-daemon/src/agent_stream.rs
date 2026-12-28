@@ -1970,6 +1970,7 @@ impl AgentStream {
             envelope,
             complete,
             diagnostic,
+            ..
         } = output;
         let Some(tool) = self.tool_names.get_mut(id) else {
             return;
@@ -1994,9 +1995,9 @@ impl AgentStream {
                 }
                 // The first command or poll is already visible. Close it with the
                 // raw preview, but never start a deferred patch or later operation.
-                let deferred = index > 0
-                    || (envelope != ExecEnvelope::Bare && matches!(call, ExecCall::Patch(_)));
-                if (deferred && !failed) || i > chunks.len() {
+                if (index > 0 || matches!(call, ExecCall::Patch(_))) && diagnostic.is_none()
+                    || i > chunks.len()
+                {
                     break;
                 }
             }
@@ -2375,26 +2376,45 @@ impl AgentStream {
                                 &raw,
                                 state.calls.len() - state.next,
                             );
-                            // A rejected poll never observed the cell. Only consume its
-                            // cursor for a matching host envelope, never bare JSON.
-                            if let Some(cell) = state.cell {
-                                let observed = match parsed.envelope {
-                                    ExecEnvelope::Bare => false,
-                                    ExecEnvelope::Running(actual) => actual == cell,
-                                    _ => true,
+                            // A wait owns its preview unless a nested result actually
+                            // carries it. Retiring the cursor is independent of display.
+                            let waiting = state.cell.is_some();
+                            let observed = match (state.cell, parsed.envelope) {
+                                (Some(_), ExecEnvelope::Bare) => false,
+                                (Some(cell), ExecEnvelope::Running(actual)) => actual == cell,
+                                _ => true,
+                            };
+                            let pending = matches!(parsed.envelope, ExecEnvelope::Running(_))
+                                && parsed.complete
+                                && !parsed.failed;
+                            let unpaired = parsed.chunks.is_empty()
+                                && parsed.diagnostic.is_none()
+                                && (state.row > 0 || matches!(state.calls[0], ExecCall::Patch(_)));
+                            let preview =
+                                if !observed || unpaired || (pending && parsed.chunks.is_empty()) {
+                                    Some(raw.trim())
+                                } else {
+                                    parsed.tail
                                 };
-                                let (output, truncated) = truncate_str(
-                                    if observed { "" } else { raw.trim() },
-                                    MAX_RESULT_BYTES,
-                                );
+                            if waiting || (unpaired && !pending) {
+                                let (output, clipped) =
+                                    truncate_str(preview.unwrap_or_default(), MAX_RESULT_BYTES);
                                 self.push_item(
                                     ts,
                                     AgentItemKind::ToolResult {
                                         call_id,
                                         name,
                                         output,
-                                        is_error: !observed && is_error,
-                                        truncated,
+                                        is_error: if observed {
+                                            unpaired && parsed.failed
+                                        } else {
+                                            is_error
+                                        },
+                                        truncated: clipped
+                                            || (observed
+                                                && preview.is_some()
+                                                && !parsed.complete
+                                                && parsed.envelope != ExecEnvelope::Bare),
                                     },
                                     std::mem::take(&mut result_images),
                                     None,
@@ -2404,7 +2424,21 @@ impl AgentStream {
                                     return;
                                 }
                             }
+                            let tail = parsed.tail;
                             self.finish_exec(ts, &origin, state, parsed, result_images, added);
+                            if !waiting && let Some(tail) = tail {
+                                self.push_kind(
+                                    ts,
+                                    AgentItemKind::ToolResult {
+                                        call_id: format!("{origin}:exec:preview"),
+                                        name: Some("exec".into()),
+                                        output: truncate_str(tail, MAX_RESULT_BYTES).0,
+                                        is_error: false,
+                                        truncated: true,
+                                    },
+                                    added,
+                                );
+                            }
                             return;
                         }
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
@@ -3583,6 +3617,7 @@ struct ExecOutput<'a> {
     envelope: ExecEnvelope,
     complete: bool,
     diagnostic: Option<&'a str>,
+    tail: Option<&'a str>,
 }
 
 impl<'a> ExecOutput<'a> {
@@ -3594,6 +3629,7 @@ impl<'a> ExecOutput<'a> {
             envelope: ExecEnvelope::Bare,
             complete: false,
             diagnostic: None,
+            tail: None,
         };
         // Keep structured results separate from their stdout. Dropping an
         // unrecognized block could shift a later success onto the wrong patch.
@@ -3676,14 +3712,30 @@ impl<'a> ExecOutput<'a> {
         }
         let mut chunks = Vec::new();
         let mut complete = true;
-        for value in serde_json::Deserializer::from_str(body).into_iter::<Value>() {
+        let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+        while let Some(value) = values.next() {
             if chunks.len() == count {
                 return result;
             }
             match value {
                 Ok(v @ Value::Object(_)) => chunks.push(v),
-                Err(e) if e.is_eof() && result.diagnostic.is_none() => {
-                    // Never align a later wait across a truncated slot.
+                Err(e) if result.diagnostic.is_none() => {
+                    let tail = body[values.byte_offset()..].trim();
+                    // A separate Codex warning block can follow complete JSON
+                    // results. Never search its contents for more operations.
+                    let warning = tail.starts_with("Warning: truncated output")
+                        && result.envelope != ExecEnvelope::Bare
+                        && blocks
+                            .and_then(|b| b.get(chunks.len() + 1))
+                            .and_then(|v| v.get("text")?.as_str())
+                            .map(str::trim)
+                            == Some(tail);
+                    if !e.is_eof() && !warning {
+                        return result;
+                    }
+                    if !chunks.is_empty() {
+                        result.tail = Some(tail);
+                    }
                     complete = false;
                     break;
                 }
@@ -5668,6 +5720,18 @@ text(await tools.exec_command({cmd:"false"}))"#;
     }
 
     fn exec_wait_rows(input: &str, cell: &str, polls: &[(Value, Value)]) -> Vec<AgentItemKind> {
+        exec_wait_rows_after(
+            input,
+            exec_blocks(&format!("running with cell ID {cell}"), &[]),
+            polls,
+        )
+    }
+
+    fn exec_wait_rows_after(
+        input: &str,
+        initial: Value,
+        polls: &[(Value, Value)],
+    ) -> Vec<AgentItemKind> {
         use serde_json::json;
         let mut stream = AgentStream::new();
         let mut added = Vec::new();
@@ -5681,7 +5745,7 @@ text(await tools.exec_command({cmd:"false"}))"#;
         };
         feed(json!({"type":"custom_tool_call","name":"exec","call_id":"outer","input":input}));
         feed(json!({"type":"custom_tool_call_output","call_id":"outer",
-            "output":exec_blocks(&format!("running with cell ID {cell}"), &[])}));
+            "output":initial}));
         for (i, (args, output)) in polls.iter().enumerate() {
             let id = format!("wait-{i}");
             feed(
@@ -5746,6 +5810,119 @@ text(await tools.exec_command({cmd:"false"}))"#;
     const EXEC_WARNING: &str = "Warning: truncated output (original token count: 100)\nTotal output lines: 2\n\n{\"exit_code\":2…90 tokens truncated…}\n{}";
 
     #[test]
+    fn codex_wrapper_wait_preview_after_progress() {
+        use serde_json::json;
+        let first = r#"{"exit_code":0,"output":"first"}"#;
+        let large = format!(
+            r#"{{"exit_code":2,"output":"late {}"}}"#,
+            "x".repeat(512 * 1024)
+        );
+        let script = format!("{EXEC_COMMAND};{EXEC_COMMAND};{EXEC_PATCH}");
+        for (status, body) in [
+            ("completed", large.as_str()),
+            ("terminated", EXEC_WARNING),
+            ("running with cell ID 7", r#"{"exit_code":2"#),
+        ] {
+            let rows = exec_wait_rows_after(
+                &script,
+                exec_blocks("running with cell ID 7", &[first]),
+                &[
+                    (json!({"cell_id":"7"}), exec_blocks(status, &[body])),
+                    (
+                        json!({"cell_id":"7"}),
+                        exec_blocks("completed", &[first, "{}"]),
+                    ),
+                ],
+            );
+            assert_eq!(rows.len(), 6, "{status}");
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult { call_id, output, .. }
+                    if call_id == "outer" && output == "first")
+            );
+            assert!(
+                matches!(&rows[3], AgentItemKind::ToolResult { call_id, output, truncated: true, is_error: false, .. }
+                    if call_id == "wait-0" && output.contains(&body[..10]) && output.len() <= MAX_RESULT_BYTES),
+                "{status} {:?}",
+                rows[3]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_interrupted_wait_keeps_its_own_preview() {
+        use serde_json::json;
+        let aborted = "aborted by user after 0.1s";
+        let standalone = wrapped_exec(EXEC_PATCH, json!(aborted));
+        assert!(
+            matches!(standalone.as_slice(), [AgentItemKind::ToolResult {
+            name: Some(name), output, truncated: false, ..
+        }] if name == "exec" && output == aborted),
+            "{standalone:?}"
+        );
+        let rows = exec_wait_rows(
+            EXEC_PATCH,
+            "7",
+            &[
+                (json!({"cell_id":"7"}), json!(aborted)),
+                (
+                    json!({"cell_id":"7"}),
+                    exec_blocks("running with cell ID 7", &[]),
+                ),
+                (json!({"cell_id":"7"}), exec_blocks("terminated", &[])),
+            ],
+        );
+        assert_eq!(rows.len(), 6);
+        for (pair, expected) in rows.as_chunks::<2>().0.iter().zip([
+            "aborted by user",
+            "Script running",
+            "Script terminated",
+        ]) {
+            assert!(
+                matches!(&pair[1], AgentItemKind::ToolResult { name: Some(name), output, truncated: false, .. }
+                    if name == "wait" && output.starts_with(expected)),
+                "{pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_partial_preview_preserves_failure_once() {
+        use serde_json::json;
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        for tail in [r#"{"unfinished":"marker"#, EXEC_WARNING] {
+            let output = exec_blocks("completed", &[r#"{"exit_code":2,"output":"bad"}"#, tail]);
+            for rows in [
+                wrapped_exec(&script, output.clone()),
+                exec_wait_rows(&script, "7", &[(json!({"cell_id":"7"}), output)]),
+            ] {
+                let errors: Vec<_> = rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        AgentItemKind::ToolResult {
+                            call_id,
+                            is_error: true,
+                            ..
+                        } => Some(call_id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(errors, ["outer"]);
+                assert!(
+                    rows.iter().any(|r| matches!(r, AgentItemKind::ToolResult {
+                    output, truncated: true, is_error: false, ..
+                } if output == tail)),
+                    "{rows:?}"
+                );
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn codex_wrapper_truncated_preview_closes_only_visible_call() {
         let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
         for status in ["completed", "terminated", "running with cell ID 7"] {
@@ -5757,7 +5934,14 @@ text(await tools.exec_command({cmd:"false"}))"#;
                 } if call_id == "outer" && name == "exec_command" && output.ends_with(EXEC_WARNING)),
                 "{rows:?}"
             );
-            assert!(wrapped_exec(EXEC_PATCH, exec_blocks(status, &[EXEC_WARNING])).is_empty());
+            // No patch call was displayed. A neutral result still carries the warning.
+            let patch = wrapped_exec(EXEC_PATCH, exec_blocks(status, &[EXEC_WARNING]));
+            assert!(
+                matches!(patch.as_slice(), [AgentItemKind::ToolResult {
+                    call_id, name: Some(name), output, is_error: false, truncated: true
+                }] if call_id == "outer" && name == "exec" && output.ends_with(EXEC_WARNING)),
+                "{patch:?}"
+            );
         }
         let rows = wrapped_exec(EXEC_COMMAND, exec_blocks("completed", &[]));
         assert!(matches!(
@@ -5825,6 +6009,11 @@ text(await tools.exec_command({cmd:"false"}))"#;
             ],
         );
         assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult {output,truncated:true,..}
+            if output.ends_with('{')),
+            "{rows:?}"
+        );
     }
 
     #[test]
