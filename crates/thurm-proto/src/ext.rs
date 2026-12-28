@@ -3105,7 +3105,12 @@ mod tests {
         let notice: AcpStateNotice =
             serde_json::from_str(r#"{"pane":7,"turn_active":true}"#).unwrap();
         assert_eq!(notice.turn_id, None);
-        assert!(serde_json::to_value(&notice).unwrap().get("turn_id").is_none());
+        assert!(
+            serde_json::to_value(&notice)
+                .unwrap()
+                .get("turn_id")
+                .is_none()
+        );
 
         let active = AcpStateNotice {
             turn_id: Some("stream-2".into()),

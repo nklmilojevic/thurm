@@ -2,6 +2,20 @@
 
 use super::*;
 
+fn parse_ext_params(params: &str) -> Result<serde_json::Value, String> {
+    if params.trim().is_empty() {
+        Ok(serde_json::Value::Null)
+    } else {
+        serde_json::from_str(params).map_err(|e| format!("parameters: {e}"))
+    }
+}
+
+fn steer_response(response: thurm_proto::ext::AcpSteerResponse) -> Result<Response, String> {
+    serde_json::to_string(&response)
+        .map(Response::Text)
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn project_layout_json_for_client(
     raw: &str,
     plugin_blocks: bool,
@@ -416,6 +430,25 @@ impl Daemon {
                 }) {
                     Ok(()) => return,
                     Err(e) => Err(e),
+                }
+            }
+            // Admission and the agent write must happen before the reader can
+            // accept a subsequent Stop. The agent's response may arrive later.
+            Request::Ext { method, params } if method == thurm_proto::ext::method::ACP_STEER => {
+                let submission = parse_ext_params(&params)
+                    .and_then(|value| self.submit_ext_steer(client, value));
+                match submission {
+                    Err(e) => Err(e),
+                    Ok(crate::acp::SteerSubmission::Ready(response)) => steer_response(response),
+                    Ok(crate::acp::SteerSubmission::Waiting(permit, ack)) => {
+                        match self.spawn_wait_with_permit(permit, client, id, move || {
+                            ack.wait().and_then(steer_response)
+                        }) {
+                            Ok(()) => return,
+                            // The agent may already have accepted the steer.
+                            Err(_) => Err(crate::acp::SteerAck::UNCONFIRMED.into()),
+                        }
+                    }
                 }
             }
             Request::Ext { method, params } if ext::blocks(&method) => {
@@ -3581,11 +3614,7 @@ impl Daemon {
         method: &str,
         params: &str,
     ) -> Result<Response, String> {
-        let params = if params.trim().is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::from_str(params).map_err(|e| format!("parameters: {e}"))?
-        };
+        let params = parse_ext_params(params)?;
         let result = self.ext_call(client, method, params)?;
         Ok(Response::Text(result.to_string()))
     }

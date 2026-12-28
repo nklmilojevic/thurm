@@ -570,11 +570,22 @@ impl AcpManager {
         })
     }
 
-    pub fn steer(
+    #[cfg(test)]
+    fn steer(
         &self,
         daemon: &Arc<Daemon>,
         req: AcpSteerRequest,
     ) -> Result<AcpSteerResponse, String> {
+        self.submit_steer(daemon, req)?.finish()
+    }
+
+    /// Claim the lane and write the RPC in connection order. Only a guarded
+    /// steer can leave a pending acknowledgement for a worker.
+    pub(crate) fn submit_steer(
+        &self,
+        daemon: &Arc<Daemon>,
+        req: AcpSteerRequest,
+    ) -> Result<SteerSubmission, String> {
         let prompt_text = format_steer_prompt(&req.text, &req.attachments)?;
         let delivery = match req.delivery.as_deref() {
             None | Some("interrupt") => Delivery::Interrupt,
@@ -614,8 +625,11 @@ impl AcpManager {
                     }
                     let sid = st.session_id.clone();
                     st.pending_steer = Some(if req.expected_turn_id.is_some() {
+                        // Reserve before committing state or sending anything. Legacy
+                        // submissions and cancel-and-run-next never depend on this pool.
+                        let permit = daemon.wait_pool.try_reserve().map_err(|e| e.to_string())?;
                         let (ack, rx) = crossbeam_channel::bounded(1);
-                        steer_ack = Some(rx);
+                        steer_ack = Some((permit, rx));
                         InFlightSteer::Guarded {
                             text: prompt_text.clone(),
                             ack,
@@ -741,10 +755,10 @@ impl AcpManager {
                     };
                     broadcast_acp_notice(daemon, &notice);
                     if requeued {
-                        return Ok(AcpSteerResponse {
+                        return Ok(SteerSubmission::Ready(AcpSteerResponse {
                             lane: "queue".into(),
                             queue_count,
-                        });
+                        }));
                     }
                     return Err(format!("ACP steer failed: {err}"));
                 }
@@ -773,25 +787,20 @@ impl AcpManager {
             _ => {}
         }
 
-        // Prompt completion and cancellation both need status_lock while the agent replies.
         drop(status_guard);
-        if let Some(rx) = steer_ack {
-            match rx.recv_timeout(STEER_ACK_TIMEOUT) {
-                Ok(true) => {}
-                Ok(false) => return Err("ACP agent rejected the steer. Review your draft.".into()),
-                // Both clients recognize this as uncertain delivery and suppress automatic retry.
-                Err(_) => return Err("The host did not answer in time".into()),
-            }
-        }
         let lane_name = match lane {
             Lane::Steer => "steer",
             Lane::Interrupt => "interrupt",
             Lane::Queue => "queue",
             Lane::Prompt => "prompt",
         };
-        Ok(AcpSteerResponse {
+        let response = AcpSteerResponse {
             lane: lane_name.into(),
             queue_count,
+        };
+        Ok(match steer_ack {
+            Some((permit, rx)) => SteerSubmission::Waiting(permit, SteerAck { rx, response }),
+            None => SteerSubmission::Ready(response),
         })
     }
 
@@ -1111,9 +1120,8 @@ impl AcpManager {
                     changed = true;
                 }
                 if let Some(InFlightSteer::Legacy(p)) = &mut st.pending_steer {
-                    st.pending_steer = Some(InFlightSteer::Cancelled(
-                        std::mem::take(&mut p.prompt.text),
-                    ));
+                    st.pending_steer =
+                        Some(InFlightSteer::Cancelled(std::mem::take(&mut p.prompt.text)));
                 }
             }
             changed.then(|| st.to_notice(pane))
@@ -1275,6 +1283,38 @@ fn validate_start_request(req: &AcpStartRequest) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub(crate) enum SteerSubmission {
+    Ready(AcpSteerResponse),
+    Waiting(crate::worker_pool::PoolPermit, SteerAck),
+}
+
+impl SteerSubmission {
+    pub(crate) fn finish(self) -> Result<AcpSteerResponse, String> {
+        match self {
+            Self::Ready(response) => Ok(response),
+            Self::Waiting(_permit, ack) => ack.wait(),
+        }
+    }
+}
+
+pub(crate) struct SteerAck {
+    rx: crossbeam_channel::Receiver<bool>,
+    response: AcpSteerResponse,
+}
+
+impl SteerAck {
+    // Both clients recognize this as uncertain delivery and suppress automatic retry.
+    pub(crate) const UNCONFIRMED: &str = "The host did not answer in time";
+
+    pub(crate) fn wait(self) -> Result<AcpSteerResponse, String> {
+        match self.rx.recv_timeout(STEER_ACK_TIMEOUT) {
+            Ok(true) => Ok(self.response),
+            Ok(false) => Err("ACP agent rejected the steer. Review your draft.".into()),
+            Err(_) => Err(Self::UNCONFIRMED.into()),
+        }
+    }
 }
 
 enum SendAction {
@@ -2034,7 +2074,13 @@ fn run_session_loop(
                         st.stopping = false;
                     }
                     let should_drain = st.gate().drains() && !st.queue.is_empty();
-                    (accepted_text, ack, should_drain, st.session_id.clone(), st.to_notice(session.pane))
+                    (
+                        accepted_text,
+                        ack,
+                        should_drain,
+                        st.session_id.clone(),
+                        st.to_notice(session.pane),
+                    )
                 };
                 if let Some(text) = accepted_text {
                     if let Some(seq) = push_stream_item(
@@ -5366,19 +5412,27 @@ pub(crate) mod tests {
         state.supports_steering = true;
         assert_eq!(interrupt(&state).unwrap(), Lane::Steer);
         assert!(
-            state.delivery_lane(Delivery::FollowUp, Some(&turn))
-                .unwrap_err().contains("interrupt")
+            state
+                .delivery_lane(Delivery::FollowUp, Some(&turn))
+                .unwrap_err()
+                .contains("interrupt")
         );
         state.stopping = true;
         assert!(interrupt(&state).unwrap_err().contains("busy"));
-        assert_eq!(state.delivery_lane(Delivery::Interrupt, None).unwrap(), Lane::Queue);
+        assert_eq!(
+            state.delivery_lane(Delivery::Interrupt, None).unwrap(),
+            Lane::Queue
+        );
         state.stopping = false;
         state.pending_steer = Some(InFlightSteer::Cancelled("earlier".into()));
         assert!(interrupt(&state).unwrap_err().contains("busy"));
         state.pending_steer = None;
         state.turn_active = false;
         assert!(interrupt(&state).unwrap_err().contains("turn changed"));
-        assert_eq!(state.delivery_lane(Delivery::Interrupt, None).unwrap(), Lane::Prompt);
+        assert_eq!(
+            state.delivery_lane(Delivery::Interrupt, None).unwrap(),
+            Lane::Prompt
+        );
         state.turn_active = true;
         state.turn_epoch += 1;
         assert!(interrupt(&state).unwrap_err().contains("turn changed"));
@@ -6260,7 +6314,12 @@ for line in sys.stdin:
         wait_for_prompts(&["first"]);
         wait_for_turn(true, &mut notices);
         let current_turn = || {
-            daemon.acp.get(pane_id).unwrap().snapshot_notice().turn_id
+            daemon
+                .acp
+                .get(pane_id)
+                .unwrap()
+                .snapshot_notice()
+                .turn_id
                 .expect("active ACP turn needs an identity")
         };
         let first_turn = current_turn();
@@ -6391,10 +6450,23 @@ for line in sys.stdin:
                 },
             )
         };
-        assert!(guarded("guard-rejected", &second_turn).unwrap_err().contains("rejected"));
+        assert!(
+            guarded("guard-rejected", &second_turn)
+                .unwrap_err()
+                .contains("rejected")
+        );
         assert_eq!(guarded("guard-ok", &second_turn).unwrap().lane, "steer");
         assert_eq!(current_turn(), second_turn);
-        assert!(daemon.acp.get(pane_id).unwrap().state.lock().queue.is_empty());
+        assert!(
+            daemon
+                .acp
+                .get(pane_id)
+                .unwrap()
+                .state
+                .lock()
+                .queue
+                .is_empty()
+        );
 
         // An older caller gets immediate acknowledgement and can still cancel an in-flight steer.
         let steer_resp = daemon
@@ -6488,10 +6560,15 @@ for line in sys.stdin:
             .unwrap();
         wait_for_prompts(&["first", "second", "third", "drain-me"]);
         wait_for_turn(false, &mut notices);
-        assert!(notices.iter().any(|n| {
-            n.turn_active && !n.stopping && n.queue_count == 0
-                && n.turn_id.as_ref().is_some_and(|id| id != &before_drain)
-        }), "a queued prompt must get a fresh turn identity");
+        assert!(
+            notices.iter().any(|n| {
+                n.turn_active
+                    && !n.stopping
+                    && n.queue_count == 0
+                    && n.turn_id.as_ref().is_some_and(|id| id != &before_drain)
+            }),
+            "a queued prompt must get a fresh turn identity"
+        );
 
         // Also confirm explicit pause_queue: false parses cleanly and keeps drain behavior.
         daemon
@@ -6536,19 +6613,26 @@ for line in sys.stdin:
         // Complete the target turn before the agent answers the steer. Only the separate
         // follow-up is allowed to run as a fresh prompt after the rejection.
         let follow_up = |text: &str| {
-            daemon.acp.steer(
-                &daemon,
-                AcpSteerRequest {
-                    pane: pane_id,
-                    text: text.into(),
-                    delivery: Some("follow_up".into()),
-                    ..Default::default()
-                },
-            ).unwrap()
+            daemon
+                .acp
+                .steer(
+                    &daemon,
+                    AcpSteerRequest {
+                        pane: pane_id,
+                        text: text.into(),
+                        delivery: Some("follow_up".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
         };
         assert_eq!(follow_up("fifth").lane, "prompt");
         assert_eq!(follow_up("drain-me").lane, "queue");
-        assert!(guarded("guard-late", &current_turn()).unwrap_err().contains("rejected"));
+        assert!(
+            guarded("guard-late", &current_turn())
+                .unwrap_err()
+                .contains("rejected")
+        );
         wait_for_prompts(&[
             "first", "second", "third", "drain-me", "fourth", "drain-me", "fifth", "drain-me",
         ]);
@@ -6564,7 +6648,11 @@ for line in sys.stdin:
         assert_eq!(follow_up("drain-me").lane, "queue");
         let timeout = guarded("guard-timeout", &current_turn()).unwrap_err();
         assert_eq!(timeout, "The host did not answer in time");
-        assert!(guarded("guard-ok", &current_turn()).unwrap_err().contains("busy"));
+        assert!(
+            guarded("guard-ok", &current_turn())
+                .unwrap_err()
+                .contains("busy")
+        );
         daemon.acp.cancel(&daemon, pane_id, false).unwrap();
         wait_for_prompts(&[
             "first", "second", "third", "drain-me", "fourth", "drain-me", "fifth", "drain-me",
@@ -6730,7 +6818,11 @@ for line in sys.stdin:
                 },
             )
         };
-        assert!(steer(Some(turn)).unwrap_err().contains("outbound queue full"));
+        assert!(
+            steer(Some(turn))
+                .unwrap_err()
+                .contains("outbound queue full")
+        );
         {
             let st = sess.state.lock();
             assert!(st.pending_steer.is_none() && !st.gate().steering);
@@ -6747,9 +6839,12 @@ for line in sys.stdin:
 
     #[test]
     fn acp_socket_dispatch_orders_stop_and_keeps_legacy_prompts_out_of_the_wait_pool() {
-        use thurm_proto::{Principal, PrincipalKind, Request, Response, ServerMessage, ext::method};
+        use thurm_proto::{
+            Principal, PrincipalKind, Request, Response, ServerMessage, ext::method,
+        };
 
-        let base = std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
+        let base =
+            std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
         std::fs::create_dir(&base).unwrap();
         let wire = base.join("requests.jsonl");
         let daemon = Daemon::new(
@@ -6758,14 +6853,16 @@ for line in sys.stdin:
             base.join("state"),
             Arc::new(AtomicBool::new(false)),
         );
-        let pane = daemon.create_pane(
-            CreatePane {
-                cwd: Some(base.to_string_lossy().into_owned()),
-                command: Some(vec!["/bin/cat".into()]),
-                ..Default::default()
-            },
-            None,
-        ).unwrap();
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
         let (ui, rx) = daemon.add_client();
         *ui.principal.lock() = Some(Principal {
             kind: PrincipalKind::Peer,
@@ -6792,12 +6889,21 @@ for line in sys.stdin:
             st.session_id = Some("socket".into());
             st.supports_steering = true;
         }
-        daemon.acp.state.lock().sessions.insert(pane, Arc::clone(&session));
+        daemon
+            .acp
+            .state
+            .lock()
+            .sessions
+            .insert(pane, Arc::clone(&session));
         let send = |id, method: &str, params: Value| {
-            daemon.handle(&ui, id, Request::Ext {
-                method: method.into(),
-                params: params.to_string(),
-            });
+            daemon.handle(
+                &ui,
+                id,
+                Request::Ext {
+                    method: method.into(),
+                    params: params.to_string(),
+                },
+            );
         };
         let read = |target| loop {
             if let ServerMessage::Response { id, result } =
@@ -6805,22 +6911,36 @@ for line in sys.stdin:
             {
                 assert_eq!(id, target);
                 break result.map(|response| {
-                    let Response::Text(json) = response else { panic!("expected JSON") };
+                    let Response::Text(json) = response else {
+                        panic!("expected JSON")
+                    };
                     serde_json::from_str::<Value>(&json).unwrap()
                 });
             }
         };
         let permits: Vec<_> = std::iter::from_fn(|| daemon.wait_pool.try_reserve().ok()).collect();
         assert_eq!(permits.len(), daemon.wait_pool.capacity());
-        send(1, method::ACP_STEER, json!({"pane":pane,"text":"first","delivery":"follow_up"}));
-        send(2, method::ACP_STEER, json!({"pane":pane,"text":"queued","delivery":"follow_up"}));
+        send(
+            1,
+            method::ACP_STEER,
+            json!({"pane":pane,"text":"first","delivery":"follow_up"}),
+        );
+        send(
+            2,
+            method::ACP_STEER,
+            json!({"pane":pane,"text":"queued","delivery":"follow_up"}),
+        );
         let guard = json!({
             "pane":pane,"text":"intervene","delivery":"interrupt",
             "expected_turn_id":session.snapshot_notice().turn_id
         });
         send(3, method::ACP_STEER, guard.clone());
         // No reply has been read. Only the acknowledgement wait can require a worker.
-        send(4, method::ACP_CANCEL, json!({"pane":pane,"pause_queue":true}));
+        send(
+            4,
+            method::ACP_CANCEL,
+            json!({"pane":pane,"pause_queue":true}),
+        );
         assert_eq!(read(1).unwrap()["lane"], "prompt");
         assert_eq!(read(2).unwrap()["lane"], "queue");
         assert!(read(3).unwrap_err().contains("pool"));
@@ -6835,9 +6955,14 @@ for line in sys.stdin:
         session.state.lock().stopping = false;
         send(5, method::ACP_STEER, guard);
         assert!(session.state.lock().pending_steer.is_some());
-        send(6, method::ACP_CANCEL, json!({"pane":pane,"pause_queue":true}));
+        send(
+            6,
+            method::ACP_CANCEL,
+            json!({"pane":pane,"pause_queue":true}),
+        );
         assert_eq!(read(6).unwrap()["ok"], true);
-        let Some(InFlightSteer::Guarded { ack, .. }) = session.state.lock().pending_steer.take() else {
+        let Some(InFlightSteer::Guarded { ack, .. }) = session.state.lock().pending_steer.take()
+        else {
             panic!("Stop must retain the guarded reply");
         };
         ack.try_send(false).unwrap();
@@ -6845,17 +6970,30 @@ for line in sys.stdin:
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let methods = loop {
-            let sent: Vec<_> = std::fs::read_to_string(&wire).unwrap_or_default().lines()
+            let sent: Vec<_> = std::fs::read_to_string(&wire)
+                .unwrap_or_default()
+                .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .map(|message| message["method"].as_str().unwrap().to_owned())
                 .collect();
             if sent.len() >= 4 {
                 break sent;
             }
-            assert!(std::time::Instant::now() < deadline, "wire messages: {sent:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wire messages: {sent:?}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(methods, ["session/prompt", "session/cancel", "_session/steering", "session/cancel"]);
+        assert_eq!(
+            methods,
+            [
+                "session/prompt",
+                "session/cancel",
+                "_session/steering",
+                "session/cancel"
+            ]
+        );
         daemon.acp.close_pane_and_notify(&daemon, pane);
         let _ = daemon.close_pane(pane);
         std::fs::remove_dir_all(base).unwrap();
@@ -7298,7 +7436,10 @@ for line in sys.stdin:
         {
             let st = sess.state.lock();
             assert!(st.queue.is_empty());
-            assert!(matches!(st.pending_steer, Some(InFlightSteer::Cancelled(_))));
+            assert!(matches!(
+                st.pending_steer,
+                Some(InFlightSteer::Cancelled(_))
+            ));
             assert!(
                 !st.stopping,
                 "stopping must stay false when !turn_active && steering_in_flight"
