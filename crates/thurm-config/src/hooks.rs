@@ -485,7 +485,12 @@ fn is_ours(hook: &Value, kind: &str, event: &str) -> bool {
                 == format!(r#"[ -n "$THURM_PANE_ID" ] && thurm agent-hook {kind} {event}; true"#))
 }
 
-fn unfiltered(group: &Value) -> bool {
+fn unfiltered(agent: &HookAgent, native: &str, group: &Value) -> bool {
+    // Both CLIs ignore the matcher on these events. Keep managed hooks
+    // alongside their siblings when an explicit install upgrades them.
+    if matches!(agent.kind, "codex" | "claude") && matches!(native, "Stop" | "UserPromptSubmit") {
+        return true;
+    }
     let matcher = &group["matcher"];
     matcher.is_null() || matches!(matcher.as_str(), Some("" | "*"))
 }
@@ -630,7 +635,7 @@ fn apply_json_map(agent: &HookAgent, settings: &str, update: HookUpdate) -> Resu
         let mut needed = update != HookUpdate::Remove;
         let mut filtered = None;
         list.retain_mut(|group| {
-            let default = unfiltered(group);
+            let default = unfiltered(agent, native, group);
             let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 return true;
             };
@@ -702,7 +707,7 @@ pub fn installed(agent: &HookAgent, settings: &str) -> usize {
                 root["hooks"][native].as_array().is_some_and(|groups| {
                     groups
                         .iter()
-                        .any(|g| unfiltered(g) && managed_in(g, agent.kind, event))
+                        .any(|g| unfiltered(agent, native, g) && managed_in(g, agent.kind, event))
                 })
             }
         })
@@ -1356,6 +1361,32 @@ mod tests {
         assert_eq!(stop["command"], command("codex", "stop"));
         assert_eq!(stop["timeout"], 17);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn ignored_hook_matchers_count_and_upgrade_in_place() {
+        for agent in [&AGENTS[1], &AGENTS[0]] {
+            for (native, event) in [("Stop", "stop"), ("UserPromptSubmit", "prompt-submit")] {
+                let mut root: Value =
+                    serde_json::from_str(&apply(agent, "", true).unwrap()).unwrap();
+                let group = &mut root["hooks"][native][0];
+                group["matcher"] = json!("has-no-effect");
+                group["hooks"][0]["command"] = json!(posix_command(agent.kind, event));
+                group["hooks"][0]["timeout"] = json!(17);
+                let user = json!({"type":"command", "command":"echo hello"});
+                group["hooks"].as_array_mut().unwrap().push(user);
+                let original = root.to_string();
+                assert_eq!(installed(agent, &original), agent.events.len(), "{native}");
+                assert_eq!(
+                    apply_json_map(agent, &original, HookUpdate::Ensure).unwrap(),
+                    original
+                );
+                let upgraded = apply(agent, &original, true).unwrap();
+                root["hooks"][native][0]["hooks"][0]["command"] = json!(command(agent.kind, event));
+                assert_eq!(serde_json::from_str::<Value>(&upgraded).unwrap(), root);
+                assert_eq!(apply(agent, &upgraded, true).unwrap(), upgraded);
+            }
+        }
     }
 
     #[test]
