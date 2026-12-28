@@ -183,7 +183,7 @@ impl Daemon {
                 req.cwd = cwd;
             }
         }
-        let command = self.resolve_command(&req);
+        let mut command = self.resolve_command(&req);
         let cwd = req.cwd.clone().or_else(|| {
             let from = self.pane(req.inherit_cwd_from?)?;
             let st = from.state.lock();
@@ -209,13 +209,13 @@ impl Daemon {
             spawn_command,
             resume_hook,
             title_override,
-            direct_exec,
+            launcher,
             direct_launcher_agent,
             direct_launcher_full_access,
         ) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None, false, None, false),
+            RestoreLaunch::Normal => (command.clone(), None, None, None, None, false),
             RestoreLaunch::Hook { exec, ticket } => {
-                (None, Some((exec, ticket)), None, false, None, false)
+                (None, Some((exec, ticket)), None, None, None, false)
             }
             RestoreLaunch::FirstProcess {
                 exec,
@@ -236,11 +236,13 @@ impl Daemon {
                 ),
                 None,
                 Some(title),
-                false,
+                None,
                 None,
                 false,
             ),
             RestoreLaunch::DirectCommand {
+                client,
+                builtin_codex,
                 title,
                 provider_kind,
                 full_access,
@@ -248,12 +250,12 @@ impl Daemon {
                 command.clone(),
                 None,
                 Some(title),
-                true,
+                Some((client, builtin_codex)),
                 Some(provider_kind),
                 full_access,
             ),
         };
-        let opts = if direct_exec {
+        let opts = if let Some((_, builtin_codex)) = launcher {
             let cmd = spawn_command
                 .filter(|c| !c.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
@@ -275,8 +277,18 @@ impl Daemon {
                 resume_token: resume_token.as_deref(),
                 resume_hook,
             };
-            shell::direct_spawn_options(pane_launch, program, args)
-                .map_err(|e| anyhow::anyhow!(e))?
+            let mut opts = shell::direct_spawn_options(pane_launch, program, args)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if builtin_codex
+                && let Some(path) = opts.native_path.as_deref()
+                && launcher::codex_supports_no_daemon(Path::new(&opts.program), path)
+            {
+                opts.args.insert(0, "--no-daemon".into());
+                if let Some(command) = &mut command {
+                    command.insert(1, "--no-daemon".into());
+                }
+            }
+            opts
         } else {
             shell::spawn_options(shell::PaneLaunch {
                 id,
@@ -301,7 +313,25 @@ impl Daemon {
                 cwd.as_deref().unwrap_or("~")
             ));
         }
-        let pty = Pty::spawn(opts)?;
+        // Serialize final spawn admission with disconnect, never the help probe.
+        let pty = if let Some((client, _)) = launcher {
+            if direct_launcher_full_access {
+                let current = self.config.read().clone();
+                if !self.full_access_allowed_for_client(&current, client) {
+                    anyhow::bail!("full access is no longer allowed");
+                }
+            }
+            let _exit = client.exit.lock();
+            if client.disconnected_for_launch()
+                || client.is_share_or_pending()
+                || self.shutdown.load(Ordering::Acquire)
+            {
+                anyhow::bail!("agent launch cancelled");
+            }
+            Pty::spawn(opts)?
+        } else {
+            Pty::spawn(opts)?
+        };
         let pid = pty.pid();
         let info = PaneInfo {
             id,
@@ -327,7 +357,7 @@ impl Daemon {
                 uid,
                 pending_uid,
                 command,
-                direct_launcher: direct_exec,
+                direct_launcher: launcher.is_some(),
                 direct_launcher_agent,
                 direct_launcher_full_access,
                 shell: resolved_shell,

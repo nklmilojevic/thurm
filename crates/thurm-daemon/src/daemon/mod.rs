@@ -1409,6 +1409,8 @@ pub struct Client {
     pub opaque_layout_nodes: AtomicBool,
     /// Removed from the daemon: nothing it asks takes effect any more.
     pub gone: AtomicBool,
+    /// Some while a request worker drains this connection's agent launches in order.
+    pending_launches: Mutex<Option<VecDeque<(u64, Request, PoolPermit)>>>,
     /// Held while the client is taken out of the daemon, and while files are pasted for it
     /// (`paste_for`): a client that went away never has paths typed after it left. Its own, so
     /// one client's paste holds up no other's leaving; reentrant, as what a paste sets off may
@@ -1528,6 +1530,7 @@ impl Client {
             plugin_block_layout: AtomicBool::new(false),
             opaque_layout_nodes: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            pending_launches: Mutex::new(None),
             exit: parking_lot::ReentrantMutex::new(()),
             deflate: Arc::new(AtomicBool::new(false)),
             deflate_v2: Arc::new(AtomicBool::new(false)),
@@ -4261,6 +4264,8 @@ pub(super) enum RestoreLaunch<'a> {
     /// Safe server-side agent launch: executes `req.command` directly via `exec` without running a
     /// login shell, using `title` as the initial pane title.
     DirectCommand {
+        client: &'a Client,
+        builtin_codex: bool,
         title: String,
         provider_kind: String,
         full_access: bool,
@@ -4472,6 +4477,8 @@ pub struct Daemon {
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
     test_ssh_peer_pids: Mutex<HashSet<u32>>,
+    #[cfg(test)]
+    launcher_tool_dirs: std::sync::OnceLock<Vec<PathBuf>>,
     #[cfg(test)]
     pub(super) fail_next_launcher_prompt_submit: AtomicBool,
     /// Shared count of connected Unix, WireGuard, and Iroh clients against `MAX_ACTIVE_CLIENTS`.
@@ -5000,6 +5007,8 @@ impl Daemon {
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            launcher_tool_dirs: Default::default(),
             #[cfg(test)]
             fail_next_launcher_prompt_submit: AtomicBool::new(false),
             active_clients,
