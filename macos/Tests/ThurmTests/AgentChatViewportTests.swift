@@ -200,6 +200,20 @@ final class AgentChatViewportTests: XCTestCase {
         XCTAssertNotNil(chat.control("-old contents\n+new contents"))
     }
 
+    func testInspectorFileRowUsesAnotherLineForNestedPaths() {
+        func height(_ path: String) -> CGFloat {
+            let row = AgentMacFileActionRow(
+                pane: pane, path: path, chrome: SessionManager.shared.config.chrome,
+                onQuickLook: {}, onOpenDiff: nil
+            )
+            return NSHostingView(rootView: row.frame(width: 274)).fittingSize.height
+        }
+        let single = height("Search.swift")
+        let nested = height("Sources/Search.swift")
+        XCTAssertGreaterThan(nested, single)
+        XCTAssertEqual(height(String(repeating: "LongFolder/", count: 30) + "Search.swift"), nested, accuracy: 1)
+    }
+
     func testExpandedRelativeAliasesRefreshAfterEarlierWriteSucceeds() async throws {
         try await checkExpandedAliases("Auth.swift", "./Auth.swift", successfulCall: 1)
     }
