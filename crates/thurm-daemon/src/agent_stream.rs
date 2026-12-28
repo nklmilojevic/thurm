@@ -185,21 +185,28 @@ use thurm_config::hooks::safe_agy_session_id as safe_session_id;
 #[derive(Clone, Debug)]
 struct ToolInfo {
     name: String,
-    codex_exec: bool,
+    codex_exec: CodexExecution,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CodexExecution {
+    Other,
+    CheckHeader,
+    Exit(i64),
 }
 
 /// Codex clients can register ordinary functions with the same names as the shell tools.
 /// Keep only the two possible collisions, never the client's entire tool schema.
 #[derive(Clone, Copy, Debug, Default)]
 struct CodexCommandOverrides {
-    exec_command: bool,
+    legacy_exec_command: bool,
     write_stdin: bool,
 }
 
 impl CodexCommandOverrides {
-    fn from_metadata(payload: &Value) -> Self {
+    fn from_catalog(catalog: Option<&Value>) -> Self {
         let mut overrides = Self::default();
-        let Some(tools) = payload.get("dynamic_tools").and_then(Value::as_array) else {
+        let Some(tools) = catalog.and_then(Value::as_array) else {
             return overrides;
         };
         for tool in tools {
@@ -223,7 +230,9 @@ impl CodexCommandOverrides {
 
     fn register(&mut self, tool: &Value) {
         match tool.get("name").and_then(Value::as_str) {
-            Some("exec_command") => self.exec_command = true,
+            // Codex reserves exec_command in the default namespace. Only older
+            // flat catalogs predate the tagged function and namespace specs.
+            Some("exec_command") if tool.get("type").is_none() => self.legacy_exec_command = true,
             Some("write_stdin") => self.write_stdin = true,
             _ => {}
         }
@@ -231,7 +240,7 @@ impl CodexCommandOverrides {
 
     fn is_builtin(self, name: &str) -> bool {
         match name {
-            "exec_command" => !self.exec_command,
+            "exec_command" => !self.legacy_exec_command,
             "write_stdin" => !self.write_stdin,
             _ => false,
         }
@@ -696,7 +705,11 @@ impl AgentStream {
             call_id.to_owned(),
             ToolInfo {
                 name: name.to_owned(),
-                codex_exec,
+                codex_exec: if codex_exec {
+                    CodexExecution::CheckHeader
+                } else {
+                    CodexExecution::Other
+                },
             },
         );
         while self.tool_names.len() > MAX_TOOL_NAMES {
@@ -1888,7 +1901,11 @@ impl AgentStream {
 
         match rec_type {
             "session_meta" => {
-                self.codex_overrides = CodexCommandOverrides::from_metadata(payload);
+                self.codex_overrides =
+                    CodexCommandOverrides::from_catalog(payload.get("dynamic_tools"));
+            }
+            "dynamic_tools_updated" => {
+                self.codex_overrides = CodexCommandOverrides::from_catalog(payload.get("tools"));
             }
             "response_item" => {
                 let Some(ptype) = payload.get("type").and_then(Value::as_str) else {
@@ -2079,11 +2096,14 @@ impl AgentStream {
                             _ => extract_tool_result_text(payload.get("output")),
                         };
                         let is_error = ptype == "function_call_output"
-                            && tool.is_some_and(|t| t.codex_exec)
-                            && payload
-                                .get("output")
-                                .and_then(Value::as_str)
-                                .is_some_and(codex_exec_failed);
+                            && tool.is_some_and(|t| match t.codex_exec {
+                                CodexExecution::Other => false,
+                                CodexExecution::Exit(code) => code != 0,
+                                CodexExecution::CheckHeader => payload
+                                    .get("output")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(codex_exec_failed),
+                            });
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2107,12 +2127,24 @@ impl AgentStream {
                     return;
                 };
                 match ptype {
-                    "dynamic_tool_call_request" | "dynamic_tool_call_response" => {
-                        // Tools can also be registered after session_meta was written.
-                        if let Some(id) = payload.get("call_id").and_then(Value::as_str)
+                    "item_completed" => {
+                        // Paginated rollouts identify the handler that won a name collision.
+                        let Some(item) = payload.get("item") else {
+                            return;
+                        };
+                        if let Some(id) = item.get("id").and_then(Value::as_str)
                             && let Some(tool) = self.tool_names.get_mut(id)
                         {
-                            tool.codex_exec = false;
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("CommandExecution") => {
+                                    tool.codex_exec = item
+                                        .get("exit_code")
+                                        .and_then(Value::as_i64)
+                                        .map_or(CodexExecution::CheckHeader, CodexExecution::Exit);
+                                }
+                                Some("DynamicToolCall") => tool.codex_exec = CodexExecution::Other,
+                                _ => {}
+                            }
                         }
                     }
                     "agent_message" if !self.codex_saw_response_assistant => {
@@ -4946,26 +4978,22 @@ mod tests {
 
     #[test]
     fn codex_command_overrides_respect_flat_and_grouped_namespaces() {
-        let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
-            "dynamic_tools": [
-                {"name": "exec_command", "namespace": null},
-                {"name": "write_stdin", "namespace": null}
-            ]
-        }));
+        let flat = serde_json::json!([
+            {"name": "exec_command", "namespace": null},
+            {"name": "write_stdin", "namespace": "client"}
+        ]);
+        let overrides = CodexCommandOverrides::from_catalog(Some(&flat));
         assert!(!overrides.is_builtin("exec_command"));
-        assert!(!overrides.is_builtin("write_stdin"));
-        let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
-            "dynamic_tools": [
-                {"type": "namespace", "name": "functions", "tools": [
-                    {"type": "function", "name": "exec_command"}
-                ]},
-                {"type": "namespace", "name": "other", "tools": [
-                    {"type": "function", "name": "write_stdin"}
-                ]}
-            ]
-        }));
-        assert!(overrides.is_builtin("exec_command"));
         assert!(overrides.is_builtin("write_stdin"));
+        let grouped = serde_json::json!([
+            {"type": "namespace", "name": "functions", "tools": [
+                {"type": "function", "name": "exec_command"},
+                {"type": "function", "name": "write_stdin"}
+            ]}
+        ]);
+        let overrides = CodexCommandOverrides::from_catalog(Some(&grouped));
+        assert!(overrides.is_builtin("exec_command"));
+        assert!(!overrides.is_builtin("write_stdin"));
     }
 
     fn check_codex_rollout(records: &str, expected: &[(&str, &str, bool)]) {
