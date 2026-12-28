@@ -229,11 +229,19 @@ impl AgentTracker {
                     && p.kind == "codex"
                     && matches!(s.status, AgentStatus::Idle | AgentStatus::Working)
             }
-            None => !s.hooked && s.status == AgentStatus::Idle,
+            None => !s.hooked && matches!(s.status, AgentStatus::Idle | AgentStatus::Working),
+        };
+        // An exited agent's hook is kept for resume. Only a known different
+        // process group rules it out as the current agent's hook.
+        let no_active_hook = match &self.hook {
+            None => true,
+            Some(h) => {
+                matches!((h.pgrp, self.fg_pgrp), (Some(old), Some(fg)) if old > 0 && fg > 0 && old != fg)
+            }
         };
         source_matches
             && !self.from_program
-            && self.hook.is_none()
+            && no_active_hook
             && self.report_owner.is_none()
             && s.kind == "codex"
             && s.session_id.is_none()
@@ -820,11 +828,17 @@ impl AgentTracker {
                 && foreground
                     .zip(session_id.as_deref())
                     .is_some_and(|(group, id)| self.prompt.bind_codex_session(group, id));
-            if !first_session {
+            if first_session {
+                // Never reuse the retained group's turn clock, transcript or permissions.
+                self.hook = None;
+            } else {
                 self.prompt.reset();
             }
             self.session_started = true;
             self.session_title = None;
+        } else if event != "prompt-submit" && self.prompt.awaiting_codex_session() {
+            // A hook arriving after admission is not a retained resume record.
+            self.prompt.interrupted();
         }
         if event == "session-end" {
             self.hook = None;
@@ -3212,6 +3226,118 @@ mod tests {
     }
 
     #[test]
+    fn first_codex_prompt_screen_working_before_hooks_counts_once() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
+    fn first_codex_prompt_screen_only_finishes_without_hooks() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        let defs = thurm_config::builtin_agents();
+        let fg = proc("codex");
+        for idle in [Duration::ZERO, Duration::ZERO, Duration::from_secs(2)] {
+            t.update(&defs, Some(&fg), "", idle, Duration::from_secs(1));
+        }
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_ok());
+    }
+
+    #[test]
+    fn first_codex_prompt_interruption_revokes_provisional_binding() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        t.prompt.interrupted();
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "session-start");
+        assert!(!t.prompt.is_pending());
+        assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_cannot_bind_over_an_unscoped_hook() {
+        for group in [None, Some(0)] {
+            let mut t = AgentTracker::default();
+            t.apply_hook(
+                group,
+                "codex",
+                "Codex",
+                "session-start",
+                Some("old".into()),
+                None,
+            );
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+            t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+            codex_hook(&mut t, "session-start");
+            assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_replaces_only_a_retained_foreign_hook() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(2));
+        for event in ["session-start", "prompt-submit", "stop"] {
+            t.apply_hook(Some(2), "codex", "Codex", event, Some("old".into()), None);
+            t.refresh();
+        }
+        let defs = thurm_config::builtin_agents();
+        let quiet = Duration::from_secs(5);
+        let idle_after = Duration::from_secs(1);
+        t.update(&defs, None, "", quiet, idle_after);
+        t.update(&defs, Some(&proc("codex")), "", quiet, idle_after);
+        assert_eq!(t.session_id(), Some("old"));
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert_eq!(t.state().unwrap().turns, 0);
+        assert_eq!(t.state().unwrap().turn_ms, None);
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().turns, 1);
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
     fn first_codex_prompt_requires_a_live_admission() {
         for case in [
             "unwritten",
@@ -3219,7 +3345,6 @@ mod tests {
             "cancelled",
             "interrupted",
             "restored",
-            "working",
             "stale-hook",
         ] {
             let (mut t, token) = idle_codex_prompt();
@@ -3235,22 +3360,10 @@ mod tests {
                 "cancelled" => t.prompt.cancel_session_binding(token),
                 "interrupted" => t.prompt.interrupted(),
                 "restored" => t.prompt.restore_pending(),
-                "working" => {
-                    t.update(
-                        &thurm_config::builtin_agents(),
-                        Some(&proc("codex")),
-                        "",
-                        Duration::ZERO,
-                        Duration::from_secs(1),
-                    );
-                    assert!(!t.prompt.is_pending());
-                }
                 "stale-hook" => t.apply_hook(Some(2), "codex", "Codex", "idle", None, None),
                 _ => {}
             }
-            if case != "working" {
-                assert!(t.prompt.is_pending());
-            }
+            assert!(t.prompt.is_pending());
             codex_hook(&mut t, "session-start");
             assert!(
                 t.prompt.outcome(token, AgentStatus::Idle).is_err(),

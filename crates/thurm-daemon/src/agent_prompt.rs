@@ -10,6 +10,7 @@ pub struct PromptTracker {
     instance: u64,
     activity: u64,
     working: bool,
+    provisional_screen_turn: bool,
     pending: bool,
     first_codex: Option<FirstCodex>,
 }
@@ -34,10 +35,14 @@ impl PromptTracker {
         self.first_codex = Some(FirstCodex::AwaitSession(deadline));
     }
 
+    pub fn awaiting_codex_session(&self) -> bool {
+        matches!(self.first_codex, Some(FirstCodex::AwaitSession(_)))
+    }
+
     pub fn cancel_session_binding(&mut self, token: PromptToken) {
         if self.instance == token.instance
             && self.activity == token.activity
-            && matches!(self.first_codex, Some(FirstCodex::AwaitSession(_)))
+            && self.awaiting_codex_session()
         {
             self.first_codex = None;
         }
@@ -103,6 +108,7 @@ impl PromptTracker {
         self.instance = self.instance.wrapping_add(1);
         self.pending = false;
         self.working = false;
+        self.provisional_screen_turn = false;
     }
 
     pub fn observe(&mut self, pgrp: Option<u32>, state: Option<&AgentState>) {
@@ -112,10 +118,21 @@ impl PromptTracker {
             self.identity = identity;
         }
         let working = state.is_some_and(|s| s.status == AgentStatus::Working);
-        if working
-            && (matches!(self.first_codex, Some(FirstCodex::Submitted))
-                || (!self.working && state.is_some_and(|s| !s.hooked)))
-        {
+        let screen_only = state.is_some_and(|s| !s.hooked);
+        // A PTY echo can look busy before SessionStart. Keep the reservation until
+        // a hook takes over or a screen-only turn reaches its next non-working state.
+        let screen_finished = self.provisional_screen_turn && screen_only && !working;
+        let screen_started = screen_only && working && !self.working;
+        if !screen_only || !working {
+            self.provisional_screen_turn = false;
+        } else if screen_started {
+            self.provisional_screen_turn = self.awaiting_codex_session();
+        }
+        let confirmed = matches!(self.first_codex, Some(FirstCodex::Submitted))
+            && state.is_some_and(|s| {
+                matches!(s.status, AgentStatus::Working | AgentStatus::NeedsInput)
+            });
+        if (screen_started && !self.provisional_screen_turn) || screen_finished || confirmed {
             self.started();
         }
         self.working = working;
@@ -127,12 +144,14 @@ impl PromptTracker {
     }
 
     pub fn started(&mut self) {
+        self.provisional_screen_turn = false;
         self.first_codex = None;
         self.activity = self.activity.wrapping_add(1);
         self.pending = false;
     }
 
     pub fn restore_pending(&mut self) {
+        self.provisional_screen_turn = false;
         self.first_codex = None;
         self.pending = true;
     }

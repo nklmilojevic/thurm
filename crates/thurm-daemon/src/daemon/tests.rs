@@ -5118,6 +5118,35 @@ fn first_codex_prompt_rejects_conflicting_program_status() {
 }
 
 #[test]
+fn first_codex_prompt_blocked_after_masked_submit_needs_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    codex_program(&daemon, &p, Some(fg), "codex", "idle");
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 2000).unwrap();
+    for event in ["session-start", "prompt-submit"] {
+        daemon
+            .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+            .unwrap();
+        let st = p.state.lock();
+        assert_eq!(st.agent.state().unwrap().status, AgentStatus::Idle);
+        assert!(st.agent.prompt.is_pending());
+    }
+    codex_program(&daemon, &p, Some(fg), "codex", "blocked:kind=question");
+    assert_eq!(
+        p.state.lock().agent.state().unwrap().status,
+        AgentStatus::NeedsInput
+    );
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::NeedsInput)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
 fn first_codex_prompt_accepts_matching_program_status_before_hooks() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = codex_cat_daemon(dir.path());
