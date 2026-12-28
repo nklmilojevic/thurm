@@ -48,7 +48,7 @@ enum CursorShaderSource: Equatable, Sendable {
     }
 }
 
-/// Uniform block shared with Metal cursor trail shaders (112 bytes, 16-byte aligned).
+/// Uniform block shared with Metal cursor trail shaders (128 bytes, 16-byte aligned).
 struct CursorShaderUniforms: Equatable, Sendable {
     var iResolution: SIMD3<Float> = .zero
     var iCurrentCursor: SIMD4<Float> = .zero
@@ -63,6 +63,7 @@ struct CursorShaderUniforms: Equatable, Sendable {
     var displayP3: UInt32 = 0
     var _pad0: UInt32 = 0
     var _pad1: UInt32 = 0
+    var iVisibleCursor: SIMD4<Float> = .zero
 }
 
 enum CursorShaderError: Error, Equatable, Sendable {
@@ -211,7 +212,8 @@ struct CursorEffectTimeline: Sendable {
 
     mutating func uniforms(at now: CFTimeInterval,
                            viewportSize: SIMD2<Float>,
-                           displayP3: Bool) -> CursorShaderUniforms? {
+                           displayP3: Bool,
+                           visibleCursorRect: SIMD4<Float>? = nil) -> CursorShaderUniforms? {
         guard let trail = activeTrail, isActive(at: now), viewportSize.x > 0, viewportSize.y > 0 else {
             return nil
         }
@@ -223,6 +225,14 @@ struct CursorEffectTimeline: Sendable {
         // (xy = top-left corner in bottom-left origin, zw = width, height).
         let glCur = SIMD4<Float>(trail.endRect.x, vh - trail.endRect.y, trail.endRect.z, trail.endRect.w)
         let glPrev = SIMD4<Float>(trail.startRect.x, vh - trail.startRect.y, trail.startRect.z, trail.startRect.w)
+        let glVisible: SIMD4<Float>
+        if let r = visibleCursorRect,
+           r.x.isFinite, r.y.isFinite, r.z.isFinite, r.w.isFinite,
+           r.z > 0, r.w > 0 {
+            glVisible = SIMD4<Float>(r.x, vh - r.y, r.z, r.w)
+        } else {
+            glVisible = .zero
+        }
         return CursorShaderUniforms(
             iResolution: SIMD3<Float>(viewportSize.x, viewportSize.y, 1.0),
             iCurrentCursor: glCur,
@@ -234,7 +244,8 @@ struct CursorEffectTimeline: Sendable {
             iTimeCursorChange: Float(trail.changeTime - timeOrigin),
             duration: Float(max(trail.duration, 1e-4)),
             iFrame: frameCounter,
-            displayP3: displayP3 ? 1 : 0
+            displayP3: displayP3 ? 1 : 0,
+            iVisibleCursor: glVisible
         )
     }
 }
@@ -454,6 +465,7 @@ enum CursorShaderTranspiler {
             uint displayP3;
             uint _pad0;
             uint _pad1;
+            float4 iVisibleCursor;
         };
 
         struct CursorOverlayVOut {
@@ -830,6 +842,7 @@ enum CursorPresetShaders {
         uint displayP3;
         uint _pad0;
         uint _pad1;
+        float4 iVisibleCursor;
     };
 
     struct CursorOverlayVOut {
@@ -1014,8 +1027,14 @@ enum CursorPresetShaders {
                                                  constant CursorUniforms &u [[buffer(0)]]) {
         TrailCtx ctx;
         if (!make_trail_ctx(in.position.xy, u, ctx)) return float4(0.0);
-        float radius = max(max(ctx.curHalf.x, ctx.curHalf.y) * (1.2 + ctx.progress * 3.0), 4.0);
-        float distCur = length(ctx.p - ctx.curCenter);
+        float2 focusCenter = ctx.curCenter;
+        float2 focusHalf = ctx.curHalf;
+        if (u.iVisibleCursor.z > 0.0 && u.iVisibleCursor.w > 0.0) {
+            focusHalf = max(u.iVisibleCursor.zw * 0.5, float2(0.5));
+            focusCenter = float2(u.iVisibleCursor.x + focusHalf.x, u.iVisibleCursor.y - focusHalf.y);
+        }
+        float radius = max(max(focusHalf.x, focusHalf.y) * (1.2 + ctx.progress * 3.0), 4.0);
+        float distCur = length(ctx.p - focusCenter);
         float ring = exp(-pow(max(abs(distCur - radius * 0.65), 0.0), 1.5) * 0.25);
         float bloom = exp(-distCur / max(radius * 0.55, 2.0)) * 0.65;
         float distPrev = length(ctx.p - ctx.prevCenter);
