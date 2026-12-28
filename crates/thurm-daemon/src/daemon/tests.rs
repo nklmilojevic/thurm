@@ -5074,7 +5074,13 @@ fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state
     let mut st = p.state.lock();
     st.term
         .advance(format!("\x1b]7501;state={state}:app={app}\x07").as_bytes());
-    let records = st.term.program_status();
+    // Consume the synthetic report under the pane lock. Otherwise the PTY
+    // reader can replay an older Idle event when cat echoes the prompt.
+    let mut events = st.term.drain_events();
+    assert_eq!(events.len(), 1);
+    let Some(TermEvent::ProgramStatus(records)) = events.pop() else {
+        panic!("expected an OSC 7501 program status event");
+    };
     st.programs_pgrp = group;
     daemon.apply_programs(&mut st, records);
 }
