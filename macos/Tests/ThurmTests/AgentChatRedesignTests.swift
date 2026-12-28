@@ -301,6 +301,89 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(vm.composerDraft.attachments, [image])
     }
 
+    func testInterruptBindsOriginalTurnOnWireAndRejectsUploadRollover() async throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var requests: [[String: Any]] = []
+        store.requestAsync = { object, _, _, complete in
+            if let ext = (object as? [String: Any])?["Ext"] as? [String: Any],
+               ext["method"] as? String == "acp.steer", let params = ext["params"] as? String,
+               let json = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any] {
+                requests.append(json)
+            }
+            complete(["Text": "{}"])
+        }
+        func record(_ turn: String?) {
+            var payload: [String: Any] = [
+                "pane": 9402, "agent": "pi", "session_id": "same", "turn_active": true,
+                "supports_steering": true
+            ]
+            payload["turn_id"] = turn
+            store.recordAcpState(host: testHost, payload: payload)
+        }
+        func send(_ delivery: AcpPromptDelivery, upload: Bool = false) async -> String? {
+            await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: upload ? [image] : [],
+                                     delivery: delivery) { continuation.resume(returning: $0) }
+            }
+        }
+
+        record("active-1")
+        let first = await send(.interrupt)
+        XCTAssertNil(first)
+        let follow = await send(.followUp)
+        XCTAssertNil(follow)
+        store.writeTempFileAsync = { _, _, _, done in done(("/tmp/shot.png", nil)) }
+        let uploaded = await send(.interrupt, upload: true)
+        XCTAssertNil(uploaded)
+
+        store.writeTempFileAsync = { _, _, _, done in
+            record("active-2")
+            done(("/tmp/shot.png", nil))
+        }
+        let stale = await send(.interrupt, upload: true)
+        XCTAssertNotNil(stale)
+        XCTAssertEqual(requests.count, 3)
+        record("active-1")
+        let queued = await send(.followUp, upload: true)
+        XCTAssertNil(queued)
+        record(nil)
+        let legacy = await send(.interrupt)
+        XCTAssertNil(legacy)
+        record("")
+        let empty = await send(.interrupt)
+        XCTAssertNil(empty)
+        XCTAssertEqual(requests.compactMap { $0["delivery"] as? String },
+                       ["interrupt", "follow_up", "interrupt", "follow_up", "interrupt", "interrupt"])
+        XCTAssertEqual(requests.map { $0["expected_turn_id"] as? String },
+                       ["active-1", nil, "active-1", nil, nil, nil])
+        XCTAssertEqual(requests.filter { $0.keys.contains("expected_turn_id") }.count, 2)
+    }
+
+    func testExplicitInterruptKeepsTurnCapturedBeforeScrollCallback() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi"))
+        store.isConnected = { _ in true }
+        store.requestAsync = { _, _, _, _ in XCTFail("A stale action reached the replacement turn") }
+        func record(_ turn: String) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": "same",
+                "turn_active": true, "turn_id": turn
+            ])
+        }
+        record("before")
+        let model = AgentChatPaneViewModel(pane: pane, store: store)
+        model.composerDraft.draftText = "Only interrupt the original turn"
+        XCTAssertTrue(model.submitAcpDraft(delivery: .interrupt, store: store) { record("after") })
+        XCTAssertEqual(model.composerDraft.draftText, "Only interrupt the original turn")
+        XCTAssertFalse(model.composerDraft.sendingAcp)
+    }
+
     func testInterruptUploadDoesNotCrossTurnsInSameSession() async {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9402)

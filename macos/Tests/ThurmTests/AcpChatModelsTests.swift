@@ -199,6 +199,19 @@ final class AcpChatModelsTests: XCTestCase {
         ))
     }
 
+    func testOptionalAcpTurnIdentity() {
+        let state = AcpSessionState(pane: 1, agent: "pi")
+        XCTAssertNil(state.turnId)
+        XCTAssertNil(AcpSessionState(pane: 1, agent: "pi", turnId: "").turnId)
+        var payload: [String: Any] = ["pane": 1, "agent": "pi"]
+        for value: Any? in [nil, "", 42, NSNull()] {
+            payload["turn_id"] = value
+            XCTAssertNil(AcpSessionState(json: payload)?.turnId)
+        }
+        payload["turn_id"] = "opaque-7"
+        XCTAssertEqual(AcpSessionState(json: payload)?.turnId, "opaque-7")
+    }
+
     func testWorkspaceDeliveryAcrossProviders() {
         for agent in ["agy", "claude", "codex", "pi"] {
             for working in [true, false] {

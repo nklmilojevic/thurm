@@ -1758,11 +1758,14 @@ final class AgentStreamStore: ObservableObject {
         text: String,
         attachments: [AgentPendingAttachment] = [],
         delivery: AcpPromptDelivery = .followUp,
+        expectedTurnId: String? = nil,
         completion: (@MainActor @Sendable (String?) -> Void)? = nil
     ) {
+        let turnId = delivery == .interrupt ? (expectedTurnId ?? acpState(for: pane)?.turnId) : nil
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
         guard !attachments.isEmpty else {
-            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery, completion: completion)
+            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery,
+                                expectedTurnId: turnId, completion: completion)
             return
         }
         guard let expected = acpState(for: pane), !expected.closed,
@@ -1807,6 +1810,7 @@ final class AgentStreamStore: ObservableObject {
                     text: text,
                     attachmentPaths: paths,
                     delivery: delivery,
+                    expectedTurnId: turnId,
                     completion: completion
                 )
             }
@@ -1825,6 +1829,7 @@ final class AgentStreamStore: ObservableObject {
         text: String,
         attachmentPaths: [String],
         delivery: AcpPromptDelivery,
+        expectedTurnId: String?,
         completion: (@MainActor @Sendable (String?) -> Void)?
     ) {
         var params: [String: Any] = [
@@ -1832,6 +1837,13 @@ final class AgentStreamStore: ObservableObject {
             "text": text,
             "delivery": delivery.rawValue,
         ]
+        if delivery == .interrupt {
+            guard expectedTurnId == acpState(for: pane)?.turnId else {
+                completion?("The active turn changed. Review your draft before sending.")
+                return
+            }
+            if let expectedTurnId { params["expected_turn_id"] = expectedTurnId }
+        }
         if !attachmentPaths.isEmpty {
             params["attachments"] = attachmentPaths
         }

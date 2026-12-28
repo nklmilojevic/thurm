@@ -3141,6 +3141,7 @@ struct AcpSessionState: Equatable, Sendable {
     let pane: UInt64
     let agent: String
     let sessionId: String?
+    let turnId: String?
     let supportsSteering: Bool
     let supportsFork: Bool
     let supportsMessageCut: Bool
@@ -3160,6 +3161,7 @@ struct AcpSessionState: Equatable, Sendable {
         pane: UInt64,
         agent: String,
         sessionId: String? = nil,
+        turnId: String? = nil,
         supportsSteering: Bool = false,
         supportsFork: Bool = false,
         supportsMessageCut: Bool = false,
@@ -3178,6 +3180,7 @@ struct AcpSessionState: Equatable, Sendable {
         self.pane = pane
         self.agent = agent
         self.sessionId = sessionId
+        self.turnId = turnId.flatMap { $0.isEmpty ? nil : $0 }
         self.supportsSteering = supportsSteering
         self.supportsFork = supportsFork
         self.supportsMessageCut = supportsMessageCut
@@ -3201,6 +3204,7 @@ struct AcpSessionState: Equatable, Sendable {
         self.pane = paneVal
         self.agent = agent
         self.sessionId = (json["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.turnId = (json["turn_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.supportsSteering = json["supports_steering"] as? Bool ?? false
         self.supportsFork = json["supports_fork"] as? Bool ?? false
         self.supportsMessageCut = json["supports_message_cut"] as? Bool ?? false

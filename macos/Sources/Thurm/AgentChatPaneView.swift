@@ -771,7 +771,8 @@ final class AgentChatPaneViewModel: ObservableObject {
         let clearGeneration = draftState.clearGeneration
         onScrollToBottom()
         draftState.sendingAcp = true
-        store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery) { err in
+        store.steerAcpPrompt(pane: pane, text: text, attachments: attachments, delivery: delivery,
+                             expectedTurnId: delivery == .interrupt ? acp.turnId : nil) { err in
             guard draftState.clearGeneration == clearGeneration else { return }
             draftState.sendingAcp = false
             if let err {
@@ -2488,6 +2489,7 @@ private struct AgentChatBottomStackView: View {
                 onSend: handleSendOrQueue,
                 onSecondary: { expected, lane in
                     guard let current = paneState.acpState, current.matchesSession(expected),
+                          current.turnId == expected.turnId,
                           AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == lane else { return }
                     viewModel.submitAcpDraft(delivery: .interrupt, store: store, onScrollToBottom: onScrollToBottom)
                 },
