@@ -63,6 +63,13 @@ final class AgentPromptQueue: ObservableObject {
         let item: QueuedReviewPrompt
         var wasPaused: Bool
         let completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
+        var target: AgentState?
+        var readyHead: UUID?
+
+        func matches(_ agent: AgentState?) -> Bool {
+            guard let target, let agent, target.kind == agent.kind else { return false }
+            return target.sessionId == nil || target.sessionId == agent.sessionId
+        }
     }
 
     private var lastObservedAgent: [PaneKey: AgentState] = [:]
@@ -200,6 +207,7 @@ final class AgentPromptQueue: ObservableObject {
     func pauseQueue(for pane: PaneKey) {
         guard var current = queues[pane], !current.queued.isEmpty else { return }
         current.isPaused = true
+        inFlightDispatches[pane]?.readyHead = nil
         queues[pane] = current
     }
 
@@ -290,6 +298,15 @@ final class AgentPromptQueue: ObservableObject {
         let key = info.key
         let previous = lastObservedAgent[key]
         lastObservedAgent[key] = info.agent
+        if var pending = inFlightDispatches[key] {
+            // Bind the first reported ID, but never transfer a completion to a replacement.
+            pending.target = pending.matches(info.agent) ? info.agent : nil
+            if pending.target == nil || info.agent?.permission != nil ||
+                (info.agent?.status != .idle && info.agent?.status != .done) {
+                pending.readyHead = nil
+            }
+            inFlightDispatches[key] = pending
+        }
         guard let agent = info.agent else { return }
 
         if var current = queues[key] {
@@ -310,7 +327,11 @@ final class AgentPromptQueue: ObservableObject {
         let completedTurn = agent.turns > previous.turns && agent.kind == previous.kind &&
             agent.sessionId == previous.sessionId
         if wasBusy || previous.permission != nil || completedTurn {
-            dispatchNextIfReady(for: key, allowErrorStatus: false)
+            if let state = queues[key], state.isSending, !state.isPaused, !state.queued.isEmpty {
+                inFlightDispatches[key]?.readyHead = state.queued.first?.id
+            } else {
+                dispatchNextIfReady(for: key, allowErrorStatus: false)
+            }
         }
     }
 
@@ -412,7 +433,9 @@ final class AgentPromptQueue: ObservableObject {
             current.failedPrompt = nil
         }
         queues[pane] = current
-        inFlightDispatches[pane] = InFlightDispatch(item: item, wasPaused: wasPaused, completion: completion)
+        inFlightDispatches[pane] = InFlightDispatch(
+            item: item, wasPaused: wasPaused, completion: completion, target: agentForPane(pane)
+        )
 
         let text = useSingleLine ? item.singleLineFallback : item.promptText
         submitPrompt(pane, text, AgentStreamStore.defaultPromptTimeoutMs) { [weak self] result in
@@ -431,6 +454,10 @@ final class AgentPromptQueue: ObservableObject {
                     state.lastAgentName = name
                 }
                 self.queues[pane] = state
+                if let inFlight, let head = inFlight.readyHead, state.queued.first?.id == head,
+                   self.isConnected(pane.host), inFlight.matches(self.agentForPane(pane)) {
+                    self.dispatchNextIfReady(for: pane)
+                }
                 completion?(.sent)
             case .failure(let error):
                 let message = error.localizedDescription
@@ -492,6 +519,9 @@ final class AgentPromptQueue: ObservableObject {
 
     private func storeOrPrune(_ state: PaneQueueState, for pane: PaneKey) {
         var normalized = state
+        if normalized.queued.isEmpty {
+            inFlightDispatches[pane]?.readyHead = nil
+        }
         if normalized.queued.isEmpty && !normalized.isSending {
             normalized.isPaused = false
         }
