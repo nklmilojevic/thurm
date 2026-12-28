@@ -7259,6 +7259,7 @@ for line in sys.stdin:
 
     #[test]
     fn cancel_pause_queue_when_idle_clears_queue_without_wedging_stopping_or_rewind() {
+        use std::time::Instant;
         use thurm_proto::{Event, ServerMessage};
 
         let base = std::env::temp_dir().join(format!(
@@ -7313,9 +7314,15 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"fork": {}}}, "_meta": {"steering": {"supported": True}}}})
     elif m == "session/new":
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-idle"}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-idle", "update": {"sessionUpdate": "user_message_chunk",
+            "messageId": "m-1", "content": {"type": "text", "text": "previous turn"}}}})
+    elif m == "session/prompt":
+        record("session/prompt")
     elif m == "session/cancel":
         record("session/cancel")
     elif m == "session/fork":
+        record("session/fork")
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-rewound"}})
     elif m == "session/close":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -7349,6 +7356,22 @@ for line in sys.stdin:
             .start_with_command(&daemon, req, agent, base.clone(), cmd)
             .unwrap();
 
+        // start_with_command publishes the session before its startup drain.
+        // Wait for the next wire event to be handled before seeding an idle queue.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let message = ui_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("missing post-startup ACP notice");
+            if let ServerMessage::Event(Event::Ext { name, payload }) = message
+                && name == thurm_proto::ext::notice::ACP_STATE_CHANGED
+                && let Ok(notice) = serde_json::from_str::<AcpStateNotice>(&payload)
+                && notice.pane == pane_id
+                && notice.rewindable_message_ids == ["m-1"]
+            {
+                break;
+            }
+        }
         let sess = daemon.acp.get(pane_id).unwrap();
         {
             let mut st = sess.state.lock();
@@ -7407,8 +7430,16 @@ for line in sys.stdin:
             .expect("rewind must not be wedged by cancel on an idle session");
         assert_eq!(rewound.session_id.as_deref(), Some("s-rewound"));
 
-        // Verify no session/cancel was emitted for the idle session.
-        let wire = std::fs::read_to_string(&wire_log).unwrap_or_default();
+        // The agent records the fork before replying, after all earlier requests.
+        let wire = std::fs::read_to_string(&wire_log).expect("read idle Stop wire log");
+        assert!(
+            wire.lines().any(|line| line == "session/fork"),
+            "missing rewind checkpoint in idle Stop wire log: {wire:?}"
+        );
+        assert!(
+            !wire.contains("session/prompt"),
+            "a cleared follow-up must never reach the agent: {wire:?}"
+        );
         assert!(
             !wire.contains("session/cancel"),
             "idle cancel with no active turn or in-flight steer must not send session/cancel; got {wire:?}"
@@ -7447,7 +7478,7 @@ for line in sys.stdin:
         }
         let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let wire = std::fs::read_to_string(&wire_log).unwrap_or_default();
+            let wire = std::fs::read_to_string(&wire_log).expect("read idle Stop wire log");
             if wire.lines().any(|l| l == "session/cancel") {
                 break;
             }
@@ -7458,8 +7489,6 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Also confirm cancelling an idle session with empty queue and pause_queue=true is a no-op
-        // that does not emit a stopping notice.
         let _ = pane;
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
