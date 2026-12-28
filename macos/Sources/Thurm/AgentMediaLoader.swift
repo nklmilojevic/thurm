@@ -168,6 +168,11 @@ final class AgentMediaLoader: @unchecked Sendable {
     let cacheRoot: URL
     let diskLimitBytes: Int64
     var memoryCacheBytes: Int { stateLock.withLock { $0.memoryCache.totalBytes } }
+    var inFlightWaiterCount: Int {
+        stateLock.withLock { state in
+            state.inFlightFetches.values.reduce(0) { $0 + $1.waiters.count }
+        }
+    }
     var diskCacheBytes: Int64 {
         diskQueue.sync {
             ensureDiskIndexLoadedLocked()
