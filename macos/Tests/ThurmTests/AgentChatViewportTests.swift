@@ -165,8 +165,36 @@ final class AgentChatViewportTests: XCTestCase {
             summary: "Auth.swift", detail: "new contents", isDiff: false))])
         try await settle()
         try await press("Changes")
+        XCTAssertNil(chat.control("Quick Look"), "A display-only Write summary cannot authorize file actions")
         try await press("Review diff for Auth.swift")
         XCTAssertNotNil(chat.control("-old contents\n+new contents"))
+    }
+
+    func testExpandedReviewLoadsWhenWriteReplacesRecordedPatch() async throws {
+        var revision = 0
+        model.fetchWorkingDiff = { _ in
+            revision += 1
+            return GitDiff(root: "/repo", branch: "main", files: [
+                GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: "-before\n+working \(revision)")
+            ])
+        }
+        let patch = "-before\n+recorded"
+        let edit = AgentItem(seq: 1, kind: .toolCall(callId: "edit", name: "Edit",
+            summary: "Auth.swift", detail: patch, isDiff: true))
+        snapshot([edit])
+        try await settle()
+        try await press("Changes")
+        try await press("Review diff for Auth.swift")
+        XCTAssertNotNil(chat.control(patch))
+        snapshot([edit, AgentItem(seq: 2, kind: .toolCall(callId: "write", name: "Write",
+            summary: "Auth.swift", detail: "working", isDiff: false))])
+        try await settle()
+        XCTAssertNotNil(chat.control("-before\n+working 1"))
+        model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+            items: [AgentItem(seq: 3, kind: .toolCall(callId: "again", name: "Write",
+                summary: "Auth.swift", detail: "updated", isDiff: false))], totalItems: 400))
+        try await settle()
+        XCTAssertNotNil(chat.control("-before\n+working 2"))
     }
 
     func testChangesOpensRecordedDiffAndQuickLooksFullPath() async throws {

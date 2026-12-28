@@ -135,13 +135,13 @@ final class AgentChatRedesignTests: XCTestCase {
         }
         let patch = "--- a/target.swift\n+++ b/target.swift\n@@ -1 +1 @@\n--- old\n+++ new"
         for name in ["Write", "write_file"] {
-            XCTAssertEqual(changes(name, "review.patch", patch, diff: false), [.init(path: "review.patch", diff: nil)])
+            XCTAssertEqual(changes(name, "review.patch", patch, diff: false), [.init(path: "review.patch", diff: nil, summaryOnly: true)])
             XCTAssertEqual(changes(name, "review.patch", "*** Update File: other", diff: false).first?.path, "review.patch")
             XCTAssertTrue(changes(name, "src/truncated…", "text", diff: false).isEmpty)
             XCTAssertTrue(changes(name, "src/a b.swift", "text", diff: false).isEmpty)
         }
         let body = "--- old\n+++ new"
-        XCTAssertEqual(changes("Edit", "real.swift", body, diff: true), [.init(path: "real.swift", diff: body)])
+        XCTAssertEqual(changes("Edit", "real.swift", body, diff: true), [.init(path: "real.swift", diff: body, summaryOnly: true)])
         XCTAssertEqual(changes("Edit", "real.swift", "-a\n" + body, diff: true).first?.path, "real.swift")
         XCTAssertEqual(changes("apply_patch", "patch", patch, diff: true), [.init(path: "target.swift", diff: patch)])
         let acp = "--- real.swift\n+++ real.swift\n" + body
@@ -155,6 +155,34 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(changes("replace_file_content", "Fix a bug", #"{"TargetFile":"a  b.swift"}"#, diff: false).first?.path, "a  b.swift")
     }
 
+    func testLossyToolTitleCannotOverrideStructuredEditPath() {
+        let run = AgentToolRun(seq: 1, callId: "edit", name: "Edit", summary: "Auth.swift",
+            detail: #"{"file_path":" Auth.swift "}"#, isDiff: false, output: nil,
+            isError: false, truncated: false, completed: true)
+        XCTAssertEqual(AgentChatChange.changes(for: run).map(\.path), [" Auth.swift "])
+    }
+
+    func testLossyToolSummaryDoesNotSelectAnAmbiguousGitPath() throws {
+        let run = AgentToolRun(seq: 1, callId: "write", name: "Write", summary: "Auth.swift",
+            detail: "file contents", isDiff: false, output: nil, isError: false, truncated: false, completed: true)
+        let file = try XCTUnwrap(AgentChatChange.changes(for: run).first)
+        let diff = GitDiff(root: "/repo", branch: "main", files: [
+            GitDiffFile(path: "Auth.swift", status: .modified, patch: "decoy"),
+            GitDiffFile(path: " Auth.swift ", status: .modified, patch: "actual")
+        ])
+        XCTAssertEqual(file.workingPatch(in: diff, cwd: "/repo"), "Ambiguous file name in tool summary.")
+    }
+
+    func testHeaderlessEditKeepsItsTargetWhenSourceLooksLikeHeaders() {
+        for name in ["Edit", "edit_file", "MultiEdit"] {
+            for body in ["--- decoy\n+++ decoy\n+another", "--- a/old\n+++ b/new\n+body"] {
+                let run = AgentToolRun(seq: 1, callId: "edit", name: name, summary: "real.swift",
+                    detail: body, isDiff: true, output: nil, isError: false, truncated: false, completed: true)
+                XCTAssertEqual(AgentChatChange.changes(for: run), [.init(path: "real.swift", diff: body, summaryOnly: true)])
+            }
+        }
+    }
+
     func testWorkingDiffRequiresAnExactFileInThePaneDirectory() {
         let diff = GitDiff(root: "/repo", branch: "main", files: [
             GitDiffFile(path: "file", status: .modified, patch: "root"),
@@ -164,6 +192,13 @@ final class AgentChatRedesignTests: XCTestCase {
         func patch(_ path: String) -> String {
             AgentChatChange(path: path, diff: nil).workingPatch(in: diff, cwd: "/repo/sub")
         }
+        XCTAssertEqual(patch("./file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("/repo/./sub/./file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("../file"), "No working tree diff for this file.")
+        let dotted = GitDiff(root: "/repo/.", branch: "main", files: [
+            GitDiffFile(path: "./sub/./file", status: .modified, patch: "matched")
+        ])
+        XCTAssertEqual(AgentChatChange(path: "file", diff: nil).workingPatch(in: dotted, cwd: "/repo/sub"), "matched")
         XCTAssertEqual(patch("/repo/file"), "root")
         XCTAssertEqual(patch("file"), "partial\n… [truncated]")
         XCTAssertEqual(patch("/repo/image"), "Binary file.")
@@ -182,14 +217,14 @@ final class AgentChatRedesignTests: XCTestCase {
             edit(3, "Edit a.rs", "--- crate/a.rs\n+++ crate/a.rs\n-old\n+new"),
             edit(4, "Apply patch", "*** Update File: App/x\n+x\n*** Add File: App/y\n+y"),
             edit(5, "Edit a.rs", nil),
-            edit(6, "source", "--- a/lib/z.swift\n+++ b/lib/z.swift\n+z"),
+            edit(6, "source", "--- a/lib/z.swift\n+++ b/lib/z.swift\n@@ -0,0 +1 @@\n+z"),
         ]
         let group = AgentChatActivityGroup(firstSeq: 1, steps: runs.map(AgentChatActivityGroup.Step.tool))
         let files = AgentChatChange.files(in: [group])
         XCTAssertEqual(files.map(\.path), ["App/x", "App/y", "Sources/Client/Auth.swift",
                                          "Tests/Client/Auth.swift", "crate/a.rs", "lib/z.swift"])
         XCTAssertEqual(files.first?.diff, "*** Update File: App/x\n+x")
-        XCTAssertEqual(files.last?.diff, "--- a/lib/z.swift\n+++ b/lib/z.swift\n+z")
+        XCTAssertEqual(files.last?.diff, "--- a/lib/z.swift\n+++ b/lib/z.swift\n@@ -0,0 +1 @@\n+z")
     }
 
     func testLiveRailYieldsToStatusAfterCompletionAndOnNewTurn() throws {

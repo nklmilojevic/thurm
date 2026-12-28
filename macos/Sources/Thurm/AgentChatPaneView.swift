@@ -4285,7 +4285,7 @@ struct AgentMacActivityRailView: View {
                             .font(.system(size: typography.activity, weight: .medium))
                             .foregroundStyle(Color(nsColor: run.isError ? chrome.danger : chrome.contentPrimary))
                             .lineLimit(1)
-                        if isEdit, let path = AgentChatChange.changes(for: run).first?.path {
+                        if isEdit, let path = AgentChatChange.changes(for: run).first?.actionPath {
                             Spacer(minLength: 4)
                             Menu {
                                 Button("Quick Look") { onQuickLookPath(path) }

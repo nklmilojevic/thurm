@@ -144,13 +144,38 @@ struct AgentChatActivityState {
 struct AgentChatChange: Identifiable, Equatable {
     let path: String
     let diff: String?
+    var summaryOnly = false
+    private(set) var latestSeq: UInt64 = 0
     var id: String { path }
+    var actionPath: String? { summaryOnly ? nil : path }
 
     func workingPatch(in diff: GitDiff, cwd: String?) -> String {
+        // These may be remote paths. Compare components without resolving links on the Mac.
+        func key(_ path: String) -> String {
+            let parts = path.split(separator: "/").filter { $0 != "." }
+            return (path.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
+        }
         let target = path.hasPrefix("/") ? path : try? DiffPathSecurity.joinRoot(cwd ?? diff.root, relativePath: path)
-        guard let target, let file = diff.files.first(where: {
-            (try? DiffPathSecurity.joinRoot(diff.root, relativePath: $0.path)) == target
-        }) else {
+        if summaryOnly, diff.truncated { return "File unavailable in truncated diff." }
+        var match: GitDiffFile?
+        if let targetKey = target.map(key) {
+            for file in diff.files {
+                guard let full = try? DiffPathSecurity.joinRoot(diff.root, relativePath: file.path) else { continue }
+                let candidate = key(full)
+                if candidate == targetKey {
+                    match = file
+                    if !summaryOnly { break }
+                } else if summaryOnly {
+                    // short_path can lose whitespace at either end of a relative path.
+                    let parts = candidate.split(separator: "/").map {
+                        $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    let collapsed = (candidate.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
+                    if collapsed == targetKey { return "Ambiguous file name in tool summary." }
+                }
+            }
+        }
+        guard let file = match else {
             return diff.truncated ? "File unavailable in truncated diff." : "No working tree diff for this file."
         }
         if file.binary { return "Binary file." }
@@ -162,7 +187,8 @@ struct AgentChatChange: Identifiable, Equatable {
         var files: [String: Self] = [:]
         for group in groups {
             for run in group.toolRuns {
-                for change in changes(for: run) {
+                for var change in changes(for: run) {
+                    change.latestSeq = run.seq
                     files[change.path] = change
                 }
             }
@@ -173,28 +199,47 @@ struct AgentChatChange: Identifiable, Equatable {
     static func changes(for run: AgentToolRun) -> [Self] {
         guard run.isDiff || AgentChatActivityGroup.category(for: run.name) == .edit else { return [] }
         let name = run.name.lowercased()
-        if run.isDiff, let detail = run.detail {
+        let edit = ["edit", "edit_file", "multiedit"].contains(name)
+        let write = ["write", "write_file"].contains(name)
+        // A headerless Edit contains only removals followed by additions. Even paired
+        // a/ and b/ prefixes are source text in that format.
+        if run.isDiff, let detail = run.detail, !edit || !isEditBody(detail) {
             let files = sections(in: detail)
             if !files.isEmpty { return files }
         }
 
-        // Generic tools carry JSON input. Write detail, however, is the file's contents.
+        // Write detail is file content, never tool input.
         let path: String
-        switch name {
-        case "write", "write_file", "edit", "edit_file", "multiedit":
+        let summaryOnly: Bool
+        if !write, !run.isDiff, let detail = run.detail,
+           let input = try? JSONSerialization.jsonObject(with: Data(detail.utf8)) as? [String: Any],
+           let target = ["TargetFile", "file_path", "filePath", "path", "Path", "notebook_path"]
+            .compactMap({ input[$0] as? String }).first {
+            path = target
+            summaryOnly = false
+        } else {
+            guard write || edit else { return [] }
+            summaryOnly = true
             // The daemon collapses whitespace and ellipsizes summaries. Never open a guessed path.
             path = run.summary
             guard !path.contains(where: \.isWhitespace), !path.contains("…"), !path.hasSuffix("..."),
                   !["edit", "write", "patch", "apply_patch", "tool", name].contains(path.lowercased()) else { return [] }
-        default:
-            guard !run.isDiff, let detail = run.detail,
-                  let input = try? JSONSerialization.jsonObject(with: Data(detail.utf8)) as? [String: Any],
-                  let target = ["TargetFile", "file_path", "filePath", "path", "Path", "notebook_path"]
-                    .compactMap({ input[$0] as? String }).first else { return [] }
-            path = target
         }
         guard valid(path) else { return [] }
-        return [Self(path: path, diff: run.isDiff && run.detail?.isEmpty == false ? run.detail : nil)]
+        let patch = run.isDiff && run.detail?.isEmpty == false ? run.detail : nil
+        return [Self(path: path, diff: patch, summaryOnly: summaryOnly)]
+    }
+
+    private static func isEditBody(_ detail: String) -> Bool {
+        var adding = false
+        for line in detail.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.utf8.first == UInt8(ascii: "+") {
+                adding = true
+            } else if adding || line.utf8.first != UInt8(ascii: "-") {
+                return false
+            }
+        }
+        return true
     }
 
     private static func valid(_ path: String) -> Bool {
@@ -302,7 +347,7 @@ private struct AgentChatDiffReview: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityLabel("Review diff for \(file.path)")
-        .task(id: expanded) {
+        .task(id: expanded && file.diff == nil ? file.latestSeq : nil) {
             workingPatch = nil
             guard expanded, file.diff == nil else { return }
             do {
@@ -399,11 +444,21 @@ struct AgentChatInspector: View {
             Text(files.isEmpty ? "No edits in loaded history." : "Edited in loaded history")
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
             ForEach(files) { file in
-                AgentMacFileActionRow(pane: pane, path: file.path, chrome: chrome,
-                                      onQuickLook: { onQuickLook(file.path) },
-                                      onOpenDiff: onDiff.map { open in { open(file.path) } })
-                if let onDiff {
-                    Button("Review diff") { onDiff(file.path) }
+                if let path = file.actionPath {
+                    AgentMacFileActionRow(pane: pane, path: path, chrome: chrome,
+                                          onQuickLook: { onQuickLook(path) },
+                                          onOpenDiff: onDiff.map { open in { open(path) } })
+                } else {
+                    Label {
+                        Text(verbatim: file.path)
+                    } icon: {
+                        Image(systemName: "doc.text")
+                    }
+                    .font(.system(size: typography.caption, design: .monospaced))
+                    .help("Only a tool summary was recorded for this edit.")
+                }
+                if let onDiff, let path = file.actionPath {
+                    Button("Review diff") { onDiff(path) }
                         .buttonStyle(.link)
                         .accessibilityLabel("Review diff for \(file.path)")
                 } else {
