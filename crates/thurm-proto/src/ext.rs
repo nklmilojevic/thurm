@@ -193,6 +193,8 @@ pub mod method {
     pub const BLOCKS_INPUT_ACK: &str = "blocks.input_ack";
     /// List detected and configured ACP agents (`[AcpAgentInfo]`). Read-only.
     pub const ACP_AGENTS: &str = "acp.agents";
+    /// `{pane, session_id}` returns the matching live [`super::AcpStateNotice`] without subscribing.
+    pub const ACP_STATE: &str = "acp.state";
     /// [`super::AcpStartRequest`]: start a live ACP agent session pane (local-only).
     pub const ACP_START: &str = "acp.start";
     /// [`super::AcpSteerRequest`]: submit, steer mid-turn, interrupt, or queue a follow-up prompt.

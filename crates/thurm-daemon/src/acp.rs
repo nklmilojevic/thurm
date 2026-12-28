@@ -319,6 +319,39 @@ impl AcpManager {
         Some(session.snapshot_notice())
     }
 
+    pub fn notice_for_session(&self, pane: PaneId, session_id: &str) -> Option<AcpStateNotice> {
+        self.notice_for_session_with(pane, session_id, || {})
+    }
+
+    fn notice_for_session_with(
+        &self,
+        pane: PaneId,
+        session_id: &str,
+        after_snapshot: impl FnOnce(),
+    ) -> Option<AcpStateNotice> {
+        let session = self.get(pane)?;
+        let (notice, revision) = {
+            let st = session.state.lock();
+            if st.session_id.as_deref() != Some(session_id) {
+                return None;
+            }
+            (st.to_notice(pane), st.rewind_revision)
+        };
+        after_snapshot();
+
+        // Identity linearizes at the manager's Arc check. Bracket it with session
+        // reads so even a rewind back to the same ID invalidates the snapshot.
+        // Never hold the manager and session locks together.
+        if !self.is_current(&session) {
+            return None;
+        }
+        let valid = {
+            let st = session.state.lock();
+            st.session_id.as_deref() == Some(session_id) && st.rewind_revision == revision
+        };
+        valid.then_some(notice)
+    }
+
     pub fn active_notices(&self) -> Vec<AcpStateNotice> {
         let sessions: Vec<Arc<AcpSession>> = self.state.lock().sessions.values().cloned().collect();
         sessions.into_iter().map(|s| s.snapshot_notice()).collect()
@@ -1460,6 +1493,7 @@ impl AcpSession {
             state: Mutex::new(AcpSessionState {
                 agent_id,
                 session_id: None,
+                rewind_revision: 0,
                 turn_scope,
                 supports_steering: false,
                 supports_fork: false,
@@ -1579,6 +1613,7 @@ enum InFlightSteer {
 struct AcpSessionState {
     agent_id: String,
     session_id: Option<String>,
+    rewind_revision: u64,
     turn_scope: String,
     supports_steering: bool,
     supports_fork: bool,
@@ -3118,6 +3153,7 @@ fn apply_rewind_event(
         if session.stopped.load(Ordering::Acquire) || st.pending_forks.remove(&req_id).is_none() {
             return;
         }
+        st.rewind_revision = st.rewind_revision.wrapping_add(1);
         st.session_id = Some(effective_sid.clone());
         st.turn_active = false;
         st.turn_epoch = st.turn_epoch.wrapping_add(1);
@@ -3299,6 +3335,7 @@ pub(crate) mod tests {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
             turn_scope: "fixture".into(),
+            rewind_revision: 0,
             session_id: Some("sess-1".into()),
             supports_steering: true,
             supports_fork: true,
@@ -3943,6 +3980,7 @@ pub(crate) mod tests {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
             turn_scope: "fixture".into(),
+            rewind_revision: 0,
             session_id: Some("s-1".into()),
             supports_steering: true,
             supports_fork: true,
@@ -5035,6 +5073,7 @@ pub(crate) mod tests {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
             turn_scope: "fixture".into(),
+            rewind_revision: 0,
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -5136,6 +5175,7 @@ pub(crate) mod tests {
         let mut st = AcpSessionState {
             agent_id: "claude".into(),
             turn_scope: "fixture".into(),
+            rewind_revision: 0,
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -5370,6 +5410,7 @@ pub(crate) mod tests {
         AcpSessionState {
             agent_id: "claude".into(),
             turn_scope: "fixture".into(),
+            rewind_revision: 0,
             session_id: Some("s-1".into()),
             supports_steering: false,
             supports_fork: false,
@@ -6835,6 +6876,288 @@ for line in sys.stdin:
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn acp_state_read_rejects_removed_or_same_id_replaced_session() {
+        let manager = AcpManager::new();
+        let client = Arc::new(AcpClient::spawn(std::process::Command::new("/bin/cat")).unwrap());
+        let make_session = |generation| {
+            let session = Arc::new(AcpSession::new(
+                1,
+                Weak::new(),
+                generation,
+                new_turn_scope().unwrap(),
+                "mock".into(),
+                "Mock".into(),
+                PathBuf::new(),
+                false,
+                client.clone(),
+            ));
+            session.state.lock().session_id = Some("same".into());
+            session
+        };
+        let original = make_session(1);
+        manager.state.lock().sessions.insert(1, original.clone());
+        let removed = manager.notice_for_session_with(1, "same", || {
+            assert!(manager.remove_if_same(&original));
+        });
+        assert_eq!(removed, None);
+        manager.state.lock().sessions.insert(1, original);
+        let replacement = make_session(2);
+        let replaced = manager.notice_for_session_with(1, "same", || {
+            manager.state.lock().sessions.insert(1, replacement);
+        });
+        assert_eq!(replaced, None);
+        assert!(manager.notice_for_session(1, "same").is_some());
+        manager.close_all();
+    }
+
+    #[test]
+    fn acp_state_read_rejects_in_place_rewind() {
+        let base =
+            std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
+        std::fs::create_dir(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let cmd = std::process::Command::new("/bin/cat");
+        let session = Arc::new(AcpSession::new(
+            pane,
+            Arc::downgrade(&daemon.pane(pane).unwrap()),
+            1,
+            new_turn_scope().unwrap(),
+            "mock".into(),
+            "Mock".into(),
+            base.to_owned(),
+            false,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        session.state.lock().session_id = Some("before".into());
+        daemon
+            .acp
+            .state
+            .lock()
+            .sessions
+            .insert(pane, session.clone());
+        daemon.reset_acp_stream_for_pane(&daemon.pane(pane).unwrap(), 1, "mock", Some("before"));
+        for (old, new) in [("before", "after"), ("after", "after")] {
+            let result = daemon.acp.notice_for_session_with(pane, old, || {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                session.state.lock().pending_forks.insert(
+                    7,
+                    ForkWaiter {
+                        tx: tx.clone(),
+                        rewind_message_id: None,
+                        state: ForkWaiterState::Claimed,
+                    },
+                );
+                apply_rewind_event(&daemon, &session, 7, new.into(), "cut".into(), tx);
+                assert_eq!(rx.try_recv().unwrap().unwrap(), new);
+            });
+            assert_eq!(result, None);
+            assert!(daemon.acp.notice_for_session(pane, new).is_some());
+        }
+        daemon.acp.close_pane_and_notify(&daemon, pane);
+        let _ = daemon.close_pane(pane);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn acp_state_read_is_exact_authorized_and_side_effect_free() {
+        use thurm_proto::{Principal, PrincipalKind, Request, Response, ServerMessage};
+
+        let base =
+            std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
+        std::fs::create_dir(&base).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    cwd: Some(base.to_string_lossy().into_owned()),
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (ui, rx) = daemon.add_client();
+        *ui.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        ui.ui.store(true, Ordering::Relaxed);
+        ui.ext_ui.store(true, Ordering::Relaxed);
+        ui.agent_stream.store(true, Ordering::Relaxed);
+        let cmd = std::process::Command::new("/bin/cat");
+        let session = Arc::new(AcpSession::new(
+            pane,
+            Arc::downgrade(&daemon.pane(pane).unwrap()),
+            1,
+            new_turn_scope().unwrap(),
+            "mock".into(),
+            "Mock".into(),
+            base.to_owned(),
+            false,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        {
+            let mut st = session.state.lock();
+            st.session_id = Some("socket".into());
+            st.turn_active = true;
+            st.turn_epoch = 1;
+            st.pending_permissions.push_back(ActivePermission {
+                prompt_id: 7,
+                rpc_id: json!(1),
+                title: "Run test".into(),
+                request_text: Some("cargo test".into()),
+                options: vec![PermissionOption {
+                    option_id: "allow_once".into(),
+                    name: "Allow once".into(),
+                    kind: thurm_acp::PermissionOptionKind::AllowOnce,
+                }],
+                turn_epoch: 1,
+            });
+        }
+        daemon
+            .acp
+            .state
+            .lock()
+            .sessions
+            .insert(pane, Arc::clone(&session));
+
+        daemon.unread.lock().insert(pane);
+        let params = json!({"pane":pane,"session_id":"socket"});
+        let read = |client, p: &Value| {
+            daemon.dispatch(
+                client,
+                Request::Ext {
+                    method: "acp.state".into(),
+                    params: p.to_string(),
+                },
+            )
+        };
+        let expected = session.snapshot_notice();
+        assert!(expected.turn_id.is_some());
+        assert_eq!(
+            expected.pending_permission_request.as_deref(),
+            Some("cargo test")
+        );
+        let _permits: Vec<_> = std::iter::from_fn(|| daemon.wait_pool.try_reserve().ok()).collect();
+        daemon.handle(
+            &ui,
+            1,
+            Request::Ext {
+                method: "acp.state".into(),
+                params: params.to_string(),
+            },
+        );
+        let ServerMessage::Response { result, .. } =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("unexpected event")
+        };
+        let Response::Text(body) = result.unwrap() else {
+            panic!("expected JSON")
+        };
+        let reply = serde_json::from_str::<Value>(&body).unwrap();
+        assert_eq!(reply["permission_options"][0]["option_id"], "allow_once");
+        assert_eq!(reply, json!(expected));
+        for invalid in [
+            json!({"pane":pane,"session_id":"old"}),
+            json!({"pane":pane+1,"session_id":"socket"}),
+            json!({"pane":pane}),
+            json!({"pane":pane,"session_id":""}),
+            json!({"pane":pane.to_string(),"session_id":"socket"}),
+        ] {
+            assert!(read(&ui, &invalid).is_err());
+        }
+
+        let (other, _rx) = daemon.add_client();
+        let denied = || {
+            assert!(read(&other, &params).is_err());
+            assert!(
+                daemon
+                    .ext_call(&other, "acp.state", params.clone())
+                    .is_err()
+            );
+        };
+        denied();
+        *other.principal.lock() = ui.principal.lock().clone();
+        denied();
+        *other.principal.lock() = None;
+        other.ext.store(true, Ordering::Relaxed);
+        other.remote_ext_ui.store(true, Ordering::Relaxed);
+        denied();
+        *other.principal.lock() = Some(Principal::default());
+        denied();
+        other.remote_ext_ui.store(false, Ordering::Relaxed);
+        *other.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Tailscale,
+            ..Default::default()
+        });
+        denied();
+        assert_eq!(
+            read(&other, &params).unwrap_err(),
+            "acp.state is not permitted for this client"
+        );
+        other.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(read(&other, &params).is_ok());
+        other.remote_ext_ui.store(false, Ordering::Relaxed);
+        other.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(read(&other, &params).is_ok());
+        other.share_pending.store(true, Ordering::Release);
+        denied();
+        other.share_authenticated.store(true, Ordering::Release);
+        other.share_pending.store(false, Ordering::Release);
+        denied();
+
+        assert_eq!(session.snapshot_notice(), expected);
+        assert!(daemon.unread.lock().contains(&pane));
+        assert!(
+            daemon
+                .pane(pane)
+                .unwrap()
+                .state
+                .lock()
+                .agent_subscribers
+                .is_empty()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // An idle resume may have no subsequent notice to restore controls.
+        {
+            let mut st = session.state.lock();
+            st.turn_active = false;
+            st.pending_permissions.clear();
+        }
+        assert_eq!(
+            daemon.ext_call(&ui, "acp.state", params.clone()).unwrap(),
+            json!(session.snapshot_notice())
+        );
+        daemon.acp.close_pane_and_notify(&daemon, pane);
+        assert!(read(&ui, &params).is_err());
+        let _ = daemon.close_pane(pane);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
