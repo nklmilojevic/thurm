@@ -284,7 +284,7 @@ impl Daemon {
         id: u64,
         req: Request,
     ) -> Result<(), String> {
-        let permit = self.request_pool.try_reserve().map_err(|e| e.to_string())?;
+        let permit = self.launch_pool.try_reserve().map_err(|e| e.to_string())?;
         let mut pending = client.pending_launches.lock();
         if let Some(queue) = pending.as_mut() {
             queue.push_back((id, req, permit));
@@ -292,7 +292,7 @@ impl Daemon {
         }
         let daemon = self.clone();
         let c = client.clone();
-        self.request_pool
+        self.launch_pool
             .submit_with_permit(permit, move || {
                 let mut current = (id, req);
                 loop {
@@ -2090,7 +2090,6 @@ impl Daemon {
             Request::Shutdown { kill_panes } => {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
                 let _ = self.save_session_for_shutdown();
-                self.shutting_down.store(true, Ordering::Release);
                 self.drain_undo_quarantine();
                 self.flush_todos();
                 self.flush_policy_audit();

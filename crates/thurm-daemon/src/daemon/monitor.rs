@@ -557,6 +557,7 @@ impl Daemon {
                 && self.last_activity.lock().elapsed() > Duration::from_secs(idle_exit)
             {
                 log::info!("idle, exiting");
+                self.close_launch_admission();
                 self.shutdown.store(true, Ordering::Release);
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();

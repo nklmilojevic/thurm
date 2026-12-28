@@ -4452,12 +4452,21 @@ pub struct Daemon {
     #[cfg(test)]
     pub(super) test_before_prompt_write_hook: TestPaneHook,
     #[cfg(test)]
+    test_before_launch_exit: TestPaneHook,
+    #[cfg(test)]
+    test_before_launch_publish: TestPaneHook,
+    #[cfg(test)]
     pub(super) test_home_override: Mutex<Option<PathBuf>>,
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
     /// Copies of iOS builds, one at a time, away from the requests an app waits for.
     pub(super) ios_pool: WorkerPool,
+    launch_pool: WorkerPool,
+    /// Readers span admitted PTY spawn through pane registration. Shutdown drains
+    /// them before taking save_lock, without holding any client or config lock.
+    launch_publication: RwLock<()>,
+    launch_drain_timed_out: AtomicBool,
     pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
@@ -4523,7 +4532,7 @@ pub struct Daemon {
     /// lack the rest of them and the layout, so saves wait (the session stays dirty).
     pub(super) loading: AtomicBool,
     pub shutdown: AtomicBool,
-    /// `Request::Shutdown` arrived: session is saved, `pane_exited` / `monitor` stop mutating
+    /// Shutdown has started: `pane_exited` / `monitor` stop mutating
     /// panes or snapshots while client replies still flush (`main.rs` exits on `shutdown`).
     pub shutting_down: AtomicBool,
     /// SIGTERM/SIGINT arrived. Shells dying from here on are part of the teardown (quitting
@@ -4986,11 +4995,18 @@ impl Daemon {
             #[cfg(test)]
             test_before_prompt_write_hook: Mutex::new(None),
             #[cfg(test)]
+            test_before_launch_exit: Mutex::new(None),
+            #[cfg(test)]
+            test_before_launch_publish: Mutex::new(None),
+            #[cfg(test)]
             test_home_override: Mutex::new(None),
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
             ios_pool: WorkerPool::new("ios-builds-copy", 1, 16),
+            launch_pool: WorkerPool::new("agent-launch", 8, 24),
+            launch_publication: RwLock::new(()),
+            launch_drain_timed_out: AtomicBool::new(false),
             launcher_prompt_pool: WorkerPool::with_idle_timeout(
                 "agent-launch-prompt",
                 16,
@@ -5083,9 +5099,24 @@ impl Daemon {
         v
     }
 
-    pub fn notify_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+    fn close_launch_admission(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.launch_pool.shutdown();
+        if !self.launch_drain_timed_out.load(Ordering::Acquire)
+            && self
+                .launch_publication
+                .try_write_for(Duration::from_secs(2))
+                .is_none()
+        {
+            // A stuck spawn must neither stall shutdown nor publish after the snapshot.
+            self.launch_drain_timed_out.store(true, Ordering::Release);
+            log::warn!("timed out draining agent launches during shutdown");
+        }
+    }
+
+    pub fn notify_shutdown(&self) {
+        self.close_launch_admission();
+        self.shutdown.store(true, Ordering::Release);
         self.pty_wake_scheduler.shutdown();
         self.transcript_watcher.shutdown();
         self.wireguard.stop();
