@@ -278,6 +278,7 @@ final class AgentPaneLiveState {
     private(set) var isEditingQueuedPrompt: Bool = false
     private(set) var suppressedThroughToolSeq: UInt64 = 0
     private(set) var acpState: AcpSessionState? = nil
+    private(set) var acpTurnRevision: UInt64 = 0
 
     init(
         pane: PaneKey,
@@ -357,9 +358,14 @@ final class AgentPaneLiveState {
     }
 
     func setAcpState(_ state: AcpSessionState?) {
-        if acpState != state {
-            acpState = state
+        guard acpState != state else { return }
+        // A queued prompt can start before the client sees an idle notice.
+        if acpState?.turnActive != state?.turnActive || acpState?.sessionId != state?.sessionId ||
+            acpState?.agent != state?.agent || acpState?.stopping != state?.stopping ||
+            (state?.queueCount ?? 0) < (acpState?.queueCount ?? 0) {
+            acpTurnRevision &+= 1
         }
+        acpState = state
     }
 }
 
@@ -643,6 +649,7 @@ final class AgentStreamStore: ObservableObject {
     @Published private(set) var streams: [PaneKey: PaneAgentStream] = [:]
     @Published private(set) var pendingPrompts: [PaneKey: AgentPromptDetails] = [:]
     @Published private(set) var acpStates: [PaneKey: AcpSessionState] = [:]
+    private var acpNoticeHistory: [PaneKey: AcpNoticeHistory] = [:]
     @Published private(set) var promptQueues: [PaneKey: AgentPanePromptQueue] = [:]
     @Published private(set) var queuedPrompts: [PaneKey: AgentQueuedPrompt] = [:]
     @Published private(set) var sendingPanes: Set<PaneKey> = []
@@ -658,7 +665,11 @@ final class AgentStreamStore: ObservableObject {
     private var activeSendTokens: [PaneKey: Set<UUID>] = [:]
     private var queueDrainGeneration: [PaneKey: UInt64] = [:]
     private var editingQueuePanes: Set<PaneKey> = []
-    private var pendingErrorResumePanes: Set<PaneKey> = []
+    private enum DeferredQueueDrain {
+        case editing(head: UUID, generation: UInt64, epoch: Int, allowErrorStatus: Bool)
+        case awaitingReply(token: UUID, head: UUID)
+    }
+    private var deferredQueueDrains: [PaneKey: DeferredQueueDrain] = [:]
 
     private struct InFlightQueuedSend {
         enum Phase {
@@ -733,6 +744,9 @@ final class AgentStreamStore: ObservableObject {
     var requestAsync: @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval,
                                   _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { object, host, timeout, completion in
         Core.shared.requestAsync(object: object, host: host, timeout: timeout, completion: completion)
+    }
+    var scheduleAcpRefresh: @MainActor (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Void = {
+        delay, action in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
     }
     var sendOneWay: @MainActor (_ object: Any, _ host: HostId) -> Void = { object, host in
         Core.shared.send(object: object, host: host)
@@ -833,8 +847,11 @@ final class AgentStreamStore: ObservableObject {
         return paneState(for: pane)
     }
 
-    private func finishSendIfCurrent(pane: PaneKey, token: UUID) {
-        guard var tokens = activeSendTokens[pane], tokens.remove(token) != nil else { return }
+    /// Returns the waiting head only for the request that observed it. On failure
+    /// the caller discards it, including when attachment preparation fails.
+    @discardableResult
+    private func finishSendIfCurrent(pane: PaneKey, token: UUID) -> UUID? {
+        guard var tokens = activeSendTokens[pane], tokens.remove(token) != nil else { return nil }
         if tokens.isEmpty {
             activeSendTokens.removeValue(forKey: pane)
             sendingPanes.remove(pane)
@@ -842,6 +859,9 @@ final class AgentStreamStore: ObservableObject {
         } else {
             activeSendTokens[pane] = tokens
         }
+        guard case .awaitingReply(token, let head) = deferredQueueDrains[pane] else { return nil }
+        deferredQueueDrains.removeValue(forKey: pane)
+        return tokens.isEmpty ? head : nil
     }
 
     func stream(for pane: PaneKey) -> PaneAgentStream {
@@ -927,11 +947,17 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
-        let previousStatus = lastKnownPaneInfo[key]?.agent?.status
+        let previousAgent = lastKnownPaneInfo[key]?.agent
+        let refresh = acpNoticeHistory[key]?.confirmPaneChange(
+            from: previousAgent?.sessionId, to: info.agent?.sessionId
+        )
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {
             paneInfoEpoch[key] = connectionEpoch(key.host)
+            if let refresh, let agent = info.agent {
+                refreshAcpState(for: key, agentKind: agent.kind, epoch: connectionEpoch(key.host), request: refresh)
+            }
         }
         paneInfoRevision[key, default: 0] &+= 1
         if info.agent?.status != .working, pendingDeltas[key] != nil {
@@ -961,20 +987,32 @@ final class AgentStreamStore: ObservableObject {
         } else {
             pendingPrompts.removeValue(forKey: key)
         }
-        if info.agent?.status != .error {
-            pendingErrorResumePanes.remove(key)
+        if info.agent?.permission != nil || (info.agent?.status != .idle &&
+            info.agent?.status != .done && info.agent?.status != .error) {
+            deferredQueueDrains.removeValue(forKey: key)
         }
         if let agent = info.agent {
             reconcileQueueSession(for: key, agentKind: agent.kind, sessionId: agent.sessionId)
             if agent.status == .error {
-                if previousStatus != .error {
+                if previousAgent?.status != .error {
                     pauseQueue(for: key, reason: .turnError)
                 }
             } else if agent.permission == nil,
                       agent.status == .idle || agent.status == .done,
-                      let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused,
-                      !editingQueuePanes.contains(key) {
-                drainQueuedPromptIfReady(for: key)
+                      let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused {
+                // SessionStart can bind an ID before prompt-submit. Acknowledging Done also
+                // returns to Idle without completing another turn.
+                if let previousAgent, previousAgent.permission == nil,
+                   previousAgent.status == .done || previousAgent.status == agent.status,
+                   agent.turns <= previousAgent.turns { return }
+                // A fast turn can finish before the wait=false response releases the
+                // sending slot. Only this request's success may consume that event.
+                if let tokens = activeSendTokens[key], tokens.count == 1, let token = tokens.first,
+                   let head = queue.first?.id {
+                    deferredQueueDrains[key] = .awaitingReply(token: token, head: head)
+                } else {
+                    drainQueuedPromptIfReady(for: key)
+                }
             }
         }
     }
@@ -1048,9 +1086,11 @@ final class AgentStreamStore: ObservableObject {
                 }
                 let sortedSnap = PaneAgentStream.dedupSorted(snap.items)
                 let snapLastSeq = sortedSnap.last?.seq
+                let previousSession = s.sessionId
                 let outcome = s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
                 switch outcome {
                 case .applied(let didReset):
+                    self.acpNoticeHistory[pane]?.confirmChange(from: previousSession, to: s.sessionId)
                     if didReset {
                         self.pendingResumeBackfills.removeValue(forKey: pane)
                         self.paneStates[pane]?.resetSuppressedToolSeq()
@@ -1449,7 +1489,9 @@ final class AgentStreamStore: ObservableObject {
         if pending.reset {
             paneStates[pane]?.resetSuppressedToolSeq()
         }
+        let previousSession = s.sessionId
         s.applyDelta(pending)
+        acpNoticeHistory[pane]?.confirmChange(from: previousSession, to: s.sessionId)
     }
 
     func cancelPendingDeltas(for pane: PaneKey) {
@@ -1569,9 +1611,44 @@ final class AgentStreamStore: ObservableObject {
         acpStates[pane]
     }
 
+    private func refreshAcpState(
+        for pane: PaneKey, agentKind: String, epoch: Int, request: AcpNoticeHistory.Refresh
+    ) {
+        // A transcript subscription would also mark an unseen pane as read.
+        // Recheck before every read as the session can change during backoff.
+        guard isConnected(pane.host), connectionEpoch(pane.host) == epoch,
+              acpNoticeHistory[pane]?.isCurrent(request) == true,
+              let original = lastKnownPaneInfo[pane]?.agent, original.kind == agentKind,
+              original.sessionId == request.sessionId else { return }
+        sendAcpExtResult(
+            pane: pane, method: "acp.state",
+            params: ["pane": pane.number, "session_id": request.sessionId]
+        ) { [weak self] payload, error in
+            guard let self, self.isConnected(pane.host), self.connectionEpoch(pane.host) == epoch,
+                  let agent = self.lastKnownPaneInfo[pane]?.agent, agent.kind == agentKind,
+                  agent.sessionId == request.sessionId else { return }
+            if let error, AcpNoticeHistory.isTransientFailure(error) || error == "\(pane.host) is not connected",
+               let retry = self.acpNoticeHistory[pane]?.retryAfterTimeout(request) {
+                self.scheduleAcpRefresh(retry.retryDelay) { [weak self] in
+                    self?.refreshAcpState(for: pane, agentKind: agentKind, epoch: epoch, request: retry)
+                }
+                return
+            }
+            guard let state = self.acpNoticeHistory[pane]?.recoveredState(
+                for: request, pane: pane.id, agent: agent.kind, permission: agent.permission,
+                response: payload.flatMap { AcpSessionState(json: $0) }, error: error
+            ) else { return }
+            self.applyAcpState(state, for: pane)
+        }
+    }
+
     func recordAcpState(host: String, payload: [String: Any]) {
         guard let state = AcpSessionState(json: payload) else { return }
-        let key = PaneKey(host, state.pane)
+        applyAcpState(state, for: PaneKey(host, state.pane))
+    }
+
+    private func applyAcpState(_ state: AcpSessionState, for key: PaneKey) {
+        guard acpNoticeHistory[key, default: AcpNoticeHistory()].accept(state) else { return }
         if state.closed {
             acpStates.removeValue(forKey: key)
             paneStates[key]?.setAcpState(nil)
@@ -1751,12 +1828,20 @@ final class AgentStreamStore: ObservableObject {
         pane: PaneKey,
         text: String,
         attachments: [AgentPendingAttachment] = [],
-        delivery: AcpPromptDelivery = .interrupt,
+        delivery: AcpPromptDelivery = .followUp,
+        expectedTurnId: String? = nil,
         completion: (@MainActor @Sendable (String?) -> Void)? = nil
     ) {
+        let turnId = delivery == .interrupt ? (expectedTurnId ?? acpState(for: pane)?.turnId) : nil
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
         guard !attachments.isEmpty else {
-            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery, completion: completion)
+            sendAcpSteerRequest(pane: pane, text: text, attachmentPaths: [], delivery: delivery,
+                                expectedTurnId: turnId, completion: completion)
+            return
+        }
+        guard let expected = acpState(for: pane), !expected.closed,
+              let session = expected.sessionId, !session.isEmpty else {
+            completion?("Wait for the agent session before sending attachments.")
             return
         }
         let epoch = connectionEpoch(pane.host)
@@ -1764,6 +1849,9 @@ final class AgentStreamStore: ObservableObject {
             completion?("\(pane.host) is not connected")
             return
         }
+        let live = paneState(for: pane)
+        let turn = live.acpTurnRevision
+        let tail = streams[pane]?.items.last?.seq
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
             guard let self else {
                 completion?("Cancelled")
@@ -1777,15 +1865,37 @@ final class AgentStreamStore: ObservableObject {
             case .failure(let err):
                 completion?(err.message)
             case .success(let paths):
+                guard let current = self.acpState(for: pane),
+                      current.matchesSession(expected),
+                      current.pendingPermissionId == nil,
+                      delivery == .followUp || (self.paneStates[pane] === live &&
+                        (turnId != nil || (live.acpTurnRevision == turn && !self.hasNewPrompt(for: pane, after: tail))) &&
+                        AgentChatWorkspacePolicy.secondaryDelivery(acp: current) != nil &&
+                        AgentChatWorkspacePolicy.secondaryDelivery(acp: current) == AgentChatWorkspacePolicy.secondaryDelivery(acp: expected))
+                else {
+                    completion?("The session changed. Review your draft before sending.")
+                    return
+                }
                 self.sendAcpSteerRequest(
                     pane: pane,
                     text: text,
                     attachmentPaths: paths,
                     delivery: delivery,
+                    expectedTurnId: turnId,
                     completion: completion
                 )
             }
         }
+    }
+
+    private func hasNewPrompt(for pane: PaneKey, after tail: UInt64?) -> Bool {
+        // Loading history can reveal the original prompt below the captured transcript tail.
+        guard let stream = streams[pane] else { return false }
+        for item in stream.items.reversed() {
+            if let tail, item.seq <= tail { break }
+            if case .user = item.kind { return true }
+        }
+        return false
     }
 
     private func sendAcpSteerRequest(
@@ -1793,6 +1903,7 @@ final class AgentStreamStore: ObservableObject {
         text: String,
         attachmentPaths: [String],
         delivery: AcpPromptDelivery,
+        expectedTurnId: String?,
         completion: (@MainActor @Sendable (String?) -> Void)?
     ) {
         var params: [String: Any] = [
@@ -1800,6 +1911,13 @@ final class AgentStreamStore: ObservableObject {
             "text": text,
             "delivery": delivery.rawValue,
         ]
+        if delivery == .interrupt {
+            guard expectedTurnId == acpState(for: pane)?.turnId else {
+                completion?("The active turn changed. Review your draft before sending.")
+                return
+            }
+            if let expectedTurnId { params["expected_turn_id"] = expectedTurnId }
+        }
         if !attachmentPaths.isEmpty {
             params["attachments"] = attachmentPaths
         }
@@ -1923,6 +2041,10 @@ final class AgentStreamStore: ObservableObject {
     private func setPromptQueue(_ queue: AgentPanePromptQueue, for pane: PaneKey) {
         var normalized = queue
         normalized.reservedInFlightCount = activeReservedInFlightCount(for: pane)
+        // A reorder away and back must not revive an earlier completion.
+        if normalized.isEmpty || normalized.isPaused || normalized.first?.id != promptQueues[pane]?.first?.id {
+            deferredQueueDrains.removeValue(forKey: pane)
+        }
         if normalized.isEmpty && normalized.unconfirmedDeliveryMessage == nil && normalized.reservedInFlightCount == 0 {
             promptQueues.removeValue(forKey: pane)
             queuedPrompts.removeValue(forKey: pane)
@@ -2033,20 +2155,31 @@ final class AgentStreamStore: ObservableObject {
             editingQueuePanes.insert(pane)
             livePaneState(for: pane)?.setIsEditingQueuedPrompt(true)
         } else {
-            let allowErrorDrain = pendingErrorResumePanes.remove(pane) != nil
             let wasEditing = editingQueuePanes.remove(pane) != nil
             livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
-            guard wasEditing else { return }
-            guard isConnected(pane.host),
-                  let freshInfo = resolvedPaneInfo(for: pane),
-                  let agent = freshInfo.agent,
-                  agent.permission == nil,
-                  agent.status == .idle || agent.status == .done || (allowErrorDrain && agent.status == .error),
-                  let queue = promptQueues[pane],
-                  !queue.isEmpty,
-                  !queue.isPaused else { return }
-            drainQueuedPromptIfReady(for: pane)
+            if wasEditing, case let .editing(head, generation, epoch, allowError) = deferredQueueDrains[pane] {
+                deferredQueueDrains.removeValue(forKey: pane)
+                resumeDeferredDrain(for: pane, head: head, generation: generation,
+                                    epoch: epoch, allowErrorStatus: allowError)
+            }
         }
+    }
+
+    private func resumeDeferredDrain(
+        for pane: PaneKey, head: UUID, generation: UInt64, epoch: Int, allowErrorStatus: Bool = false
+    ) {
+        guard isConnected(pane.host),
+              connectionEpoch(pane.host) == epoch,
+              (queueDrainGeneration[pane] ?? 0) == generation,
+              let agent = resolvedPaneInfo(for: pane)?.agent,
+              agent.permission == nil,
+              agent.status == .idle || agent.status == .done || (allowErrorStatus && agent.status == .error),
+              let queue = promptQueues[pane], queue.first?.id == head, !queue.isPaused,
+              !Self.identitiesConflict(
+                boundKind: queue.boundAgentKind, boundSession: queue.boundSessionId,
+                incomingKind: agent.kind, incomingSession: Self.normalizedIdentity(agent.sessionId)
+              ) else { return }
+        drainQueuedPromptIfReady(for: pane, allowErrorStatus: allowErrorStatus)
     }
 
     func canResumeQueue(for pane: PaneKey) -> Bool {
@@ -2126,6 +2259,15 @@ final class AgentStreamStore: ObservableObject {
         return true
     }
 
+    func moveQueuedPrompt(id: UUID, direction: AgentQueueMove, for pane: PaneKey) {
+        guard var queue = promptQueues[pane],
+              let index = queue.items.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + direction.rawValue
+        guard queue.items.indices.contains(target) else { return }
+        queue.items.swapAt(index, target)
+        setPromptQueue(queue, for: pane)
+    }
+
     func removeQueuedPrompt(id: UUID, for pane: PaneKey) {
         guard var queue = promptQueues[pane] else { return }
         queue.items.removeAll { $0.id == id }
@@ -2139,7 +2281,7 @@ final class AgentStreamStore: ObservableObject {
     func clearQueuedPrompts(for pane: PaneKey) {
         queueDrainGeneration[pane, default: 0] &+= 1
         editingQueuePanes.remove(pane)
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.removeValue(forKey: pane)
         livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
         if var inFlight = inFlightQueuedSends[pane] {
             inFlight.invalidated = true
@@ -2171,7 +2313,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     func pauseQueue(for pane: PaneKey, reason: AgentQueuePauseReason = .user) {
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.removeValue(forKey: pane)
         guard var queue = promptQueues[pane], !queue.isEmpty else { return }
         queue.isPaused = true
         queue.pauseReason = reason
@@ -2195,19 +2337,11 @@ final class AgentStreamStore: ObservableObject {
         queue.unconfirmedDeliveryMessage = nil
         setPromptQueue(queue, for: pane)
 
-        if editingQueuePanes.contains(pane) {
-            if freshInfo.agent?.status == .error {
-                pendingErrorResumePanes.insert(pane)
-            } else {
-                pendingErrorResumePanes.remove(pane)
-            }
-            return
-        }
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.removeValue(forKey: pane)
         if let agent = freshInfo.agent,
            agent.permission == nil,
            agent.status == .idle || agent.status == .done || agent.status == .error {
-            drainQueuedPromptIfReady(for: pane)
+            drainQueuedPromptIfReady(for: pane, allowErrorStatus: true)
         }
     }
 
@@ -2394,9 +2528,18 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    private func drainQueuedPromptIfReady(for pane: PaneKey) {
+    private func drainQueuedPromptIfReady(for pane: PaneKey, allowErrorStatus: Bool = false) {
+        // Finishing an edit can resume this head, never transfer a completed turn
+        // to a different item after a reorder, removal or reconnect.
+        if editingQueuePanes.contains(pane) {
+            guard let head = promptQueues[pane]?.first?.id else { return }
+            deferredQueueDrains[pane] = .editing(
+                head: head, generation: queueDrainGeneration[pane] ?? 0,
+                epoch: connectionEpoch(pane.host), allowErrorStatus: allowErrorStatus
+            )
+            return
+        }
         guard isConnected(pane.host),
-              !editingQueuePanes.contains(pane),
               !drainInFlight.contains(pane),
               !sendingPanes.contains(pane),
               inFlightQueuedSends[pane] == nil,
@@ -2500,6 +2643,7 @@ final class AgentStreamStore: ObservableObject {
         }
 
         let sendToken = UUID()
+        let generation = queueDrainGeneration[pane] ?? 0
         activeSendTokens[pane, default: []].insert(sendToken)
         sendingPanes.insert(pane)
         livePaneState(for: pane)?.setIsSending(true)
@@ -2526,6 +2670,10 @@ final class AgentStreamStore: ObservableObject {
                 completion(.failure(err))
             case .success(let paths):
                 let composedText = Self.composePromptText(text: trimmed, attachmentPaths: paths)
+                // A completion observed during attachment preparation predates the request.
+                if self.activeSendTokens[pane]?.contains(sendToken) == true {
+                    self.deferredQueueDrains.removeValue(forKey: pane)
+                }
                 onBeforeRequestIssued?()
                 self.requestAsync(
                     Self.makeAgentPromptPayload(pane: pane.id, text: composedText),
@@ -2536,7 +2684,7 @@ final class AgentStreamStore: ObservableObject {
                         completion(.failure(AgentStoreError(message: "Cancelled", disposition: .uncertainDelivery)))
                         return
                     }
-                    self.finishSendIfCurrent(pane: pane, token: sendToken)
+                    let readyHead = self.finishSendIfCurrent(pane: pane, token: sendToken)
                     if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                         let disposition: AgentStoreError.DeliveryDisposition =
                             Self.isAmbiguousTransportErrorMessage(err) ? .uncertainDelivery : .definiteRejection
@@ -2546,7 +2694,11 @@ final class AgentStreamStore: ObservableObject {
                     if let v = JSON.variant(resp), v.name == "AgentPrompt",
                        let raw = v.payload as? String,
                        let outcome = AgentPromptSubmitOutcome(rawValue: raw) {
+                        // Release the queued item's reservation before looking at the next one.
                         completion(.success(outcome))
+                        if let readyHead, outcome == .submitted || outcome == .completed {
+                            self.resumeDeferredDrain(for: pane, head: readyHead, generation: generation, epoch: epoch)
+                        }
                     } else if resp == nil {
                         completion(.failure(AgentStoreError(
                             message: "Request timed out",
@@ -3063,7 +3215,7 @@ final class AgentStreamStore: ObservableObject {
         resumeBridgeGeneration.removeValue(forKey: pane)
         queueDrainGeneration[pane, default: 0] &+= 1
         editingQueuePanes.remove(pane)
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.removeValue(forKey: pane)
         inFlightQueuedSends.removeValue(forKey: pane)
         lastDeltaFlushTime.removeValue(forKey: pane)
         lastKnownPaneInfo.removeValue(forKey: pane)
@@ -3073,6 +3225,7 @@ final class AgentStreamStore: ObservableObject {
         mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         acpStates.removeValue(forKey: pane)
+        acpNoticeHistory.removeValue(forKey: pane)
         pendingRewinds.removeValue(forKey: pane)
         promptQueues.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
@@ -3111,7 +3264,7 @@ final class AgentStreamStore: ObservableObject {
             .union(queuedPrompts.keys)
             .union(inFlightQueuedSends.keys)
             .union(editingQueuePanes)
-            .union(pendingErrorResumePanes)
+            .union(deferredQueueDrains.keys)
             .union(lastKnownPaneInfo.keys)
             .union(paneInfoEpoch.keys)
             .union(activeSendTokens.keys)
@@ -3123,7 +3276,7 @@ final class AgentStreamStore: ObservableObject {
             queueDrainGeneration[key, default: 0] &+= 1
             inFlightQueuedSends.removeValue(forKey: key)
             editingQueuePanes.remove(key)
-            pendingErrorResumePanes.remove(key)
+            deferredQueueDrains.removeValue(forKey: key)
             lastKnownPaneInfo.removeValue(forKey: key)
             paneInfoEpoch.removeValue(forKey: key)
             promptQueues.removeValue(forKey: key)
@@ -3152,10 +3305,11 @@ final class AgentStreamStore: ObservableObject {
             .union(lastKnownPaneInfo.keys)
             .union(paneInfoEpoch.keys)
             .union(editingQueuePanes)
-            .union(pendingErrorResumePanes)
+            .union(deferredQueueDrains.keys)
             .union(inFlightQueuedSends.keys)
             .union(pendingPrompts.keys)
             .union(acpStates.keys)
+            .union(acpNoticeHistory.keys)
             .union(promptQueues.keys)
             .union(queuedPrompts.keys)
             .union(activeSendTokens.keys)
@@ -3196,6 +3350,7 @@ final class AgentStreamStore: ObservableObject {
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
             acpStates.removeValue(forKey: key)
+            acpNoticeHistory.removeValue(forKey: key)
             pendingRewinds.removeValue(forKey: key)
             if var remainingQueue = promptQueues[key],
                !remainingQueue.isEmpty || remainingQueue.unconfirmedDeliveryMessage != nil {
@@ -3217,7 +3372,7 @@ final class AgentStreamStore: ObservableObject {
                 queuedPrompts.removeValue(forKey: key)
             }
             activeSendTokens.removeValue(forKey: key)
-            pendingErrorResumePanes.remove(key)
+            deferredQueueDrains.removeValue(forKey: key)
             sendingPanes.remove(key)
             drainInFlight.remove(key)
             paneInfoRevision.removeValue(forKey: key)
@@ -3231,5 +3386,18 @@ final class AgentStreamStore: ObservableObject {
             cleanupQLTempFiles(for: key)
         }
         AgentMediaLoader.shared.cancelHost(host)
+    }
+}
+
+
+enum AgentQueueMove: Int {
+    case up = -1
+    case down = 1
+}
+
+extension AcpSessionState {
+    func matchesSession(_ expected: AcpSessionState) -> Bool {
+        guard !closed, !expected.closed, let id = sessionId, !id.isEmpty else { return false }
+        return id == expected.sessionId && agent == expected.agent && pane == expected.pane
     }
 }

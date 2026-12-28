@@ -113,7 +113,742 @@ final class AgentChatRedesignTests: XCTestCase {
         )
     }
 
+    func testCommandToolsNeverContributeEditedFiles() {
+        for name in ["write_stdin", "exec_command", "shell_command", "run_command",
+                     "Bash", "bash", "shell", "exec", "command", "terminal", "execute"] {
+            XCTAssertEqual(AgentChatActivityGroup.category(for: name), .command, name)
+            let run = AgentToolRun(seq: 1, callId: "cmd", name: name, summary: "scripts/test.sh",
+                                   detail: nil, isDiff: false, output: nil, isError: false,
+                                   truncated: false, completed: true)
+            let group = AgentChatActivityGroup(firstSeq: 1, steps: [.tool(run)])
+            XCTAssertTrue(group.editedFilePaths().isEmpty, name)
+            XCTAssertTrue(AgentChatChange.files(in: [group]).isEmpty, name)
+        }
+        XCTAssertEqual(AgentChatActivityGroup.category(for: "write_file"), .edit)
+    }
+
+    func testChangeTargetsIgnoreWrittenContentAndHunkMarkers() {
+        func changes(_ name: String, _ summary: String, _ detail: String, diff: Bool) -> [AgentChatChange] {
+            AgentChatChange.changes(for: AgentToolRun(seq: 1, callId: "write", name: name, summary: summary,
+                detail: detail, isDiff: diff, output: "*** Add File: output", isError: false,
+                truncated: false, completed: true))
+        }
+        let patch = "--- a/target.swift\n+++ b/target.swift\n@@ -1 +1 @@\n--- old\n+++ new"
+        for name in ["Write", "write_file"] {
+            XCTAssertEqual(changes(name, "review.patch", patch, diff: false), [.init(path: "review.patch", diff: nil, summaryOnly: true)])
+            XCTAssertEqual(changes(name, "review.patch", "*** Update File: other", diff: false).first?.path, "review.patch")
+            XCTAssertTrue(changes(name, "src/truncated…", "text", diff: false).isEmpty)
+            XCTAssertTrue(changes(name, "src/a b.swift", "text", diff: false).isEmpty)
+        }
+        let body = "--- old\n+++ new"
+        XCTAssertEqual(changes("Edit", "real.swift", body, diff: true), [.init(path: "real.swift", diff: body, summaryOnly: true)])
+        XCTAssertEqual(changes("Edit", "real.swift", "-a\n" + body, diff: true).first?.path, "real.swift")
+        XCTAssertEqual(changes("apply_patch", "patch", patch, diff: true), [.init(path: "target.swift", diff: patch)])
+        let acp = "--- real.swift\n+++ real.swift\n" + body
+        XCTAssertEqual(changes("Edit", "Edit real.swift", acp, diff: true), [.init(path: "real.swift", diff: acp)])
+        let git = "diff --git a/target.swift b/target.swift\nindex 123..456 100644\n" + patch
+        let deletion = "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-x"
+        let combined = changes("apply_patch", "patch", git + "\n" + deletion, diff: true)
+        XCTAssertEqual(combined, [.init(path: "target.swift", diff: git), .init(path: "gone", diff: deletion)])
+        let second = "--- a/x\n+++ b/x\n@@ -2 +2 @@\n-a\n+b"
+        XCTAssertEqual(changes("apply_patch", "patch", patch + "\n" + second, diff: true).map(\.path), ["target.swift", "x"])
+        XCTAssertEqual(changes("replace_file_content", "Fix a bug", #"{"TargetFile":"a  b.swift"}"#, diff: false).first?.path, "a  b.swift")
+    }
+
+    func testLossyToolTitleCannotOverrideStructuredEditPath() {
+        let run = AgentToolRun(seq: 1, callId: "edit", name: "Edit", summary: "Auth.swift",
+            detail: #"{"file_path":" Auth.swift "}"#, isDiff: false, output: nil,
+            isError: false, truncated: false, completed: true)
+        XCTAssertEqual(AgentChatChange.changes(for: run).map(\.path), [" Auth.swift "])
+    }
+
+    func testLossyToolSummaryNeverAuthorizesWorkingDiffOrLaunch() throws {
+        let run = AgentToolRun(seq: 1, callId: "write", name: "Write", summary: "Auth.swift",
+            detail: "file contents", isDiff: false, output: nil, isError: false, truncated: false, completed: true)
+        let file = try XCTUnwrap(AgentChatChange.changes(for: run).first)
+        let diff = GitDiff(root: "/repo", branch: "main", files: [
+            GitDiffFile(path: "Auth.swift", status: .modified, patch: "decoy"),
+            GitDiffFile(path: " Auth.swift ", status: .modified, patch: "actual")
+        ])
+        XCTAssertNil(file.actionPath)
+        XCTAssertEqual(file.workingPatch(in: diff, cwd: "/repo"), "No verified file path.")
+        let decoyOnly = GitDiff(root: "/repo", branch: "main", files: [diff.files[0]])
+        XCTAssertEqual(file.workingPatch(in: decoyOnly, cwd: "/repo"), "No verified file path.")
+
+        let verified = AgentToolRun(seq: 2, callId: "exact", name: "write_to_file", summary: "writing",
+            detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false, output: nil,
+            isError: false, truncated: false, completed: true)
+        let group = AgentChatActivityGroup(firstSeq: 1, steps: [.tool(run), .tool(verified)])
+        let files = AgentChatChange.files(in: [group])
+        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(Set(files.map(\.id)).count, 2)
+        XCTAssertEqual(files.compactMap(\.actionPath), ["Auth.swift"])
+    }
+
+    func testHeaderlessEditKeepsItsTargetWhenSourceLooksLikeHeaders() {
+        for name in ["Edit", "edit_file", "MultiEdit"] {
+            for body in ["--- decoy\n+++ decoy\n+another", "--- a/old\n+++ b/new\n+body"] {
+                let run = AgentToolRun(seq: 1, callId: "edit", name: name, summary: "real.swift",
+                    detail: body, isDiff: true, output: nil, isError: false, truncated: false, completed: true)
+                XCTAssertEqual(AgentChatChange.changes(for: run), [.init(path: "real.swift", diff: body, summaryOnly: true)])
+            }
+        }
+    }
+
+    func testTruncatedHeaderlessEditsNeverExposeSourceLinesAsFileTargets() throws {
+        for headers in ["--- decoy.swift\n+++ decoy.swift\n", "--- a/old.swift\n+++ b/new.swift\n"] {
+            // The host cuts Edit detail at a byte limit, even immediately after a newline.
+            let prefix = headers + "+"
+            let body = prefix + String(repeating: "x", count: 16 * 1024 - prefix.utf8.count - 1) + "\n"
+            XCTAssertEqual(body.utf8.count, 16 * 1024)
+            for name in ["Edit", "edit_file", "MultiEdit"] {
+                for detail in [headers, body, body + "… [diff truncated]"] {
+                    let run = AgentToolRun(seq: 1, callId: "edit", name: name, summary: "real.swift",
+                        detail: detail, isDiff: true, output: nil, isError: false, truncated: false, completed: true)
+                    let changes = AgentChatChange.changes(for: run)
+                    XCTAssertEqual(changes.count, 1)
+                    let change = try XCTUnwrap(changes.first)
+                    XCTAssertEqual(change.path, "real.swift")
+                    XCTAssertNil(change.actionPath)
+                    XCTAssertTrue(change.diff == detail)
+                }
+            }
+        }
+    }
+
+    func testWorkingDiffRequiresAnExactFileInThePaneDirectory() {
+        let diff = GitDiff(root: "/repo", branch: "main", files: [
+            GitDiffFile(path: "file", status: .modified, patch: "root"),
+            GitDiffFile(path: "sub/file", status: .modified, patch: "partial", truncated: true),
+            GitDiffFile(path: "image", status: .added, binary: true)
+        ])
+        func patch(_ path: String) -> String {
+            AgentChatChange(path: path, diff: nil).workingPatch(in: diff, cwd: "/repo/sub")
+        }
+        XCTAssertEqual(patch("./file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("/repo/./sub/./file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("../file"), "No working tree diff for this file.")
+        let dotted = GitDiff(root: "/repo/.", branch: "main", files: [
+            GitDiffFile(path: "./sub/./file", status: .modified, patch: "matched")
+        ])
+        XCTAssertEqual(AgentChatChange(path: "file", diff: nil).workingPatch(in: dotted, cwd: "/repo/sub"), "matched")
+        XCTAssertEqual(patch("/repo/file"), "root")
+        XCTAssertEqual(patch("file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("/repo/image"), "Binary file.")
+        XCTAssertEqual(patch("/elsewhere/file"), "No working tree diff for this file.")
+    }
+
+    func testChangesKeepFullPathsAndSplitRecordedDiffs() {
+        func edit(_ seq: UInt64, _ summary: String, _ detail: String?) -> AgentToolRun {
+            AgentToolRun(seq: seq, callId: String(seq), name: "Edit", summary: summary,
+                         detail: detail, isDiff: detail != nil, output: nil,
+                         isError: false, truncated: false, completed: true)
+        }
+        let runs = [
+            edit(1, "Sources/Client/Auth.swift", "-old\n+new"),
+            edit(2, "Tests/Client/Auth.swift", nil),
+            edit(3, "Edit a.rs", "--- crate/a.rs\n+++ crate/a.rs\n-old\n+new"),
+            edit(4, "Apply patch", "*** Update File: App/x\n+x\n*** Add File: App/y\n+y"),
+            edit(5, "Edit a.rs", nil),
+            edit(6, "source", "--- a/lib/z.swift\n+++ b/lib/z.swift\n@@ -0,0 +1 @@\n+z"),
+        ]
+        let group = AgentChatActivityGroup(firstSeq: 1, steps: runs.map(AgentChatActivityGroup.Step.tool))
+        let files = AgentChatChange.files(in: [group])
+        XCTAssertEqual(files.map(\.path), ["App/x", "App/y", "Sources/Client/Auth.swift",
+                                         "Tests/Client/Auth.swift", "crate/a.rs", "lib/z.swift"])
+        XCTAssertEqual(files.first?.diff, "*** Update File: App/x\n+x")
+        XCTAssertEqual(files.last?.diff, "--- a/lib/z.swift\n+++ b/lib/z.swift\n@@ -0,0 +1 @@\n+z")
+    }
+
+    func testLiveRailYieldsToStatusAfterCompletionAndOnNewTurn() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let state = store.paneState(for: pane)
+        let stream = store.stream(for: pane)
+        let call = AgentItem(seq: 1, kind: .toolCall(callId: "a", name: "read", summary: "file",
+                                                   detail: nil, isDiff: false))
+        func live(_ items: [AgentItem]) -> AgentChatActivityState {
+            stream.applySnapshot(.init(pane: 9401, supported: true, agentKind: "claude", sessionId: "sess-1",
+                                       items: items, totalItems: UInt64(items.count)), prepend: false)
+            return AgentChatActivityState(stream: stream, pane: state)
+        }
+        let active = live([call])
+        XCTAssertEqual(active.groupID, "activity-1")
+        XCTAssertFalse(active.showsWorkingRow)
+        let completed = live([call, AgentItem(seq: 2, kind: .toolResult(
+            callId: "a", name: nil, output: "done", isError: false, truncated: false))])
+        XCTAssertNil(completed.groupID)
+        XCTAssertTrue(completed.showsWorkingRow)
+        let next = live([call, AgentItem(seq: 3, kind: .user(text: "Next"))])
+        XCTAssertNil(next.groupID)
+        XCTAssertTrue(next.showsWorkingRow)
+    }
+
     // MARK: - 1. Multi-Item Queue Tests
+
+    func testReturnSubmitsOnlyFollowUpAndExplicitActionUsesInterruptWireLane() async throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var deliveries: [String] = []
+        store.requestAsync = { object, _, _, complete in
+            if let ext = (object as? [String: Any])?["Ext"] as? [String: Any],
+               ext["method"] as? String == "acp.steer", let params = ext["params"] as? String,
+               let json = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any],
+               let lane = json["delivery"] as? String {
+                deliveries.append(lane)
+            }
+            complete(["Text": "{}"])
+        }
+        for provider in ["agy", "claude", "codex", "pi"] {
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: provider))
+            let vm = AgentChatPaneViewModel(pane: pane, store: store)
+            vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: provider, sessionId: "s",
+                                                   supportsSteering: true, turnActive: true))
+            let chat = MountedChat(vm)
+            defer { chat.window.close() }
+            deliveries.removeAll()
+            for modifier: NSEvent.ModifierFlags in [[], .command] {
+                vm.composerDraft.draftText = "Later"
+                try await Task.sleep(for: .milliseconds(150))
+                let editor = try XCTUnwrap(chat.editor)
+                XCTAssertEqual(editor.string, "Later")
+                let event = try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifier, timestamp: 0,
+                    windowNumber: chat.window.windowNumber, context: nil, characters: "\r",
+                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 0x24))
+                editor.keyDown(with: event)
+                XCTAssertTrue(vm.composerDraft.draftText.isEmpty)
+            }
+            vm.composerDraft.draftText = "Now"
+            XCTAssertTrue(vm.submitAcpDraft(delivery: .interrupt, store: store))
+            XCTAssertEqual(deliveries, ["follow_up", "follow_up", "interrupt"])
+            vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: provider, sessionId: "s",
+                                                   turnActive: true, stopping: true))
+            vm.composerDraft.draftText = "Keep"
+            XCTAssertFalse(vm.submitAcpDraft(delivery: .interrupt, store: store))
+            XCTAssertEqual(vm.composerDraft.draftText, "Keep")
+        }
+    }
+
+    func testRecoveryLimitKeepsExistingEntriesAndBlocksConsumptionOfDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        let draft = vm.composerDraft
+        for i in 0..<ComposerDraftState.recoveryLimit {
+            XCTAssertTrue(draft.appendUnconfirmedPromptRecovery(prompt: String(i), reason: "No acknowledgement"))
+        }
+        let saved = draft.unconfirmedPromptRecoveries
+        let image = AgentPendingAttachment(filename: "image.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        draft.replaceDraft(text: "Keep", attachments: [image])
+        XCTAssertNotNil(draft.recoveryLimitMessage)
+        XCTAssertFalse(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(draft.draftText, "Keep")
+        XCTAssertEqual(draft.attachments, [image])
+        XCTAssertFalse(draft.appendUnconfirmedPromptRecovery(prompt: "late", reason: "No acknowledgement"))
+        XCTAssertNotNil(draft.composerBannerError)
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries, saved)
+        draft.removeUnconfirmedPromptRecovery(id: saved[0].id)
+        XCTAssertNil(draft.recoveryLimitMessage)
+        XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(store.promptQueue(for: pane).first?.attachments, [image])
+    }
+
+    func testRecoveryBudgetIncludesRetainedAttachmentBytes() {
+        let draft = ComposerDraftState()
+        let data = Data(repeating: 0, count: 1024 * 1024)
+        let image = AgentPendingAttachment(filename: "image.png", mimeType: "image/png",
+                                           imageData: data, byteCount: UInt64(data.count))
+        draft.attachments = Array(repeating: image, count: 64)
+        XCTAssertTrue(draft.appendUnconfirmedPromptRecovery(prompt: "saved", reason: "No acknowledgement"))
+        XCTAssertNotNil(draft.recoveryLimitMessage)
+        draft.attachments.removeLast()
+        XCTAssertNil(draft.recoveryLimitMessage)
+    }
+
+    func testLostAcpAcknowledgementDoesNotResendOrOverwriteNextDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        vm.paneState.setAcpState(AcpSessionState(pane: 9401, agent: "pi", sessionId: "s", turnActive: true))
+        let draft = vm.composerDraft
+        let image = AgentPendingAttachment(filename: "next.png", mimeType: "image/png", byteCount: 1)
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            draft.draftText = "Next"
+            draft.attachments = [image]
+            complete(["error": "connection to thurmd lost"])
+        }
+        draft.draftText = "Unconfirmed"
+        XCTAssertTrue(vm.submitDraftIfAllowed(store: store))
+        XCTAssertEqual(sends, 1)
+        XCTAssertEqual(draft.draftText, "Next")
+        XCTAssertEqual(draft.attachments, [image])
+        XCTAssertEqual(draft.unconfirmedPromptRecoveries.first?.prompt, "Unconfirmed")
+        XCTAssertFalse(draft.sendingAcp)
+    }
+
+    func testPendingAcpPermissionBlocksBothRoutesAndKeepsDraft() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9402))
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+        vm.paneState.setAcpState(AcpSessionState(
+            pane: 9402, agent: "claude", sessionId: "s", turnActive: true,
+            pendingPermissionId: 17, pendingPermissionRequest: "swift test"
+        ))
+        let image = AgentPendingAttachment(filename: "keep.png", mimeType: "image/png", byteCount: 1)
+        vm.composerDraft.replaceDraft(text: "Keep", attachments: [image])
+        XCTAssertFalse(vm.submitDraftIfAllowed(store: store))
+        XCTAssertFalse(vm.submitAcpDraft(delivery: .interrupt, store: store))
+        XCTAssertEqual(vm.composerDraft.draftText, "Keep")
+        XCTAssertEqual(vm.composerDraft.attachments, [image])
+    }
+
+    func testInterruptBindsOriginalTurnOnWireAndRejectsUploadRollover() async throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var requests: [[String: Any]] = []
+        store.requestAsync = { object, _, _, complete in
+            if let ext = (object as? [String: Any])?["Ext"] as? [String: Any],
+               ext["method"] as? String == "acp.steer", let params = ext["params"] as? String,
+               let json = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any] {
+                requests.append(json)
+            }
+            complete(["Text": "{}"])
+        }
+        func record(_ turn: String?) {
+            var payload: [String: Any] = [
+                "pane": 9402, "agent": "pi", "session_id": "same", "turn_active": true,
+                "supports_steering": true
+            ]
+            payload["turn_id"] = turn
+            store.recordAcpState(host: testHost, payload: payload)
+        }
+        func send(_ delivery: AcpPromptDelivery, upload: Bool = false) async -> String? {
+            await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: upload ? [image] : [],
+                                     delivery: delivery) { continuation.resume(returning: $0) }
+            }
+        }
+
+        record("active-1")
+        let first = await send(.interrupt)
+        XCTAssertNil(first)
+        let follow = await send(.followUp)
+        XCTAssertNil(follow)
+        store.writeTempFileAsync = { _, _, _, done in done(("/tmp/shot.png", nil)) }
+        let uploaded = await send(.interrupt, upload: true)
+        XCTAssertNil(uploaded)
+
+        store.writeTempFileAsync = { _, _, _, done in
+            record("active-2")
+            done(("/tmp/shot.png", nil))
+        }
+        let stale = await send(.interrupt, upload: true)
+        XCTAssertNotNil(stale)
+        XCTAssertEqual(requests.count, 3)
+        record("active-1")
+        let queued = await send(.followUp, upload: true)
+        XCTAssertNil(queued)
+        record(nil)
+        let legacy = await send(.interrupt)
+        XCTAssertNil(legacy)
+        record("")
+        let empty = await send(.interrupt)
+        XCTAssertNil(empty)
+        XCTAssertEqual(requests.compactMap { $0["delivery"] as? String },
+                       ["interrupt", "follow_up", "interrupt", "follow_up", "interrupt", "interrupt"])
+        XCTAssertEqual(requests.map { $0["expected_turn_id"] as? String },
+                       ["active-1", nil, "active-1", nil, nil, nil])
+        XCTAssertEqual(requests.filter { $0.keys.contains("expected_turn_id") }.count, 2)
+    }
+
+    func testExplicitInterruptKeepsTurnCapturedBeforeScrollCallback() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi"))
+        store.isConnected = { _ in true }
+        store.requestAsync = { _, _, _, _ in XCTFail("A stale action reached the replacement turn") }
+        func record(_ turn: String) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": "same",
+                "turn_active": true, "turn_id": turn
+            ])
+        }
+        record("before")
+        let model = AgentChatPaneViewModel(pane: pane, store: store)
+        model.composerDraft.draftText = "Only interrupt the original turn"
+        XCTAssertTrue(model.submitAcpDraft(delivery: .interrupt, store: store) { record("after") })
+        XCTAssertEqual(model.composerDraft.draftText, "Only interrupt the original turn")
+        XCTAssertFalse(model.composerDraft.sendingAcp)
+    }
+
+    func testInterruptUploadAllowsHistoryAndPrefersTurnIdentity() async {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["Text": "{}"])
+        }
+        for (turn, seq, allowed) in [(nil as String?, 1, true), ("active", 1, true),
+                                     ("active", 101, true), (nil, 101, false)] {
+            var payload: [String: Any] = ["pane": 9402, "agent": "pi", "session_id": "same",
+                                          "turn_active": true, "supports_steering": true]
+            payload["turn_id"] = turn
+            store.recordAcpState(host: testHost, payload: payload)
+            let stream = store.stream(for: pane)
+            stream.applySnapshot(.init(pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                items: [AgentItem(seq: 100, kind: .assistant(text: "working"))], totalItems: 100), prepend: false)
+            store.writeTempFileAsync = { _, _, _, done in
+                stream.applySnapshot(.init(pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                    items: [AgentItem(seq: UInt64(seq), kind: .user(text: "prompt"))], totalItems: 101), prepend: true)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image], delivery: .interrupt) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, allowed)
+            store.clearPane(pane)
+        }
+        XCTAssertEqual(sends, 3)
+    }
+
+    func testInterruptUploadDoesNotCrossTurnsInSameSession() async {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["Text": "{}"])
+        }
+        func record(_ active: Bool, queued: Int = 0) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": "same", "turn_active": active,
+                "queue_count": queued, "supports_steering": true
+            ])
+        }
+        for (delivery, transition, allowed) in [(AcpPromptDelivery.interrupt, "idle", false),
+                                                 (.interrupt, "drain", false), (.interrupt, "user", false),
+                                                 (.interrupt, "same", true),
+                                                 (.followUp, "idle", true)] {
+            record(true, queued: 1)
+            store.writeTempFileAsync = { _, _, _, done in
+                if transition == "idle" { record(false) }
+                if transition == "user" {
+                    store.stream(for: pane).applySnapshot(.init(
+                        pane: 9402, supported: true, agentKind: "pi", sessionId: "same",
+                        items: [AgentItem(seq: 6, kind: .user(text: "Queued"))], totalItems: 1
+                    ), prepend: false)
+                }
+                record(true, queued: transition == "drain" ? 0 : 1)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image], delivery: delivery) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, allowed, transition)
+        }
+        XCTAssertEqual(sends, 2)
+    }
+
+    func testAcpUploadRequiresSameOpenSessionAtDispatch() async throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9402)
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png",
+                                           imageData: Data([1]), byteCount: 1)
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 1 }
+        var methods: [String] = []
+        store.requestAsync = { request, _, _, complete in
+            let ext = (request as? [String: Any])?["Ext"] as? [String: Any]
+            methods.append(ext?["method"] as? String ?? "unexpected request")
+            complete(["Text": "{}"])
+        }
+        func record(_ id: String, closed: Bool = false) {
+            store.recordAcpState(host: testHost, payload: [
+                "pane": 9402, "agent": "pi", "session_id": id, "closed": closed
+            ])
+        }
+        record("")
+        var rejected = false
+        store.steerAcpPrompt(pane: pane, text: "test", attachments: [image]) { rejected = $0 != nil }
+        XCTAssertTrue(rejected)
+        for (next, closed) in [("", false), ("other", false), ("same", true), ("same", false)] {
+            // Returning to an earlier session requires a real transition, not a replay.
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi", sessionId: "same"))
+            record("same")
+            XCTAssertEqual(store.acpState(for: pane)?.sessionId, "same")
+            store.writeTempFileAsync = { _, _, _, done in
+                record(next, closed: closed)
+                done(("/tmp/shot.png", nil))
+            }
+            let error: String? = await withCheckedContinuation { continuation in
+                store.steerAcpPrompt(pane: pane, text: "test", attachments: [image]) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            XCTAssertEqual(error == nil, next == "same" && !closed)
+            if next == "other" {
+                store.notePaneInfoUpdated(try makePaneInfo(id: 9402, agentKind: "pi", sessionId: next))
+                record("same")
+                XCTAssertEqual(store.acpState(for: pane)?.sessionId, next)
+            }
+        }
+        // Each confirmed resume reads current controls. Only the final upload
+        // keeps its original session from preparation through submission.
+        XCTAssertEqual(methods, ["acp.state", "acp.state", "acp.steer"])
+    }
+
+    func testQueueMoveKeepsIdentityAttachmentsAndPause() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9403)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9403))
+        let image = AgentPendingAttachment(filename: "shot.png", mimeType: "image/png", byteCount: 1)
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "A", attachments: []))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "B", attachments: [image]))
+        store.pauseQueue(for: pane, reason: .user)
+        let id = try XCTUnwrap(store.promptQueue(for: pane).items.last?.id)
+        store.moveQueuedPrompt(id: id, direction: .up, for: pane)
+        store.moveQueuedPrompt(id: id, direction: .up, for: pane)
+        store.moveQueuedPrompt(id: UUID(), direction: .down, for: pane)
+        XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["B", "A"])
+        XCTAssertEqual(store.promptQueue(for: pane).first?.attachments, [image])
+        XCTAssertTrue(store.promptQueue(for: pane).isPaused)
+        store.moveQueuedPrompt(id: id, direction: .down, for: pane)
+        XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["A", "B"])
+    }
+
+    func testFinishingQueueEditDuringCodexBindingWaitsForReadiness() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Later", attachments: []))
+        store.setEditingQueuedPrompt(true, for: pane)
+        var bound = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle")
+        bound.agent?.hooked = true
+        store.notePaneInfoUpdated(bound)
+        store.setEditingQueuedPrompt(false, for: pane)
+        XCTAssertEqual(sends, 0)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Later")
+        bound.agent?.status = .working
+        store.notePaneInfoUpdated(bound)
+        bound.agent?.status = .idle
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(sends, 1)
+    }
+
+    func testCodexFirstSessionBindingDoesNotDrainBeforePromptSubmit() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var requests: [String] = []
+        var pending = false
+        store.requestAsync = { object, _, _, complete in
+            let request = (object as? [String: Any])?["AgentPrompt"] as? [String: Any]
+            XCTAssertEqual(request?["wait"] as? Bool, false)
+            requests.append(request?["text"] as? String ?? "")
+            if pending {
+                complete(["error": "a prompt is already pending"])
+            } else {
+                pending = true
+                complete(["AgentPrompt": "Submitted"])
+            }
+        }
+
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "First", attachments: []))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Next", attachments: []))
+        let next = try XCTUnwrap(store.promptQueue(for: pane).items.last)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil))
+        XCTAssertEqual(requests, ["First"])
+
+        var bound = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: "first")
+        bound.agent?.hooked = true
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(store.promptQueue(for: pane).boundSessionId, "first")
+        bound.agent?.topic = "New session"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First"])
+        XCTAssertEqual(store.promptQueue(for: pane).items, [next])
+        XCTAssertFalse(store.promptQueue(for: pane).isPaused)
+
+        bound.agent?.status = .working
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First"])
+        pending = false
+        bound.agent?.status = .idle
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(requests, ["First", "Next"])
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+    }
+
+    func testCodexFirstBindingStillRejectsReplacementAndAllowsUnhookedCompletion() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        let idle = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil)
+        store.notePaneInfoUpdated(idle)
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Original", attachments: []))
+        store.reconcileQueueSession(for: pane, agentKind: "codex", sessionId: "first")
+        var bound = idle
+        bound.agent?.hooked = true
+        bound.agent?.sessionId = "first"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Original")
+        bound.agent?.sessionId = "replacement"
+        store.notePaneInfoUpdated(bound)
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+        XCTAssertEqual(sends, 0)
+
+        store.clearPane(pane)
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "No hooks", attachments: []))
+        store.notePaneInfoUpdated(idle)
+        XCTAssertEqual(sends, 1)
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty)
+    }
+
+    func testDoneAcknowledgementDoesNotDrainChatButCoalescedCompletionDoes() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        var info = try makePaneInfo(id: 9401, agentKind: "codex")
+        info.agent?.hooked = true
+        store.notePaneInfoUpdated(info)
+        for text in ["First", "Next", "Last"] {
+            XCTAssertTrue(store.queuePrompt(pane: pane, text: text, attachments: []))
+        }
+        info.agent?.status = .done
+        info.agent?.turns = 1
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 1)
+        store.setEditingQueuedPrompt(true, for: pane)
+        info.agent?.status = .idle
+        store.notePaneInfoUpdated(info)
+        store.setEditingQueuedPrompt(false, for: pane)
+        XCTAssertEqual(sends, 1)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Next")
+        info.agent?.turns = 2
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 2)
+        info.agent?.status = .done
+        info.agent?.turns = 3
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(sends, 3)
+    }
+
+    func testDiffQueueDistinguishesDoneAcknowledgementFromCoalescedCompletion() throws {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey(testHost, 9401)
+        var info = try makePaneInfo(id: 9401, agentKind: "codex")
+        info.agent?.hooked = true
+        queue.agentForPane = { _ in info.agent }
+        queue.isConnected = { _ in true }
+        var sent: [String] = []
+        queue.submitPrompt = { _, text, _, complete in
+            sent.append(text)
+            complete(.success(()))
+        }
+        for text in ["First", "Next", "Last", "Final"] {
+            queue.enqueueOrSend(pane: pane, locationLabel: "File", promptText: text, singleLineFallback: text)
+        }
+        info.agent?.status = .done
+        info.agent?.turns = 1
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First"])
+        info.agent?.status = .idle
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First"])
+        info.agent?.turns = 2
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next"])
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next"])
+        info.agent?.status = .done
+        info.agent?.turns = 3
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next", "Last"])
+        info.agent?.turns = 4
+        queue.handlePaneInfoUpdated(info)
+        XCTAssertEqual(sent, ["First", "Next", "Last", "Final"])
+    }
+
+    func testRepeatedReadyMetadataDrainsOnlyAfterAnotherTurnOrPermissionClear() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        for status in ["Idle", "Done"] {
+            store.clearPane(pane)
+            sends = 0
+            store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex"))
+            for text in ["A", "B", "C"] {
+                XCTAssertTrue(store.queuePrompt(pane: pane, text: text, attachments: []))
+            }
+            var ready = try makePaneInfo(id: 9401, agentKind: "codex", status: status)
+            ready.agent?.hooked = true
+            ready.agent?.turns = 1
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 1)
+            ready.agent?.topic = "Updated topic"
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 1, status)
+            ready.agent?.turns = 2
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 2, status)
+            ready.agent?.permission = 77
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 2, status)
+            ready.agent?.permission = nil
+            store.notePaneInfoUpdated(ready)
+            XCTAssertEqual(sends, 3, status)
+        }
+    }
 
     func testMultiItemQueueEnforcesFIFOAndCapAt8() throws {
         let store = AgentStreamStore.shared

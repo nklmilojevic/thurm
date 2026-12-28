@@ -437,53 +437,22 @@ final class AgentStreamModelsTests: XCTestCase {
         )
         let scope = AgentMediaLoader.Scope(hostId: "host-a", daemonIdOrEpoch: "d1", paneId: 7, media: media)
 
-        final class Gate: @unchecked Sendable {
-            private let lock = NSLock()
-            var fetchCalls = 0
-            private var releaseCont: CheckedContinuation<Void, Never>?
-            private var arrivedCont: CheckedContinuation<Void, Never>?
-            private var started = false
+        actor Gate {
+            private var waiters: [CheckedContinuation<Void, Never>] = []
             private var released = false
-
-            func waitUntilStarted() async {
-                await withCheckedContinuation { cont in
-                    lock.lock()
-                    if started {
-                        lock.unlock()
-                        cont.resume()
-                    } else {
-                        arrivedCont = cont
-                        lock.unlock()
-                    }
-                }
-            }
+            private(set) var fetchCalls = 0
 
             func awaitRelease() async {
-                await withCheckedContinuation { cont in
-                    lock.lock()
-                    fetchCalls += 1
-                    started = true
-                    let a = arrivedCont
-                    arrivedCont = nil
-                    if released {
-                        lock.unlock()
-                        a?.resume()
-                        cont.resume()
-                    } else {
-                        releaseCont = cont
-                        lock.unlock()
-                        a?.resume()
-                    }
-                }
+                fetchCalls += 1
+                guard !released else { return }
+                await withCheckedContinuation { waiters.append($0) }
             }
 
             func release() {
-                lock.lock()
                 released = true
-                let r = releaseCont
-                releaseCont = nil
-                lock.unlock()
-                r?.resume()
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending { waiter.resume() }
             }
         }
 
@@ -501,8 +470,14 @@ final class AgentStreamModelsTests: XCTestCase {
             try await loader.loadOriginalData(scope: scope, fetcher: fetcher)
         }
 
-        await gate.waitUntilStarted()
+        // Starting the fetch only proves that one reader has joined it.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while loader.inFlightWaiterCount < 2 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(loader.inFlightWaiterCount, 2)
         waiter1.cancel()
+        await gate.release()
         do {
             _ = try await waiter1.value
             XCTFail("Cancelled waiter1 should throw CancellationError")
@@ -510,10 +485,10 @@ final class AgentStreamModelsTests: XCTestCase {
             // Expected
         }
 
-        gate.release()
         let loaded = try await waiter2.value
         XCTAssertEqual(loaded.data, pngData)
-        XCTAssertEqual(gate.fetchCalls, 1)
+        let calls = await gate.fetchCalls
+        XCTAssertEqual(calls, 1)
     }
 
     func testMediaLoaderDeliversInMemoryImageWhenDiskCacheWriteFails() async throws {

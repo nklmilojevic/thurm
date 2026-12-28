@@ -1233,7 +1233,8 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
         case "grep", "grep_search", "ripgrep", "rg", "search", "search_web",
              "websearch", "web_search", "webfetch", "read_url_content", "find":
             return .search
-        case "bash", "run_command", "shell", "exec", "command", "terminal", "execute":
+        case "bash", "run_command", "exec_command", "shell_command", "write_stdin",
+             "shell", "exec", "command", "terminal", "execute":
             return .command
         case "update_steps", "todo", "todowrite", "task":
             return .plan
@@ -3135,11 +3136,143 @@ struct AcpSubagentInfo: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// A subscription replay can arrive after a replacement broadcast. Remember recent
+/// sessions for this connection even after the transcript has caught up. A genuine
+/// return to a retired ID must first be observed in the pane or transcript.
+struct AcpNoticeHistory {
+    struct Refresh: Sendable {
+        let sessionId: String
+        fileprivate let token = UUID()
+        fileprivate let attempt: Int
+
+        var retryDelay: TimeInterval { attempt == 1 ? 0.25 : 1 }
+    }
+
+    private var current: String?
+    private var currentClosed = false
+    private var retired: [String] = []
+    private var needsRefresh = false
+    private var inFlight: UUID?
+    private var afterClose: AcpSessionState?
+
+    mutating func accept(_ notice: AcpSessionState) -> Bool {
+        if let id = notice.sessionId,
+           retired.contains(id) || (currentClosed && id == current && !notice.closed) {
+            // A notice can overtake both PaneInfo updates. Never apply it on
+            // its own. Retain at most one candidate for pre-acp.state hosts.
+            if currentClosed, !notice.closed { afterClose = notice }
+            if notice.closed, afterClose?.sessionId == id { afterClose = nil }
+            return false
+        }
+        inFlight = nil
+        needsRefresh = false
+        afterClose = nil
+        if let id = notice.sessionId {
+            if notice.closed {
+                if id == current { currentClosed = true }
+            } else {
+                activate(id)
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    mutating func confirmPaneChange(from previous: String?, to next: String?) -> Refresh? {
+        if inFlight != nil, next != current {
+            inFlight = nil
+            afterClose = nil
+        }
+        // Closing clears the agent before the next PaneInfo. Only a matching
+        // close lets us bridge that gap, never an old transcript or notice.
+        if currentClosed, previous == nil || previous == current, let next, !next.isEmpty {
+            activate(next)
+        } else {
+            confirmChange(from: previous, to: next)
+        }
+        // A transcript reset may already have confirmed this transition.
+        guard needsRefresh, let next, next == current, !currentClosed else { return nil }
+        let request = Refresh(sessionId: next, attempt: 0)
+        needsRefresh = false
+        inFlight = request.token
+        return request
+    }
+
+    mutating func confirmChange(from previous: String?, to next: String?) {
+        // Unchanged or lagging pane metadata isn't evidence of a resume.
+        guard let previous, previous == current, let next, !next.isEmpty, next != previous else { return }
+        activate(next)
+    }
+
+    // Only the side-effect-free state lookup may be retried. A permission
+    // decision, prompt or other mutation must never use this path.
+    static func isTransientFailure(_ message: String) -> Bool {
+        switch message.lowercased() {
+        case "thurmd did not answer in time", "the host did not answer in time",
+             "the daemon's answer could not be read", "connection to thurmd lost",
+             "request timed out", "timed out", "timeout":
+            return true
+        default:
+            return false
+        }
+    }
+
+    func isCurrent(_ request: Refresh) -> Bool {
+        inFlight == request.token && current == request.sessionId && !currentClosed
+    }
+
+    mutating func retryAfterTimeout(_ request: Refresh) -> Refresh? {
+        guard isCurrent(request), request.attempt < 2 else { return nil }
+        let retry = Refresh(sessionId: request.sessionId, attempt: request.attempt + 1)
+        inFlight = retry.token
+        return retry
+    }
+
+    mutating func recoveredState(
+        for request: Refresh, pane: UInt64, agent: String, permission: UInt64?,
+        response: AcpSessionState?, error: String?
+    ) -> AcpSessionState? {
+        guard inFlight == request.token else { return nil }
+        inFlight = nil
+        defer { afterClose = nil }
+        // Older remote hosts reject unknown methods at the transport allowlist.
+        // Both legacy replies can use only an already delivered, post-close
+        // notice. A current host's client-specific denial remains terminal.
+        let state: AcpSessionState?
+        switch error {
+        case nil: state = response
+        case #"unknown method "acp.state""#,
+             "acp.state is for this machine's own clients, not over the tailnet or WireGuard":
+            state = afterClose
+        default: return nil
+        }
+        guard let state, !state.closed, !currentClosed, current == request.sessionId,
+              state.sessionId == request.sessionId, state.pane == pane,
+              !agent.isEmpty, state.agent == agent, state.pendingPermissionId == permission else { return nil }
+        return state
+    }
+
+    private mutating func activate(_ id: String) {
+        inFlight = nil
+        needsRefresh = retired.contains(id) || (currentClosed && id == current)
+        if afterClose?.sessionId != id { afterClose = nil }
+        currentClosed = false
+        guard id != current else { return }
+        retired.removeAll { $0 == id }
+        if let current {
+            if retired.count == 16 { retired.removeFirst() }
+            retired.append(current)
+        }
+        current = id
+    }
+}
+
 /// Live ACP session metadata pushed via `Event::Ext` `"acp.state_changed"`.
 struct AcpSessionState: Equatable, Sendable {
     let pane: UInt64
     let agent: String
     let sessionId: String?
+    let turnId: String?
     let supportsSteering: Bool
     let supportsFork: Bool
     let supportsMessageCut: Bool
@@ -3159,6 +3292,7 @@ struct AcpSessionState: Equatable, Sendable {
         pane: UInt64,
         agent: String,
         sessionId: String? = nil,
+        turnId: String? = nil,
         supportsSteering: Bool = false,
         supportsFork: Bool = false,
         supportsMessageCut: Bool = false,
@@ -3177,6 +3311,7 @@ struct AcpSessionState: Equatable, Sendable {
         self.pane = pane
         self.agent = agent
         self.sessionId = sessionId
+        self.turnId = turnId.flatMap { $0.isEmpty ? nil : $0 }
         self.supportsSteering = supportsSteering
         self.supportsFork = supportsFork
         self.supportsMessageCut = supportsMessageCut
@@ -3200,6 +3335,7 @@ struct AcpSessionState: Equatable, Sendable {
         self.pane = paneVal
         self.agent = agent
         self.sessionId = (json["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.turnId = (json["turn_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.supportsSteering = json["supports_steering"] as? Bool ?? false
         self.supportsFork = json["supports_fork"] as? Bool ?? false
         self.supportsMessageCut = json["supports_message_cut"] as? Bool ?? false
@@ -3247,5 +3383,21 @@ struct AcpSessionState: Equatable, Sendable {
 
     func latestRewindableMessageId() -> String? {
         rewindableMessageIds.last
+    }
+}
+
+enum AgentChatWorkspacePolicy {
+    static func primaryDelivery(isWorking: Bool, acp: AcpSessionState?) -> AcpPromptLane {
+        if let acp { return acp.promptGate.lane(delivery: .followUp) }
+        return isWorking ? .queue : .prompt
+    }
+
+    static func secondaryDelivery(acp: AcpSessionState?) -> AcpPromptLane? {
+        guard let acp, !acp.closed, acp.turnActive else { return nil }
+        switch acp.promptGate.lane(delivery: .interrupt) {
+        case .steer: return .steer
+        case .interrupt: return .interrupt
+        case .prompt, .queue: return nil
+        }
     }
 }
