@@ -351,6 +351,17 @@ impl AgentTracker {
     }
 
     pub fn prompt_admission_status(&self, agent: &AgentState) -> AgentStatus {
+        // An unseen result can mask a real question. Root ownership only
+        // resolves generic previews, never the underlying input request.
+        if agent.kind == "codex"
+            && matches!(agent.status, AgentStatus::Done | AgentStatus::Error)
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+        {
+            return AgentStatus::NeedsInput;
+        }
         if agent.kind != "codex"
             || agent.turns != 0
             || self.report_owner.is_some()

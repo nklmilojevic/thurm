@@ -132,6 +132,10 @@ pub struct PaneHandoff {
     /// The process group the program records were reported in (see `PaneState::programs_pgrp`).
     #[serde(default)]
     pub programs_pgrp: Option<u32>,
+    /// A named task can have a different writer. Older images didn't
+    /// record the root owner, so leave it unknown on adoption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_root_pgrp: Option<u32>,
     /// Device number (`st_rdev`) of the PTY slave.
     #[serde(default)]
     pub slave_rdev: Option<u64>,

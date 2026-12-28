@@ -5076,12 +5076,15 @@ fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state
         .advance(format!("\x1b]7501;state={state}:app={app}\x07").as_bytes());
     // Consume the synthetic report under the pane lock. Otherwise the PTY
     // reader can replay an older Idle event when cat echoes the prompt.
-    let mut events = st.term.drain_events();
+    let (mut events, writes) = st.term.drain_events_with_root_writes();
     assert_eq!(events.len(), 1);
     let Some(TermEvent::ProgramStatus(records)) = events.pop() else {
         panic!("expected an OSC 7501 program status event");
     };
     st.programs_pgrp = group;
+    if writes == [true] {
+        st.agent.program_root_pgrp = group;
+    }
     daemon.apply_programs(&mut st, records);
 }
 
@@ -5097,6 +5100,113 @@ fn codex_quiet_status(daemon: &Daemon, pane: &Pane, fg: u32) -> AgentStatus {
     );
     st.info.agent = st.agent.state().cloned();
     st.info.agent.as_ref().unwrap().status
+}
+
+#[test]
+fn codex_identical_root_write_replaces_owner_but_preserves_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    for approval in [false, true] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let done = b"\x1b]7501;state=done:app=codex\x07";
+        codex_quiet_status(&daemon, &p, fg);
+        daemon.parse_output(&p, done, Some(fg + 1));
+        let old = p.state.lock().info.programs.clone();
+        if approval {
+            daemon.parse_output(&p, b"\x1b]9;Approval requested: run tests\x07", Some(fg));
+        }
+        daemon.parse_output(&p, done, Some(fg));
+        assert_eq!(p.state.lock().info.programs, old);
+        assert_eq!(p.state.lock().agent.program_root_pgrp, Some(fg));
+        if approval {
+            assert!(
+                matches!(daemon.submit_agent_prompt(pane, "must not write", 2000),
+                Err(e) if e.contains("needs input")),
+                "unseen root bypassed the approval"
+            );
+        }
+        daemon.acknowledge_programs(pane, &mut p.state.lock());
+        daemon.parse_output(&p, b"\x1b]9;All checks passed.\x07", Some(fg));
+        let status = codex_quiet_status(&daemon, &p, fg);
+        assert_eq!(
+            status,
+            if approval {
+                AgentStatus::NeedsInput
+            } else {
+                AgentStatus::Idle
+            }
+        );
+        assert_eq!(
+            daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok(),
+            !approval
+        );
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn codex_root_handoff_preserves_writer_independently_of_last_child() {
+    let dir = tempfile::tempdir().unwrap();
+    for (legacy, seen) in [(false, true), (false, false), (true, true), (true, false)] {
+        let source = codex_cat_daemon(dir.path());
+        let (pane, fg) = setup_cat_pane(&source);
+        let p = source.pane(pane).unwrap();
+        source.parse_output(&p, b"\x1b]7501;state=done:app=codex\x07", Some(fg));
+        if seen {
+            source.acknowledge_programs(pane, &mut p.state.lock());
+        }
+        let child = if legacy { fg } else { fg + 1 };
+        source.parse_output(
+            &p,
+            b"\x1b]7501;state=done:app=codex:id=child\x07",
+            Some(child),
+        );
+        if seen {
+            source.acknowledge_programs(pane, &mut p.state.lock());
+        }
+        assert!(source.quiesce_readers(Duration::from_secs(2), Duration::from_secs(5)));
+        let mut json = serde_json::to_value(source.handoff(-1, false, None)).unwrap();
+        assert_eq!(json["panes"][0]["program_root_pgrp"], fg);
+        if legacy {
+            json["panes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("program_root_pgrp");
+        }
+        let mut handoff: crate::upgrade::Handoff = serde_json::from_value(json).unwrap();
+        // Give the adopter its own descriptor for the same isolated PTY.
+        let entry = &mut handoff.panes[0];
+        entry.fd = unsafe { libc::fcntl(entry.fd, libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(entry.fd >= 0);
+        let adopted = codex_cat_daemon(dir.path());
+        adopted.adopt(handoff);
+        let q = adopted.pane(pane).unwrap();
+        assert_eq!(q.state.lock().programs_pgrp, Some(child));
+        assert_eq!(
+            q.state.lock().agent.program_root_pgrp,
+            (!legacy).then_some(fg)
+        );
+        adopted.acknowledge_programs(pane, &mut q.state.lock());
+        assert_eq!(codex_quiet_status(&adopted, &q, fg), AgentStatus::Idle);
+        adopted.parse_output(&q, b"\x1b]9;All checks passed.\x07", Some(fg));
+        let status = codex_quiet_status(&adopted, &q, fg);
+        assert_eq!(
+            status,
+            if legacy {
+                AgentStatus::NeedsInput
+            } else {
+                AgentStatus::Idle
+            }
+        );
+        assert_eq!(
+            adopted.submit_agent_prompt(pane, "follow up", 2000).is_ok(),
+            !legacy
+        );
+        adopted.close_pane(pane);
+        source.resume_readers();
+        source.close_pane(pane);
+    }
 }
 
 #[test]
@@ -5251,11 +5361,12 @@ fn codex_completion_notification_survives_ack_and_allows_follow_up() {
                 let events = {
                     let mut st = p.state.lock();
                     st.term.advance(event.as_bytes());
-                    st.term.drain_events()
+                    st.term.drain_events_with_root_writes()
                 };
                 if event.contains("All checks") {
                     assert!(
                         events
+                            .0
                             .iter()
                             .any(|e| matches!(e, TermEvent::Notify { title, body }
                         if matches!(title.as_str(), "" | "Codex") && body == "All checks passed."))
@@ -6916,6 +7027,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: crate::program_resume::ProgramResumeState::default(),
                 pending_input: None,
                 pending_waits: 0,
@@ -8654,6 +8766,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: ProgramResumeState::default(),
                 pending_input: None,
                 pending_waits: 0,

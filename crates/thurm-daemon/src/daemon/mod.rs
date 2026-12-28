@@ -4309,6 +4309,7 @@ pub(super) struct InstallPane {
     pub(super) forwarded_carry: Vec<u8>,
     /// The program records' group (see `PaneState::programs_pgrp`).
     pub(super) programs_pgrp: Option<u32>,
+    pub(super) program_root_pgrp: Option<u32>,
     /// Program Resume Protocol (OSC 7577) state for this pane.
     pub(super) resume: ProgramResumeState,
     /// A line still to be typed, its waits so far, and whether a client typed (see the
