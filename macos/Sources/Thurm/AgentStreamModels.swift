@@ -3252,10 +3252,8 @@ struct AcpSessionState: Equatable, Sendable {
 
 enum AgentChatWorkspacePolicy {
     static func primaryDelivery(isWorking: Bool, acp: AcpSessionState?) -> AcpPromptLane {
-        if isWorking || acp?.promptGate.lane(delivery: .followUp) == .queue {
-            return .queue
-        }
-        return .prompt
+        if let acp { return acp.promptGate.lane(delivery: .followUp) }
+        return isWorking ? .queue : .prompt
     }
 
     static func secondaryDelivery(acp: AcpSessionState?) -> AcpPromptLane? {
