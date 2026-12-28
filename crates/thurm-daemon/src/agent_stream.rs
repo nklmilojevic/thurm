@@ -3012,24 +3012,16 @@ fn format_tool_call(
                 }
             }
         }
-        "edit" | "edit_file" | "multiedit" => {
-            let path = str_field(&["file_path", "filePath", "path", "Path"])
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "replace_file_content"
+        | "multi_replace_file_content" => {
+            let path = str_field(&["file_path", "filePath", "path", "Path", "TargetFile"])
                 .map(|p| short_path(p, cwd))
                 .unwrap_or_default();
-            let old = input
-                .get("old_string")
-                .or_else(|| input.get("oldString"))
-                .or_else(|| input.get("Target"))
-                .and_then(Value::as_str);
-            let new = input
-                .get("new_string")
-                .or_else(|| input.get("newString"))
-                .or_else(|| input.get("Replacement"))
-                .and_then(Value::as_str);
-            if let (Some(old), Some(new)) = (old, new) {
-                let diff = format_edit_diff(old, new);
-                let (detail, _) = truncate_str(&diff, MAX_DETAIL_BYTES);
-                return (path, Some(detail), true);
+            if let Some(diff) = format_edit_diff(input) {
+                return (path, Some(diff), true);
             }
             if !path.is_empty() {
                 return (path, None, false);
@@ -3050,16 +3042,19 @@ fn format_tool_call(
                 return (file, Some(detail), true);
             }
         }
-        "write" | "write_file" => {
-            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
+        "write" | "write_file" | "write_to_file" => {
+            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path", "TargetFile"])
+            {
                 let summary = short_path(path, cwd);
-                let detail = str_field(&["content", "Content"])
+                let detail = str_field(&["content", "Content", "CodeContent"])
                     .map(|c| truncate_str(c, MAX_DETAIL_BYTES).0);
                 return (summary, detail, false);
             }
         }
-        "read" | "read_file" => {
-            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
+        "read" | "read_file" | "view_file" => {
+            if let Some(path) =
+                str_field(&["file_path", "filePath", "path", "Path", "AbsolutePath"])
+            {
                 return (short_path(path, cwd), None, false);
             }
         }
@@ -3118,22 +3113,56 @@ fn format_tool_call(
     (String::new(), None, false)
 }
 
-fn format_edit_diff(old: &str, new: &str) -> String {
-    let mut out = String::new();
-    for line in old.lines() {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
+fn format_edit_diff(input: &Value) -> Option<String> {
+    // A single Claude, Pi or Antigravity call may contain several replacements.
+    let edits = input
+        .get("edits")
+        .or_else(|| input.get("ReplacementChunks"))
+        .and_then(Value::as_array)
+        .map_or(std::slice::from_ref(input), Vec::as_slice);
+    if edits.is_empty() {
+        return None;
     }
-    for line in new.lines() {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
+    let mut out = String::new();
+    'edits: for edit in edits {
+        let field = |keys: &[&str]| keys.iter().find_map(|key| edit.get(*key)?.as_str());
+        let old = field(&[
+            "old_string",
+            "oldString",
+            "oldText",
+            "Target",
+            "TargetContent",
+        ])?;
+        let new = field(&[
+            "new_string",
+            "newString",
+            "newText",
+            "Replacement",
+            "ReplacementContent",
+        ])?;
+        if !out.is_empty() {
+            out.push_str("@@\n");
+            if out.len() >= MAX_DETAIL_BYTES {
+                break;
+            }
+        }
+        for (prefix, text) in [('-', old), ('+', new)] {
+            for line in text.lines() {
+                out.push(prefix);
+                let remaining = MAX_DETAIL_BYTES.saturating_sub(out.len());
+                out.push_str(&line[..line.floor_char_boundary(remaining)]);
+                if line.len() >= remaining {
+                    break 'edits;
+                }
+                out.push('\n');
+            }
+        }
     }
     if out.ends_with('\n') {
         out.pop();
     }
-    out
+    out.truncate(out.floor_char_boundary(MAX_DETAIL_BYTES));
+    Some(out)
 }
 
 fn short_path(path: &str, cwd: Option<&str>) -> String {
@@ -4844,6 +4873,75 @@ mod tests {
             let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
             assert_eq!(page.items, std::slice::from_ref(result));
         }
+    }
+
+    #[test]
+    fn provider_file_tools_keep_the_edited_path_and_diff() {
+        use serde_json::json;
+
+        for (name, input) in [
+            (
+                "Edit",
+                json!({"file_path": "/repo/src/a.rs", "old_string": "before", "new_string": "after"}),
+            ),
+            (
+                "edit",
+                json!({"path": "src/a.rs", "oldText": "before", "newText": "after"}),
+            ),
+            (
+                "edit_file",
+                json!({"Path": "/repo/src/a.rs", "Target": "before", "Replacement": "after"}),
+            ),
+            (
+                "replace_file_content",
+                json!({"TargetFile": "/repo/src/a.rs", "TargetContent": "before", "ReplacementContent": "after"}),
+            ),
+            (
+                "multi_replace_file_content",
+                json!({"TargetFile": "/repo/src/a.rs", "ReplacementChunks": [{"TargetContent": "before", "ReplacementContent": "after"}]}),
+            ),
+            (
+                "edit",
+                json!({"path": "src/a.rs", "edits": [{"oldText": "before", "newText": "after"}]}),
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path": "/repo/src/a.rs", "edits": [{"old_string": "before", "new_string": "after"}]}),
+            ),
+            (
+                "apply_patch",
+                json!(
+                    "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-before\n+after\n*** End Patch"
+                ),
+            ),
+        ] {
+            let (path, detail, is_diff) = format_tool_call(name, &input, Some("/repo"));
+            assert_eq!(path, "src/a.rs", "{name}");
+            assert!(
+                is_diff && detail.unwrap().contains("-before\n+after"),
+                "{name}"
+            );
+        }
+        let edits = json!({"path": "a.rs", "edits": [
+            {"oldText": "a", "newText": ""}, {"oldText": "b", "newText": "c"}
+        ]});
+        let (_, detail, is_diff) = format_tool_call("edit", &edits, None);
+        assert!(is_diff && detail.unwrap().ends_with("-b\n+c"));
+        let write = json!({"TargetFile": "/repo/a.rs", "CodeContent": "hello"});
+        assert_eq!(
+            format_tool_call("write_to_file", &write, Some("/repo")),
+            ("a.rs".into(), Some("hello".into()), false)
+        );
+        let read = json!({"AbsolutePath": "/repo/a.rs", "Description": "check"});
+        assert_eq!(
+            format_tool_call("view_file", &read, Some("/repo")).0,
+            "a.rs"
+        );
+        let large = json!({"oldText": "🍏".repeat(MAX_DETAIL_BYTES), "newText": ""});
+        let detail = format_edit_diff(&large).unwrap();
+        assert!(detail.len() <= MAX_DETAIL_BYTES && detail.starts_with("-🍏"));
+        assert!(format_edit_diff(&json!({"edits": []})).is_none());
+        assert!(format_edit_diff(&json!({"edits": [{"newText": "partial"}]})).is_none());
     }
 
     #[test]
