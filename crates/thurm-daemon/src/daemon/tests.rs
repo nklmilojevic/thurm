@@ -5258,6 +5258,29 @@ fn first_codex_prompt_child_cannot_replay_stale_root_over_new_hook() {
 }
 
 #[test]
+fn first_codex_prompt_root_approval_after_done_takes_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 2000).unwrap();
+    for event in ["session-start", "prompt-submit"] {
+        daemon
+            .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+            .unwrap();
+    }
+    codex_program(&daemon, &p, Some(fg), "codex", "done");
+    assert!(p.state.lock().agent.prompt.has_root_result());
+    codex_program(&daemon, &p, Some(fg), "codex", "blocked:kind=permission");
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::NeedsInput)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
 fn first_codex_prompt_root_result_cannot_bypass_hook_input() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = codex_cat_daemon(dir.path());
@@ -5356,10 +5379,20 @@ fn first_codex_prompt_root_done_outlives_slow_child_updates() {
         } else if action == "acknowledge" {
             daemon.acknowledge_programs(pane, &mut p.state.lock());
             program("working:id=other");
-            assert_eq!(
-                p.state.lock().agent.state().unwrap().status,
-                AgentStatus::Working
-            );
+            let defs = daemon.agent_defs.read().clone();
+            let mut st = p.state.lock();
+            let process = st.info.foreground.clone().unwrap();
+            // The child resumes output after a quiet interval.
+            for idle in [Duration::from_secs(2), Duration::ZERO] {
+                st.agent.update_without_transcript_io(
+                    &defs,
+                    Some(&process),
+                    "",
+                    idle,
+                    Duration::from_secs(1),
+                );
+                assert_eq!(st.agent.state().unwrap().status, AgentStatus::Working);
+            }
         }
         assert_eq!(
             daemon.wait_agent_prompt(client.id, pane, ticket),

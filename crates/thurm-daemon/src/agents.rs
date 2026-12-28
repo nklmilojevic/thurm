@@ -1412,8 +1412,11 @@ impl AgentTracker {
         let mut observed = next.as_ref();
         let mut turn;
         if self.prompt.has_root_result() {
-            // Keep following the same underlying activity across acknowledgments.
-            observed = self.plain.as_ref();
+            // A named overlay keeps the real identity but marks the status as
+            // reported, so child output cannot start a heuristic screen turn.
+            if !observed.is_some_and(|s| self.codex_child_leads(s)) {
+                observed = self.plain.as_ref();
+            }
         } else if self.prompt.tracking_first_codex()
             && let Some(shown) = observed
         {

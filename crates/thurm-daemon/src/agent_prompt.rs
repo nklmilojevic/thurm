@@ -238,11 +238,11 @@ impl PromptTracker {
         if turns > 1 {
             return Err("another agent turn started before the wait completed".into());
         }
-        if turns == 1 && self.root_result == Some(token) {
-            return Ok(Some(AgentPromptOutcome::Completed));
-        }
         if turns == 1 && status == AgentStatus::NeedsInput {
             return Ok(Some(AgentPromptOutcome::NeedsInput));
+        }
+        if turns == 1 && self.root_result == Some(token) {
+            return Ok(Some(AgentPromptOutcome::Completed));
         }
         if turns == 1
             && matches!(
