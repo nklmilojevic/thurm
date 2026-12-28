@@ -885,15 +885,13 @@ impl AgentTracker {
                 self.ai = AiNotes::default();
             }
             "prompt-submit" => {
-                self.prompt.started();
-                h.status = AgentStatus::Working;
-                h.message = None;
                 // Antigravity's PreInvocation fires before every model call in a turn.
-                if kind == "agy" {
-                    h.turn_started.get_or_insert_with(Instant::now);
-                } else {
+                if kind != "agy" || h.turn_started.is_none() || self.prompt.is_pending() {
+                    self.prompt.started();
                     h.turn_started = Some(Instant::now());
                 }
+                h.status = AgentStatus::Working;
+                h.message = None;
                 self.ai.turn_seen = true;
                 // The message is the prompt here: the first one names the session.
                 if self.ai.prompt.is_none() {
