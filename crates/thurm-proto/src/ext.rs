@@ -985,6 +985,7 @@ pub fn method_blocks(method: &str) -> bool {
             | method::BLOCKS_CLOSE
             | method::BLOCKS_STATE_SAVE
             | method::ACP_START
+            | method::ACP_STEER
             | method::ACP_REWIND
             | method::ACP_FORK
             | method::ACP_CLOSE
@@ -2974,6 +2975,8 @@ pub struct AcpSteerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
     /// Echo the active turn from `acp.state_changed` for an explicit interrupt.
+    /// Guarded steers wait for the agent to confirm delivery. Rejection does not queue
+    /// a new prompt. A timeout means delivery is unknown and must not trigger a retry.
     /// When omitted, preserve the original delivery behavior for older clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_turn_id: Option<String>,
