@@ -86,8 +86,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # thurm-mosh's and thurm-direct's tests talk to a real mosh-server (skipped without one).
-      - name: Install mosh
-        run: brew install mosh
+      - name: Install mosh and fish
+        run: brew install mosh fish
       # --locked: a dependency change must come with its Cargo.lock.
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
@@ -95,6 +95,8 @@ jobs:
       # nextest runs each test in its own process, caps the daemon end-to-end tests and retries a
       # failure (.config/nextest.toml): a test that only passes on a retry shows as FLAKY.
       - name: Test
+        env:
+          THURM_TEST_REQUIRE_FISH: "1"
         run: cargo nextest run --workspace --locked --profile ci
       # nextest does not run doctests.
       - name: Doctests

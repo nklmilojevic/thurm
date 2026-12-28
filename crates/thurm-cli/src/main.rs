@@ -1164,7 +1164,11 @@ fn agent_hook(agent: Option<String>, event: Option<String>) {
     let Ok(c) = connect(false) else { return };
     let pgrp = match &req {
         Request::AgentHook { agent, .. } | Request::AgentHookWithDecision { agent, .. } => {
-            Some(hook_pgrp::agent_pgrp(agent))
+            let daemon_pid = match &*c.hello.lock() {
+                Some(Response::Hello { daemon_pid, .. }) => Some(*daemon_pid),
+                _ => None,
+            };
+            Some(hook_pgrp::agent_pgrp(agent, daemon_pid))
         }
         _ => None,
     };
