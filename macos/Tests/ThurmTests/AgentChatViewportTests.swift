@@ -224,6 +224,66 @@ final class AgentChatViewportTests: XCTestCase {
         XCTAssertEqual(try stepY(), before, accuracy: 3)
     }
 
+    func testFindRefreshesSameCountSnapshotToolOutputAndBoundedTrim() async throws {
+        let stream = PaneAgentStream(maxItems: 4)
+        model.bindStream(stream)
+        snapshot([row(1), row(2), row(3)])
+        model.isFindVisible = true
+        model.findQuery = "Needle"
+        try await settle()
+        XCTAssertTrue(model.findMatches.isEmpty)
+
+        let call = AgentItem(seq: 3, kind: .toolCall(callId: "read", name: "read",
+            summary: "config", detail: nil, isDiff: false))
+        snapshot([AgentItem(seq: 1, kind: .user(text: "Needle")), row(2), call])
+        try await settle()
+        XCTAssertEqual(model.findMatches, ["u-1"])
+
+        func append(_ item: AgentItem) {
+            stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                                    items: [item], totalItems: 400))
+        }
+        append(AgentItem(seq: 4, kind: .toolResult(callId: "read", name: nil, output: "Needle",
+                                                  isError: false, truncated: false)))
+        try await settle()
+        XCTAssertEqual(model.findMatches, ["u-1", "activity-3"])
+        append(AgentItem(seq: 5, kind: .assistant(text: "Needle")))
+        try await settle()
+        XCTAssertEqual(model.findMatches, ["activity-3", "a-5"])
+    }
+
+    func testFindPreservesSelectionAndReadingOnPrependAndAppend() async throws {
+        snapshot((101...160).map(row))
+        model.isFindVisible = true
+        model.findQuery = "Answer"
+        try await settle()
+        model.stepFind(forward: true)
+        try await settle()
+        XCTAssertEqual(model.activeFindMatchID, "a-104")
+        let token = try XCTUnwrap(model.scrollToItemRequest?.token)
+        let scroll = try scrollView()
+        move(scroll, by: 900)
+        try await settle()
+        let passage = try XCTUnwrap(visibleAnswers().min { $0.value < $1.value })
+        snapshot((81...100).map(row), prepend: true)
+        try await settle()
+        XCTAssertEqual(model.findMatches.first, "a-82")
+        XCTAssertEqual(model.activeFindMatchIndex, 11)
+        XCTAssertEqual(model.activeFindMatchID, "a-104")
+        XCTAssertEqual(model.scrollToItemRequest?.token, token)
+        XCTAssertEqual(try XCTUnwrap(visibleAnswers()[passage.key]), passage.value, accuracy: 16)
+        model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                                      items: [row(161), row(162)], totalItems: 400))
+        try await settle()
+        XCTAssertEqual(model.findMatches.last, "a-162")
+        XCTAssertEqual(model.activeFindMatchID, "a-104")
+        XCTAssertEqual(model.scrollToItemRequest?.token, token)
+        XCTAssertEqual(try XCTUnwrap(visibleAnswers()[passage.key]), passage.value, accuracy: 16)
+        model.stepFind(forward: true)
+        XCTAssertEqual(model.scrollToItemRequest?.id, "a-106")
+        XCTAssertNotEqual(model.scrollToItemRequest?.token, token)
+    }
+
     func testFindReopensAndSearchesReplacementOfEqualSize() async throws {
         snapshot((1...4).map(row))
         model.isFindVisible = true
