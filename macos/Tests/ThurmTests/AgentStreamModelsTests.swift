@@ -557,6 +557,25 @@ final class AgentStreamModelsTests: XCTestCase {
         XCTAssertEqual(stream.firstRowReplacementGeneration, 2)
         delta([tool(20)], reset: true)
         XCTAssertEqual(stream.firstRowReplacementGeneration, 2)
+
+        let firstBeforeBurst = stream.displayItems.first?.id
+        let rebuildBeforeBurst = stream.displayItemsRebuildGeneration
+        delta([tool(21), tool(22), tool(23)])
+        XCTAssertNotEqual(stream.displayItems.first?.id, firstBeforeBurst)
+        XCTAssertEqual(stream.displayItemsRebuildGeneration, rebuildBeforeBurst + 1)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 2)
+
+        // Transcript sources can restart sequence numbers. Even if the ID is
+        // unchanged, different content may have a completely different height.
+        delta([AgentItem(seq: 1, kind: .assistant(text: "Long reply"))], reset: true)
+        let reusedID = stream.displayItems.first?.id
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 3)
+        delta([AgentItem(seq: 1, kind: .assistant(text: "Short"))], reset: true)
+        XCTAssertEqual(stream.displayItems.first?.id, reusedID)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 4)
+        snapshot([AgentItem(seq: 1, kind: .assistant(text: "Rewritten"))])
+        XCTAssertEqual(stream.displayItems.first?.id, reusedID)
+        XCTAssertEqual(stream.firstRowReplacementGeneration, 5)
     }
 
     @MainActor

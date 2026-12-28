@@ -2764,7 +2764,11 @@ final class PaneAgentStream: ObservableObject {
         return minMutatedDisplayIdx
     }
 
-    private func rebuildDerivedViews(from nextItems: [AgentItem], replacing: Bool) {
+    private enum RebuildReason {
+        case paginationOrAppend, snapshot, reset
+    }
+
+    private func rebuildDerivedViews(from nextItems: [AgentItem], reason: RebuildReason) {
         var nextTimeline: [AgentTimelineEntry] = []
         nextTimeline.reserveCapacity(nextItems.count)
         var nextDisplay: [AgentChatDisplayItem] = []
@@ -2787,7 +2791,10 @@ final class PaneAgentStream: ObservableObject {
         derivedOpenTools = nextOpenTools
         attachmentsBySeq = nextAttachments
         timeline = nextTimeline
-        if replacing, let old = displayItems.first, let new = nextDisplay.first, old.id != new.id {
+        // A new transcript can reuse sequence numbers. Only compare content on a
+        // reset, since snapshots may also extend an existing first activity group.
+        if reason != .paginationOrAppend, let old = displayItems.first, let new = nextDisplay.first,
+           old.id != new.id || (reason == .reset && old != new) {
             firstRowReplacementGeneration &+= 1
         }
         displayItems = nextDisplay
@@ -3021,7 +3028,8 @@ final class PaneAgentStream: ObservableObject {
         if items != nextItems {
             objectWillChange.send()
             items = nextItems
-            rebuildDerivedViews(from: nextItems, replacing: !prepend)
+            let reason: RebuildReason = prepend ? .paginationOrAppend : (didReset ? .reset : .snapshot)
+            rebuildDerivedViews(from: nextItems, reason: reason)
             if !prepend {
                 liveUpdateRevision &+= 1
             }
@@ -3107,7 +3115,7 @@ final class PaneAgentStream: ObservableObject {
             if let fresh = incrementalAppended {
                 appendDerivedViews(fresh)
             } else {
-                rebuildDerivedViews(from: items, replacing: delta.reset)
+                rebuildDerivedViews(from: items, reason: delta.reset ? .reset : .paginationOrAppend)
             }
             liveUpdateRevision &+= 1
         }
