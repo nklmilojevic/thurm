@@ -5036,6 +5036,14 @@ mod tests {
             ("0.149.0", false),
             ("0.150.0", true),
             ("0.180.0", true),
+            ("0.151.0-alpha.1", true),
+            ("0.180.0-alpha.1", true),
+            ("0.181.0-alpha.1", true),
+            ("0.181.0-alpha.33", true),
+            ("0.181.0-alpha.34", false),
+            ("0.181.0", false),
+            ("0.180.0-alpha.bad", false),
+            ("0.180.0-preview.1", false),
             ("0.150.0-alpha.1", false),
             ("unknown", false),
             ("1.0.0", false),
@@ -5125,43 +5133,50 @@ mod tests {
     }
 
     #[test]
-    fn codex_legacy_catalog_clear_during_sampling() {
-        check_codex_rollout(
-            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+    fn codex_legacy_clear_can_race_turn_start_or_sampling() {
+        let start = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}"#;
+        let clear = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}"#;
+        let rollout = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{events}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"next"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
-            &[
-                ("client", "write_stdin", false),
-                ("poll", "write_stdin", true),
-            ],
-        );
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#;
+        for events in [format!("{start}\n{clear}"), format!("{clear}\n{start}")] {
+            check_codex_rollout(
+                &rollout.replace("{events}", &events),
+                &[
+                    ("client", "write_stdin", false),
+                    ("poll", "write_stdin", false),
+                ],
+            );
+        }
     }
 
     #[test]
     fn codex_reserved_command_keeps_legacy_exit_status() {
-        check_codex_rollout(
-            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
+        let rollout = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"reserved"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"reserved","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"blocks"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"blocks","output":[{"type":"input_text","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
-            &[
-                ("reserved", "exec_command", true),
-                ("blocks", "exec_command", false),
-            ],
-        );
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#;
+        for version in ["0.180.0", "0.181.0-alpha.33"] {
+            check_codex_rollout(
+                &rollout.replace("0.180.0", version),
+                &[
+                    ("reserved", "exec_command", true),
+                    ("blocks", "exec_command", false),
+                ],
+            );
+        }
     }
 
     #[test]
-    fn codex_catalog_replacements_only_affect_future_calls() {
+    fn codex_legacy_catalog_changes_preserve_in_flight_and_ambiguous_calls() {
         check_codex_rollout(
             r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
@@ -5188,8 +5203,8 @@ mod tests {
                 ("before", "write_stdin", true),
                 ("late", "write_stdin", false),
                 ("pending", "write_stdin", false),
-                ("replaced", "write_stdin", true),
-                ("cleared", "write_stdin", true),
+                ("replaced", "write_stdin", false),
+                ("cleared", "write_stdin", false),
             ],
         );
     }
