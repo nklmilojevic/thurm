@@ -426,6 +426,11 @@ final class AcpChatModelsTests: XCTestCase {
             )
         }
         XCTAssertEqual(try read(unsupported, permission: 8)?.sessionId, "a")
+        let remote = "acp.state is for this machine's own clients, not over the tailnet or WireGuard"
+        XCTAssertEqual(try read(remote, permission: 8)?.sessionId, "a")
+        XCTAssertNil(try read(remote, permission: 8, postClose: false))
+        XCTAssertNil(try read(remote, permission: 9))
+        XCTAssertNil(try read(remote + " unauthorized", permission: 8))
         XCTAssertNil(try read(unsupported, permission: 8, postClose: false))
         XCTAssertNil(try read(unsupported, permission: 9))
         XCTAssertNil(try read("acp.state is not permitted for this client", permission: 8))
@@ -505,6 +510,57 @@ final class AcpChatModelsTests: XCTestCase {
         try XCTUnwrap(reads.last)(reply)
         XCTAssertNil(store.acpState(for: pane))
         XCTAssertEqual(reads.count, 4)
+
+        let oldSchedule = store.scheduleAcpRefresh
+        defer { store.scheduleAcpRefresh = oldSchedule }
+        var delays: [TimeInterval] = []
+        var retries: [@MainActor @Sendable () -> Void] = []
+        store.scheduleAcpRefresh = { delay, action in
+            delays.append(delay)
+            retries.append(action)
+        }
+        let timeout = ["error": "thurmd did not answer in time"]
+        try resume("timeout")
+        let first = try XCTUnwrap(reads.last)
+        first(timeout)
+        XCTAssertEqual(reads.count, 5)
+        XCTAssertEqual(delays, [0.25])
+        try XCTUnwrap(retries.popLast())()
+        XCTAssertEqual(reads.count, 6)
+        first(reply)
+        XCTAssertNil(store.acpState(for: pane))
+        try XCTUnwrap(reads.last)(reply)
+        XCTAssertEqual(store.acpState(for: pane)?.turnId, "fresh")
+
+        try resume("bounded")
+        try XCTUnwrap(reads.last)(nil)
+        try XCTUnwrap(retries.popLast())()
+        try XCTUnwrap(reads.last)(timeout)
+        try XCTUnwrap(retries.popLast())()
+        try XCTUnwrap(reads.last)(timeout)
+        try info("a")
+        XCTAssertTrue(retries.isEmpty)
+        XCTAssertEqual(delays, [0.25, 0.25, 1])
+        XCTAssertEqual(reads.count, 9)
+
+        try resume("denied")
+        try XCTUnwrap(reads.last)(["error": "acp.state is not permitted for this client"])
+        XCTAssertTrue(retries.isEmpty)
+        XCTAssertNil(store.acpState(for: pane))
+
+        try resume("newer-notice")
+        try XCTUnwrap(reads.last)(timeout)
+        notice("a", turn: "recent")
+        try XCTUnwrap(retries.popLast())()
+        XCTAssertEqual(reads.count, 11)
+        XCTAssertEqual(store.acpState(for: pane)?.turnId, "recent")
+
+        try resume("reconnected")
+        try XCTUnwrap(reads.last)(timeout)
+        epoch += 1
+        try XCTUnwrap(retries.popLast())()
+        XCTAssertEqual(reads.count, 12)
+        XCTAssertNil(store.acpState(for: pane))
     }
 
     @MainActor

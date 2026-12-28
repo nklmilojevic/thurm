@@ -3143,6 +3143,9 @@ struct AcpNoticeHistory {
     struct Refresh: Sendable {
         let sessionId: String
         fileprivate let token = UUID()
+        fileprivate let attempt: Int
+
+        var retryDelay: TimeInterval { attempt == 1 ? 0.25 : 1 }
     }
 
     private var current: String?
@@ -3189,7 +3192,7 @@ struct AcpNoticeHistory {
         }
         // A transcript reset may already have confirmed this transition.
         guard needsRefresh, let next, next == current, !currentClosed else { return nil }
-        let request = Refresh(sessionId: next)
+        let request = Refresh(sessionId: next, attempt: 0)
         needsRefresh = false
         inFlight = request.token
         return request
@@ -3201,6 +3204,30 @@ struct AcpNoticeHistory {
         activate(next)
     }
 
+    // Only the side-effect-free state lookup may be retried. A permission
+    // decision, prompt or other mutation must never use this path.
+    static func isTransientFailure(_ message: String) -> Bool {
+        switch message.lowercased() {
+        case "thurmd did not answer in time", "the host did not answer in time",
+             "the daemon's answer could not be read", "connection to thurmd lost",
+             "request timed out", "timed out", "timeout":
+            return true
+        default:
+            return false
+        }
+    }
+
+    func isCurrent(_ request: Refresh) -> Bool {
+        inFlight == request.token && current == request.sessionId && !currentClosed
+    }
+
+    mutating func retryAfterTimeout(_ request: Refresh) -> Refresh? {
+        guard isCurrent(request), request.attempt < 2 else { return nil }
+        let retry = Refresh(sessionId: request.sessionId, attempt: request.attempt + 1)
+        inFlight = retry.token
+        return retry
+    }
+
     mutating func recoveredState(
         for request: Refresh, pane: UInt64, agent: String, permission: UInt64?,
         response: AcpSessionState?, error: String?
@@ -3208,12 +3235,15 @@ struct AcpNoticeHistory {
         guard inFlight == request.token else { return nil }
         inFlight = nil
         defer { afterClose = nil }
-        // A legacy daemon can lack the read method. Only its explicit unknown
-        // method response permits a confirmed, post-close event as a fallback.
+        // Older remote hosts reject unknown methods at the transport allowlist.
+        // Both legacy replies can use only an already delivered, post-close
+        // notice. A current host's client-specific denial remains terminal.
         let state: AcpSessionState?
         switch error {
         case nil: state = response
-        case #"unknown method "acp.state""#: state = afterClose
+        case #"unknown method "acp.state""#,
+             "acp.state is for this machine's own clients, not over the tailnet or WireGuard":
+            state = afterClose
         default: return nil
         }
         guard let state, !state.closed, !currentClosed, current == request.sessionId,
