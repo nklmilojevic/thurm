@@ -73,7 +73,7 @@ final class AgentChatViewportTests: XCTestCase {
         try await super.setUp()
         _ = NSApplication.shared
         let info = try XCTUnwrap(PaneInfo(json: [
-            "id": 900001, "title": "Test", "alive": true,
+            "id": 900001, "title": "Test", "alive": true, "cwd": "/repo/Sources",
             "agent": ["kind": "codex", "name": "Codex", "status": "Working", "session_id": "demo"]
         ], host: pane.host))
         store.notePaneInfoUpdated(info)
@@ -150,6 +150,23 @@ final class AgentChatViewportTests: XCTestCase {
         try await settle()
         try await press("Stop active agent turn")
         XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .interrupted)
+    }
+
+    func testWriteReviewsCurrentWorkingDiff() async throws {
+        let expected = pane
+        model.fetchWorkingDiff = { requested in
+            XCTAssertEqual(requested, expected)
+            return GitDiff(root: "/repo", branch: "main", files: [
+                GitDiffFile(path: "Auth.swift", status: .modified, patch: "wrong file"),
+                GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: "-old contents\n+new contents")
+            ])
+        }
+        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "write", name: "Write",
+            summary: "Auth.swift", detail: "new contents", isDiff: false))])
+        try await settle()
+        try await press("Changes")
+        try await press("Review diff for Auth.swift")
+        XCTAssertNotNil(chat.control("-old contents\n+new contents"))
     }
 
     func testChangesOpensRecordedDiffAndQuickLooksFullPath() async throws {

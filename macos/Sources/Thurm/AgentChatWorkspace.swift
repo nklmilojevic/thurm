@@ -146,6 +146,18 @@ struct AgentChatChange: Identifiable, Equatable {
     let diff: String?
     var id: String { path }
 
+    func workingPatch(in diff: GitDiff, cwd: String?) -> String {
+        let target = path.hasPrefix("/") ? path : try? DiffPathSecurity.joinRoot(cwd ?? diff.root, relativePath: path)
+        guard let target, let file = diff.files.first(where: {
+            (try? DiffPathSecurity.joinRoot(diff.root, relativePath: $0.path)) == target
+        }) else {
+            return diff.truncated ? "File unavailable in truncated diff." : "No working tree diff for this file."
+        }
+        if file.binary { return "Binary file." }
+        if file.patch.isEmpty { return "No patch available for this file." }
+        return file.truncated ? file.patch + "\n… [truncated]" : file.patch
+    }
+
     static func files(in groups: [AgentChatActivityGroup]) -> [Self] {
         var files: [String: Self] = [:]
         for group in groups {
@@ -160,38 +172,147 @@ struct AgentChatChange: Identifiable, Equatable {
 
     static func changes(for run: AgentToolRun) -> [Self] {
         guard run.isDiff || AgentChatActivityGroup.category(for: run.name) == .edit else { return [] }
-        for text in [run.detail, run.output].compactMap({ $0 }) {
-            let sections = sections(in: text)
-            if !sections.isEmpty { return sections }
+        let name = run.name.lowercased()
+        if run.isDiff, let detail = run.detail {
+            let files = sections(in: detail)
+            if !files.isEmpty { return files }
         }
-        let path = run.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard NvimOpenPathValidator.isValidPath(path), !path.contains("://"), !path.hasSuffix("/"),
-              !["edit", "write", "patch", "apply_patch"].contains(path.lowercased()),
-              !path.prefix(while: { $0 != "/" }).contains(where: \.isWhitespace) else { return [] }
-        return [Self(path: path, diff: run.isDiff ? run.detail ?? run.output : nil)]
+
+        // Generic tools carry JSON input. Write detail, however, is the file's contents.
+        let path: String
+        switch name {
+        case "write", "write_file", "edit", "edit_file", "multiedit":
+            // The daemon collapses whitespace and ellipsizes summaries. Never open a guessed path.
+            path = run.summary
+            guard !path.contains(where: \.isWhitespace), !path.contains("…"), !path.hasSuffix("..."),
+                  !["edit", "write", "patch", "apply_patch", "tool", name].contains(path.lowercased()) else { return [] }
+        default:
+            guard !run.isDiff, let detail = run.detail,
+                  let input = try? JSONSerialization.jsonObject(with: Data(detail.utf8)) as? [String: Any],
+                  let target = ["TargetFile", "file_path", "filePath", "path", "Path", "notebook_path"]
+                    .compactMap({ input[$0] as? String }).first else { return [] }
+            path = target
+        }
+        guard valid(path) else { return [] }
+        return [Self(path: path, diff: run.isDiff && run.detail?.isEmpty == false ? run.detail : nil)]
+    }
+
+    private static func valid(_ path: String) -> Bool {
+        NvimOpenPathValidator.isValidPath(path) && path != "/dev/null" && !path.contains("://") &&
+            !path.hasSuffix("/") && path != "." && path != ".."
     }
 
     private static func sections(in text: String) -> [Self] {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
         let prefixes = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+        let patch = lines.first == "*** Begin Patch" || prefixes.contains { lines.first?.hasPrefix($0) == true }
         var headers: [(index: Int, path: String)] = []
+        var removed = 0
+        var added = 0
+        var boundary = true
+        var gitStart: Int?
         for (i, line) in lines.enumerated() {
-            if let prefix = prefixes.first(where: { line.hasPrefix($0) }) {
-                headers.append((i, String(line.dropFirst(prefix.count))))
-            } else if line.hasPrefix("--- "), i + 1 < lines.count, lines[i + 1].hasPrefix("+++ ") {
-                let old = line.dropFirst(4).prefix { $0 != "\t" }
-                let new = lines[i + 1].dropFirst(4).prefix { $0 != "\t" }
-                let git = (old.hasPrefix("a/") || old == "/dev/null") &&
-                    (new.hasPrefix("b/") || new == "/dev/null")
-                let path = new == "/dev/null" ? old : new
-                headers.append((i, String(path.dropFirst(git ? 2 : 0))))
+            if patch {
+                if let prefix = prefixes.first(where: { line.hasPrefix($0) }) {
+                    headers.append((i, String(line.dropFirst(prefix.count))))
+                } else if line.hasPrefix("*** Move to: "), !headers.isEmpty {
+                    headers[headers.count - 1].path = String(line.dropFirst("*** Move to: ".count))
+                }
+                continue
             }
+            if removed > 0 || added > 0 {
+                if line.first == "-" || line.first == " " { removed -= 1 }
+                if line.first == "+" || line.first == " " { added -= 1 }
+                boundary = removed == 0 && added == 0
+                continue
+            }
+            if line.hasPrefix("@@ "), let counts = hunkCounts(line) {
+                (removed, added) = counts
+                boundary = false
+                continue
+            }
+            if line.hasPrefix("diff --git ") {
+                gitStart = i
+                boundary = true
+                continue
+            }
+            if line.isEmpty {
+                boundary = true
+                continue
+            }
+            if line.hasPrefix("\\ No newline") { continue }
+            guard boundary else { continue }
+            if gitStart != nil && !line.hasPrefix("--- ") {
+                continue
+            }
+            boundary = false
+            guard line.hasPrefix("--- "), i + 1 < lines.count, lines[i + 1].hasPrefix("+++ ") else { continue }
+            let old = line.dropFirst(4).prefix { $0 != "\t" }
+            let new = lines[i + 1].dropFirst(4).prefix { $0 != "\t" }
+            let git = old != new && (old.hasPrefix("a/") || old == "/dev/null") &&
+                (new.hasPrefix("b/") || new == "/dev/null")
+            // ACP repeats the path. A headerless Edit can itself start with "--- " and "+++ ".
+            guard i + 2 < lines.count, !old.isEmpty, !new.isEmpty,
+                  old == new || git || lines[i + 2].hasPrefix("@@ ") else { continue }
+            let path = new == "/dev/null" ? old : new
+            headers.append((gitStart ?? i, String(path.dropFirst(git ? 2 : 0))))
+            gitStart = nil
         }
         return headers.indices.compactMap { i in
             let header = headers[i]
-            guard NvimOpenPathValidator.isValidPath(header.path), header.path != "/dev/null" else { return nil }
+            guard valid(header.path) else { return nil }
             let end = i + 1 < headers.count ? headers[i + 1].index : lines.endIndex
             return Self(path: header.path, diff: lines[header.index..<end].joined(separator: "\n"))
+        }
+    }
+
+    private static func hunkCounts(_ line: Substring) -> (Int, Int)? {
+        let fields = line.split(separator: " ", maxSplits: 3)
+        guard fields.count == 4, fields[1].first == "-", fields[2].first == "+", fields[3].hasPrefix("@@") else { return nil }
+        func count(_ range: Substring) -> Int? {
+            let parts = range.split(separator: ",", maxSplits: 1)
+            return parts.count == 1 ? 1 : Int(parts[1])
+        }
+        guard let old = count(fields[1]), let new = count(fields[2]), old >= 0, new >= 0 else { return nil }
+        return (old, new)
+    }
+}
+
+typealias AgentChatDiffLoader = @MainActor @Sendable (PaneKey) async throws -> GitDiff
+
+private struct AgentChatDiffReview: View {
+    let pane: PaneKey
+    let file: AgentChatChange
+    let cwd: String?
+    let fontSize: CGFloat
+    let fetch: AgentChatDiffLoader
+    @State private var expanded = false
+    @State private var workingPatch: String?
+
+    var body: some View {
+        DisclosureGroup("Review diff", isExpanded: $expanded) {
+            if file.diff == nil {
+                Text("Current working tree").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(verbatim: file.diff ?? workingPatch ?? "Loading diff…")
+                .font(.system(size: fontSize, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityLabel("Review diff for \(file.path)")
+        .task(id: expanded) {
+            workingPatch = nil
+            guard expanded, file.diff == nil else { return }
+            do {
+                let diff = try await fetch(pane)
+                guard !Task.isCancelled else { return }
+                workingPatch = file.workingPatch(in: diff, cwd: cwd)
+            } catch {
+                guard !Task.isCancelled else { return }
+                workingPatch = error.localizedDescription
+            }
         }
     }
 }
@@ -204,6 +325,7 @@ struct AgentChatInspector: View {
     let chrome: ChromePalette
     let onQuickLook: (String) -> Void
     let onDiff: ((String) -> Void)?
+    let fetchWorkingDiff: AgentChatDiffLoader
     let close: () -> Void
 
     @State private var expanded: Set<UInt64> = []
@@ -284,15 +406,10 @@ struct AgentChatInspector: View {
                     Button("Review diff") { onDiff(file.path) }
                         .buttonStyle(.link)
                         .accessibilityLabel("Review diff for \(file.path)")
-                } else if let diff = file.diff, !diff.isEmpty {
-                    DisclosureGroup("Review diff") {
-                        Text(verbatim: diff)
-                            .font(.system(size: typography.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .accessibilityLabel("Review diff for \(file.path)")
+                } else {
+                    AgentChatDiffReview(pane: pane, file: file, cwd: state.cwd,
+                                        fontSize: typography.caption, fetch: fetchWorkingDiff)
+                        .id(state.cwd)
                 }
                 Divider()
             }

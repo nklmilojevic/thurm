@@ -127,6 +127,49 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(AgentChatActivityGroup.category(for: "write_file"), .edit)
     }
 
+    func testChangeTargetsIgnoreWrittenContentAndHunkMarkers() {
+        func changes(_ name: String, _ summary: String, _ detail: String, diff: Bool) -> [AgentChatChange] {
+            AgentChatChange.changes(for: AgentToolRun(seq: 1, callId: "write", name: name, summary: summary,
+                detail: detail, isDiff: diff, output: "*** Add File: output", isError: false,
+                truncated: false, completed: true))
+        }
+        let patch = "--- a/target.swift\n+++ b/target.swift\n@@ -1 +1 @@\n--- old\n+++ new"
+        for name in ["Write", "write_file"] {
+            XCTAssertEqual(changes(name, "review.patch", patch, diff: false), [.init(path: "review.patch", diff: nil)])
+            XCTAssertEqual(changes(name, "review.patch", "*** Update File: other", diff: false).first?.path, "review.patch")
+            XCTAssertTrue(changes(name, "src/truncated…", "text", diff: false).isEmpty)
+            XCTAssertTrue(changes(name, "src/a b.swift", "text", diff: false).isEmpty)
+        }
+        let body = "--- old\n+++ new"
+        XCTAssertEqual(changes("Edit", "real.swift", body, diff: true), [.init(path: "real.swift", diff: body)])
+        XCTAssertEqual(changes("Edit", "real.swift", "-a\n" + body, diff: true).first?.path, "real.swift")
+        XCTAssertEqual(changes("apply_patch", "patch", patch, diff: true), [.init(path: "target.swift", diff: patch)])
+        let acp = "--- real.swift\n+++ real.swift\n" + body
+        XCTAssertEqual(changes("Edit", "Edit real.swift", acp, diff: true), [.init(path: "real.swift", diff: acp)])
+        let git = "diff --git a/target.swift b/target.swift\nindex 123..456 100644\n" + patch
+        let deletion = "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-x"
+        let combined = changes("apply_patch", "patch", git + "\n" + deletion, diff: true)
+        XCTAssertEqual(combined, [.init(path: "target.swift", diff: git), .init(path: "gone", diff: deletion)])
+        let second = "--- a/x\n+++ b/x\n@@ -2 +2 @@\n-a\n+b"
+        XCTAssertEqual(changes("apply_patch", "patch", patch + "\n" + second, diff: true).map(\.path), ["target.swift", "x"])
+        XCTAssertEqual(changes("replace_file_content", "Fix a bug", #"{"TargetFile":"a  b.swift"}"#, diff: false).first?.path, "a  b.swift")
+    }
+
+    func testWorkingDiffRequiresAnExactFileInThePaneDirectory() {
+        let diff = GitDiff(root: "/repo", branch: "main", files: [
+            GitDiffFile(path: "file", status: .modified, patch: "root"),
+            GitDiffFile(path: "sub/file", status: .modified, patch: "partial", truncated: true),
+            GitDiffFile(path: "image", status: .added, binary: true)
+        ])
+        func patch(_ path: String) -> String {
+            AgentChatChange(path: path, diff: nil).workingPatch(in: diff, cwd: "/repo/sub")
+        }
+        XCTAssertEqual(patch("/repo/file"), "root")
+        XCTAssertEqual(patch("file"), "partial\n… [truncated]")
+        XCTAssertEqual(patch("/repo/image"), "Binary file.")
+        XCTAssertEqual(patch("/elsewhere/file"), "No working tree diff for this file.")
+    }
+
     func testChangesKeepFullPathsAndSplitRecordedDiffs() {
         func edit(_ seq: UInt64, _ summary: String, _ detail: String?) -> AgentToolRun {
             AgentToolRun(seq: seq, callId: String(seq), name: "Edit", summary: summary,

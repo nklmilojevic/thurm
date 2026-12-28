@@ -696,6 +696,14 @@ final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
     let composerDraft: ComposerDraftState
     let launcherState = AgentLauncherState()
+    var fetchWorkingDiff: AgentChatDiffLoader = { pane in
+        try await withCheckedThrowingContinuation { continuation in
+            Core.shared.fetchGitDiffAsync(pane, scope: .working) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
     let permissionState: AgentPanePermissionState
     @Published private(set) var stream: PaneAgentStream
     @Published private(set) var paneState: AgentPaneLiveState
@@ -1449,6 +1457,7 @@ struct AgentChatPaneView: View {
                     if showWorkspace, let inspection {
                         AgentChatInspector(selection: inspection, pane: pane, stream: stream, state: paneState,
                                            chrome: chrome, onQuickLook: onQuickLookPath, onDiff: onOpenFileDiff,
+                                           fetchWorkingDiff: viewModel.fetchWorkingDiff,
                                            close: { self.inspection = nil })
                             .frame(width: isWide ? sidebar : width)
                     }
