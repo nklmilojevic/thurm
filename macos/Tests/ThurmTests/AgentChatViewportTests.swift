@@ -24,6 +24,7 @@ final class MountedChat {
         )
         view = NSHostingView(rootView: AnyView(root.environment(\.accessibilityEnabled, true)))
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
         view.sizingOptions = []
         window.contentView = view
         window.setFrameOrigin(NSPoint(x: -8000, y: -8000))
