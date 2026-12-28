@@ -195,19 +195,56 @@ enum CodexExecution {
     Exit(i64),
 }
 
-/// Codex clients can register ordinary functions with the same names as the shell tools.
-/// Keep only the two possible collisions, never the client's entire tool schema.
-#[derive(Clone, Copy, Debug, Default)]
-struct CodexCommandCatalog {
-    exec_command: bool,
-    write_stdin: bool,
+// The default namespace reserves exec_command from 0.150.0-alpha.1 through
+// the latest checked registry, 0.181.0-alpha.33. Unknown builds stay ambiguous.
+fn codex_reserves_exec(version: &str) -> bool {
+    let number = |s: &str| {
+        if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let Some((minor, patch)) = version.strip_prefix("0.").and_then(|v| v.split_once('.')) else {
+        return false;
+    };
+    match (number(minor), patch.strip_prefix("0-alpha.")) {
+        (Some(150..=180), None) => number(patch).is_some(),
+        (Some(150..=180), Some(alpha)) => {
+            alpha.split('.').all(|n| number(n).is_some_and(|v| v > 0))
+        }
+        (Some(181), Some(alpha)) => matches!(number(alpha), Some(1..=33)),
+        _ => false,
+    }
 }
 
-impl CodexCommandCatalog {
-    fn from_catalog(catalog: Option<&Value>) -> Self {
-        let mut overrides = Self::default();
+/// Keep only the two possible collisions, never the client's entire tool schema.
+#[derive(Clone, Copy, Debug, Default)]
+struct CodexCommandOverrides {
+    exec_command: bool,
+    write_stdin: bool,
+    reserves_exec: bool,
+    paginated: bool,
+}
+
+impl CodexCommandOverrides {
+    fn from_session(meta: &Value) -> Self {
+        let mut overrides = Self {
+            reserves_exec: meta
+                .get("cli_version")
+                .and_then(Value::as_str)
+                .is_some_and(codex_reserves_exec),
+            paginated: meta.get("history_mode").and_then(Value::as_str) == Some("paginated"),
+            ..Self::default()
+        };
+        overrides.observe_catalog(meta.get("dynamic_tools"));
+        overrides
+    }
+
+    // Codex appends before flushing and publishing. Even a later turn can
+    // use the old router, so only durable call evidence resolves a collision.
+    fn observe_catalog(&mut self, catalog: Option<&Value>) {
         let Some(tools) = catalog.and_then(Value::as_array) else {
-            return overrides;
+            return;
         };
         for tool in tools {
             if tool.get("type").and_then(Value::as_str) == Some("namespace") {
@@ -217,15 +254,14 @@ impl CodexCommandCatalog {
                 ) && let Some(members) = tool.get("tools").and_then(Value::as_array)
                 {
                     for member in members {
-                        overrides.register(member);
+                        self.register(member);
                     }
                 }
             } else if codex_default_namespace(tool) {
                 // Includes older flat definitions with an optional namespace field.
-                overrides.register(tool);
+                self.register(tool);
             }
         }
-        overrides
     }
 
     fn register(&mut self, tool: &Value) {
@@ -235,50 +271,13 @@ impl CodexCommandCatalog {
             _ => {}
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct CodexCommandOverrides {
-    current: CodexCommandCatalog,
-    possible: CodexCommandCatalog,
-    reserves_exec: bool,
-    paginated: bool,
-}
-
-impl CodexCommandOverrides {
-    fn from_session(meta: &Value) -> Self {
-        let current = CodexCommandCatalog::from_catalog(meta.get("dynamic_tools"));
-        // Tagged catalogs predate the default-namespace reservation in Codex 0.150.
-        // Treat unrecognized releases conservatively when a client declares exec_command.
-        let reserves_exec = meta
-            .get("cli_version")
-            .and_then(Value::as_str)
-            .and_then(|v| v.strip_prefix("0.")?.split_once('.'))
-            .is_some_and(|(minor, patch)| {
-                matches!(minor.parse::<u32>(), Ok(150..=180)) && patch.parse::<u32>().is_ok()
-            });
-        Self {
-            current,
-            possible: current,
-            reserves_exec,
-            paginated: meta.get("history_mode").and_then(Value::as_str) == Some("paginated"),
-        }
-    }
-
-    fn replace(&mut self, tools: Option<&Value>) {
-        // A request already sampling keeps its router. Legacy rollouts lack a
-        // per-step boundary, so retain all candidates until the next turn.
-        self.current = CodexCommandCatalog::from_catalog(tools);
-        self.possible.exec_command |= self.current.exec_command;
-        self.possible.write_stdin |= self.current.write_stdin;
-    }
 
     fn is_builtin(self, name: &str) -> bool {
         match name {
-            "exec_command" => self.reserves_exec || !self.possible.exec_command,
+            "exec_command" => self.reserves_exec || !self.exec_command,
             // Paginated dynamic replies have their own completion. A real poll's
             // CommandExecution belongs to the launch and cannot identify the poll.
-            "write_stdin" => self.paginated || !self.possible.write_stdin,
+            "write_stdin" => self.paginated || !self.write_stdin,
             _ => false,
         }
     }
@@ -1941,7 +1940,7 @@ impl AgentStream {
                 self.codex_overrides = CodexCommandOverrides::from_session(payload);
             }
             "dynamic_tools_updated" => {
-                self.codex_overrides.replace(payload.get("tools"));
+                self.codex_overrides.observe_catalog(payload.get("tools"));
             }
             "response_item" => {
                 let Some(ptype) = payload.get("type").and_then(Value::as_str) else {
@@ -2163,9 +2162,6 @@ impl AgentStream {
                     return;
                 };
                 match ptype {
-                    "task_started" | "turn_started" => {
-                        self.codex_overrides.possible = self.codex_overrides.current;
-                    }
                     "item_completed" => {
                         // Paginated rollouts identify the handler that won a name collision.
                         let Some(item) = payload.get("item") else {
@@ -5044,7 +5040,10 @@ mod tests {
             ("0.181.0", false),
             ("0.180.0-alpha.bad", false),
             ("0.180.0-preview.1", false),
-            ("0.150.0-alpha.1", false),
+            ("0.150.0-alpha.1", true),
+            ("0.150.0-alpha.12.1", true),
+            ("0.150.0-alpha.0", false),
+            ("0.181.0-alpha.033", false),
             ("unknown", false),
             ("1.0.0", false),
         ] {
