@@ -182,15 +182,122 @@ fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<Pat
 
 use thurm_config::hooks::safe_agy_session_id as safe_session_id;
 
+#[derive(Clone, Debug)]
+struct ToolInfo {
+    name: String,
+    codex_exec: CodexExecution,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CodexExecution {
+    Other,
+    CheckHeader,
+    Exit(i64),
+}
+
+// The default namespace reserves exec_command from 0.150.0-alpha.1 through
+// the latest checked registry, 0.181.0-alpha.33. Unknown builds stay ambiguous.
+fn codex_reserves_exec(version: &str) -> bool {
+    let number = |s: &str| {
+        if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let Some((minor, patch)) = version.strip_prefix("0.").and_then(|v| v.split_once('.')) else {
+        return false;
+    };
+    match (number(minor), patch.strip_prefix("0-alpha.")) {
+        (Some(150..=180), None) => number(patch).is_some(),
+        (Some(150..=180), Some(alpha)) => {
+            alpha.split('.').all(|n| number(n).is_some_and(|v| v > 0))
+        }
+        (Some(181), Some(alpha)) => matches!(number(alpha), Some(1..=33)),
+        _ => false,
+    }
+}
+
+/// Keep only the two possible collisions, never the client's entire tool schema.
+#[derive(Clone, Copy, Debug, Default)]
+struct CodexCommandOverrides {
+    exec_command: bool,
+    write_stdin: bool,
+    reserves_exec: bool,
+    paginated: bool,
+}
+
+impl CodexCommandOverrides {
+    fn from_session(meta: &Value) -> Self {
+        let mut overrides = Self {
+            reserves_exec: meta
+                .get("cli_version")
+                .and_then(Value::as_str)
+                .is_some_and(codex_reserves_exec),
+            paginated: meta.get("history_mode").and_then(Value::as_str) == Some("paginated"),
+            ..Self::default()
+        };
+        overrides.observe_catalog(meta.get("dynamic_tools"));
+        overrides
+    }
+
+    // Codex appends before flushing and publishing. Even a later turn can
+    // use the old router, so only durable call evidence resolves a collision.
+    fn observe_catalog(&mut self, catalog: Option<&Value>) {
+        let Some(tools) = catalog.and_then(Value::as_array) else {
+            return;
+        };
+        for tool in tools {
+            if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+                if matches!(
+                    tool.get("name").and_then(Value::as_str),
+                    Some("" | "functions")
+                ) && let Some(members) = tool.get("tools").and_then(Value::as_array)
+                {
+                    for member in members {
+                        self.register(member);
+                    }
+                }
+            } else if codex_default_namespace(tool) {
+                // Includes older flat definitions with an optional namespace field.
+                self.register(tool);
+            }
+        }
+    }
+
+    fn register(&mut self, tool: &Value) {
+        match tool.get("name").and_then(Value::as_str) {
+            Some("exec_command") => self.exec_command = true,
+            Some("write_stdin") => self.write_stdin = true,
+            _ => {}
+        }
+    }
+
+    fn is_builtin(self, name: &str) -> bool {
+        match name {
+            "exec_command" => self.reserves_exec || !self.exec_command,
+            // Paginated dynamic replies have their own completion. A real poll's
+            // CommandExecution belongs to the launch and cannot identify the poll.
+            "write_stdin" => self.paginated || !self.write_stdin,
+            _ => false,
+        }
+    }
+}
+
+fn codex_default_namespace(tool: &Value) -> bool {
+    tool.get("namespace")
+        .is_none_or(|ns| ns.is_null() || matches!(ns.as_str(), Some("" | "functions")))
+}
+
 /// Snapshot of parser state immediately before a JSONL line so [`AgentStream::page`] can
 /// seek near `before_seq` when scrolling past the in-memory tail window.
 #[derive(Clone, Debug)]
 struct StreamCheckpoint {
     seq_before: u64,
     offset: u64,
-    tool_names: HashMap<String, String>,
+    tool_names: HashMap<String, ToolInfo>,
     tool_names_order: VecDeque<String>,
     agy_pending_calls: VecDeque<(String, String)>,
+    codex_overrides: CodexCommandOverrides,
     codex_saw_response_assistant: bool,
 }
 
@@ -556,11 +663,12 @@ pub struct AgentStream {
     effective_checkpoint_stride: u64,
     max_checkpoints: usize,
     checkpoints: Vec<StreamCheckpoint>,
-    /// Maps tool call id -> tool name so subsequent tool results carry the tool name.
-    tool_names: HashMap<String, String>,
+    /// Pair results with their display name and Codex execution semantics by call ID.
+    tool_names: HashMap<String, ToolInfo>,
     tool_names_order: VecDeque<String>,
     /// FIFO queue of Antigravity `(call_id, name)` entries awaiting their matching `GENERIC` result.
     agy_pending_calls: VecDeque<(String, String)>,
+    codex_overrides: CodexCommandOverrides,
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
@@ -587,6 +695,7 @@ impl Default for AgentStream {
             tool_names_order: VecDeque::new(),
             agy_pending_calls: VecDeque::new(),
             codex_saw_response_assistant: false,
+            codex_overrides: CodexCommandOverrides::default(),
             acp_mode: false,
             media_store: AgentMediaStore::default(),
         }
@@ -621,14 +730,24 @@ impl AgentStream {
         self
     }
 
-    fn record_tool_name(&mut self, call_id: &str, name: &str) {
+    fn record_tool(&mut self, call_id: &str, name: &str, codex_exec: bool) {
         if call_id.is_empty() {
             return;
         }
         if !self.tool_names.contains_key(call_id) {
             self.tool_names_order.push_back(call_id.to_owned());
         }
-        self.tool_names.insert(call_id.to_owned(), name.to_owned());
+        self.tool_names.insert(
+            call_id.to_owned(),
+            ToolInfo {
+                name: name.to_owned(),
+                codex_exec: if codex_exec {
+                    CodexExecution::CheckHeader
+                } else {
+                    CodexExecution::Other
+                },
+            },
+        );
         while self.tool_names.len() > MAX_TOOL_NAMES {
             if let Some(old) = self.tool_names_order.pop_front() {
                 self.tool_names.remove(&old);
@@ -1027,6 +1146,7 @@ impl AgentStream {
             replay.tool_names_order = cp.tool_names_order.clone();
             replay.agy_pending_calls = cp.agy_pending_calls.clone();
             replay.codex_saw_response_assistant = cp.codex_saw_response_assistant;
+            replay.codex_overrides = cp.codex_overrides;
         }
         let mut reader = BufReader::new(f);
         let mut line = Vec::new();
@@ -1083,6 +1203,7 @@ impl AgentStream {
         self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
+        self.codex_overrides = CodexCommandOverrides::default();
         self.acp_mode = false;
         self.media_store.clear();
     }
@@ -1160,6 +1281,7 @@ impl AgentStream {
                             tool_names_order: self.tool_names_order.clone(),
                             agy_pending_calls: self.agy_pending_calls.clone(),
                             codex_saw_response_assistant: self.codex_saw_response_assistant,
+                            codex_overrides: self.codex_overrides,
                         });
                         if self.checkpoints.len() > self.max_checkpoints {
                             let last = self.checkpoints.len() - 1;
@@ -1390,7 +1512,8 @@ impl AgentStream {
                                     let raw = extract_tool_result_text(block.get("content"));
                                     let (output, truncated) =
                                         truncate_str(raw.trim(), MAX_RESULT_BYTES);
-                                    let name = self.tool_names.get(&call_id).cloned();
+                                    let name =
+                                        self.tool_names.get(&call_id).map(|t| t.name.clone());
                                     self.push_item(
                                         ts,
                                         AgentItemKind::ToolResult {
@@ -1510,7 +1633,7 @@ impl AgentStream {
                                 .unwrap_or("Tool")
                                 .to_owned();
                             let input = block.get("input").unwrap_or(&Value::Null);
-                            self.record_tool_name(&call_id, &name);
+                            self.record_tool(&call_id, &name, false);
                             let (summary, detail, is_diff) =
                                 format_tool_call(&name, input, effective_cwd);
                             self.push_kind(
@@ -1689,7 +1812,7 @@ impl AgentStream {
                                     .unwrap_or("Tool")
                                     .to_owned();
                                 let args = block.get("arguments").unwrap_or(&Value::Null);
-                                self.record_tool_name(&call_id, &name);
+                                self.record_tool(&call_id, &name, false);
                                 let (summary, detail, is_diff) = format_tool_call(&name, args, cwd);
                                 self.push_kind(
                                     ts,
@@ -1756,7 +1879,7 @@ impl AgentStream {
                     .get("toolName")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .or_else(|| self.tool_names.get(&call_id).cloned());
+                    .or_else(|| self.tool_names.get(&call_id).map(|t| t.name.clone()));
                 let is_error = msg
                     .get("isError")
                     .and_then(Value::as_bool)
@@ -1813,6 +1936,12 @@ impl AgentStream {
         let ts = parse_timestamp_ms(val.get("timestamp"));
 
         match rec_type {
+            "session_meta" => {
+                self.codex_overrides = CodexCommandOverrides::from_session(payload);
+            }
+            "dynamic_tools_updated" => {
+                self.codex_overrides.observe_catalog(payload.get("tools"));
+            }
             "response_item" => {
                 let Some(ptype) = payload.get("type").and_then(Value::as_str) else {
                     return;
@@ -1931,7 +2060,10 @@ impl AgentStream {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_owned();
-                        self.record_tool_name(&call_id, &name);
+                        let codex_exec = ptype == "function_call"
+                            && codex_default_namespace(payload)
+                            && self.codex_overrides.is_builtin(&name);
+                        self.record_tool(&call_id, &name, codex_exec);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
                         let parsed_args = match raw_args {
                             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
@@ -1959,7 +2091,8 @@ impl AgentStream {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let name = self.tool_names.get(&call_id).cloned();
+                        let tool = self.tool_names.get(&call_id);
+                        let name = tool.map(|t| t.name.clone());
                         let mut result_images = Vec::new();
                         let parsed_output_array = payload
                             .get("output")
@@ -1997,6 +2130,15 @@ impl AgentStream {
                             }
                             _ => extract_tool_result_text(payload.get("output")),
                         };
+                        let is_error = ptype == "function_call_output"
+                            && tool.is_some_and(|t| match t.codex_exec {
+                                CodexExecution::Other => false,
+                                CodexExecution::Exit(code) => code != 0,
+                                CodexExecution::CheckHeader => payload
+                                    .get("output")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(codex_exec_failed),
+                            });
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2004,7 +2146,7 @@ impl AgentStream {
                                 call_id,
                                 name,
                                 output,
-                                is_error: false,
+                                is_error,
                                 truncated,
                             },
                             result_images,
@@ -2020,6 +2162,26 @@ impl AgentStream {
                     return;
                 };
                 match ptype {
+                    "item_completed" => {
+                        // Paginated rollouts identify the handler that won a name collision.
+                        let Some(item) = payload.get("item") else {
+                            return;
+                        };
+                        if let Some(id) = item.get("id").and_then(Value::as_str)
+                            && let Some(tool) = self.tool_names.get_mut(id)
+                        {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("CommandExecution") => {
+                                    tool.codex_exec = item
+                                        .get("exit_code")
+                                        .and_then(Value::as_i64)
+                                        .map_or(CodexExecution::CheckHeader, CodexExecution::Exit);
+                                }
+                                Some("DynamicToolCall") => tool.codex_exec = CodexExecution::Other,
+                                _ => {}
+                            }
+                        }
+                    }
                     "agent_message" if !self.codex_saw_response_assistant => {
                         if let Some(msg) = payload.get("message").and_then(Value::as_str) {
                             let trimmed = msg.trim();
@@ -2379,7 +2541,7 @@ impl AgentStream {
                         .unwrap_or("tool")
                         .to_owned();
                     let input = val.get("input").unwrap_or(&Value::Null);
-                    self.record_tool_name(&call_id, &name);
+                    self.record_tool(&call_id, &name, false);
                     let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
                     self.push_kind(
                         ts,
@@ -2405,7 +2567,7 @@ impl AgentStream {
                         .get("tool")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
-                        .or_else(|| self.tool_names.get(&call_id).cloned());
+                        .or_else(|| self.tool_names.get(&call_id).map(|t| t.name.clone()));
                     let is_error = val
                         .get("isError")
                         .and_then(Value::as_bool)
@@ -2631,7 +2793,7 @@ impl AgentStream {
                         && (call_id.is_empty() || !self.tool_names.contains_key(&call_id)));
                 if emit_call {
                     let input = state.get("input").unwrap_or(&Value::Null);
-                    self.record_tool_name(&call_id, &name);
+                    self.record_tool(&call_id, &name, false);
                     let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
                     let call_ts =
                         parse_timestamp_ms(state.get("time").and_then(|t| t.get("start"))).or(ts);
@@ -2806,6 +2968,20 @@ fn clean_user_prompt(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn codex_exec_failed(output: &str) -> bool {
+    let mut lines = output.lines();
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("Chunk ID: ") {
+        first = lines.next().unwrap_or_default();
+    }
+    first.starts_with("Wall time: ")
+        && lines
+            .next()
+            .and_then(|line| line.strip_prefix("Process exited with code "))
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code != 0)
+}
+
 fn clean_codex_user_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2903,24 +3079,16 @@ fn format_tool_call(
                 }
             }
         }
-        "edit" | "edit_file" | "multiedit" => {
-            let path = str_field(&["file_path", "filePath", "path", "Path"])
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "replace_file_content"
+        | "multi_replace_file_content" => {
+            let path = str_field(&["file_path", "filePath", "path", "Path", "TargetFile"])
                 .map(|p| short_path(p, cwd))
                 .unwrap_or_default();
-            let old = input
-                .get("old_string")
-                .or_else(|| input.get("oldString"))
-                .or_else(|| input.get("Target"))
-                .and_then(Value::as_str);
-            let new = input
-                .get("new_string")
-                .or_else(|| input.get("newString"))
-                .or_else(|| input.get("Replacement"))
-                .and_then(Value::as_str);
-            if let (Some(old), Some(new)) = (old, new) {
-                let diff = format_edit_diff(old, new);
-                let (detail, _) = truncate_str(&diff, MAX_DETAIL_BYTES);
-                return (path, Some(detail), true);
+            if let Some(diff) = format_edit_diff(input) {
+                return (path, Some(diff), true);
             }
             if !path.is_empty() {
                 return (path, None, false);
@@ -2941,16 +3109,19 @@ fn format_tool_call(
                 return (file, Some(detail), true);
             }
         }
-        "write" | "write_file" => {
-            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
+        "write" | "write_file" | "write_to_file" => {
+            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path", "TargetFile"])
+            {
                 let summary = short_path(path, cwd);
-                let detail = str_field(&["content", "Content"])
+                let detail = str_field(&["content", "Content", "CodeContent"])
                     .map(|c| truncate_str(c, MAX_DETAIL_BYTES).0);
                 return (summary, detail, false);
             }
         }
-        "read" | "read_file" => {
-            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
+        "read" | "read_file" | "view_file" => {
+            if let Some(path) =
+                str_field(&["file_path", "filePath", "path", "Path", "AbsolutePath"])
+            {
                 return (short_path(path, cwd), None, false);
             }
         }
@@ -3009,22 +3180,56 @@ fn format_tool_call(
     (String::new(), None, false)
 }
 
-fn format_edit_diff(old: &str, new: &str) -> String {
-    let mut out = String::new();
-    for line in old.lines() {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
+fn format_edit_diff(input: &Value) -> Option<String> {
+    // A single Claude, Pi or Antigravity call may contain several replacements.
+    let edits = input
+        .get("edits")
+        .or_else(|| input.get("ReplacementChunks"))
+        .and_then(Value::as_array)
+        .map_or(std::slice::from_ref(input), Vec::as_slice);
+    if edits.is_empty() {
+        return None;
     }
-    for line in new.lines() {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
+    let mut out = String::new();
+    'edits: for edit in edits {
+        let field = |keys: &[&str]| keys.iter().find_map(|key| edit.get(*key)?.as_str());
+        let old = field(&[
+            "old_string",
+            "oldString",
+            "oldText",
+            "Target",
+            "TargetContent",
+        ])?;
+        let new = field(&[
+            "new_string",
+            "newString",
+            "newText",
+            "Replacement",
+            "ReplacementContent",
+        ])?;
+        if !out.is_empty() {
+            out.push_str("@@\n");
+            if out.len() >= MAX_DETAIL_BYTES {
+                break;
+            }
+        }
+        for (prefix, text) in [('-', old), ('+', new)] {
+            for line in text.lines() {
+                out.push(prefix);
+                let remaining = MAX_DETAIL_BYTES.saturating_sub(out.len());
+                out.push_str(&line[..line.floor_char_boundary(remaining)]);
+                if line.len() >= remaining {
+                    break 'edits;
+                }
+                out.push('\n');
+            }
+        }
     }
     if out.ends_with('\n') {
         out.pop();
     }
-    out
+    out.truncate(out.floor_char_boundary(MAX_DETAIL_BYTES));
+    Some(out)
 }
 
 fn short_path(path: &str, cwd: Option<&str>) -> String {
@@ -4570,6 +4775,437 @@ mod tests {
         assert!(!oldest.has_more);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codex_exit_status_comes_only_from_the_execution_header() {
+        assert!(codex_exec_failed(
+            "Wall time: 1.0000 seconds\nProcess exited with code 1\nOutput:"
+        ));
+        for status in ["Process exited with code 0", "Process running with session ID 42"] {
+            assert!(!codex_exec_failed(&format!(
+                "Wall time: 1.0000 seconds\n{status}\nOutput:\nProcess exited with code 1"
+            )));
+        }
+    }
+
+    #[test]
+    fn provider_turns_match_across_live_deltas_and_checkpoint_pages() {
+        for (kind, user, progress_and_call, result, reply) in [
+            (
+                "claude",
+                r#"{"type":"user","message":{"role":"user","content":"Run tests"}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"test failed","is_error":true}]}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Tests failed."}]}}"#,
+            ),
+            (
+                "pi",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Run tests"}]}}"#,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Checking"},{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"cargo test"}}]}}"#,
+                r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","content":[{"type":"text","text":"test failed"}],"isError":true}}"#,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Tests failed."}]}}"#,
+            ),
+            (
+                "agy",
+                r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>Run tests</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"Checking","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#,
+                r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"Command exited with code 101.\n\nCommand output:\ntest failed"}"#,
+                r#"{"step_index":3,"type":"PLANNER_RESPONSE","content":"Tests failed."}"#,
+            ),
+            (
+                "codex",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking"}]}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"Chunk ID: abc123\nWall time: 0.1234 seconds\nProcess exited with code 101\nOriginal token count: 2\nOutput:\ntest failed"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Tests failed."}]}}"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{kind}.jsonl"));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            let source = Some(TranscriptSource {
+                agent_kind: kind.into(),
+                session_id: Some("session".into()),
+                path: path.clone(),
+            });
+            let mut stream = AgentStream::with_limits(1, 1);
+            writeln!(file, "{user}").unwrap();
+            let first = stream.sync_v2(1, source.clone(), None).unwrap();
+            assert!(first.reset && first.supported);
+            assert!(
+                matches!(&first.items[0].kind, AgentItemKind::User { text } if text == "Run tests"),
+                "{kind}"
+            );
+
+            write!(file, "{progress_and_call}\n{result}").unwrap();
+            let progress = stream.sync_v2(1, source.clone(), None).unwrap();
+            assert!(!progress.reset);
+            assert_eq!(progress.items.len(), 2, "{kind}");
+            assert!(
+                matches!(&progress.items[0].kind, AgentItemKind::Assistant { text } if text == "Checking")
+            );
+            let AgentItemKind::ToolCall {
+                call_id,
+                name,
+                summary,
+                ..
+            } = &progress.items[1].kind
+            else {
+                panic!("missing {kind} tool call");
+            };
+            assert_eq!(summary, "cargo test");
+
+            writeln!(file, "\n{reply}").unwrap();
+            let (legacy, live) = stream.sync_v1_v2(1, source.clone(), None).unwrap();
+            assert!(!live.reset && !legacy.reset);
+            assert_eq!(live.total_items, 5);
+            assert_eq!(live.items.len(), 2);
+            assert_eq!(legacy.items[0].kind, live.items[0].kind);
+            assert!(
+                matches!(
+                    &live.items[0].kind,
+                    AgentItemKind::ToolResult { call_id: id, name: Some(tool), output, is_error: true, .. }
+                    if id == call_id && tool == name && output.ends_with("test failed")
+                ),
+                "{kind}: {:?}",
+                live.items[0]
+            );
+            assert!(
+                matches!(&live.items[1].kind, AgentItemKind::Assistant { text } if text == "Tests failed.")
+            );
+            assert!(stream.sync_v2(1, source, None).is_none());
+
+            let previous = stream.page_v2(1, Some(live.items[1].seq), Some(1), None);
+            assert!(previous.has_more);
+            assert_eq!(previous.items, live.items[..1], "{kind}");
+            let start = stream.page_v2(1, Some(previous.items[0].seq), Some(3), None);
+            assert!(!start.has_more);
+            assert_eq!(
+                start.items,
+                [first.items, progress.items].concat(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_exit_status_requires_a_builtin_call_even_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("session".into()),
+            path,
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        file.write_all(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}
+"#).unwrap();
+        assert!(stream.sync_v2(1, Some(source.clone()), None).unwrap().reset);
+        file.write_all(br#"{"type":"response_item","payload":{"type":"function_call","namespace":"","name":"exec_command","call_id":"start","arguments":{"cmd":"cargo test"}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"start","output":"Wall time: 0.1 seconds\nProcess running with session ID 42\nOutput:\n"}}
+{"type":"response_item","payload":{"type":"function_call","namespace":"functions","name":"write_stdin","call_id":"poll","arguments":{"session_id":42,"chars":""}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\ntest failed"}}
+{"type":"response_item","payload":{"type":"function_call","namespace":"client","name":"exec_command","call_id":"client"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"write_stdin","call_id":"custom"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"custom","output":"Wall time: 1 second\nProcess exited with code 101\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}
+"#).unwrap();
+        let live = stream.sync_v2(1, Some(source), None).unwrap();
+        assert_eq!(live.items.len(), 9);
+        for (i, (id, tool, failed)) in [
+            ("start", "exec_command", false),
+            ("poll", "write_stdin", true),
+            ("client", "exec_command", false),
+            ("custom", "write_stdin", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = &live.items[2 * i];
+            let result = &live.items[2 * i + 1];
+            assert!(
+                matches!(&call.kind, AgentItemKind::ToolCall { call_id, name, .. }
+                if call_id == id && name == tool)
+            );
+            assert!(
+                matches!(&result.kind, AgentItemKind::ToolResult { call_id, name: Some(name), is_error, .. }
+                if call_id == id && name == tool && *is_error == failed),
+                "{:?}",
+                result.kind
+            );
+            let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
+            assert_eq!(page.items, std::slice::from_ref(result));
+        }
+    }
+
+    #[test]
+    fn provider_file_tools_keep_the_edited_path_and_diff() {
+        use serde_json::json;
+
+        for (name, input) in [
+            (
+                "Edit",
+                json!({"file_path": "/repo/src/a.rs", "old_string": "before", "new_string": "after"}),
+            ),
+            (
+                "edit",
+                json!({"path": "src/a.rs", "oldText": "before", "newText": "after"}),
+            ),
+            (
+                "edit_file",
+                json!({"Path": "/repo/src/a.rs", "Target": "before", "Replacement": "after"}),
+            ),
+            (
+                "replace_file_content",
+                json!({"TargetFile": "/repo/src/a.rs", "TargetContent": "before", "ReplacementContent": "after"}),
+            ),
+            (
+                "multi_replace_file_content",
+                json!({"TargetFile": "/repo/src/a.rs", "ReplacementChunks": [{"TargetContent": "before", "ReplacementContent": "after"}]}),
+            ),
+            (
+                "edit",
+                json!({"path": "src/a.rs", "edits": [{"oldText": "before", "newText": "after"}]}),
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path": "/repo/src/a.rs", "edits": [{"old_string": "before", "new_string": "after"}]}),
+            ),
+            (
+                "apply_patch",
+                json!(
+                    "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-before\n+after\n*** End Patch"
+                ),
+            ),
+        ] {
+            let (path, detail, is_diff) = format_tool_call(name, &input, Some("/repo"));
+            assert_eq!(path, "src/a.rs", "{name}");
+            assert!(
+                is_diff && detail.unwrap().contains("-before\n+after"),
+                "{name}"
+            );
+        }
+        let edits = json!({"path": "a.rs", "edits": [
+            {"oldText": "a", "newText": ""}, {"oldText": "b", "newText": "c"}
+        ]});
+        let (_, detail, is_diff) = format_tool_call("edit", &edits, None);
+        assert!(is_diff && detail.unwrap().ends_with("-b\n+c"));
+        let write = json!({"TargetFile": "/repo/a.rs", "CodeContent": "hello"});
+        assert_eq!(
+            format_tool_call("write_to_file", &write, Some("/repo")),
+            ("a.rs".into(), Some("hello".into()), false)
+        );
+        let read = json!({"AbsolutePath": "/repo/a.rs", "Description": "check"});
+        assert_eq!(
+            format_tool_call("view_file", &read, Some("/repo")).0,
+            "a.rs"
+        );
+        let large = json!({"oldText": "🍏".repeat(MAX_DETAIL_BYTES), "newText": ""});
+        let detail = format_edit_diff(&large).unwrap();
+        assert!(detail.len() <= MAX_DETAIL_BYTES && detail.starts_with("-🍏"));
+        assert!(format_edit_diff(&json!({"edits": []})).is_none());
+        assert!(format_edit_diff(&json!({"edits": [{"newText": "partial"}]})).is_none());
+    }
+
+    #[test]
+    fn codex_command_overrides_respect_flat_and_grouped_namespaces() {
+        let flat = serde_json::json!([
+            {"name": "exec_command", "namespace": null},
+            {"name": "write_stdin", "namespace": "client"}
+        ]);
+        let overrides =
+            CodexCommandOverrides::from_session(&serde_json::json!({"dynamic_tools": flat}));
+        assert!(!overrides.is_builtin("exec_command"));
+        assert!(overrides.is_builtin("write_stdin"));
+        let grouped = serde_json::json!([
+            {"type": "namespace", "name": "functions", "tools": [
+                {"type": "function", "name": "exec_command"},
+                {"type": "function", "name": "write_stdin"}
+            ]}
+        ]);
+        let mut meta = serde_json::json!({"dynamic_tools": grouped});
+        for (version, reserved) in [
+            ("0.149.0", false),
+            ("0.150.0", true),
+            ("0.180.0", true),
+            ("0.151.0-alpha.1", true),
+            ("0.180.0-alpha.1", true),
+            ("0.181.0-alpha.1", true),
+            ("0.181.0-alpha.33", true),
+            ("0.181.0-alpha.34", false),
+            ("0.181.0", false),
+            ("0.180.0-alpha.bad", false),
+            ("0.180.0-preview.1", false),
+            ("0.150.0-alpha.1", true),
+            ("0.150.0-alpha.12.1", true),
+            ("0.150.0-alpha.0", false),
+            ("0.181.0-alpha.033", false),
+            ("unknown", false),
+            ("1.0.0", false),
+        ] {
+            meta["cli_version"] = version.into();
+            let overrides = CodexCommandOverrides::from_session(&meta);
+            assert_eq!(overrides.is_builtin("exec_command"), reserved, "{version}");
+            assert!(!overrides.is_builtin("write_stdin"));
+        }
+    }
+
+    fn check_codex_rollout(records: &str, expected: &[(&str, &str, bool)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("client".into()),
+            path,
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        let mut live = Vec::new();
+        for line in records.lines() {
+            writeln!(file, "{line}").unwrap();
+            if let Some(delta) = stream.sync_v2(1, Some(source.clone()), None) {
+                live.extend(delta.items);
+            }
+        }
+        assert_eq!(live.len(), expected.len() * 2 + 1);
+        for (result, &(id, tool, failed)) in live.iter().skip(1).step_by(2).zip(expected) {
+            assert!(
+                matches!(&result.kind, AgentItemKind::ToolResult { call_id, name: Some(name), is_error, .. }
+                    if call_id == id && name == tool && *is_error == failed),
+                "{:?}",
+                result.kind
+            );
+            let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
+            assert_eq!(page.items, std::slice::from_ref(result));
+        }
+    }
+
+    #[test]
+    fn codex_tagged_client_command_before_name_reservation() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.145.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{}}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[("client", "exec_command", false)],
+        );
+    }
+
+    #[test]
+    fn codex_paginated_poll_uses_the_launch_completion_id() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"shadowed"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"shadowed","command":["sh","-c","false"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_startup","status":"failed","exit_code":1}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"shadowed","output":"[truncated]"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 2; exit 1\",\"yield_time_ms\":100}","call_id":"launch"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"launch","output":"Chunk ID: abc123\nWall time: 0.1000 seconds\nProcess running with session ID 42\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"launch","command":["sh","-c","sleep 2; exit 1"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_startup","status":"failed","exit_code":1,"process_id":"42"}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
+                ("shadowed", "exec_command", true),
+                ("launch", "exec_command", false),
+                ("poll", "write_stdin", true),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_paginated_dynamic_poll_ignores_exit_header() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"DynamicToolCall","id":"client","tool":"write_stdin","arguments":{"session_id":42,"chars":""},"status":"completed","success":true,"content_items":[{"type":"inputText","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[("client", "write_stdin", false)],
+        );
+    }
+
+    #[test]
+    fn codex_legacy_clear_can_race_turn_start_or_sampling() {
+        let start = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}"#;
+        let clear = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}"#;
+        let rollout = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{events}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"next"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#;
+        for events in [format!("{start}\n{clear}"), format!("{clear}\n{start}")] {
+            check_codex_rollout(
+                &rollout.replace("{events}", &events),
+                &[
+                    ("client", "write_stdin", false),
+                    ("poll", "write_stdin", false),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reserved_command_keeps_legacy_exit_status() {
+        let rollout = r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"reserved"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"reserved","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"blocks"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"blocks","output":[{"type":"input_text","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#;
+        for version in ["0.180.0", "0.181.0-alpha.33"] {
+            check_codex_rollout(
+                &rollout.replace("0.180.0", version),
+                &[
+                    ("reserved", "exec_command", true),
+                    ("blocks", "exec_command", false),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn codex_legacy_catalog_changes_preserve_in_flight_and_ambiguous_calls() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"before"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"before","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"late"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"late","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"pending"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"namespace","name":"client","description":"Client","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"pending","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"replaced"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"replaced"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"replaced","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"replaced"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"cleared"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"cleared"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"cleared","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
+                ("before", "write_stdin", true),
+                ("late", "write_stdin", false),
+                ("pending", "write_stdin", false),
+                ("replaced", "write_stdin", false),
+                ("cleared", "write_stdin", false),
+            ],
+        );
     }
 
     #[test]
