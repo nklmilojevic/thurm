@@ -945,11 +945,16 @@ final class AgentStreamStore: ObservableObject {
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         let previousAgent = lastKnownPaneInfo[key]?.agent
-        acpNoticeHistory[key]?.confirmPaneChange(from: previousAgent?.sessionId, to: info.agent?.sessionId)
+        let refresh = acpNoticeHistory[key]?.confirmPaneChange(
+            from: previousAgent?.sessionId, to: info.agent?.sessionId
+        )
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {
             paneInfoEpoch[key] = connectionEpoch(key.host)
+            if let refresh, let agent = info.agent {
+                refreshAcpState(for: key, agentKind: agent.kind, request: refresh)
+            }
         }
         paneInfoRevision[key, default: 0] &+= 1
         if info.agent?.status != .working, pendingDeltas[key] != nil {
@@ -1603,9 +1608,30 @@ final class AgentStreamStore: ObservableObject {
         acpStates[pane]
     }
 
+    private func refreshAcpState(for pane: PaneKey, agentKind: String, request: AcpNoticeHistory.Refresh) {
+        // A transcript subscription would also mark an unseen pane as read.
+        let epoch = connectionEpoch(pane.host)
+        sendAcpExtResult(
+            pane: pane, method: "acp.state",
+            params: ["pane": pane.number, "session_id": request.sessionId]
+        ) { [weak self] payload, error in
+            guard let self, self.isConnected(pane.host), self.connectionEpoch(pane.host) == epoch,
+                  let agent = self.lastKnownPaneInfo[pane]?.agent, agent.kind == agentKind,
+                  agent.sessionId == request.sessionId,
+                  let state = self.acpNoticeHistory[pane]?.recoveredState(
+                      for: request, pane: pane.id, agent: agent.kind, permission: agent.permission,
+                      response: payload.flatMap { AcpSessionState(json: $0) }, error: error
+                  ) else { return }
+            self.applyAcpState(state, for: pane)
+        }
+    }
+
     func recordAcpState(host: String, payload: [String: Any]) {
         guard let state = AcpSessionState(json: payload) else { return }
-        let key = PaneKey(host, state.pane)
+        applyAcpState(state, for: PaneKey(host, state.pane))
+    }
+
+    private func applyAcpState(_ state: AcpSessionState, for key: PaneKey) {
         guard acpNoticeHistory[key, default: AcpNoticeHistory()].accept(state) else { return }
         if state.closed {
             acpStates.removeValue(forKey: key)

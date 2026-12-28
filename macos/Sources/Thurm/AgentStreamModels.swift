@@ -3140,23 +3140,46 @@ struct AcpSubagentInfo: Equatable, Hashable, Sendable, Identifiable {
 /// sessions for this connection even after the transcript has caught up. A genuine
 /// return to a retired ID must first be observed in the pane or transcript.
 struct AcpNoticeHistory {
+    struct Refresh: Sendable {
+        let sessionId: String
+        fileprivate let token = UUID()
+    }
+
     private var current: String?
     private var currentClosed = false
     private var retired: [String] = []
+    private var needsRefresh = false
+    private var inFlight: UUID?
+    private var afterClose: AcpSessionState?
 
     mutating func accept(_ notice: AcpSessionState) -> Bool {
-        guard let id = notice.sessionId else { return true }
-        guard !retired.contains(id) else { return false }
-        if notice.closed {
-            if id == current { currentClosed = true }
-        } else {
-            guard !currentClosed || id != current else { return false }
-            activate(id)
+        if let id = notice.sessionId,
+           retired.contains(id) || (currentClosed && id == current && !notice.closed) {
+            // A notice can overtake both PaneInfo updates. Never apply it on
+            // its own. Retain at most one candidate for pre-acp.state hosts.
+            if currentClosed, !notice.closed { afterClose = notice }
+            if notice.closed, afterClose?.sessionId == id { afterClose = nil }
+            return false
+        }
+        inFlight = nil
+        needsRefresh = false
+        afterClose = nil
+        if let id = notice.sessionId {
+            if notice.closed {
+                if id == current { currentClosed = true }
+            } else {
+                activate(id)
+            }
         }
         return true
     }
 
-    mutating func confirmPaneChange(from previous: String?, to next: String?) {
+    @discardableResult
+    mutating func confirmPaneChange(from previous: String?, to next: String?) -> Refresh? {
+        if inFlight != nil, next != current {
+            inFlight = nil
+            afterClose = nil
+        }
         // Closing clears the agent before the next PaneInfo. Only a matching
         // close lets us bridge that gap, never an old transcript or notice.
         if currentClosed, previous == nil || previous == current, let next, !next.isEmpty {
@@ -3164,6 +3187,12 @@ struct AcpNoticeHistory {
         } else {
             confirmChange(from: previous, to: next)
         }
+        // A transcript reset may already have confirmed this transition.
+        guard needsRefresh, let next, next == current, !currentClosed else { return nil }
+        let request = Refresh(sessionId: next)
+        needsRefresh = false
+        inFlight = request.token
+        return request
     }
 
     mutating func confirmChange(from previous: String?, to next: String?) {
@@ -3172,7 +3201,31 @@ struct AcpNoticeHistory {
         activate(next)
     }
 
+    mutating func recoveredState(
+        for request: Refresh, pane: UInt64, agent: String, permission: UInt64?,
+        response: AcpSessionState?, error: String?
+    ) -> AcpSessionState? {
+        guard inFlight == request.token else { return nil }
+        inFlight = nil
+        defer { afterClose = nil }
+        // A legacy daemon can lack the read method. Only its explicit unknown
+        // method response permits a confirmed, post-close event as a fallback.
+        let state: AcpSessionState?
+        switch error {
+        case nil: state = response
+        case #"unknown method "acp.state""#: state = afterClose
+        default: return nil
+        }
+        guard let state, !state.closed, !currentClosed, current == request.sessionId,
+              state.sessionId == request.sessionId, state.pane == pane,
+              !agent.isEmpty, state.agent == agent, state.pendingPermissionId == permission else { return nil }
+        return state
+    }
+
     private mutating func activate(_ id: String) {
+        inFlight = nil
+        needsRefresh = retired.contains(id) || (currentClosed && id == current)
+        if afterClose?.sessionId != id { afterClose = nil }
         currentClosed = false
         guard id != current else { return }
         retired.removeAll { $0 == id }

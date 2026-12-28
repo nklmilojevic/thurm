@@ -389,6 +389,124 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertTrue(history.accept(second))
     }
 
+    func testAcpRefreshWaitsForMetadataWhenStreamCaughtUpFirst() throws {
+        var history = AcpNoticeHistory()
+        let a = AcpSessionState(pane: 7, agent: "pi", sessionId: "a")
+        let b = AcpSessionState(pane: 7, agent: "pi", sessionId: "b")
+        XCTAssertTrue(history.accept(a))
+        XCTAssertTrue(history.accept(b))
+        XCTAssertTrue(history.accept(AcpSessionState(pane: 7, agent: "pi", sessionId: "b", closed: true)))
+        XCTAssertFalse(history.accept(a))
+        history.confirmChange(from: "b", to: "a")
+        XCTAssertNil(history.confirmPaneChange(from: "b", to: nil))
+        let request = try XCTUnwrap(history.confirmPaneChange(from: nil, to: "a"))
+        XCTAssertNil(history.confirmPaneChange(from: "a", to: "a"))
+        let snapshot = AcpSessionState(pane: 7, agent: "pi", sessionId: "a", turnId: "live")
+        XCTAssertEqual(history.recoveredState(
+            for: request, pane: 7, agent: "pi", permission: nil, response: snapshot, error: nil
+        ), snapshot)
+        XCTAssertNil(history.recoveredState(
+            for: request, pane: 7, agent: "pi", permission: nil, response: a, error: nil
+        ))
+    }
+
+    func testLegacyAcpResumeRequiresPostCloseNoticeAndMatchingPermission() throws {
+        let unsupported = #"unknown method "acp.state""#
+        func read(_ error: String?, permission: UInt64?, postClose: Bool = true) throws -> AcpSessionState? {
+            var history = AcpNoticeHistory()
+            let a = AcpSessionState(pane: 7, agent: "pi", sessionId: "a", pendingPermissionId: 8)
+            XCTAssertTrue(history.accept(a))
+            XCTAssertTrue(history.accept(AcpSessionState(pane: 7, agent: "pi", sessionId: "b")))
+            XCTAssertFalse(history.accept(a))
+            XCTAssertTrue(history.accept(AcpSessionState(pane: 7, agent: "pi", sessionId: "b", closed: true)))
+            if postClose { XCTAssertFalse(history.accept(a)) }
+            let request = try XCTUnwrap(history.confirmPaneChange(from: nil, to: "a"))
+            return history.recoveredState(
+                for: request, pane: 7, agent: "pi", permission: permission, response: nil, error: error
+            )
+        }
+        XCTAssertEqual(try read(unsupported, permission: 8)?.sessionId, "a")
+        XCTAssertNil(try read(unsupported, permission: 8, postClose: false))
+        XCTAssertNil(try read(unsupported, permission: 9))
+        XCTAssertNil(try read("acp.state is not permitted for this client", permission: 8))
+        XCTAssertNil(try read(nil, permission: 8))
+    }
+
+    @MainActor
+    func testEarlyResumeRefreshNeedsMatchingConnectionAndNoNewerNotice() throws {
+        let store = AgentStreamStore.shared
+        let host = "acp-early-\(UUID().uuidString)"
+        let pane = PaneKey(host, 77)
+        let oldRequest = store.requestAsync
+        let oldConnection = store.isConnected
+        let oldEpoch = store.connectionEpoch
+        defer {
+            store.clearHost(host)
+            store.requestAsync = oldRequest
+            store.isConnected = oldConnection
+            store.connectionEpoch = oldEpoch
+        }
+        var epoch = 1
+        store.isConnected = { $0 == host }
+        store.connectionEpoch = { _ in epoch }
+        var reads: [@MainActor @Sendable (Any?) -> Void] = []
+        store.requestAsync = { request, target, _, reply in
+            XCTAssertEqual(target, host)
+            let ext = (request as? [String: Any])?["Ext"] as? [String: Any]
+            XCTAssertEqual(ext?["method"] as? String, "acp.state")
+            let data = Data((ext?["params"] as? String ?? "").utf8)
+            let params = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            XCTAssertEqual(params?["pane"] as? Int, 77)
+            XCTAssertEqual(params?["session_id"] as? String, "a")
+            reads.append(reply)
+        }
+        func info(_ id: String?) throws {
+            var payload: [String: Any] = ["id": 77, "title": "Claude", "alive": true]
+            if let id {
+                payload["agent"] = ["kind": "claude", "name": "Claude", "status": "Idle", "session_id": id]
+            }
+            store.notePaneInfoUpdated(try XCTUnwrap(PaneInfo(json: payload, host: host)))
+        }
+        func notice(_ id: String, closed: Bool = false, turn: String = "early") {
+            store.recordAcpState(host: host, payload: [
+                "pane": 77, "agent": "claude", "session_id": id, "closed": closed, "turn_id": turn,
+            ])
+        }
+        func resume(_ from: String) throws {
+            try info(from)
+            notice(from)
+            // High priority notices can overtake both pane updates.
+            notice(from, closed: true)
+            notice("a")
+            XCTAssertNil(store.acpState(for: pane))
+            try info(nil)
+            try info("a")
+            try info("a")
+        }
+        let reply = ["Text": #"{"pane":77,"agent":"claude","session_id":"a","turn_id":"fresh"}"#]
+        try info("a")
+        notice("a")
+        try resume("b")
+        XCTAssertEqual(reads.count, 1)
+        try XCTUnwrap(reads.first)(reply)
+        XCTAssertEqual(store.acpState(for: pane)?.turnId, "fresh")
+
+        try resume("c")
+        notice("a", turn: "newer")
+        try XCTUnwrap(reads.last)(reply)
+        XCTAssertEqual(store.acpState(for: pane)?.turnId, "newer")
+
+        try resume("d")
+        let stale = try XCTUnwrap(reads.last)
+        try resume("e")
+        stale(reply)
+        XCTAssertNil(store.acpState(for: pane))
+        epoch += 1
+        try XCTUnwrap(reads.last)(reply)
+        XCTAssertNil(store.acpState(for: pane))
+        XCTAssertEqual(reads.count, 4)
+    }
+
     @MainActor
     func testAcpResumeAfterAgentlessPaneWithoutTranscript() throws {
         let store = AgentStreamStore.shared
