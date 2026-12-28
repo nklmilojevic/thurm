@@ -182,13 +182,19 @@ fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<Pat
 
 use thurm_config::hooks::safe_agy_session_id as safe_session_id;
 
+#[derive(Clone, Debug)]
+struct ToolInfo {
+    name: String,
+    codex_exec: bool,
+}
+
 /// Snapshot of parser state immediately before a JSONL line so [`AgentStream::page`] can
 /// seek near `before_seq` when scrolling past the in-memory tail window.
 #[derive(Clone, Debug)]
 struct StreamCheckpoint {
     seq_before: u64,
     offset: u64,
-    tool_names: HashMap<String, String>,
+    tool_names: HashMap<String, ToolInfo>,
     tool_names_order: VecDeque<String>,
     agy_pending_calls: VecDeque<(String, String)>,
     codex_saw_response_assistant: bool,
@@ -556,8 +562,8 @@ pub struct AgentStream {
     effective_checkpoint_stride: u64,
     max_checkpoints: usize,
     checkpoints: Vec<StreamCheckpoint>,
-    /// Maps tool call id -> tool name so subsequent tool results carry the tool name.
-    tool_names: HashMap<String, String>,
+    /// Pair results with their display name and Codex execution semantics by call ID.
+    tool_names: HashMap<String, ToolInfo>,
     tool_names_order: VecDeque<String>,
     /// FIFO queue of Antigravity `(call_id, name)` entries awaiting their matching `GENERIC` result.
     agy_pending_calls: VecDeque<(String, String)>,
@@ -621,14 +627,20 @@ impl AgentStream {
         self
     }
 
-    fn record_tool_name(&mut self, call_id: &str, name: &str) {
+    fn record_tool(&mut self, call_id: &str, name: &str, codex_exec: bool) {
         if call_id.is_empty() {
             return;
         }
         if !self.tool_names.contains_key(call_id) {
             self.tool_names_order.push_back(call_id.to_owned());
         }
-        self.tool_names.insert(call_id.to_owned(), name.to_owned());
+        self.tool_names.insert(
+            call_id.to_owned(),
+            ToolInfo {
+                name: name.to_owned(),
+                codex_exec,
+            },
+        );
         while self.tool_names.len() > MAX_TOOL_NAMES {
             if let Some(old) = self.tool_names_order.pop_front() {
                 self.tool_names.remove(&old);
@@ -1390,7 +1402,8 @@ impl AgentStream {
                                     let raw = extract_tool_result_text(block.get("content"));
                                     let (output, truncated) =
                                         truncate_str(raw.trim(), MAX_RESULT_BYTES);
-                                    let name = self.tool_names.get(&call_id).cloned();
+                                    let name =
+                                        self.tool_names.get(&call_id).map(|t| t.name.clone());
                                     self.push_item(
                                         ts,
                                         AgentItemKind::ToolResult {
@@ -1510,7 +1523,7 @@ impl AgentStream {
                                 .unwrap_or("Tool")
                                 .to_owned();
                             let input = block.get("input").unwrap_or(&Value::Null);
-                            self.record_tool_name(&call_id, &name);
+                            self.record_tool(&call_id, &name, false);
                             let (summary, detail, is_diff) =
                                 format_tool_call(&name, input, effective_cwd);
                             self.push_kind(
@@ -1689,7 +1702,7 @@ impl AgentStream {
                                     .unwrap_or("Tool")
                                     .to_owned();
                                 let args = block.get("arguments").unwrap_or(&Value::Null);
-                                self.record_tool_name(&call_id, &name);
+                                self.record_tool(&call_id, &name, false);
                                 let (summary, detail, is_diff) = format_tool_call(&name, args, cwd);
                                 self.push_kind(
                                     ts,
@@ -1756,7 +1769,7 @@ impl AgentStream {
                     .get("toolName")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .or_else(|| self.tool_names.get(&call_id).cloned());
+                    .or_else(|| self.tool_names.get(&call_id).map(|t| t.name.clone()));
                 let is_error = msg
                     .get("isError")
                     .and_then(Value::as_bool)
@@ -1931,7 +1944,12 @@ impl AgentStream {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_owned();
-                        self.record_tool_name(&call_id, &name);
+                        let codex_exec = ptype == "function_call"
+                            && matches!(name.as_str(), "exec_command" | "write_stdin")
+                            && payload.get("namespace").is_none_or(|ns| {
+                                matches!(ns.as_str(), Some("" | "functions"))
+                            });
+                        self.record_tool(&call_id, &name, codex_exec);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
                         let parsed_args = match raw_args {
                             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
@@ -1959,7 +1977,8 @@ impl AgentStream {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let name = self.tool_names.get(&call_id).cloned();
+                        let tool = self.tool_names.get(&call_id);
+                        let name = tool.map(|t| t.name.clone());
                         let mut result_images = Vec::new();
                         let parsed_output_array = payload
                             .get("output")
@@ -1997,8 +2016,8 @@ impl AgentStream {
                             }
                             _ => extract_tool_result_text(payload.get("output")),
                         };
-                        let is_error = matches!(name.as_deref(), Some("exec_command" | "write_stdin"))
-                            && codex_exec_failed(&raw);
+                        let is_error =
+                            tool.is_some_and(|t| t.codex_exec) && codex_exec_failed(&raw);
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2381,7 +2400,7 @@ impl AgentStream {
                         .unwrap_or("tool")
                         .to_owned();
                     let input = val.get("input").unwrap_or(&Value::Null);
-                    self.record_tool_name(&call_id, &name);
+                    self.record_tool(&call_id, &name, false);
                     let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
                     self.push_kind(
                         ts,
@@ -2407,7 +2426,7 @@ impl AgentStream {
                         .get("tool")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
-                        .or_else(|| self.tool_names.get(&call_id).cloned());
+                        .or_else(|| self.tool_names.get(&call_id).map(|t| t.name.clone()));
                     let is_error = val
                         .get("isError")
                         .and_then(Value::as_bool)
@@ -2633,7 +2652,7 @@ impl AgentStream {
                         && (call_id.is_empty() || !self.tool_names.contains_key(&call_id)));
                 if emit_call {
                     let input = state.get("input").unwrap_or(&Value::Null);
-                    self.record_tool_name(&call_id, &name);
+                    self.record_tool(&call_id, &name, false);
                     let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
                     let call_ts =
                         parse_timestamp_ms(state.get("time").and_then(|t| t.get("start"))).or(ts);
