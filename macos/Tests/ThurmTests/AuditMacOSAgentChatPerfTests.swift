@@ -1661,6 +1661,56 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         }
     }
 
+    func testSlidingHistoryMatchesFreshFoldAcrossToolAndTurnBoundaries() {
+        let call: AgentItemKind = .toolCall(callId: "x", name: "Edit", summary: "/repo/a", detail: nil, isDiff: true)
+        let result: AgentItemKind = .toolResult(callId: "x", name: nil, output: "late", isError: true, truncated: true)
+        let user: AgentItemKind = .user(text: "next")
+        let answer: AgentItemKind = .assistant(text: "done")
+        let kinds: [AgentItemKind] = [
+            user, call, result, answer, user, .thinking(text: "work"), answer,
+            user, call, answer, user, result, answer, user, call, call, result,
+            .thinking(text: "more"), answer, user, call, answer, user, answer,
+            user, answer, user, result, .other(label: "tokens", text: "10"), answer,
+            user, answer, user, answer, user, answer, user, answer,
+            .toolCall(callId: "plan", name: "write_todos", summary: "- [x] Done", detail: nil, isDiff: false),
+            answer, user, answer, user, answer, user, answer, user,
+        ]
+        let all = kinds.enumerated().map { index, kind in
+            AgentItem(seq: UInt64(index + 1), timestampMs: UInt64(index * 100), kind: kind,
+                      attachments: [.path(id: "m\(index)", path: "file", cwd: nil, mime: nil, alt: nil)])
+        }
+        for limit in [1, 4, 7, 12] {
+            let stream = PaneAgentStream(maxItems: limit)
+            let cache = AgentTurnSummaryCache()
+            let lagging = AgentTurnSummaryCache()
+            for (index, item) in all.enumerated() {
+                stream.applyDelta(AgentStreamDelta(
+                    pane: 1, supported: true, agentKind: "claude", sessionId: "s",
+                    reset: false, items: [item], hasMore: false, totalItems: item.seq
+                ))
+                let context = "limit \(limit), seq \(item.seq)"
+                let expected = Array(all[...index].suffix(limit))
+                let timeline = AgentTimelineEntry.build(from: expected)
+                let display = AgentChatDisplayItem.group(from: timeline)
+                XCTAssertEqual(stream.items, expected, context)
+                XCTAssertEqual(stream.earliestSeq, expected.first?.seq, context)
+                XCTAssertEqual(stream.hasMore, index >= limit, context)
+                XCTAssertEqual(stream.totalItems, item.seq, context)
+                XCTAssertEqual(stream.cachedTranscriptPlan, AgentPlanCardModel.parseLatestTranscriptPlan(in: expected), context)
+                XCTAssertEqual(stream.timeline, timeline, context)
+                XCTAssertEqual(stream.displayItems, display, context)
+                XCTAssertEqual(stream.attachmentsBySeq, Dictionary(uniqueKeysWithValues: expected.map {
+                    ($0.seq, $0.attachments)
+                }), context)
+                let summaries = AgentChatDisplayItem.turnSummaries(in: display)
+                XCTAssertEqual(cache.summaries(for: stream, gitRoot: nil, cwd: nil), summaries, context)
+                if index.isMultiple(of: 3) {
+                    XCTAssertEqual(lagging.summaries(for: stream, gitRoot: nil, cwd: nil), summaries, context)
+                }
+            }
+        }
+    }
+
     func testSteadyStatePerformanceAtDefaultHistoryCeilingSeparateFromAppendOnly() {
         func makeTurnItems(startSeq: UInt64, count: Int) -> [AgentItem] {
             var out: [AgentItem] = []
@@ -1761,8 +1811,8 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         let ceilingTrimMs = (CFAbsoluteTimeGetCurrent() - tCeiling0) * 1_000.0
         XCTAssertEqual(ceilingStream.items.count, 1_500)
         XCTAssertTrue(ceilingStream.hasMore)
-        XCTAssertEqual(ceilingStream.displayItemsRebuildGeneration, ceilingRebuildBefore + 40)
-        XCTAssertEqual(ceilingCache.fullRecomputeCount, ceilingFullBefore + 40)
+        XCTAssertEqual(ceilingStream.displayItemsRebuildGeneration, ceilingRebuildBefore)
+        XCTAssertEqual(ceilingCache.fullRecomputeCount, ceilingFullBefore)
         XCTAssertEqual(
             ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo"),
             AgentChatDisplayItem.turnSummaries(in: ceilingStream.displayItems, gitRoot: "/repo", cwd: "/repo")
