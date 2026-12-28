@@ -53,6 +53,8 @@ pub struct AgentTracker {
     retired_report_instances: std::collections::HashSet<String>,
     /// What the pane's programs reported about themselves, when it decides the status.
     program: Option<program::ProgramLead>,
+    /// The unseen root report when a named task leads the pane.
+    hidden_root: Option<program::ProgramLead>,
     /// The current state stands for a program only known from its report.
     from_program: bool,
     /// The current state before the program's report overrides it: what to fall back to once
@@ -216,6 +218,127 @@ impl AgentTracker {
     pub fn flag_attention(&mut self) {
         if self.current.is_some() {
             self.attention_flag = true;
+        }
+    }
+
+    fn codex_before_hooks(&self) -> bool {
+        let Some(s) = &self.current else { return false };
+        // OSC 7501 sets hooked even before SessionStart and can switch to
+        // Working after admission. Require independent process detection.
+        let source_matches = match &self.program {
+            Some(p) => {
+                s.hooked
+                    && p.kind == "codex"
+                    && !self.hidden_root.as_ref().is_some_and(|r| r.kind != "codex")
+                    && (!p.id.is_empty()
+                        || matches!(s.status, AgentStatus::Idle | AgentStatus::Working))
+            }
+            None => !s.hooked && matches!(s.status, AgentStatus::Idle | AgentStatus::Working),
+        };
+        // An exited agent's hook is kept for resume. Only a known different
+        // process group rules it out as the current agent's hook.
+        let no_active_hook = match &self.hook {
+            None => true,
+            Some(h) => {
+                matches!((h.pgrp, self.fg_pgrp), (Some(old), Some(fg)) if old > 0 && fg > 0 && old != fg)
+            }
+        };
+        source_matches
+            && !self.from_program
+            && no_active_hook
+            && self.report_owner.is_none()
+            && s.kind == "codex"
+            && s.session_id.is_none()
+            && s.turns == 0
+    }
+
+    fn codex_child_leads(&self, agent: &AgentState) -> bool {
+        agent.kind == "codex"
+            && !self.from_program
+            && self.report_owner.is_none()
+            && self.program.as_ref().is_some_and(|p| !p.id.is_empty())
+    }
+
+    // A named task can rank above its parent in the pane. For the first
+    // prompt, use the root or (without one) the underlying hook or screen.
+    pub fn prompt_status(&self, agent: &AgentState) -> AgentStatus {
+        let Some(plain) = &self.plain else {
+            return agent.status;
+        };
+        let status = if self.codex_child_leads(agent) {
+            self.hidden_root
+                .as_ref()
+                .map_or(plain.status, |root| root.status)
+        } else {
+            agent.status
+        };
+        // A retained result cannot finish a newer lifecycle turn, even if
+        // the last child clears and exposes the old root again.
+        if agent.kind == "codex"
+            && plain.hooked
+            && !self.from_program
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+            && matches!(status, AgentStatus::Done | AgentStatus::Error)
+        {
+            return plain.status;
+        }
+        status
+    }
+
+    pub fn prompt_admission_status(&self, agent: &AgentState) -> AgentStatus {
+        if agent.kind != "codex"
+            || agent.turns != 0
+            || self.report_owner.is_some()
+            || self.from_program
+        {
+            return agent.status;
+        }
+        // Preserve the pane's refusal for a busy or blocked lead. A finished
+        // child must not hide a busy screen, root or lifecycle hook.
+        if self.codex_child_leads(agent)
+            && let Some(plain) = &self.plain
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+        {
+            return plain.status;
+        }
+        match self.prompt_status(agent) {
+            active @ (AgentStatus::Working | AgentStatus::NeedsInput) => active,
+            _ => agent.status,
+        }
+    }
+
+    pub fn check_prompt_program(&mut self, group: Option<u32>, fresh_root: bool) {
+        if let Some(program) = &self.program {
+            let foreground = group.filter(|&g| Some(g) == self.fg_pgrp);
+            let root = if program.id.is_empty() {
+                Some(program)
+            } else {
+                self.hidden_root.as_ref()
+            };
+            let consistent = !root.is_some_and(|r| r.kind != program.kind);
+            let fresh_result = fresh_root
+                && !self
+                    .plain
+                    .as_ref()
+                    .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+                && root.is_some_and(|r| matches!(r.status, AgentStatus::Done | AgentStatus::Error));
+            self.prompt.check_program(
+                foreground.filter(|_| consistent),
+                &program.kind,
+                fresh_result,
+            );
+        }
+    }
+
+    pub fn prompt_admitted(&mut self, deadline: Instant) {
+        if self.prompt.is_pending()
+            && self.codex_before_hooks()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| self.prompt_status(s) == AgentStatus::Idle)
+        {
+            self.prompt.expect_codex_session(deadline);
         }
     }
 
@@ -772,10 +895,26 @@ impl AgentTracker {
             self.session_title = message.as_deref().and_then(crate::transcript::clean);
             return true;
         }
+        // Require the event's own group, before the hook can inherit a cached one.
+        let foreground = pgrp.filter(|&g| g > 0 && Some(g) == self.fg_pgrp);
         if matches!(event, "session-start" | "session-end") {
-            self.prompt.reset();
+            let first_session = event == "session-start"
+                && kind == "codex"
+                && self.codex_before_hooks()
+                && foreground
+                    .zip(session_id.as_deref())
+                    .is_some_and(|(group, id)| self.prompt.bind_codex_session(group, id));
+            if first_session {
+                // Never reuse the retained group's turn clock, transcript or permissions.
+                self.hook = None;
+            } else {
+                self.prompt.reset();
+            }
             self.session_started = true;
             self.session_title = None;
+        } else if event != "prompt-submit" && self.prompt.awaiting_codex_session() {
+            // A hook arriving after admission is not a retained resume record.
+            self.prompt.interrupted();
         }
         if event == "session-end" {
             self.hook = None;
@@ -867,6 +1006,16 @@ impl AgentTracker {
         if event != "stop" {
             self.stop_signal = None;
         }
+        // Antigravity's PreInvocation fires before every model call in a turn.
+        let submit = event == "prompt-submit"
+            && (kind != "agy" || h.turn_started.is_none() || self.prompt.is_pending());
+        if submit || event == "stop" {
+            self.prompt
+                .hook_turn(event, foreground, kind, session_id.as_deref());
+        }
+        if submit {
+            h.turn_started = Some(Instant::now());
+        }
         if pgrp.is_some() {
             h.pgrp = pgrp;
         }
@@ -885,11 +1034,6 @@ impl AgentTracker {
                 self.ai = AiNotes::default();
             }
             "prompt-submit" => {
-                // Antigravity's PreInvocation fires before every model call in a turn.
-                if kind != "agy" || h.turn_started.is_none() || self.prompt.is_pending() {
-                    self.prompt.started();
-                    h.turn_started = Some(Instant::now());
-                }
                 h.status = AgentStatus::Working;
                 h.message = None;
                 self.ai.turn_seen = true;
@@ -1265,7 +1409,29 @@ impl AgentTracker {
         }
         self.session_started = false;
         self.plain = plain;
-        self.prompt.observe(self.fg_pgrp, next.as_ref());
+        let mut observed = next.as_ref();
+        let mut turn;
+        if self.prompt.has_root_result() {
+            // A named overlay keeps the real identity but marks the status as
+            // reported, so child output cannot start a heuristic screen turn.
+            if !observed.is_some_and(|s| self.codex_child_leads(s)) {
+                observed = self.plain.as_ref();
+            }
+        } else if self.prompt.tracking_first_codex()
+            && let Some(shown) = observed
+        {
+            if self.codex_child_leads(shown) && self.hidden_root.is_none() {
+                observed = self.plain.as_ref();
+            } else {
+                let status = self.prompt_status(shown);
+                if status != shown.status {
+                    turn = shown.clone();
+                    turn.status = status;
+                    observed = Some(&turn);
+                }
+            }
+        }
+        self.prompt.observe(self.fg_pgrp, observed);
         if let Some(n) = &next {
             self.last_kind = Some(n.kind.clone());
         }
@@ -3028,6 +3194,280 @@ mod tests {
                 .outcome(token, tracker.state().unwrap().status)
                 .is_err()
         );
+    }
+
+    fn idle_codex_prompt() -> (AgentTracker, crate::agent_prompt::PromptToken) {
+        let mut t = AgentTracker::default();
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "›",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        (t, token)
+    }
+
+    fn codex_hook(t: &mut AgentTracker, event: &str) {
+        t.apply_hook(Some(1), "codex", "Codex", event, Some("first".into()), None);
+        t.refresh();
+    }
+
+    #[test]
+    fn first_codex_prompt_requires_a_submit_and_observed_working_state() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert!(t.prompt.reserve(AgentStatus::Done).is_err());
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("first".into()),
+            None,
+        );
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        t.refresh();
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.prompt.outcome(token, AgentStatus::Working), Ok(None));
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert!(t.prompt.outcome(token, AgentStatus::Done).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_stop_during_submit_poll_finishes_once() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("first".into()),
+            None,
+        );
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        assert_eq!(t.prompt.outcome(token, AgentStatus::Idle), Ok(None));
+        codex_hook(&mut t, "stop");
+        t.refresh();
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+        assert!(t.prompt.reserve(AgentStatus::Done).is_ok());
+    }
+
+    #[test]
+    fn first_codex_prompt_rejects_unrelated_start_or_submit() {
+        for event in ["session-start", "prompt-submit"] {
+            for (fg, group, provider, id) in [
+                (None, Some(1), "codex", Some("first")),
+                (Some(1), None, "codex", Some("first")),
+                (Some(0), Some(0), "codex", Some("first")),
+                (Some(2), Some(2), "codex", Some("first")),
+                (Some(1), Some(2), "codex", Some("first")),
+                (Some(1), Some(1), "pi", Some("first")),
+                (Some(1), Some(1), "codex", None),
+                (Some(1), Some(1), "codex", Some(" ")),
+            ] {
+                let (mut t, token) = idle_codex_prompt();
+                t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+                if event == "prompt-submit" {
+                    codex_hook(&mut t, "session-start");
+                }
+                t.saw_foreground(fg);
+                t.apply_hook(
+                    group,
+                    provider,
+                    provider,
+                    event,
+                    id.map(str::to_owned),
+                    None,
+                );
+                assert!(
+                    t.prompt.outcome(token, AgentStatus::Idle).is_err(),
+                    "{event} {fg:?} {group:?} {provider} {id:?}"
+                );
+            }
+        }
+        for (event, session) in [
+            ("session-start", "first"),
+            ("session-start", "second"),
+            ("session-end", "first"),
+            ("prompt-submit", "second"),
+        ] {
+            let (mut t, token) = idle_codex_prompt();
+            t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+            codex_hook(&mut t, "session-start");
+            t.apply_hook(Some(1), "codex", "Codex", event, Some(session.into()), None);
+            assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_cannot_replace_a_real_idless_hook() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        t.apply_hook(Some(1), "codex", "Codex", "session-start", None, None);
+        t.refresh();
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_screen_working_before_hooks_counts_once() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
+    fn first_codex_prompt_screen_only_finishes_without_hooks() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        let defs = thurm_config::builtin_agents();
+        let fg = proc("codex");
+        for idle in [Duration::ZERO, Duration::ZERO, Duration::from_secs(2)] {
+            t.update(&defs, Some(&fg), "", idle, Duration::from_secs(1));
+        }
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_ok());
+    }
+
+    #[test]
+    fn first_codex_prompt_interruption_revokes_provisional_binding() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        t.prompt.interrupted();
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "session-start");
+        assert!(!t.prompt.is_pending());
+        assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_cannot_bind_over_an_unscoped_hook() {
+        for group in [None, Some(0)] {
+            let mut t = AgentTracker::default();
+            t.apply_hook(
+                group,
+                "codex",
+                "Codex",
+                "session-start",
+                Some("old".into()),
+                None,
+            );
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+            t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+            codex_hook(&mut t, "session-start");
+            assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_replaces_only_a_retained_foreign_hook() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(2));
+        for event in ["session-start", "prompt-submit", "stop"] {
+            t.apply_hook(Some(2), "codex", "Codex", event, Some("old".into()), None);
+            t.refresh();
+        }
+        let defs = thurm_config::builtin_agents();
+        let quiet = Duration::from_secs(5);
+        let idle_after = Duration::from_secs(1);
+        t.update(&defs, None, "", quiet, idle_after);
+        t.update(&defs, Some(&proc("codex")), "", quiet, idle_after);
+        assert_eq!(t.session_id(), Some("old"));
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert_eq!(t.state().unwrap().turns, 0);
+        assert_eq!(t.state().unwrap().turn_ms, None);
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().turns, 1);
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
+    fn first_codex_prompt_requires_a_live_admission() {
+        for case in [
+            "unwritten",
+            "expired",
+            "cancelled",
+            "interrupted",
+            "restored",
+            "stale-hook",
+        ] {
+            let (mut t, token) = idle_codex_prompt();
+            let now = Instant::now();
+            if case != "unwritten" {
+                t.prompt_admitted(if case == "expired" {
+                    now
+                } else {
+                    now + Duration::from_secs(5)
+                });
+            }
+            match case {
+                "cancelled" => t.prompt.cancel_session_binding(token),
+                "interrupted" => t.prompt.interrupted(),
+                "restored" => t.prompt.restore_pending(),
+                "stale-hook" => t.apply_hook(Some(2), "codex", "Codex", "idle", None, None),
+                _ => {}
+            }
+            assert!(t.prompt.is_pending());
+            codex_hook(&mut t, "session-start");
+            assert!(
+                t.prompt.outcome(token, AgentStatus::Idle).is_err(),
+                "{case}"
+            );
+        }
     }
 
     #[test]

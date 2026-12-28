@@ -308,12 +308,19 @@ impl Daemon {
     /// Like [`Daemon::sync_programs`], without notifications. Returns whether the agent state
     /// changed.
     pub(super) fn apply_programs(&self, st: &mut PaneState, records: Vec<ProgramRecord>) -> bool {
+        // A child update can expose an old root result without reporting a new one.
+        let fresh_root = st.agent.prompt.tracking_first_codex()
+            && records
+                .iter()
+                .find(|r| r.id.is_empty() && !r.seen)
+                .is_some_and(|root| !st.info.programs.contains(root));
         st.info.programs = records;
         st.info.progress = st
             .osc_progress
             .or_else(|| crate::agents::program::progress(&st.info.programs));
         st.agent
             .set_programs(&st.info.programs, &self.agent_defs.read());
+        st.agent.check_prompt_program(st.programs_pgrp, fresh_root);
         let Some(new) = st.agent.refresh() else {
             return false;
         };
