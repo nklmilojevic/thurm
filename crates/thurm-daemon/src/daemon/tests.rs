@@ -5135,6 +5135,269 @@ fn codex_screen_working(daemon: &Daemon, p: &Pane) {
 }
 
 #[test]
+fn first_codex_prompt_acknowledging_retained_root_is_not_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+    let program = |state| codex_program(&daemon, &p, Some(fg), "codex", state);
+    // A result before any screen activity cannot belong to this turn.
+    program("done");
+    program("working:id=slow");
+    {
+        let mut st = p.state.lock();
+        daemon.acknowledge_programs(pane, &mut st);
+        assert!(st.info.programs.iter().any(|r| r.id.is_empty() && r.seen));
+        assert!(st.agent.prompt.is_pending());
+    }
+    program("clear:id=slow");
+    codex_screen_working(&daemon, &p);
+    program("done:id=worker");
+    assert!(p.state.lock().agent.prompt.is_pending());
+    program("done");
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::Completed)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_child_only_overlay_preserves_screen_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 2000).unwrap();
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=worker");
+    let defs = daemon.agent_defs.read().clone();
+    let screen = |idle| {
+        let mut st = p.state.lock();
+        let process = st.info.foreground.clone().unwrap();
+        st.agent.update_without_transcript_io(
+            &defs,
+            Some(&process),
+            "",
+            idle,
+            Duration::from_secs(1),
+        );
+        assert_eq!(st.agent.state().unwrap().status, AgentStatus::Done);
+    };
+    screen(Duration::ZERO);
+    assert!(p.state.lock().agent.prompt.is_pending());
+    screen(Duration::from_secs(2));
+    assert!(
+        !p.state.lock().agent.prompt.is_pending(),
+        "hidden screen turn never finished"
+    );
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::Completed)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_child_done_cannot_mask_busy_screen_at_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    daemon.config.write().agents.idle_after_ms = 60_000;
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=worker");
+    assert!(daemon.submit_agent_prompt(pane, "duplicate", 2000).is_err());
+    daemon.config.write().agents.idle_after_ms = 0;
+    codex_program(&daemon, &p, Some(fg), "codex", "working");
+    codex_program(&daemon, &p, Some(fg), "codex", "error:id=worker");
+    assert_eq!(
+        p.state.lock().agent.state().unwrap().status,
+        AgentStatus::Error
+    );
+    assert!(daemon.submit_agent_prompt(pane, "duplicate", 2000).is_err());
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_child_cannot_replay_stale_root_over_new_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+    let hook = |event| {
+        daemon
+            .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+            .unwrap()
+    };
+    codex_program(&daemon, &p, Some(fg), "codex", "done");
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=worker");
+    hook("session-start");
+    assert!(p.state.lock().agent.prompt.is_pending());
+    hook("prompt-submit");
+    {
+        let st = p.state.lock();
+        assert_eq!(st.agent.state().unwrap().status, AgentStatus::Done);
+        assert_eq!(
+            st.agent.prompt_status(st.agent.state().unwrap()),
+            AgentStatus::Working
+        );
+    }
+    assert!(daemon.submit_agent_prompt(pane, "duplicate", 2000).is_err());
+    codex_program(&daemon, &p, Some(fg), "codex", "clear:id=worker");
+    assert!(daemon.submit_agent_prompt(pane, "duplicate", 2000).is_err());
+    hook("stop");
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::Completed)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_root_done_outlives_slow_child_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for child_finishes in [false, true] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+        codex_screen_working(&daemon, &p);
+        let program = |state| codex_program(&daemon, &p, Some(fg), "codex", state);
+        program("idle");
+        program("working:id=slow");
+        program("done:id=fast");
+        assert!(p.state.lock().agent.prompt.is_pending());
+        program("done");
+        assert_eq!(
+            p.state.lock().agent.state().unwrap().status,
+            AgentStatus::Working
+        );
+        if child_finishes {
+            program("done:id=slow");
+        }
+        assert_eq!(
+            daemon.wait_agent_prompt(client.id, pane, ticket),
+            Ok(thurm_proto::AgentPromptOutcome::Completed)
+        );
+        assert!(!p.state.lock().agent.prompt.is_pending());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn first_codex_prompt_child_result_holds_until_root_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for child in ["done", "error", "blocked:kind=question", "idle", "working"] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+        codex_screen_working(&daemon, &p);
+        daemon.config.write().agents.idle_after_ms = 60_000;
+        codex_program(
+            &daemon,
+            &p,
+            Some(fg),
+            "codex",
+            &format!("{child}:id=worker"),
+        );
+        assert!(
+            p.state.lock().agent.prompt.is_pending(),
+            "{child} consumed the turn"
+        );
+        assert!(daemon.submit_agent_prompt(pane, "duplicate", 5000).is_err());
+        daemon.config.write().agents.idle_after_ms = 0;
+        codex_program(&daemon, &p, Some(fg), "codex", "done:id=worker");
+        assert!(p.state.lock().agent.prompt.is_pending());
+        codex_program(&daemon, &p, Some(fg), "codex", "done");
+        assert!(
+            !p.state.lock().agent.prompt.is_pending(),
+            "{child} erased screen activity"
+        );
+        assert_eq!(
+            daemon.wait_agent_prompt(client.id, pane, ticket),
+            Ok(thurm_proto::AgentPromptOutcome::Completed)
+        );
+        assert!(daemon.submit_agent_prompt(pane, "follow up", 5000).is_ok());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
+fn first_codex_prompt_child_result_cannot_replace_session_start_or_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    let (pane, fg) = setup_cat_pane(&daemon);
+    let p = daemon.pane(pane).unwrap();
+    let ticket = daemon.submit_agent_prompt(pane, "hello", 5000).unwrap();
+    codex_screen_working(&daemon, &p);
+    let hook = |event| {
+        daemon
+            .dispatch(&client, cat_agent_hook(&daemon, pane, fg, "codex", event))
+            .unwrap()
+    };
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=worker");
+    hook("session-start");
+    assert!(
+        p.state.lock().agent.prompt.is_pending(),
+        "child status lost the first binding"
+    );
+    hook("prompt-submit");
+    codex_program(&daemon, &p, Some(fg), "codex", "done:id=second");
+    assert!(daemon.submit_agent_prompt(pane, "duplicate", 5000).is_err());
+    hook("stop");
+    assert_eq!(
+        daemon.wait_agent_prompt(client.id, pane, ticket),
+        Ok(thurm_proto::AgentPromptOutcome::Completed)
+    );
+    daemon.close_pane(pane);
+}
+
+#[test]
+fn first_codex_prompt_child_or_foreign_done_cannot_release_expired_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    let (client, _rx) = daemon.add_client();
+    for expired in [false, true] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let ticket = daemon
+            .submit_agent_prompt(pane, "hello", if expired { 1 } else { 5000 })
+            .unwrap();
+        codex_screen_working(&daemon, &p);
+        if expired {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        codex_program(
+            &daemon,
+            &p,
+            Some(if expired { fg } else { fg + 1 }),
+            "codex",
+            "done:id=worker",
+        );
+        codex_program(&daemon, &p, Some(fg), "codex", "done");
+        assert!(
+            p.state.lock().agent.prompt.is_pending(),
+            "expired={expired}"
+        );
+        let outcome = daemon.wait_agent_prompt(client.id, pane, ticket);
+        if expired {
+            assert_eq!(outcome, Ok(thurm_proto::AgentPromptOutcome::Timeout));
+        } else {
+            assert!(outcome.is_err());
+        }
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
 fn first_codex_prompt_screen_working_then_program_done_releases_wait_and_latch() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = codex_cat_daemon(dir.path());

@@ -35,6 +35,10 @@ impl PromptTracker {
         self.first_codex = Some(FirstCodex::AwaitSession(deadline));
     }
 
+    pub fn tracking_first_codex(&self) -> bool {
+        self.first_codex.is_some()
+    }
+
     pub fn awaiting_codex_session(&self) -> bool {
         matches!(self.first_codex, Some(FirstCodex::AwaitSession(_)))
     }
@@ -64,7 +68,7 @@ impl PromptTracker {
         false
     }
 
-    pub fn check_program(&mut self, group: Option<u32>, kind: &str, status: AgentStatus) {
+    pub fn check_program(&mut self, group: Option<u32>, kind: &str, root_done: bool) {
         if self.first_codex.is_none() {
             return;
         }
@@ -73,8 +77,8 @@ impl PromptTracker {
         }) {
             self.interrupted();
         } else if self.provisional_screen_turn
-            && self.awaiting_codex_session()
-            && status == AgentStatus::Done
+            && root_done
+            && matches!(self.first_codex, Some(FirstCodex::AwaitSession(deadline)) if Instant::now() < deadline)
         {
             // OSC 7501 marks the published state as hooked even without a lifecycle
             // hook. Finish the screen turn here while the report's source is known.
@@ -132,7 +136,7 @@ impl PromptTracker {
         // a hook takes over or a screen-only turn reaches its next non-working state.
         let screen_finished = self.provisional_screen_turn && screen_only && !working;
         let screen_started = screen_only && working && !self.working;
-        if !working {
+        if !working && (screen_only || !self.awaiting_codex_session()) {
             self.provisional_screen_turn = false;
         } else if screen_started {
             self.provisional_screen_turn = self.awaiting_codex_session();

@@ -13,6 +13,7 @@ use super::AgentTracker;
 /// The record that speaks for the pane (see [`lead`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramLead {
+    pub id: String,
     pub status: AgentStatus,
     pub blocked_kind: Option<BlockedKind>,
     pub kind: String,
@@ -54,6 +55,7 @@ pub fn lead(records: &[ProgramRecord], defs: &[AgentDef]) -> Option<ProgramLead>
         (_, _, m) => m.clone(),
     };
     Some(ProgramLead {
+        id: r.id.clone(),
         status: match r.state {
             ProgramState::Idle => AgentStatus::Idle,
             ProgramState::Working => AgentStatus::Working,
@@ -92,6 +94,14 @@ impl AgentTracker {
     /// The pane's program status records changed (or were acknowledged).
     pub fn set_programs(&mut self, records: &[ProgramRecord], defs: &[AgentDef]) {
         self.program = lead(records, defs);
+        // The most pressing task can hide the root, even when the root was
+        // reported more recently. Keep the two identities separate.
+        self.hidden_root = self
+            .program
+            .as_ref()
+            .filter(|p| p.kind == "codex" && !p.id.is_empty())
+            .and_then(|_| records.iter().find(|r| r.id.is_empty()))
+            .and_then(|root| lead(std::slice::from_ref(root), defs));
     }
 
     /// Whether a program's own report decides the status now.

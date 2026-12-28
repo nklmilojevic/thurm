@@ -4,6 +4,7 @@ use thurm_proto::AgentPromptOutcome;
 
 pub(super) struct PromptTicket {
     token: PromptToken,
+    first_codex: bool,
     process: thurm_proto::ProcessInfo,
     birth: u64,
     deadline: Instant,
@@ -225,7 +226,7 @@ impl Daemon {
                             agent.kind
                         ));
                     }
-                    let status = agent.status;
+                    let status = st.agent.prompt_admission_status(agent);
                     if agent.permission.is_some() || st.pty.password_mode() {
                         return Err("the pane has an input request; answer it first".into());
                     }
@@ -302,6 +303,7 @@ impl Daemon {
                     self.state_notify.notify();
                     Ok(Some(InnerSubmitOutcome::Submitted(PromptTicket {
                         token,
+                        first_codex: st.agent.prompt.awaiting_codex_session(),
                         process,
                         birth,
                         deadline,
@@ -387,7 +389,12 @@ impl Daemon {
                     .agent
                     .state()
                     .ok_or("the agent exited after prompt submission")?;
-                if let Some(outcome) = st.agent.prompt.outcome(ticket.token, agent.status)? {
+                let status = if ticket.first_codex {
+                    st.agent.prompt_status(agent)
+                } else {
+                    agent.status
+                };
+                if let Some(outcome) = st.agent.prompt.outcome(ticket.token, status)? {
                     return Ok(outcome);
                 }
             }

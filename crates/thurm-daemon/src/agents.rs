@@ -53,6 +53,8 @@ pub struct AgentTracker {
     retired_report_instances: std::collections::HashSet<String>,
     /// What the pane's programs reported about themselves, when it decides the status.
     program: Option<program::ProgramLead>,
+    /// The unseen root report when a named task leads the pane.
+    hidden_root: Option<program::ProgramLead>,
     /// The current state stands for a program only known from its report.
     from_program: bool,
     /// The current state before the program's report overrides it: what to fall back to once
@@ -227,7 +229,9 @@ impl AgentTracker {
             Some(p) => {
                 s.hooked
                     && p.kind == "codex"
-                    && matches!(s.status, AgentStatus::Idle | AgentStatus::Working)
+                    && !self.hidden_root.as_ref().is_some_and(|r| r.kind != "codex")
+                    && (!p.id.is_empty()
+                        || matches!(s.status, AgentStatus::Idle | AgentStatus::Working))
             }
             None => !s.hooked && matches!(s.status, AgentStatus::Idle | AgentStatus::Working),
         };
@@ -248,11 +252,73 @@ impl AgentTracker {
             && s.turns == 0
     }
 
-    pub fn check_prompt_program(&mut self, group: Option<u32>) {
+    fn codex_child_leads(&self, agent: &AgentState) -> bool {
+        agent.kind == "codex"
+            && !self.from_program
+            && self.report_owner.is_none()
+            && self.program.as_ref().is_some_and(|p| !p.id.is_empty())
+    }
+
+    // A named task can rank above its parent in the pane. For the first
+    // prompt, use the root or (without one) the underlying hook or screen.
+    pub fn prompt_status(&self, agent: &AgentState) -> AgentStatus {
+        let Some(plain) = &self.plain else {
+            return agent.status;
+        };
+        let status = if self.codex_child_leads(agent) {
+            self.hidden_root
+                .as_ref()
+                .map_or(plain.status, |root| root.status)
+        } else {
+            agent.status
+        };
+        // A retained result cannot finish a newer lifecycle turn, even if
+        // the last child clears and exposes the old root again.
+        if agent.kind == "codex"
+            && plain.hooked
+            && !self.from_program
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+            && matches!(status, AgentStatus::Done | AgentStatus::Error)
+        {
+            return plain.status;
+        }
+        status
+    }
+
+    pub fn prompt_admission_status(&self, agent: &AgentState) -> AgentStatus {
+        if agent.kind != "codex"
+            || agent.turns != 0
+            || self.report_owner.is_some()
+            || self.from_program
+        {
+            return agent.status;
+        }
+        // Preserve the pane's refusal for a busy or blocked lead. A finished
+        // child must not hide a busy screen, root or lifecycle hook.
+        if self.codex_child_leads(agent)
+            && let Some(plain) = &self.plain
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+        {
+            return plain.status;
+        }
+        match self.prompt_status(agent) {
+            active @ (AgentStatus::Working | AgentStatus::NeedsInput) => active,
+            _ => agent.status,
+        }
+    }
+
+    pub fn check_prompt_program(&mut self, group: Option<u32>, fresh_root: bool) {
         if let Some(program) = &self.program {
             let foreground = group.filter(|&g| Some(g) == self.fg_pgrp);
+            let root = if program.id.is_empty() {
+                Some(program)
+            } else {
+                self.hidden_root.as_ref()
+            };
+            let consistent = !root.is_some_and(|r| r.kind != program.kind);
+            let root_done = fresh_root && root.is_some_and(|r| r.status == AgentStatus::Done);
             self.prompt
-                .check_program(foreground, &program.kind, program.status);
+                .check_program(foreground.filter(|_| consistent), &program.kind, root_done);
         }
     }
 
@@ -262,7 +328,7 @@ impl AgentTracker {
             && self
                 .current
                 .as_ref()
-                .is_some_and(|s| s.status == AgentStatus::Idle)
+                .is_some_and(|s| self.prompt_status(s) == AgentStatus::Idle)
         {
             self.prompt.expect_codex_session(deadline);
         }
@@ -1335,7 +1401,23 @@ impl AgentTracker {
         }
         self.session_started = false;
         self.plain = plain;
-        self.prompt.observe(self.fg_pgrp, next.as_ref());
+        let mut observed = next.as_ref();
+        let mut turn;
+        if self.prompt.tracking_first_codex()
+            && let Some(shown) = observed
+        {
+            if self.codex_child_leads(shown) && self.hidden_root.is_none() {
+                observed = self.plain.as_ref();
+            } else {
+                let status = self.prompt_status(shown);
+                if status != shown.status {
+                    turn = shown.clone();
+                    turn.status = status;
+                    observed = Some(&turn);
+                }
+            }
+        }
+        self.prompt.observe(self.fg_pgrp, observed);
         if let Some(n) = &next {
             self.last_kind = Some(n.kind.clone());
         }
