@@ -54,6 +54,22 @@ them first. It keeps a backup of JSON settings files (`settings.json.thurm-backu
 or `hooks.json.thurm-backup`). This includes agents installed after Thurm, on this
 Mac or on a remote host. Set `agents.install_hooks = false` to turn this off.
 
+Automatic setup fills missing events and leaves existing Claude Code and Codex
+commands and filters in place. Older commands can still show as installed even
+if the agent runs them through fish and they fail. To update the shell syntax,
+run the install command for the affected agent and restart its session.
+
+```sh
+thurm hooks install --agent claude
+thurm hooks install --agent codex
+thurm hooks install --agent agy
+```
+
+Reinstalling restores coverage for every event, including commands previously
+limited by a matcher. Codex may ask you to review the updated commands again.
+If you start Codex manually and its shared server misses pane events, use
+`codex --no-daemon` on versions that list the option in `codex --help`.
+
 When a session starts, the hook also tells the agent which pane it runs in, and
 that the `thurm` CLI can control Thurm.
 

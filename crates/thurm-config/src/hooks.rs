@@ -485,6 +485,17 @@ fn is_ours(hook: &Value, kind: &str, event: &str) -> bool {
                 == format!(r#"[ -n "$THURM_PANE_ID" ] && thurm agent-hook {kind} {event}; true"#))
 }
 
+fn unfiltered(group: &Value) -> bool {
+    let matcher = &group["matcher"];
+    matcher.is_null() || matches!(matcher.as_str(), Some("" | "*"))
+}
+
+fn managed_in(group: &Value, kind: &str, event: &str) -> bool {
+    group["hooks"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|hook| is_ours(hook, kind, event)))
+}
+
 /// Upgrade the managed command in place, preserving its position and options.
 fn update_commands(list: &mut Vec<Value>, kind: &str, event: &str, needed: &mut bool) {
     list.retain_mut(|hook| {
@@ -572,6 +583,25 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
     if agent.format == HookFormat::AntigravityHooks {
         return apply_antigravity(agent, settings, install);
     }
+    apply_json_map(
+        agent,
+        settings,
+        if install {
+            HookUpdate::Install
+        } else {
+            HookUpdate::Remove
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookUpdate {
+    Ensure,
+    Install,
+    Remove,
+}
+
+fn apply_json_map(agent: &HookAgent, settings: &str, update: HookUpdate) -> Result<String, String> {
     let mut root: Value = if settings.trim().is_empty() {
         json!({})
     } else {
@@ -585,31 +615,57 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or("\"hooks\" is not an object")?;
-    for (claude_event, ours) in agent.events {
+    let mut added = false;
+    for (native, event) in agent.events {
         let list = hooks
-            .entry(*claude_event)
+            .entry(*native)
             .or_insert_with(|| json!([]))
             .as_array_mut()
-            .ok_or_else(|| format!("hooks.{claude_event} is not an array"))?;
-        let mut needed = install;
-        for entry in list.iter_mut() {
-            if let Some(hs) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                update_commands(hs, agent.kind, ours, &mut needed);
-            }
+            .ok_or_else(|| format!("hooks.{native} is not an array"))?;
+        // Automatic repair must not invalidate an existing trust decision,
+        // change a user-selected matcher or duplicate the hook on matching events.
+        if update == HookUpdate::Ensure && list.iter().any(|g| managed_in(g, agent.kind, event)) {
+            continue;
         }
-        list.retain(|e| {
-            e.get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|h| !h.is_empty())
+        let mut needed = update != HookUpdate::Remove;
+        let mut filtered = None;
+        list.retain_mut(|group| {
+            let default = unfiltered(group);
+            let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            if commands.is_empty() {
+                return true;
+            }
+            if default {
+                update_commands(commands, agent.kind, event, &mut needed);
+            } else {
+                commands.retain(|hook| {
+                    if !is_ours(hook, agent.kind, event) {
+                        return true;
+                    }
+                    if needed && filtered.is_none() {
+                        filtered = Some(hook.clone());
+                    }
+                    false
+                });
+            }
+            !commands.is_empty()
         });
         if needed {
-            list.push(
-                json!({ "hooks": [{ "type": "command", "command": command(agent.kind, ours), "timeout": 5 }] }),
-            );
+            // An explicit install can move a filtered command into its own
+            // unfiltered group. Keep its options and leave sibling hooks alone.
+            let mut hook = filtered.unwrap_or_else(|| json!({"type":"command","timeout":5}));
+            hook["command"] = Value::String(command(agent.kind, event));
+            list.push(json!({"hooks":[hook]}));
+            added = true;
         }
         if list.is_empty() {
-            hooks.remove(*claude_event);
+            hooks.remove(*native);
         }
+    }
+    if update == HookUpdate::Ensure && !added {
+        return Ok(settings.to_owned());
     }
     if hooks.is_empty() {
         obj.remove("hooks");
@@ -644,11 +700,9 @@ pub fn installed(agent: &HookAgent, settings: &str) -> usize {
                     .is_some_and(|hooks| hooks.iter().any(current))
             } else {
                 root["hooks"][native].as_array().is_some_and(|groups| {
-                    groups.iter().any(|group| {
-                        group["hooks"]
-                            .as_array()
-                            .is_some_and(|hooks| hooks.iter().any(current))
-                    })
+                    groups
+                        .iter()
+                        .any(|g| unfiltered(g) && managed_in(g, agent.kind, event))
                 })
             }
         })
@@ -706,13 +760,20 @@ pub fn write_at(agent: &HookAgent, path: &Path, install: bool) -> Result<Written
     if let Some((marker, _)) = script_spec(agent.format) {
         return write_script_extension(agent, path, install, marker);
     }
+    write_json_at(path, |current| apply(agent, current, install))
+}
+
+fn write_json_at(
+    path: &Path,
+    update: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Written, String> {
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let current = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(io(e)),
     };
-    let updated = apply(agent, &current, install)?;
+    let updated = update(&current)?;
     if updated == current {
         return Ok(Written::Unchanged);
     }
@@ -747,6 +808,12 @@ pub fn agent_for_command(command: &[String]) -> Option<&'static HookAgent> {
 
 /// Installs `agent`'s hooks unless they all are there already. `Ok(true)`: the file changed.
 pub fn ensure_at(agent: &HookAgent, path: &Path) -> Result<bool, String> {
+    if agent.format == HookFormat::JsonMap {
+        return write_json_at(path, |current| {
+            apply_json_map(agent, current, HookUpdate::Ensure)
+        })
+        .map(|w| w == Written::Changed);
+    }
     let current = std::fs::read_to_string(path).unwrap_or_default();
     if installed(agent, &current) == agent.events.len() {
         return Ok(false);
@@ -1303,6 +1370,11 @@ mod tests {
             start["hooks"].as_array_mut().unwrap().push(user.clone());
             let filtered = root.to_string();
             assert_eq!(installed(agent, &filtered), agent.events.len() - 1);
+            // Automatic repair leaves intentional filters and their trust untouched.
+            assert_eq!(
+                apply_json_map(agent, &filtered, HookUpdate::Ensure).unwrap(),
+                filtered
+            );
             let installed_text = apply(agent, &filtered, true).unwrap();
             let updated: Value = serde_json::from_str(&installed_text).unwrap();
             let groups = updated["hooks"]["SessionStart"].as_array().unwrap();
