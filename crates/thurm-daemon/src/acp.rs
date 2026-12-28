@@ -7322,6 +7322,7 @@ for line in sys.stdin:
     elif m == "session/cancel":
         record("session/cancel")
     elif m == "session/fork":
+        record("session/fork")
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-rewound"}})
     elif m == "session/close":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -7429,8 +7430,12 @@ for line in sys.stdin:
             .expect("rewind must not be wedged by cancel on an idle session");
         assert_eq!(rewound.session_id.as_deref(), Some("s-rewound"));
 
-        // Verify no session/cancel was emitted for the idle session.
-        let wire = std::fs::read_to_string(&wire_log).unwrap_or_default();
+        // The agent records the fork before replying, after all earlier requests.
+        let wire = std::fs::read_to_string(&wire_log).expect("read idle Stop wire log");
+        assert!(
+            wire.lines().any(|line| line == "session/fork"),
+            "missing rewind checkpoint in idle Stop wire log: {wire:?}"
+        );
         assert!(
             !wire.contains("session/prompt"),
             "a cleared follow-up must never reach the agent: {wire:?}"
@@ -7473,7 +7478,7 @@ for line in sys.stdin:
         }
         let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let wire = std::fs::read_to_string(&wire_log).unwrap_or_default();
+            let wire = std::fs::read_to_string(&wire_log).expect("read idle Stop wire log");
             if wire.lines().any(|l| l == "session/cancel") {
                 break;
             }
@@ -7484,8 +7489,6 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Also confirm cancelling an idle session with empty queue and pause_queue=true is a no-op
-        // that does not emit a stopping notice.
         let _ = pane;
         daemon.acp.close_pane_and_notify(&daemon, pane_id);
         let _ = daemon.close_pane(pane_id);
