@@ -5027,24 +5027,68 @@ mod tests {
     }
 
     #[test]
-    fn codex_completed_items_identify_command_and_dynamic_results() {
+    fn codex_tagged_client_command_before_name_reservation() {
         check_codex_rollout(
-            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null},{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.145.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{}}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[("client", "exec_command", false)],
+        );
+    }
+
+    #[test]
+    fn codex_paginated_poll_uses_the_launch_completion_id() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"shadowed"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"shadowed","command":["sh","-c","false"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_startup","status":"failed","exit_code":1}}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"shadowed","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"shadowed","output":"[truncated]"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 2; exit 1\",\"yield_time_ms\":100}","call_id":"launch"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"launch","output":"Chunk ID: abc123\nWall time: 0.1000 seconds\nProcess running with session ID 42\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"poll","command":["sh","-c","false"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_interaction","status":"failed","exit_code":1}}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"[truncated]"}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"DynamicToolCall","id":"client","tool":"write_stdin","arguments":{},"status":"completed","success":true,"content_items":[{"type":"inputText","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}}
-{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"launch","command":["sh","-c","sleep 2; exit 1"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_startup","status":"failed","exit_code":1,"process_id":"42"}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
             &[
                 ("shadowed", "exec_command", true),
+                ("launch", "exec_command", false),
                 ("poll", "write_stdin", true),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_paginated_dynamic_poll_ignores_exit_header() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"DynamicToolCall","id":"client","tool":"write_stdin","arguments":{"session_id":42,"chars":""},"status":"completed","success":true,"content_items":[{"type":"inputText","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[("client", "write_stdin", false)],
+        );
+    }
+
+    #[test]
+    fn codex_legacy_catalog_clear_during_sampling() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"next"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
                 ("client", "write_stdin", false),
+                ("poll", "write_stdin", true),
             ],
         );
     }
@@ -5069,6 +5113,7 @@ mod tests {
     fn codex_catalog_replacements_only_affect_future_calls() {
         check_codex_rollout(
             r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"before"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"before","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
@@ -5077,10 +5122,14 @@ mod tests {
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"pending"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"namespace","name":"client","description":"Client","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"pending","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"replaced"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"replaced"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"replaced","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"replaced"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"cleared"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"cleared"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"cleared","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
 {"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
