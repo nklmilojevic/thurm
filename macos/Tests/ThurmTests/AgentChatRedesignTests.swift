@@ -162,7 +162,7 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(AgentChatChange.changes(for: run).map(\.path), [" Auth.swift "])
     }
 
-    func testLossyToolSummaryDoesNotSelectAnAmbiguousGitPath() throws {
+    func testLossyToolSummaryNeverAuthorizesWorkingDiffOrLaunch() throws {
         let run = AgentToolRun(seq: 1, callId: "write", name: "Write", summary: "Auth.swift",
             detail: "file contents", isDiff: false, output: nil, isError: false, truncated: false, completed: true)
         let file = try XCTUnwrap(AgentChatChange.changes(for: run).first)
@@ -170,7 +170,19 @@ final class AgentChatRedesignTests: XCTestCase {
             GitDiffFile(path: "Auth.swift", status: .modified, patch: "decoy"),
             GitDiffFile(path: " Auth.swift ", status: .modified, patch: "actual")
         ])
-        XCTAssertEqual(file.workingPatch(in: diff, cwd: "/repo"), "Ambiguous file name in tool summary.")
+        XCTAssertNil(file.actionPath)
+        XCTAssertEqual(file.workingPatch(in: diff, cwd: "/repo"), "No verified file path.")
+        let decoyOnly = GitDiff(root: "/repo", branch: "main", files: [diff.files[0]])
+        XCTAssertEqual(file.workingPatch(in: decoyOnly, cwd: "/repo"), "No verified file path.")
+
+        let verified = AgentToolRun(seq: 2, callId: "exact", name: "write_to_file", summary: "writing",
+            detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false, output: nil,
+            isError: false, truncated: false, completed: true)
+        let group = AgentChatActivityGroup(firstSeq: 1, steps: [.tool(run), .tool(verified)])
+        let files = AgentChatChange.files(in: [group])
+        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(Set(files.map(\.id)).count, 2)
+        XCTAssertEqual(files.compactMap(\.actionPath), ["Auth.swift"])
     }
 
     func testHeaderlessEditKeepsItsTargetWhenSourceLooksLikeHeaders() {
@@ -179,6 +191,27 @@ final class AgentChatRedesignTests: XCTestCase {
                 let run = AgentToolRun(seq: 1, callId: "edit", name: name, summary: "real.swift",
                     detail: body, isDiff: true, output: nil, isError: false, truncated: false, completed: true)
                 XCTAssertEqual(AgentChatChange.changes(for: run), [.init(path: "real.swift", diff: body, summaryOnly: true)])
+            }
+        }
+    }
+
+    func testTruncatedHeaderlessEditsNeverExposeSourceLinesAsFileTargets() throws {
+        for headers in ["--- decoy.swift\n+++ decoy.swift\n", "--- a/old.swift\n+++ b/new.swift\n"] {
+            // The host cuts Edit detail at a byte limit, even immediately after a newline.
+            let prefix = headers + "+"
+            let body = prefix + String(repeating: "x", count: 16 * 1024 - prefix.utf8.count - 1) + "\n"
+            XCTAssertEqual(body.utf8.count, 16 * 1024)
+            for name in ["Edit", "edit_file", "MultiEdit"] {
+                for detail in [headers, body, body + "… [diff truncated]"] {
+                    let run = AgentToolRun(seq: 1, callId: "edit", name: name, summary: "real.swift",
+                        detail: detail, isDiff: true, output: nil, isError: false, truncated: false, completed: true)
+                    let changes = AgentChatChange.changes(for: run)
+                    XCTAssertEqual(changes.count, 1)
+                    let change = try XCTUnwrap(changes.first)
+                    XCTAssertEqual(change.path, "real.swift")
+                    XCTAssertNil(change.actionPath)
+                    XCTAssertTrue(change.diff == detail)
+                }
             }
         }
     }

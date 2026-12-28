@@ -152,6 +152,36 @@ final class AgentChatViewportTests: XCTestCase {
         XCTAssertEqual(store.promptQueue(for: pane).pauseReason, .interrupted)
     }
 
+    func testSummaryOnlyWriteNeverRequestsGitOrOffersFileActions() async throws {
+        model.fetchWorkingDiff = { _ in
+            XCTFail("An unverified summary triggered a working diff")
+            return GitDiff(root: "/repo", branch: "main", files: [])
+        }
+        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "write", name: "Write",
+            summary: "Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))])
+        try await settle()
+        try await press("Changes")
+        XCTAssertNotNil(chat.control("Auth.swift"))
+        XCTAssertNil(chat.control("Quick Look"))
+        XCTAssertNil(chat.control("Review diff for Auth.swift"))
+    }
+
+    func testTruncatedEditCanReviewOnlyItsRecordedText() async throws {
+        model.fetchWorkingDiff = { _ in
+            XCTFail("Headerless text must never cause a Git lookup")
+            return GitDiff(root: "/repo", branch: "main", files: [])
+        }
+        let body = "--- a/decoy.swift\n+++ b/decoy.swift\n+line\n"
+        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "edit", name: "Edit",
+            summary: "real.swift", detail: body, isDiff: true))])
+        try await settle()
+        try await press("Changes")
+        XCTAssertNil(chat.control("Quick Look"))
+        XCTAssertNil(chat.control("Review diff for decoy.swift"))
+        try await press("Review diff for real.swift")
+        XCTAssertNotNil(chat.control(body))
+    }
+
     func testWriteReviewsCurrentWorkingDiff() async throws {
         let expected = pane
         model.fetchWorkingDiff = { requested in
@@ -161,11 +191,11 @@ final class AgentChatViewportTests: XCTestCase {
                 GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: "-old contents\n+new contents")
             ])
         }
-        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "write", name: "Write",
-            summary: "Auth.swift", detail: "new contents", isDiff: false))])
+        snapshot([AgentItem(seq: 1, kind: .toolCall(callId: "write", name: "write_to_file",
+            summary: "Writing a file", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))])
         try await settle()
         try await press("Changes")
-        XCTAssertNil(chat.control("Quick Look"), "A display-only Write summary cannot authorize file actions")
+        XCTAssertNotNil(chat.control("Quick Look"))
         try await press("Review diff for Auth.swift")
         XCTAssertNotNil(chat.control("-old contents\n+new contents"))
     }
@@ -178,7 +208,7 @@ final class AgentChatViewportTests: XCTestCase {
                 GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: "-before\n+working \(revision)")
             ])
         }
-        let patch = "-before\n+recorded"
+        let patch = "--- Auth.swift\n+++ Auth.swift\n-before\n+recorded"
         let edit = AgentItem(seq: 1, kind: .toolCall(callId: "edit", name: "Edit",
             summary: "Auth.swift", detail: patch, isDiff: true))
         snapshot([edit])
@@ -186,15 +216,35 @@ final class AgentChatViewportTests: XCTestCase {
         try await press("Changes")
         try await press("Review diff for Auth.swift")
         XCTAssertNotNil(chat.control(patch))
-        snapshot([edit, AgentItem(seq: 2, kind: .toolCall(callId: "write", name: "Write",
-            summary: "Auth.swift", detail: "working", isDiff: false))])
+        snapshot([edit, AgentItem(seq: 2, kind: .toolCall(callId: "write", name: "write_to_file",
+            summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))])
         try await settle()
         XCTAssertNotNil(chat.control("-before\n+working 1"))
         model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
-            items: [AgentItem(seq: 3, kind: .toolCall(callId: "again", name: "Write",
-                summary: "Auth.swift", detail: "updated", isDiff: false))], totalItems: 400))
+            items: [AgentItem(seq: 3, kind: .toolCall(callId: "again", name: "write_to_file",
+                summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))], totalItems: 400))
         try await settle()
         XCTAssertNotNil(chat.control("-before\n+working 2"))
+        func result(_ seq: UInt64, call: String, failed: Bool) {
+            model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                items: [AgentItem(seq: seq, kind: .toolResult(callId: call, name: nil,
+                    output: "finished", isError: failed, truncated: false))], totalItems: 400))
+        }
+        result(4, call: "write", failed: false)
+        try await settle()
+        XCTAssertEqual(revision, 2, "An older call finishing should not reload the latest edit")
+        result(5, call: "again", failed: false)
+        try await settle()
+        XCTAssertEqual(revision, 3)
+        XCTAssertNotNil(chat.control("-before\n+working 3"))
+        model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+            items: [AgentItem(seq: 6, kind: .toolCall(callId: "failed", name: "write_to_file",
+                summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))], totalItems: 400))
+        try await settle()
+        XCTAssertEqual(revision, 4)
+        result(7, call: "failed", failed: true)
+        try await settle()
+        XCTAssertEqual(revision, 4, "An unsuccessful write should not trigger another fetch")
     }
 
     func testChangesOpensRecordedDiffAndQuickLooksFullPath() async throws {

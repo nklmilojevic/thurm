@@ -142,40 +142,36 @@ struct AgentChatActivityState {
 }
 
 struct AgentChatChange: Identifiable, Equatable {
+    enum ID: Hashable {
+        case file(String)
+        case summary(String)
+    }
+
+    struct WorkingRevision: Equatable {
+        let seq: UInt64
+        let callID: String
+        let succeeded: Bool
+    }
+
     let path: String
     let diff: String?
     var summaryOnly = false
-    private(set) var latestSeq: UInt64 = 0
-    var id: String { path }
+    private(set) var workingRevision: WorkingRevision?
+    var id: ID { summaryOnly ? .summary(path) : .file(path) }
     var actionPath: String? { summaryOnly ? nil : path }
 
     func workingPatch(in diff: GitDiff, cwd: String?) -> String {
+        guard let path = actionPath else { return "No verified file path." }
         // These may be remote paths. Compare components without resolving links on the Mac.
         func key(_ path: String) -> String {
             let parts = path.split(separator: "/").filter { $0 != "." }
             return (path.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
         }
         let target = path.hasPrefix("/") ? path : try? DiffPathSecurity.joinRoot(cwd ?? diff.root, relativePath: path)
-        if summaryOnly, diff.truncated { return "File unavailable in truncated diff." }
-        var match: GitDiffFile?
-        if let targetKey = target.map(key) {
-            for file in diff.files {
-                guard let full = try? DiffPathSecurity.joinRoot(diff.root, relativePath: file.path) else { continue }
-                let candidate = key(full)
-                if candidate == targetKey {
-                    match = file
-                    if !summaryOnly { break }
-                } else if summaryOnly {
-                    // short_path can lose whitespace at either end of a relative path.
-                    let parts = candidate.split(separator: "/").map {
-                        $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    let collapsed = (candidate.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
-                    if collapsed == targetKey { return "Ambiguous file name in tool summary." }
-                }
-            }
-        }
-        guard let file = match else {
+        guard let targetKey = target.map(key), let file = diff.files.first(where: {
+            guard let full = try? DiffPathSecurity.joinRoot(diff.root, relativePath: $0.path) else { return false }
+            return key(full) == targetKey
+        }) else {
             return diff.truncated ? "File unavailable in truncated diff." : "No working tree diff for this file."
         }
         if file.binary { return "Binary file." }
@@ -184,16 +180,23 @@ struct AgentChatChange: Identifiable, Equatable {
     }
 
     static func files(in groups: [AgentChatActivityGroup]) -> [Self] {
-        var files: [String: Self] = [:]
+        var files: [ID: Self] = [:]
         for group in groups {
             for run in group.toolRuns {
                 for var change in changes(for: run) {
-                    change.latestSeq = run.seq
-                    files[change.path] = change
+                    if change.actionPath != nil, change.diff == nil {
+                        change.workingRevision = WorkingRevision(
+                            seq: run.seq, callID: run.callId, succeeded: run.completed && !run.isError
+                        )
+                    }
+                    files[change.id] = change
                 }
             }
         }
-        return files.values.sorted { $0.path < $1.path }
+        return files.values.sorted {
+            if $0.path == $1.path { return !$0.summaryOnly && $1.summaryOnly }
+            return $0.path < $1.path
+        }
     }
 
     static func changes(for run: AgentToolRun) -> [Self] {
@@ -231,13 +234,14 @@ struct AgentChatChange: Identifiable, Equatable {
     }
 
     private static func isEditBody(_ detail: String) -> Bool {
+        // An Edit preview can end exactly on a newline. Require positive evidence
+        // of a section, since a truncated prefix can look just like two headers.
+        guard detail.hasPrefix("--- ") else { return false }
         var adding = false
-        for line in detail.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.utf8.first == UInt8(ascii: "+") {
-                adding = true
-            } else if adding || line.utf8.first != UInt8(ascii: "-") {
-                return false
-            }
+        for line in detail.utf8.split(separator: UInt8(ascii: "\n")) {
+            if line.starts(with: "@@ ".utf8) { return false }
+            if line.first == UInt8(ascii: "+") { adding = true }
+            if adding, line.first == UInt8(ascii: "-") { return false }
         }
         return true
     }
@@ -347,9 +351,9 @@ private struct AgentChatDiffReview: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityLabel("Review diff for \(file.path)")
-        .task(id: expanded && file.diff == nil ? file.latestSeq : nil) {
+        .task(id: expanded ? file.workingRevision : nil) {
             workingPatch = nil
-            guard expanded, file.diff == nil else { return }
+            guard expanded, file.workingRevision != nil else { return }
             do {
                 let diff = try await fetch(pane)
                 guard !Task.isCancelled else { return }
@@ -461,7 +465,7 @@ struct AgentChatInspector: View {
                     Button("Review diff") { onDiff(path) }
                         .buttonStyle(.link)
                         .accessibilityLabel("Review diff for \(file.path)")
-                } else {
+                } else if file.diff != nil || file.workingRevision != nil {
                     AgentChatDiffReview(pane: pane, file: file, cwd: state.cwd,
                                         fontSize: typography.caption, fetch: fetchWorkingDiff)
                         .id(state.cwd)
