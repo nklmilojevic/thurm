@@ -408,7 +408,7 @@ final class AgentTurnSummaryCache {
                   return false
               }) else { return false }
 
-        if let id = trim.removedAssistantID {
+        for id in trim.removedAssistantIDs {
             settledFoldState.summaries.removeValue(forKey: id)
         }
         var head = AgentChatDisplayItem.TurnSummaryFoldState()

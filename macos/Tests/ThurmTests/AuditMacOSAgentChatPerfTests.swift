@@ -1172,8 +1172,8 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 AgentItem(seq: 12, timestampMs: 2_550, kind: .toolCall(callId: "c4-old", name: "TodoWrite", summary: "", detail: #"{"todos":[{"content":"Stale","status":"pending"}]}"#, isDiff: false)),
                 AgentItem(seq: 12, timestampMs: 2_600, kind: .toolCall(callId: "c4", name: "TodoWrite", summary: "", detail: #"{"todos":[]}"#, isDiff: false)),
             ]),
-            // Exceeds maxItems (14) -> triggers front trim + full rebuild fallback, then next delta resumes incremental.
-            ("trim ceiling fallback", [
+            // Evicts the user and call, leaving the orphan result at the start of a multi-step group.
+            ("trim into activity group", [
                 AgentItem(seq: 14, timestampMs: 2_800, kind: .thinking(text: "Checking")),
                 AgentItem(seq: 15, timestampMs: 2_900, kind: .toolCall(callId: "c5", name: "Read", summary: "/repo/b.swift", detail: nil, isDiff: false)),
                 AgentItem(seq: 16, timestampMs: 3_000, kind: .toolResult(callId: "c5", name: "Read", output: "done", isError: false, truncated: false)),
@@ -1198,19 +1198,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             XCTAssertGreaterThan(objectWillChangeCount, changesBefore, "objectWillChange must fire at \(label)")
             XCTAssertGreaterThan(stream.displayItemsRevision, prevRev, "displayItemsRevision must advance at \(label)")
             prevRev = stream.displayItemsRevision
-            if stepIdx < 5 {
-                XCTAssertEqual(
-                    stream.displayItemsRebuildGeneration,
-                    initialRebuildGen,
-                    "incremental step '\(label)' must not bump displayItemsRebuildGeneration"
-                )
-            } else {
-                XCTAssertEqual(
-                    stream.displayItemsRebuildGeneration,
-                    initialRebuildGen + 1,
-                    "trim ceiling fallback must increment displayItemsRebuildGeneration by 1"
-                )
-            }
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, initialRebuildGen, label)
             if stepIdx == 4 {
                 XCTAssertEqual(stream.items.map(\.seq), Array(1...13))
                 let item11 = try XCTUnwrap(stream.items.first(where: { $0.seq == 11 }))
@@ -1250,7 +1238,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         ))
         XCTAssertGreaterThan(objectWillChangeCount, changesBeforePostTrim)
         XCTAssertGreaterThan(stream.displayItemsRevision, prevRev)
-        XCTAssertEqual(stream.displayItemsRebuildGeneration, initialRebuildGen + 1)
+        XCTAssertEqual(stream.displayItemsRebuildGeneration, initialRebuildGen)
         assertParity(context: "post-trim incremental")
         XCTAssertEqual(
             cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo"),
@@ -1561,9 +1549,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             )
         }
 
-        // (c) `displayItemsRebuildGeneration` mismatch after snapshot/trim forces full rescan.
+        // (c) Replacing the entire window forces a rebuild and a full summary scan.
         do {
-            let stream = PaneAgentStream(maxItems: 4)
+            let stream = PaneAgentStream(maxItems: 3)
             stream.applySnapshot(
                 AgentStreamSnapshot(
                     pane: 12,
@@ -1674,21 +1662,24 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             user, answer, user, answer, user, answer, user, answer,
             .toolCall(callId: "plan", name: "write_todos", summary: "- [x] Done", detail: nil, isDiff: false),
             answer, user, answer, user, answer, user, answer, user,
+            .thinking(text: "first"), .thinking(text: "second"), call, answer, result, user, answer,
         ]
         let all = kinds.enumerated().map { index, kind in
             AgentItem(seq: UInt64(index + 1), timestampMs: UInt64(index * 100), kind: kind,
                       attachments: [.path(id: "m\(index)", path: "file", cwd: nil, mime: nil, alt: nil)])
         }
-        for limit in [1, 4, 7, 12] {
+        func check(limit: Int, batchSize: Int) {
             let stream = PaneAgentStream(maxItems: limit)
             let cache = AgentTurnSummaryCache()
             let lagging = AgentTurnSummaryCache()
-            for (index, item) in all.enumerated() {
+            for start in stride(from: 0, to: all.count, by: batchSize) {
+                let index = min(start + batchSize, all.count) - 1
+                let item = all[index]
                 stream.applyDelta(AgentStreamDelta(
                     pane: 1, supported: true, agentKind: "claude", sessionId: "s",
-                    reset: false, items: [item], hasMore: false, totalItems: item.seq
+                    reset: false, items: Array(all[start...index]), hasMore: false, totalItems: item.seq
                 ))
-                let context = "limit \(limit), seq \(item.seq)"
+                let context = "limit \(limit), batch \(batchSize), seq \(item.seq)"
                 let expected = Array(all[...index].suffix(limit))
                 let timeline = AgentTimelineEntry.build(from: expected)
                 let display = AgentChatDisplayItem.group(from: timeline)
@@ -1704,26 +1695,63 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 }), context)
                 let summaries = AgentChatDisplayItem.turnSummaries(in: display)
                 XCTAssertEqual(cache.summaries(for: stream, gitRoot: nil, cwd: nil), summaries, context)
-                if index.isMultiple(of: 3) {
+                if (start / batchSize).isMultiple(of: 3) {
                     XCTAssertEqual(lagging.summaries(for: stream, gitRoot: nil, cwd: nil), summaries, context)
                 }
             }
         }
+        for limit in [1, 4, 7, 12] {
+            for size in [1, 2, 3, 8] { check(limit: limit, batchSize: size) }
+        }
+    }
+
+    func testTrimWithBatchedLateResultRefoldsSettledToolSummary() {
+        let stream = PaneAgentStream(maxItems: 7)
+        let cache = AgentTurnSummaryCache()
+        let seed = [
+            AgentItem(seq: 1, kind: .notice(text: "old", isError: false)),
+            AgentItem(seq: 2, kind: .user(text: "First")),
+            AgentItem(seq: 3, kind: .assistant(text: "Done")),
+            AgentItem(seq: 4, kind: .user(text: "Second")),
+            AgentItem(seq: 5, kind: .toolCall(callId: "late", name: "", summary: "/repo/a.swift", detail: nil, isDiff: false)),
+            AgentItem(seq: 6, kind: .assistant(text: "Finished")),
+        ]
+        stream.applySnapshot(.init(pane: 1, supported: true, agentKind: "claude", sessionId: "s",
+                                   items: seed, hasMore: false, totalItems: 6), prepend: false)
+        XCTAssertEqual(cache.summaries(for: stream, gitRoot: "/repo", cwd: nil)["a-6"]?.editedFiles, [])
+        let generation = stream.displayItemsRebuildGeneration
+        let folds = cache.fullRecomputeCount
+        let batch = [
+            AgentItem(seq: 7, kind: .toolResult(callId: "late", name: "Edit", output: "ok", isError: false, truncated: false)),
+            AgentItem(seq: 8, kind: .assistant(text: "More")),
+        ]
+        stream.applyDelta(.init(pane: 1, supported: true, agentKind: "claude", sessionId: "s",
+                                items: batch, totalItems: 8))
+        XCTAssertEqual(stream.items, Array(seed.dropFirst()) + batch)
+        XCTAssertEqual(stream.displayItemsRebuildGeneration, generation)
+        let summaries = cache.summaries(for: stream, gitRoot: "/repo", cwd: nil)
+        XCTAssertEqual(cache.fullRecomputeCount, folds + 1)
+        XCTAssertEqual(summaries["a-6"]?.editedFiles, ["a.swift"])
+        let display = AgentChatDisplayItem.group(from: AgentTimelineEntry.build(from: stream.items))
+        XCTAssertEqual(summaries, AgentChatDisplayItem.turnSummaries(in: display, gitRoot: "/repo", cwd: nil))
     }
 
     func testSteadyStatePerformanceAtDefaultHistoryCeilingSeparateFromAppendOnly() {
-        func makeTurnItems(startSeq: UInt64, count: Int) -> [AgentItem] {
+        func makeTurnItems(startSeq: UInt64, count: Int, thinking: Bool = false) -> [AgentItem] {
             var out: [AgentItem] = []
             out.reserveCapacity(count)
             for idx in 0..<count {
                 let seq = startSeq + UInt64(idx)
                 let ts = 1_000 + seq * 10
-                switch idx % 4 {
-                case 0:
+                let phase = idx % (thinking ? 5 : 4)
+                switch (phase, thinking) {
+                case (0, _):
                     out.append(AgentItem(seq: seq, timestampMs: ts, kind: .user(text: "Prompt \(seq)")))
-                case 1:
+                case (1, true):
+                    out.append(AgentItem(seq: seq, timestampMs: ts, kind: .thinking(text: "Checking")))
+                case (1, false), (2, true):
                     out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolCall(callId: "c\(seq)", name: "Edit", summary: "/repo/f\(seq % 20).swift", detail: nil, isDiff: true)))
-                case 2:
+                case (2, false), (3, true):
                     out.append(AgentItem(seq: seq, timestampMs: ts, kind: .toolResult(callId: "c\(seq - 1)", name: "Edit", output: "ok", isError: false, truncated: false)))
                 default:
                     out.append(AgentItem(seq: seq, timestampMs: ts, kind: .assistant(text: "Response \(seq)")))
@@ -1751,10 +1779,9 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
         let appendRebuildBefore = appendOnlyStream.displayItemsRebuildGeneration
         let appendFullBefore = appendOnlyCache.fullRecomputeCount
+        let appendUsers = (1_201...1_240).map { makeTurnItems(startSeq: UInt64($0), count: 1)[0] }
         let tAppend0 = CFAbsoluteTimeGetCurrent()
-        for step in 0..<40 {
-            let seq = UInt64(1_201 + step)
-            let item = makeTurnItems(startSeq: seq, count: 1)[0]
+        for item in appendUsers {
             appendOnlyStream.applyDelta(AgentStreamDelta(
                 pane: 20,
                 supported: true,
@@ -1763,7 +1790,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 reset: false,
                 items: [item],
                 hasMore: false,
-                totalItems: seq
+                totalItems: item.seq
             ))
             _ = appendOnlyCache.summaries(for: appendOnlyStream, gitRoot: "/repo", cwd: "/repo")
         }
@@ -1771,60 +1798,56 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertEqual(appendOnlyStream.displayItemsRebuildGeneration, appendRebuildBefore)
         XCTAssertEqual(appendOnlyCache.fullRecomputeCount, appendFullBefore)
 
-        // 2. Steady-state appends at the default 1,500-item ceiling (trim branch).
-        let ceilingStream = PaneAgentStream()
-        XCTAssertFalse(ceilingStream.retainHistoryCeilingDuringBackfill)
-        let ceilingCache = AgentTurnSummaryCache()
-        let seedAtCeiling = makeTurnItems(startSeq: 1, count: 1_500)
-        ceilingStream.applySnapshot(
-            AgentStreamSnapshot(
-                pane: 21,
-                supported: true,
-                agentKind: "claude",
-                sessionId: "s-ceiling",
-                items: seedAtCeiling,
-                hasMore: false,
-                totalItems: 1_500
-            ),
-            prepend: false
-        )
-        XCTAssertEqual(ceilingStream.items.count, 1_500)
-        _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
-        let ceilingRebuildBefore = ceilingStream.displayItemsRebuildGeneration
-        let ceilingFullBefore = ceilingCache.fullRecomputeCount
-        let tCeiling0 = CFAbsoluteTimeGetCurrent()
-        for step in 0..<40 {
-            let seq = UInt64(1_501 + step)
-            let item = makeTurnItems(startSeq: seq, count: 1)[0]
-            ceilingStream.applyDelta(AgentStreamDelta(
-                pane: 21,
-                supported: true,
-                agentKind: "claude",
-                sessionId: "s-ceiling",
-                reset: false,
-                items: [item],
-                hasMore: false,
-                totalItems: seq
-            ))
-            _ = ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo")
+        func measureCeiling(_ label: String, seed: [AgentItem], incoming: [AgentItem], batchSize: Int) -> Double {
+            let stream = PaneAgentStream()
+            let cache = AgentTurnSummaryCache()
+            stream.applySnapshot(.init(pane: 21, supported: true, agentKind: "claude", sessionId: "s",
+                                       items: seed, hasMore: false, totalItems: 1_500), prepend: false)
+            XCTAssertFalse(stream.retainHistoryCeilingDuringBackfill)
+            XCTAssertEqual(stream.items.count, 1_500)
+            _ = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            let generation = stream.displayItemsRebuildGeneration
+            let folds = cache.fullRecomputeCount
+            let batches = stride(from: 0, to: incoming.count, by: batchSize).map {
+                Array(incoming[$0..<($0 + batchSize)])
+            }
+            XCTAssertEqual(batches.count, 40)
+            let start = CFAbsoluteTimeGetCurrent()
+            for batch in batches {
+                stream.applyDelta(.init(pane: 21, supported: true, agentKind: "claude", sessionId: "s",
+                                        items: batch, totalItems: batch.last!.seq))
+                _ = cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo")
+            }
+            let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1_000
+            XCTAssertEqual(stream.items, Array((seed + incoming).suffix(1_500)), label)
+            XCTAssertTrue(stream.hasMore)
+            XCTAssertEqual(stream.displayItemsRebuildGeneration, generation, label)
+            XCTAssertEqual(cache.fullRecomputeCount, folds, label)
+            let timeline = AgentTimelineEntry.build(from: stream.items)
+            let display = AgentChatDisplayItem.group(from: timeline)
+            XCTAssertEqual(stream.timeline, timeline, label)
+            XCTAssertEqual(stream.displayItems, display, label)
+            XCTAssertEqual(cache.summaries(for: stream, gitRoot: "/repo", cwd: "/repo"),
+                           AgentChatDisplayItem.turnSummaries(in: display, gitRoot: "/repo", cwd: "/repo"), label)
+            return elapsed
         }
-        let ceilingTrimMs = (CFAbsoluteTimeGetCurrent() - tCeiling0) * 1_000.0
-        XCTAssertEqual(ceilingStream.items.count, 1_500)
-        XCTAssertTrue(ceilingStream.hasMore)
-        XCTAssertEqual(ceilingStream.displayItemsRebuildGeneration, ceilingRebuildBefore)
-        XCTAssertEqual(ceilingCache.fullRecomputeCount, ceilingFullBefore)
-        XCTAssertEqual(
-            ceilingCache.summaries(for: ceilingStream, gitRoot: "/repo", cwd: "/repo"),
-            AgentChatDisplayItem.turnSummaries(in: ceilingStream.displayItems, gitRoot: "/repo", cwd: "/repo")
-        )
-        // Report both regimes separately in test output for visibility.
-        print(
-            String(
-                format: "AgentChatPerf: append_only_40=%.2fms ceiling_trim_1500_40=%.2fms",
-                appendOnlyMs,
-                ceilingTrimMs
-            )
-        )
+
+        let seed = makeTurnItems(startSeq: 1, count: 1_500)
+        let users = (1_501...1_540).map { makeTurnItems(startSeq: UInt64($0), count: 1)[0] }
+        let qa = measureCeiling("QA users", seed: seed, incoming: users, batchSize: 1)
+        let incoming = makeTurnItems(startSeq: 1_501, count: 40)
+        let mixedTurns = AgentTimelineEntry.build(from: incoming)
+        XCTAssertEqual(mixedTurns.count, 30)
+        XCTAssertEqual(AgentChatDisplayItem.turnSummaries(in: AgentChatDisplayItem.group(from: mixedTurns)).count, 10)
+        let mixed = measureCeiling("mixed", seed: seed, incoming: incoming, batchSize: 1)
+        let burst = measureCeiling("burst", seed: seed, incoming: makeTurnItems(startSeq: 1_501, count: 160), batchSize: 4)
+        let steps = makeTurnItems(startSeq: 1, count: 1_500, thinking: true)
+        let single = measureCeiling("multi-step", seed: steps,
+                                    incoming: makeTurnItems(startSeq: 1_501, count: 40, thinking: true), batchSize: 1)
+        let split = measureCeiling("split burst", seed: steps,
+                                   incoming: makeTurnItems(startSeq: 1_501, count: 120, thinking: true), batchSize: 3)
+        print(String(format: "AgentChatPerf: append_only_40=%.2fms ceiling_trim_1500_40=%.2fms mixed=%.2fms burst4=%.2fms steps=%.2fms steps3=%.2fms",
+                     appendOnlyMs, qa, mixed, burst, single, split))
     }
 
     func testSyntaxHighlighterCoalescesLargePlainAndCommentBlocksLosslessly() throws {
