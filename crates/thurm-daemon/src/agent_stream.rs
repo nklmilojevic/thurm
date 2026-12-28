@@ -4573,6 +4573,108 @@ mod tests {
     }
 
     #[test]
+    fn provider_turns_match_across_live_deltas_and_checkpoint_pages() {
+        for (kind, user, progress_and_call, result, reply) in [
+            (
+                "claude",
+                r#"{"type":"user","message":{"role":"user","content":"Run tests"}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"test failed","is_error":true}]}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Tests failed."}]}}"#,
+            ),
+            (
+                "pi",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Run tests"}]}}"#,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Checking"},{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"cargo test"}}]}}"#,
+                r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","content":[{"type":"text","text":"test failed"}],"isError":true}}"#,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Tests failed."}]}}"#,
+            ),
+            (
+                "agy",
+                r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>Run tests</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"Checking","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#,
+                r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"Command exited with code 101.\n\nCommand output:\ntest failed"}"#,
+                r#"{"step_index":3,"type":"PLANNER_RESPONSE","content":"Tests failed."}"#,
+            ),
+            (
+                "codex",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking"}]}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"Chunk ID: abc123\nWall time: 0.1234 seconds\nProcess exited with code 101\nOriginal token count: 2\nOutput:\ntest failed"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Tests failed."}]}}"#,
+            ),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("thurm-turn-{kind}-{}.jsonl", std::process::id()));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            let source = Some(TranscriptSource {
+                agent_kind: kind.into(),
+                session_id: Some("session".into()),
+                path: path.clone(),
+            });
+            let mut stream = AgentStream::with_limits(1, 1);
+            writeln!(file, "{user}").unwrap();
+            let first = stream.sync_v2(1, source.clone(), None).unwrap();
+            assert!(first.reset && first.supported);
+            assert!(
+                matches!(&first.items[0].kind, AgentItemKind::User { text } if text == "Run tests"),
+                "{kind}"
+            );
+
+            write!(file, "{progress_and_call}\n{result}").unwrap();
+            let progress = stream.sync_v2(1, source.clone(), None).unwrap();
+            assert!(!progress.reset);
+            assert_eq!(progress.items.len(), 2, "{kind}");
+            assert!(
+                matches!(&progress.items[0].kind, AgentItemKind::Assistant { text } if text == "Checking")
+            );
+            let AgentItemKind::ToolCall {
+                call_id,
+                name,
+                summary,
+                ..
+            } = &progress.items[1].kind
+            else {
+                panic!("missing {kind} tool call");
+            };
+            assert_eq!(summary, "cargo test");
+
+            writeln!(file, "\n{reply}").unwrap();
+            let (legacy, live) = stream.sync_v1_v2(1, source.clone(), None).unwrap();
+            assert!(!live.reset && !legacy.reset);
+            assert_eq!(live.total_items, 5);
+            assert_eq!(live.items.len(), 2);
+            assert_eq!(legacy.items[0].kind, live.items[0].kind);
+            assert!(
+                matches!(
+                    &live.items[0].kind,
+                    AgentItemKind::ToolResult { call_id: id, name: Some(tool), output, is_error: true, .. }
+                    if id == call_id && tool == name && output.ends_with("test failed")
+                ),
+                "{kind}: {:?}",
+                live.items[0]
+            );
+            assert!(
+                matches!(&live.items[1].kind, AgentItemKind::Assistant { text } if text == "Tests failed.")
+            );
+            assert!(stream.sync_v2(1, source, None).is_none());
+
+            let previous = stream.page_v2(1, Some(live.items[1].seq), Some(1), None);
+            assert!(previous.has_more);
+            assert_eq!(previous.items, live.items[..1], "{kind}");
+            let start = stream.page_v2(1, Some(previous.items[0].seq), Some(3), None);
+            assert!(!start.has_more);
+            assert_eq!(
+                start.items,
+                [first.items, progress.items].concat(),
+                "{kind}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn parses_pi_codex_and_agy_transcripts() {
         let dir = std::env::temp_dir().join(format!("thurm-stream-multi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

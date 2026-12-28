@@ -3033,6 +3033,36 @@ mod tests {
     }
 
     #[test]
+    fn hooked_prompt_completes_once_before_accepting_a_follow_up() {
+        for kind in ["claude", "codex", "pi", "agy"] {
+            let mut tracker = AgentTracker::default();
+            tracker.saw_foreground(Some(10));
+            let hook = |tracker: &mut AgentTracker, event| {
+                tracker.apply_hook(Some(10), kind, kind, event, Some("session".into()), None);
+                tracker.refresh();
+                tracker.state().unwrap().status
+            };
+            let mut status = hook(&mut tracker, "session-start");
+            for _ in 0..2 {
+                let ticket = tracker.prompt.reserve(status).unwrap();
+                assert!(tracker.prompt.reserve(status).is_err());
+                status = hook(&mut tracker, "prompt-submit");
+                assert_eq!(status, AgentStatus::Working);
+                assert!(tracker.prompt.reserve(status).is_err());
+                if kind == "agy" {
+                    hook(&mut tracker, "prompt-submit");
+                }
+                status = hook(&mut tracker, "stop");
+                assert_eq!(
+                    tracker.prompt.outcome(ticket, status),
+                    Ok(Some(thurm_proto::AgentPromptOutcome::Completed)),
+                    "{kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn prompt_submit_resets_turn_clock_except_for_repeated_antigravity_invocations() {
         let past = Instant::now() - Duration::from_secs(5);
 
