@@ -2446,7 +2446,27 @@ final class PaneAgentStream: ObservableObject {
         let timelineIdx: Int
         let displayIdx: Int
         let stepIdx: Int
+        #if os(macOS)
+        var lastMergeSeq: UInt64?
+        #endif
     }
+
+    // A group can lose timeline steps without losing its display row.
+    // Absolute locations keep retained tools valid across both shifts.
+    private struct DerivedBase {
+        var timeline = 0
+        var display = 0
+    }
+    private var derivedBase = DerivedBase()
+    #if os(macOS)
+    struct HeadTrim {
+        let revision: UInt64
+        let removedRows: Int
+        let removedAssistantIDs: [String]
+        var firstTailMutation: Int
+    }
+    private(set) var lastHeadTrim: HeadTrim?
+    #endif
 
     /// Auxiliary indexes mirroring `AgentTimelineEntry.build` + `AgentChatDisplayItem.group`
     /// so tail-only live deltas update `timeline`, `displayItems`, and `attachmentsBySeq` in O(k).
@@ -2554,7 +2574,8 @@ final class PaneAgentStream: ObservableObject {
         toDisplayItems display: inout [AgentChatDisplayItem],
         toAttachments attachments: inout [UInt64: [AgentMediaRef]],
         toolLocByCallId: inout [String: DerivedToolLocation],
-        openTools: inout [DerivedToolLocation]
+        openTools: inout [DerivedToolLocation],
+        base: DerivedBase = DerivedBase()
     ) -> Int {
         var minMutatedDisplayIdx = display.count
 
@@ -2594,35 +2615,48 @@ final class PaneAgentStream: ObservableObject {
             run: AgentToolRun,
             addedTimestampMs: UInt64?
         ) {
-            guard loc.displayIdx < display.count,
-                  display[loc.displayIdx].isActivity else { return }
+            let index = loc.displayIdx - base.display
+            guard display.indices.contains(index), display[index].isActivity else { return }
             let placeholder: AgentChatDisplayItem = .notice(seq: 0, text: "", isError: false)
             var slot = placeholder
-            swap(&display[loc.displayIdx], &slot)
+            swap(&display[index], &slot)
             if case .activity(var group) = slot {
                 slot = placeholder
-                if loc.stepIdx < group.steps.count {
-                    noteDisplayMutation(loc.displayIdx)
-                    group.updateTool(at: loc.stepIdx, run: run, addedTimestampMs: addedTimestampMs)
+                // Only the first group can be clipped. Its steps start at timeline index zero.
+                let step = index == 0 ? loc.timelineIdx - base.timeline : loc.stepIdx
+                if group.steps.indices.contains(step) {
+                    noteDisplayMutation(index)
+                    group.updateTool(at: step, run: run, addedTimestampMs: addedTimestampMs)
                 }
-                display[loc.displayIdx] = .activity(group)
+                display[index] = .activity(group)
             } else {
-                display[loc.displayIdx] = slot
+                display[index] = slot
             }
         }
 
         func settleOpenTools() {
             guard !openTools.isEmpty else { return }
             for loc in openTools {
-                if loc.timelineIdx < entries.count,
-                   case .tool(var run) = entries[loc.timelineIdx],
+                let index = loc.timelineIdx - base.timeline
+                if entries.indices.contains(index),
+                   case .tool(var run) = entries[index],
                    !run.completed {
                     run.completed = true
-                    entries[loc.timelineIdx] = .tool(run)
+                    entries[index] = .tool(run)
                     updateToolInDisplay(at: loc, run: run, addedTimestampMs: nil)
                 }
             }
             openTools.removeAll(keepingCapacity: true)
+        }
+
+        func mergeLocation(for id: String, seq: UInt64) -> (DerivedToolLocation, Int)? {
+            guard !id.isEmpty, let loc = toolLocByCallId[id] else { return nil }
+            let index = loc.timelineIdx - base.timeline
+            guard entries.indices.contains(index) else { return nil }
+            #if os(macOS)
+            toolLocByCallId[id]?.lastMergeSeq = seq
+            #endif
+            return (loc, index)
         }
 
         for item in newItems {
@@ -2643,9 +2677,8 @@ final class PaneAgentStream: ObservableObject {
                 entries.append(.thinking(seq: item.seq, text: text))
                 _ = appendActivityStep(.thinking(seq: item.seq, text: text), toolTimestampMs: nil)
             case .toolCall(let callId, let name, let summary, let detail, let isDiff):
-                if !callId.isEmpty, let loc = toolLocByCallId[callId],
-                   loc.timelineIdx < entries.count,
-                   case .tool(var existing) = entries[loc.timelineIdx] {
+                if let (loc, index) = mergeLocation(for: callId, seq: item.seq),
+                   case .tool(var existing) = entries[index] {
                     let oldTs = existing.timestampMs
                     existing.mergeToolCall(
                         name: name,
@@ -2655,7 +2688,7 @@ final class PaneAgentStream: ObservableObject {
                         timestampMs: item.timestampMs
                     )
                     let addedTs = oldTs == nil ? existing.timestampMs : nil
-                    entries[loc.timelineIdx] = .tool(existing)
+                    entries[index] = .tool(existing)
                     updateToolInDisplay(at: loc, run: existing, addedTimestampMs: addedTs)
                     continue
                 }
@@ -2675,15 +2708,16 @@ final class PaneAgentStream: ObservableObject {
                 let timelineIdx = entries.count
                 entries.append(.tool(run))
                 let (displayIdx, stepIdx) = appendActivityStep(.tool(run), toolTimestampMs: run.timestampMs)
-                let loc = DerivedToolLocation(timelineIdx: timelineIdx, displayIdx: displayIdx, stepIdx: stepIdx)
+                let loc = DerivedToolLocation(
+                    timelineIdx: base.timeline + timelineIdx, displayIdx: base.display + displayIdx, stepIdx: stepIdx
+                )
                 if !callId.isEmpty {
                     toolLocByCallId[callId] = loc
                 }
                 openTools.append(loc)
             case .toolResult(let callId, let name, let output, let isError, let truncated):
-                if !callId.isEmpty, let loc = toolLocByCallId[callId],
-                   loc.timelineIdx < entries.count,
-                   case .tool(var run) = entries[loc.timelineIdx] {
+                if let (loc, index) = mergeLocation(for: callId, seq: item.seq),
+                   case .tool(var run) = entries[index] {
                     run.output = output
                     run.isError = isError
                     run.truncated = truncated
@@ -2694,7 +2728,7 @@ final class PaneAgentStream: ObservableObject {
                         run.timestampMs = ts
                         addedTs = ts
                     }
-                    entries[loc.timelineIdx] = .tool(run)
+                    entries[index] = .tool(run)
                     updateToolInDisplay(at: loc, run: run, addedTimestampMs: addedTs)
                     openTools.removeAll { $0.timelineIdx == loc.timelineIdx }
                 } else {
@@ -2745,6 +2779,7 @@ final class PaneAgentStream: ObservableObject {
             openTools: &nextOpenTools
         )
 
+        derivedBase = DerivedBase()
         derivedToolLocByCallId = nextToolLocByCallId
         derivedOpenTools = nextOpenTools
         attachmentsBySeq = nextAttachments
@@ -2761,16 +2796,78 @@ final class PaneAgentStream: ObservableObject {
         #endif
     }
 
+    #if os(macOS)
+    /// Drop a raw prefix in one pass. A retained merge can move a tool to a
+    /// different group, so only handle an immediately adjacent orphan in place.
+    private func trimHead(_ evicted: [AgentItem]) -> Bool {
+        guard let next = items.first else { return false }
+        if cachedTranscriptPlan != nil, AgentPlanCardModel.parseLatestTranscriptPlan(in: evicted) != nil {
+            return false
+        }
+        var cutoff = next.seq
+        var orphan: AgentToolRun?
+        for item in evicted {
+            guard case .toolCall(let id, _, _, _, _) = item.kind,
+                  let merged = derivedToolLocByCallId[id]?.lastMergeSeq, merged >= next.seq else { continue }
+            guard item.seq == evicted.last?.seq, merged == next.seq, case .toolResult = next.kind,
+                  case .tool(let run) = AgentTimelineEntry.build(from: [next]).first else { return false }
+            cutoff = item.seq
+            orphan = run
+        }
+
+        // Keep the call's slot when replacing it with its orphaned result.
+        let entries = timeline.prefix { $0.seq < cutoff }.count
+        var rows = 0
+        var removedAssistantIDs: [String] = []
+        for row in displayItems {
+            guard row.seq < cutoff else { break }
+            if case .activity(let group) = row, let last = group.steps.last, last.seq >= cutoff { break }
+            if case .assistant = row { removedAssistantIDs.append(row.id) }
+            rows += 1
+        }
+
+        for item in evicted {
+            attachmentsBySeq.removeValue(forKey: item.seq)
+            if case .toolCall(let id, _, _, _, _) = item.kind {
+                derivedToolLocByCallId.removeValue(forKey: id)
+            }
+        }
+        derivedBase.timeline += entries
+        derivedBase.display += rows
+        derivedOpenTools.removeAll { $0.timelineIdx < derivedBase.timeline }
+        timeline.removeFirst(entries)
+        displayItems.removeFirst(rows)
+        if let orphan { timeline[0] = .tool(orphan) }
+        if case .activity(let group) = displayItems.first, group.firstSeq < next.seq {
+            var steps = Array(group.steps.drop { $0.seq < cutoff })
+            if let orphan { steps[0] = .tool(orphan) }
+            displayItems[0] = .activity(AgentChatActivityGroup(firstSeq: steps[0].seq, steps: steps))
+        }
+        lastHeadTrim = HeadTrim(
+            revision: displayItemsRevision &+ 1, removedRows: rows,
+            removedAssistantIDs: removedAssistantIDs, firstTailMutation: displayItems.count
+        )
+        return true
+    }
+    #endif
+
     private func appendDerivedViews(_ fresh: [AgentItem]) {
-        let minMutated = Self.applyItems(
+        var minMutated = Self.applyItems(
             fresh,
             toTimeline: &timeline,
             toDisplayItems: &displayItems,
             toAttachments: &attachmentsBySeq,
             toolLocByCallId: &derivedToolLocByCallId,
-            openTools: &derivedOpenTools
+            openTools: &derivedOpenTools,
+            base: derivedBase
         )
         displayItemsRevision &+= 1
+        #if os(macOS)
+        if lastHeadTrim?.revision == displayItemsRevision {
+            lastHeadTrim?.firstTailMutation = minMutated
+            minMutated = 0
+        }
+        #endif
         if displayMutationLog.count >= Self.maxDisplayMutationLog {
             displayMutationLog.removeFirst(displayMutationLog.count - Self.maxDisplayMutationLog + 1)
         }
@@ -2941,6 +3038,9 @@ final class PaneAgentStream: ObservableObject {
 
         var itemsChanged = false
         var incrementalAppended: [AgentItem]? = nil
+        #if os(macOS)
+        var evicted: [AgentItem]?
+        #endif
         var nextHasMore = hasMore
 
         if delta.reset {
@@ -2976,11 +3076,16 @@ final class PaneAgentStream: ObservableObject {
                     items.append(contentsOf: fresh)
                     incrementalAppended = fresh
                 } else {
-                    var next = items
-                    next.append(contentsOf: fresh)
-                    next.removeFirst(next.count - deltaCeiling)
+                    #if os(macOS)
+                    let overflow = items.count + fresh.count - deltaCeiling
+                    if overflow < items.count {
+                        evicted = Array(items.prefix(overflow))
+                        incrementalAppended = fresh
+                    }
+                    #endif
+                    items.append(contentsOf: fresh)
+                    items.removeFirst(items.count - deltaCeiling)
                     nextHasMore = true
-                    items = next
                 }
                 itemsChanged = true
             }
@@ -2990,6 +3095,9 @@ final class PaneAgentStream: ObservableObject {
         if hasMore != nextHasMore { hasMore = nextHasMore }
         if totalItems != nextTotal { totalItems = nextTotal }
         if itemsChanged {
+            #if os(macOS)
+            if let evicted, !trimHead(evicted) { incrementalAppended = nil }
+            #endif
             if let fresh = incrementalAppended {
                 appendDerivedViews(fresh)
             } else {

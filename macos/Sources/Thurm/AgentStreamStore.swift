@@ -396,6 +396,33 @@ final class AgentTurnSummaryCache {
     private(set) var recomputeCount: Int = 0
     private(set) var fullRecomputeCount: Int = 0
 
+    /// A user row resets all fold inputs. Replay only the truncated first turn
+    /// when a later settled user separates it from the cached tail checkpoint.
+    private func repairHead(of stream: PaneAgentStream, after revision: UInt64) -> Bool {
+        guard revision &+ 1 == stream.displayItemsRevision,
+              let trim = stream.lastHeadTrim, trim.revision == stream.displayItemsRevision else { return false }
+        let checkpoint = settledPrefixCount - trim.removedRows
+        guard checkpoint > 0, trim.firstTailMutation >= checkpoint,
+              let boundary = stream.displayItems.prefix(checkpoint).firstIndex(where: {
+                  if case .user = $0 { return true }
+                  return false
+              }) else { return false }
+
+        for id in trim.removedAssistantIDs {
+            settledFoldState.summaries.removeValue(forKey: id)
+        }
+        var head = AgentChatDisplayItem.TurnSummaryFoldState()
+        for item in stream.displayItems.prefix(boundary) {
+            if case .assistant = item { settledFoldState.summaries.removeValue(forKey: item.id) }
+            head.consume(item, gitRoot: lastGitRoot, cwd: lastCwd)
+        }
+        for (id, summary) in head.summaries {
+            settledFoldState.summaries[id] = summary
+        }
+        settledPrefixCount = checkpoint
+        return true
+    }
+
     func summaries(
         for stream: PaneAgentStream,
         gitRoot: String?,
@@ -413,7 +440,7 @@ final class AgentTurnSummaryCache {
             }
             if let lastRev = lastRevision,
                let minMutated = stream.earliestMutatedDisplayIndex(after: lastRev, rebuildGeneration: rebuildGen),
-               minMutated >= settledPrefixCount,
+               minMutated >= settledPrefixCount || repairHead(of: stream, after: lastRev),
                settledPrefixCount <= stream.displayItems.count {
                 let items = stream.displayItems
                 // Fast-path: advance the settled checkpoint across any newly finalized turns in the tail;
