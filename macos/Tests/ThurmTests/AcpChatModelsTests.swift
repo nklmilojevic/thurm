@@ -209,14 +209,14 @@ final class AcpChatModelsTests: XCTestCase {
                             supportsSteering: steers, turnActive: active
                         )
                         let lane = AgentChatWorkspacePolicy.primaryDelivery(isWorking: working, acp: acp)
-                        XCTAssertEqual(lane, working || active ? .queue : .prompt)
+                        XCTAssertEqual(lane, active ? .queue : .prompt)
                         XCTAssertEqual(AgentChatWorkspacePolicy.secondaryDelivery(acp: acp),
                                        active ? (steers ? .steer : .interrupt) : nil)
                         let copy = AgentChatAcpPolicy.composerSendCopy(
                             isAgentAvailable: true, isLaunching: false, isWorking: working,
                             acpState: acp, agentName: agent
                         )
-                        XCTAssertEqual(copy.title, working || active ? "Queue next" : "Send")
+                        XCTAssertEqual(copy.title, active ? "Queue next" : "Send")
                     }
                 }
                 XCTAssertEqual(AgentChatWorkspacePolicy.primaryDelivery(isWorking: working, acp: nil),
