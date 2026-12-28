@@ -5,9 +5,11 @@
 //! views. Only instantiated while at least one client subscribes to or pages a pane's agent
 //! stream.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -188,8 +190,9 @@ struct ToolInfo {
     codex_exec: CodexExecution,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum CodexExecution {
+    Wrapper(Arc<[ExecCall]>),
     Other,
     CheckHeader,
     Exit(i64),
@@ -217,9 +220,10 @@ fn codex_reserves_exec(version: &str) -> bool {
     }
 }
 
-/// Keep only the two possible collisions, never the client's entire tool schema.
+/// Keep only possible collisions, never the client's entire tool schema.
 #[derive(Clone, Copy, Debug, Default)]
 struct CodexCommandOverrides {
+    exec: bool,
     exec_command: bool,
     write_stdin: bool,
     reserves_exec: bool,
@@ -266,6 +270,7 @@ impl CodexCommandOverrides {
 
     fn register(&mut self, tool: &Value) {
         match tool.get("name").and_then(Value::as_str) {
+            Some("exec") => self.exec = true,
             Some("exec_command") => self.exec_command = true,
             Some("write_stdin") => self.write_stdin = true,
             _ => {}
@@ -1920,6 +1925,101 @@ impl AgentStream {
         }
     }
 
+    fn finish_exec(
+        &mut self,
+        ts: Option<u64>,
+        id: &str,
+        calls: &[ExecCall],
+        output: ExecOutput,
+        mut media: Vec<AgentMediaRef>,
+        added: &mut Vec<StoredAgentItem>,
+    ) {
+        let ExecOutput {
+            raw,
+            failed,
+            chunks,
+        } = output;
+        let mut index = 0;
+        for (i, call) in calls.iter().enumerate() {
+            let chunk = chunks.get(i);
+            if i > 0 && chunk.is_none() && !(failed && i == chunks.len()) {
+                break;
+            }
+            let (name, summary, detail) = call.display();
+            let files = if let ExecCall::Patch(patch) = call
+                && !failed
+                && chunk.is_some_and(|v| v.as_object().is_some_and(|o| o.is_empty()))
+            {
+                exec_patch_files(patch)
+            } else {
+                None
+            };
+            let command = chunk.filter(|v| {
+                !matches!(call, ExecCall::Patch(_))
+                    && (v.get("exit_code").is_some_and(Value::is_i64)
+                        || v.get("session_id").is_some_and(Value::is_u64))
+            });
+            let error = command
+                .and_then(|v| v.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+                || (failed && i == chunks.len().min(calls.len() - 1));
+            let preview = command
+                .and_then(|v| v.get("output"))
+                .and_then(Value::as_str)
+                .unwrap_or(if files.is_some() { "" } else { raw });
+            let (output, truncated) = truncate_str(preview.trim(), MAX_RESULT_BYTES);
+            let is_diff = files.is_some();
+            let name = if is_diff { "apply_patch" } else { name };
+            let rows = files
+                .map(|files| {
+                    files
+                        .into_iter()
+                        .map(|(path, diff)| (path.to_owned(), Some(diff)))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![(summary, detail)]);
+            for (summary, detail) in rows {
+                let call_id = if index == 0 {
+                    id.to_owned()
+                } else {
+                    format!("{id}:exec:{index}")
+                };
+                if index > 0 || matches!(call, ExecCall::Patch(_)) {
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::ToolCall {
+                            call_id: call_id.clone(),
+                            name: name.into(),
+                            summary,
+                            detail,
+                            is_diff,
+                        },
+                        added,
+                    );
+                }
+                self.push_item(
+                    ts,
+                    AgentItemKind::ToolResult {
+                        call_id,
+                        name: Some(name.into()),
+                        output: output.clone(),
+                        is_error: error,
+                        truncated,
+                    },
+                    std::mem::take(&mut media),
+                    None,
+                    added,
+                );
+                index += 1;
+            }
+            // Once a slot is ambiguous the remaining correspondence is unknown.
+            if !is_diff && command.is_none() {
+                break;
+            }
+        }
+    }
+
     fn parse_codex(
         &mut self,
         val: &Value,
@@ -2065,6 +2165,51 @@ impl AgentStream {
                             && self.codex_overrides.is_builtin(&name);
                         self.record_tool(&call_id, &name, codex_exec);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
+                        if ptype == "custom_tool_call"
+                            && name == "exec"
+                            && codex_default_namespace(payload)
+                            && !self.codex_overrides.exec
+                        {
+                            // Pending literals are shared by checkpoints. Bound both
+                            // their count and the size of each parsed script.
+                            let mut display = ("exec", "Run script".to_owned(), None);
+                            if !call_id.is_empty()
+                                && call_id.len() <= 256
+                                && let Some(calls) = raw_args
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| ExecInput(s).calls())
+                                && self
+                                    .tool_names
+                                    .values()
+                                    .filter(|t| matches!(t.codex_exec, CodexExecution::Wrapper(_)))
+                                    .count()
+                                    < 8
+                                && let Some(tool) = self.tool_names.get_mut(&call_id)
+                            {
+                                display = calls[0].display();
+                                tool.name = display.0.into();
+                                let patch = matches!(calls[0], ExecCall::Patch(_));
+                                tool.codex_exec = CodexExecution::Wrapper(calls.into());
+                                // Both clients treat a diff call as an edit immediately.
+                                // Wait for the matching success before publishing a path.
+                                if patch {
+                                    return;
+                                }
+                            }
+                            let (name, summary, detail) = display;
+                            self.push_kind(
+                                ts,
+                                AgentItemKind::ToolCall {
+                                    call_id,
+                                    name: name.into(),
+                                    summary,
+                                    detail,
+                                    is_diff: false,
+                                },
+                                added,
+                            );
+                            return;
+                        }
                         let parsed_args = match raw_args {
                             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
                                 .unwrap_or_else(|_| Value::String(s.clone())),
@@ -2130,9 +2275,31 @@ impl AgentStream {
                             }
                             _ => extract_tool_result_text(payload.get("output")),
                         };
+                        if ptype == "custom_tool_call_output"
+                            && let Some(CodexExecution::Wrapper(calls)) =
+                                tool.map(|t| &t.codex_exec)
+                        {
+                            let calls = Arc::clone(calls);
+                            self.tool_names.get_mut(&call_id).unwrap().codex_exec =
+                                CodexExecution::Other;
+                            self.finish_exec(
+                                ts,
+                                &call_id,
+                                &calls,
+                                ExecOutput::new(
+                                    payload,
+                                    output_array.map(Vec::as_slice),
+                                    &raw,
+                                    calls.len(),
+                                ),
+                                result_images,
+                                added,
+                            );
+                            return;
+                        }
                         let is_error = ptype == "function_call_output"
                             && tool.is_some_and(|t| match t.codex_exec {
-                                CodexExecution::Other => false,
+                                CodexExecution::Other | CodexExecution::Wrapper(_) => false,
                                 CodexExecution::Exit(code) => code != 0,
                                 CodexExecution::CheckHeader => payload
                                     .get("output")
@@ -2966,6 +3133,336 @@ fn clean_user_prompt(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+// Code-mode exec is a program, not a shell command. Recognize only a complete
+// sequence of printed, awaited literal calls. Never search arbitrary source for
+// tool names (they also occur in comments, example strings and dead branches).
+#[derive(Debug)]
+enum ExecCall {
+    Command(String),
+    Poll(u64),
+    Patch(String),
+}
+
+struct ExecInput<'a>(&'a str);
+
+impl ExecInput<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(rest) = self.0.strip_prefix(token) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &str) -> Option<()> {
+        self.take(token).then_some(())
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.0 = self.0.trim_start();
+        let mut chars = self.0.chars();
+        let quote = chars.next()?;
+        if !matches!(quote, '"' | '\'' | '`') {
+            return None;
+        }
+        // JSON-compatible strings include UTF-16 surrogate pairs. Fall
+        // back to the small JS subset below for other quoting and escapes.
+        if quote == '"' {
+            let mut strings = serde_json::Deserializer::from_str(self.0).into_iter::<String>();
+            if let Some(Ok(value)) = strings.next() {
+                self.0 = &self.0[strings.byte_offset()..];
+                return Some(value);
+            }
+        }
+        let mut result = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c == quote => {
+                    self.0 = chars.as_str();
+                    return Some(result);
+                }
+                '$' if quote == '`' && chars.as_str().starts_with('{') => return None,
+                '\n' | '\r' if quote != '`' => return None,
+                '\\' => result.push(match chars.next()? {
+                    c @ ('"' | '\'' | '`' | '\\' | '/' | '$') => c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    escape @ ('x' | 'u') => {
+                        let mut code = 0;
+                        for _ in 0..if escape == 'x' { 2 } else { 4 } {
+                            code = code * 16 + chars.next()?.to_digit(16)?;
+                        }
+                        char::from_u32(code)?
+                    }
+                    _ => return None,
+                }),
+                _ => result.push(c),
+            }
+        }
+        None
+    }
+
+    fn object(&mut self, poll: bool) -> Option<ExecCall> {
+        self.expect("{")?;
+        let mut call = None;
+        while !self.take("}") {
+            let key = if let Some(key) = self.string() {
+                key
+            } else {
+                let n = self
+                    .0
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let key = self.0.get(..n)?.to_owned();
+                self.0 = &self.0[n..];
+                key
+            };
+            self.expect(":")?;
+            let target = if poll { "session_id" } else { "cmd" };
+            if key == target {
+                if call.is_some() {
+                    return None;
+                }
+                call = Some(if poll {
+                    let n = self.0.trim_start();
+                    let end = n.bytes().take_while(u8::is_ascii_digit).count();
+                    self.0 = &n[end..];
+                    ExecCall::Poll(n[..end].parse().ok()?)
+                } else {
+                    ExecCall::Command(self.string()?)
+                });
+            } else if key.is_empty() {
+                return None;
+            } else if self.string().is_none() {
+                let end = self.0.find([',', '}'])?;
+                let value = &self.0[..end];
+                if !matches!(
+                    serde_json::from_str::<Value>(value).ok()?,
+                    Value::Number(_) | Value::Null | Value::Bool(_)
+                ) {
+                    return None;
+                }
+                self.0 = &self.0[end..];
+            }
+            if !self.take(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        call
+    }
+
+    fn calls(mut self) -> Option<Vec<ExecCall>> {
+        if self.0.len() > MAX_DETAIL_BYTES {
+            return None;
+        }
+        let mut calls = Vec::new();
+        while !self.0.trim_start().is_empty() {
+            if self.take("//") {
+                self.0 = self.0.split_once('\n').map_or("", |(_, rest)| rest);
+                continue;
+            }
+            if calls.len() >= 16 {
+                return None;
+            }
+            // Also accept a result bound once and printed immediately.
+            let binding = if self.take("const") {
+                if !self.0.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let ident = self.0.trim_start();
+                let n = ident
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                if n == 0 || ident.as_bytes()[0].is_ascii_digit() {
+                    return None;
+                }
+                self.0 = &ident[n..];
+                self.expect("=")?;
+                Some(&ident[..n])
+            } else {
+                self.expect("text")?;
+                self.expect("(")?;
+                None
+            };
+            let stringify = binding.is_none() && self.take("JSON.stringify");
+            if stringify {
+                self.expect("(")?;
+            }
+            self.expect("await")?;
+            if !self.0.starts_with(char::is_whitespace) {
+                return None;
+            }
+            self.expect("tools.")?;
+            let call = if self.take("apply_patch") {
+                self.expect("(")?;
+                ExecCall::Patch(self.string()?)
+            } else {
+                let poll = self.take("write_stdin");
+                if !poll {
+                    self.expect("exec_command")?;
+                }
+                self.expect("(")?;
+                self.object(poll)?
+            };
+            self.expect(")")?;
+            if let Some(binding) = binding {
+                self.take(";");
+                self.expect("text")?;
+                self.expect("(")?;
+                self.expect(binding)?;
+            }
+            if stringify {
+                self.expect(")")?;
+            }
+            self.expect(")")?;
+            self.take(";");
+            calls.push(call);
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+}
+
+impl ExecCall {
+    fn display(&self) -> (&'static str, String, Option<String>) {
+        match self {
+            Self::Command(cmd) => (
+                "exec_command",
+                shorten_one_line(cmd.trim().lines().next().unwrap_or_default()),
+                Some(cmd.clone()),
+            ),
+            Self::Poll(id) => ("write_stdin", format!("Session {id}"), None),
+            Self::Patch(_) => ("exec", "Apply patch".into(), None),
+        }
+    }
+}
+
+fn exec_patch_files(patch: &str) -> Option<Vec<(&str, String)>> {
+    let mut lines = patch.trim().lines();
+    if lines.next()? != "*** Begin Patch" || lines.next_back()? != "*** End Patch" {
+        return None;
+    }
+    let mut files: Vec<(&str, String)> = Vec::new();
+    for line in lines {
+        if let Some(path) = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+        {
+            if files.len() >= 32 {
+                return None;
+            }
+            files.push((path, String::from("*** Begin Patch\n")));
+        } else if let Some(path) = line.strip_prefix("*** Move to: ") {
+            files.last_mut()?.0 = path;
+        } else if line.starts_with("*** ") && line != "*** End of File" {
+            return None;
+        }
+        let (_, detail) = files.last_mut()?;
+        detail.push_str(line);
+        detail.push('\n');
+    }
+    for (path, detail) in &mut files {
+        if path.is_empty() || path.trim() != *path || path.chars().any(char::is_control) {
+            return None;
+        }
+        detail.push_str("*** End Patch");
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+// Parse complete JSON values only, never stdout, embedded prose or an
+// incomplete tail. Each printed call consumes exactly one value in order.
+struct ExecOutput<'a> {
+    raw: &'a str,
+    failed: bool,
+    chunks: Cow<'a, [Value]>,
+}
+
+impl<'a> ExecOutput<'a> {
+    fn new(payload: &'a Value, blocks: Option<&'a [Value]>, raw: &'a str, count: usize) -> Self {
+        let mut result = Self {
+            raw,
+            failed: payload.get("success").and_then(Value::as_bool) == Some(false),
+            chunks: Cow::Borrowed(&[]),
+        };
+        if raw.len() > 512 * 1024 {
+            return result;
+        }
+        // Keep structured results separate from their stdout. Dropping an
+        // unrecognized block could shift a later success onto the wrong patch.
+        let objects = blocks.or_else(|| {
+            payload
+                .get("output")
+                .filter(|v| v.is_object())
+                .map(std::slice::from_ref)
+        });
+        if let Some(objects) = objects {
+            if objects.len() > count + 1 {
+                return result;
+            }
+            if objects
+                .iter()
+                .all(|v| v.is_object() && v.get("type").is_none() && v.get("text").is_none())
+            {
+                if objects.len() <= count {
+                    result.chunks = Cow::Borrowed(objects);
+                }
+                return result;
+            }
+            if objects.iter().any(|v| {
+                let text = v.as_str().or_else(|| v.get("text")?.as_str());
+                text.is_none_or(|s| s.trim().is_empty())
+                    || v.get("type").is_some_and(|t| {
+                        !matches!(t.as_str(), Some("input_text" | "output_text" | "text"))
+                    })
+            }) {
+                return result;
+            }
+        }
+        let mut body = raw.trim();
+        if body.starts_with("Script ") {
+            let Some((status, rest)) = body.split_once("\nWall time ") else {
+                return result;
+            };
+            let Some((time, output)) = rest.split_once(" seconds\nOutput:") else {
+                return result;
+            };
+            if !time.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.0) {
+                return result;
+            }
+            match status {
+                "Script completed" => (),
+                "Script failed" => result.failed = true,
+                s if s
+                    .strip_prefix("Script running with cell ID ")
+                    .is_some_and(|n| n.parse::<u64>().is_ok()) => {}
+                _ => return result,
+            }
+            body = output.trim_start();
+        }
+        let mut chunks = Vec::new();
+        for value in serde_json::Deserializer::from_str(body).into_iter::<Value>() {
+            if chunks.len() == count {
+                return result;
+            }
+            match value {
+                Ok(v @ Value::Object(_)) => chunks.push(v),
+                Err(e) if e.is_eof() => break,
+                _ => return result,
+            }
+        }
+        result.chunks = Cow::Owned(chunks);
+        result
+    }
 }
 
 fn codex_exec_failed(output: &str) -> bool {
@@ -4775,6 +5272,233 @@ mod tests {
         assert!(!oldest.has_more);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codex_wrapper_requires_literal_calls_and_complete_evidence() {
+        use serde_json::json;
+        let patch = r#"text(await tools.apply_patch("*** Begin Patch\n*** Delete File: lost\n*** End Patch"))"#;
+        for input in [
+            format!("// {patch}"), format!("if(false) {patch}"), format!("text(`{patch}`)"),
+            format!("/* {patch} */"), patch.replace("lost","lost\" + path + \""),
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Delete File: ${path}\n*** End Patch`))".into(),
+            format!("{patch}{}", " ".repeat(MAX_DETAIL_BYTES)),
+        ] {
+            let rows = wrapped_exec(&input,json!("{}"));
+            assert!(matches!(&rows[0],AgentItemKind::ToolCall{name,is_diff:false,summary,..} if name=="exec" && !summary.contains("tools.")), "{rows:?}");
+        }
+        for output in [
+            "",
+            "{",
+            "{} example",
+            "Example: {}",
+            "Script failed\nWall time 0.1 seconds\nOutput:\n{}",
+            r#"{"error":"failure"}"#,
+        ] {
+            let rows = wrapped_exec(patch, json!(output));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. })),
+                "{rows:?}"
+            );
+        }
+        for output in [
+            r#"{"output":"exit_code:2","exit_code":0}"#,
+            r#"{"output":"example","exit_code":2} is an example"#,
+            r#"{"output":"partial","exit_code":2"#,
+            r#"{"output":"running","session_id":2}"#,
+        ] {
+            let rows = wrapped_exec(
+                "text(await tools.exec_command({cmd:'echo hi'}))",
+                json!(output),
+            );
+            assert!(
+                matches!(
+                    &rows[1],
+                    AgentItemKind::ToolResult {
+                        is_error: false,
+                        ..
+                    }
+                ),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_replays_partial_multi_call() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("test".into()),
+            path: path.clone(),
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        let mut live = Vec::new();
+        let input = r#"// @exec: {"yield_time_ms":100}
+const res = await tools.exec_command({cmd:"echo \u2603"}); text(res)
+text(await tools.apply_patch("*** Begin Patch\n*** Delete File: old\n*** End Patch"))
+text(await tools.apply_patch("*** Begin Patch\n*** Add File: unseen\n+new\n*** End Patch"))"#;
+        for payload in [
+            json!({"type":"custom_tool_call","name":"exec","call_id":"outer","input":input}),
+            json!({"type":"custom_tool_call_output","call_id":"outer","output":json!([
+                {"type":"input_text","text":"Script running with cell ID 123\nWall time 0.1 seconds\nOutput:\n"},
+                {"type":"input_text","text":r#"{"chunk_id":"a","exit_code":2,"output":"failed"}"#},
+                {"type":"input_text","text":"{}"}
+            ]).to_string()}),
+        ] {
+            append(
+                &path,
+                &format!("{}\n", json!({"type":"response_item","payload":payload})),
+            );
+            if let Some(delta) = stream.sync_v2(1, Some(source.clone()), None) {
+                live.extend(delta.items);
+            }
+        }
+        assert_eq!(live.len(), 4, "{live:?}");
+        assert!(
+            matches!(&live[0].kind,AgentItemKind::ToolCall{call_id,summary,..} if call_id=="outer" && summary=="echo ☃")
+        );
+        assert!(
+            matches!(&live[1].kind,AgentItemKind::ToolResult{call_id,is_error:true,output,..} if call_id=="outer" && output=="failed")
+        );
+        assert!(
+            matches!(&live[2].kind,AgentItemKind::ToolCall{call_id,summary,is_diff:true,..} if call_id!="outer" && summary=="old")
+        );
+        for item in live {
+            assert_eq!(
+                stream.page_v2(1, Some(item.seq + 1), Some(1), None).items,
+                [item]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_top_level_status_and_mismatched_chunks() {
+        use serde_json::json;
+        let command = "text(await tools.exec_command({cmd:'false'}))";
+        for output in [
+            json!({"exit_code":2}),
+            json!([{"exit_code":2,"output":"bad"}]),
+            json!(r#"{"exit_code":2}"#),
+        ] {
+            let rows = wrapped_exec(command, output);
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult { is_error: true, .. }),
+                "{rows:?}"
+            );
+        }
+        let script = format!(
+            r#"{command};text(await tools.apply_patch("*** Begin Patch\n*** Delete File: skipped\n*** End Patch"))"#
+        );
+        let rows = wrapped_exec(&script, json!("{}\n{}"));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. })),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_files() {
+        let rows = wrapped_exec(
+            r#"text(await tools.apply_patch(`*** Begin Patch
+*** Add File: one.rs
++hello
+*** Update File: two.rs
+@@
+-old
++new
+*** End Patch`))"#,
+            serde_json::json!([{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"{}"}]),
+        );
+        let paths: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                AgentItemKind::ToolCall {
+                    name,
+                    summary,
+                    is_diff: true,
+                    detail: Some(diff),
+                    ..
+                } if name == "apply_patch" && diff.contains(summary) => Some(summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths, ["one.rs", "two.rs"]);
+        assert_eq!(rows.len(), 4);
+        for pair in rows.as_chunks::<2>().0 {
+            assert!(
+                matches!(&pair[1],AgentItemKind::ToolResult{call_id,is_error:false,..} if matches!(&pair[0], AgentItemKind::ToolCall{call_id:id,..} if id==call_id))
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_multi() {
+        let rows = wrapped_exec(
+            r#"text(await tools.exec_command({cmd:"true"})); text(await tools.exec_command({cmd:"false"}))"#,
+            serde_json::json!(
+                "{\"exit_code\":0,\"output\":\"\"}\n{\"exit_code\":2,\"output\":\"bad\"}"
+            ),
+        );
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[1],
+            AgentItemKind::ToolResult {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[3],
+            AgentItemKind::ToolResult { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn codex_wrapper_command() {
+        let rows = wrapped_exec(
+            r#"text(await tools.exec_command({workdir: ".", cmd:'echo \'ok\'\nfalse'}))"#,
+            serde_json::json!(r#"{"exit_code":2,"output":"failed"}"#),
+        );
+        assert!(
+            matches!(&rows[0], AgentItemKind::ToolCall { name, summary, detail:Some(detail), .. } if name == "exec_command" && summary == "echo 'ok'" && detail == "echo 'ok'\nfalse"),
+            "{rows:?}"
+        );
+    }
+
+    fn wrapped_exec(input: &str, output: Value) -> Vec<AgentItemKind> {
+        let mut stream = AgentStream::new();
+        let mut added = Vec::new();
+        for payload in [
+            serde_json::json!({"type":"custom_tool_call","call_id":"outer","name":"exec","input":input}),
+            serde_json::json!({"type":"custom_tool_call_output","call_id":"outer","output":output}),
+        ] {
+            stream.parse_codex(
+                &serde_json::json!({"type":"response_item","payload":payload}),
+                None,
+                (Path::new("rollout"), 0),
+                &mut added,
+            );
+        }
+        added.into_iter().map(|row| row.item.kind).collect()
+    }
+
+    #[test]
+    fn codex_wrapper_poll_failure() {
+        let rows = wrapped_exec(
+            r#"text(await tools.write_stdin({session_id:42,chars:""}))"#,
+            serde_json::json!([{"type":"input_text","text":r#"{"exit_code":2,"output":"failed"}"#}]),
+        );
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult { call_id, is_error:true, .. } if call_id == "outer"),
+            "{rows:?}"
+        );
     }
 
     #[test]
