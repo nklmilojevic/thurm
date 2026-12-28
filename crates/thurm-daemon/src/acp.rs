@@ -6746,6 +6746,122 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn acp_socket_dispatch_orders_stop_and_keeps_legacy_prompts_out_of_the_wait_pool() {
+        use thurm_proto::{Principal, PrincipalKind, Request, Response, ServerMessage, ext::method};
+
+        let base = std::env::temp_dir().join(format!("thurm-acp-socket-{}", new_turn_scope().unwrap()));
+        std::fs::create_dir(&base).unwrap();
+        let wire = base.join("requests.jsonl");
+        let daemon = Daemon::new(
+            Config::default(),
+            base.join("daemon.sock"),
+            base.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon.create_pane(
+            CreatePane {
+                cwd: Some(base.to_string_lossy().into_owned()),
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        ).unwrap();
+        let (ui, rx) = daemon.add_client();
+        *ui.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            ..Default::default()
+        });
+        ui.ui.store(true, Ordering::Relaxed);
+        ui.ext_ui.store(true, Ordering::Relaxed);
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", r#"exec cat > "$WIRE""#]).env("WIRE", &wire);
+        let session = Arc::new(AcpSession::new(
+            pane,
+            Arc::downgrade(&daemon.pane(pane).unwrap()),
+            1,
+            new_turn_scope().unwrap(),
+            "mock".into(),
+            "Mock".into(),
+            base.to_owned(),
+            false,
+            Arc::new(AcpClient::spawn(cmd).unwrap()),
+        ));
+        {
+            let mut st = session.state.lock();
+            st.session_id = Some("socket".into());
+            st.supports_steering = true;
+        }
+        daemon.acp.state.lock().sessions.insert(pane, Arc::clone(&session));
+        let send = |id, method: &str, params: Value| {
+            daemon.handle(&ui, id, Request::Ext {
+                method: method.into(),
+                params: params.to_string(),
+            });
+        };
+        let read = |target| loop {
+            if let ServerMessage::Response { id, result } =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(id, target);
+                break result.map(|response| {
+                    let Response::Text(json) = response else { panic!("expected JSON") };
+                    serde_json::from_str::<Value>(&json).unwrap()
+                });
+            }
+        };
+        let permits: Vec<_> = std::iter::from_fn(|| daemon.wait_pool.try_reserve().ok()).collect();
+        assert_eq!(permits.len(), daemon.wait_pool.capacity());
+        send(1, method::ACP_STEER, json!({"pane":pane,"text":"first","delivery":"follow_up"}));
+        send(2, method::ACP_STEER, json!({"pane":pane,"text":"queued","delivery":"follow_up"}));
+        let guard = json!({
+            "pane":pane,"text":"intervene","delivery":"interrupt",
+            "expected_turn_id":session.snapshot_notice().turn_id
+        });
+        send(3, method::ACP_STEER, guard.clone());
+        // No reply has been read. Only the acknowledgement wait can require a worker.
+        send(4, method::ACP_CANCEL, json!({"pane":pane,"pause_queue":true}));
+        assert_eq!(read(1).unwrap()["lane"], "prompt");
+        assert_eq!(read(2).unwrap()["lane"], "queue");
+        assert!(read(3).unwrap_err().contains("pool"));
+        assert_eq!(read(4).unwrap()["ok"], true);
+        let state = session.snapshot_notice();
+        assert!(state.stopping && state.queue_count == 0);
+        assert!(session.state.lock().pending_steer.is_none());
+        drop(permits);
+
+        // The mock does not reply. Simulate its next turn, start a guarded steer, then
+        // deliver Stop over the same connection while the reply is still outstanding.
+        session.state.lock().stopping = false;
+        send(5, method::ACP_STEER, guard);
+        assert!(session.state.lock().pending_steer.is_some());
+        send(6, method::ACP_CANCEL, json!({"pane":pane,"pause_queue":true}));
+        assert_eq!(read(6).unwrap()["ok"], true);
+        let Some(InFlightSteer::Guarded { ack, .. }) = session.state.lock().pending_steer.take() else {
+            panic!("Stop must retain the guarded reply");
+        };
+        ack.try_send(false).unwrap();
+        assert!(read(5).unwrap_err().contains("rejected"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let methods = loop {
+            let sent: Vec<_> = std::fs::read_to_string(&wire).unwrap_or_default().lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .map(|message| message["method"].as_str().unwrap().to_owned())
+                .collect();
+            if sent.len() >= 4 {
+                break sent;
+            }
+            assert!(std::time::Instant::now() < deadline, "wire messages: {sent:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(methods, ["session/prompt", "session/cancel", "_session/steering", "session/cancel"]);
+        daemon.acp.close_pane_and_notify(&daemon, pane);
+        let _ = daemon.close_pane(pane);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn cancel_pause_queue_never_orders_claimed_followup_after_cancel() {
         let base = std::env::temp_dir().join(format!(
             "thurm-acp-cancel-drain-order-{}-{}",
