@@ -165,17 +165,23 @@ struct AgentChatChange: Identifiable, Equatable {
     var id: ID { summaryOnly ? .summary(path) : .file(path) }
     var actionPath: String? { summaryOnly ? nil : path }
 
+    // Remote paths must be compared lexically without resolving links on this Mac.
+    private static func pathKey(_ path: String) -> String {
+        let parts = path.split(separator: "/").filter { $0 != "." }
+        return (path.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
+    }
+
+    private func targetKey(relativeTo root: String) -> String? {
+        guard let path = actionPath else { return nil }
+        if path.hasPrefix("/") { return Self.pathKey(path) }
+        return try? Self.pathKey(DiffPathSecurity.joinRoot(root, relativePath: path))
+    }
+
     func workingPatch(in diff: GitDiff, cwd: String?) -> String {
-        guard let path = actionPath else { return "No verified file path." }
-        // These may be remote paths. Compare components without resolving links on the Mac.
-        func key(_ path: String) -> String {
-            let parts = path.split(separator: "/").filter { $0 != "." }
-            return (path.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
-        }
-        let target = path.hasPrefix("/") ? path : try? DiffPathSecurity.joinRoot(cwd ?? diff.root, relativePath: path)
-        guard let targetKey = target.map(key), let file = diff.files.first(where: {
+        guard actionPath != nil else { return "No verified file path." }
+        guard let target = targetKey(relativeTo: cwd ?? diff.root), let file = diff.files.first(where: {
             guard let full = try? DiffPathSecurity.joinRoot(diff.root, relativePath: $0.path) else { return false }
-            return key(full) == targetKey
+            return Self.pathKey(full) == target
         }) else {
             return diff.truncated ? "File unavailable in truncated diff." : "No working tree diff for this file."
         }
@@ -184,25 +190,29 @@ struct AgentChatChange: Identifiable, Equatable {
         return file.truncated ? file.patch + "\n… [truncated]" : file.patch
     }
 
-    static func files(in groups: [AgentChatActivityGroup], source: DiffSource = .transcript) -> [Self] {
+    static func files(
+        in groups: [AgentChatActivityGroup], source: DiffSource = .transcript, cwd: String? = nil
+    ) -> [Self] {
         var files: [ID: Self] = [:]
-        var successes: [ID: [UInt64]] = [:]
+        var successes: [String: [UInt64]] = [:]
         for group in groups {
             for run in group.toolRuns {
                 for var change in changes(for: run, source: source) {
                     if change.actionPath != nil, change.diff == nil {
                         change.workingRevision = WorkingRevision(seq: run.seq, callID: run.callId)
-                        if run.completed && !run.isError {
-                            successes[change.id, default: []].append(run.seq)
+                        if run.completed && !run.isError, let key = change.targetKey(relativeTo: cwd ?? "") {
+                            successes[key, default: []].append(run.seq)
                         }
                     }
                     files[change.id] = change
                 }
             }
         }
-        // Calls may finish out of order. Every successful write can change the open patch.
-        for (id, sequences) in successes {
-            files[id]?.workingRevision?.successfulWrites = sequences
+        // Keep the original row IDs and share completions across spellings of the same Git target.
+        for (id, change) in files where change.workingRevision != nil {
+            if let key = change.targetKey(relativeTo: cwd ?? ""), let sequences = successes[key] {
+                files[id]?.workingRevision?.successfulWrites = sequences
+            }
         }
         return files.values.sorted {
             if $0.path == $1.path { return !$0.summaryOnly && $1.summaryOnly }
@@ -366,6 +376,7 @@ private struct AgentChatDiffReview: View {
     let cwd: String?
     let fontSize: CGFloat
     let fetch: AgentChatDiffLoader
+    @Binding var fetchedRoot: String?
     @State private var expanded = false
     @State private var workingPatch: String?
 
@@ -387,6 +398,7 @@ private struct AgentChatDiffReview: View {
             do {
                 let diff = try await fetch(pane)
                 guard !Task.isCancelled else { return }
+                if cwd == nil, fetchedRoot != diff.root { fetchedRoot = diff.root }
                 workingPatch = file.workingPatch(in: diff, cwd: cwd)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -410,6 +422,7 @@ struct AgentChatInspector: View {
     @State private var expanded: Set<UInt64> = []
     @State private var thinking: Set<UInt64> = []
     @State private var tools: Set<String> = []
+    @State private var fetchedRoot: String?
 
     private var typography: AgentChatTypography {
         AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
@@ -482,7 +495,8 @@ struct AgentChatInspector: View {
     }
 
     private var changes: some View {
-        let files = AgentChatChange.files(in: groups, source: diffSource)
+        // Without a pane directory, workingPatch resolves relative paths against the fetched Git root.
+        let files = AgentChatChange.files(in: groups, source: diffSource, cwd: state.cwd ?? fetchedRoot)
         return VStack(alignment: .leading, spacing: 14) {
             Text(files.isEmpty ? "No edits in loaded history." : "Edited in loaded history")
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
@@ -506,7 +520,7 @@ struct AgentChatInspector: View {
                         .accessibilityLabel("Review diff for \(file.path)")
                 } else if file.diff != nil || file.workingRevision != nil {
                     AgentChatDiffReview(pane: pane, file: file, cwd: state.cwd,
-                                        fontSize: typography.caption, fetch: fetchWorkingDiff)
+                                        fontSize: typography.caption, fetch: fetchWorkingDiff, fetchedRoot: $fetchedRoot)
                         .id(state.cwd)
                 }
                 Divider()

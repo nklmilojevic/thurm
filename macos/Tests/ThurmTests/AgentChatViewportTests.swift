@@ -200,6 +200,72 @@ final class AgentChatViewportTests: XCTestCase {
         XCTAssertNotNil(chat.control("-old contents\n+new contents"))
     }
 
+    func testExpandedRelativeAliasesRefreshAfterEarlierWriteSucceeds() async throws {
+        try await checkExpandedAliases("Auth.swift", "./Auth.swift", successfulCall: 1)
+    }
+
+    func testExpandedAbsoluteAliasRefreshesAfterLaterRelativeWriteSucceeds() async throws {
+        try await checkExpandedAliases("/repo//Sources/./Auth.swift", "./Auth.swift", successfulCall: 2)
+    }
+
+    func testExpandedAliasesUseFetchedGitRootWhenPaneDirectoryIsUnknown() async throws {
+        let info = try XCTUnwrap(PaneInfo(json: [
+            "id": 900001, "title": "Test", "alive": true,
+            "agent": ["kind": "codex", "name": "Codex", "status": "Working", "session_id": "demo"]
+        ], host: pane.host))
+        store.notePaneInfoUpdated(info)
+        XCTAssertNil(model.paneState.cwd)
+        try await checkExpandedAliases("Sources/Auth.swift", "/repo/Sources/Auth.swift", successfulCall: 1)
+    }
+
+    private func checkExpandedAliases(_ first: String, _ second: String, successfulCall: UInt64) async throws {
+        var fetches = 0
+        let stale = "-before\n+stale"
+        var patch = stale
+        model.fetchWorkingDiff = { _ in
+            fetches += 1
+            return GitDiff(root: "/repo", branch: "main", files: [
+                GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: patch),
+                GitDiffFile(path: "Other/Auth.swift", status: .modified, patch: "other directory")
+            ])
+        }
+        let paths = [first, second, "/repo/Other/Auth.swift"]
+        var calls = paths.enumerated().map { index, path in
+            AgentItem(seq: UInt64(index + 1), kind: .toolCall(callId: String(index + 1), name: "write_to_file",
+                summary: "Writing a file", detail: #"{"TargetFile":"\#(path)"}"#, isDiff: false))
+        }
+        calls.append(AgentItem(seq: 4, kind: .toolCall(callId: "4", name: "Write",
+            summary: first, detail: "File contents", isDiff: false)))
+        snapshot(calls)
+        try await settle()
+        try await press("Changes")
+        for path in paths { try await press("Review diff for \(path)") }
+        XCTAssertEqual(fetches, 3)
+        XCTAssertNotNil(chat.control(stale))
+        XCTAssertNotNil(chat.control("other directory"))
+
+        func finish(_ call: UInt64, seq: UInt64, failed: Bool) {
+            model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
+                items: [AgentItem(seq: seq, kind: .toolResult(callId: String(call), name: nil,
+                    output: "finished", isError: failed, truncated: false))], totalItems: 400))
+        }
+        finish(4, seq: 5, failed: false)
+        try await settle()
+        XCTAssertEqual(fetches, 3, "A matching summary must not invalidate a verified file")
+        patch = "-before\n+saved"
+        finish(successfulCall, seq: 6, failed: false)
+        try await settle()
+        XCTAssertEqual(fetches, 5, "Both aliases should refresh, leaving the other directory alone")
+        XCTAssertNil(chat.control(stale))
+        XCTAssertNotNil(chat.control(patch))
+        finish(successfulCall == 1 ? 2 : 1, seq: 7, failed: true)
+        try await settle()
+        XCTAssertEqual(fetches, 5)
+        XCTAssertNil(chat.control(stale))
+        XCTAssertNotNil(chat.control(patch))
+        XCTAssertNotNil(chat.control("other directory"))
+    }
+
     func testExpandedReviewLoadsWhenWriteReplacesRecordedPatch() async throws {
         var fetches = 0
         var patchOnDisk = "-before\n+unchanged"
