@@ -366,6 +366,63 @@ final class AcpChatModelsTests: XCTestCase {
         XCTAssertEqual(store.acpState(for: pane)?.sessionId, "new")
     }
 
+    func testOnlyMatchingCloseAndPaneConfirmResumeAcrossGap() {
+        var history = AcpNoticeHistory()
+        let first = AcpSessionState(pane: 7, agent: "claude", sessionId: "first")
+        let second = AcpSessionState(pane: 7, agent: "claude", sessionId: "second")
+        XCTAssertTrue(history.accept(first))
+        XCTAssertTrue(history.accept(second))
+        XCTAssertFalse(history.accept(AcpSessionState(pane: 7, agent: "claude", sessionId: "first", closed: true)))
+        history.confirmPaneChange(from: nil, to: "first")
+        XCTAssertFalse(history.accept(first))
+        XCTAssertTrue(history.accept(AcpSessionState(pane: 7, agent: "claude", sessionId: "second", closed: true)))
+        history.confirmChange(from: nil, to: "first")
+        XCTAssertFalse(history.accept(first))
+        XCTAssertFalse(history.accept(second))
+        history.confirmPaneChange(from: nil, to: "second")
+        XCTAssertTrue(history.accept(second))
+        history.confirmPaneChange(from: nil, to: "first")
+        XCTAssertFalse(history.accept(first))
+        // A direct same-session handoff also publishes PaneInfo before reopening.
+        XCTAssertTrue(history.accept(AcpSessionState(pane: 7, agent: "claude", sessionId: "second", closed: true)))
+        history.confirmPaneChange(from: "second", to: "second")
+        XCTAssertTrue(history.accept(second))
+    }
+
+    @MainActor
+    func testAcpResumeAfterAgentlessPaneWithoutTranscript() throws {
+        let store = AgentStreamStore.shared
+        let host = "acp-resume-\(UUID().uuidString)"
+        let pane = PaneKey(host, 77)
+        defer { store.clearHost(host) }
+        func info(_ id: String?) throws {
+            var payload: [String: Any] = ["id": 77, "title": "Claude", "alive": true]
+            if let id {
+                payload["agent"] = ["kind": "claude", "name": "Claude", "status": "Idle", "session_id": id]
+            }
+            store.notePaneInfoUpdated(try XCTUnwrap(PaneInfo(json: payload, host: host)))
+        }
+        func notice(_ id: String, closed: Bool = false) {
+            store.recordAcpState(host: host, payload: [
+                "pane": 77, "agent": "claude", "session_id": id, "closed": closed,
+            ])
+        }
+        try info("first")
+        notice("first")
+        try info("second")
+        notice("second")
+        // The daemon clears the agent before publishing the matching close.
+        try info(nil)
+        notice("second", closed: true)
+        notice("first")
+        notice("second")
+        XCTAssertNil(store.acpState(for: pane))
+        try info("first")
+        notice("first")
+        notice("second", closed: true)
+        XCTAssertEqual(store.acpState(for: pane)?.sessionId, "first")
+    }
+
     @MainActor
     func testAgentStreamStoreUpdatesClearsAndDisconnectsAcpState() {
         let store = AgentStreamStore.shared

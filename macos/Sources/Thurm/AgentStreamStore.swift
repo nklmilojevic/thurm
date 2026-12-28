@@ -945,7 +945,7 @@ final class AgentStreamStore: ObservableObject {
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         let previousAgent = lastKnownPaneInfo[key]?.agent
-        acpNoticeHistory[key]?.confirmChange(from: previousAgent?.sessionId, to: info.agent?.sessionId)
+        acpNoticeHistory[key]?.confirmPaneChange(from: previousAgent?.sessionId, to: info.agent?.sessionId)
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         lastKnownPaneInfo[key] = info
         if isConnected(key.host) {

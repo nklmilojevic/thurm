@@ -3141,13 +3141,29 @@ struct AcpSubagentInfo: Equatable, Hashable, Sendable, Identifiable {
 /// return to a retired ID must first be observed in the pane or transcript.
 struct AcpNoticeHistory {
     private var current: String?
+    private var currentClosed = false
     private var retired: [String] = []
 
     mutating func accept(_ notice: AcpSessionState) -> Bool {
         guard let id = notice.sessionId else { return true }
         guard !retired.contains(id) else { return false }
-        if !notice.closed { activate(id) }
+        if notice.closed {
+            if id == current { currentClosed = true }
+        } else {
+            guard !currentClosed || id != current else { return false }
+            activate(id)
+        }
         return true
+    }
+
+    mutating func confirmPaneChange(from previous: String?, to next: String?) {
+        // Closing clears the agent before the next PaneInfo. Only a matching
+        // close lets us bridge that gap, never an old transcript or notice.
+        if currentClosed, previous == nil || previous == current, let next, !next.isEmpty {
+            activate(next)
+        } else {
+            confirmChange(from: previous, to: next)
+        }
     }
 
     mutating func confirmChange(from previous: String?, to next: String?) {
@@ -3157,6 +3173,7 @@ struct AcpNoticeHistory {
     }
 
     private mutating func activate(_ id: String) {
+        currentClosed = false
         guard id != current else { return }
         retired.removeAll { $0 == id }
         if let current {
