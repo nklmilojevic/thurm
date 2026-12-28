@@ -564,6 +564,31 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(store.promptQueue(for: pane).items.map(\.text), ["A", "B"])
     }
 
+    func testFinishingQueueEditDuringCodexBindingWaitsForReadiness() throws {
+        let store = AgentStreamStore.shared
+        let pane = PaneKey(testHost, 9401)
+        store.isConnected = { _ in true }
+        var sends = 0
+        store.requestAsync = { _, _, _, complete in
+            sends += 1
+            complete(["AgentPrompt": "Submitted"])
+        }
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle", sessionId: nil))
+        XCTAssertTrue(store.queuePrompt(pane: pane, text: "Later", attachments: []))
+        store.setEditingQueuedPrompt(true, for: pane)
+        var bound = try makePaneInfo(id: 9401, agentKind: "codex", status: "Idle")
+        bound.agent?.hooked = true
+        store.notePaneInfoUpdated(bound)
+        store.setEditingQueuedPrompt(false, for: pane)
+        XCTAssertEqual(sends, 0)
+        XCTAssertEqual(store.promptQueue(for: pane).first?.text, "Later")
+        bound.agent?.status = .working
+        store.notePaneInfoUpdated(bound)
+        bound.agent?.status = .idle
+        store.notePaneInfoUpdated(bound)
+        XCTAssertEqual(sends, 1)
+    }
+
     func testCodexFirstSessionBindingDoesNotDrainBeforePromptSubmit() throws {
         let store = AgentStreamStore.shared
         let pane = PaneKey(testHost, 9401)

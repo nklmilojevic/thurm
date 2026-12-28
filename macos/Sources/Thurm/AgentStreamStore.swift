@@ -664,7 +664,7 @@ final class AgentStreamStore: ObservableObject {
     private var activeSendTokens: [PaneKey: Set<UUID>] = [:]
     private var queueDrainGeneration: [PaneKey: UInt64] = [:]
     private var editingQueuePanes: Set<PaneKey> = []
-    private var pendingErrorResumePanes: Set<PaneKey> = []
+    private var deferredQueueDrains: Set<PaneKey> = []
 
     private struct InFlightQueuedSend {
         enum Phase {
@@ -967,8 +967,9 @@ final class AgentStreamStore: ObservableObject {
         } else {
             pendingPrompts.removeValue(forKey: key)
         }
-        if info.agent?.status != .error {
-            pendingErrorResumePanes.remove(key)
+        if info.agent?.permission != nil || (info.agent?.status != .idle &&
+            info.agent?.status != .done && info.agent?.status != .error) {
+            deferredQueueDrains.remove(key)
         }
         if let agent = info.agent {
             reconcileQueueSession(for: key, agentKind: agent.kind, sessionId: agent.sessionId)
@@ -978,8 +979,7 @@ final class AgentStreamStore: ObservableObject {
                 }
             } else if agent.permission == nil,
                       agent.status == .idle || agent.status == .done,
-                      let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused,
-                      !editingQueuePanes.contains(key) {
+                      let queue = promptQueues[key], !queue.isEmpty, !queue.isPaused {
                 // SessionStart can bind an ID before prompt-submit. A repeated ready status
                 // only signals new capacity if a permission cleared or another turn finished.
                 if let previousAgent, previousAgent.status == agent.status,
@@ -1974,6 +1974,7 @@ final class AgentStreamStore: ObservableObject {
     private func setPromptQueue(_ queue: AgentPanePromptQueue, for pane: PaneKey) {
         var normalized = queue
         normalized.reservedInFlightCount = activeReservedInFlightCount(for: pane)
+        if normalized.isEmpty { deferredQueueDrains.remove(pane) }
         if normalized.isEmpty && normalized.unconfirmedDeliveryMessage == nil && normalized.reservedInFlightCount == 0 {
             promptQueues.removeValue(forKey: pane)
             queuedPrompts.removeValue(forKey: pane)
@@ -2084,15 +2085,15 @@ final class AgentStreamStore: ObservableObject {
             editingQueuePanes.insert(pane)
             livePaneState(for: pane)?.setIsEditingQueuedPrompt(true)
         } else {
-            let allowErrorDrain = pendingErrorResumePanes.remove(pane) != nil
+            let deferred = deferredQueueDrains.remove(pane) != nil
             let wasEditing = editingQueuePanes.remove(pane) != nil
             livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
-            guard wasEditing else { return }
+            guard wasEditing, deferred else { return }
             guard isConnected(pane.host),
                   let freshInfo = resolvedPaneInfo(for: pane),
                   let agent = freshInfo.agent,
                   agent.permission == nil,
-                  agent.status == .idle || agent.status == .done || (allowErrorDrain && agent.status == .error),
+                  agent.status == .idle || agent.status == .done || agent.status == .error,
                   let queue = promptQueues[pane],
                   !queue.isEmpty,
                   !queue.isPaused else { return }
@@ -2199,7 +2200,7 @@ final class AgentStreamStore: ObservableObject {
     func clearQueuedPrompts(for pane: PaneKey) {
         queueDrainGeneration[pane, default: 0] &+= 1
         editingQueuePanes.remove(pane)
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.remove(pane)
         livePaneState(for: pane)?.setIsEditingQueuedPrompt(false)
         if var inFlight = inFlightQueuedSends[pane] {
             inFlight.invalidated = true
@@ -2231,7 +2232,7 @@ final class AgentStreamStore: ObservableObject {
     }
 
     func pauseQueue(for pane: PaneKey, reason: AgentQueuePauseReason = .user) {
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.remove(pane)
         guard var queue = promptQueues[pane], !queue.isEmpty else { return }
         queue.isPaused = true
         queue.pauseReason = reason
@@ -2255,15 +2256,7 @@ final class AgentStreamStore: ObservableObject {
         queue.unconfirmedDeliveryMessage = nil
         setPromptQueue(queue, for: pane)
 
-        if editingQueuePanes.contains(pane) {
-            if freshInfo.agent?.status == .error {
-                pendingErrorResumePanes.insert(pane)
-            } else {
-                pendingErrorResumePanes.remove(pane)
-            }
-            return
-        }
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.remove(pane)
         if let agent = freshInfo.agent,
            agent.permission == nil,
            agent.status == .idle || agent.status == .done || agent.status == .error {
@@ -2455,8 +2448,12 @@ final class AgentStreamStore: ObservableObject {
     }
 
     private func drainQueuedPromptIfReady(for pane: PaneKey) {
+        // Finishing an edit can resume an actual drain, but cannot create one.
+        if editingQueuePanes.contains(pane) {
+            deferredQueueDrains.insert(pane)
+            return
+        }
         guard isConnected(pane.host),
-              !editingQueuePanes.contains(pane),
               !drainInFlight.contains(pane),
               !sendingPanes.contains(pane),
               inFlightQueuedSends[pane] == nil,
@@ -3123,7 +3120,7 @@ final class AgentStreamStore: ObservableObject {
         resumeBridgeGeneration.removeValue(forKey: pane)
         queueDrainGeneration[pane, default: 0] &+= 1
         editingQueuePanes.remove(pane)
-        pendingErrorResumePanes.remove(pane)
+        deferredQueueDrains.remove(pane)
         inFlightQueuedSends.removeValue(forKey: pane)
         lastDeltaFlushTime.removeValue(forKey: pane)
         lastKnownPaneInfo.removeValue(forKey: pane)
@@ -3171,7 +3168,7 @@ final class AgentStreamStore: ObservableObject {
             .union(queuedPrompts.keys)
             .union(inFlightQueuedSends.keys)
             .union(editingQueuePanes)
-            .union(pendingErrorResumePanes)
+            .union(deferredQueueDrains)
             .union(lastKnownPaneInfo.keys)
             .union(paneInfoEpoch.keys)
             .union(activeSendTokens.keys)
@@ -3183,7 +3180,7 @@ final class AgentStreamStore: ObservableObject {
             queueDrainGeneration[key, default: 0] &+= 1
             inFlightQueuedSends.removeValue(forKey: key)
             editingQueuePanes.remove(key)
-            pendingErrorResumePanes.remove(key)
+            deferredQueueDrains.remove(key)
             lastKnownPaneInfo.removeValue(forKey: key)
             paneInfoEpoch.removeValue(forKey: key)
             promptQueues.removeValue(forKey: key)
@@ -3212,7 +3209,7 @@ final class AgentStreamStore: ObservableObject {
             .union(lastKnownPaneInfo.keys)
             .union(paneInfoEpoch.keys)
             .union(editingQueuePanes)
-            .union(pendingErrorResumePanes)
+            .union(deferredQueueDrains)
             .union(inFlightQueuedSends.keys)
             .union(pendingPrompts.keys)
             .union(acpStates.keys)
@@ -3277,7 +3274,7 @@ final class AgentStreamStore: ObservableObject {
                 queuedPrompts.removeValue(forKey: key)
             }
             activeSendTokens.removeValue(forKey: key)
-            pendingErrorResumePanes.remove(key)
+            deferredQueueDrains.remove(key)
             sendingPanes.remove(key)
             drainInFlight.remove(key)
             paneInfoRevision.removeValue(forKey: key)
