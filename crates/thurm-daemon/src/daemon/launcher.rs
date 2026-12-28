@@ -243,6 +243,7 @@ struct CatalogEntry {
     preset: String,
     command: Vec<String>,
     supports_provider_modes: bool,
+    builtin: bool,
 }
 
 fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
@@ -266,6 +267,7 @@ fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
             spec,
             name: preset.name.clone(),
             preset: preset.name.clone(),
+            builtin: false,
             command: preset.command.clone(),
             supports_provider_modes,
         });
@@ -295,6 +297,7 @@ fn build_catalog(cfg: &Config) -> Vec<CatalogEntry> {
             spec,
             name: def.name.clone(),
             preset: def.kind.clone(),
+            builtin: !cfg.agents.define.iter().any(|d| d.kind == def.kind),
             command: cmd,
             supports_provider_modes,
         });
@@ -336,6 +339,7 @@ pub(super) struct ResolvedLaunch {
     pub(super) title: String,
     pub(super) program: String,
     pub(super) args: Vec<String>,
+    builtin_codex: bool,
 }
 
 /// Pure server-side resolution of `ListAgentLaunchOptions` against `cfg`, `tool_dirs`, and
@@ -438,11 +442,76 @@ pub(super) fn resolve_launch(
     args.extend(mode_flags.iter().map(|&f| f.to_owned()));
 
     Ok(ResolvedLaunch {
+        builtin_codex: entry.builtin && entry.spec.kind == "codex" && entry.command == ["codex"],
         kind: entry.spec.kind.to_owned(),
         title: entry.name,
         program,
         args,
     })
+}
+
+/// Shared Codex servers lose the pane's hook environment. Older CLIs reject
+/// --no-daemon, so require a successful help listing from the resolved tool.
+/// Only called for an admitted launch, never discovery or idempotent replay.
+fn codex_supports_no_daemon(program: &Path, tool_dirs: &[PathBuf]) -> bool {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if !program.is_absolute() || tool_dirs.iter().any(|d| !d.is_absolute()) {
+        return false;
+    }
+    let Ok(path) = std::env::join_paths(tool_dirs) else {
+        return false;
+    };
+    let mut cmd = Command::new(program);
+    cmd.arg("--help")
+        .current_dir("/")
+        .env_clear()
+        // Avoid Codex reading ~/.codex/.env or installing aliases during --help.
+        .env("CODEX_HOME", "/dev/null")
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = crate::pty::spawn_locked(&mut cmd) else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut output = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let pipe = std::fs::File::from(OwnedFd::from(stdout));
+        if crate::pty::set_nonblocking(&pipe).is_ok() {
+            let mut reader = pipe.take(64 * 1024 + 1);
+            while Instant::now() < deadline {
+                match reader.read_to_end(&mut output) {
+                    Ok(_) if reader.limit() == 0 => break,
+                    Ok(_) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            return status.success()
+                                && String::from_utf8_lossy(&output).lines().any(|line| {
+                                    line.split_ascii_whitespace().next() == Some("--no-daemon")
+                                });
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    },
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    // The leader is still unreaped, so its process group cannot be reused.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 impl Daemon {
@@ -606,8 +675,13 @@ impl Daemon {
                 None
             };
 
-            let mut full_cmd = Vec::with_capacity(1 + resolved.args.len());
+            let mut full_cmd = Vec::with_capacity(2 + resolved.args.len());
+            let local = resolved.builtin_codex
+                && codex_supports_no_daemon(Path::new(&resolved.program), tool_dirs);
             full_cmd.push(resolved.program);
+            if local {
+                full_cmd.push("--no-daemon".into());
+            }
             full_cmd.extend(resolved.args);
 
             let create_req = CreatePane {
@@ -869,6 +943,114 @@ mod tests {
     }
 
     #[test]
+    fn managed_codex_uses_local_process_only_for_builtin_with_support() {
+        let dir = temp_bin_dir("codex-local");
+        let exe = make_fake_bin(&dir, "codex", true);
+        let dirs = [dir.clone()];
+        let probe = dir.join("codex.probed");
+        let launch = |mut cfg: Config, help: &str, expected: &[&str], should_probe: bool| {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::write(
+                &exe,
+                format!(
+                    r#"#!/bin/sh
+if [ "$1" = --help ]; then
+    echo yes > "$0.probed"
+    [ "$#" = 1 ] && [ "$PWD" = / ] && [ -z "$HOME$THURM_PANE_ID" ] || exit 1
+    {help}
+    exit 0
+fi
+exec /bin/sleep 30
+"#
+                ),
+            )
+            .unwrap();
+            cfg.agents.install_hooks = false;
+            cfg.session.persist = false;
+            assert!(
+                build_launch_options(&cfg, &dirs, false)
+                    .iter()
+                    .any(|o| o.preset == "codex")
+            );
+            assert!(!probe.exists());
+            let daemon = Daemon::new(
+                cfg,
+                dir.join("s.sock"),
+                dir.join("state"),
+                Arc::new(false.into()),
+            );
+            let pane = daemon
+                .launch_agent_pane_with_dirs(
+                    &add_local_client(&daemon),
+                    LaunchAgentPaneParams {
+                        preset: "codex".into(),
+                        cwd: Some(dir.display().to_string()),
+                        inherit_cwd_from: None,
+                        size: PaneSize::default(),
+                        model: Some("test-model".into()),
+                        mode: AgentLaunchMode::Standard,
+                        initial_prompt: None,
+                        idempotency_key: None,
+                    },
+                    &dirs,
+                )
+                .unwrap();
+            let handoff = daemon.handoff(-1, false, None);
+            assert!(daemon.close_pane(pane));
+            let command = handoff.panes[0].launcher_command.as_ref().unwrap();
+            assert_eq!(&command[1..], expected);
+            assert_eq!(probe.exists(), should_probe);
+        };
+        let help = "echo '      --no-daemon  Run locally'";
+        let plain = &["-m", "test-model"];
+        launch(
+            Config::default(),
+            help,
+            &["--no-daemon", "-m", "test-model"],
+            true,
+        );
+        launch(Config::default(), "echo '  --no-daemon-other'", plain, true);
+        launch(Config::default(), "echo --no-daemon; exit 1", plain, true);
+        let mut custom = Config::default();
+        custom.agents.presets.push(thurm_proto::AgentPreset {
+            name: "codex".into(),
+            command: vec!["codex".into()],
+        });
+        launch(custom.clone(), help, plain, false);
+        custom.agents.presets[0]
+            .command
+            .extend(["--remote".into(), "localhost".into()]);
+        launch(
+            custom,
+            help,
+            &["--remote", "localhost", "-m", "test-model"],
+            false,
+        );
+        let mut defined = Config::default();
+        let def = defined
+            .agent_defs()
+            .into_iter()
+            .find(|d| d.kind == "codex")
+            .unwrap();
+        defined.agents.define.push(def);
+        launch(defined, help, plain, false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_probe_rejects_oversized_or_stalled_help() {
+        let dir = temp_bin_dir("codex-probe");
+        let exe = make_fake_bin(&dir, "codex", true);
+        for action in ["printf '%70000s' x", "exec /bin/sleep 30"] {
+            std::fs::write(&exe, format!("#!/bin/sh\necho --no-daemon\n{action}\n")).unwrap();
+            let start = Instant::now();
+            assert!(!codex_supports_no_daemon(&exe, std::slice::from_ref(&dir)));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn resolve_launch_maps_verified_flags_and_rejects_unsafe_inputs() {
         let dir = temp_bin_dir("flags");
         let claude = make_fake_bin(&dir, "claude", true);
@@ -946,6 +1128,7 @@ mod tests {
             )
             .unwrap(),
             ResolvedLaunch {
+                builtin_codex: false,
                 kind: "pi".into(),
                 title: "Pi".into(),
                 program: pi.display().to_string(),
