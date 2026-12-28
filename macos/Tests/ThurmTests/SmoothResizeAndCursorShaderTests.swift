@@ -549,7 +549,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
     // MARK: - 4. Cursor Shader Presets, Custom GLSL Transpiler & File Security
 
     func testCursorUniformsLayoutMatchesMetal() {
-        XCTAssertEqual(MemoryLayout<CursorShaderUniforms>.stride, 112)
+        XCTAssertEqual(MemoryLayout<CursorShaderUniforms>.stride, 128)
         XCTAssertEqual(MemoryLayout<RowStripInstance>.stride, 16)
         XCTAssertEqual(MemoryLayout<ResizeUniforms>.stride, 48)
     }
@@ -1384,7 +1384,595 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(router.hasActivePipeline)
     }
 
-    // MARK: - 6. Shared-Source Safety Check (Renderer.swift -> thurm-ios)
+    // MARK: - 6. Shared-Source Safety Check & In-Pass Cursor Glide / Trail Hooks
+
+    func testCursorShaderFileLoaderExpandPath() {
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("~"), NSHomeDirectory())
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("~/shader.glsl"), NSHomeDirectory() + "/shader.glsl")
+        XCTAssertEqual(CursorShaderFileLoader.expandPath("  /tmp/custom.glsl  "), "/tmp/custom.glsl")
+        XCTAssertNil(CursorShaderFileLoader.expandPath("   "))
+        XCTAssertNil(CursorShaderFileLoader.expandPath("bad\0path"))
+    }
+
+    func testRendererCursorRectOverrideAllShapes() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 240, height: 120)
+
+        var info = thurm_grid_info()
+        info.cols = 12
+        info.rows = 3
+        info.foreground = 0xFFFFFF
+        info.background = 0x000000
+        info.cursor_color = 0x00FF00
+        info.cursor_text_color = 0x000000
+        info.cursor_col = 0
+        info.cursor_row = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+        let cells = makeGridCells(lines: ["            ", "            ", "            "], cols: 12, fg: 0xFFFFFF, bg: 0x000000)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 4,
+            padY: 4,
+            viewportWidth: 240,
+            viewportHeight: 120,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 4,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x000000,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        // Default snapped cursor at (4, 4).
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let snapped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(snapped.bgra(x: 6, y: 6).g, 255)
+        XCTAssertEqual(snapped.bgra(x: 140, y: 62).g, 0)
+
+        // Block override moves cursor quad to (130, 50, 20, 24).
+        params.cursorShapeOverride = CursorShapeCode.block
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 20, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let blockBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(blockBuf.bgra(x: 6, y: 6).g, 0)
+        XCTAssertEqual(blockBuf.bgra(x: 140, y: 62).g, 255)
+
+        // Beam override draws exact rect (130, 50, 4, 24).
+        params.cursorShapeOverride = CursorShapeCode.beam
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 4, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let beamBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(beamBuf.bgra(x: 132, y: 62).g, 255)
+        XCTAssertEqual(beamBuf.bgra(x: 140, y: 62).g, 0)
+
+        // Underline override draws exact rect (130, 70, 20, 4).
+        params.cursorShapeOverride = CursorShapeCode.underline
+        params.cursorRectOverride = SIMD4<Float>(130, 70, 20, 4)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let ulBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(ulBuf.bgra(x: 140, y: 72).g, 255)
+        XCTAssertEqual(ulBuf.bgra(x: 140, y: 58).g, 0)
+
+        // Unfocused hollow block override draws 4 borders around (130, 50, 20, 24) with hollow interior.
+        params.focused = false
+        params.cursorShapeOverride = nil
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 20, 24)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let hollowBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 50).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 73).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 130, y: 62).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 149, y: 62).g, 255)
+        XCTAssertEqual(hollowBuf.bgra(x: 140, y: 62).g, 0)
+
+        // Tiny hollow block clamps border thickness to half of min(w, h) without overflowing bounds.
+        params.cursorThickness = 20
+        params.cursorRectOverride = SIMD4<Float>(130, 50, 2, 2)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let tinyHollowBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 130, y: 50).g, 255)
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 129, y: 50).g, 0)
+        XCTAssertEqual(tinyHollowBuf.bgra(x: 132, y: 50).g, 0)
+    }
+
+    func testRendererInPassCursorTrailEmptyAndNonEmptyOverlay() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        let trailPipeline = try XCTUnwrap(cache.pipeline(for: .preset(.blaze)))
+
+        let w = 256
+        let h = 128
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: w, height: h)
+        renderer.snapshot.show(lines: ["hello world", "           ", "           "], cols: 20, fg: 0xFFFFFF, bg: 0x0E1116)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 8,
+            padY: 8,
+            viewportWidth: w,
+            viewportHeight: h,
+            focused: true,
+            cursorOn: false,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x0E1116,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        let activeUniforms = CursorShaderUniforms(
+            iResolution: SIMD3<Float>(Float(w), Float(h), 1.0),
+            iCurrentCursor: SIMD4<Float>(200, 72, 12, 24),
+            iPreviousCursor: SIMD4<Float>(20, 72, 12, 24),
+            iCurrentCursorColor: SIMD4<Float>(1.0, 0.8, 0.3, 1.0),
+            iPreviousCursorColor: SIMD4<Float>(1.0, 0.5, 0.1, 1.0),
+            iTime: 0.12,
+            iTimeDelta: 0.016,
+            iTimeCursorChange: 0.0,
+            duration: 0.45,
+            iFrame: 4,
+            displayP3: 0
+        )
+
+        // Baseline without trail and without overlay.
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let baseline = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // 1. Empty overlay (`dim == 0 && flash == 0`): trail renders in-pass after grid quads.
+        params.cursorTrailPipeline = trailPipeline
+        params.cursorTrailUniforms = activeUniforms
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let trailOnly = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(trailOnly.differs(from: baseline))
+        XCTAssertGreaterThan(trailOnly.bgra(x: 110, y: 68).r, baseline.bgra(x: 110, y: 68).r)
+
+        // 2. Non-empty overlay (`flash > 0`): trail renders before overlay, and overlay restores
+        // `ShaderUniforms` + `coverPipeline` cleanly so flash shades both background and trail.
+        params.flash = 1.0
+        params.cursorTrailPipeline = nil
+        params.cursorTrailUniforms = nil
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let flashOnly = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertGreaterThan(flashOnly.bgra(x: 245, y: 10).r, baseline.bgra(x: 245, y: 10).r)
+
+        params.cursorTrailPipeline = trailPipeline
+        params.cursorTrailUniforms = activeUniforms
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let flashAndTrail = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(flashAndTrail.differs(from: flashOnly), "trail must render when overlay is non-empty")
+        XCTAssertTrue(flashAndTrail.differs(from: trailOnly), "flash overlay must render over trail")
+        let awayFlash = flashOnly.bgra(x: 245, y: 10)
+        let awayBoth = flashAndTrail.bgra(x: 245, y: 10)
+        XCTAssertEqual(awayBoth.r, awayFlash.r)
+        XCTAssertEqual(awayBoth.g, awayFlash.g)
+        XCTAssertEqual(awayBoth.b, awayFlash.b)
+
+        // At a pixel covered by the trail, white flash (alpha 0.22) blends OVER the trail.
+        let trailPx = trailOnly.bgra(x: 110, y: 68)
+        let flashTrailPx = flashAndTrail.bgra(x: 110, y: 68)
+        let expectedBlendedR = Int((Double(trailPx.r) * 0.78 + 255.0 * 0.22).rounded())
+        XCTAssertLessThanOrEqual(abs(Int(flashTrailPx.r) - expectedBlendedR), 2,
+                                 "white flash must blend over the trail at (110, 68)")
+
+        // 3. Mismatched resolution (including sub-pixel fractional drift) skips trail cleanly.
+        params.flash = 0
+        var wrongRes = activeUniforms
+        wrongRes.iResolution = SIMD3<Float>(128, 64, 1.0)
+        params.cursorTrailUniforms = wrongRes
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let skipped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertFalse(skipped.differs(from: baseline))
+
+        var fractionalRes = activeUniforms
+        fractionalRes.iResolution = SIMD3<Float>(Float(w), Float(h) + 0.4, 1.0)
+        params.cursorTrailUniforms = fractionalRes
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let fractionalSkipped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertFalse(fractionalSkipped.differs(from: baseline),
+                       "fractional trail resolution mismatch must skip the trail")
+    }
+
+    func testRendererInPassCursorTrailOnEmptyQuadBlankGrid() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        let trailPipeline = try XCTUnwrap(cache.pipeline(for: .preset(.blaze)))
+
+        let w = 256
+        let h = 128
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: w, height: h)
+
+        var info = thurm_grid_info()
+        info.cols = 16
+        info.rows = 4
+        info.foreground = 0xFFFFFF
+        info.background = 0x0E1116
+        info.cursor_color = 0xFFFFFF
+        info.cursor_text_color = 0x0E1116
+        info.cursor_col = 0
+        info.cursor_row = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+        let blankCells = (0..<(16 * 4)).map { _ in
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x0E1116, flags: CellFlag.defaultBackground)
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: blankCells)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 8,
+            padY: 8,
+            viewportWidth: w,
+            viewportHeight: h,
+            focused: true,
+            cursorOn: false,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x0E1116,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        // Baseline cleared frame with zero terminal quads (`allQuads.isEmpty`).
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let baseline = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        params.cursorTrailPipeline = trailPipeline
+        params.cursorTrailUniforms = CursorShaderUniforms(
+            iResolution: SIMD3<Float>(Float(w), Float(h), 1.0),
+            iCurrentCursor: SIMD4<Float>(200, 72, 12, 24),
+            iPreviousCursor: SIMD4<Float>(20, 72, 12, 24),
+            iCurrentCursorColor: SIMD4<Float>(1.0, 0.8, 0.3, 1.0),
+            iPreviousCursorColor: SIMD4<Float>(1.0, 0.5, 0.1, 1.0),
+            iTime: 0.12,
+            iTimeDelta: 0.016,
+            iTimeCursorChange: 0.0,
+            duration: 0.45,
+            iFrame: 4,
+            displayP3: 0
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let withTrail = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(withTrail.differs(from: baseline), "trail must render even when no terminal quads exist")
+        XCTAssertGreaterThan(withTrail.bgra(x: 110, y: 68).r, baseline.bgra(x: 110, y: 68).r)
+    }
+
+    func testRendererCursorRectOverrideRecolorsProceduralGlyphsAndDecorations() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let padX = 8
+        let padY = 8
+        let cols = 8
+        let rows = 2
+        let w = padX * 2 + cols * cw
+        let h = padY * 2 + rows * ch
+
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: w, height: h)
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0x0000FF
+        info.background = 0x000000
+        info.cursor_color = 0x00FF00
+        info.cursor_text_color = 0xFFFFFF
+        info.cursor_col = 0
+        info.cursor_row = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+
+        var cells = (0..<(cols * rows)).map { _ in
+            makeCell(ch: 0x20, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        }
+        // Col 0 (destination cell): procedural full block (U+2588).
+        cells[0] = makeCell(ch: 0x2588, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        // Col 2: procedural full block (U+2588).
+        cells[2] = makeCell(ch: 0x2588, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        // Col 3: procedural horizontal line (U+2500) + strikeout + implicit underline.
+        cells[3] = makeCell(ch: 0x2500, fg: 0x0000FF, bg: 0x000000,
+                            flags: CellFlag.defaultBackground | CellFlag.underline | CellFlag.strikeout)
+        // Col 4: space with EXPLICIT red underline (must NOT invert under block cursor).
+        var explicitUlCell = makeCell(ch: 0x20, fg: 0x0000FF, bg: 0x000000,
+                                      flags: CellFlag.defaultBackground | CellFlag.underline)
+        explicitUlCell.ul = 0xFF0000
+        cells[4] = explicitUlCell
+        // Col 5: space with IMPLICIT-color underline (must invert under block cursor).
+        cells[5] = makeCell(ch: 0x20, fg: 0x0000FF, bg: 0x000000,
+                            flags: CellFlag.defaultBackground | CellFlag.underline)
+        // Col 6: procedural rounded corner arc (U+256D).
+        cells[6] = makeCell(ch: 0x256D, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: padX,
+            padY: padY,
+            viewportWidth: w,
+            viewportHeight: h,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x000000,
+            themeForeground: 0x0000FF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+
+        let col0CenterX = padX + cw / 2
+        let col2CenterX = padX + 2 * cw + cw / 2
+        let centerY = padY + ch / 2
+        let ulY = min(padY + shaper.baseline + shaper.underlineOffset, padY + ch - shaper.lineThickness)
+
+        // 1. Snapped block cursor at col 0: col 0 takes cursor_text_color (white), col 2 stays fg (blue).
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let snapped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(snapped.bgra(x: col0CenterX, y: centerY).r, 255)
+        XCTAssertEqual(snapped.bgra(x: col0CenterX, y: centerY).g, 255)
+        XCTAssertEqual(snapped.bgra(x: col0CenterX, y: centerY).b, 255)
+        XCTAssertEqual(snapped.bgra(x: col2CenterX, y: centerY).r, 0)
+        XCTAssertEqual(snapped.bgra(x: col2CenterX, y: centerY).g, 0)
+        XCTAssertEqual(snapped.bgra(x: col2CenterX, y: centerY).b, 255)
+
+        // 2. Gliding block cursor override covering cols 2..6 (away from destination col 0).
+        params.cursorRectOverride = SIMD4<Float>(Float(padX + 2 * cw), Float(padY), Float(5 * cw), Float(ch))
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let gliding = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // Destination col 0 (not covered by override) must revert to normal blue fg, NOT stay baked white.
+        let destPx = gliding.bgra(x: col0CenterX, y: centerY)
+        XCTAssertEqual(destPx.r, 0, "destination procedural glyph must not stay baked cursor_text_color during override")
+        XCTAssertEqual(destPx.g, 0)
+        XCTAssertEqual(destPx.b, 255)
+
+        // Procedural full block at col 2 under override must take white cursor_text_color.
+        let coveredBlockPx = gliding.bgra(x: col2CenterX, y: centerY)
+        XCTAssertEqual(coveredBlockPx.r, 255)
+        XCTAssertEqual(coveredBlockPx.g, 255)
+        XCTAssertEqual(coveredBlockPx.b, 255)
+
+        // Implicit underline at col 5 under override must take white cursor_text_color.
+        let implicitUlPx = gliding.bgra(x: padX + 5 * cw + cw / 2, y: ulY)
+        XCTAssertEqual(implicitUlPx.r, 255)
+        XCTAssertEqual(implicitUlPx.g, 255)
+        XCTAssertEqual(implicitUlPx.b, 255)
+
+        // Explicit red underline at col 4 under override must preserve its explicit red color.
+        let explicitUlPx = gliding.bgra(x: padX + 4 * cw + cw / 2, y: ulY)
+        XCTAssertEqual(explicitUlPx.r, 255, "explicitly colored underline must preserve cell.ul")
+        XCTAssertEqual(explicitUlPx.g, 0)
+        XCTAssertEqual(explicitUlPx.b, 0)
+
+        // Procedural arc (U+256D) at col 6 under override must have white (recolored) pixels, not blue.
+        var arcHasWhite = false
+        var arcHasBlue = false
+        for py in padY..<(padY + ch) {
+            for px in (padX + 6 * cw)..<(padX + 7 * cw) {
+                let p = gliding.bgra(x: px, y: py)
+                if p.r > 200 && p.g > 200 && p.b > 200 { arcHasWhite = true }
+                if p.b > 180 && p.r < 50 { arcHasBlue = true }
+            }
+        }
+        XCTAssertTrue(arcHasWhite, "procedural arc under cursorRectOverride must adopt cursor_text_color")
+        XCTAssertFalse(arcHasBlue, "procedural arc under cursorRectOverride must not remain un-inverted fg")
+
+        // 3. Clearing cursorRectOverride snaps back cleanly and invalidates row cache.
+        params.cursorRectOverride = nil
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let resnapped = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(resnapped.bgra(x: col0CenterX, y: centerY).r, 255)
+        XCTAssertEqual(resnapped.bgra(x: col0CenterX, y: centerY).b, 255)
+        XCTAssertEqual(resnapped.bgra(x: col2CenterX, y: centerY).r, 0)
+        XCTAssertEqual(resnapped.bgra(x: col2CenterX, y: centerY).b, 255)
+    }
+
+    func testRendererCursorRectOverrideAcrossScrollBandEdge() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let padX = 8
+        let padY = 8
+        let cols = 8
+        let rows = 6
+        let w = padX * 2 + cols * cw
+        let h = padY * 2 + rows * ch
+
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: w, height: h)
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0x0000FF
+        info.background = 0x000000
+        info.cursor_color = 0x00FF00
+        info.cursor_text_color = 0xFFFFFF
+        // Logical destination cursor is INSIDE the scroll band (rows 2..<5).
+        info.cursor_col = 2
+        info.cursor_row = 3
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+
+        var cells = (0..<(cols * rows)).map { _ in
+            makeCell(ch: 0x20, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        }
+        // Procedural full blocks on row 1 (outside band) and row 2 (inside band) at col 2.
+        cells[1 * cols + 2] = makeCell(ch: 0x2588, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        cells[2 * cols + 2] = makeCell(ch: 0x2588, fg: 0x0000FF, bg: 0x000000, flags: CellFlag.defaultBackground)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        let bandTopY = padY + 2 * ch
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: padX,
+            padY: padY,
+            viewportWidth: w,
+            viewportHeight: h,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 4,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x000000,
+            themeForeground: 0x0000FF,
+            hoverLink: 0,
+            hoverSpan: nil,
+            bandScroll: BandScrollParams(topRow: 2, bottomRow: 5, leftCol: 0, rightCol: cols, offsetY: -4)
+        )
+
+        // 1. Override completely OUTSIDE the band (row 0, col 5): cursor must still be visible.
+        let col5X = padX + 5 * cw
+        params.cursorRectOverride = SIMD4<Float>(Float(col5X), Float(padY), Float(cw), Float(ch))
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let outsideBuf = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let outsidePx = outsideBuf.bgra(x: col5X + cw / 2, y: padY + ch / 2)
+        XCTAssertEqual(outsidePx.g, 255, "cursor override outside band must remain visible when logical cursor is in band")
+        XCTAssertEqual(outsidePx.r, 0)
+        XCTAssertEqual(outsidePx.b, 0)
+
+        // 2. Block override STRADDLING the top band edge on blank col 5: visible on both sides.
+        let straddleY = Float(bandTopY - ch / 2)
+        params.cursorRectOverride = SIMD4<Float>(Float(col5X), straddleY, Float(cw), Float(ch))
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let straddleBlank = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(straddleBlank.bgra(x: col5X + cw / 2, y: bandTopY - 4).g, 255,
+                       "straddling cursor must be visible above band edge")
+        XCTAssertEqual(straddleBlank.bgra(x: col5X + cw / 2, y: bandTopY + 4).g, 255,
+                       "straddling cursor must be visible inside band below edge")
+
+        // 3. Block override STRADDLING the top band edge on U+2588 col 2: recolors glyphs on BOTH sides.
+        let col2X = padX + 2 * cw
+        params.cursorRectOverride = SIMD4<Float>(Float(col2X), straddleY, Float(cw), Float(ch))
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let straddleGlyph = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let aboveGlyphPx = straddleGlyph.bgra(x: col2X + cw / 2, y: bandTopY - 4)
+        let belowGlyphPx = straddleGlyph.bgra(x: col2X + cw / 2, y: bandTopY + 4)
+        XCTAssertEqual(aboveGlyphPx.r, 255, "non-band glyph above band edge must invert under straddling cursor")
+        XCTAssertEqual(aboveGlyphPx.g, 255)
+        XCTAssertEqual(aboveGlyphPx.b, 255)
+        XCTAssertEqual(belowGlyphPx.r, 255, "band glyph below band edge must invert under straddling cursor")
+        XCTAssertEqual(belowGlyphPx.g, 255)
+        XCTAssertEqual(belowGlyphPx.b, 255)
+
+        // 4. Hollow block override STRADDLING the top band edge: borders visible on both sides, interior hollow.
+        params.focused = false
+        params.cursorRectOverride = SIMD4<Float>(Float(col5X), straddleY, Float(cw), Float(ch))
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let straddleHollow = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(straddleHollow.bgra(x: col5X + cw / 2, y: bandTopY - ch / 2).g, 255,
+                       "hollow top edge above band must render")
+        XCTAssertEqual(straddleHollow.bgra(x: col5X + cw / 2, y: bandTopY + ch / 2 - 1).g, 255,
+                       "hollow bottom edge inside band must render")
+        XCTAssertEqual(straddleHollow.bgra(x: col5X, y: bandTopY - 4).g, 255,
+                       "hollow left edge above band must render")
+        XCTAssertEqual(straddleHollow.bgra(x: col5X, y: bandTopY + 4).g, 255,
+                       "hollow left edge inside band must render")
+        XCTAssertEqual(straddleHollow.bgra(x: col5X + cw / 2, y: bandTopY + 2).g, 0,
+                       "hollow interior must stay empty")
+    }
+
+    func testBlazeNoTrailCentersBloomAtVisibleGlidingCursorRect() throws {
+        let ctx = try requireMetal()
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        let pipeline = try XCTUnwrap(cache.pipeline(for: .preset(.blazeNoTrail)))
+
+        let w = 256
+        let h = 128
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        let target = try XCTUnwrap(ctx.device.makeTexture(descriptor: desc))
+
+        var timeline = CursorEffectTimeline()
+        let startRect = SIMD4<Float>(24, 52, 12, 24)
+        let endRect = SIMD4<Float>(212, 52, 12, 24)
+        let color = SIMD4<Float>(1.0, 0.8, 0.3, 1.0)
+        let tabID = ObjectIdentifier(self)
+        XCTAssertFalse(timeline.recordCursor(
+            pane: .local(1), tabID: tabID, rect: startRect, color: color,
+            now: 1.0, duration: 0.45, gridPosition: CursorGridPosition(col: 0, row: 0)
+        ))
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID, rect: endRect, color: color,
+            now: 1.05, duration: 0.45, gridPosition: CursorGridPosition(col: 15, row: 0)
+        ))
+
+        // Frame 0 of a glide: visible cursor is still at startRect while logical endRect is far away.
+        var uniforms = try XCTUnwrap(timeline.uniforms(
+            at: 1.05,
+            viewportSize: SIMD2<Float>(Float(w), Float(h)),
+            displayP3: false,
+            visibleCursorRect: startRect
+        ))
+        XCTAssertEqual(uniforms.iVisibleCursor, SIMD4<Float>(24, Float(h) - 52, 12, 24))
+        renderCursorPass(ctx: ctx, pipeline: pipeline, target: target, uniforms: &uniforms)
+        let frame0 = readTexture(target)
+
+        // Bloom + ring are centered around startRect (30, 64), while distant endRect (218, 64) has zero bloom.
+        XCTAssertGreaterThan(frame0.alpha(x: 30, y: 64), 120,
+                             "blaze_no_trail must draw bloom centered at visibleCursorRect")
+        XCTAssertEqual(frame0.alpha(x: 218, y: 64), 0,
+                       "blaze_no_trail must not draw bloom at distant logical endRect when visibleCursorRect is at startRect")
+
+        // Without visibleCursorRect (nil -> .zero), macOS default centers bloom at logical endRect.
+        var defaultUniforms = try XCTUnwrap(timeline.uniforms(
+            at: 1.05,
+            viewportSize: SIMD2<Float>(Float(w), Float(h)),
+            displayP3: false
+        ))
+        XCTAssertEqual(defaultUniforms.iVisibleCursor, .zero)
+        renderCursorPass(ctx: ctx, pipeline: pipeline, target: target, uniforms: &defaultUniforms)
+        let defaultFrame = readTexture(target)
+        XCTAssertGreaterThan(defaultFrame.alpha(x: 218, y: 64), 120,
+                             "blaze_no_trail must fall back to logical endRect when visibleCursorRect is omitted")
+    }
 
     func testSharedRendererAndShaderSourceHaveNoAppKitReferences() throws {
         let root = URL(fileURLWithPath: #filePath)
