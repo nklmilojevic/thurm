@@ -4948,11 +4948,11 @@ mod tests {
     fn codex_command_overrides_respect_flat_and_grouped_namespaces() {
         let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
             "dynamic_tools": [
-                {"name": "exec_command", "namespace": "client"},
+                {"name": "exec_command", "namespace": null},
                 {"name": "write_stdin", "namespace": null}
             ]
         }));
-        assert!(overrides.is_builtin("exec_command"));
+        assert!(!overrides.is_builtin("exec_command"));
         assert!(!overrides.is_builtin("write_stdin"));
         let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
             "dynamic_tools": [
@@ -4964,12 +4964,11 @@ mod tests {
                 ]}
             ]
         }));
-        assert!(!overrides.is_builtin("exec_command"));
+        assert!(overrides.is_builtin("exec_command"));
         assert!(overrides.is_builtin("write_stdin"));
     }
 
-    #[test]
-    fn codex_client_commands_do_not_report_fake_exits_after_a_checkpoint() {
+    fn check_codex_rollout(records: &str, expected: &[(&str, &str, bool)]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout.jsonl");
         let mut file = std::fs::File::create_new(&path).unwrap();
@@ -4979,38 +4978,92 @@ mod tests {
             path,
         };
         let mut stream = AgentStream::with_limits(1, 1);
-        file.write_all(br#"{"type":"session_meta","payload":{"dynamic_tools":[{"type":"function","name":"write_stdin"},{"type":"namespace","name":"client","tools":[{"type":"function","name":"exec_command"}]}]}}
-{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Show examples"}]}}
-"#).unwrap();
-        stream.sync_v2(1, Some(source.clone()), None).unwrap();
-        file.write_all(br#"{"type":"response_item","payload":{"type":"function_call","name":"write_stdin","call_id":"dynamic","arguments":"{}"}}
-{"type":"response_item","payload":{"type":"function_call_output","call_id":"dynamic","output":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}}
-{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"builtin","arguments":"{\"cmd\":\"false\"}"}}
-{"type":"response_item","payload":{"type":"function_call_output","call_id":"builtin","output":"Wall time: 1 second\nProcess exited with code 1\nOutput:\n"}}
-{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"late","arguments":"{}"}}
-{"type":"event_msg","payload":{"type":"dynamic_tool_call_request","call_id":"late","tool":"exec_command"}}
-{"type":"response_item","payload":{"type":"function_call_output","call_id":"late","output":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}}
-{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"blocks","arguments":"{}"}}
-{"type":"response_item","payload":{"type":"function_call_output","call_id":"blocks","output":[{"type":"input_text","text":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}]}}
-{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}
-"#).unwrap();
-        let live = stream.sync_v2(1, Some(source), None).unwrap();
-        assert_eq!(live.items.len(), 9);
-        for (result, (id, failed)) in live.items.iter().skip(1).step_by(2).zip([
-            ("dynamic", false),
-            ("builtin", true),
-            ("late", false),
-            ("blocks", false),
-        ]) {
+        let mut live = Vec::new();
+        for line in records.lines() {
+            writeln!(file, "{line}").unwrap();
+            if let Some(delta) = stream.sync_v2(1, Some(source.clone()), None) {
+                live.extend(delta.items);
+            }
+        }
+        assert_eq!(live.len(), expected.len() * 2 + 1);
+        for (result, &(id, tool, failed)) in live.iter().skip(1).step_by(2).zip(expected) {
             assert!(
-                matches!(&result.kind, AgentItemKind::ToolResult { call_id, is_error, .. }
-                    if call_id == id && *is_error == failed),
+                matches!(&result.kind, AgentItemKind::ToolResult { call_id, name: Some(name), is_error, .. }
+                    if call_id == id && name == tool && *is_error == failed),
                 "{:?}",
                 result.kind
             );
             let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
             assert_eq!(page.items, std::slice::from_ref(result));
         }
+    }
+
+    #[test]
+    fn codex_completed_items_identify_command_and_dynamic_results() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"paginated","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null},{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"shadowed"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"shadowed","command":["sh","-c","false"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_startup","status":"failed","exit_code":1}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"shadowed","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"poll"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"CommandExecution","id":"poll","command":["sh","-c","false"],"cwd":"/tmp","parsed_cmd":[],"source":"unified_exec_interaction","status":"failed","exit_code":1}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"[truncated]"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"client"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"01970000-0000-7000-8000-000000000001","turn_id":"turn","completed_at_ms":1767225600000,"item":{"type":"DynamicToolCall","id":"client","tool":"write_stdin","arguments":{},"status":"completed","success":true,"content_items":[{"type":"inputText","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"client","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
+                ("shadowed", "exec_command", true),
+                ("poll", "write_stdin", true),
+                ("client", "write_stdin", false),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_reserved_command_keeps_legacy_exit_status() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[{"type":"function","name":"exec_command","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"reserved"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"reserved","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"blocks"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"blocks","output":[{"type":"input_text","text":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
+                ("reserved", "exec_command", true),
+                ("blocks", "exec_command", false),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_catalog_replacements_only_affect_future_calls() {
+        check_codex_rollout(
+            r#"{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"session_id":"01970000-0000-7000-8000-000000000001","id":"01970000-0000-7000-8000-000000000001","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","history_mode":"legacy","dynamic_tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"before"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"before","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"late"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"late","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"pending"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"namespace","name":"client","description":"Client","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"pending","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"replaced"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"replaced","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[{"type":"function","name":"write_stdin","description":"Example","inputSchema":{},"outputSchema":null}]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"dynamic_tools_updated","payload":{"thread_id":"01970000-0000-7000-8000-000000000001","tools":[]}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call","name":"write_stdin","arguments":"{\"session_id\":42,\"chars\":\"\"}","call_id":"cleared"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"cleared","output":"Chunk ID: abc123\nWall time: 0.0100 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#,
+            &[
+                ("before", "write_stdin", true),
+                ("late", "write_stdin", false),
+                ("pending", "write_stdin", false),
+                ("replaced", "write_stdin", true),
+                ("cleared", "write_stdin", true),
+            ],
+        );
     }
 
     #[test]
