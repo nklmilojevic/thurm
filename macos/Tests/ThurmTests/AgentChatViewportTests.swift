@@ -201,11 +201,12 @@ final class AgentChatViewportTests: XCTestCase {
     }
 
     func testExpandedReviewLoadsWhenWriteReplacesRecordedPatch() async throws {
-        var revision = 0
+        var fetches = 0
+        var patchOnDisk = "-before\n+unchanged"
         model.fetchWorkingDiff = { _ in
-            revision += 1
+            fetches += 1
             return GitDiff(root: "/repo", branch: "main", files: [
-                GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: "-before\n+working \(revision)")
+                GitDiffFile(path: "Sources/Auth.swift", status: .modified, patch: patchOnDisk)
             ])
         }
         let patch = "--- Auth.swift\n+++ Auth.swift\n-before\n+recorded"
@@ -219,32 +220,126 @@ final class AgentChatViewportTests: XCTestCase {
         snapshot([edit, AgentItem(seq: 2, kind: .toolCall(callId: "write", name: "write_to_file",
             summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))])
         try await settle()
-        XCTAssertNotNil(chat.control("-before\n+working 1"))
+        XCTAssertEqual(fetches, 1)
+        XCTAssertNotNil(chat.control(patchOnDisk))
         model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
             items: [AgentItem(seq: 3, kind: .toolCall(callId: "again", name: "write_to_file",
                 summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))], totalItems: 400))
         try await settle()
-        XCTAssertNotNil(chat.control("-before\n+working 2"))
+        XCTAssertEqual(fetches, 2)
+        XCTAssertNotNil(chat.control(patchOnDisk))
         func result(_ seq: UInt64, call: String, failed: Bool) {
             model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
                 items: [AgentItem(seq: seq, kind: .toolResult(callId: call, name: nil,
                     output: "finished", isError: failed, truncated: false))], totalItems: 400))
         }
+        patchOnDisk = "-before\n+first write succeeded"
         result(4, call: "write", failed: false)
         try await settle()
-        XCTAssertEqual(revision, 2, "An older call finishing should not reload the latest edit")
-        result(5, call: "again", failed: false)
+        XCTAssertEqual(fetches, 3)
+        XCTAssertNotNil(chat.control(patchOnDisk))
+        result(5, call: "again", failed: true)
         try await settle()
-        XCTAssertEqual(revision, 3)
-        XCTAssertNotNil(chat.control("-before\n+working 3"))
+        XCTAssertEqual(fetches, 3, "A later failure must not reload the patch")
+        XCTAssertNotNil(chat.control(patchOnDisk))
         model.stream.applyDelta(.init(pane: 900001, supported: true, agentKind: "codex", sessionId: "demo",
-            items: [AgentItem(seq: 6, kind: .toolCall(callId: "failed", name: "write_to_file",
+            items: [AgentItem(seq: 6, kind: .toolCall(callId: "last", name: "write_to_file",
                 summary: "Write Auth.swift", detail: #"{"TargetFile":"Auth.swift"}"#, isDiff: false))], totalItems: 400))
         try await settle()
-        XCTAssertEqual(revision, 4)
-        result(7, call: "failed", failed: true)
+        XCTAssertEqual(fetches, 4)
+        patchOnDisk = "-before\n+latest write succeeded"
+        result(7, call: "last", failed: false)
         try await settle()
-        XCTAssertEqual(revision, 4, "An unsuccessful write should not trigger another fetch")
+        XCTAssertEqual(fetches, 5)
+        XCTAssertNotNil(chat.control(patchOnDisk))
+    }
+
+    private func mountAcpEdit(_ patch: String, session: String = "demo", agent: String = "codex") async throws {
+        model.fetchWorkingDiff = { _ in
+            XCTFail("A recorded ACP edit must not request a working diff")
+            return GitDiff(root: "/repo", branch: "main", files: [])
+        }
+        model.paneState.setAcpState(AcpSessionState(pane: 900001, agent: agent, sessionId: session))
+        snapshot([
+            AgentItem(seq: 1, kind: .toolCall(callId: "tc-1", name: "edit", summary: "Edit main.rs",
+                                             detail: patch, isDiff: true)),
+            AgentItem(seq: 2, kind: .toolResult(callId: "tc-1", name: nil, output: "Applied edit",
+                                               isError: false, truncated: false))
+        ])
+        try await settle()
+        try await press("Changes")
+    }
+
+    func testAcpTranslatorSingleFileReplacementUsesRecordedPathAndPatch() async throws {
+        let patch = "--- src/main.rs\n+++ src/main.rs\n-let x = 1;\n+let x = 2;\n"
+        try await mountAcpEdit(patch)
+        try await press("Quick Look")
+        XCTAssertEqual(chat.preview, "src/main.rs")
+        try await press("Review diff for src/main.rs")
+        XCTAssertNotNil(chat.control(patch))
+    }
+
+    func testAcpAdditionUsesMatchingSessionForAmbiguousRepeatedHeaders() async throws {
+        let patch = "--- src/main.rs\n+++ src/main.rs\n+let x = 2;\n"
+        try await mountAcpEdit(patch)
+        try await press("Quick Look")
+        XCTAssertEqual(chat.preview, "src/main.rs")
+        try await press("Review diff for src/main.rs")
+        XCTAssertNotNil(chat.control(patch))
+    }
+
+    func testAcpDiffPreservesTruncationNoticeAfterCompleteLine() async throws {
+        let patch = "--- src/main.rs\n+++ src/main.rs\n+let x = 2;\n\n… [diff truncated]"
+        try await mountAcpEdit(patch)
+        try await press("Review diff for src/main.rs")
+        XCTAssertNotNil(chat.control(patch))
+    }
+
+    func testUnrelatedAcpSessionCannotAuthorizeAnAmbiguousEdit() async throws {
+        try await mountAcpEdit("--- src/main.rs\n+++ src/main.rs\n+let x = 2;\n", session: "elsewhere")
+        XCTAssertNil(chat.control("Quick Look"))
+        XCTAssertNil(chat.control("Review diff for src/main.rs"))
+    }
+
+    func testUnrelatedAcpProviderCannotAuthorizeAnAmbiguousEdit() async throws {
+        try await mountAcpEdit("--- src/main.rs\n+++ src/main.rs\n+let x = 2;\n", agent: "pi")
+        XCTAssertNil(chat.control("Quick Look"))
+        XCTAssertNil(chat.control("Review diff for src/main.rs"))
+    }
+
+    func testAcpRequiresMatchingHeaderPaths() async throws {
+        try await mountAcpEdit("--- a/old.rs\n+++ b/decoy.rs\n-old\n+new\n")
+        XCTAssertNil(chat.control("Quick Look"))
+        XCTAssertNil(chat.control("Review diff for decoy.rs"))
+    }
+
+    func testAcpEditKeepsMarkerLikeSourceInTheFirstFile() async throws {
+        let first = "--- src/main.rs\n+++ src/main.rs\n--- old\n+++ new\n"
+        let second = "--- tests/main.rs\n+++ tests/main.rs\n+new test\n"
+        try await mountAcpEdit(first + "\n" + second)
+        XCTAssertNil(chat.control("Review diff for new"))
+        try await press("Review diff for src/main.rs")
+        XCTAssertNotNil(chat.control(first))
+        try await press("Review diff for tests/main.rs")
+        XCTAssertNotNil(chat.control(second))
+    }
+
+    func testUnifiedAndApplyPatchSectionsKeepTheirOwnFileActions() async throws {
+        let unified = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n--- old\n+++ new"
+        let patch = "*** Update File: tests/main.rs\n@@\n-previous\n+current"
+        snapshot([
+            AgentItem(seq: 1, kind: .toolCall(callId: "unified", name: "edit_file", summary: "Edit main.rs",
+                                             detail: unified, isDiff: true)),
+            AgentItem(seq: 2, kind: .toolCall(callId: "patch", name: "apply_patch", summary: "patch",
+                                             detail: patch, isDiff: true))
+        ])
+        try await settle()
+        try await press("Changes")
+        try await press("Review diff for src/main.rs")
+        XCTAssertNotNil(chat.control(unified))
+        try await press("Review diff for tests/main.rs")
+        XCTAssertNotNil(chat.control(patch))
+        XCTAssertNil(chat.control("Review diff for new"))
     }
 
     func testChangesOpensRecordedDiffAndQuickLooksFullPath() async throws {

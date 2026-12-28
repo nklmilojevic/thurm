@@ -147,10 +147,15 @@ struct AgentChatChange: Identifiable, Equatable {
         case summary(String)
     }
 
+    enum DiffSource {
+        case transcript
+        case acp
+    }
+
     struct WorkingRevision: Equatable {
         let seq: UInt64
         let callID: String
-        let succeeded: Bool
+        var successfulWrites: [UInt64] = []
     }
 
     let path: String
@@ -179,19 +184,25 @@ struct AgentChatChange: Identifiable, Equatable {
         return file.truncated ? file.patch + "\n… [truncated]" : file.patch
     }
 
-    static func files(in groups: [AgentChatActivityGroup]) -> [Self] {
+    static func files(in groups: [AgentChatActivityGroup], source: DiffSource = .transcript) -> [Self] {
         var files: [ID: Self] = [:]
+        var successes: [ID: [UInt64]] = [:]
         for group in groups {
             for run in group.toolRuns {
-                for var change in changes(for: run) {
+                for var change in changes(for: run, source: source) {
                     if change.actionPath != nil, change.diff == nil {
-                        change.workingRevision = WorkingRevision(
-                            seq: run.seq, callID: run.callId, succeeded: run.completed && !run.isError
-                        )
+                        change.workingRevision = WorkingRevision(seq: run.seq, callID: run.callId)
+                        if run.completed && !run.isError {
+                            successes[change.id, default: []].append(run.seq)
+                        }
                     }
                     files[change.id] = change
                 }
             }
+        }
+        // Calls may finish out of order. Every successful write can change the open patch.
+        for (id, sequences) in successes {
+            files[id]?.workingRevision?.successfulWrites = sequences
         }
         return files.values.sorted {
             if $0.path == $1.path { return !$0.summaryOnly && $1.summaryOnly }
@@ -199,7 +210,10 @@ struct AgentChatChange: Identifiable, Equatable {
         }
     }
 
-    static func changes(for run: AgentToolRun) -> [Self] {
+    static func changes(for run: AgentToolRun, source: DiffSource = .transcript) -> [Self] {
+        if source == .acp, run.isDiff {
+            return acpSections(in: run.detail ?? "")
+        }
         guard run.isDiff || AgentChatActivityGroup.category(for: run.name) == .edit else { return [] }
         let name = run.name.lowercased()
         let edit = ["edit", "edit_file", "multiedit"].contains(name)
@@ -231,6 +245,22 @@ struct AgentChatChange: Identifiable, Equatable {
         guard valid(path) else { return [] }
         let patch = run.isDiff && run.detail?.isEmpty == false ? run.detail : nil
         return [Self(path: path, diff: patch, summaryOnly: summaryOnly)]
+    }
+
+    // The ACP translator emits a repeated path, signed lines and a blank line between files.
+    // An additions-only section can also be a truncated transcript Edit, so only parse this
+    // format when the pane and stream agree on the active ACP session.
+    private static func acpSections(in detail: String) -> [Self] {
+        // A blank line alone can precede the daemon's truncation notice.
+        let parts = detail.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n--- ")
+        return parts.indices.compactMap { index in
+            let section = (index == 0 ? "" : "--- ") + parts[index] + (index + 1 < parts.count ? "\n" : "")
+            let lines = section.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)
+            guard lines.count == 3, lines[0].hasPrefix("--- "), lines[1].hasPrefix("+++ ") else { return nil }
+            let path = String(lines[0].dropFirst(4))
+            guard valid(path), lines[1].dropFirst(4).utf8.elementsEqual(path.utf8) else { return nil }
+            return Self(path: path, diff: section)
+        }
     }
 
     private static func isEditBody(_ detail: String) -> Bool {
@@ -442,8 +472,17 @@ struct AgentChatInspector: View {
         .overlay(alignment: .leading) { Divider() }
     }
 
+    private var diffSource: AgentChatChange.DiffSource {
+        guard let acp = state.acpState, !acp.closed, acp.pane == pane.id,
+              let session = acp.sessionId, !session.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              session == stream.sessionId, !acp.agent.isEmpty, acp.agent == stream.agentKind else {
+            return .transcript
+        }
+        return .acp
+    }
+
     private var changes: some View {
-        let files = AgentChatChange.files(in: groups)
+        let files = AgentChatChange.files(in: groups, source: diffSource)
         return VStack(alignment: .leading, spacing: 14) {
             Text(files.isEmpty ? "No edits in loaded history." : "Edited in loaded history")
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
