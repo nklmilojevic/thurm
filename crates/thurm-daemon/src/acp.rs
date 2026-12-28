@@ -7259,6 +7259,7 @@ for line in sys.stdin:
 
     #[test]
     fn cancel_pause_queue_when_idle_clears_queue_without_wedging_stopping_or_rewind() {
+        use std::time::Instant;
         use thurm_proto::{Event, ServerMessage};
 
         let base = std::env::temp_dir().join(format!(
@@ -7313,6 +7314,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"fork": {}}}, "_meta": {"steering": {"supported": True}}}})
     elif m == "session/new":
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-idle"}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-idle", "update": {"sessionUpdate": "user_message_chunk",
+            "messageId": "m-1", "content": {"type": "text", "text": "previous turn"}}}})
+    elif m == "session/prompt":
+        record("session/prompt")
     elif m == "session/cancel":
         record("session/cancel")
     elif m == "session/fork":
@@ -7349,6 +7355,22 @@ for line in sys.stdin:
             .start_with_command(&daemon, req, agent, base.clone(), cmd)
             .unwrap();
 
+        // start_with_command publishes the session before its startup drain.
+        // Wait for the next wire event to be handled before seeding an idle queue.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let message = ui_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("missing post-startup ACP notice");
+            if let ServerMessage::Event(Event::Ext { name, payload }) = message
+                && name == thurm_proto::ext::notice::ACP_STATE_CHANGED
+                && let Ok(notice) = serde_json::from_str::<AcpStateNotice>(&payload)
+                && notice.pane == pane_id
+                && notice.rewindable_message_ids == ["m-1"]
+            {
+                break;
+            }
+        }
         let sess = daemon.acp.get(pane_id).unwrap();
         {
             let mut st = sess.state.lock();
@@ -7409,6 +7431,10 @@ for line in sys.stdin:
 
         // Verify no session/cancel was emitted for the idle session.
         let wire = std::fs::read_to_string(&wire_log).unwrap_or_default();
+        assert!(
+            !wire.contains("session/prompt"),
+            "a cleared follow-up must never reach the agent: {wire:?}"
+        );
         assert!(
             !wire.contains("session/cancel"),
             "idle cancel with no active turn or in-flight steer must not send session/cancel; got {wire:?}"
