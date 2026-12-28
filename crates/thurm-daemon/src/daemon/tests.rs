@@ -5086,6 +5086,70 @@ fn codex_program(daemon: &Daemon, p: &Pane, group: Option<u32>, app: &str, state
 }
 
 #[test]
+fn codex_completion_notification_survives_ack_and_allows_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = codex_cat_daemon(dir.path());
+    const PREVIEW: &str = "\x1b]9;All checks passed.\x07";
+    const DONE: &str = "\x1b]7501;state=done:app=codex\x1b\\";
+    let combined = format!("{PREVIEW}{DONE}");
+    for order in [
+        &[PREVIEW, DONE, "ack"][..],
+        &[DONE, PREVIEW, "ack"],
+        &[DONE, "ack", PREVIEW],
+        &[combined.as_str(), "ack"],
+        &[
+            "\x1b]777;notify;Codex;All checks passed.\x1b\\",
+            DONE,
+            "ack",
+        ],
+    ] {
+        let (pane, fg) = setup_cat_pane(&daemon);
+        let p = daemon.pane(pane).unwrap();
+        let process = procinfo::process_info(fg).unwrap();
+        let tick = || {
+            let mut st = p.state.lock();
+            st.agent.update_without_transcript_io(
+                &daemon.agent_defs.read(),
+                Some(&process),
+                "› Ask Codex",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            st.info.agent = st.agent.state().cloned();
+            st.info.agent.as_ref().unwrap().status
+        };
+        tick();
+        codex_program(&daemon, &p, Some(fg), "codex", "working");
+        for &event in order {
+            if event == "ack" {
+                assert_eq!(tick(), AgentStatus::Done);
+                daemon.acknowledge_programs(pane, &mut p.state.lock());
+            } else {
+                let events = {
+                    let mut st = p.state.lock();
+                    st.term.advance(event.as_bytes());
+                    st.term.drain_events()
+                };
+                if event.contains("All checks") {
+                    assert!(
+                        events
+                            .iter()
+                            .any(|e| matches!(e, TermEvent::Notify { title, body }
+                        if matches!(title.as_str(), "" | "Codex") && body == "All checks passed."))
+                    );
+                }
+                daemon.handle_term_events(&p, events, 0);
+            }
+            tick();
+        }
+        assert_eq!(tick(), AgentStatus::Idle, "{order:?}");
+        assert!(p.state.lock().agent.state().unwrap().permission.is_none());
+        assert!(daemon.submit_agent_prompt(pane, "follow up", 2000).is_ok());
+        daemon.close_pane(pane);
+    }
+}
+
+#[test]
 fn first_codex_prompt_rejects_conflicting_program_status() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = codex_cat_daemon(dir.path());

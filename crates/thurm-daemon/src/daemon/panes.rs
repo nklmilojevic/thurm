@@ -1201,7 +1201,8 @@ impl Daemon {
                     }
                     TermEvent::Notify { title, body } => {
                         let st = guard.get_or_insert_with(|| pane.state.lock());
-                        st.agent.flag_attention();
+                        let group = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
+                        st.agent.flag_attention(group, &title, &body);
                         if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent

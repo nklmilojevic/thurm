@@ -23,6 +23,21 @@ pub mod program;
 pub mod prompt_handoff;
 pub mod reporting;
 
+// Codex posts the response preview and redraws OSC 7501 on the same draw.
+// They can cross a monitor tick or arrive in either order. Bound the match
+// so an old result cannot silence a later, unrelated notification.
+const CODEX_NOTIFY_WINDOW: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+enum CodexNotice {
+    Preview(Instant),
+    Finished(Instant),
+    // A queued submit can precede delivery of the previous response.
+    Previous(Instant),
+    // Stop and the root report may both describe the same completion.
+    Paired,
+}
+
 #[derive(Default, Debug)]
 pub struct AgentTracker {
     current: Option<AgentState>,
@@ -31,6 +46,7 @@ pub struct AgentTracker {
     pub last_kind: Option<String>,
     /// Set by a program notification; cleared when the user types.
     attention_flag: bool,
+    codex_notice: Option<CodexNotice>,
     since: Option<Instant>,
     hook: Option<HookState>,
     /// The pane's foreground process group, as last seen (monitor tick or hook event).
@@ -214,10 +230,77 @@ impl AgentTracker {
         self.current.as_ref()
     }
 
-    /// The program asked for attention (OSC notification) — sticky until user input.
-    pub fn flag_attention(&mut self) {
-        if self.current.is_some() {
-            self.attention_flag = true;
+    fn codex_foreground(&self, group: Option<u32>) -> bool {
+        group.is_some_and(|g| g > 0 && Some(g) == self.fg_pgrp)
+            && self.report_owner.is_none()
+            && !self.from_program
+            && self.current.as_ref().is_some_and(|a| a.kind == "codex")
+    }
+
+    /// OSC 9 has no event type. Codex sends arbitrary response text (or
+    /// "Agent turn complete") and uses distinct labels for interactive asks.
+    pub fn flag_attention(&mut self, group: Option<u32>, title: &str, body: &str) {
+        if self.current.is_none() {
+            return;
+        }
+        if self.codex_foreground(group)
+            && matches!(title, "" | "Codex")
+            && !body.is_empty()
+            && ![
+                "Approval requested:",
+                "Approval requested by ",
+                "Codex wants to edit ",
+                "Plan mode prompt:",
+                "Question:",
+            ]
+            .iter()
+            .any(|prefix| body.starts_with(prefix))
+        {
+            match self.codex_notice {
+                Some(CodexNotice::Finished(at)) if at.elapsed() <= CODEX_NOTIFY_WINDOW => {
+                    self.codex_notice = Some(CodexNotice::Paired);
+                    return;
+                }
+                Some(CodexNotice::Previous(at)) if at.elapsed() <= CODEX_NOTIFY_WINDOW => {
+                    self.codex_notice = None;
+                    return;
+                }
+                None | Some(CodexNotice::Finished(_) | CodexNotice::Previous(_)) => {
+                    self.codex_notice = Some(CodexNotice::Preview(Instant::now()));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.attention_flag = true;
+    }
+
+    fn codex_working(&mut self) {
+        match self.codex_notice {
+            Some(CodexNotice::Finished(at)) => self.codex_notice = Some(CodexNotice::Previous(at)),
+            Some(CodexNotice::Paired) => self.codex_notice = None,
+            _ => {}
+        }
+    }
+
+    fn codex_finished(&mut self) {
+        self.codex_notice = Some(match self.codex_notice {
+            Some(CodexNotice::Preview(at)) => {
+                self.attention_flag |= at.elapsed() > CODEX_NOTIFY_WINDOW;
+                CodexNotice::Paired
+            }
+            Some(CodexNotice::Paired) => CodexNotice::Paired,
+            _ => CodexNotice::Finished(Instant::now()),
+        });
+    }
+
+    pub fn codex_root_status(&mut self, group: Option<u32>, status: thurm_proto::ProgramState) {
+        if self.codex_foreground(group) {
+            match status {
+                thurm_proto::ProgramState::Done => self.codex_finished(),
+                thurm_proto::ProgramState::Working => self.codex_working(),
+                _ => {}
+            }
         }
     }
 
@@ -344,6 +427,12 @@ impl AgentTracker {
 
     pub fn user_input(&mut self) {
         self.attention_flag = false;
+        if matches!(
+            self.codex_notice,
+            Some(CodexNotice::Preview(_) | CodexNotice::Paired)
+        ) {
+            self.codex_notice = None;
+        }
         // Whatever the keys did (answered, moved off the default choice), the prompt the
         // notification names is not certain to be showing as it was.
         if let Some(h) = &mut self.hook {
@@ -842,6 +931,9 @@ impl AgentTracker {
     /// The pane's foreground process group now, for hooks that come between monitor ticks:
     /// an agent can start and finish before the next one.
     pub fn saw_foreground(&mut self, pgrp: Option<u32>) {
+        if self.fg_pgrp != pgrp {
+            self.codex_notice = None;
+        }
         self.fg_pgrp = pgrp;
     }
 
@@ -917,6 +1009,7 @@ impl AgentTracker {
             self.prompt.interrupted();
         }
         if event == "session-end" {
+            self.codex_notice = None;
             self.hook = None;
             return true;
         }
@@ -943,6 +1036,20 @@ impl AgentTracker {
             }
             h.permission_dialog_confirmed = true;
             return false;
+        }
+        if kind == "codex" && self.codex_foreground(foreground) {
+            if event == "session-start"
+                || self
+                    .session_id()
+                    .zip(session_id.as_deref())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                self.codex_notice = None;
+            } else if event == "stop" {
+                self.codex_finished();
+            } else if event == "prompt-submit" {
+                self.codex_working();
+            }
         }
         let h = match &mut self.hook {
             Some(h) if h.kind == kind => {
@@ -1485,8 +1592,18 @@ impl AgentTracker {
         idle: Duration,
         idle_after: Duration,
     ) -> Option<Option<AgentState>> {
-        self.fg_pgrp = fg.map(|p| p.pid);
+        self.saw_foreground(fg.map(|p| p.pid));
         let def = fg.and_then(|p| defs.iter().find(|d| d.matches(&p.name, &p.argv)));
+        if def.is_some_and(|d| d.kind != "codex") {
+            self.codex_notice = None;
+        }
+        // An unmatched generic OSC still requests attention. Keep the preview
+        // out of plain/screen state until then, including across a program ack.
+        if matches!(self.codex_notice, Some(CodexNotice::Preview(at)) if at.elapsed() > CODEX_NOTIFY_WINDOW)
+        {
+            self.attention_flag = true;
+            self.codex_notice = None;
+        }
         // Hooked agent running under a process name we don't know (a wrapper, `node …`):
         // trust the hook while the process group that sent it is in the foreground.
         let unknown_hooked = def.is_none()
@@ -1569,6 +1686,7 @@ impl AgentTracker {
         self.screen_seen = seen;
         if next.is_none() {
             self.attention_flag = false;
+            self.codex_notice = None;
             self.title_spun = None;
             // The next agent here is a new session.
             if self.current.is_some() {
@@ -2362,7 +2480,7 @@ mod tests {
         );
         assert_eq!(s.unwrap().unwrap().status, AgentStatus::Idle);
         // Notification makes it sticky until input.
-        t.flag_attention();
+        t.flag_attention(Some(1), "", "notice");
         let s = t.update(
             &defs,
             Some(&proc("claude")),
@@ -3212,6 +3330,109 @@ mod tests {
     fn codex_hook(t: &mut AgentTracker, event: &str) {
         t.apply_hook(Some(1), "codex", "Codex", event, Some("first".into()), None);
         t.refresh();
+    }
+
+    #[test]
+    fn codex_completion_notification_crosses_queued_submit_without_counting_a_turn() {
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "session-start");
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        t.acknowledge();
+        t.refresh();
+        assert_eq!(t.state().unwrap().status, AgentStatus::Idle);
+        t.user_answer(b"\r");
+        codex_hook(&mut t, "prompt-submit");
+        t.flag_attention(Some(1), "", "First result");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.state().unwrap().turns, 1);
+        t.flag_attention(Some(1), "Codex", "Second result");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Done);
+        assert_eq!(t.state().unwrap().turns, 2);
+        assert!(!t.attention_flag);
+        assert!(matches!(t.codex_notice, Some(CodexNotice::Paired)));
+    }
+
+    #[test]
+    fn codex_completion_notification_keeps_real_requests_and_distinct_notices() {
+        for (title, body) in [
+            ("", "Approval requested: run tests"),
+            ("Codex", "Question: choose a target"),
+            ("", "Plan mode prompt: proceed?"),
+            ("Build", "Review required"),
+        ] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), title, body);
+            t.codex_root_status(Some(1), thurm_proto::ProgramState::Done);
+            t.flag_attention(Some(1), "", "Agent turn complete");
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "› Ask Codex",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+        }
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "permission-prompt");
+        let id = t.permission_prompt().unwrap();
+        t.flag_attention(Some(1), "", "Result");
+        t.refresh();
+        assert_eq!(t.state().unwrap().permission, Some(id));
+        assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+    }
+
+    #[test]
+    fn codex_unmatched_notification_becomes_sticky_and_never_masks_a_screen_prompt() {
+        let (mut t, _) = idle_codex_prompt();
+        let defs = thurm_config::builtin_agents();
+        let tick = |t: &mut AgentTracker, screen| {
+            t.update(
+                &defs,
+                Some(&proc("codex")),
+                screen,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            t.state().unwrap().status
+        };
+        t.flag_attention(Some(1), "", "Review pending");
+        assert_eq!(
+            tick(&mut t, "Would you like to run the following command?"),
+            AgentStatus::NeedsInput
+        );
+        let Some(CodexNotice::Preview(at)) = &mut t.codex_notice else {
+            panic!("expected an unmatched notification")
+        };
+        *at -= Duration::from_secs(2);
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::NeedsInput);
+        t.user_input();
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn codex_completion_notification_does_not_match_stale_results() {
+        for group in [None, Some(0), Some(2)] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), "", "Unrelated");
+            t.codex_root_status(group, thurm_proto::ProgramState::Done);
+            assert!(matches!(t.codex_notice, Some(CodexNotice::Preview(_))));
+        }
+        let (mut t, _) = idle_codex_prompt();
+        t.codex_notice = Some(CodexNotice::Preview(
+            Instant::now() - Duration::from_secs(10),
+        ));
+        t.codex_root_status(Some(1), thurm_proto::ProgramState::Done);
+        assert!(t.attention_flag);
+        t.user_input();
+        codex_hook(&mut t, "stop");
+        codex_hook(&mut t, "session-start");
+        assert!(t.codex_notice.is_none());
+        codex_hook(&mut t, "stop");
+        t.saw_foreground(Some(2));
+        assert!(t.codex_notice.is_none());
     }
 
     #[test]
