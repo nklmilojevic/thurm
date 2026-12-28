@@ -188,6 +188,61 @@ struct ToolInfo {
     codex_exec: bool,
 }
 
+/// Codex clients can register ordinary functions with the same names as the shell tools.
+/// Keep only the two possible collisions, never the client's entire tool schema.
+#[derive(Clone, Copy, Debug, Default)]
+struct CodexCommandOverrides {
+    exec_command: bool,
+    write_stdin: bool,
+}
+
+impl CodexCommandOverrides {
+    fn from_metadata(payload: &Value) -> Self {
+        let mut overrides = Self::default();
+        let Some(tools) = payload.get("dynamic_tools").and_then(Value::as_array) else {
+            return overrides;
+        };
+        for tool in tools {
+            if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+                if matches!(
+                    tool.get("name").and_then(Value::as_str),
+                    Some("" | "functions")
+                ) && let Some(members) = tool.get("tools").and_then(Value::as_array)
+                {
+                    for member in members {
+                        overrides.register(member);
+                    }
+                }
+            } else if codex_default_namespace(tool) {
+                // Includes older flat definitions with an optional namespace field.
+                overrides.register(tool);
+            }
+        }
+        overrides
+    }
+
+    fn register(&mut self, tool: &Value) {
+        match tool.get("name").and_then(Value::as_str) {
+            Some("exec_command") => self.exec_command = true,
+            Some("write_stdin") => self.write_stdin = true,
+            _ => {}
+        }
+    }
+
+    fn is_builtin(self, name: &str) -> bool {
+        match name {
+            "exec_command" => !self.exec_command,
+            "write_stdin" => !self.write_stdin,
+            _ => false,
+        }
+    }
+}
+
+fn codex_default_namespace(tool: &Value) -> bool {
+    tool.get("namespace")
+        .is_none_or(|ns| ns.is_null() || matches!(ns.as_str(), Some("" | "functions")))
+}
+
 /// Snapshot of parser state immediately before a JSONL line so [`AgentStream::page`] can
 /// seek near `before_seq` when scrolling past the in-memory tail window.
 #[derive(Clone, Debug)]
@@ -197,6 +252,7 @@ struct StreamCheckpoint {
     tool_names: HashMap<String, ToolInfo>,
     tool_names_order: VecDeque<String>,
     agy_pending_calls: VecDeque<(String, String)>,
+    codex_overrides: CodexCommandOverrides,
     codex_saw_response_assistant: bool,
 }
 
@@ -567,6 +623,7 @@ pub struct AgentStream {
     tool_names_order: VecDeque<String>,
     /// FIFO queue of Antigravity `(call_id, name)` entries awaiting their matching `GENERIC` result.
     agy_pending_calls: VecDeque<(String, String)>,
+    codex_overrides: CodexCommandOverrides,
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
@@ -593,6 +650,7 @@ impl Default for AgentStream {
             tool_names_order: VecDeque::new(),
             agy_pending_calls: VecDeque::new(),
             codex_saw_response_assistant: false,
+            codex_overrides: CodexCommandOverrides::default(),
             acp_mode: false,
             media_store: AgentMediaStore::default(),
         }
@@ -1039,6 +1097,7 @@ impl AgentStream {
             replay.tool_names_order = cp.tool_names_order.clone();
             replay.agy_pending_calls = cp.agy_pending_calls.clone();
             replay.codex_saw_response_assistant = cp.codex_saw_response_assistant;
+            replay.codex_overrides = cp.codex_overrides;
         }
         let mut reader = BufReader::new(f);
         let mut line = Vec::new();
@@ -1095,6 +1154,7 @@ impl AgentStream {
         self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
+        self.codex_overrides = CodexCommandOverrides::default();
         self.acp_mode = false;
         self.media_store.clear();
     }
@@ -1172,6 +1232,7 @@ impl AgentStream {
                             tool_names_order: self.tool_names_order.clone(),
                             agy_pending_calls: self.agy_pending_calls.clone(),
                             codex_saw_response_assistant: self.codex_saw_response_assistant,
+                            codex_overrides: self.codex_overrides,
                         });
                         if self.checkpoints.len() > self.max_checkpoints {
                             let last = self.checkpoints.len() - 1;
@@ -1826,6 +1887,9 @@ impl AgentStream {
         let ts = parse_timestamp_ms(val.get("timestamp"));
 
         match rec_type {
+            "session_meta" => {
+                self.codex_overrides = CodexCommandOverrides::from_metadata(payload);
+            }
             "response_item" => {
                 let Some(ptype) = payload.get("type").and_then(Value::as_str) else {
                     return;
@@ -1945,10 +2009,8 @@ impl AgentStream {
                             .unwrap_or("tool")
                             .to_owned();
                         let codex_exec = ptype == "function_call"
-                            && matches!(name.as_str(), "exec_command" | "write_stdin")
-                            && payload.get("namespace").is_none_or(|ns| {
-                                matches!(ns.as_str(), Some("" | "functions"))
-                            });
+                            && codex_default_namespace(payload)
+                            && self.codex_overrides.is_builtin(&name);
                         self.record_tool(&call_id, &name, codex_exec);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
                         let parsed_args = match raw_args {
@@ -2016,8 +2078,12 @@ impl AgentStream {
                             }
                             _ => extract_tool_result_text(payload.get("output")),
                         };
-                        let is_error =
-                            tool.is_some_and(|t| t.codex_exec) && codex_exec_failed(&raw);
+                        let is_error = ptype == "function_call_output"
+                            && tool.is_some_and(|t| t.codex_exec)
+                            && payload
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .is_some_and(codex_exec_failed);
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2041,6 +2107,14 @@ impl AgentStream {
                     return;
                 };
                 match ptype {
+                    "dynamic_tool_call_request" | "dynamic_tool_call_response" => {
+                        // Tools can also be registered after session_meta was written.
+                        if let Some(id) = payload.get("call_id").and_then(Value::as_str)
+                            && let Some(tool) = self.tool_names.get_mut(id)
+                        {
+                            tool.codex_exec = false;
+                        }
+                    }
                     "agent_message" if !self.codex_saw_response_assistant => {
                         if let Some(msg) = payload.get("message").and_then(Value::as_str) {
                             let trimmed = msg.trim();
@@ -4764,6 +4838,75 @@ mod tests {
             assert!(
                 matches!(&result.kind, AgentItemKind::ToolResult { call_id, name: Some(name), is_error, .. }
                 if call_id == id && name == tool && *is_error == failed),
+                "{:?}",
+                result.kind
+            );
+            let page = stream.page_v2(1, Some(result.seq + 1), Some(1), None);
+            assert_eq!(page.items, std::slice::from_ref(result));
+        }
+    }
+
+    #[test]
+    fn codex_command_overrides_respect_flat_and_grouped_namespaces() {
+        let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
+            "dynamic_tools": [
+                {"name": "exec_command", "namespace": "client"},
+                {"name": "write_stdin", "namespace": null}
+            ]
+        }));
+        assert!(overrides.is_builtin("exec_command"));
+        assert!(!overrides.is_builtin("write_stdin"));
+        let overrides = CodexCommandOverrides::from_metadata(&serde_json::json!({
+            "dynamic_tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "function", "name": "exec_command"}
+                ]},
+                {"type": "namespace", "name": "other", "tools": [
+                    {"type": "function", "name": "write_stdin"}
+                ]}
+            ]
+        }));
+        assert!(!overrides.is_builtin("exec_command"));
+        assert!(overrides.is_builtin("write_stdin"));
+    }
+
+    #[test]
+    fn codex_client_commands_do_not_report_fake_exits_after_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("client".into()),
+            path,
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        file.write_all(br#"{"type":"session_meta","payload":{"dynamic_tools":[{"type":"function","name":"write_stdin"},{"type":"namespace","name":"client","tools":[{"type":"function","name":"exec_command"}]}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Show examples"}]}}
+"#).unwrap();
+        stream.sync_v2(1, Some(source.clone()), None).unwrap();
+        file.write_all(br#"{"type":"response_item","payload":{"type":"function_call","name":"write_stdin","call_id":"dynamic","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"dynamic","output":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"builtin","arguments":"{\"cmd\":\"false\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"builtin","output":"Wall time: 1 second\nProcess exited with code 1\nOutput:\n"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"late","arguments":"{}"}}
+{"type":"event_msg","payload":{"type":"dynamic_tool_call_request","call_id":"late","tool":"exec_command"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"late","output":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"blocks","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"blocks","output":[{"type":"input_text","text":"Wall time: 1 second\nProcess exited with code 2\nOutput:\nexample"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}
+"#).unwrap();
+        let live = stream.sync_v2(1, Some(source), None).unwrap();
+        assert_eq!(live.items.len(), 9);
+        for (result, (id, failed)) in live.items.iter().skip(1).step_by(2).zip([
+            ("dynamic", false),
+            ("builtin", true),
+            ("late", false),
+            ("blocks", false),
+        ]) {
+            assert!(
+                matches!(&result.kind, AgentItemKind::ToolResult { call_id, is_error, .. }
+                    if call_id == id && *is_error == failed),
                 "{:?}",
                 result.kind
             );
