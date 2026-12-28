@@ -309,14 +309,12 @@ impl Daemon {
     /// changed.
     pub(super) fn apply_programs(&self, st: &mut PaneState, records: Vec<ProgramRecord>) -> bool {
         // A child update can expose an old root result without reporting a new one.
-        let fresh_root = records
-            .iter()
-            .find(|r| r.id.is_empty() && !r.seen)
-            .filter(|root| !st.info.programs.contains(root));
-        if let Some(root) = fresh_root.filter(|r| r.app.as_deref() == Some("codex")) {
-            st.agent.codex_root_status(st.programs_pgrp, root.state);
-        }
-        let fresh_root = fresh_root.is_some();
+        let fresh_root = st.agent.prompt.tracking_first_codex()
+            && records
+                .iter()
+                .find(|r| r.id.is_empty() && !r.seen)
+                .is_some_and(|root| !st.info.programs.contains(root));
+        st.agent.resolve_codex_preview(st.programs_pgrp, &records);
         st.info.programs = records;
         st.info.progress = st
             .osc_progress

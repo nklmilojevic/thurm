@@ -430,7 +430,7 @@ impl AgentTracker {
                 rules.push(format!("{}.working_title: {pattern}", def.kind));
             }
         }
-        if self.attention_flag {
+        if self.attention_flag || self.codex_preview_pending {
             rules.push("program notification requested attention".into());
         }
         if let Some(p) = &self.program {
@@ -454,7 +454,7 @@ impl AgentTracker {
             "report"
         } else if active_hook {
             "hook"
-        } else if self.attention_flag {
+        } else if self.attention_flag || self.codex_preview_pending {
             "notification"
         } else if idle >= idle_after
             && def.is_none_or(|d| {

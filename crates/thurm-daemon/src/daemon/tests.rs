@@ -5093,7 +5093,12 @@ fn codex_completion_notification_survives_ack_and_allows_follow_up() {
     const DONE: &str = "\x1b]7501;state=done:app=codex\x1b\\";
     let combined = format!("{PREVIEW}{DONE}");
     for order in [
-        &[PREVIEW, DONE, "ack"][..],
+        &[PREVIEW, "delay", DONE, "ack"][..],
+        &[PREVIEW, DONE, "ack", PREVIEW, DONE, "ack", PREVIEW],
+        &[PREVIEW, PREVIEW, DONE, "ack", PREVIEW],
+        &[DONE, "ack", PREVIEW, PREVIEW],
+        &[PREVIEW, DONE, "ack"],
+        &[DONE, "ack", "delay", PREVIEW, PREVIEW],
         &[DONE, PREVIEW, "ack"],
         &[DONE, "ack", PREVIEW],
         &[combined.as_str(), "ack"],
@@ -5119,8 +5124,17 @@ fn codex_completion_notification_survives_ack_and_allows_follow_up() {
             st.info.agent.as_ref().unwrap().status
         };
         tick();
-        codex_program(&daemon, &p, Some(fg), "codex", "working");
+        if !order.contains(&"delay") {
+            codex_program(&daemon, &p, Some(fg), "codex", "working");
+        }
         for &event in order {
+            if event == "delay" {
+                // Cross several monitor observations without relying on wall time.
+                for _ in 0..10 {
+                    tick();
+                }
+                continue;
+            }
             if event == "ack" {
                 assert_eq!(tick(), AgentStatus::Done);
                 daemon.acknowledge_programs(pane, &mut p.state.lock());
