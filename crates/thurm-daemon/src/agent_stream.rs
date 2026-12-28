@@ -5,9 +5,11 @@
 //! views. Only instantiated while at least one client subscribes to or pages a pane's agent
 //! stream.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -188,8 +190,10 @@ struct ToolInfo {
     codex_exec: CodexExecution,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum CodexExecution {
+    Wrapper(ExecProgress),
+    Wait(Option<ExecCell>),
     Other,
     CheckHeader,
     Exit(i64),
@@ -217,9 +221,11 @@ fn codex_reserves_exec(version: &str) -> bool {
     }
 }
 
-/// Keep only the two possible collisions, never the client's entire tool schema.
+/// Keep only possible collisions, never the client's entire tool schema.
 #[derive(Clone, Copy, Debug, Default)]
 struct CodexCommandOverrides {
+    exec: bool,
+    wait: bool,
     exec_command: bool,
     write_stdin: bool,
     reserves_exec: bool,
@@ -266,6 +272,8 @@ impl CodexCommandOverrides {
 
     fn register(&mut self, tool: &Value) {
         match tool.get("name").and_then(Value::as_str) {
+            Some("exec") => self.exec = true,
+            Some("wait") => self.wait = true,
             Some("exec_command") => self.exec_command = true,
             Some("write_stdin") => self.write_stdin = true,
             _ => {}
@@ -1920,6 +1928,161 @@ impl AgentStream {
         }
     }
 
+    // Consume each wait ID once. The original wrapper owns the cursor even
+    // across several waits, so only one bounded copy of the script is retained.
+    fn resume_exec(&mut self, id: &str, kind: &str) -> Option<(String, ExecProgress)> {
+        let tool = self.tool_names.get_mut(id)?;
+        let cell = match (kind, &tool.codex_exec) {
+            ("custom_tool_call_output", CodexExecution::Wrapper(state)) if state.cell.is_none() => {
+                return Some((id.to_owned(), state.clone()));
+            }
+            ("function_call_output", CodexExecution::Wait(Some(cell))) => *cell,
+            _ => return None,
+        };
+        tool.codex_exec = CodexExecution::Other;
+        let mut matches = self
+            .tool_names
+            .iter()
+            .filter_map(|(id, tool)| match &tool.codex_exec {
+                CodexExecution::Wrapper(state) if state.cell == Some(cell) => Some((id, state)),
+                _ => None,
+            });
+        let (origin, state) = matches.next()?;
+        matches
+            .next()
+            .is_none()
+            .then(|| (origin.clone(), state.clone()))
+    }
+
+    fn finish_exec(
+        &mut self,
+        ts: Option<u64>,
+        id: &str,
+        mut state: ExecProgress,
+        output: ExecOutput,
+        mut media: Vec<AgentMediaRef>,
+        added: &mut Vec<StoredAgentItem>,
+    ) {
+        let ExecOutput {
+            raw,
+            failed,
+            chunks,
+            envelope,
+            complete,
+            diagnostic,
+            ..
+        } = output;
+        let Some(tool) = self.tool_names.get_mut(id) else {
+            return;
+        };
+        tool.codex_exec = CodexExecution::Other;
+        let mut index = state.row;
+        let calls = &state.calls[state.next..];
+        for (i, call) in calls.iter().enumerate() {
+            let chunk = chunks.get(i);
+            if chunk.is_none() {
+                if let ExecEnvelope::Running(cell) = envelope
+                    && complete
+                    && !failed
+                {
+                    state.next += i;
+                    state.row = index;
+                    state.cell = Some(cell);
+                    if let Some(tool) = self.tool_names.get_mut(id) {
+                        tool.codex_exec = CodexExecution::Wrapper(state);
+                    }
+                    return;
+                }
+                // The first command or poll is already visible. Close it with the
+                // raw preview, but never start a deferred patch or later operation.
+                if (index > 0 || matches!(call, ExecCall::Patch(_))) && diagnostic.is_none()
+                    || i > chunks.len()
+                {
+                    break;
+                }
+            }
+            let (name, summary, detail) = call.display();
+            let confirmed = matches!(call, ExecCall::Patch(_))
+                && (!failed || diagnostic.is_some())
+                && chunk.is_some_and(|v| v.as_object().is_some_and(|o| o.is_empty()));
+            let files = match call {
+                ExecCall::Patch(patch) if confirmed => exec_patch_files(patch),
+                _ => None,
+            };
+            let command = chunk.filter(|v| {
+                !matches!(call, ExecCall::Patch(_))
+                    && (v.get("exit_code").is_some_and(Value::is_i64)
+                        || v.get("session_id").is_some_and(Value::is_u64))
+            });
+            let error = command
+                .and_then(|v| v.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+                || (failed && i == chunks.len().min(calls.len() - 1));
+            let preview = command
+                .and_then(|v| v.get("output"))
+                .and_then(Value::as_str)
+                .unwrap_or(if confirmed {
+                    ""
+                } else if chunk.is_none() {
+                    diagnostic.unwrap_or(raw)
+                } else {
+                    raw
+                });
+            let (output, clipped) = truncate_str(preview.trim(), MAX_RESULT_BYTES);
+            let truncated = clipped
+                || (chunk.is_none() && !complete && envelope != ExecEnvelope::Bare && !failed);
+            let is_diff = files.is_some();
+            let name = if is_diff { "apply_patch" } else { name };
+            let rows = files
+                .map(|files| {
+                    files
+                        .into_iter()
+                        .map(|(path, diff)| (path.to_owned(), Some(diff)))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![(summary, detail)]);
+            for (summary, detail) in rows {
+                let call_id = if index == 0 {
+                    id.to_owned()
+                } else {
+                    format!("{id}:exec:{index}")
+                };
+                if index > 0 || matches!(call, ExecCall::Patch(_)) {
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::ToolCall {
+                            call_id: call_id.clone(),
+                            name: name.into(),
+                            summary,
+                            detail,
+                            is_diff,
+                        },
+                        added,
+                    );
+                }
+                self.push_item(
+                    ts,
+                    AgentItemKind::ToolResult {
+                        call_id,
+                        name: Some(name.into()),
+                        output: output.clone(),
+                        is_error: error,
+                        truncated,
+                    },
+                    std::mem::take(&mut media),
+                    None,
+                    added,
+                );
+                index += 1;
+            }
+            // Once a slot is ambiguous the remaining correspondence is unknown.
+            if !confirmed && command.is_none() {
+                break;
+            }
+        }
+    }
+
     fn parse_codex(
         &mut self,
         val: &Value,
@@ -2065,12 +2228,75 @@ impl AgentStream {
                             && self.codex_overrides.is_builtin(&name);
                         self.record_tool(&call_id, &name, codex_exec);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
+                        if ptype == "custom_tool_call"
+                            && name == "exec"
+                            && codex_default_namespace(payload)
+                            && !self.codex_overrides.exec
+                        {
+                            // Pending literals are shared by checkpoints. Bound both
+                            // their count and the size of each parsed script.
+                            let mut display = ("exec", "Run script".to_owned(), None);
+                            if !call_id.is_empty()
+                                && call_id.len() <= 256
+                                && let Some(calls) = raw_args
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| ExecInput(s).calls())
+                                && self
+                                    .tool_names
+                                    .values()
+                                    .filter(|t| matches!(t.codex_exec, CodexExecution::Wrapper(_)))
+                                    .count()
+                                    < 8
+                                && let Some(tool) = self.tool_names.get_mut(&call_id)
+                            {
+                                display = calls[0].display();
+                                tool.name = display.0.into();
+                                let patch = matches!(calls[0], ExecCall::Patch(_));
+                                tool.codex_exec = CodexExecution::Wrapper(ExecProgress {
+                                    calls: calls.into(),
+                                    next: 0,
+                                    row: 0,
+                                    cell: None,
+                                });
+                                // Both clients treat a diff call as an edit immediately.
+                                // Wait for the matching success before publishing a path.
+                                if patch {
+                                    return;
+                                }
+                            }
+                            let (name, summary, detail) = display;
+                            self.push_kind(
+                                ts,
+                                AgentItemKind::ToolCall {
+                                    call_id,
+                                    name: name.into(),
+                                    summary,
+                                    detail,
+                                    is_diff: false,
+                                },
+                                added,
+                            );
+                            return;
+                        }
                         let parsed_args = match raw_args {
                             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
                                 .unwrap_or_else(|_| Value::String(s.clone())),
                             Some(other) => other.clone(),
                             None => Value::Null,
                         };
+                        if ptype == "function_call"
+                            && name == "wait"
+                            && codex_default_namespace(payload)
+                            && !self.codex_overrides.wait
+                            && let Some(tool) = self.tool_names.get_mut(&call_id)
+                        {
+                            tool.codex_exec = CodexExecution::Wait(
+                                parsed_args
+                                    .get("cell_id")
+                                    .and_then(Value::as_str)
+                                    .and_then(ExecCell::parse),
+                            );
+                        }
                         let (summary, detail, is_diff) =
                             format_tool_call(&name, &parsed_args, cwd);
                         self.push_kind(
@@ -2132,13 +2358,89 @@ impl AgentStream {
                         };
                         let is_error = ptype == "function_call_output"
                             && tool.is_some_and(|t| match t.codex_exec {
-                                CodexExecution::Other => false,
+                                CodexExecution::Other | CodexExecution::Wrapper(_) => false,
+                                CodexExecution::Wait(_) => {
+                                    payload.get("success").and_then(Value::as_bool) == Some(false)
+                                        || raw.starts_with("failed to parse function arguments:")
+                                }
                                 CodexExecution::Exit(code) => code != 0,
                                 CodexExecution::CheckHeader => payload
                                     .get("output")
                                     .and_then(Value::as_str)
                                     .is_some_and(codex_exec_failed),
                             });
+                        if let Some((origin, state)) = self.resume_exec(&call_id, ptype) {
+                            let parsed = ExecOutput::new(
+                                payload,
+                                output_array.map(Vec::as_slice),
+                                &raw,
+                                state.calls.len() - state.next,
+                            );
+                            // A wait owns its preview unless a nested result actually
+                            // carries it. Retiring the cursor is independent of display.
+                            let waiting = state.cell.is_some();
+                            let observed = match (state.cell, parsed.envelope) {
+                                (Some(_), ExecEnvelope::Bare) => false,
+                                (Some(cell), ExecEnvelope::Running(actual)) => actual == cell,
+                                _ => true,
+                            };
+                            let pending = matches!(parsed.envelope, ExecEnvelope::Running(_))
+                                && parsed.complete
+                                && !parsed.failed;
+                            let unpaired = parsed.chunks.is_empty()
+                                && parsed.diagnostic.is_none()
+                                && (state.row > 0 || matches!(state.calls[0], ExecCall::Patch(_)));
+                            let preview =
+                                if !observed || unpaired || (pending && parsed.chunks.is_empty()) {
+                                    Some(raw.trim())
+                                } else {
+                                    parsed.tail
+                                };
+                            if waiting || (unpaired && !pending) {
+                                let (output, clipped) =
+                                    truncate_str(preview.unwrap_or_default(), MAX_RESULT_BYTES);
+                                self.push_item(
+                                    ts,
+                                    AgentItemKind::ToolResult {
+                                        call_id,
+                                        name,
+                                        output,
+                                        is_error: if observed {
+                                            unpaired && parsed.failed
+                                        } else {
+                                            is_error
+                                        },
+                                        truncated: clipped
+                                            || (observed
+                                                && preview.is_some()
+                                                && !parsed.complete
+                                                && parsed.envelope != ExecEnvelope::Bare),
+                                    },
+                                    std::mem::take(&mut result_images),
+                                    None,
+                                    added,
+                                );
+                                if !observed {
+                                    return;
+                                }
+                            }
+                            let tail = parsed.tail;
+                            self.finish_exec(ts, &origin, state, parsed, result_images, added);
+                            if !waiting && let Some(tail) = tail {
+                                self.push_kind(
+                                    ts,
+                                    AgentItemKind::ToolResult {
+                                        call_id: format!("{origin}:exec:preview"),
+                                        name: Some("exec".into()),
+                                        output: truncate_str(tail, MAX_RESULT_BYTES).0,
+                                        is_error: false,
+                                        truncated: true,
+                                    },
+                                    added,
+                                );
+                            }
+                            return;
+                        }
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
                         self.push_item(
                             ts,
@@ -2966,6 +3268,487 @@ fn clean_user_prompt(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+// Codex exposes the first host's counter directly and later generations
+// as g<generation>:<counter>. Do not alias noncanonical spellings or hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExecCell(u64, u64);
+
+impl ExecCell {
+    fn parse(id: &str) -> Option<Self> {
+        fn counter(s: &str) -> Option<u64> {
+            if s.len() > 20 || s.starts_with(['0', '+']) {
+                return None;
+            }
+            s.parse().ok()
+        }
+        if id.len() > 42 {
+            return None;
+        }
+        if let Some(rest) = id.strip_prefix('g') {
+            let (generation, cell) = rest.split_once(':')?;
+            let generation = counter(generation)?;
+            if generation == 1 {
+                return None;
+            }
+            Some(Self(generation, counter(cell)?))
+        } else {
+            Some(Self(1, counter(id)?))
+        }
+    }
+}
+
+// Lives on the original tool entry, so the same bounded state is available
+// during live parsing and checkpoint replay. One patch can emit many rows.
+#[derive(Clone, Debug)]
+struct ExecProgress {
+    calls: Arc<[ExecCall]>,
+    next: usize,
+    row: usize,
+    cell: Option<ExecCell>,
+}
+
+// Code-mode exec is a program, not a shell command. Recognize only a complete
+// sequence of printed, awaited literal calls. Never search arbitrary source for
+// tool names (they also occur in comments, example strings and dead branches).
+#[derive(Debug)]
+enum ExecCall {
+    Command(String),
+    Poll(u64),
+    Patch(String),
+}
+
+struct ExecInput<'a>(&'a str);
+
+impl ExecInput<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(rest) = self.0.strip_prefix(token) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &str) -> Option<()> {
+        self.take(token).then_some(())
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.0 = self.0.trim_start();
+        let mut chars = self.0.chars();
+        let quote = chars.next()?;
+        if !matches!(quote, '"' | '\'' | '`') {
+            return None;
+        }
+        // JSON-compatible strings include UTF-16 surrogate pairs. Fall
+        // back to the small JS subset below for other quoting and escapes.
+        if quote == '"' {
+            let mut strings = serde_json::Deserializer::from_str(self.0).into_iter::<String>();
+            if let Some(Ok(value)) = strings.next() {
+                self.0 = &self.0[strings.byte_offset()..];
+                return Some(value);
+            }
+        }
+        let mut result = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c == quote => {
+                    self.0 = chars.as_str();
+                    return Some(result);
+                }
+                '$' if quote == '`' && chars.as_str().starts_with('{') => return None,
+                '\n' | '\r' if quote != '`' => return None,
+                '\\' => result.push(match chars.next()? {
+                    c @ ('"' | '\'' | '`' | '\\' | '/' | '$') => c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    escape @ ('x' | 'u') => {
+                        let mut code = 0;
+                        for _ in 0..if escape == 'x' { 2 } else { 4 } {
+                            code = code * 16 + chars.next()?.to_digit(16)?;
+                        }
+                        char::from_u32(code)?
+                    }
+                    _ => return None,
+                }),
+                _ => result.push(c),
+            }
+        }
+        None
+    }
+
+    fn key(&mut self) -> Option<String> {
+        let key = self.string().or_else(|| {
+            let n = self
+                .0
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            let (key, rest) = self.0.split_at(n);
+            self.0 = rest;
+            Some(key.to_owned())
+        })?;
+        self.expect(":")?;
+        (!key.is_empty()).then_some(key)
+    }
+
+    // Ignore optional data without accepting expressions or scanning past
+    // nested separators. Source bytes are already capped by calls().
+    fn literal(&mut self, depth: u8) -> Option<()> {
+        if depth == 0 {
+            return None;
+        }
+        if self.string().is_some() {
+            return Some(());
+        }
+        let end = if self.take("[") {
+            "]"
+        } else if self.take("{") {
+            "}"
+        } else {
+            let n = self.0.find([',', '}', ']'])?;
+            let (value, rest) = self.0.split_at(n);
+            self.0 = rest;
+            return matches!(
+                serde_json::from_str::<Value>(value).ok()?,
+                Value::Number(_) | Value::Null | Value::Bool(_)
+            )
+            .then_some(());
+        };
+        while !self.take(end) {
+            if end == "}" {
+                self.key()?;
+            }
+            self.literal(depth - 1)?;
+            if !self.take(",") {
+                return self.expect(end);
+            }
+        }
+        Some(())
+    }
+
+    fn object(&mut self, poll: bool) -> Option<ExecCall> {
+        self.expect("{")?;
+        let mut call = None;
+        while !self.take("}") {
+            let key = self.key()?;
+            let target = if poll { "session_id" } else { "cmd" };
+            if key == target {
+                if call.is_some() {
+                    return None;
+                }
+                call = Some(if poll {
+                    let n = self.0.trim_start();
+                    let end = n.bytes().take_while(u8::is_ascii_digit).count();
+                    self.0 = &n[end..];
+                    ExecCall::Poll(n[..end].parse().ok()?)
+                } else {
+                    ExecCall::Command(self.string()?)
+                });
+            } else {
+                self.literal(8)?;
+            }
+            if !self.take(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        call
+    }
+
+    fn calls(mut self) -> Option<Vec<ExecCall>> {
+        if self.0.len() > MAX_DETAIL_BYTES {
+            return None;
+        }
+        let mut calls = Vec::new();
+        while !self.0.trim_start().is_empty() {
+            if self.take("//") {
+                self.0 = self.0.split_once('\n').map_or("", |(_, rest)| rest);
+                continue;
+            }
+            if calls.len() >= 16 {
+                return None;
+            }
+            // Also accept a result bound once and printed immediately.
+            let binding = if self.take("const") {
+                if !self.0.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let ident = self.0.trim_start();
+                let n = ident
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                if n == 0 || ident.as_bytes()[0].is_ascii_digit() {
+                    return None;
+                }
+                self.0 = &ident[n..];
+                self.expect("=")?;
+                Some(&ident[..n])
+            } else {
+                self.expect("text")?;
+                self.expect("(")?;
+                None
+            };
+            let stringify = binding.is_none() && self.take("JSON.stringify");
+            if stringify {
+                self.expect("(")?;
+            }
+            self.expect("await")?;
+            if !self.0.starts_with(char::is_whitespace) {
+                return None;
+            }
+            self.expect("tools.")?;
+            let call = if self.take("apply_patch") {
+                self.expect("(")?;
+                ExecCall::Patch(self.string()?)
+            } else {
+                let poll = self.take("write_stdin");
+                if !poll {
+                    self.expect("exec_command")?;
+                }
+                self.expect("(")?;
+                self.object(poll)?
+            };
+            self.expect(")")?;
+            if let Some(binding) = binding {
+                self.take(";");
+                self.expect("text")?;
+                self.expect("(")?;
+                self.expect(binding)?;
+            }
+            if stringify {
+                self.expect(")")?;
+            }
+            self.expect(")")?;
+            self.take(";");
+            calls.push(call);
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+}
+
+impl ExecCall {
+    fn display(&self) -> (&'static str, String, Option<String>) {
+        match self {
+            Self::Command(cmd) => (
+                "exec_command",
+                shorten_one_line(cmd.trim().lines().next().unwrap_or_default()),
+                Some(cmd.clone()),
+            ),
+            Self::Poll(id) => ("write_stdin", format!("Session {id}"), None),
+            Self::Patch(_) => ("exec", "Apply patch".into(), None),
+        }
+    }
+}
+
+fn exec_patch_files(patch: &str) -> Option<Vec<(&str, String)>> {
+    let mut lines = patch.trim().lines();
+    if lines.next()?.trim() != "*** Begin Patch" || lines.next_back()?.trim() != "*** End Patch" {
+        return None;
+    }
+    let mut files: Vec<(&str, String)> = Vec::new();
+    for line in lines {
+        if let Some(path) = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+        {
+            if files.len() >= 32 {
+                return None;
+            }
+            files.push((path, String::from("*** Begin Patch\n")));
+        } else if let Some(path) = line.strip_prefix("*** Move to: ") {
+            files.last_mut()?.0 = path;
+        } else if line.starts_with("*** ") && line != "*** End of File" {
+            return None;
+        }
+        let (_, detail) = files.last_mut()?;
+        detail.push_str(line);
+        detail.push('\n');
+    }
+    for (path, detail) in &mut files {
+        if path.is_empty() || path.trim() != *path || path.chars().any(char::is_control) {
+            return None;
+        }
+        detail.push_str("*** End Patch");
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+fn exec_timing(time: &str) -> bool {
+    let duration = |s: &str| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0);
+    if let Some(wall) = time.strip_suffix(" seconds") {
+        return duration(wall);
+    }
+    let Some((wall, detail)) = time.split_once(" seconds (code-mode ") else {
+        return false;
+    };
+    let Some((code, overhead)) = detail.split_once(" seconds; overhead ") else {
+        return false;
+    };
+    duration(wall)
+        && duration(code)
+        && overhead
+            .strip_suffix(" seconds)")
+            .is_some_and(|s| s.parse::<f64>().is_ok_and(f64::is_finite))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecEnvelope {
+    Bare,
+    Running(ExecCell),
+    Completed,
+    Failed,
+    Terminated,
+}
+
+// Parse complete JSON values only, never stdout, embedded prose or an
+// incomplete tail. Each printed call consumes exactly one value in order.
+struct ExecOutput<'a> {
+    raw: &'a str,
+    failed: bool,
+    chunks: Cow<'a, [Value]>,
+    envelope: ExecEnvelope,
+    complete: bool,
+    diagnostic: Option<&'a str>,
+    tail: Option<&'a str>,
+}
+
+impl<'a> ExecOutput<'a> {
+    fn new(payload: &'a Value, blocks: Option<&'a [Value]>, raw: &'a str, count: usize) -> Self {
+        let mut result = Self {
+            raw,
+            failed: payload.get("success").and_then(Value::as_bool) == Some(false),
+            chunks: Cow::Borrowed(&[]),
+            envelope: ExecEnvelope::Bare,
+            complete: false,
+            diagnostic: None,
+            tail: None,
+        };
+        // Keep structured results separate from their stdout. Dropping an
+        // unrecognized block could shift a later success onto the wrong patch.
+        let objects = blocks.or_else(|| {
+            payload
+                .get("output")
+                .filter(|v| v.is_object())
+                .map(std::slice::from_ref)
+        });
+        if let Some(objects) = objects {
+            // A split truncation notice can exceed one text block per call.
+            // Validate only a bounded prefix and never decode excess blocks.
+            let objects = &objects[..objects.len().min(count + 1)];
+            if objects
+                .iter()
+                .all(|v| v.is_object() && v.get("type").is_none() && v.get("text").is_none())
+            {
+                if objects.len() <= count {
+                    result.chunks = Cow::Borrowed(objects);
+                }
+                return result;
+            }
+            if objects.iter().any(|v| {
+                let text = v.as_str().or_else(|| v.get("text")?.as_str());
+                text.is_none_or(|s| s.trim().is_empty())
+                    || v.get("type").is_some_and(|t| {
+                        !matches!(t.as_str(), Some("input_text" | "output_text" | "text"))
+                    })
+            }) {
+                return result;
+            }
+        }
+        // Recognize the host status even if the body exceeds the decode
+        // budget. A terminal wait must retire its cursor in that case too.
+        let limit = raw.floor_char_boundary(512 * 1024);
+        let mut body = raw[..limit].trim();
+        if body.starts_with("Script ") {
+            let Some((status, rest)) = body.split_once("\nWall time ") else {
+                return result;
+            };
+            let Some((time, output)) = rest.split_once("\nOutput:") else {
+                return result;
+            };
+            if !exec_timing(time) || (!output.is_empty() && !output.starts_with('\n')) {
+                return result;
+            }
+            body = output.trim_start();
+            match status {
+                "Script completed" => result.envelope = ExecEnvelope::Completed,
+                "Script terminated" => result.envelope = ExecEnvelope::Terminated,
+                "Script failed" => {
+                    result.envelope = ExecEnvelope::Failed;
+                    result.failed = true;
+                    // Only a terminal diagnostic in a failed envelope separates
+                    // earlier confirmed results from the operation that threw.
+                    let at = if body.starts_with("Script error:") {
+                        0
+                    } else if let Some(i) = body.find("\nScript error:") {
+                        i + 1
+                    } else {
+                        return result;
+                    };
+                    let (prefix, diagnostic) = body.split_at(at);
+                    result.diagnostic = Some(diagnostic);
+                    body = prefix;
+                }
+                _ => {
+                    let Some(cell) = status
+                        .strip_prefix("Script running with cell ID ")
+                        .and_then(ExecCell::parse)
+                    else {
+                        return result;
+                    };
+                    result.envelope = ExecEnvelope::Running(cell);
+                }
+            }
+        }
+        if limit < raw.len() || blocks.is_some_and(|b| b.len() > count + 1) {
+            return result;
+        }
+        let mut chunks = Vec::new();
+        let mut complete = true;
+        let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+        while let Some(value) = values.next() {
+            if chunks.len() == count {
+                return result;
+            }
+            match value {
+                Ok(v @ Value::Object(_)) => chunks.push(v),
+                Err(e) if result.diagnostic.is_none() => {
+                    let tail = body[values.byte_offset()..].trim();
+                    // A separate Codex warning block can follow complete JSON
+                    // results. Never search its contents for more operations.
+                    let warning = tail.starts_with("Warning: truncated output")
+                        && result.envelope != ExecEnvelope::Bare
+                        && blocks
+                            .and_then(|b| b.get(chunks.len() + 1))
+                            .and_then(|v| v.get("text")?.as_str())
+                            .map(str::trim)
+                            == Some(tail);
+                    if !e.is_eof() && !warning {
+                        return result;
+                    }
+                    if !chunks.is_empty() {
+                        result.tail = Some(tail);
+                    }
+                    complete = false;
+                    break;
+                }
+                _ => return result,
+            }
+        }
+        if result.diagnostic.is_some() && chunks.len() == count {
+            return result;
+        }
+        result.complete = complete;
+        result.chunks = Cow::Owned(chunks);
+        result
+    }
 }
 
 fn codex_exec_failed(output: &str) -> bool {
@@ -4775,6 +5558,854 @@ mod tests {
         assert!(!oldest.has_more);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codex_wrapper_requires_literal_calls_and_complete_evidence() {
+        use serde_json::json;
+        let patch = r#"text(await tools.apply_patch("*** Begin Patch\n*** Delete File: lost\n*** End Patch"))"#;
+        for input in [
+            format!("// {patch}"), format!("if(false) {patch}"), format!("text(`{patch}`)"),
+            format!("/* {patch} */"), patch.replace("lost","lost\" + path + \""),
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Delete File: ${path}\n*** End Patch`))".into(),
+            format!("{patch}{}", " ".repeat(MAX_DETAIL_BYTES)),
+        ] {
+            let rows = wrapped_exec(&input,json!("{}"));
+            assert!(matches!(&rows[0],AgentItemKind::ToolCall{name,is_diff:false,summary,..} if name=="exec" && !summary.contains("tools.")), "{rows:?}");
+        }
+        for output in [
+            "",
+            "{",
+            "{} example",
+            "Example: {}",
+            "Script failed\nWall time 0.1 seconds\nOutput:\n{}",
+            r#"{"error":"failure"}"#,
+        ] {
+            let rows = wrapped_exec(patch, json!(output));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. })),
+                "{rows:?}"
+            );
+        }
+        for output in [
+            r#"{"output":"exit_code:2","exit_code":0}"#,
+            r#"{"output":"example","exit_code":2} is an example"#,
+            r#"{"output":"partial","exit_code":2"#,
+            r#"{"output":"running","session_id":2}"#,
+        ] {
+            let rows = wrapped_exec(
+                "text(await tools.exec_command({cmd:'echo hi'}))",
+                json!(output),
+            );
+            assert!(
+                matches!(
+                    &rows[1],
+                    AgentItemKind::ToolResult {
+                        is_error: false,
+                        ..
+                    }
+                ),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_replays_partial_multi_call() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let source = TranscriptSource {
+            agent_kind: "codex".into(),
+            session_id: Some("test".into()),
+            path: path.clone(),
+        };
+        let mut stream = AgentStream::with_limits(1, 1);
+        let mut live = Vec::new();
+        let input = r#"// @exec: {"yield_time_ms":100}
+const res = await tools.exec_command({cmd:"echo \u2603"}); text(res)
+text(await tools.apply_patch("*** Begin Patch\n*** Delete File: old\n*** End Patch"))
+text(await tools.apply_patch("*** Begin Patch\n*** Add File: unseen\n+new\n*** End Patch"))
+text(await tools.exec_command({cmd:"false"}))"#;
+        for payload in [
+            json!({"type":"custom_tool_call","name":"exec","call_id":"outer","input":input}),
+            json!({"type":"custom_tool_call_output","call_id":"outer","output":json!([
+                {"type":"input_text","text":"Script running with cell ID 123\nWall time 0.1 seconds\nOutput:\n"},
+                {"type":"input_text","text":r#"{"chunk_id":"a","exit_code":2,"output":"failed"}"#},
+                {"type":"input_text","text":"{}"}
+            ]).to_string()}),
+            json!({"type":"function_call","name":"wait","call_id":"poll","arguments":r#"{"cell_id":"123"}"#}),
+            json!({"type":"function_call_output","call_id":"poll","output":exec_blocks("completed",&["{}",r#"{"exit_code":3,"output":"late"}"#])}),
+        ] {
+            if payload["type"] == "function_call" {
+                assert_eq!(live.len(), 4, "{live:?}");
+            }
+            append(
+                &path,
+                &format!("{}\n", json!({"type":"response_item","payload":payload})),
+            );
+            if let Some(delta) = stream.sync_v2(1, Some(source.clone()), None) {
+                live.extend(delta.items);
+            }
+        }
+        assert_eq!(live.len(), 10, "{live:?}");
+        assert!(
+            matches!(&live[6].kind, AgentItemKind::ToolCall { call_id, summary, is_diff: true, .. }
+            if call_id == "outer:exec:2" && summary == "unseen")
+        );
+        assert!(
+            matches!(&live[9].kind, AgentItemKind::ToolResult { call_id, is_error: true, output, .. }
+            if call_id == "outer:exec:3" && output == "late")
+        );
+        assert!(
+            matches!(&live[0].kind,AgentItemKind::ToolCall{call_id,summary,..} if call_id=="outer" && summary=="echo ☃")
+        );
+        assert!(
+            matches!(&live[1].kind,AgentItemKind::ToolResult{call_id,is_error:true,output,..} if call_id=="outer" && output=="failed")
+        );
+        assert!(
+            matches!(&live[2].kind,AgentItemKind::ToolCall{call_id,summary,is_diff:true,..} if call_id!="outer" && summary=="old")
+        );
+        for item in live {
+            assert_eq!(
+                stream.page_v2(1, Some(item.seq + 1), Some(1), None).items,
+                [item]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_top_level_status_and_mismatched_chunks() {
+        use serde_json::json;
+        let command = "text(await tools.exec_command({cmd:'false'}))";
+        for output in [
+            json!({"exit_code":2}),
+            json!([{"exit_code":2,"output":"bad"}]),
+            json!(r#"{"exit_code":2}"#),
+        ] {
+            let rows = wrapped_exec(command, output);
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult { is_error: true, .. }),
+                "{rows:?}"
+            );
+        }
+        let script = format!(
+            r#"{command};text(await tools.apply_patch("*** Begin Patch\n*** Delete File: skipped\n*** End Patch"))"#
+        );
+        let rows = wrapped_exec(&script, json!("{}\n{}"));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. })),
+            "{rows:?}"
+        );
+    }
+
+    const EXEC_COMMAND: &str = r#"text(await tools.exec_command({cmd:"false"}))"#;
+    const EXEC_PATCH: &str = r#"text(await tools.apply_patch("*** Begin Patch\n*** Add File: sample\n+demo\n*** End Patch"))"#;
+
+    fn exec_blocks(status: &str, chunks: &[&str]) -> Value {
+        use serde_json::json;
+        let mut blocks = vec![
+            json!({"type":"input_text","text":format!("Script {status}\nWall time 0.1 seconds\nOutput:\n")}),
+        ];
+        blocks.extend(
+            chunks
+                .iter()
+                .map(|text| json!({"type":"input_text","text":text})),
+        );
+        Value::Array(blocks)
+    }
+
+    fn exec_wait_rows(input: &str, cell: &str, polls: &[(Value, Value)]) -> Vec<AgentItemKind> {
+        exec_wait_rows_after(
+            input,
+            exec_blocks(&format!("running with cell ID {cell}"), &[]),
+            polls,
+        )
+    }
+
+    fn exec_wait_rows_after(
+        input: &str,
+        initial: Value,
+        polls: &[(Value, Value)],
+    ) -> Vec<AgentItemKind> {
+        use serde_json::json;
+        let mut stream = AgentStream::new();
+        let mut added = Vec::new();
+        let mut feed = |payload: Value| {
+            stream.parse_codex(
+                &json!({"type":"response_item","payload":payload}),
+                None,
+                (Path::new("rollout"), 0),
+                &mut added,
+            );
+        };
+        feed(json!({"type":"custom_tool_call","name":"exec","call_id":"outer","input":input}));
+        feed(json!({"type":"custom_tool_call_output","call_id":"outer",
+            "output":initial}));
+        for (i, (args, output)) in polls.iter().enumerate() {
+            let id = format!("wait-{i}");
+            feed(
+                json!({"type":"function_call","name":"wait","call_id":id,"arguments":args.to_string()}),
+            );
+            feed(json!({"type":"function_call_output","call_id":id,"output":output}));
+        }
+        added.into_iter().map(|r| r.item.kind).collect()
+    }
+
+    #[test]
+    fn codex_wrapper_rejected_wait_preserves_cursor() {
+        use serde_json::json;
+        let diagnostic = "failed to parse function arguments: invalid type";
+        for bad in [
+            json!({"cell_id":7}),
+            json!({"cell_id":"7","yield_time_ms":"late"}),
+        ] {
+            let rows = exec_wait_rows(
+                EXEC_PATCH,
+                "7",
+                &[
+                    (bad, json!(diagnostic)),
+                    (json!({"cell_id":"7"}), exec_blocks("completed", &["{}"])),
+                ],
+            );
+            assert!(
+                matches!(&rows[1],AgentItemKind::ToolResult {call_id,output,is_error:true,..}
+                if call_id=="wait-0" && output==diagnostic),
+                "{rows:?}"
+            );
+            assert!(
+                matches!(&rows[4],AgentItemKind::ToolCall {call_id,is_diff:true,..}
+                if call_id=="outer"),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_wait_needs_matching_envelope() {
+        use serde_json::json;
+        let rows = exec_wait_rows(
+            EXEC_PATCH,
+            "7",
+            &[
+                (json!({"cell_id":"7"}), json!("{}")),
+                (
+                    json!({"cell_id":"7"}),
+                    exec_blocks("running with cell ID 8", &["{}"]),
+                ),
+                (json!({"cell_id":"7"}), exec_blocks("completed", &["{}"])),
+            ],
+        );
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        assert!(
+            matches!(&rows[6], AgentItemKind::ToolCall { is_diff: true, .. }),
+            "{rows:?}"
+        );
+    }
+
+    const EXEC_WARNING: &str = "Warning: truncated output (original token count: 100)\nTotal output lines: 2\n\n{\"exit_code\":2…90 tokens truncated…}\n{}";
+
+    #[test]
+    fn codex_wrapper_wait_preview_after_progress() {
+        use serde_json::json;
+        let first = r#"{"exit_code":0,"output":"first"}"#;
+        let large = format!(
+            r#"{{"exit_code":2,"output":"late {}"}}"#,
+            "x".repeat(512 * 1024)
+        );
+        let script = format!("{EXEC_COMMAND};{EXEC_COMMAND};{EXEC_PATCH}");
+        for (status, body) in [
+            ("completed", large.as_str()),
+            ("terminated", EXEC_WARNING),
+            ("running with cell ID 7", r#"{"exit_code":2"#),
+        ] {
+            let rows = exec_wait_rows_after(
+                &script,
+                exec_blocks("running with cell ID 7", &[first]),
+                &[
+                    (json!({"cell_id":"7"}), exec_blocks(status, &[body])),
+                    (
+                        json!({"cell_id":"7"}),
+                        exec_blocks("completed", &[first, "{}"]),
+                    ),
+                ],
+            );
+            assert_eq!(rows.len(), 6, "{status}");
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult { call_id, output, .. }
+                    if call_id == "outer" && output == "first")
+            );
+            assert!(
+                matches!(&rows[3], AgentItemKind::ToolResult { call_id, output, truncated: true, is_error: false, .. }
+                    if call_id == "wait-0" && output.contains(&body[..10]) && output.len() <= MAX_RESULT_BYTES),
+                "{status} {:?}",
+                rows[3]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_interrupted_wait_keeps_its_own_preview() {
+        use serde_json::json;
+        let aborted = "aborted by user after 0.1s";
+        let standalone = wrapped_exec(EXEC_PATCH, json!(aborted));
+        assert!(
+            matches!(standalone.as_slice(), [AgentItemKind::ToolResult {
+            name: Some(name), output, truncated: false, ..
+        }] if name == "exec" && output == aborted),
+            "{standalone:?}"
+        );
+        let rows = exec_wait_rows(
+            EXEC_PATCH,
+            "7",
+            &[
+                (json!({"cell_id":"7"}), json!(aborted)),
+                (
+                    json!({"cell_id":"7"}),
+                    exec_blocks("running with cell ID 7", &[]),
+                ),
+                (json!({"cell_id":"7"}), exec_blocks("terminated", &[])),
+            ],
+        );
+        assert_eq!(rows.len(), 6);
+        for (pair, expected) in rows.as_chunks::<2>().0.iter().zip([
+            "aborted by user",
+            "Script running",
+            "Script terminated",
+        ]) {
+            assert!(
+                matches!(&pair[1], AgentItemKind::ToolResult { name: Some(name), output, truncated: false, .. }
+                    if name == "wait" && output.starts_with(expected)),
+                "{pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_partial_preview_preserves_failure_once() {
+        use serde_json::json;
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        for tail in [r#"{"unfinished":"marker"#, EXEC_WARNING] {
+            let output = exec_blocks("completed", &[r#"{"exit_code":2,"output":"bad"}"#, tail]);
+            for rows in [
+                wrapped_exec(&script, output.clone()),
+                exec_wait_rows(&script, "7", &[(json!({"cell_id":"7"}), output)]),
+            ] {
+                let errors: Vec<_> = rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        AgentItemKind::ToolResult {
+                            call_id,
+                            is_error: true,
+                            ..
+                        } => Some(call_id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(errors, ["outer"]);
+                assert!(
+                    rows.iter().any(|r| matches!(r, AgentItemKind::ToolResult {
+                    output, truncated: true, is_error: false, ..
+                } if output == tail)),
+                    "{rows:?}"
+                );
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_truncated_preview_closes_only_visible_call() {
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        for status in ["completed", "terminated", "running with cell ID 7"] {
+            let rows = wrapped_exec(&script, exec_blocks(status, &[EXEC_WARNING]));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(
+                matches!(&rows[1], AgentItemKind::ToolResult {
+                    call_id, name: Some(name), output, is_error: false, truncated: true
+                } if call_id == "outer" && name == "exec_command" && output.ends_with(EXEC_WARNING)),
+                "{rows:?}"
+            );
+            // No patch call was displayed. A neutral result still carries the warning.
+            let patch = wrapped_exec(EXEC_PATCH, exec_blocks(status, &[EXEC_WARNING]));
+            assert!(
+                matches!(patch.as_slice(), [AgentItemKind::ToolResult {
+                    call_id, name: Some(name), output, is_error: false, truncated: true
+                }] if call_id == "outer" && name == "exec" && output.ends_with(EXEC_WARNING)),
+                "{patch:?}"
+            );
+        }
+        let rows = wrapped_exec(EXEC_COMMAND, exec_blocks("completed", &[]));
+        assert!(matches!(
+            rows.last(),
+            Some(AgentItemKind::ToolResult {
+                truncated: false,
+                is_error: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            wrapped_exec(EXEC_COMMAND, exec_blocks("running with cell ID 7", &[])).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_truncated_wait_does_not_shift_later_results() {
+        use serde_json::json;
+        let script = format!("{EXEC_COMMAND};{EXEC_PATCH}");
+        let large = format!("{EXEC_WARNING}{}", "x".repeat(512 * 1024));
+        for (status, blocks) in [
+            ("completed", &[large.as_str()][..]),
+            ("terminated", &[r#"{"exit_code":2"#]),
+            ("running with cell ID 7", &[EXEC_WARNING]),
+            (
+                "completed",
+                &[
+                    EXEC_WARNING,
+                    "[Code Mode session output limit reached: omitted 4 text bytes]",
+                    "{}",
+                ],
+            ),
+        ] {
+            let rows = exec_wait_rows(
+                &script,
+                "7",
+                &[
+                    (json!({"cell_id":"7"}), exec_blocks(status, blocks)),
+                    (
+                        json!({"cell_id":"7"}),
+                        exec_blocks("completed", &[r#"{"exit_code":2}"#, "{}"]),
+                    ),
+                ],
+            );
+            assert_eq!(rows.len(), 6, "{status}");
+            assert!(
+                matches!(&rows[3], AgentItemKind::ToolResult {
+                    call_id, output, is_error: false, truncated: true, ..
+                } if call_id == "outer" && output.len() <= MAX_RESULT_BYTES && output.contains(&blocks[0][..10])),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_truncated_termination_closes_cell() {
+        use serde_json::json;
+        let rows = exec_wait_rows(
+            EXEC_PATCH,
+            "7",
+            &[
+                (json!({"cell_id":"7"}), exec_blocks("terminated", &["{"])),
+                (json!({"cell_id":"7"}), exec_blocks("completed", &["{}"])),
+            ],
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult {output,truncated:true,..}
+            if output.ends_with('{')),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_failed_wait_counts_diagnostic_once() {
+        use serde_json::json;
+        let mut stream = AgentStream::new();
+        let mut added = Vec::new();
+        for payload in [
+            json!({"type":"custom_tool_call","name":"exec","call_id":"a","input":EXEC_COMMAND}),
+            json!({"type":"custom_tool_call_output","call_id":"a","output":exec_blocks("running with cell ID 7",&[])}),
+            json!({"type":"function_call","name":"wait","call_id":"w","arguments":{"cell_id":"7"}}),
+            json!({"type":"function_call_output","call_id":"w","success":false,"output":exec_blocks("failed",&["Script error:\ndenied"])}),
+        ] {
+            stream.parse_codex(
+                &json!({"type":"response_item","payload":payload}),
+                None,
+                (Path::new("rollout"), 0),
+                &mut added,
+            );
+        }
+        let errors: Vec<_> = added
+            .iter()
+            .filter_map(|row| match &row.item.kind {
+                AgentItemKind::ToolResult {
+                    call_id,
+                    is_error: true,
+                    ..
+                } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, ["a"]);
+    }
+
+    #[test]
+    fn codex_wrapper_terminated_buffer_only() {
+        use serde_json::json;
+        let script = format!("{EXEC_PATCH};{EXEC_COMMAND};{EXEC_PATCH}");
+        for chunks in [vec![], vec!["{}", r#"{"exit_code":2,"output":"bad"}"#]] {
+            let rows = exec_wait_rows(
+                &script,
+                "7",
+                &[
+                    (
+                        json!({"cell_id":"7","terminate":true}),
+                        exec_blocks("terminated", &chunks),
+                    ),
+                    (json!({"cell_id":"7"}), exec_blocks("completed", &["{}"])),
+                ],
+            );
+            assert_eq!(rows.len(), 4 + 2 * chunks.len(), "{rows:?}");
+            if !chunks.is_empty() {
+                assert!(matches!(
+                    &rows[2],
+                    AgentItemKind::ToolCall { is_diff: true, .. }
+                ));
+                assert!(
+                    matches!(&rows[5],AgentItemKind::ToolResult{is_error:true,output,..} if output=="bad")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_wait_keeps_generation() {
+        use serde_json::json;
+        let rows = exec_wait_rows(
+            EXEC_COMMAND,
+            "g2:7",
+            &[
+                (
+                    json!({"cell_id":"7"}),
+                    exec_blocks("completed", &[r#"{"exit_code":0}"#]),
+                ),
+                (
+                    json!({"cell_id":"g3:7"}),
+                    exec_blocks("completed", &[r#"{"exit_code":0}"#]),
+                ),
+                (
+                    json!({"cell_id":"g2:7"}),
+                    exec_blocks("completed", &[r#"{"exit_code":2,"output":"late"}"#]),
+                ),
+            ],
+        );
+        assert!(
+            matches!(rows.last(), Some(AgentItemKind::ToolResult{call_id,is_error:true,output,..})
+            if call_id=="outer" && output=="late"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_wait_is_single_use_and_bound_to_cell() {
+        use serde_json::json;
+        let mut stream = AgentStream::new();
+        let mut added = Vec::new();
+        let mut feed = |payload: Value| {
+            stream.parse_codex(
+                &json!({"type":"response_item","payload":payload}),
+                None,
+                (Path::new("rollout"), 0),
+                &mut added,
+            );
+        };
+        let running = exec_blocks("running with cell ID 7", &[]);
+        let patch = exec_blocks("completed", &["{}"]);
+        feed(json!({"type":"custom_tool_call","name":"exec","call_id":"a","input":EXEC_PATCH}));
+        feed(json!({"type":"custom_tool_call_output","call_id":"a","output":running}));
+        for (id, ns, cell, output) in [
+            ("wrong", "functions", "8", &patch),
+            ("client", "client", "7", &patch),
+            ("yield", "functions", "7", &running),
+        ] {
+            feed(
+                json!({"type":"function_call","namespace":ns,"name":"wait","call_id":id,"arguments":{"cell_id":cell}}),
+            );
+            feed(json!({"type":"function_call_output","call_id":id,"output":output}));
+        }
+        feed(json!({"type":"function_call_output","call_id":"yield","output":patch}));
+        feed(
+            json!({"type":"function_call","name":"wait","call_id":"stop","arguments":{"cell_id":"7","terminate":true}}),
+        );
+        feed(
+            json!({"type":"function_call_output","call_id":"stop","output":exec_blocks("terminated",&[])}),
+        );
+        feed(
+            json!({"type":"function_call","name":"wait","call_id":"late","arguments":{"cell_id":"7"}}),
+        );
+        feed(json!({"type":"function_call_output","call_id":"late","output":patch}));
+        assert!(
+            !added
+                .iter()
+                .any(|r| matches!(r.item.kind, AgentItemKind::ToolCall { is_diff: true, .. })),
+            "{added:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_probe_blocks() {
+        let failed = r#"{"chunk_id":"a","wall_time_seconds":0.00001,"exit_code":2,"original_token_count":1,"output":"bad"}"#;
+        let ok = r#"{"chunk_id":"b","wall_time_seconds":0.00002,"exit_code":0,"original_token_count":1,"output":"ok"}"#;
+        let rows = wrapped_exec(EXEC_COMMAND, exec_blocks("completed", &[failed]));
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult { is_error:true, output, .. } if output=="bad")
+        );
+        let rows = wrapped_exec(EXEC_PATCH, exec_blocks("completed", &["{}"]));
+        assert!(
+            matches!(&rows[0], AgentItemKind::ToolCall { is_diff:true, summary, .. } if summary=="sample")
+        );
+        let rows = wrapped_exec(
+            &format!("text(await tools.exec_command({{cmd:'true'}})); {EXEC_COMMAND}"),
+            exec_blocks("completed", &[ok, failed]),
+        );
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult { is_error:false, output, .. } if output=="ok")
+        );
+        assert!(
+            matches!(&rows[3], AgentItemKind::ToolResult { is_error:true, output, .. } if output=="bad")
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_unsplit_patch_keeps_alignment() {
+        let files = (0..33)
+            .map(|i| format!("*** Delete File: f{i}\n"))
+            .collect::<String>();
+        let script = format!(
+            "text(await tools.apply_patch(`*** Begin Patch\n{files}*** End Patch`));{EXEC_COMMAND}"
+        );
+        let rows = wrapped_exec(
+            &script,
+            exec_blocks("completed", &["{}", r#"{"exit_code":2}"#]),
+        );
+        assert!(matches!(
+            &rows[0],
+            AgentItemKind::ToolCall { is_diff: false, .. }
+        ));
+        assert!(
+            matches!(rows.last(), Some(AgentItemKind::ToolResult { name:Some(name), is_error:true,.. }) if name=="exec_command"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_literal_options() {
+        let script = r#"text(await tools.exec_command({prefix_rule:["git","show"], additional_permissions:{file_system:{read:['a,b', "c}"],write:[]},network:{enabled:false}},cmd:"git show"}))"#;
+        let rows = wrapped_exec(script, exec_blocks("completed", &[r#"{"exit_code":2}"#]));
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult { is_error: true, .. }),
+            "{rows:?}"
+        );
+        for invalid in [
+            "...args",
+            "get()",
+            "`x${v}`",
+            "[[[[[[[[[1]]]]]]]]]",
+            "{...obj}",
+        ] {
+            assert!(
+                ExecInput(&script.replace("false", invalid))
+                    .calls()
+                    .is_none()
+            );
+        }
+        assert!(
+            ExecInput(&script.replace("cmd:", "cmd:'other',cmd:"))
+                .calls()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_marker_whitespace() {
+        let script = EXEC_PATCH
+            .replace("Begin Patch", "Begin Patch  ")
+            .replace("*** End", "  *** End")
+            .replace("+demo", "+  demo  ");
+        let rows = wrapped_exec(&script, exec_blocks("completed", &["{}"]));
+        assert!(
+            matches!(&rows[0],AgentItemKind::ToolCall{is_diff:true,detail:Some(s),..} if s=="*** Begin Patch\n*** Add File: sample\n+  demo  \n*** End Patch"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_large_stdout() {
+        let rows = wrapped_exec(
+            EXEC_COMMAND,
+            serde_json::json!({"exit_code":2,"output":"x".repeat(512*1024+1)}),
+        );
+        assert!(
+            matches!(&rows[1],AgentItemKind::ToolResult{is_error:true,truncated:true,output,..} if output.len()==MAX_RESULT_BYTES)
+        );
+    }
+
+    #[test]
+    fn codex_wrapper_overhead() {
+        for overhead in ["-0.1", "+0.1", "0.0", "NaN", "bad"] {
+            let raw = format!(
+                "Script completed\nWall time 0.1 seconds (code-mode 0.2 seconds; overhead {overhead} seconds)\nOutput:\n{{\"exit_code\":2}}"
+            );
+            let rows = wrapped_exec(EXEC_COMMAND, Value::String(raw));
+            assert!(
+                matches!(&rows[1],AgentItemKind::ToolResult{is_error,..} if *is_error == overhead.parse::<f64>().is_ok_and(f64::is_finite)),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_failed_prefix() {
+        let script = format!("{EXEC_PATCH};{EXEC_COMMAND}");
+        let rows = wrapped_exec(
+            &script,
+            exec_blocks("failed", &["{}", "Script error: denied"]),
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(matches!(
+            &rows[0],
+            AgentItemKind::ToolCall { is_diff: true, .. }
+        ));
+        assert!(matches!(
+            &rows[1],
+            AgentItemKind::ToolResult {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&rows[3],AgentItemKind::ToolResult{is_error:true,output,..} if output=="Script error: denied")
+        );
+        for blocks in [
+            vec!["example", "{}", "Script error: denied"],
+            vec!["{}", "example", "Script error: denied"],
+        ] {
+            let rows = wrapped_exec(&script, exec_blocks("failed", &blocks));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| matches!(r, AgentItemKind::ToolCall { is_diff: true, .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_files() {
+        let rows = wrapped_exec(
+            r#"text(await tools.apply_patch(`*** Begin Patch
+*** Add File: one.rs
++hello
+*** Update File: two.rs
+@@
+-old
++new
+*** End Patch`))"#,
+            serde_json::json!([{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"{}"}]),
+        );
+        let paths: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                AgentItemKind::ToolCall {
+                    name,
+                    summary,
+                    is_diff: true,
+                    detail: Some(diff),
+                    ..
+                } if name == "apply_patch" => Some((summary.as_str(), diff.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (
+                    "one.rs",
+                    "*** Begin Patch\n*** Add File: one.rs\n+hello\n*** End Patch"
+                ),
+                (
+                    "two.rs",
+                    "*** Begin Patch\n*** Update File: two.rs\n@@\n-old\n+new\n*** End Patch"
+                ),
+            ]
+        );
+        assert_eq!(rows.len(), 4);
+        for pair in rows.as_chunks::<2>().0 {
+            assert!(
+                matches!(&pair[1],AgentItemKind::ToolResult{call_id,is_error:false,..} if matches!(&pair[0], AgentItemKind::ToolCall{call_id:id,..} if id==call_id))
+            );
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_multi() {
+        let rows = wrapped_exec(
+            r#"text(await tools.exec_command({cmd:"true"})); text(await tools.exec_command({cmd:"false"}))"#,
+            serde_json::json!(
+                "{\"exit_code\":0,\"output\":\"\"}\n{\"exit_code\":2,\"output\":\"bad\"}"
+            ),
+        );
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[1],
+            AgentItemKind::ToolResult {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[3],
+            AgentItemKind::ToolResult { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn codex_wrapper_command() {
+        let rows = wrapped_exec(
+            r#"text(await tools.exec_command({workdir: ".", cmd:'echo \'ok\'\nfalse'}))"#,
+            serde_json::json!(r#"{"exit_code":2,"output":"failed"}"#),
+        );
+        assert!(
+            matches!(&rows[0], AgentItemKind::ToolCall { name, summary, detail:Some(detail), .. } if name == "exec_command" && summary == "echo 'ok'" && detail == "echo 'ok'\nfalse"),
+            "{rows:?}"
+        );
+    }
+
+    fn wrapped_exec(input: &str, output: Value) -> Vec<AgentItemKind> {
+        let mut stream = AgentStream::new();
+        let mut added = Vec::new();
+        for payload in [
+            serde_json::json!({"type":"custom_tool_call","call_id":"outer","name":"exec","input":input}),
+            serde_json::json!({"type":"custom_tool_call_output","call_id":"outer","output":output}),
+        ] {
+            stream.parse_codex(
+                &serde_json::json!({"type":"response_item","payload":payload}),
+                None,
+                (Path::new("rollout"), 0),
+                &mut added,
+            );
+        }
+        added.into_iter().map(|row| row.item.kind).collect()
+    }
+
+    #[test]
+    fn codex_wrapper_poll_failure() {
+        let rows = wrapped_exec(
+            r#"text(await tools.write_stdin({session_id:42,chars:""}))"#,
+            serde_json::json!([{"type":"input_text","text":r#"{"exit_code":2,"output":"failed"}"#}]),
+        );
+        assert!(
+            matches!(&rows[1], AgentItemKind::ToolResult { call_id, is_error:true, .. } if call_id == "outer"),
+            "{rows:?}"
+        );
     }
 
     #[test]
