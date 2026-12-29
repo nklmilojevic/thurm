@@ -538,7 +538,7 @@ fn inspect_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                             }
                             break;
                         }
-                        'A' | 'B' | 'C' => {
+                        'A'..='C' => {
                             has_context_flag = true;
                             if has_inline_rest {
                                 let rest = &tail[idx + ch.len_utf8()..];
@@ -740,7 +740,7 @@ fn inspect_git_grep_args(cmd: &NormalizedCommand) -> RgArgs<'_> {
                             }
                             break;
                         }
-                        'A' | 'B' | 'C' => {
+                        'A'..='C' => {
                             if has_inline_rest {
                                 let rest = &tail[idx + ch.len_utf8()..];
                                 has_any_context |= is_nonzero_or_unparsed_context_count(rest);
